@@ -74,6 +74,8 @@ pub struct ServerConfig {
     pub exec_enabled: bool,
     pub public_listing: bool,
     pub max_keep_evaluations_per_task: Option<i32>,
+    /// Allowed hostnames for redirects from the login page after sign-in. These hostnames come from the next query parameter. Empty lists allow redirects only to paths inside the app.
+    pub allowed_login_next_hosts: Vec<String>,
     /// Limit for cached NAR storage across the instance, in GB (`cache.maxStorageGb`). This field does not exist when the limit is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cached_nar_storage_gb: Option<u32>,

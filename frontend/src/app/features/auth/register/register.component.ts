@@ -30,7 +30,7 @@ import {
   MessageBannerComponent,
   PasswordInputComponent,
 } from '@gradient/ui/ui';
-import { links, readInAppNextPathFromRouteSnapshot } from '@shared/routing';
+import { links, getSafeSignInReturnTargetOrNull } from '@shared/routing';
 import { injectRevealFirstInvalid } from '@shared/forms';
 import { USERNAME_PATTERN, USERNAME_RULE } from '../username-rule';
 
@@ -55,7 +55,7 @@ export class RegisterComponent {
   private revealFirstInvalid = injectRevealFirstInvalid();
   protected readonly specialCharacters = PASSWORD_SPECIAL_CHARACTERS;
   protected readonly usernameRule = USERNAME_RULE;
-  protected readonly nextPagePathAfterSignIn = readInAppNextPathFromRouteSnapshot(this.route.snapshot);
+  protected readonly returnTargetAfterSignIn = getSafeSignInReturnTargetOrNull(this.route.snapshot.queryParamMap.get('next'), this.config.allowedLoginNextHosts);
 
   registerForm: FormGroup;
   errorMessage = signal<string | null>(null);
@@ -183,7 +183,7 @@ export class RegisterComponent {
             'Registration successful! Please check your email to verify your account before signing in.'
           );
         } else {
-          this.router.navigateByUrl(links.loginAfterRegister(username, this.nextPagePathAfterSignIn));
+          this.router.navigateByUrl(links.loginAfterRegister(username, this.returnTargetAfterSignIn));
         }
       },
       error: (error: unknown) => {

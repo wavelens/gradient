@@ -31,6 +31,7 @@ function setup(checkUsername: (name: string) => Observable<unknown>) {
           loginProviders: [],
           logoUrl: null,
           emailVerificationEnabled: false,
+          allowedLoginNextHosts: [],
         },
       },
     ],

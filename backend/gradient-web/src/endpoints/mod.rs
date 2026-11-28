@@ -228,6 +228,7 @@ pub async fn get_config(
             exec_enabled: state.config.exec.enable,
             public_listing: state.config.server.public_listing,
             max_keep_evaluations_per_task: state.config.eval.keep_evaluations_max(),
+            allowed_login_next_hosts: state.config.server.allowed_login_next_hosts.clone(),
             max_cached_nar_storage_gb: Some(state.config.cache.max_storage_gb).filter(|gb| *gb > 0),
         },
     };

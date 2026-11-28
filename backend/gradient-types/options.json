@@ -84,6 +84,16 @@
   },
   {
     "group": "",
+    "field": "allowed_login_next_hosts",
+    "flag": "allowed-login-next-hosts",
+    "env": "GRADIENT_ALLOWED_LOGIN_NEXT_HOSTS",
+    "type": "Vec<String>",
+    "description": "Hosts that the login page can use with the `next` query parameter to send the browser back after sign-in. Comma-separated list. Only https URLs on exactly these hostnames pass, with no port or credentials. Leave empty to allow only in-app paths.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "",
     "field": "use_tls",
     "flag": "use-tls",
     "env": "GRADIENT_USE_TLS",

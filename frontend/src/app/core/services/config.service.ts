@@ -46,6 +46,7 @@ export class ConfigService {
   publicListing = true;
   maxKeepEvaluationsPerTask: number | null = null;
   maxCachedNarStorageGb: number | null = null;
+  allowedLoginNextHosts: string[] = [];
 
   get apiBaseUrl(): string {
     return `${this.serveUrl}${environment.apiUrl}`;
@@ -100,6 +101,9 @@ export class ConfigService {
           this.publicListing = res.message.public_listing;
           this.maxKeepEvaluationsPerTask = res.message.max_keep_evaluations_per_task ?? null;
           this.maxCachedNarStorageGb = res.message.max_cached_nar_storage_gb ?? null;
+          this.allowedLoginNextHosts = (res.message.allowed_login_next_hosts ?? [])
+            .map((host) => host.trim().toLowerCase())
+            .filter(Boolean);
         }
       })
       .catch(() => this.fetchFailed.set(true));

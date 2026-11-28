@@ -2791,6 +2791,7 @@ export interface ServerConfig {
   exec_enabled: boolean;
   public_listing: boolean;
   max_keep_evaluations_per_task?: number | null;
+  allowed_login_next_hosts: string[];
   max_cached_nar_storage_gb?: number | null;
 }
 

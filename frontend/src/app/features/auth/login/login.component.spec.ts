@@ -17,15 +17,16 @@ const EXAMPLE = { id: 'example', label: 'Example' };
 function setup(
   config: { loginProviders: { id: string; label: string }[]; passwordLoginEnabled: boolean; registrationDisabled?: boolean },
   query: Record<string, string> = {},
+  authenticated = false,
 ): ComponentFixture<LoginComponent> {
   TestBed.configureTestingModule({
     imports: [LoginComponent],
     providers: [
       provideRouter([]),
-      { provide: AuthService, useValue: { initialized$: of(true), isAuthenticated: () => false } },
+      { provide: AuthService, useValue: { initialized$: of(true), isAuthenticated: () => authenticated } },
       {
         provide: ConfigService,
-        useValue: { oidcEnabled: false, registrationDisabled: true, logoUrl: null, ...config },
+        useValue: { oidcEnabled: false, registrationDisabled: true, logoUrl: null, allowedLoginNextHosts: ['servers.gradient.ci'], ...config },
       },
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap(query) } } },
     ],
@@ -36,6 +37,8 @@ function setup(
 }
 
 describe('LoginComponent', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it('shows one button per login provider', () => {
     const fixture = setup({ loginProviders: [EXAMPLE], passwordLoginEnabled: true });
     expect(fixture.nativeElement.textContent).toContain('Sign in with Example');
@@ -99,6 +102,25 @@ describe('LoginComponent', () => {
     };
     expect(signUpLink({ next: '/project/alpha' })).toBe('/account/register?next=%2Fproject%2Falpha');
     expect(signUpLink({ next: 'https://example.com' })).toBe('/account/register');
+  });
+
+  it('sends a signed-in user to a listed host at once', () => {
+    const assign = vi.fn();
+    vi.stubGlobal('location', { assign });
+    setup({ loginProviders: [], passwordLoginEnabled: true }, { next: 'https://servers.gradient.ci/connect?x=1' }, true);
+    expect(assign).toHaveBeenCalledWith('https://servers.gradient.ci/connect?x=1');
+  });
+
+  it('keeps a listed host on the Sign up link', () => {
+    TestBed.resetTestingModule();
+    const fixture = setup(
+      { loginProviders: [], passwordLoginEnabled: true, registrationDisabled: false },
+      { next: 'https://servers.gradient.ci/connect' },
+    );
+    const href = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('a'))
+      .find((a) => a.textContent?.includes('Sign up'))!
+      .getAttribute('href');
+    expect(href).toBe('/account/register?next=https:%2F%2Fservers.gradient.ci%2Fconnect');
   });
 
   it('falls back to a generic message for unknown errors', () => {

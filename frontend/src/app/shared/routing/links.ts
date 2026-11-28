@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ActivatedRouteSnapshot, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
+import { PRIMARY_OUTLET, Params, Router, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
 export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'webhooks' | 'caches';
@@ -40,12 +40,26 @@ function origin(from: BuildOrigin): Query {
   return { task: from.task, eval: from.evaluation };
 }
 
-export function safeInAppPathOrNull(path: string | null | undefined): string | null {
+function safeInAppPathOrNull(path: string | null | undefined): string | null {
   return path?.startsWith('/') && !path.startsWith('//') && !path.includes('\\') ? path : null;
 }
 
-export function readInAppNextPathFromRouteSnapshot(route: ActivatedRouteSnapshot): string | null {
-  return safeInAppPathOrNull(route.queryParamMap.get('next'));
+export function getSafeSignInReturnTargetOrNull(next: string | null | undefined, allowedHosts: readonly string[]): string | null {
+  const inAppPath = safeInAppPathOrNull(next);
+  if (inAppPath || !next) return inAppPath;
+  try {
+    const url = new URL(next);
+    const allowed =
+      url.protocol === 'https:' && url.username === '' && url.password === '' && url.port === '' && allowedHosts.includes(url.hostname);
+    return allowed ? next : null;
+  } catch {
+    return null;
+  }
+}
+
+export function goToSignInReturnTarget(router: Router, target: string): void {
+  if (target.startsWith('/')) void router.navigateByUrl(target);
+  else window.location.assign(target);
 }
 
 export function getInAppReturnPathIfNotErrorPage(from: string | null | undefined): string | null {

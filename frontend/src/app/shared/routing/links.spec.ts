@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ActivatedRouteSnapshot, Route, Routes, UrlTree, convertToParamMap } from '@angular/router';
+import { Route, Routes, UrlTree, convertToParamMap } from '@angular/router';
 import { routes } from '../../app.routes';
-import { links,readBuildOrigin, readInAppNextPathFromRouteSnapshot } from './links';
+import { links,readBuildOrigin, getSafeSignInReturnTargetOrNull } from './links';
 
 function matches(config: readonly Route[], segments: readonly string[]): boolean {
   return config.some((route) => {
@@ -135,11 +135,29 @@ describe('links', () => {
     expect(readBuildOrigin(convertToParamMap({ eval: 'e2', evalId: 'e1' })).evaluation).toBe('e2');
   });
 
-  it('rejects next paths that point to another site', () => {
-    const next = (value: string) => readInAppNextPathFromRouteSnapshot({ queryParamMap: convertToParamMap({ next: value }) } as ActivatedRouteSnapshot);
-    expect(next('/projects?tab=1')).toBe('/projects?tab=1');
-    expect(next('//evil.example')).toBeNull();
-    expect(next('/\\evil.example')).toBeNull();
-    expect(next('https://evil.example')).toBeNull();
+  describe('getSafeSignInReturnTargetOrNull', () => {
+    const allowed = ['servers.gradient.ci'];
+
+    it('keeps in-app paths and addresses on listed hosts', () => {
+      expect(getSafeSignInReturnTargetOrNull('/projects?tab=1', [])).toBe('/projects?tab=1');
+      expect(getSafeSignInReturnTargetOrNull('https://servers.gradient.ci/connect?x=1', allowed)).toBe('https://servers.gradient.ci/connect?x=1');
+    });
+
+    it.each([
+      'https://servers.gradient.ci.evil.com/',
+      'https://user@servers.gradient.ci/',
+      'https://servers.gradient.ci:444/',
+      'http://servers.gradient.ci/',
+      '//servers.gradient.ci/x',
+      '/\\evil.example',
+      'javascript:alert(1)',
+      '',
+    ])('refuses %s', (next) => {
+      expect(getSafeSignInReturnTargetOrNull(next, allowed)).toBeNull();
+    });
+
+    it('refuses every absolute address without listed hosts', () => {
+      expect(getSafeSignInReturnTargetOrNull('https://servers.gradient.ci/', [])).toBeNull();
+    });
   });
 });

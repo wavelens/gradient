@@ -7,6 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
+| `allowedLoginNextHosts` | list of string | `[ ]` | `GRADIENT_ALLOWED_LOGIN_NEXT_HOSTS` | Hosts that the login page can use with the `next` query parameter to send the browser back after sign-in. Comma-separated list. Only https URLs on exactly these hostnames pass, with no port or credentials. Leave empty to allow only in-app paths. |
 | `baseDir` | path | `"/var/lib/gradient"` | `GRADIENT_BASE_DIR` | Directory holding Gradient's state, NAR files and caches. |
 | `cookieDomain` | null or string | `null` | `GRADIENT_COOKIE_DOMAIN` | Domain attribute of the login cookie. Set the field to a parent domain such as `gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the cookie on the issuing host. |
 | `domain` | string | - | - | Domain under which Gradient is reachable. |

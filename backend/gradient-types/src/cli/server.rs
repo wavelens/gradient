@@ -45,6 +45,9 @@ pub struct ServerArgs {
     /// `gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the
     /// cookie on the issuing host.
     pub cookie_domain: Option<String>,
+    /// Hosts that the login page can use with the `next` query parameter to send the browser back after sign-in. Comma-separated list. Only https URLs on exactly these hostnames pass, with no port or credentials. Leave empty to allow only in-app paths.
+    #[arg(value_delimiter = ',')]
+    pub allowed_login_next_hosts: Vec<String>,
     /// Whether to enable TLS.
     #[arg(default_value = "true")]
     pub use_tls: bool,

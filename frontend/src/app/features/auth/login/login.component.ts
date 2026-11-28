@@ -22,7 +22,7 @@ import {
   MessageBannerComponent,
   PasswordInputComponent,
 } from '@gradient/ui/ui';
-import { links, readInAppNextPathFromRouteSnapshot } from '@shared/routing';
+import { getSafeSignInReturnTargetOrNull, goToSignInReturnTarget, links } from '@shared/routing';
 import { injectRevealFirstInvalid } from '@shared/forms';
 import { plural } from '@shared/text';
 
@@ -68,7 +68,7 @@ export class LoginComponent {
   errorMessage = signal<string | null>(null);
   readonly signInReason = this.route.snapshot.queryParamMap.get('reason');
   readonly usernameFromRegistration = this.route.snapshot.queryParamMap.get('registered');
-  protected readonly nextPagePathAfterSignIn = readInAppNextPathFromRouteSnapshot(this.route.snapshot);
+  protected readonly returnTargetAfterSignIn = getSafeSignInReturnTargetOrNull(this.route.snapshot.queryParamMap.get('next'), this.config.allowedLoginNextHosts);
   loading = signal(false);
   showPassword = signal(false);
   get oidcEnabled() { return this.config.oidcEnabled; }
@@ -97,7 +97,9 @@ export class LoginComponent {
   }
 
   private navigateAfterLogin(): void {
-    this.router.navigateByUrl(this.nextPagePathAfterSignIn ?? links.dashboard());
+    const target = this.returnTargetAfterSignIn;
+    if (target) goToSignInReturnTarget(this.router, target);
+    else void this.router.navigateByUrl(links.dashboard());
   }
 
   onSubmit(): void {
@@ -136,7 +138,7 @@ export class LoginComponent {
   }
 
   private redirectTo(path: string): void {
-    if (this.nextPagePathAfterSignIn) sessionStorage.setItem('oidc_next', this.nextPagePathAfterSignIn);
+    if (this.returnTargetAfterSignIn) sessionStorage.setItem('oidc_next', this.returnTargetAfterSignIn);
     window.location.href = `${environment.apiUrl}/${path}`;
   }
 }
