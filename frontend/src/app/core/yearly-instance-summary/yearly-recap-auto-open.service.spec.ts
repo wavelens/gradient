@@ -23,7 +23,7 @@ const RECAP: YearlyRecapResponse = {
   statistics: {},
 };
 
-const USER: UserInfoResponse = { id: 'u1', username: 'alice', name: 'Alice', email: 'a@x', superuser: false, last_seen_version: '1.0.0', can_create_cache: true };
+const USER: UserInfoResponse = { id: 'u1', username: 'alice', name: 'Alice', email: 'a@x', email_verified: true, superuser: false, last_seen_version: '1.0.0', can_create_cache: true };
 
 function createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(
   recap: YearlyRecapResponse | null,

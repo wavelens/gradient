@@ -26349,6 +26349,7 @@ components:
       - username
       - name
       - email
+      - email_verified
       - superuser
       - can_create_cache
       properties:
@@ -26360,6 +26361,8 @@ components:
           type: string
         email:
           type: string
+        email_verified:
+          type: boolean
         superuser:
           type: boolean
         last_seen_version:

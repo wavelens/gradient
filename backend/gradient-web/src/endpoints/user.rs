@@ -149,6 +149,7 @@ fn build_user_info_response_from_user_row_and_cache_creation_permission(
         username: user.username.clone(),
         name: user.name.clone(),
         email: user.email.clone(),
+        email_verified: user.email_verified,
         superuser: user.superuser,
         last_seen_version: user.last_seen_version.clone(),
         can_create_cache,
@@ -1411,6 +1412,20 @@ mod tests {
     use super::{PinNames, api_key_info_from_api_key_row_and_pinned_names, is_version};
     use gradient_types::permissions::{CachePermission, cache_mask_from};
     use gradient_types::{CacheId, MApi};
+
+    #[test]
+    fn the_user_info_mirrors_the_email_verification_of_the_user_row() {
+        for verified in [true, false] {
+            let user = gradient_types::MUser {
+                email_verified: verified,
+                ..Default::default()
+            };
+            let info = super::build_user_info_response_from_user_row_and_cache_creation_permission(
+                &user, false,
+            );
+            assert_eq!(info.email_verified, verified);
+        }
+    }
 
     #[test]
     fn a_cache_pinned_key_lists_its_cache_and_cache_permissions() {

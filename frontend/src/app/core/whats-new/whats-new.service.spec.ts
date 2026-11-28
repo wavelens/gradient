@@ -36,7 +36,7 @@ function setup(lastSeen: string | null, put: Mock<() => Observable<string>> = vi
     ],
   });
   const service = TestBed.inject(WhatsNewService);
-  user.set({ id: 'u1', username: 'alice', name: 'Alice', email: 'a@x', superuser: false, last_seen_version: lastSeen, can_create_cache: true });
+  user.set({ id: 'u1', username: 'alice', name: 'Alice', email: 'a@x', email_verified: true, superuser: false, last_seen_version: lastSeen, can_create_cache: true });
   TestBed.tick();
   return { service, put, notify };
 }
