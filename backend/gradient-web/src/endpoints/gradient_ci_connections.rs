@@ -425,6 +425,8 @@ fn worker_websocket_url(compute_shop_base_url: &Url) -> Url {
     let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
     let _ = url.set_scheme(scheme);
     url.set_path("/proto");
+    url.set_query(None);
+    url.set_fragment(None);
     url
 }
 
@@ -436,7 +438,7 @@ mod tests {
 
     #[test]
     fn the_shop_address_becomes_a_secure_websocket_address() {
-        let shop = Url::parse("https://servers.gradient.ci").expect("url");
+        let shop = Url::parse("https://servers.gradient.ci/shop?a=1#top").expect("url");
         assert_eq!(
             worker_websocket_url(&shop).as_str(),
             "wss://servers.gradient.ci/proto"

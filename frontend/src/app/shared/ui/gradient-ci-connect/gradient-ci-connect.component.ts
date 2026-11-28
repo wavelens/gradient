@@ -62,7 +62,7 @@ export class GradientCiConnectComponent {
         this.scope(),
         this.label(),
         { team: this.team(), project: this.project() },
-        this.config.serveUrl,
+        new URL(this.config.serveUrl).origin,
       ),
       'gradient-ci-connect',
       'popup,width=520,height=760',
@@ -73,6 +73,11 @@ export class GradientCiConnectComponent {
     if (event.origin !== new URL(this.config.gradientCiUrl).origin) return;
     if (event.data?.type !== 'gradient-ci-connected') return;
     this.stopListening();
+    const workerId = event.data.worker_id;
+    if (this.scope() === 'project' && typeof workerId === 'string') {
+      this.waitFor(workerId);
+      return;
+    }
     this.changed.emit();
     if (this.scope() === 'team') this.notice.set(TEAM_CONNECTED);
     else this.close();

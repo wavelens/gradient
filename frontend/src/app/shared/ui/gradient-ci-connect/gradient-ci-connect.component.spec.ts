@@ -77,7 +77,24 @@ describe('GradientCiConnectComponent', () => {
     expect(changed).toHaveBeenCalledOnce();
   });
 
-  it('closes a project dialog when the shop reports the connection', () => {
+  it('polls the worker the shop reports for a project connection', () => {
+    const statusOf = vi.fn(() => of({ connected: false }));
+    vi.stubGlobal('open', vi.fn());
+    const { component } = setup('project', statusOf, undefined, false);
+    component.openShop();
+
+    shopSays('https://evil.example', { type: 'gradient-ci-connected', worker_id: 'g9' });
+    vi.advanceTimersByTime(3_000);
+    expect(statusOf).not.toHaveBeenCalled();
+
+    shopSays('https://servers.gradient.ci', { type: 'gradient-ci-connected', worker_id: 'g9' });
+    vi.advanceTimersByTime(3_000);
+
+    expect(component.waiting()).toBe(true);
+    expect(statusOf).toHaveBeenCalledWith('g9');
+  });
+
+  it('closes a project dialog when the shop message carries no worker id', () => {
     const { component } = openedShop('project');
     const changed = vi.fn();
     component.changed.subscribe(changed);
