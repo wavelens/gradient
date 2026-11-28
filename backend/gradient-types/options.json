@@ -74,6 +74,16 @@
   },
   {
     "group": "",
+    "field": "cookie_domain",
+    "flag": "cookie-domain",
+    "env": "GRADIENT_COOKIE_DOMAIN",
+    "type": "Option<String>",
+    "description": "Domain attribute of the login cookie. Set the field to a parent domain such as\n`gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the\ncookie on the issuing host.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "",
     "field": "use_tls",
     "flag": "use-tls",
     "env": "GRADIENT_USE_TLS",

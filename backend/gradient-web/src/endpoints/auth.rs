@@ -403,7 +403,12 @@ pub(crate) async fn post_basic_login(
         )
         .await;
 
-    let cookie = jwt_cookie(&token, body.remember_me, use_tls);
+    let cookie = jwt_cookie(
+        &token,
+        body.remember_me,
+        use_tls,
+        state.config.server.cookie_domain.as_deref(),
+    );
     let res = BaseResponse {
         error: false,
         message: token,
@@ -632,7 +637,12 @@ pub async fn get_oidc_callback(
     )
     .await?;
 
-    let session_cookie = jwt_cookie(&token, false, use_tls);
+    let session_cookie = jwt_cookie(
+        &token,
+        false,
+        use_tls,
+        state.config.server.cookie_domain.as_deref(),
+    );
     let clear_csrf = csrf_clear_cookie(OIDC_CSRF_COOKIE, use_tls);
 
     Response::builder()
@@ -680,7 +690,10 @@ pub async fn post_logout(
     audit: Audit,
     headers: HeaderMap,
 ) -> WebResult<Response> {
-    let clear_cookie = clear_jwt_token_cookie(state.config.server.use_tls);
+    let clear_cookie = clear_jwt_token_cookie(
+        state.config.server.use_tls,
+        state.config.server.cookie_domain.as_deref(),
+    );
 
     if let Some(claims) = session_claims(&state.jwt_secret, &headers) {
         let session_id = claims.jti;
@@ -1246,7 +1259,7 @@ mod tests {
 
     #[test]
     fn jwt_cookie_no_tls_no_remember() {
-        let cookie = jwt_cookie("mytoken", false, false);
+        let cookie = jwt_cookie("mytoken", false, false, None);
         assert!(cookie.contains("jwt_token=mytoken"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
@@ -1257,14 +1270,14 @@ mod tests {
 
     #[test]
     fn jwt_cookie_tls_adds_secure() {
-        let cookie = jwt_cookie("mytoken", false, true);
+        let cookie = jwt_cookie("mytoken", false, true, None);
         assert!(cookie.contains("; Secure"));
         assert!(!cookie.contains("Max-Age"));
     }
 
     #[test]
     fn jwt_cookie_remember_adds_max_age() {
-        let cookie = jwt_cookie("mytoken", true, false);
+        let cookie = jwt_cookie("mytoken", true, false, None);
         assert!(cookie.contains("Max-Age=2592000"));
         assert!(!cookie.contains("Secure"));
     }

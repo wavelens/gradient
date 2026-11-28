@@ -41,6 +41,10 @@ pub struct ServerArgs {
     /// next to the version in the footer. The NixOS module of the Gradient flake can set this value
     /// from the flake revision. Set this value to `null` to show the version only.
     pub source_commit_hash: Option<String>,
+    /// Domain attribute of the login cookie. Set the field to a parent domain such as
+    /// `gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the
+    /// cookie on the issuing host.
+    pub cookie_domain: Option<String>,
     /// Whether to enable TLS.
     #[arg(default_value = "true")]
     pub use_tls: bool,

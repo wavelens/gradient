@@ -273,6 +273,7 @@ pub async fn authorize(
         &decoded,
         &parts.headers,
         state.config.server.use_tls,
+        state.config.server.cookie_domain.as_deref(),
     )
     .await;
 
@@ -361,12 +362,13 @@ fn optional_auth_error_to_response_and_delete_session_cookie(
     error: WebError,
     headers: &HeaderMap,
     use_tls: bool,
+    cookie_domain: Option<&str>,
 ) -> Response<Body> {
     let from_cookie = bearer_token(headers).is_none();
     let mut response = error.into_response();
     if from_cookie
         && response.status() == axum::http::StatusCode::UNAUTHORIZED
-        && let Ok(cookie) = HeaderValue::from_str(&clear_jwt_token_cookie(use_tls))
+        && let Ok(cookie) = HeaderValue::from_str(&clear_jwt_token_cookie(use_tls, cookie_domain))
     {
         response.headers_mut().insert(SET_COOKIE, cookie);
     }
@@ -397,6 +399,7 @@ pub async fn authorize_optional(
                 error,
                 req.headers(),
                 state.config.server.use_tls,
+                state.config.server.cookie_domain.as_deref(),
             );
         }
     };
@@ -419,6 +422,7 @@ pub async fn authorize_optional(
                 &decoded,
                 &parts.headers,
                 state.config.server.use_tls,
+                state.config.server.cookie_domain.as_deref(),
             )
             .await;
             parts.extensions.insert(MaybeUser(Some(user)));

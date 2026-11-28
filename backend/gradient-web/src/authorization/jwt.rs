@@ -77,9 +77,17 @@ pub fn extract_bearer_or_cookie(headers: &HeaderMap) -> Option<&str> {
     bearer_token(headers).or_else(|| session_cookie_token(headers))
 }
 
-pub fn clear_jwt_token_cookie(use_tls: bool) -> String {
+fn domain_attribute(cookie_domain: Option<&str>) -> String {
+    cookie_domain
+        .filter(|domain| !domain.is_empty())
+        .map(|domain| format!("; Domain={domain}"))
+        .unwrap_or_default()
+}
+
+pub fn clear_jwt_token_cookie(use_tls: bool, cookie_domain: Option<&str>) -> String {
     let secure = if use_tls { "; Secure" } else { "" };
-    format!("jwt_token=; HttpOnly{secure}; SameSite=Strict; Path=/; Max-Age=0")
+    let domain = domain_attribute(cookie_domain);
+    format!("jwt_token=; HttpOnly{secure}{domain}; SameSite=Strict; Path=/; Max-Age=0")
 }
 
 pub(crate) fn sign_claims<T: Serialize>(
@@ -109,9 +117,15 @@ pub fn session_claims(jwt_secret: &SecretString, headers: &HeaderMap) -> Option<
     verify_claims(jwt_secret, extract_bearer_or_cookie(headers)?).ok()
 }
 
-pub fn jwt_cookie(token: &str, remember_me: bool, use_tls: bool) -> String {
+pub fn jwt_cookie(
+    token: &str,
+    remember_me: bool,
+    use_tls: bool,
+    cookie_domain: Option<&str>,
+) -> String {
     let secure = if use_tls { "; Secure" } else { "" };
-    let base = format!("jwt_token={token}; HttpOnly{secure}; SameSite=Strict; Path=/");
+    let domain = domain_attribute(cookie_domain);
+    let base = format!("jwt_token={token}; HttpOnly{secure}{domain}; SameSite=Strict; Path=/");
     if remember_me {
         let max_age = MSession::sign_in_session_valid_duration(true).num_seconds();
         format!("{base}; Max-Age={max_age}")
@@ -212,6 +226,7 @@ pub(super) async fn extend_session_and_return_set_cookie_if_due(
     decoded: &DecodedRequest,
     headers: &HeaderMap,
     use_tls: bool,
+    cookie_domain: Option<&str>,
 ) -> Option<HeaderValue> {
     let DecodedRequest::Session { session } = decoded else {
         return None;
@@ -226,7 +241,13 @@ pub(super) async fn extend_session_and_return_set_cookie_if_due(
         .inspect_err(|_| warn!(session = %session.id, "failed to extend session expiry"))
         .ok()?;
 
-    HeaderValue::from_str(&jwt_cookie(&token, session.remember_me, use_tls)).ok()
+    HeaderValue::from_str(&jwt_cookie(
+        &token,
+        session.remember_me,
+        use_tls,
+        cookie_domain,
+    ))
+    .ok()
 }
 
 pub async fn renew_session_expiry_and_sign_token(
@@ -435,6 +456,24 @@ mod tests {
                 .collect();
 
             assert_eq!(extract_bearer_or_cookie(&headers), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn cookies_carry_the_configured_domain() {
+        let set = jwt_cookie("t", false, true, Some("gradient.ci"));
+        assert!(set.contains("; Domain=gradient.ci"));
+        assert!(set.contains("SameSite=Strict"));
+        let cleared = clear_jwt_token_cookie(true, Some("gradient.ci"));
+        assert!(cleared.contains("Domain=gradient.ci"));
+        assert!(cleared.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn cookies_omit_the_domain_when_unset_or_empty() {
+        for domain in [None, Some("")] {
+            assert!(!jwt_cookie("t", false, true, domain).contains("Domain="));
+            assert!(!clear_jwt_token_cookie(true, domain).contains("Domain="));
         }
     }
 }

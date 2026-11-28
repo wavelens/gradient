@@ -196,7 +196,15 @@ pub async fn get_provider_callback(
         .header("Location", location)
         .header("Set-Cookie", csrf_clear_cookie(LOGIN_CSRF_COOKIE, use_tls));
     if let Some(token) = session_token {
-        response = response.header("Set-Cookie", jwt_cookie(&token, false, use_tls));
+        response = response.header(
+            "Set-Cookie",
+            jwt_cookie(
+                &token,
+                false,
+                use_tls,
+                state.config.server.cookie_domain.as_deref(),
+            ),
+        );
     }
     response
         .body(Body::empty())

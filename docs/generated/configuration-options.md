@@ -8,6 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `baseDir` | path | `"/var/lib/gradient"` | `GRADIENT_BASE_DIR` | Directory holding Gradient's state, NAR files and caches. |
+| `cookieDomain` | null or string | `null` | `GRADIENT_COOKIE_DOMAIN` | Domain attribute of the login cookie. Set the field to a parent domain such as `gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the cookie on the issuing host. |
 | `domain` | string | - | - | Domain under which Gradient is reachable. |
 | `enable` | bool | `false` | - | Whether to enable Gradient, a Nix-CI for Teams. |
 | `environmentVariables` | lazy attribute set of (null or bool or int or string or path) | `{ }` | - | Environment variables of the Gradient server. The [configuration reference](https://wavelens.github.io/gradient/reference/configuration) lists every variable and its default. Set a variable to `null` to unset it. Secrets belong into `secrets`. |
