@@ -312,6 +312,16 @@
     ]
   },
   {
+    "group": "gradient_ci",
+    "field": "compute_shop_base_url",
+    "flag": "gradient-ci-compute-shop-base-url",
+    "env": "GRADIENT_GRADIENT_CI_COMPUTE_SHOP_BASE_URL",
+    "type": "String",
+    "description": "The base URL of the compute shop. Workers are for sale at the shop and the connection dialog can open from there. Workers bought at the shop connect over a WebSocket address derived from this URL.",
+    "default": "https://servers.gradient.ci",
+    "values": []
+  },
+  {
     "group": "sentry",
     "field": "enable",
     "flag": "sentry-enable",

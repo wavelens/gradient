@@ -16,6 +16,7 @@ use gradient_types::ids::{TeamId, TeamWorkerId, UserId, WorkerRegistrationId};
 use gradient_types::{BaseResponse, MProject, MTeam, MTeamWorker, MUser};
 use sea_orm::DbErr;
 use serde::{Deserialize, Serialize};
+use url::Url;
 use uuid::Uuid;
 
 use crate::access::{Caller, ProjectAccess, TeamAccess, load_project, load_team};
@@ -164,7 +165,10 @@ pub async fn post_connection(
     let target = authorize_target(&state.db(), &user, &api_key, &body).await?;
     let token = ConnectionToken::parse(&body.token)
         .map_err(|e| GradientCiConnectionRefusal::InvalidConnectionToken(e.to_string()))?;
-    let url = gradient_types::consts::GRADIENT_CI_PROTO_URL.to_owned();
+    let url = worker_websocket_url(&compute_shop_url(
+        &state.config.gradient_ci.compute_shop_base_url,
+    )?)
+    .to_string();
     ensure_unclaimed(&state.web_db, &target, &token.worker_id).await?;
     let stored = StoredToken::new(&state.config.secrets.crypt_file, &token.secret).await?;
     match target {
@@ -411,11 +415,42 @@ fn team_worker_row(
     }
 }
 
+fn compute_shop_url(compute_shop_base_url: &str) -> WebResult<Url> {
+    Url::parse(compute_shop_base_url)
+        .map_err(|e| WebError::Internal(anyhow::anyhow!("invalid compute shop base url: {e}")))
+}
+
+fn worker_websocket_url(compute_shop_base_url: &Url) -> Url {
+    let mut url = compute_shop_base_url.clone();
+    let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
+    let _ = url.set_scheme(scheme);
+    url.set_path("/proto");
+    url
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ID: &str = "0199a0b1-c2d3-7e4f-8a6b-9c0d1e2f3a4b";
+
+    #[test]
+    fn the_shop_address_becomes_a_secure_websocket_address() {
+        let shop = Url::parse("https://servers.gradient.ci").expect("url");
+        assert_eq!(
+            worker_websocket_url(&shop).as_str(),
+            "wss://servers.gradient.ci/proto"
+        );
+    }
+
+    #[test]
+    fn a_plain_http_shop_gets_a_plain_websocket_address() {
+        let shop = Url::parse("http://127.0.0.1:3200").expect("url");
+        assert_eq!(
+            worker_websocket_url(&shop).as_str(),
+            "ws://127.0.0.1:3200/proto"
+        );
+    }
 
     #[test]
     fn a_pasted_token_survives_surrounding_whitespace() {

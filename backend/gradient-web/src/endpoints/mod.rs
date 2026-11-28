@@ -222,7 +222,7 @@ pub async fn get_config(
             ssh_enabled: state.config.ssh.enable,
             ssh_port: state.config.ssh.enable.then_some(state.config.ssh.port),
             gradient_ci_enabled: state.config.gradient_ci.enable,
-            gradient_ci_url: gradient_types::consts::GRADIENT_CI_URL.to_owned(),
+            gradient_ci_url: state.config.gradient_ci.compute_shop_base_url.clone(),
             serve_url: state.config.server.serve_url.clone(),
             logo_url: state.config.server.frontend_logo_url.clone(),
             exec_enabled: state.config.exec.enable,

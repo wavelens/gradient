@@ -17,11 +17,12 @@ function setup(
   scope: ConnectionScope,
   statusOf: StatusOf,
   connectGradientCi: () => Observable<{ worker_id: string }> = vi.fn(() => of({ worker_id: 'g1' })),
+  pasteToken = true,
 ) {
   TestBed.configureTestingModule({
     imports: [GradientCiConnectComponent],
     providers: [
-      { provide: ConfigService, useValue: { gradientCiUrl: 'https://servers.gradient.ci' } },
+      { provide: ConfigService, useValue: { gradientCiUrl: 'https://servers.gradient.ci', serveUrl: globalThis.location.origin } },
       { provide: WorkersService, useValue: { connectGradientCi } },
     ],
   });
@@ -33,14 +34,78 @@ function setup(
   fixture.componentRef.setInput('visible', true);
   fixture.detectChanges();
   const component = fixture.componentInstance;
-  component.token = 'gci1_0199a0b1-c2d3-7e4f-8a6b-9c0d1e2f3a4b_s3cret';
-  component.submit();
+  if (pasteToken) {
+    component.token = 'gci1_0199a0b1-c2d3-7e4f-8a6b-9c0d1e2f3a4b_s3cret';
+    component.submit();
+  }
   return { fixture, component, connectGradientCi };
 }
 
 describe('GradientCiConnectComponent', () => {
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function openedShop(scope: ConnectionScope) {
+    vi.stubGlobal('open', vi.fn());
+    const ctx = setup(scope, vi.fn(() => of(undefined)), undefined, false);
+    ctx.component.openShop();
+    return ctx;
+  }
+
+  function shopSays(origin: string, data: unknown) {
+    window.dispatchEvent(new MessageEvent('message', { origin, data }));
+  }
+
+  it('passes the server origin and the target to the shop', () => {
+    openedShop('team');
+    const url = new URL((window.open as ReturnType<typeof vi.fn>).mock.calls[0][0]);
+    expect(url.searchParams.get('server')).toBe(globalThis.location.origin);
+    expect(url.searchParams.get('team')).toBe('platform');
+  });
+
+  it('finishes a team connection when the shop reports the connection', () => {
+    const { component } = openedShop('team');
+    const changed = vi.fn();
+    component.changed.subscribe(changed);
+
+    shopSays('https://servers.gradient.ci', { type: 'gradient-ci-connected' });
+
+    expect(component.notice()).not.toBeNull();
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it('closes a project dialog when the shop reports the connection', () => {
+    const { component } = openedShop('project');
+    const changed = vi.fn();
+    component.changed.subscribe(changed);
+
+    shopSays('https://servers.gradient.ci', { type: 'gradient-ci-connected' });
+
+    expect(changed).toHaveBeenCalledOnce();
+    expect(component.visible()).toBe(false);
+  });
+
+  it('ignores the shop message from another origin or of another type', () => {
+    const { component } = openedShop('team');
+
+    shopSays('https://evil.example', { type: 'gradient-ci-connected' });
+    shopSays('https://servers.gradient.ci', { type: 'other' });
+
+    expect(component.notice()).toBeNull();
+    expect(component.visible()).toBe(true);
+  });
+
+  it('stops listening once the dialog is closed', () => {
+    const { component } = openedShop('team');
+    component.close();
+
+    shopSays('https://servers.gradient.ci', { type: 'gradient-ci-connected' });
+
+    expect(component.notice()).toBeNull();
+  });
 
   it('keeps polling through a failed status request and gives up after 30 s', () => {
     let calls = 0;

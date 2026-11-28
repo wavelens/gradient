@@ -25,10 +25,19 @@ export function listedWorkers(workers: ProjectWorkerEntry[], entry: GradientCiEn
   return workers.filter((w) => w !== entry.worker);
 }
 
-export function gradientCiConnectUrl(serviceUrl: string, scope: ConnectionScope, label: string): string {
+export function gradientCiConnectUrl(
+  serviceUrl: string,
+  scope: ConnectionScope,
+  label: string,
+  target: { team?: string; project?: string },
+  serverOrigin: string,
+): string {
   const url = new URL('/connect', serviceUrl);
   url.searchParams.set('scope', scope);
   url.searchParams.set('label', label);
+  url.searchParams.set('server', serverOrigin);
+  if (target.team) url.searchParams.set('team', target.team);
+  if (target.project) url.searchParams.set('project', target.project);
   return url.toString();
 }
 

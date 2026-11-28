@@ -13,8 +13,6 @@ use uuid::uuid;
 pub const PORT_RANGE: RangeInclusive<usize> = 1..=65535;
 pub const REPOSITORY_URL_FORMS: &str =
     "ssh://git@host/path, git@host:path, https://host/path or git://host/path";
-pub const GRADIENT_CI_URL: &str = "https://servers.gradient.ci";
-pub const GRADIENT_CI_PROTO_URL: &str = "wss://servers.gradient.ci/proto";
 
 pub const NAR_CHUNK_BYTES_RANGE: RangeInclusive<u64> = 4 * 1024..=4 * 1024 * 1024;
 

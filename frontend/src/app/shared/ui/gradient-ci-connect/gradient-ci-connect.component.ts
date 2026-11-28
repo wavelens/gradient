@@ -48,15 +48,42 @@ export class GradientCiConnectComponent {
   private poll: Subscription | null = null;
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => this.stopWaiting());
+    inject(DestroyRef).onDestroy(() => {
+      this.stopWaiting();
+      this.stopListening();
+    });
   }
 
   openShop(): void {
+    this.listenForShop();
     window.open(
-      gradientCiConnectUrl(this.config.gradientCiUrl, this.scope(), this.label()),
+      gradientCiConnectUrl(
+        this.config.gradientCiUrl,
+        this.scope(),
+        this.label(),
+        { team: this.team(), project: this.project() },
+        this.config.serveUrl,
+      ),
       'gradient-ci-connect',
       'popup,width=520,height=760',
     );
+  }
+
+  private onShopMessage = (event: MessageEvent): void => {
+    if (event.origin !== new URL(this.config.gradientCiUrl).origin) return;
+    if (event.data?.type !== 'gradient-ci-connected') return;
+    this.stopListening();
+    this.changed.emit();
+    if (this.scope() === 'team') this.notice.set(TEAM_CONNECTED);
+    else this.close();
+  };
+
+  private listenForShop(): void {
+    window.addEventListener('message', this.onShopMessage);
+  }
+
+  private stopListening(): void {
+    window.removeEventListener('message', this.onShopMessage);
   }
 
   submit(): void {
@@ -90,6 +117,7 @@ export class GradientCiConnectComponent {
 
   close(): void {
     this.stopWaiting();
+    this.stopListening();
     this.token = '';
     this.errorMessage.set(null);
     this.notice.set(null);

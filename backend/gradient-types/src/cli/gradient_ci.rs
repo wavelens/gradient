@@ -13,4 +13,7 @@ pub struct GradientCiArgs {
     /// Whether to enable the Gradient.CI Servers offer on the workers pages.
     #[arg(default_value = "true")]
     pub enable: bool,
+    /// The base URL of the compute shop. Workers are for sale at the shop and the connection dialog can open from there. Workers bought at the shop connect over a WebSocket address derived from this URL.
+    #[arg(default_value = "https://servers.gradient.ci")]
+    pub compute_shop_base_url: String,
 }

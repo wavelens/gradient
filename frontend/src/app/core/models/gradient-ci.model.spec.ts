@@ -57,10 +57,20 @@ describe('listedWorkers', () => {
 });
 
 describe('gradientCiConnectUrl', () => {
-  it('opens /connect with the scope and the label', () => {
-    expect(gradientCiConnectUrl('https://servers.gradient.ci', 'project', 'ci.example.com / acme')).toBe(
-      'https://servers.gradient.ci/connect?scope=project&label=ci.example.com+%2F+acme',
+  it('opens /connect with scope, label, server origin and project', () => {
+    expect(
+      gradientCiConnectUrl('https://servers.gradient.ci', 'project', 'ci.example.com / acme', { project: 'web' }, 'https://ci.example.com'),
+    ).toBe(
+      'https://servers.gradient.ci/connect?scope=project&label=ci.example.com+%2F+acme&server=https%3A%2F%2Fci.example.com&project=web',
     );
+  });
+
+  it('carries the team for a team connection', () => {
+    const url = new URL(
+      gradientCiConnectUrl('https://servers.gradient.ci', 'team', 'l', { team: 'platform' }, 'https://ci.example.com'),
+    );
+    expect(url.searchParams.get('team')).toBe('platform');
+    expect(url.searchParams.has('project')).toBe(false);
   });
 });
 

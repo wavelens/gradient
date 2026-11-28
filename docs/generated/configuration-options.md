@@ -132,6 +132,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
+| `gradientCi.computeShopBaseUrl` | string | `"https://servers.gradient.ci"` | `GRADIENT_GRADIENT_CI_COMPUTE_SHOP_BASE_URL` | The base URL of the compute shop. Workers are for sale at the shop and the connection dialog can open from there. Workers bought at the shop connect over a WebSocket address derived from this URL. |
 | `gradientCi.enable` | bool | `true` | `GRADIENT_GRADIENT_CI_ENABLE` | Whether to enable the Gradient.CI Servers offer on the workers pages. |
 
 ## `http`
