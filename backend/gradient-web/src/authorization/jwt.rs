@@ -84,10 +84,46 @@ fn domain_attribute(cookie_domain: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-pub fn clear_jwt_token_cookie(use_tls: bool, cookie_domain: Option<&str>) -> String {
+fn clear_jwt_token_cookie(use_tls: bool, cookie_domain: Option<&str>) -> String {
     let secure = if use_tls { "; Secure" } else { "" };
     let domain = domain_attribute(cookie_domain);
     format!("jwt_token=; HttpOnly{secure}{domain}; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+fn jwt_token_set_cookie_values_with_host_only_cookie_clear_if_domain_configured(
+    use_tls: bool,
+    cookie_domain: Option<&str>,
+    cookie: String,
+) -> Vec<String> {
+    if domain_attribute(cookie_domain).is_empty() {
+        vec![cookie]
+    } else {
+        vec![clear_jwt_token_cookie(use_tls, None), cookie]
+    }
+}
+
+pub fn set_cookie_headers_that_clear_jwt_token(
+    use_tls: bool,
+    cookie_domain: Option<&str>,
+) -> Vec<String> {
+    jwt_token_set_cookie_values_with_host_only_cookie_clear_if_domain_configured(
+        use_tls,
+        cookie_domain,
+        clear_jwt_token_cookie(use_tls, cookie_domain),
+    )
+}
+
+pub fn login_set_cookie_headers_clearing_old_host_only_cookie(
+    token: &str,
+    remember_me: bool,
+    use_tls: bool,
+    cookie_domain: Option<&str>,
+) -> Vec<String> {
+    jwt_token_set_cookie_values_with_host_only_cookie_clear_if_domain_configured(
+        use_tls,
+        cookie_domain,
+        jwt_cookie(token, remember_me, use_tls, cookie_domain),
+    )
 }
 
 pub(crate) fn sign_claims<T: Serialize>(
@@ -227,27 +263,31 @@ pub(super) async fn extend_session_and_return_set_cookie_if_due(
     headers: &HeaderMap,
     use_tls: bool,
     cookie_domain: Option<&str>,
-) -> Option<HeaderValue> {
+) -> Vec<HeaderValue> {
     let DecodedRequest::Session { session } = decoded else {
-        return None;
+        return Vec::new();
     };
     let now = gradient_types::now();
     if bearer_token(headers).is_some() || !session.has_passed_half_validity_at(now) {
-        return None;
+        return Vec::new();
     }
 
-    let (session, token) = renew_session_expiry_and_sign_token(db, jwt_secret, session.clone())
+    let Ok((session, token)) = renew_session_expiry_and_sign_token(db, jwt_secret, session.clone())
         .await
         .inspect_err(|_| warn!(session = %session.id, "failed to extend session expiry"))
-        .ok()?;
+    else {
+        return Vec::new();
+    };
 
-    HeaderValue::from_str(&jwt_cookie(
+    login_set_cookie_headers_clearing_old_host_only_cookie(
         &token,
         session.remember_me,
         use_tls,
         cookie_domain,
-    ))
-    .ok()
+    )
+    .iter()
+    .filter_map(|cookie| HeaderValue::from_str(cookie).ok())
+    .collect()
 }
 
 pub async fn renew_session_expiry_and_sign_token(
@@ -467,6 +507,45 @@ mod tests {
         let cleared = clear_jwt_token_cookie(true, Some("gradient.ci"));
         assert!(cleared.contains("Domain=gradient.ci"));
         assert!(cleared.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn login_set_cookie_headers_clear_host_only_cookie_then_set_domain_cookie() {
+        let with_domain = login_set_cookie_headers_clearing_old_host_only_cookie(
+            "t",
+            false,
+            true,
+            Some("gradient.ci"),
+        );
+        assert_eq!(
+            with_domain,
+            [
+                clear_jwt_token_cookie(true, None),
+                jwt_cookie("t", false, true, Some("gradient.ci")),
+            ]
+        );
+        assert_eq!(
+            login_set_cookie_headers_clearing_old_host_only_cookie("t", false, true, None),
+            [jwt_cookie("t", false, true, None)]
+        );
+    }
+
+    #[test]
+    fn clearing_login_cookie_emits_host_only_clear_and_domain_clear_only_when_cookie_domain_is_set()
+    {
+        assert_eq!(
+            set_cookie_headers_that_clear_jwt_token(true, Some("gradient.ci")),
+            [
+                clear_jwt_token_cookie(true, None),
+                clear_jwt_token_cookie(true, Some("gradient.ci")),
+            ]
+        );
+        for domain in [None, Some("")] {
+            assert_eq!(
+                set_cookie_headers_that_clear_jwt_token(true, domain),
+                [clear_jwt_token_cookie(true, None)]
+            );
+        }
     }
 
     #[test]

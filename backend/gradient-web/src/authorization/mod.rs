@@ -25,10 +25,11 @@ pub use self::identity_connect::{ConnectRefusal, can_disconnect, connect_identit
 pub(crate) use self::job_scope::reject_job_token_without_project_credentials_or_privileged_actions;
 pub use self::job_scope::{JobScopeRefusal, job_mask};
 pub use self::jwt::{
-    Cliams, DownloadClaims, clear_jwt_token_cookie, cookie_value,
+    Cliams, DownloadClaims, cookie_value,
     create_session_and_token_with_locked_authorization_recheck, decode_download_token, decode_jwt,
     encode_download_token, generate_api_key, hash_api_key, jwt_cookie,
-    renew_session_expiry_and_sign_token, session_claims,
+    login_set_cookie_headers_clearing_old_host_only_cookie, renew_session_expiry_and_sign_token,
+    session_claims, set_cookie_headers_that_clear_jwt_token,
 };
 pub(crate) use self::jwt::{bearer_token, sign_claims, verify_claims};
 pub use self::middleware::{

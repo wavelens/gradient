@@ -27,8 +27,8 @@ use super::api_key::{ApiKeyContext, DecodedRequest, MaybeApiKey};
 use super::cache_or_project_restricted_api_key_route_access::refuse_request_outside_api_key_scope;
 use super::job_scope::{JobScopeRefusal, job_scope_of_request};
 use super::jwt::{
-    bearer_token, clear_jwt_token_cookie, decode_jwt, extend_session_and_return_set_cookie_if_due,
-    extract_bearer_or_cookie, session_cookie_token,
+    bearer_token, decode_jwt, extend_session_and_return_set_cookie_if_due,
+    extract_bearer_or_cookie, session_cookie_token, set_cookie_headers_that_clear_jwt_token,
 };
 use crate::audit::{Audit, RequestInfo};
 use crate::client_ip::{ClientIp, read_tcp_peer_ip_from_extensions, resolve_client_ip};
@@ -288,7 +288,7 @@ pub async fn authorize(
     parts.extensions.insert(decoded.rate_limit_bucket());
     parts.extensions.insert(ClientIp(client_ip));
     let mut response = next.run(Request::from_parts(parts, body)).await;
-    if let Some(cookie) = renewed_session_cookie {
+    for cookie in renewed_session_cookie {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
     Ok(response)
@@ -366,11 +366,12 @@ fn optional_auth_error_to_response_and_delete_session_cookie(
 ) -> Response<Body> {
     let from_cookie = bearer_token(headers).is_none();
     let mut response = error.into_response();
-    if from_cookie
-        && response.status() == axum::http::StatusCode::UNAUTHORIZED
-        && let Ok(cookie) = HeaderValue::from_str(&clear_jwt_token_cookie(use_tls, cookie_domain))
-    {
-        response.headers_mut().insert(SET_COOKIE, cookie);
+    if from_cookie && response.status() == axum::http::StatusCode::UNAUTHORIZED {
+        for cookie in set_cookie_headers_that_clear_jwt_token(use_tls, cookie_domain) {
+            if let Ok(cookie) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().append(SET_COOKIE, cookie);
+            }
+        }
     }
     response
 }
@@ -405,7 +406,7 @@ pub async fn authorize_optional(
     };
 
     let (mut parts, body) = req.into_parts();
-    let mut renewed_session_cookie = None;
+    let mut renewed_session_cookie = Vec::new();
     match caller {
         Some((user, decoded)) => {
             if let Err(refusal) = job_scope_of_caller(&mut parts, &decoded, &state.web_db).await {
@@ -438,7 +439,7 @@ pub async fn authorize_optional(
 
     parts.extensions.insert(ClientIp(client_ip));
     let mut response = next.run(Request::from_parts(parts, body)).await;
-    if let Some(cookie) = renewed_session_cookie {
+    for cookie in renewed_session_cookie {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
     response

@@ -99,6 +99,34 @@ async fn invalid_jwt_token_cookie_on_optional_auth_route_returns_401_and_clears_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn logout_and_unauthorized_responses_clear_host_only_and_domain_cookies_when_cookie_domain_is_configured()
+ {
+    let server = TestState::new()
+        .config(|config| config.server.cookie_domain = Some("gradient.ci".into()))
+        .server();
+    let unauthorized = server
+        .get("/api/v1/projects/x")
+        .add_header("cookie", "jwt_token=not-a-real-jwt")
+        .await;
+    unauthorized.assert_status_unauthorized();
+    let logout = server.post("/api/v1/auth/logout").await;
+    logout.assert_status_ok();
+
+    for res in [unauthorized, logout] {
+        let clears: Vec<&str> = res
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|cookie| cookie.to_str().ok())
+            .filter(|cookie| cookie.starts_with("jwt_token=;"))
+            .collect();
+        assert_eq!(clears.len(), 2, "{clears:?}");
+        assert!(!clears[0].contains("Domain="), "{clears:?}");
+        assert!(clears[1].contains("; Domain=gradient.ci"), "{clears:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_session_lookup_answers_500_and_keeps_the_session_cookie() {
     for url in ["/api/v1/projects/x", "/api/v1/user/search"] {
         let db = mock_db()

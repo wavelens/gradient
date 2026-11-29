@@ -9,7 +9,8 @@ use crate::audit::Audit;
 use crate::authorization::{
     ConnectRefusal, PasswordLogin, ProviderCallback, ProviderPurpose, can_disconnect,
     connect_identity, cookie_value, create_session_and_token_with_locked_authorization_recheck,
-    jwt_cookie, provider_authorize, provider_callback, session_claims, sign_in_external,
+    login_set_cookie_headers_clearing_old_host_only_cookie, provider_authorize, provider_callback,
+    session_claims, sign_in_external,
 };
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
@@ -196,15 +197,14 @@ pub async fn get_provider_callback(
         .header("Location", location)
         .header("Set-Cookie", csrf_clear_cookie(LOGIN_CSRF_COOKIE, use_tls));
     if let Some(token) = session_token {
-        response = response.header(
-            "Set-Cookie",
-            jwt_cookie(
-                &token,
-                false,
-                use_tls,
-                state.config.server.cookie_domain.as_deref(),
-            ),
-        );
+        for cookie in login_set_cookie_headers_clearing_old_host_only_cookie(
+            &token,
+            false,
+            use_tls,
+            state.config.server.cookie_domain.as_deref(),
+        ) {
+            response = response.header("Set-Cookie", cookie);
+        }
     }
     response
         .body(Body::empty())

@@ -6,10 +6,10 @@
 
 use crate::audit::Audit;
 use crate::authorization::{
-    clear_jwt_token_cookie, cookie_value,
-    create_session_and_token_with_locked_authorization_recheck,
-    credential_insert_error_to_http_error, jwt_cookie, oidc_login_create, oidc_login_verify,
-    renew_session_expiry_and_sign_token, session_claims, update_last_login,
+    cookie_value, create_session_and_token_with_locked_authorization_recheck,
+    credential_insert_error_to_http_error, login_set_cookie_headers_clearing_old_host_only_cookie,
+    oidc_login_create, oidc_login_verify, renew_session_expiry_and_sign_token, session_claims,
+    set_cookie_headers_that_clear_jwt_token, update_last_login,
 };
 use crate::error::{ErrorCode, WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
@@ -403,7 +403,7 @@ pub(crate) async fn post_basic_login(
         )
         .await;
 
-    let cookie = jwt_cookie(
+    let cookies = login_set_cookie_headers_clearing_old_host_only_cookie(
         &token,
         body.remember_me,
         use_tls,
@@ -414,10 +414,12 @@ pub(crate) async fn post_basic_login(
         message: token,
     };
     let mut response = Json(res).into_response();
-    response.headers_mut().insert(
-        axum::http::header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).context("bad cookie")?,
-    );
+    for cookie in cookies {
+        response.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).context("bad cookie")?,
+        );
+    }
     Ok(response)
 }
 
@@ -637,7 +639,7 @@ pub async fn get_oidc_callback(
     )
     .await?;
 
-    let session_cookie = jwt_cookie(
+    let session_cookies = login_set_cookie_headers_clearing_old_host_only_cookie(
         &token,
         false,
         use_tls,
@@ -645,10 +647,13 @@ pub async fn get_oidc_callback(
     );
     let clear_csrf = csrf_clear_cookie(OIDC_CSRF_COOKIE, use_tls);
 
-    Response::builder()
+    session_cookies
+        .iter()
+        .fold(Response::builder(), |response, cookie| {
+            response.header("Set-Cookie", cookie)
+        })
         .status(StatusCode::FOUND)
         .header("Location", "/account/oidc-callback")
-        .header("Set-Cookie", &session_cookie)
         .header("Set-Cookie", &clear_csrf)
         .body(Body::empty())
         .context("build redirect response")
@@ -690,7 +695,7 @@ pub async fn post_logout(
     audit: Audit,
     headers: HeaderMap,
 ) -> WebResult<Response> {
-    let clear_cookie = clear_jwt_token_cookie(
+    let clear_cookies = set_cookie_headers_that_clear_jwt_token(
         state.config.server.use_tls,
         state.config.server.cookie_domain.as_deref(),
     );
@@ -720,10 +725,12 @@ pub async fn post_logout(
         message: "Logout Successfully".to_string(),
     };
     let mut response = Json(res).into_response();
-    response.headers_mut().insert(
-        axum::http::header::SET_COOKIE,
-        HeaderValue::from_str(&clear_cookie).context("bad cookie")?,
-    );
+    for cookie in clear_cookies {
+        response.headers_mut().append(
+            axum::http::header::SET_COOKIE,
+            HeaderValue::from_str(&cookie).context("bad cookie")?,
+        );
+    }
     response.headers_mut().append(
         axum::http::header::SET_COOKIE,
         HeaderValue::from_str(&csrf_clear_cookie(
@@ -1233,6 +1240,7 @@ pub async fn post_cli_device_deny(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authorization::jwt_cookie;
 
     #[tokio::test]
     async fn test_logout_with_revoked_session_token_writes_no_logout_audit_event_and_returns_200() {
