@@ -24,8 +24,9 @@ mod exec;
 
 use background::{
     AbandonedDispatchSweep, BuildHistoryRefit, EvalCompletionWatchdog, GraphConsistency,
-    GraphStuckReheal, InstanceMetrics, NeededOutputRequeue, StrandedBuildSweep,
-    TransientRetryRequeue, UnreclaimedJobSweep, WorkerLiveness, WorkerSample,
+    GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
+    NeededOutputRequeue, StrandedBuildSweep, TransientRetryRequeue, UnreclaimedJobSweep,
+    WorkerLiveness, WorkerSample,
 };
 use eval::EvalDispatch;
 use exec::ExecDispatch;
@@ -55,6 +56,8 @@ pub(crate) const WAITING_REFRESH_TIME_BUDGET: Duration = Duration::from_secs(30)
 const METRICS_BUDGET: Duration = Duration::from_secs(60);
 const CONSISTENCY_BUDGET: Duration = Duration::from_secs(600);
 const BUILD_HISTORY_REFIT_PERIOD: Duration = Duration::from_secs(300);
+const MISSING_RUNTIME_DEPS_RECHECK_QUEUE_EMPTY_PERIOD_WHILE_CONSISTENCY_SWEEP_DISABLED: Duration =
+    Duration::from_secs(300);
 const EVAL_WATCHDOG_TICK: Duration = Duration::from_secs(60);
 
 pub fn start_assign_loops(scheduler: Arc<Scheduler>) {
@@ -142,7 +145,12 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
     }
 
     match metrics.graph_consistency_interval_secs {
-        0 => info!("graph consistency check disabled (graph_consistency_interval_secs = 0)"),
+        0 => {
+            info!("graph consistency check disabled (graph_consistency_interval_secs = 0)");
+            children.push(ChildSpec::pass(MissingRuntimeDepsRecheckQueueDrainPass {
+                db: scheduler.db.worker_db.clone(),
+            }));
+        }
         secs => {
             let period = Duration::from_secs(secs);
             children.push(ChildSpec::pass(GraphConsistency {
