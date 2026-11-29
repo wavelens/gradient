@@ -22,7 +22,7 @@
     machine.succeed(f"{get}/de/ | grep -F 'Nix-CI für Teams'")
     machine.succeed(f"{get}/docs/ | grep -F 'https://gradient.ci/docs/'")
     machine.succeed(f"{get}/docs/mermaid.min.js > /dev/null")
-    machine.succeed(f"curl -fsSI -H 'Host: gradient.ci' http://localhost/ | grep -i \"content-security-policy: default-src 'self'\"")
+    machine.succeed("curl -fsSI -H 'Host: gradient.ci' http://localhost/ | grep -i \"content-security-policy: default-src 'self'\"")
     machine.succeed("test -s /var/log/nginx/gradient-website/access.log")
   '';
 }
