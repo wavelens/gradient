@@ -44,41 +44,45 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    services.nginx = {
-      enable = true;
-      recommendedGzipSettings = lib.mkDefault true;
-
-      virtualHosts.${cfg.domain} = {
-        inherit (cfg) enableACME;
-        forceSSL = cfg.enableACME;
-        root = cfg.package;
-        extraConfig = ''
-          access_log ${logDirectory}/access.log;
-          error_log ${logDirectory}/error.log;
-          error_page 404 /docs/404.html;
-          add_header Content-Security-Policy "${contentSecurityPolicy}" always;
-          add_header X-Content-Type-Options nosniff always;
-          add_header Referrer-Policy strict-origin-when-cross-origin always;
-        '';
-      };
-    };
-
     systemd.tmpfiles.rules = [
       "d ${logDirectory} 0750 ${config.services.nginx.user} ${config.services.nginx.group} -"
     ];
 
-    # Privacy terms on the website promise deletion of server logs after 14 days.
-    services.logrotate.enable = true;
-    services.logrotate.settings.gradient-website = {
-      files = [ "${logDirectory}/access.log" "${logDirectory}/error.log" ];
-      frequency = "daily";
-      rotate = 13;
-      su = "${config.services.nginx.user} ${config.services.nginx.group}";
-      compress = true;
-      delaycompress = true;
-      missingok = true;
-      notifempty = true;
-      postrotate = "[ ! -f /var/run/nginx/nginx.pid ] || kill -USR1 `cat /var/run/nginx/nginx.pid`";
+    services = {
+      nginx = {
+        enable = true;
+        recommendedGzipSettings = lib.mkDefault true;
+
+        virtualHosts.${cfg.domain} = {
+          inherit (cfg) enableACME;
+          forceSSL = cfg.enableACME;
+          root = cfg.package;
+          extraConfig = ''
+            access_log ${logDirectory}/access.log;
+            error_log ${logDirectory}/error.log;
+            error_page 404 /docs/404.html;
+            add_header Content-Security-Policy "${contentSecurityPolicy}" always;
+            add_header X-Content-Type-Options nosniff always;
+            add_header Referrer-Policy strict-origin-when-cross-origin always;
+          '';
+        };
+      };
+
+      # Privacy terms on the website promise deletion of server logs after 14 days.
+      logrotate = {
+        enable = true;
+        settings.gradient-website = {
+          files = [ "${logDirectory}/access.log" "${logDirectory}/error.log" ];
+          frequency = "daily";
+          rotate = 13;
+          su = "${config.services.nginx.user} ${config.services.nginx.group}";
+          compress = true;
+          delaycompress = true;
+          missingok = true;
+          notifempty = true;
+          postrotate = "[ ! -f /var/run/nginx/nginx.pid ] || kill -USR1 `cat /var/run/nginx/nginx.pid`";
+        };
+      };
     };
   };
 }
