@@ -264,11 +264,18 @@ pub(super) async fn extend_session_and_return_set_cookie_if_due(
     use_tls: bool,
     cookie_domain: Option<&str>,
 ) -> Vec<HeaderValue> {
-    let DecodedRequest::Session { session } = decoded else {
+    let DecodedRequest::Session {
+        session,
+        request_jwt_expiry_time,
+    } = decoded
+    else {
         return Vec::new();
     };
-    let now = gradient_types::now();
-    if bearer_token(headers).is_some() || !session.has_passed_half_validity_at(now) {
+    let due = session.presented_jwt_is_past_half_validity_and_fresh_cookie_would_expire_later(
+        *request_jwt_expiry_time,
+        gradient_types::now(),
+    );
+    if bearer_token(headers).is_some() || !due {
         return Vec::new();
     }
 
@@ -334,7 +341,16 @@ pub async fn decode_jwt(
         warn!(error = %e, "session last_used_at stamp failed");
     }
 
-    Ok(DecodedRequest::Session { session })
+    let request_jwt_expiry_time = i64::try_from(claims.exp)
+        .ok()
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .naive_utc();
+
+    Ok(DecodedRequest::Session {
+        session,
+        request_jwt_expiry_time,
+    })
 }
 
 async fn decode_api_key(

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use chrono::{NaiveDateTime, TimeDelta};
+use chrono::{NaiveDateTime, SubsecRound, TimeDelta};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -69,9 +69,13 @@ impl Model {
             && self.absolute_session_end_time() >= now
     }
 
-    pub fn has_passed_half_validity_at(&self, now: NaiveDateTime) -> bool {
-        self.expires_at < self.absolute_session_end_time()
-            && self.expires_at - now < Self::sign_in_session_valid_duration(self.remember_me) / 2
+    pub fn presented_jwt_is_past_half_validity_and_fresh_cookie_would_expire_later(
+        &self,
+        request_jwt_expiry_time: NaiveDateTime,
+        now: NaiveDateTime,
+    ) -> bool {
+        request_jwt_expiry_time - now < Self::sign_in_session_valid_duration(self.remember_me) / 2
+            && self.expiry_after_renewal_at(now).trunc_subsecs(0) > request_jwt_expiry_time
     }
 }
 
@@ -147,11 +151,44 @@ mod tests {
     }
 
     #[test]
-    fn session_whose_expiry_reached_absolute_end_is_not_due_for_renewal() {
+    fn browser_jwt_past_half_validity_is_due_for_renewal_when_earlier_set_cookie_was_dropped_and_session_row_extended()
+     {
+        let (mut session, now) = session_signed_in_ago(TimeDelta::days(20), false);
+        session.expires_at = now + TimeDelta::days(30);
+        let request_jwt_expiry_time = (now + TimeDelta::days(10)).trunc_subsecs(0);
+        assert!(
+            session.presented_jwt_is_past_half_validity_and_fresh_cookie_would_expire_later(
+                request_jwt_expiry_time,
+                now
+            )
+        );
+    }
+
+    #[test]
+    fn freshly_issued_browser_jwt_is_not_due_for_renewal() {
+        let (mut session, now) = session_signed_in_ago(TimeDelta::hours(1), false);
+        session.expires_at = now + TimeDelta::days(30);
+        let request_jwt_expiry_time = session.expires_at.trunc_subsecs(0);
+        assert!(
+            !session.presented_jwt_is_past_half_validity_and_fresh_cookie_would_expire_later(
+                request_jwt_expiry_time,
+                now
+            )
+        );
+    }
+
+    #[test]
+    fn browser_jwt_expiry_at_absolute_session_end_is_not_due_for_renewal() {
         let (mut session, now) =
             session_signed_in_ago(TimeDelta::days(90) - TimeDelta::hours(1), false);
         session.expires_at = session.absolute_session_end_time();
-        assert!(!session.has_passed_half_validity_at(now));
+        let request_jwt_expiry_time = session.expires_at.trunc_subsecs(0);
+        assert!(
+            !session.presented_jwt_is_past_half_validity_and_fresh_cookie_would_expire_later(
+                request_jwt_expiry_time,
+                now
+            )
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::permissions::{
     Permission, PermissionMask, mask_grants, superuser_permission_for_http_method,
 };
 use axum::http::Method;
+use chrono::NaiveDateTime;
 use gradient_db::exec_jobs::tokens::ResolvedJobToken;
 use gradient_types::ids::CacheId;
 use gradient_types::{
@@ -120,6 +121,7 @@ pub enum RateLimitBucketOwner {
 pub enum DecodedRequest {
     Session {
         session: MSession,
+        request_jwt_expiry_time: NaiveDateTime,
     },
     ApiKey {
         user_id: UserId,
@@ -136,7 +138,7 @@ pub enum DecodedRequest {
 impl DecodedRequest {
     pub fn user_id(&self) -> UserId {
         match self {
-            DecodedRequest::Session { session } => session.user_id,
+            DecodedRequest::Session { session, .. } => session.user_id,
             DecodedRequest::ApiKey { user_id, .. } | DecodedRequest::Job { user_id, .. } => {
                 *user_id
             }
@@ -176,7 +178,7 @@ impl DecodedRequest {
 
     pub fn rate_limit_bucket(&self) -> RateLimitBucketOwner {
         match self {
-            DecodedRequest::Session { session } => RateLimitBucketOwner::User(session.user_id),
+            DecodedRequest::Session { session, .. } => RateLimitBucketOwner::User(session.user_id),
             DecodedRequest::ApiKey { key, .. } => RateLimitBucketOwner::ApiKey(*key),
             DecodedRequest::Job { job, .. } => RateLimitBucketOwner::Job(job.job),
         }

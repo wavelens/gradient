@@ -277,7 +277,7 @@ pub async fn authorize(
     )
     .await;
 
-    if let DecodedRequest::Session { session } = &decoded {
+    if let DecodedRequest::Session { session, .. } = &decoded {
         parts.extensions.insert(session.clone());
     }
     let current_user =

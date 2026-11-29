@@ -12,7 +12,9 @@ use gradient_entity::session;
 use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::user;
-use gradient_test_support::web::{bearer, make_test_server, make_token};
+use gradient_test_support::web::{
+    bearer, make_test_server, make_token, make_token_for_session_with_expiry,
+};
 
 fn build_session_that_expires_after(id: SessionId, remaining: Duration) -> session::Model {
     let now = Utc::now().naive_utc();
@@ -41,6 +43,27 @@ async fn session_cookie_past_half_validity_gets_renewed_jwt_token() {
     let db = mock_db()
         .append_query_results([vec![stale.clone()]])
         .append_query_results([vec![stale]])
+        .append_query_results([vec![user()]])
+        .append_query_results([vec![extended]])
+        .into_connection();
+
+    let res = make_test_server(db)
+        .get("/api/v1/user")
+        .add_header(header::COOKIE, format!("jwt_token={}", make_token(id)))
+        .await;
+
+    res.assert_status_ok();
+    assert!(response_sets_jwt_token_cookie(&res));
+}
+
+#[tokio::test]
+async fn browser_cookie_past_half_jwt_validity_receives_renewed_jwt_token_cookie_when_session_row_was_already_extended_by_earlier_shop_request()
+ {
+    let id = SessionId::now_v7();
+    let extended = build_session_that_expires_after(id, Duration::hours(24));
+    let db = mock_db()
+        .append_query_results([vec![extended.clone()]])
+        .append_query_results([vec![extended.clone()]])
         .append_query_results([vec![user()]])
         .append_query_results([vec![extended]])
         .into_connection();
@@ -166,9 +189,10 @@ async fn recently_renewed_session_cookie_is_not_renewed_again() {
         .append_query_results([vec![extended]])
         .into_connection();
 
+    let fresh_token = make_token_for_session_with_expiry(id, Duration::hours(23));
     let res = make_test_server(db)
         .get("/api/v1/user")
-        .add_header(header::COOKIE, format!("jwt_token={}", make_token(id)))
+        .add_header(header::COOKIE, format!("jwt_token={fresh_token}"))
         .await;
 
     res.assert_status_ok();

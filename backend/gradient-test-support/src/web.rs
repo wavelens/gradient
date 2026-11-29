@@ -36,11 +36,19 @@ pub fn make_token(session_id: SessionId) -> String {
     token_for_user(user_id(), session_id)
 }
 
+pub fn make_token_for_session_with_expiry(session_id: SessionId, lifetime: Duration) -> String {
+    sign_test_session_jwt(user_id(), session_id, lifetime)
+}
+
 fn token_for_user(user: UserId, session_id: SessionId) -> String {
+    sign_test_session_jwt(user, session_id, Duration::hours(1))
+}
+
+fn sign_test_session_jwt(user: UserId, session_id: SessionId, lifetime: Duration) -> String {
     let now = Utc::now();
     let claims = Claims {
         iat: now.timestamp(),
-        exp: (now + Duration::hours(1)).timestamp(),
+        exp: (now + lifetime).timestamp(),
         id: user,
         jti: session_id,
     };
