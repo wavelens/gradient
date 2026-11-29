@@ -77,6 +77,7 @@
       evalbench-summarize = import ./nix/tests/bench/evalbench/check.nix { inherit pkgs; };
       evalbench-multinode-report = import ./nix/tests/bench/evalbench-multinode/check.nix { inherit pkgs; };
       reuse = import ./nix/tests/reuse.nix { inherit pkgs; inherit (pkgs) lib; };
+      website = import ./nix/tests/website.nix { inherit self pkgs; };
     };
 
     packages = rec {
@@ -218,6 +219,12 @@
           self.overlays.default
         ];
         services.gradient.sourceCommitHash = lib.mkDefault (self.rev or self.dirtyRev or null);
+      };
+      website = { config, lib, pkgs, ... }: {
+        imports = [ ./nix/modules/website.nix ];
+        services.gradient-website.package = lib.mkDefault (self.packages.${pkgs.stdenv.hostPlatform.system}.website.override {
+          inherit (config.services.gradient-website) domain;
+        });
       };
 
       default = gradient;
