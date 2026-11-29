@@ -59,6 +59,8 @@ flowchart LR
 
 Every other message flush the queue first. A write after a batch or a commit can see that batch or commit.
 
+`Gc`, `Demote`, `Requeue`, and the consistency check steps wait in the maintenance queue behind foreground messages. The writer can run one maintenance transaction per mailbox turn. Callers keep each `Gc` request small. Cache expiry and shard repair send at most 64 cached path hashes per request.
+
 `Graph::known_derivations` bypass the message path. The call read straight from the pool to find which `drv_hashes` hold a recorded subtree (`walked` and `unwalked_inputs = 0`). The next wave of a walk can then start before the writer record the previous batch. A recorded subtree only ever gain its record. A read that skip a queued write skip less, never wrongly.
 
 ## Batching
@@ -78,7 +80,8 @@ Every other message flush the queue first. A write after a batch or a commit can
 | `CALL_TIMEOUT` | 30 s | Wait for the graph writer to exist after a restart |
 | `GRAPH_TX_BUDGET` | 120 s | Per transaction. Past this budget, the transaction will roll back and the caller will receive `graph transaction exceeded 120s` as an error. Also set as the transaction's `statement_timeout`. The rollback must wait for the running statement, and only Postgres can end that statement |
 | `GRAPH_TX_ATTEMPTS` | 5 | Number of attempts for a transaction aborted with `SQLSTATE` `40P01`, `40001`, `25P02` or `55P03`. The writer can wait attempts × 250 ms before the next attempt |
-| `DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS` lock wait | 10 s | `lock_timeout` of every graph writer message except consistency check steps. Statements that wait longer on a row or table lock fail with `55P03`. The writer can retry the transaction. |
+| `DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS` lock wait | 10 s | The `lock_timeout` for all messages from the graph writer in this table that don't have their own limit. Statements that wait longer than this for a row lock or table lock fail with `55P03`. The writer can retry the transaction. |
+| `for_maintenance_unit` | 30 s, 2 s lock wait, 2 attempts | The `Gc`, `Demote`, and `Requeue` transactions each get a 30-second budget, a 2-second `lock_timeout`, and 2 attempts. Failed transactions send their errors to the caller. |
 | `for_consistency_check_step` lock wait | 2 s | `lock_timeout` for each consistency check step (one attempt only). Steps that go past this wait fail. The remaining steps wait until the next interval. Failures add to `pass_errors` for the `graph` loop and the `graph-consistency` loop |
 
 - Callers wait for replies with no deadline. The graph writer can still apply a message from a caller that gave up. A caller-side timeout would report a write that later lands as failed. A worker session stuck behind a backlog will block its reader as backpressure.

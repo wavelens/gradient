@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::BTreeSet;
-use std::future::poll_fn;
+use std::collections::{BTreeSet, HashMap};
+use std::future::{Future, poll_fn};
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,8 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::can_start::{SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK};
+use gradient_db::graph::consistency::{
+    BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
+};
 use gradient_db::{DbContext, MissingRow};
 use gradient_entity::StorePathError;
 use gradient_entity::build::BuildStatus;
@@ -37,10 +42,10 @@ use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, SOURCE, Z, Z_OUT, batch, chain, drv, nar,
     walked_a_above_a_stub, with_attr, with_output, with_references,
 };
-use crate::messages::{NarCommit, Transition};
+use crate::messages::{GcRequest, NarCommit, RequeueScope, Transition};
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
-    DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS,
+    DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
     GraphWriterTransactionLimits, postgres_sqlstate_from_error_chain,
 };
 
@@ -1471,5 +1476,65 @@ async fn failed_commit_of_finished_evaluation_sends_no_signature_sweep_wake() {
     );
     case.sql("DROP TRIGGER fail_commit_when_evaluation_is_finished ON evaluation")
         .await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn test_evaluation_batch_and_other_foreground_messages_queued_in_mailbox_after_maintenance_messages_get_replies_before_any_maintenance_reply()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let of_e1 = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let (requeued, requeue_reply) = tokio::sync::oneshot::channel();
+    let (collected, gc_reply) = tokio::sync::oneshot::channel();
+    let (checked, check_reply) = tokio::sync::oneshot::channel();
+    let (recorded, record_reply) = tokio::sync::oneshot::channel();
+    let (hit, hits_reply) = tokio::sync::oneshot::channel();
+
+    for msg in [
+        GraphMsg::Requeue(RequeueScope::TransientRetries, requeued.into()),
+        GraphMsg::Gc(
+            GcRequest::OrphanObjects {
+                object_storage_keys: Vec::new(),
+            },
+            collected.into(),
+        ),
+        GraphMsg::Transition(
+            Transition::RunConsistencyCheckStep {
+                step: BuildGraphConsistencyCheckStep::CountAlarms,
+                progress: ConsistencyCheckRepairScopeChunkProgress::default(),
+            },
+            checked.into(),
+        ),
+        GraphMsg::Record(of_e1, recorded.into()),
+        GraphMsg::UpstreamHits(HashMap::new(), hit.into()),
+    ] {
+        case.writer
+            .send_message(msg)
+            .expect("the graph writer takes the message");
+    }
+
+    let replies: FuturesUnordered<Pin<Box<dyn Future<Output = &str>>>> = FuturesUnordered::new();
+    replies.push(Box::pin(async {
+        requeue_reply.await.map(|_| "requeue").unwrap()
+    }));
+    replies.push(Box::pin(async { gc_reply.await.map(|_| "gc").unwrap() }));
+    replies.push(Box::pin(async {
+        check_reply.await.map(|_| "check").unwrap()
+    }));
+    replies.push(Box::pin(async {
+        record_reply.await.map(|_| "record").unwrap()
+    }));
+    replies.push(Box::pin(async {
+        hits_reply.await.map(|_| "hits").unwrap()
+    }));
+    let order: Vec<&str> = replies.collect().await;
+
+    assert!(
+        order[..2]
+            .iter()
+            .all(|label| ["record", "hits"].contains(label)),
+        "All foreground replies need to arrive before any maintenance reply. The actual order was {order:?}."
+    );
     case.finish().await;
 }

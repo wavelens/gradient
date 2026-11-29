@@ -11,7 +11,7 @@ use gradient_types::events::gc::{Pass, Swept};
 use gradient_types::*;
 use tracing::info;
 
-pub(crate) const MAX_CACHED_PATH_HASHES_PER_RETIRE_TRANSACTION: usize = 1_000;
+pub(crate) const MAX_CACHED_PATH_HASHES_PER_GC_REQUEST: usize = 64;
 
 fn keep_hours(ttl_hours: u64, grace_hours: i64) -> i64 {
     (ttl_hours as i64).max(grace_hours)
@@ -21,7 +21,7 @@ pub(crate) async fn evict_expired_cached_paths(db: &DbContext, graph: &Graph) ->
     evict_expired_cached_paths_with_max_hashes_per_retire_transaction(
         db,
         graph,
-        MAX_CACHED_PATH_HASHES_PER_RETIRE_TRANSACTION,
+        MAX_CACHED_PATH_HASHES_PER_GC_REQUEST,
     )
     .await
 }
@@ -223,7 +223,7 @@ mod tests {
         use sea_orm::EntityTrait;
 
         let hash = "dfdfdfdfdfdfdfdfdfdfdfdfdfdfdfdf";
-        let generated = 2 * MAX_CACHED_PATH_HASHES_PER_RETIRE_TRANSACTION;
+        let generated = 2 * MAX_CACHED_PATH_HASHES_PER_GC_REQUEST;
         let (unused_cache, used_cache) = (CacheId::now_v7(), CacheId::now_v7());
         let db = gradient_fixtures::shape::shape()
             .evaluation(EvaluationId::now_v7())
