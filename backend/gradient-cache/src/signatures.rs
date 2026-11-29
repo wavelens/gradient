@@ -29,6 +29,8 @@ use tracing::{debug, warn};
 
 const SIGN_SWEEP_BATCH: u64 = 1000;
 
+const MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR: u64 = 10_000;
+
 const SIGN_SWEEP_MAXIMUM_WAIT_BETWEEN_RUNS: Duration = Duration::from_secs(300);
 
 const DEPENDENCY_OUTPUT_PUBLISH_ROUND_DEADLINE: Duration = Duration::from_secs(150);
@@ -88,29 +90,48 @@ impl SignatureSweepPublishStartAndPendingWake {
 }
 
 gradient_db::sql_fn! {
-    /// A NAR committed without a resolvable owning job got no cache claim. The signing pass is only
-    /// filling existing rows and cannot repair that. Such a path would 404 from the narinfo
-    /// endpoint forever. The anti-join is keeping a healthy instance at one indexed probe.
+    /// A NAR that was committed without a resolvable owning job got no cache claim. The signing pass
+    /// can only fill existing rows and cannot repair those paths, so they always return 404 from
+    /// the narinfo endpoint. Each run can check a limited range of cached_path rows in id order.
+    /// The next run can continue after that range. A path that no cache can claim cannot hide a
+    /// claimable path after that path.
     REPAIR_ORPHAN_CLAIMS = || format!(
         r#"
-INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at)
-SELECT uuidv7(), claimable.cached_path, claimable.cache, 0, (now() AT TIME ZONE 'UTC')
-FROM ({claimable}) claimable
-ON CONFLICT DO NOTHING
+WITH cached_path_rows_examined_this_repair_run AS MATERIALIZED (
+    SELECT cp.id, cp.hash FROM cached_path cp WHERE cp.id > $1 ORDER BY cp.id LIMIT $2
+),
+orphan AS MATERIALIZED (
+    SELECT examined.id, examined.hash
+    FROM cached_path_rows_examined_this_repair_run examined
+    WHERE NOT EXISTS (SELECT 1 FROM cached_path_signature s WHERE s.cached_path = examined.id)
+    ORDER BY examined.id LIMIT $3
+),
+inserted AS (
+    INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at)
+    SELECT uuidv7(), claimable.cached_path, claimable.cache, 0, (now() AT TIME ZONE 'UTC')
+    FROM ({claimable}) claimable
+    ON CONFLICT DO NOTHING
+    RETURNING 1
+)
+SELECT CASE
+           WHEN (SELECT count(*) FROM orphan) = $3
+               THEN (SELECT id FROM orphan ORDER BY id DESC LIMIT 1)
+           WHEN (SELECT count(*) FROM cached_path_rows_examined_this_repair_run) = $2
+               THEN (SELECT id FROM cached_path_rows_examined_this_repair_run
+                     ORDER BY id DESC LIMIT 1)
+       END AS next_repair_continue_after_cached_path_id,
+       (SELECT count(*) FROM inserted) AS inserted_cached_path_signature_row_count
 "#,
         claimable = build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds(
             "SELECT DISTINCT orphan.hash, t.project \
-             FROM (SELECT cp.hash FROM cached_path cp \
-                   WHERE NOT EXISTS ( \
-                       SELECT 1 FROM cached_path_signature s WHERE s.cached_path = cp.id) \
-                   LIMIT $1) orphan \
+             FROM orphan \
              JOIN derivation_output dout ON dout.hash = orphan.hash \
              JOIN build_job bj           ON bj.derivation = dout.derivation \
              JOIN evaluation e           ON e.id = bj.evaluation \
              JOIN task t                 ON t.id = e.task"
         ),
     ),
-        params = [Int(1000)],
+        params = [CachedPathId, Int(10_000), Int(1000)],
         tier = Sweep;
 
     /// Use OFFSET 0 to keep the check for outputs that get no signature inside a subquery. Such subqueries run once per candidate row, so batch cost is proportional to batch size.
@@ -132,6 +153,29 @@ ON CONFLICT DO NOTHING
         tier = Sweep;
 }
 
+async fn insert_missing_cached_path_signatures_after_id<C: ConnectionTrait>(
+    db: &C,
+    continue_after: Option<CachedPathId>,
+    max_cached_path_rows_examined: u64,
+    max_orphans_claimed: u64,
+) -> Result<(Option<CachedPathId>, u64), sea_orm::DbErr> {
+    let row = db
+        .query_one_raw(REPAIR_ORPHAN_CLAIMS.bind([
+            sea_orm::Value::from(
+                continue_after.map_or(uuid::Uuid::nil(), CachedPathId::into_inner),
+            ),
+            sea_orm::Value::BigInt(Some(max_cached_path_rows_examined as i64)),
+            sea_orm::Value::BigInt(Some(max_orphans_claimed as i64)),
+        ]))
+        .await?
+        .ok_or_else(|| sea_orm::DbErr::RecordNotFound("orphan claim repair result".into()))?;
+    let next_continue_after: Option<uuid::Uuid> =
+        row.try_get("", "next_repair_continue_after_cached_path_id")?;
+    let inserted: i64 = row.try_get("", "inserted_cached_path_signature_row_count")?;
+
+    Ok((next_continue_after.map(CachedPathId::new), inserted as u64))
+}
+
 pub(crate) struct SignSweep {
     pub(crate) db: WorkerDb,
     pub(crate) graph: Arc<Graph>,
@@ -140,6 +184,7 @@ pub(crate) struct SignSweep {
     pub(crate) period: Duration,
     pub(crate) wake: Arc<Notify>,
     pub(crate) last_signing_pass_handled_parent_build_derivation_id: Mutex<Option<DerivationId>>,
+    pub(crate) last_orphan_claim_repair_examined_cached_path_id: Mutex<Option<CachedPathId>>,
     pub(crate) last_signing_started_at: Mutex<Option<Instant>>,
     pub(crate) last_complete_sweep_finished_at: Mutex<Option<Instant>>,
     pub(crate) last_full_parent_builds_publish_round_start: Mutex<Option<Instant>>,
@@ -260,15 +305,18 @@ impl SignSweep {
     }
 
     async fn repair_orphan_claims(&self) -> anyhow::Result<()> {
-        let res = self
-            .db
-            .execute_raw(
-                REPAIR_ORPHAN_CLAIMS.bind([sea_orm::Value::BigInt(Some(SIGN_SWEEP_BATCH as i64))]),
-            )
-            .await?;
-        if res.rows_affected() > 0 {
+        let continue_after = *self.last_orphan_claim_repair_examined_cached_path_id.lock();
+        let (next_continue_after, inserted) = insert_missing_cached_path_signatures_after_id(
+            &self.db,
+            continue_after,
+            MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR,
+            SIGN_SWEEP_BATCH,
+        )
+        .await?;
+        *self.last_orphan_claim_repair_examined_cached_path_id.lock() = next_continue_after;
+        if inserted > 0 {
             tracing::info!(
-                count = res.rows_affected(),
+                count = inserted,
                 "sign sweep: re-created cache claims for paths that had none"
             );
         }
@@ -810,6 +858,7 @@ mod sign_sweep_pending_signature_query_tests {
             period,
             wake: Arc::new(tokio::sync::Notify::new()),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
+            last_orphan_claim_repair_examined_cached_path_id: Default::default(),
             last_signing_started_at: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
@@ -1500,12 +1549,12 @@ mod sign_sweep_pending_signature_query_tests {
 
 #[cfg(test)]
 mod orphan_claim_tests {
-    use super::REPAIR_ORPHAN_CLAIMS;
-    use gradient_entity::cached_path_signature;
+    use super::insert_missing_cached_path_signatures_after_id;
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::ids::{CacheId, EvaluationId};
+    use gradient_entity::{cached_path, cached_path_signature};
     use gradient_fixtures::shape::shape;
-    use sea_orm::{ConnectionTrait, EntityTrait, Value};
+    use sea_orm::EntityTrait;
 
     const FIRST_DERIVATION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
     const SECOND_DERIVATION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv";
@@ -1533,12 +1582,11 @@ mod orphan_claim_tests {
             .into_database()
             .await;
         let connection = db.connection();
-        let repair = async |limit: i64| {
-            connection
-                .execute_raw(REPAIR_ORPHAN_CLAIMS.bind([Value::BigInt(Some(limit))]))
+        let repair = async |limit: u64| {
+            insert_missing_cached_path_signatures_after_id(&connection, None, 10, limit)
                 .await
                 .expect("the repair runs")
-                .rows_affected()
+                .1
         };
         db.execute("DELETE FROM cached_path_signature").await;
 
@@ -1560,6 +1608,83 @@ mod orphan_claim_tests {
         .await;
         assert_eq!(repair(10).await, 0);
         assert_eq!(claims().await, 0);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn repair_run_on_one_cached_path_row_returns_its_id_then_next_run_claims_second_path() {
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(FIRST_DERIVATION)
+            .walked()
+            .probed()
+            .entry_point("a")
+            .job()
+            .output("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")
+            .cached_output(FIRST_DERIVATION)
+            .derivation(SECOND_DERIVATION)
+            .walked()
+            .probed()
+            .job()
+            .output("b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0")
+            .cached_output(SECOND_DERIVATION)
+            .into_cache(CacheId::now_v7())
+            .into_database()
+            .await;
+        let connection = db.connection();
+        db.execute(
+            "DELETE FROM cached_path_signature; UPDATE project_cache SET sign_outputs = false",
+        )
+        .await;
+        let cached_path_ids_in_scan_order = {
+            let mut ids: Vec<_> = cached_path::Entity::find()
+                .all(&connection)
+                .await
+                .expect("cached paths read")
+                .into_iter()
+                .map(|path| path.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let (after_first_row, unclaimable) =
+            insert_missing_cached_path_signatures_after_id(&connection, None, 1, 10)
+                .await
+                .expect("the repair runs");
+        assert_eq!(
+            (after_first_row, unclaimable),
+            (Some(cached_path_ids_in_scan_order[0]), 0)
+        );
+
+        db.execute("UPDATE project_cache SET sign_outputs = true")
+            .await;
+        let (after_second_row, claimed) =
+            insert_missing_cached_path_signatures_after_id(&connection, after_first_row, 1, 10)
+                .await
+                .expect("the repair runs");
+        let claimed_cached_paths: Vec<_> = cached_path_signature::Entity::find()
+            .all(&connection)
+            .await
+            .expect("claims read")
+            .into_iter()
+            .map(|claim| claim.cached_path)
+            .collect();
+        assert_eq!(
+            (after_second_row, claimed, claimed_cached_paths),
+            (
+                Some(cached_path_ids_in_scan_order[1]),
+                1,
+                vec![cached_path_ids_in_scan_order[1]]
+            )
+        );
+
+        let (after_last_row, _) =
+            insert_missing_cached_path_signatures_after_id(&connection, after_second_row, 1, 10)
+                .await
+                .expect("the repair runs");
+        assert_eq!(after_last_row, None);
         db.finish().await;
     }
 }
