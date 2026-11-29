@@ -14292,6 +14292,7 @@ paths:
         This request requires re-authentication. Users with password authentication enter their current
         password in `password`. Users without a password enter
         their username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.
+        Calls to this endpoint return `409` when users are still the creator of a project, cache, task, action, connection to a Git host, or Webhook. The names of that user's projects and caches appear in `message`.
       operationId: deleteUser
       requestBody:
         content:

@@ -39,7 +39,7 @@ use gradient_types::consts::*;
 use gradient_types::input::{validate_email, validate_username};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::IntoActiveModel;
+use sea_orm::{DatabaseConnection, DbErr, IntoActiveModel, SqlErr};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -99,6 +99,38 @@ enum UserRefusal {
     ModifyOidcUserProfile,
     #[error("Invalid version '{version}'.")]
     InvalidVersion { version: String },
+    #[error("{}", build_account_deletion_refused_message(.projects, .caches))]
+    AccountDeletionRefusedUserStillCreatesProjectsAndCaches {
+        projects: Vec<String>,
+        caches: Vec<String>,
+    },
+}
+
+fn build_account_deletion_refused_message(projects: &[String], caches: &[String]) -> String {
+    let mut message =
+        String::from("Account deletion can't proceed until all created content is gone.");
+    if !projects.is_empty() {
+        message.push_str(&format!(
+            " The projects that were created in the account are {}.",
+            format_names_for_error_message(projects)
+        ));
+    }
+    if !caches.is_empty() {
+        message.push_str(&format!(
+            " {} are the caches that the account created.",
+            format_names_for_error_message(caches)
+        ));
+    }
+    message.push_str(" Tasks, actions, Git host connections and webhooks from other projects or teams also prevent account deletion. Delete these items first. Retry account deletion after that.");
+    message
+}
+
+fn format_names_for_error_message(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Refusal for UserRefusal {
@@ -121,6 +153,9 @@ impl Refusal for UserRefusal {
             | Self::ApiKeyExpiryShorterThanOneDay
             | Self::ApiKeySecretRegenerationForRevokedOrExpiredKey
             | Self::InvalidVersion { .. } => RefusalStatus::BadRequest,
+            Self::AccountDeletionRefusedUserStillCreatesProjectsAndCaches { .. } => {
+                RefusalStatus::Conflict
+            }
         }
     }
 
@@ -362,7 +397,7 @@ pub async fn put_seen_version(
     operation_id = "deleteUser",
     tag = "user",
     summary = "Delete current user",
-    description = "Completely delete the authenticated user and all related data.\nThis request requires re-authentication. Users with password authentication enter their current\npassword in `password`. Users without a password enter\ntheir username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.",
+    description = "Completely delete the authenticated user and all related data.\nThis request requires re-authentication. Users with password authentication enter their current\npassword in `password`. Users without a password enter\ntheir username as-is in `confirm_username`. Managed users (created in the NixOS configuration) answer `403`.\nCalls to this endpoint return `409` when users are still the creator of a project, cache, task, action, connection to a Git host, or Webhook. The names of that user's projects and caches appear in `message`.",
     request_body = DeleteUserRequest,
     responses((status = OK, description = "User deleted", body = String, content_type = "application/json"), WebError)
 )]
@@ -415,7 +450,15 @@ pub(crate) async fn delete(
         }
     }
 
-    gradient_db::rows::delete::<EUser, _>(&state.web_db, user).await?;
+    let user_id = user.id;
+    if let Err(err) = gradient_db::rows::delete::<EUser, _>(&state.web_db, user).await {
+        return Err(refuse_account_deletion_listing_created_projects_and_caches(
+            state.web_db.inner(),
+            user_id,
+            err,
+        )
+        .await);
+    }
 
     audit
         .write(Action::UserDelete, EventOwner::default(), None)
@@ -427,6 +470,30 @@ pub(crate) async fn delete(
     };
 
     Ok(Json(res))
+}
+
+async fn refuse_account_deletion_listing_created_projects_and_caches(
+    db: &DatabaseConnection,
+    user_id: UserId,
+    err: DbErr,
+) -> WebError {
+    if !matches!(
+        err.sql_err(),
+        Some(SqlErr::ForeignKeyConstraintViolation(_))
+    ) {
+        return err.into();
+    }
+    match gradient_db::users::list_project_and_cache_names_created_by_user(db, user_id.into()).await
+    {
+        Ok((projects, caches)) => {
+            UserRefusal::AccountDeletionRefusedUserStillCreatesProjectsAndCaches {
+                projects,
+                caches,
+            }
+            .into()
+        }
+        Err(err) => err.into(),
+    }
 }
 
 fn fmt_dt(dt: chrono::NaiveDateTime) -> String {
@@ -1508,6 +1575,17 @@ mod tests {
         assert_eq!(info.project, None);
         assert!(info.permissions.is_empty());
         assert_eq!(info.cache_permissions, ["viewCache", "writeStore"]);
+    }
+
+    #[test]
+    fn the_refused_deletion_message_skips_the_kinds_the_user_did_not_create() {
+        let message = super::build_account_deletion_refused_message(&["pa".into()], &[]);
+        assert!(message.contains("`pa`"), "{message}");
+        assert!(!message.contains("caches"), "{message}");
+        assert!(!message.contains("none"), "{message}");
+        let message = super::build_account_deletion_refused_message(&[], &["ca".into()]);
+        assert!(message.contains("`ca`"), "{message}");
+        assert!(!message.contains("projects that"), "{message}");
     }
 
     #[test]

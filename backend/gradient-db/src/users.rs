@@ -15,6 +15,7 @@ use sea_orm::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use uuid::Uuid;
 
 pub async fn by_username<C: ConnectionTrait>(
     db: &C,
@@ -438,6 +439,29 @@ pub async fn update<C: ConnectionTrait>(db: &C, user: AUser) -> Result<MUser, Db
 pub async fn delete_by_id<C: ConnectionTrait>(db: &C, id: UserId) -> Result<(), DbErr> {
     EUser::delete_by_id(id).exec(db).await?;
     Ok(())
+}
+
+pub async fn list_project_and_cache_names_created_by_user(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+) -> Result<(Vec<String>, Vec<String>), DbErr> {
+    let projects = EProject::find()
+        .select_only()
+        .column(CProject::Name)
+        .filter(CProject::CreatedBy.eq(user_id))
+        .order_by_asc(CProject::Name)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let caches = ECache::find()
+        .select_only()
+        .column(CCache::Name)
+        .filter(CCache::CreatedBy.eq(user_id))
+        .order_by_asc(CCache::Name)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok((projects, caches))
 }
 
 #[cfg(test)]
