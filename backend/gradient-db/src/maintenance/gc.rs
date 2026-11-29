@@ -12,15 +12,26 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::DbContext;
+use crate::graph::walks::{
+    build_gc_root_reachability_cte_bodies, derivation_is_garbage_collection_root_predicate,
+};
 use gradient_types::*;
 
+// Both scans start at their own candidates, not at every root. The scans follow each non-root candidate upward and stop at a root. They then walk down inside that upward set, starting at the derivations directly under the root. The proof that these steps find exactly the candidates that roots can reach is in docs/src/contributors/scheduler/cache-closure.md.
 fn gc_orphan_candidates_sql() -> String {
     format!(
-        "{reachable}
-         SELECT d.id FROM derivation d
-         WHERE d.created_at < $1
-           AND NOT EXISTS (SELECT 1 FROM reachable rc WHERE rc.derivation = d.id)",
-        reachable = crate::graph::walks::reachable_derivations_cte(),
+        "WITH RECURSIVE derivations_created_before_cutoff_without_root_reference AS MATERIALIZED (
+             SELECT d.id AS derivation FROM derivation d
+             WHERE d.created_at < $1 AND NOT {root}),
+         {reachability}
+         SELECT o.derivation AS id FROM derivations_created_before_cutoff_without_root_reference o
+         WHERE NOT EXISTS (SELECT 1 FROM reachable_non_root_derivations r
+                           WHERE r.derivation = o.derivation)",
+        root = derivation_is_garbage_collection_root_predicate("d.id"),
+        reachability = build_gc_root_reachability_cte_bodies(
+            "reachable_non_root_derivations",
+            "SELECT derivation FROM derivations_created_before_cutoff_without_root_reference"
+        ),
     )
 }
 
@@ -33,17 +44,39 @@ crate::sql_fn! {
 
 fn scan_deletable_path_hashes_sql() -> String {
     format!(
-        "{live}
-         SELECT cp.hash FROM cached_path cp
-         WHERE NOT EXISTS (SELECT 1 FROM live l WHERE l.hash = cp.hash)
-           AND (EXISTS (SELECT 1 FROM cached_path_signature s
-                        WHERE s.cached_path = cp.id
-                          AND s.pinned_at IS NULL
-                          AND coalesce(s.last_fetched_at, s.created_at) < $1)
-                OR (cp.created_at < $1
-                    AND NOT EXISTS (SELECT 1 FROM cached_path_signature s
-                                    WHERE s.cached_path = cp.id)))",
-        live = crate::graph::walks::live_cached_paths_cte(),
+        "WITH RECURSIVE
+         cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source
+         AS MATERIALIZED (
+             SELECT cp.hash FROM cached_path cp
+             WHERE (EXISTS (SELECT 1 FROM cached_path_signature s
+                            WHERE s.cached_path = cp.id
+                              AND s.pinned_at IS NULL
+                              AND coalesce(s.last_fetched_at, s.created_at) < $1)
+                    OR (cp.created_at < $1
+                        AND NOT EXISTS (SELECT 1 FROM cached_path_signature s
+                                        WHERE s.cached_path = cp.id)))
+               AND NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = cp.hash)
+               AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = cp.hash)),
+         non_root_derivations_producing_cached_path_hash AS MATERIALIZED (
+             SELECT DISTINCT o.derivation FROM derivation_output o
+             WHERE o.hash IN (
+                 SELECT hash
+                 FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source)
+               AND NOT {output_root}),
+         {reachability}
+         SELECT c.hash
+         FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
+         WHERE NOT EXISTS (
+             SELECT 1 FROM derivation_output o
+             WHERE o.hash = c.hash
+               AND ({output_root}
+                    OR EXISTS (SELECT 1 FROM reachable_non_root_derivations r
+                               WHERE r.derivation = o.derivation)))",
+        output_root = derivation_is_garbage_collection_root_predicate("o.derivation"),
+        reachability = build_gc_root_reachability_cte_bodies(
+            "reachable_non_root_derivations",
+            "SELECT derivation FROM non_root_derivations_producing_cached_path_hash"
+        ),
     )
 }
 
@@ -52,7 +85,7 @@ crate::sql_fn! {
         params = [Now],
         tier = Sweep,
         budget = crate::sql::Budget::sweep().buffers(1_500_000)
-            .because("the collector walks every live path before it can name a dead one"),
+            .because("read all cached paths and their cache claims before a scan can name a dead path"),
         flags = [Walk];
 }
 
@@ -488,5 +521,453 @@ mod tests {
             .expect("the evaluations read");
         assert_eq!(ids(before_older), vec![oldest]);
         db.finish().await;
+    }
+
+    use CachedStorePathClaimState::*;
+    use gradient_entity::derivation_dependency::EdgeKind;
+    use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::test_date;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    use std::collections::HashSet;
+
+    crate::sql! {
+        LEGACY_ORPHAN_DERIVATION_SCAN_SQL = "WITH RECURSIVE reachable(derivation) AS ( \
+                 SELECT derivation FROM entry_point UNION SELECT derivation FROM build_job \
+                 UNION SELECT e.dependency FROM reachable r \
+                 JOIN derivation_dependency e ON e.derivation = r.derivation) \
+             SELECT d.id FROM derivation d WHERE d.created_at < $1 \
+               AND NOT EXISTS (SELECT 1 FROM reachable rc WHERE rc.derivation = d.id)",
+            params = [Now],
+            tier = Sweep;
+
+        OLD_DELETABLE_CACHED_PATH_SCAN_SQL = "WITH RECURSIVE reachable(derivation) AS ( \
+                 SELECT derivation FROM entry_point UNION SELECT derivation FROM build_job \
+                 UNION SELECT e.dependency FROM reachable r \
+                 JOIN derivation_dependency e ON e.derivation = r.derivation), \
+             runtime(derivation) AS ( \
+                 SELECT derivation FROM reachable \
+                 UNION SELECT e.dependency FROM runtime t \
+                 JOIN derivation_dependency e ON e.derivation = t.derivation \
+                 WHERE e.kind IN (1, 2)), \
+             live(hash) AS ( \
+                 SELECT o.hash FROM derivation_output o JOIN runtime t ON t.derivation = o.derivation \
+                 UNION SELECT d.hash FROM derivation d \
+                 UNION SELECT s.hash FROM derivation_input_source s) \
+             SELECT cp.hash FROM cached_path cp \
+             WHERE NOT EXISTS (SELECT 1 FROM live l WHERE l.hash = cp.hash) \
+               AND (EXISTS (SELECT 1 FROM cached_path_signature s \
+                            WHERE s.cached_path = cp.id \
+                              AND s.pinned_at IS NULL \
+                              AND coalesce(s.last_fetched_at, s.created_at) < $1) \
+                    OR (cp.created_at < $1 \
+                        AND NOT EXISTS (SELECT 1 FROM cached_path_signature s \
+                                        WHERE s.cached_path = cp.id)))",
+            params = [Now],
+            tier = Sweep;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    #[expect(
+        clippy::enum_variant_names,
+        reason = "Every variant can indicate when a claim can occur relative to a cutoff in garbage collection."
+    )]
+    enum CachedStorePathClaimState {
+        NoClaimCachedPathCreatedBeforeCutoff,
+        NoClaimPathCreatedAfterCutoff,
+        ClaimUnusedBeforeCutoff,
+        ClaimCreatedAfterCutoff,
+        PinnedClaimUnusedSinceBeforeCutoff,
+        OldUnusedClaimAndNewClaimAfterCutoff,
+        CreatedBeforeCutoffFetchedAfterCutoff,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct DerivationGarbageCollectionTestInput {
+        referenced_by_build_job: bool,
+        entry_point_points_at_this_derivation: bool,
+        was_created_before_cutoff: bool,
+        output_store_hash_equals_previous_derivation_output: bool,
+        cached_output_store_path_claim_state: Option<CachedStorePathClaimState>,
+        cached_derivation_file_path_claim_state: Option<CachedStorePathClaimState>,
+        input_source_cached_store_path_claim_state: Option<Option<CachedStorePathClaimState>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct GarbageCollectionTestDerivationGraph {
+        test_derivations_by_index: Vec<DerivationGarbageCollectionTestInput>,
+        dependency_edges: Vec<(usize, usize, EdgeKind)>,
+    }
+
+    fn make_store_hash(kind: char, index: usize) -> String {
+        format!("{kind}{index:0>31}")
+    }
+
+    fn derivation_path(index: usize) -> String {
+        format!("/nix/store/{}-n{index}.drv", make_store_hash('d', index))
+    }
+
+    async fn insert_test_graph_into_fresh_database(
+        graph: &GarbageCollectionTestDerivationGraph,
+    ) -> TestDatabase {
+        let derivations = &graph.test_derivations_by_index;
+        let mut output_hashes: Vec<String> = Vec::new();
+        for (index, derivation) in derivations.iter().enumerate() {
+            let hash = match output_hashes.last() {
+                Some(previous)
+                    if derivation.output_store_hash_equals_previous_derivation_output =>
+                {
+                    previous.clone()
+                }
+                _ => make_store_hash('b', index),
+            };
+            output_hashes.push(hash);
+        }
+
+        let (first_cache, second_cache) = (CacheId::now_v7(), CacheId::now_v7());
+        let unproduced = make_store_hash('z', 0);
+        let mut claim_states = vec![(unproduced.clone(), ClaimUnusedBeforeCutoff)];
+        let mut shape = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_cache(first_cache)
+            .into_cache(second_cache);
+        for (index, derivation) in derivations.iter().enumerate() {
+            shape = shape
+                .derivation(&derivation_path(index))
+                .output(&output_hashes[index]);
+            if derivation.referenced_by_build_job {
+                shape = shape.job();
+            }
+            if derivation.entry_point_points_at_this_derivation {
+                shape = shape.entry_point(&format!("attribute{index}"));
+            }
+            if let Some(state) = derivation.input_source_cached_store_path_claim_state {
+                let hash = make_store_hash('s', index);
+                shape = shape.input_source(&format!("/nix/store/{hash}-source{index}"));
+                claim_states.extend(state.map(|state| (hash, state)));
+            }
+            claim_states.extend(
+                derivation
+                    .cached_output_store_path_claim_state
+                    .map(|state| (output_hashes[index].clone(), state)),
+            );
+            claim_states.extend(
+                derivation
+                    .cached_derivation_file_path_claim_state
+                    .map(|state| (make_store_hash('d', index), state)),
+            );
+        }
+        for &(dependent, dependency, kind) in &graph.dependency_edges {
+            let dependency = derivation_path(dependency);
+            shape = shape.derivation(&derivation_path(dependent));
+            shape = match kind {
+                EdgeKind::Buildtime => shape.depends_on(&dependency),
+                EdgeKind::Runtime => shape.runtime_depends_on(&dependency),
+                EdgeKind::Both => shape.both_depends_on(&dependency),
+            };
+        }
+        let mut seen = HashSet::new();
+        claim_states.retain(|(hash, _)| seen.insert(hash.clone()));
+        for (hash, _) in &claim_states {
+            shape = shape.cached_path(hash, "package");
+        }
+        let db = shape.into_database().await;
+
+        let (before, after) = (
+            test_date() - ChronoDuration::days(10),
+            test_date() + ChronoDuration::days(10),
+        );
+        let mut sql = String::new();
+        for (index, derivation) in derivations.iter().enumerate() {
+            let created_at = if derivation.was_created_before_cutoff {
+                before
+            } else {
+                after
+            };
+            sql += &format!(
+                "UPDATE derivation SET created_at = '{created_at}' WHERE hash = '{}';",
+                make_store_hash('d', index)
+            );
+        }
+        let claim =
+            |hash: &str, cache: CacheId, created: NaiveDateTime, fetched: &str, pinned: &str| {
+                format!(
+                    "INSERT INTO cached_path_signature \
+                     (id, cached_path, cache, fetch_count, created_at, last_fetched_at, pinned_at) \
+                 SELECT uuidv7(), cp.id, '{cache}', 0, '{created}', {fetched}, {pinned} \
+                 FROM cached_path cp WHERE cp.hash = '{hash}';"
+                )
+            };
+        let (fetched_after, pinned_before) = (format!("'{after}'"), format!("'{before}'"));
+        for (hash, state) in &claim_states {
+            let path_created_at = match state {
+                NoClaimPathCreatedAfterCutoff => after,
+                _ => before,
+            };
+            sql += &format!(
+                "UPDATE cached_path SET created_at = '{path_created_at}' WHERE hash = '{hash}';"
+            );
+            sql += &match state {
+                NoClaimCachedPathCreatedBeforeCutoff | NoClaimPathCreatedAfterCutoff => {
+                    String::new()
+                }
+                ClaimUnusedBeforeCutoff => claim(hash, first_cache, before, "NULL", "NULL"),
+                ClaimCreatedAfterCutoff => claim(hash, first_cache, after, "NULL", "NULL"),
+                PinnedClaimUnusedSinceBeforeCutoff => {
+                    claim(hash, first_cache, before, "NULL", &pinned_before)
+                }
+                OldUnusedClaimAndNewClaimAfterCutoff => {
+                    claim(hash, first_cache, before, "NULL", "NULL")
+                        + &claim(hash, second_cache, after, "NULL", "NULL")
+                }
+                CreatedBeforeCutoffFetchedAfterCutoff => {
+                    claim(hash, first_cache, before, &fetched_after, "NULL")
+                }
+            };
+        }
+        sql += &format!(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, \
+                 file_size, nar_size, nar_hash, debug_info_indexed, \
+                 server_computed_hashes_and_sizes, created_at) \
+             SELECT uuidv7(), hash, hash || '-duplicate', package, 'sha256:other', file_size, \
+                 nar_size, 'sha256:othernar', false, false, created_at \
+             FROM cached_path WHERE hash = '{unproduced}'; \
+             INSERT INTO cached_path_signature \
+                 (id, cached_path, cache, fetch_count, created_at, last_fetched_at, pinned_at) \
+             SELECT uuidv7(), cp.id, '{second_cache}', 0, '{before}', NULL, NULL \
+             FROM cached_path cp WHERE cp.nar_object_storage_key = '{unproduced}-duplicate';"
+        );
+        db.execute(&sql).await;
+
+        db
+    }
+
+    type SortedScanResults = ((Vec<Uuid>, Vec<String>), (Vec<Uuid>, Vec<String>));
+
+    async fn run_new_orphan_and_cached_path_scans_and_old_reference_queries_returning_sorted_results(
+        conn: &sea_orm::DatabaseConnection,
+    ) -> SortedScanResults {
+        let cutoff = || sea_orm::Value::ChronoDateTime(Some(test_date()));
+        let ids = |rows: Vec<sea_orm::QueryResult>| {
+            let mut ids: Vec<Uuid> = rows
+                .iter()
+                .map(|r| r.try_get::<Uuid>("", "id").expect("an id column"))
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let hashes = |rows: Vec<sea_orm::QueryResult>| {
+            let mut hashes: Vec<String> = rows
+                .iter()
+                .map(|r| r.try_get::<String>("", "hash").expect("a hash column"))
+                .collect();
+            hashes.sort_unstable();
+            hashes
+        };
+
+        let new_orphans = ids(conn
+            .query_all_raw(GC_ORPHAN_CANDIDATES.bind([cutoff()]))
+            .await
+            .expect("the orphan scan runs"));
+        let mut new_paths = scan_deletable_path_hashes(conn, test_date())
+            .await
+            .expect("the cached path scan runs");
+        new_paths.sort_unstable();
+        let old_orphans = ids(conn
+            .query_all_raw(LEGACY_ORPHAN_DERIVATION_SCAN_SQL.bind([cutoff()]))
+            .await
+            .expect("the old orphan scan runs"));
+        let old_paths = hashes(
+            conn.query_all_raw(OLD_DELETABLE_CACHED_PATH_SCAN_SQL.bind([cutoff()]))
+                .await
+                .expect("the old cached path scan runs"),
+        );
+
+        ((new_orphans, new_paths), (old_orphans, old_paths))
+    }
+
+    #[tokio::test]
+    async fn orphan_derivation_and_deletable_cached_path_scans_match_old_whole_graph_walk_queries()
+    {
+        let old =
+            |output: Option<CachedStorePathClaimState>| DerivationGarbageCollectionTestInput {
+                was_created_before_cutoff: true,
+                cached_output_store_path_claim_state: output,
+                ..Default::default()
+            };
+        let root = |output| DerivationGarbageCollectionTestInput {
+            referenced_by_build_job: true,
+            ..old(output)
+        };
+        let reuse =
+            |input: DerivationGarbageCollectionTestInput| DerivationGarbageCollectionTestInput {
+                output_store_hash_equals_previous_derivation_output: true,
+                ..input
+            };
+        let graph = GarbageCollectionTestDerivationGraph {
+            test_derivations_by_index: vec![
+                DerivationGarbageCollectionTestInput {
+                    cached_derivation_file_path_claim_state: Some(ClaimUnusedBeforeCutoff),
+                    ..old(Some(ClaimUnusedBeforeCutoff))
+                },
+                old(Some(ClaimUnusedBeforeCutoff)),
+                root(Some(ClaimUnusedBeforeCutoff)),
+                DerivationGarbageCollectionTestInput {
+                    cached_derivation_file_path_claim_state: Some(ClaimUnusedBeforeCutoff),
+                    input_source_cached_store_path_claim_state: Some(Some(ClaimUnusedBeforeCutoff)),
+                    ..old(Some(PinnedClaimUnusedSinceBeforeCutoff))
+                },
+                old(Some(OldUnusedClaimAndNewClaimAfterCutoff)),
+                DerivationGarbageCollectionTestInput {
+                    entry_point_points_at_this_derivation: true,
+                    ..old(Some(CreatedBeforeCutoffFetchedAfterCutoff))
+                },
+                old(Some(NoClaimPathCreatedAfterCutoff)),
+                old(Some(NoClaimCachedPathCreatedBeforeCutoff)),
+                DerivationGarbageCollectionTestInput {
+                    was_created_before_cutoff: false,
+                    ..old(Some(ClaimUnusedBeforeCutoff))
+                },
+                reuse(old(None)),
+                old(Some(ClaimUnusedBeforeCutoff)),
+                reuse(root(None)),
+                DerivationGarbageCollectionTestInput {
+                    was_created_before_cutoff: false,
+                    ..old(None)
+                },
+                DerivationGarbageCollectionTestInput {
+                    was_created_before_cutoff: false,
+                    ..root(None)
+                },
+                old(Some(ClaimUnusedBeforeCutoff)),
+            ],
+            dependency_edges: vec![
+                (2, 0, EdgeKind::Runtime),
+                (2, 1, EdgeKind::Buildtime),
+                (3, 0, EdgeKind::Both),
+                (4, 3, EdgeKind::Buildtime),
+                (5, 6, EdgeKind::Runtime),
+                (6, 7, EdgeKind::Buildtime),
+                (9, 8, EdgeKind::Runtime),
+                (11, 0, EdgeKind::Runtime),
+                (12, 4, EdgeKind::Buildtime),
+                (13, 14, EdgeKind::Buildtime),
+            ],
+        };
+        let db = insert_test_graph_into_fresh_database(&graph).await;
+        let (new, reference) =
+            run_new_orphan_and_cached_path_scans_and_old_reference_queries_returning_sorted_results(
+                &db.connection(),
+            )
+            .await;
+        let mut expected_orphans = Vec::new();
+        for index in [3, 4, 9, 10] {
+            expected_orphans.push(db.id_of(&derivation_path(index)).await.into_inner());
+        }
+        expected_orphans.sort_unstable();
+        db.finish().await;
+
+        let unproduced = make_store_hash('z', 0);
+        let mut expected_paths = vec![
+            make_store_hash('b', 4),
+            make_store_hash('b', 8),
+            unproduced.clone(),
+            unproduced,
+        ];
+        expected_paths.sort_unstable();
+        assert_eq!(new, reference);
+        assert_eq!(new, (expected_orphans, expected_paths));
+    }
+
+    fn random_derivation_graph_strategy()
+    -> impl Strategy<Value = GarbageCollectionTestDerivationGraph> {
+        let claim_state = proptest::option::of(prop_oneof![
+            Just(NoClaimCachedPathCreatedBeforeCutoff),
+            Just(NoClaimPathCreatedAfterCutoff),
+            Just(ClaimUnusedBeforeCutoff),
+            Just(ClaimCreatedAfterCutoff),
+            Just(PinnedClaimUnusedSinceBeforeCutoff),
+            Just(OldUnusedClaimAndNewClaimAfterCutoff),
+            Just(CreatedBeforeCutoffFetchedAfterCutoff),
+        ]);
+        let derivation = (
+            proptest::bool::weighted(0.3),
+            proptest::bool::weighted(0.15),
+            proptest::bool::weighted(0.7),
+            proptest::bool::weighted(0.15),
+            claim_state.clone(),
+            proptest::option::weighted(0.2, claim_state.clone()),
+            proptest::option::weighted(0.2, claim_state),
+        )
+            .prop_map(
+                |(job, entry_point, old, reuse, output, derivation_file, input_source)| {
+                    DerivationGarbageCollectionTestInput {
+                        referenced_by_build_job: job,
+                        entry_point_points_at_this_derivation: entry_point,
+                        was_created_before_cutoff: old,
+                        output_store_hash_equals_previous_derivation_output: reuse,
+                        cached_output_store_path_claim_state: output,
+                        cached_derivation_file_path_claim_state: derivation_file.flatten(),
+                        input_source_cached_store_path_claim_state: input_source,
+                    }
+                },
+            );
+        let edge_kind = prop_oneof![
+            Just(EdgeKind::Buildtime),
+            Just(EdgeKind::Runtime),
+            Just(EdgeKind::Both)
+        ];
+        (1usize..=9)
+            .prop_flat_map(move |count| {
+                (
+                    proptest::collection::vec(derivation.clone(), count),
+                    proptest::collection::vec(
+                        (0..count, 0..count, edge_kind.clone()),
+                        0..=2 * count,
+                    ),
+                )
+            })
+            .prop_map(|(test_derivations_by_index, edges)| {
+                let mut seen = HashSet::new();
+                GarbageCollectionTestDerivationGraph {
+                    test_derivations_by_index,
+                    dependency_edges: edges
+                        .into_iter()
+                        .filter(|(a, b, _)| a != b)
+                        .map(|(a, b, kind)| (a.max(b), a.min(b), kind))
+                        .filter(|(a, b, _)| seen.insert((*a, *b)))
+                        .collect(),
+                }
+            })
+    }
+
+    #[test]
+    fn orphan_and_deletable_cached_path_scans_match_old_whole_graph_walk_on_random_graphs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("The tokio runtime can start.");
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 24,
+            max_shrink_iters: 32,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        if let Err(failure) = runner.run(&random_derivation_graph_strategy(), |graph| {
+            let (new, old) = runtime.block_on(async {
+                let db = insert_test_graph_into_fresh_database(&graph).await;
+                let results =
+                    run_new_orphan_and_cached_path_scans_and_old_reference_queries_returning_sorted_results(
+                        &db.connection(),
+                    )
+                    .await;
+                db.finish().await;
+                results
+            });
+            prop_assert_eq!(new, old);
+            Ok(())
+        }) {
+            panic!("{failure}");
+        }
     }
 }

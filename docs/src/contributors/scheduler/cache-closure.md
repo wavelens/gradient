@@ -93,19 +93,19 @@ When a build reports `InputsUnavailable`, the error names the missing paths. `re
 
 ## Garbage Collection
 
-The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` runs on a schedule. The interval comes from `gc.intervalSecs` (3600 s). Each run computes a keep-set with `reachable_derivations_cte`: the closure of all `entry_point` and `build_job` derivations over `derivation_dependency` edges. Rows that carry a `build_job` of their own do not belong to this set.
+The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` can run every `gc.intervalSecs` (3600 seconds). A root is a derivation with a row in `entry_point` or `build_job`. The pass can check candidates only, never the whole graph. The CTEs in `build_gc_root_reachability_cte_bodies` first walk upward from each candidate that is not a root and stop at a root. A second walk can start at derivations directly below a root and move downward only inside the set from the first walk. Candidates outside the second walk have no path from any root. Proof: on any path from a root to a candidate, each derivation after the last root is a non-root. The upward walk can visit all of them. The first of those derivations is directly below the root, so the downward walk can start there and reach the candidate. Each derivation the downward walk can reach lies below a root. Almost all recorded derivations have a `build_job` row. Most candidates are then roots or one edge below a root, so both walks stay short.
 
 | Pass | Reclaimed | Bound |
 |---|---|---|
 | Evaluation GC | Finished evaluations past task `keep_evaluations`. Cancelled first, then oldest | The latest evaluation of the task and the latest successful evaluation remain. Active evaluations remain and don't count toward the limit |
-| Derivation GC | `derivation` rows outside the keep-set, their attempt logs | Created before `gc.orphanDerivationHours` (24) |
-| Stale-path eviction | Each cache's `cached_path_signature` rows on paths outside `live_cached_paths_cte`, then `cached_path` rows left without a claim and their objects | That cache's last fetch (or the claim's creation) older than `max(gc.narTtlHours, gc.narUploadGraceHours)` (336 h). Claims with `pinned_at` set don't expire, so pinned paths stay valid. |
+| Derivation GC | `derivation` rows with no path from `entry_point` or `build_job` roots and their attempt logs | Created before `gc.orphanDerivationHours` (24) |
+| Stale-path eviction | Per-cache `cached_path_signature` rows for paths other than `.drv` files, input sources or outputs of root-reachable derivations, then unclaimed `cached_path` rows and their objects | That cache's last fetch (or the claim's creation) older than `max(gc.narTtlHours, gc.narUploadGraceHours)` (336 h). Claims with `pinned_at` set don't expire, so pinned paths stay valid. |
 | Zombie purge | Rows with no object in storage | Storage probe per row. A probe error will preserve the row |
 | Orphan NAR files | Objects without any referencing row | Older than `gc.narUploadGraceHours` (24 h) |
 
 - **Derivation re-check:** the graph writer can delete a listed derivation only if the current rows still leave it unreachable. Any job, entry point or dependent outside the list will keep the derivation and its listed closure alive.
 - **Path re-check:** The graph writer can split enumerated paths into chunks of 64 and process each chunk in one transaction. Paths stay when the path is a `.drv` file or an input source for any derivation. A walk can start at a derivation with that output and follow dependents. Paths also stay when that walk can reach a job, an entry point, or a derivation or output that came after the scan (`scanned_at`). Paths stay when a walk can cover more than 5000 derivations. Object deletion can happen only for rows that the graph writer can report as retired.
-- **Live paths:** outputs of the keep-set's runtime closure, plus the `.drv` NAR and `inputSrcs` of every reachable derivation.
+- **Live paths:** outputs of root-reachable derivations, plus the `.drv` NAR and `inputSrcs` of all recorded derivations.
 - **Fetch time:** every NAR download bumps `cached_path_signature.last_fetched_at` and `fetch_count` (`gradient-web/src/endpoints/caches/nar.rs`).
 - **Per-cache storage use:** a cache's use is the sum over its own claims. Evicting a cache's unused claim lowers that cache's use, even while another cache keeps the path.
 
