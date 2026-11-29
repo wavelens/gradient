@@ -26,7 +26,6 @@ options_title = "Three Ways to Use Gradient"
 instance_text = "Sign in with GitHub to build public repositories for free."
 servers_text = "Rent build machines in Frankfurt with vCPU-hour billing. A machine can connect to a free instance or a customer-hosted Gradient server."
 selfhost_text = "Set up a server, local workers, PostgreSQL and a reverse proxy with a single NixOS module."
-selfhost_link = "Read quickstart"
 
 compare_title = "Gradient Alongside Hydra and GitHub Actions"
 compare = [

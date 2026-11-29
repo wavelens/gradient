@@ -70,6 +70,7 @@ in stdenvNoCC.mkDerivation {
 
     tar -xzf ${mermaid} -C website/website_docs_theme_overrides --strip-components=2 package/dist/mermaid.min.js
     cp logo/logo-outlined.svg website/website_docs_theme_overrides/logo.svg
+    sed -i '/img\.shields\.io/d' docs/src/index.md
     cp ${docsConfig} website-mkdocs.yml
     mkdocs build --strict --config-file website-mkdocs.yml --site-dir site/docs
 

@@ -54,6 +54,7 @@ in {
         root = cfg.package;
         extraConfig = ''
           access_log ${logDirectory}/access.log;
+          error_log ${logDirectory}/error.log;
           error_page 404 /docs/404.html;
           add_header Content-Security-Policy "${contentSecurityPolicy}" always;
           add_header X-Content-Type-Options nosniff always;
@@ -67,8 +68,9 @@ in {
     ];
 
     # Privacy terms on the website promise deletion of server logs after 14 days.
+    services.logrotate.enable = true;
     services.logrotate.settings.gradient-website = {
-      files = [ "${logDirectory}/access.log" ];
+      files = [ "${logDirectory}/access.log" "${logDirectory}/error.log" ];
       frequency = "daily";
       rotate = 13;
       su = "${config.services.nginx.user} ${config.services.nginx.group}";
