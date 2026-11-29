@@ -47,6 +47,8 @@ Run builds for more than one project? Pick a team connection. One key then handl
 
     A project start building on the connection only after this grant.
 
+Keys made in the shop window at **Open servers.gradient.ci** connect in one step. The shop can register the key itself. No token paste needed.
+
 Connection tokens start with `gci1_`.
 
 ## Verify Deployment
