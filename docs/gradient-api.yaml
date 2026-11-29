@@ -24603,6 +24603,22 @@ components:
           type:
           - string
           - 'null'
+        terms_of_use_url:
+          type:
+          - string
+          - 'null'
+        privacy_policy_url:
+          type:
+          - string
+          - 'null'
+        imprint_url:
+          type:
+          - string
+          - 'null'
+        illegal_content_report_url:
+          type:
+          - string
+          - 'null'
         exec_enabled:
           type: boolean
         public_listing:

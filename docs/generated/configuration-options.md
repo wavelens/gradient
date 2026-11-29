@@ -147,6 +147,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `http.maxSourceUploadSize` | positive int | `536870912` | `GRADIENT_HTTP_MAX_SOURCE_UPLOAD_SIZE` | Maximum size in bytes of a source upload to `POST /build-requests/source` (as sent by `gradient build`) and of a chunked manifest in total. The built-in reverse proxies raise their body size limit to fit it. |
 | `http.trustedProxies` | list of string | `[ "127.0.0.1/8" "::1/128" ]` | `GRADIENT_HTTP_TRUSTED_PROXIES` | CIDR ranges of peers allowed to set `X-Forwarded-For`. The defaults trust a reverse proxy on the same host. |
 
+## `legal`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `legal.illegalContentReportUrl` | null or string | `null` | `GRADIENT_LEGAL_ILLEGAL_CONTENT_REPORT_URL` | URL of the page for reporting illegal content. The web app links to it from the footer. |
+| `legal.imprintUrl` | null or string | `null` | `GRADIENT_LEGAL_IMPRINT_URL` | URL of the imprint page. Footer links in the web app lead to the imprint page. |
+| `legal.privacyPolicyUrl` | null or string | `null` | `GRADIENT_LEGAL_PRIVACY_POLICY_URL` | URL of the privacy policy page. The footer of the web app and the notice under the sign-in and registration forms contain links to the privacy policy page. Only URLs for the terms of use make that notice appear. |
+| `legal.termsOfUseUrl` | null or string | `null` | `GRADIENT_LEGAL_TERMS_OF_USE_URL` | URL of the terms of use page. The web app can link to the terms of use page from the footer and from a notice below the sign-in and registration forms. |
+
 ## `log`
 
 | Option | Type | Default | Env | Description |

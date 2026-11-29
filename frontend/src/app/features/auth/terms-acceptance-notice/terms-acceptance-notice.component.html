@@ -1,0 +1,14 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (config.termsOfUseUrl; as terms) {
+  <p>
+    Signing in or creating an account means acceptance of the <a [href]="terms" target="_blank" rel="noopener">Terms of Use</a>.
+    @if (config.privacyPolicyUrl; as privacy) {
+      The <a [href]="privacy" target="_blank" rel="noopener">Privacy Policy</a> explains what happens to personal data.
+    }
+  </p>
+}

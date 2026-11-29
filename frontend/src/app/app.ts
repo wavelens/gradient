@@ -23,7 +23,7 @@ import { ConfirmDialogComponent } from '@shared/confirm/confirm-dialog.component
 
 const navigationLoadingDelayMs = 300;
 
-const FOOTER_LINKS: FooterLink[] = [
+const FIXED_FOOTER_LINKS: FooterLink[] = [
   {
     prefix: 'Licensed under',
     label: 'AGPL-3.0-only',
@@ -46,7 +46,7 @@ export class App {
   private theme = inject(ThemeService);
   protected readonly config = inject(ConfigService);
 
-  protected readonly footerLinks = FOOTER_LINKS;
+  protected readonly footerLinks: FooterLink[] = [...FIXED_FOOTER_LINKS, ...this.configuredLegalFooterLinks()];
   private readonly main = viewChild<ElementRef<HTMLElement>>('main');
   protected get version(): string | null {
     const { backendVersion, backendCommit } = this.config;
@@ -60,6 +60,17 @@ export class App {
     this.router.events
       .pipe(filter((e) => e instanceof NavigationEnd), skip(1), takeUntilDestroyed())
       .subscribe(() => afterNextRender(() => this.moveFocusToMainAfterRouteChange(), { injector }));
+  }
+
+  private configuredLegalFooterLinks(): FooterLink[] {
+    const { termsOfUseUrl, privacyPolicyUrl, imprintUrl, illegalContentReportUrl } = this.config;
+    const legal: [string, string | null][] = [
+      ['Terms', termsOfUseUrl],
+      ['Privacy', privacyPolicyUrl],
+      ['Imprint', imprintUrl],
+      ['Report content', illegalContentReportUrl],
+    ];
+    return legal.flatMap(([label, href]) => (href ? [{ label, href }] : []));
   }
 
   private moveFocusToMainAfterRouteChange(): void {

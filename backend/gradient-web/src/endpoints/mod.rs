@@ -225,6 +225,30 @@ pub async fn get_config(
             gradient_ci_url: state.config.gradient_ci.compute_shop_base_url.clone(),
             serve_url: state.config.server.serve_url.clone(),
             logo_url: state.config.server.frontend_logo_url.clone(),
+            terms_of_use_url: state
+                .config
+                .legal
+                .terms_of_use_url
+                .as_ref()
+                .map(ToString::to_string),
+            privacy_policy_url: state
+                .config
+                .legal
+                .privacy_policy_url
+                .as_ref()
+                .map(ToString::to_string),
+            imprint_url: state
+                .config
+                .legal
+                .imprint_url
+                .as_ref()
+                .map(ToString::to_string),
+            illegal_content_report_url: state
+                .config
+                .legal
+                .illegal_content_report_url
+                .as_ref()
+                .map(ToString::to_string),
             exec_enabled: state.config.exec.enable,
             public_listing: state.config.server.public_listing,
             max_keep_evaluations_per_task: state.config.eval.keep_evaluations_max(),

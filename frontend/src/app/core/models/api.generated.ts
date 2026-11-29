@@ -2788,6 +2788,10 @@ export interface ServerConfig {
   gradient_ci_url: string;
   serve_url: string;
   logo_url?: string | null;
+  terms_of_use_url?: string | null;
+  privacy_policy_url?: string | null;
+  imprint_url?: string | null;
+  illegal_content_report_url?: string | null;
   exec_enabled: boolean;
   public_listing: boolean;
   max_keep_evaluations_per_task?: number | null;

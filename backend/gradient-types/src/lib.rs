@@ -39,10 +39,10 @@ pub use self::actions::{ActionConfig, ActionType, PatchGeneratorKind, PrGranular
 pub use self::cli::{
     BuildArgs, CacheArgs, CidrParseError, CreatePermission, DatabaseArgs, EmailArgs, EvalArgs,
     ExecArgs, GcArgs, GitHostSoftwareChoice, GitHubAppArgs, GiteaOAuth2ApplicationArgs,
-    GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, OidcArgs, OutboundConnectionArgs,
-    PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args, SchedulerArgs,
-    ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs, StateArgs, UploadArgs,
-    in_any, parse_cidr_list,
+    GradientCiArgs, HttpArgs, LegalPageUrls, LogArgs, MetricsArgs, NarArgs, OidcArgs,
+    OutboundConnectionArgs, PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args,
+    SchedulerArgs, ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs,
+    StateArgs, UploadArgs, in_any, parse_cidr_list,
 };
 pub use self::config::{
     ConfigError, EmailConfig, GitHubAppConfig, GiteaOAuthConfig, MetricsConfig, NetworkConfig,
@@ -97,6 +97,8 @@ pub struct Cli {
     pub registration: RegistrationArgs,
     #[command(flatten)]
     pub gradient_ci: GradientCiArgs,
+    #[command(flatten)]
+    pub legal: LegalPageUrls,
     #[command(flatten)]
     pub sentry: SentryArgs,
     #[command(flatten)]

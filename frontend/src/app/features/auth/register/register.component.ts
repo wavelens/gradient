@@ -33,13 +33,14 @@ import {
 import { links, getSafeSignInReturnTargetOrNull } from '@shared/routing';
 import { injectRevealFirstInvalid } from '@shared/forms';
 import { USERNAME_PATTERN, USERNAME_RULE } from '../username-rule';
+import { TermsAcceptanceNoticeComponent } from '../terms-acceptance-notice/terms-acceptance-notice.component';
 
 const PASSWORD_SPECIAL_CHARACTERS = '!@#$%^&*()_+-=[]{}|;:,.<>?';
 
 @Component({
   selector: 'app-register',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, RouterModule, ButtonComponent, IconComponent, FormFieldComponent, InputDirective, MessageBannerComponent, PasswordInputComponent, LogoComponent],
+  imports: [CommonModule, ReactiveFormsModule, RouterModule, ButtonComponent, IconComponent, FormFieldComponent, InputDirective, MessageBannerComponent, PasswordInputComponent, LogoComponent, TermsAcceptanceNoticeComponent],
   templateUrl: './register.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './register.component.scss',

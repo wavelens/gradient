@@ -25,6 +25,7 @@ import {
 import { getSafeSignInReturnTargetOrNull, goToSignInReturnTarget, links } from '@shared/routing';
 import { injectRevealFirstInvalid } from '@shared/forms';
 import { plural } from '@shared/text';
+import { TermsAcceptanceNoticeComponent } from '../terms-acceptance-notice/terms-acceptance-notice.component';
 
 const LOGIN_ERRORS: Record<string, string> = {
   deactivated: 'This account is deactivated.',
@@ -49,7 +50,7 @@ function getSignInErrorBannerText(error: unknown): string {
 @Component({
   selector: 'app-login',
   standalone: true,
-  imports: [CommonModule, ReactiveFormsModule, RouterModule, ButtonComponent, FormFieldComponent, InputDirective, MessageBannerComponent, PasswordInputComponent, CheckboxComponent, LogoComponent],
+  imports: [CommonModule, ReactiveFormsModule, RouterModule, ButtonComponent, FormFieldComponent, InputDirective, MessageBannerComponent, PasswordInputComponent, CheckboxComponent, LogoComponent, TermsAcceptanceNoticeComponent],
   templateUrl: './login.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './login.component.scss',

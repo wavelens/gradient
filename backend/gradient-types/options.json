@@ -322,6 +322,46 @@
     "values": []
   },
   {
+    "group": "legal",
+    "field": "terms_of_use_url",
+    "flag": "legal-terms-of-use-url",
+    "env": "GRADIENT_LEGAL_TERMS_OF_USE_URL",
+    "type": "Option<Url>",
+    "description": "URL of the terms of use page. The web app can link to the terms of use page from the footer and from a notice below the sign-in and registration forms.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "legal",
+    "field": "privacy_policy_url",
+    "flag": "legal-privacy-policy-url",
+    "env": "GRADIENT_LEGAL_PRIVACY_POLICY_URL",
+    "type": "Option<Url>",
+    "description": "URL of the privacy policy page. The footer of the web app and the notice under the sign-in and registration forms contain links to the privacy policy page. Only URLs for the terms of use make that notice appear.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "legal",
+    "field": "imprint_url",
+    "flag": "legal-imprint-url",
+    "env": "GRADIENT_LEGAL_IMPRINT_URL",
+    "type": "Option<Url>",
+    "description": "URL of the imprint page. Footer links in the web app lead to the imprint page.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "legal",
+    "field": "illegal_content_report_url",
+    "flag": "legal-illegal-content-report-url",
+    "env": "GRADIENT_LEGAL_ILLEGAL_CONTENT_REPORT_URL",
+    "type": "Option<Url>",
+    "description": "URL of the page for reporting illegal content. The web app links to it from the footer.",
+    "default": null,
+    "values": []
+  },
+  {
     "group": "sentry",
     "field": "enable",
     "flag": "sentry-enable",

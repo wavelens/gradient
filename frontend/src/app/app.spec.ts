@@ -132,6 +132,36 @@ describe('App', () => {
     expect(root.querySelector('router-outlet')).toBeNull();
   });
 
+  const legalLinks = (fixture: { nativeElement: HTMLElement }) =>
+    Array.from(fixture.nativeElement.querySelectorAll<HTMLAnchorElement>('gr-footer a'))
+      .map((a) => [a.textContent!.trim(), a.getAttribute('href')])
+      .filter(([label]) => ['Terms', 'Privacy', 'Imprint', 'Report content'].includes(label!));
+
+  it('adds no legal links to the footer when none are configured', async () => {
+    const fixture = TestBed.createComponent(App);
+    await TestBed.inject(Router).navigateByUrl('/');
+    fixture.detectChanges();
+    expect(legalLinks(fixture)).toEqual([]);
+  });
+
+  it('links the configured legal pages in the footer', async () => {
+    Object.assign(TestBed.inject(ConfigService), {
+      termsOfUseUrl: 'https://example.org/terms',
+      privacyPolicyUrl: 'https://example.org/privacy',
+      imprintUrl: 'https://example.org/imprint',
+      illegalContentReportUrl: 'https://example.org/report',
+    });
+    const fixture = TestBed.createComponent(App);
+    await TestBed.inject(Router).navigateByUrl('/');
+    fixture.detectChanges();
+    expect(legalLinks(fixture)).toEqual([
+      ['Terms', 'https://example.org/terms'],
+      ['Privacy', 'https://example.org/privacy'],
+      ['Imprint', 'https://example.org/imprint'],
+      ['Report content', 'https://example.org/report'],
+    ]);
+  });
+
   it('names the deployed commit next to the version in the footer', async () => {
     Object.assign(TestBed.inject(ConfigService), { backendVersion: '2.0.1', backendCommit: '455a55591f5f49fe6251d936cdc94d44a7c87df5' });
     const fixture = TestBed.createComponent(App);

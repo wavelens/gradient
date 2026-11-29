@@ -47,6 +47,10 @@ export class ConfigService {
   maxKeepEvaluationsPerTask: number | null = null;
   maxCachedNarStorageGb: number | null = null;
   allowedLoginNextHosts: string[] = [];
+  termsOfUseUrl: string | null = null;
+  privacyPolicyUrl: string | null = null;
+  imprintUrl: string | null = null;
+  illegalContentReportUrl: string | null = null;
 
   get apiBaseUrl(): string {
     return `${this.serveUrl}${environment.apiUrl}`;
@@ -97,6 +101,10 @@ export class ConfigService {
           this.gradientCiUrl = res.message.gradient_ci_url ?? this.gradientCiUrl;
           this.serveUrl = res.message.serve_url?.replace(/\/+$/, '') || this.serveUrl;
           this.logoUrl = res.message.logo_url ?? null;
+          this.termsOfUseUrl = res.message.terms_of_use_url ?? null;
+          this.privacyPolicyUrl = res.message.privacy_policy_url ?? null;
+          this.imprintUrl = res.message.imprint_url ?? null;
+          this.illegalContentReportUrl = res.message.illegal_content_report_url ?? null;
           this.execEnabled = res.message.exec_enabled;
           this.publicListing = res.message.public_listing;
           this.maxKeepEvaluationsPerTask = res.message.max_keep_evaluations_per_task ?? null;
