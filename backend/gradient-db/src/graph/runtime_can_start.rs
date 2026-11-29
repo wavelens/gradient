@@ -19,7 +19,7 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, Transact
 use crate::graph::can_start::{ids, lock_shared_builds};
 use crate::graph::predicates::{
     content_variant_trusted_by_all_projects_with_live_job_on_shared_build, present_predicate,
-    present_shared_build_derivation_ids_select, shared_build_complete_predicate,
+    shared_build_complete_predicate,
 };
 use crate::sql::StatusWrite;
 use crate::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
@@ -82,19 +82,23 @@ fn recount_sql() -> String {
     )
 }
 
-fn drifted_sql() -> String {
+fn recheck_missing_runtime_deps_counter_drift_sql() -> String {
     format!(
-        "WITH present_derivations AS MATERIALIZED ({present}), \
-         marked_incomplete AS MATERIALIZED (\
-             SELECT db.derivation, db.missing_runtime_deps FROM derivation_build db \
-             LEFT JOIN present_derivations p ON p.derivation = db.derivation \
-             WHERE db.missing_runtime_deps <> 0 OR p.derivation IS NULL), \
-         {counts} \
-         SELECT 1 FROM marked_incomplete i FULL JOIN counts c ON c.derivation = i.derivation \
-         WHERE i.derivation IS NULL OR i.missing_runtime_deps <> coalesce(c.n, 0) \
+        "WITH queued AS (\
+             DELETE FROM derivation_build_pending_missing_runtime_deps_recheck RETURNING derivation), \
+         rechecked(derivation) AS MATERIALIZED (\
+             SELECT derivation FROM queued \
+             UNION \
+             SELECT s.derivation FROM (SELECT DISTINCT derivation FROM queued) q, \
+             LATERAL (SELECT e.derivation FROM derivation_dependency e \
+                      WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s) \
+         SELECT 1 FROM rechecked r JOIN derivation_build db ON db.derivation = r.derivation \
+         WHERE db.missing_runtime_deps <> (\
+             SELECT count(*) FROM derivation_dependency e \
+             JOIN derivation_build dep ON dep.derivation = e.dependency \
+             WHERE e.derivation = db.derivation AND e.kind IN (1, 2) AND NOT {dep_complete}) \
          LIMIT 1",
-        present = present_shared_build_derivation_ids_select(),
-        counts = runtime_dependents_counted("marked_incomplete"),
+        dep_complete = shared_build_complete_predicate("dep"),
     )
 }
 
@@ -106,7 +110,7 @@ crate::sql_fn! {
     CLOSURE_COMPLETE_AMONG = complete_among_sql,
         params = [DerivationIds(64)];
 
-    MISSING_RUNTIME_DEPS_DRIFTED = drifted_sql,
+    RECHECK_MISSING_RUNTIME_DEPS_COUNTER_DRIFT = recheck_missing_runtime_deps_counter_drift_sql,
         params = [],
         tier = Sweep,
         flags = [Walk];
@@ -218,6 +222,21 @@ crate::sql! {
     RIPPLE_MISSING_RUNTIME_DEPS = "SELECT derivation FROM ripple_missing_runtime_deps($1::uuid[], $2::bool) AS r(derivation)",
         params = [DerivationIds(64), Bool(true)],
         tier = Bulk;
+
+    DELETE_ALL_ROWS_FROM_DERIVATION_BUILD_PENDING_MISSING_RUNTIME_DEPS_RECHECK = "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck",
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn delete_all_pending_missing_runtime_deps_recheck_rows<C: ConnectionTrait>(
+    db: &C,
+) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(
+            DELETE_ALL_ROWS_FROM_DERIVATION_BUILD_PENDING_MISSING_RUNTIME_DEPS_RECHECK.stmt(),
+        )
+        .await?
+        .rows_affected())
 }
 
 #[derive(Debug, Default)]
@@ -567,7 +586,7 @@ where
 {
     crate::graph::walks::recount_if_drifted(
         db,
-        &MISSING_RUNTIME_DEPS_DRIFTED,
+        &RECHECK_MISSING_RUNTIME_DEPS_COUNTER_DRIFT,
         &RECOUNT_MISSING_RUNTIME_DEPS,
     )
     .await
@@ -805,5 +824,103 @@ mod tests {
         db.finish().await;
 
         assert_eq!((consistent, rewritten, repaired), (0, 2, 1));
+    }
+
+    #[tokio::test]
+    async fn drift_check_ignores_unqueued_counter_corruption_then_triggered_runtime_dependency_output_rename_makes_check_recount_dependent_shared_build_and_repair_drift()
+     {
+        let db = runtime_chain_over_a_missing_dependency().await;
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let grandparent = format!("/nix/store/{}-chain.drv", GRANDPARENT.repeat(32));
+
+        db.execute(
+            "UPDATE derivation_build SET missing_runtime_deps = 0 WHERE missing_runtime_deps = 1",
+        )
+        .await;
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+        let unqueued = recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+
+        db.execute(&format!(
+            "UPDATE derivation_output SET name = name || '-renamed' WHERE hash = '{}'",
+            NOT_PRESENT.repeat(32)
+        ))
+        .await;
+        let rewritten = recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let repaired = db.shared_build(&grandparent).await.missing_runtime_deps;
+        let rewritten_again = recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        db.finish().await;
+
+        assert_eq!(
+            (unqueued, rewritten, repaired, rewritten_again),
+            (0, 2, 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_check_with_consistent_counters_and_empty_recheck_queue_repairs_corrupted_counter_for_runtime_dependents_when_dependency_cached_path_deleted_then_queues_dependent_after_new_runtime_dependency_edge_and_repairs_counter_to_two()
+     {
+        let db = runtime_chain_over_a_missing_dependency().await;
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let grandparent = format!("/nix/store/{}-chain.drv", GRANDPARENT.repeat(32));
+
+        db.execute(
+            "UPDATE derivation_build SET missing_runtime_deps = 0 WHERE missing_runtime_deps = 1",
+        )
+        .await;
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+        db.execute(&format!(
+            "DELETE FROM cached_path WHERE hash = '{}'",
+            WAITING_PARENT.repeat(32)
+        ))
+        .await;
+        let rewritten_after_cached_path_delete = recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let repaired_after_cached_path_delete =
+            db.shared_build(&grandparent).await.missing_runtime_deps;
+
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+        db.execute(&format!(
+            "INSERT INTO derivation_dependency (derivation, dependency, kind) \
+             SELECT parent.id, dependency.id, 1 FROM derivation parent, derivation dependency \
+             WHERE parent.hash = '{}' AND dependency.hash = '{}'",
+            GRANDPARENT.repeat(32),
+            NOT_PRESENT.repeat(32)
+        ))
+        .await;
+        let rewritten_after_edge_insert = recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let repaired_after_edge_insert = db.shared_build(&grandparent).await.missing_runtime_deps;
+        db.finish().await;
+
+        assert_eq!(
+            (
+                rewritten_after_cached_path_delete,
+                repaired_after_cached_path_delete,
+                rewritten_after_edge_insert,
+                repaired_after_edge_insert
+            ),
+            (2, 1, 1, 2)
+        );
     }
 }

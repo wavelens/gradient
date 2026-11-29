@@ -93,7 +93,7 @@ Changes to `evaluation.graph_version` can invalidate the per-entry-point status 
 | # | Step | Report field |
 |---|---|---|
 | 1 | Recount `unwalked_inputs` | `walk_drift` |
-| 2 | Recount `missing_runtime_deps`, table-wide | `runtime_drift` |
+| 2 | Recheck `missing_runtime_deps` for shared builds that enter the queue through `derivation_build_pending_missing_runtime_deps_recheck` and their runtime dependents. Re-aggregate the whole table on drift | `runtime_drift` |
 | 3 | Correct `fetchable` over the repair scope, moving each parent's `blocking_deps` along | `counter_drift` |
 | 4 | Recount `wanted`, table-wide | `need_drift` |
 | 5 | `settle_skipped`: settle shared builds wanted by no evaluation to `Skipped`, thaw needed ones | `skipped_moves` |

@@ -645,7 +645,8 @@ mod tests {
         );
         assert!(
             log[3].contains("SET LOCAL work_mem")
-                && log[4].contains("FROM marked_incomplete i FULL JOIN counts c")
+                && log[4]
+                    .contains("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
                 && log[5].contains("SET missing_runtime_deps = coalesce(c.n, 0)"),
             "the complete closure is recounted before anything that reads it: {log:?}"
         );

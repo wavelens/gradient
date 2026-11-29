@@ -163,6 +163,27 @@ impl Pass for GraphStuckReheal {
     }
 }
 
+pub(crate) struct MissingRuntimeDepsRecheckQueueDrainPass {
+    pub(crate) db: WorkerDb,
+}
+
+impl Pass for MissingRuntimeDepsRecheckQueueDrainPass {
+    const NAME: &'static str = "missing-runtime-deps-recheck-queue-drain";
+    const BUDGET: Duration = super::METRICS_BUDGET;
+
+    fn period(&self) -> Duration {
+        super::MISSING_RUNTIME_DEPS_RECHECK_QUEUE_EMPTY_PERIOD_WHILE_CONSISTENCY_SWEEP_DISABLED
+    }
+
+    async fn run(&self) -> Result<(), PassError> {
+        gradient_db::graph::runtime_can_start::delete_all_pending_missing_runtime_deps_recheck_rows(
+            &self.db,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 pub(crate) struct WorkerLiveness {
     pub(crate) scheduler: Arc<Scheduler>,
     pub(crate) period: Duration,

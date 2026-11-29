@@ -71,7 +71,7 @@ Runtime dependencies live in `derivation_dependency` alongside build dependencie
 
 A lost move has one backstop: `graph_consistency_report` in `gradient-db/src/graph/consistency.rs`.
 
-- `recount_missing_runtime_deps`: recount `missing_runtime_deps` across the whole table. This also backfills the column.
+- `recount_missing_runtime_deps`: Trigger on `derivation_build`, `derivation_output`, `derivation_dependency`, and `cached_path`. Enqueue each shared build with counter inputs that changed in `derivation_build_pending_missing_runtime_deps_recheck`. The check can only read queued builds and their runtime dependents. Recompute `missing_runtime_deps` across the full table when drift occurs.
 - `repair_fetchable` and `recount_blocking_deps_for_derivation_ids`: rewrite `fetchable` and `blocking_deps` over the start-condition scope. That scope covers pending shared builds and the rows they wait on.
 - `recount_walk_completeness` and `recount_wanted`: recount the walk bit and the needs-build mark across the whole table. `settle_skipped` then settles the queue against that mark.
 
