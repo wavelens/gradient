@@ -44,6 +44,7 @@ pub struct ServerArgs {
     /// Domain attribute of the login cookie. Set the field to a parent domain such as
     /// `gradient.ci` to share the login session with sibling subdomains. Leave it unset to keep the
     /// cookie on the issuing host.
+    #[arg(value_parser = parse_cookie_domain_hostname_or_empty)]
     pub cookie_domain: Option<String>,
     /// Hosts that the login page can use with the `next` query parameter to send the browser back after sign-in. Comma-separated list. Only https URLs on exactly these hostnames pass, with no port or credentials. Leave empty to allow only in-app paths.
     #[arg(value_delimiter = ',')]
@@ -104,5 +105,54 @@ impl ServerArgs {
     /// Where chunked source uploads stage their `*.partial` files.
     pub fn source_upload_partial_dir(&self) -> std::path::PathBuf {
         self.base_dir.join("source-upload-partial")
+    }
+}
+
+fn parse_cookie_domain_hostname_or_empty(value: &str) -> Result<String, String> {
+    let is_hostname = value.split('.').all(|label| {
+        !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    if value.is_empty() || is_hostname {
+        Ok(value.to_owned())
+    } else {
+        Err("Use only a hostname such as gradient.ci, with no scheme, port, path, whitespace, or semicolon.".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Cli;
+    use clap::{CommandFactory, error::ErrorKind};
+
+    fn parse_cookie_domain(value: &str) -> Result<(), ErrorKind> {
+        Cli::command()
+            .mut_args(|arg| arg.env(None))
+            .try_get_matches_from([
+                "gradient-server".to_owned(),
+                format!("--cookie-domain={value}"),
+            ])
+            .map(|_| ())
+            .map_err(|error| error.kind())
+    }
+
+    #[test]
+    fn cookie_domain_option_accepts_bare_hostname_or_empty_and_rejects_scheme_semicolon_space_port_or_path()
+     {
+        for valid in ["gradient.ci", "public.gradient.ci", "localhost", ""] {
+            assert_eq!(parse_cookie_domain(valid), Ok(()), "{valid}");
+        }
+        for invalid in [
+            "https://gradient.ci",
+            "gradient.ci; Secure",
+            "gradient .ci",
+            "gradient.ci:443",
+            "gradient.ci/path",
+        ] {
+            assert_eq!(
+                parse_cookie_domain(invalid),
+                Err(ErrorKind::ValueValidation),
+                "{invalid}"
+            );
+        }
     }
 }
