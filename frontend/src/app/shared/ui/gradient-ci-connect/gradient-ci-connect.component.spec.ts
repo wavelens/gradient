@@ -22,7 +22,7 @@ function setup(
   TestBed.configureTestingModule({
     imports: [GradientCiConnectComponent],
     providers: [
-      { provide: ConfigService, useValue: { gradientCiUrl: 'https://servers.gradient.ci', serveUrl: globalThis.location.origin } },
+      { provide: ConfigService, useValue: { gradientCiUrl: 'https://servers.gradient.ci', serveUrl: 'https://backend.example' } },
       { provide: WorkersService, useValue: { connectGradientCi } },
     ],
   });

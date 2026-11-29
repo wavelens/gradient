@@ -62,7 +62,7 @@ export class GradientCiConnectComponent {
         this.scope(),
         this.label(),
         { team: this.team(), project: this.project() },
-        new URL(this.config.serveUrl).origin,
+        globalThis.location.origin,
       ),
       'gradient-ci-connect',
       'popup,width=520,height=760',
