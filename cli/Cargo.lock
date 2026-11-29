@@ -245,7 +245,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -393,9 +393,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.9.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877bf67ac8e52449eb2f9e98a344ea163beb70dd1f9eebe3cc5357dcfeaee4df"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -730,9 +730,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1029,9 +1029,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "finl_unicode"
@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "nix-bindings"
 version = "0.2356.0"
-source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#3aea84e66ce070b0b42b62f5791273c723e394a7"
+source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#0c8cd3a9eeb63368373199cd887d277f5d227311"
 dependencies = [
  "nix-bindings-sys",
 ]
@@ -2265,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "nix-bindings-sys"
 version = "0.2356.0"
-source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#3aea84e66ce070b0b42b62f5791273c723e394a7"
+source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#0c8cd3a9eeb63368373199cd887d277f5d227311"
 dependencies = [
  "bindgen",
  "cc",

@@ -1122,9 +1122,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.9.0"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877bf67ac8e52449eb2f9e98a344ea163beb70dd1f9eebe3cc5357dcfeaee4df"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1604,9 +1604,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1942,7 +1942,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -2090,7 +2090,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2203,9 +2203,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "findshlibs"
@@ -2759,7 +2759,7 @@ dependencies = [
  "harmonia-utils-signature",
  "http-body",
  "listenfd",
- "nix",
+ "nix 0.31.3",
  "prost",
  "sd-notify",
  "serde",
@@ -2875,7 +2875,7 @@ dependencies = [
  "futures",
  "gradient-wildcard",
  "libc",
- "nix",
+ "nix 0.31.3",
  "nix-bindings",
  "proptest",
  "rkyv",
@@ -2978,7 +2978,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "nix",
+ "nix 0.31.3",
  "rustix 1.1.5",
  "serde",
  "serde_json",
@@ -3197,7 +3197,7 @@ dependencies = [
  "age",
  "base64 0.23.1",
  "bech32 0.12.0",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "gradient-secret",
  "hex",
  "sha2 0.11.1",
@@ -3350,7 +3350,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "hyper",
- "nix",
+ "nix 0.31.3",
  "object_store",
  "reqwest",
  "rkyv",
@@ -3455,7 +3455,7 @@ dependencies = [
  "gradient-secret",
  "gradient-wildcard",
  "ipnet",
- "nix",
+ "nix 0.31.3",
  "prometheus",
  "ractor",
  "reqwest",
@@ -3657,7 +3657,7 @@ dependencies = [
  "hex",
  "ipnet",
  "libc",
- "nix",
+ "nix 0.31.3",
  "nix-bindings",
  "percent-encoding",
  "rand 0.10.3",
@@ -3757,7 +3757,7 @@ dependencies = [
 [[package]]
 name = "harmonia-daemon"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -3780,7 +3780,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-core"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "serde",
  "serde_json",
@@ -3790,7 +3790,7 @@ dependencies = [
 [[package]]
 name = "harmonia-file-nar"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "bstr",
  "bytes",
@@ -3800,7 +3800,7 @@ dependencies = [
  "futures-util",
  "harmonia-file-core",
  "harmonia-utils-io",
- "nix",
+ "nix 0.32.0",
  "pin-project-lite",
  "serde",
  "serde_json",
@@ -3814,7 +3814,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "async-stream",
  "bstr",
@@ -3848,7 +3848,7 @@ dependencies = [
 [[package]]
 name = "harmonia-protocol-derive"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3858,7 +3858,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-aterm"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "bytes",
  "harmonia-store-content-address",
@@ -3874,7 +3874,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-build-result"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "harmonia-store-derivation",
  "num_enum",
@@ -3885,7 +3885,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-content-address"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "derive_more",
  "harmonia-store-path",
@@ -3897,7 +3897,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-db"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "foldhash 0.2.0",
  "harmonia-store-content-address",
@@ -3914,7 +3914,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-derivation"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "bytes",
  "data-encoding",
@@ -3933,7 +3933,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "derive_more",
  "harmonia-utils-base-encoding",
@@ -3946,7 +3946,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-path-info"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "harmonia-store-content-address",
  "harmonia-store-path",
@@ -3958,7 +3958,7 @@ dependencies = [
 [[package]]
 name = "harmonia-store-remote"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "async-stream",
  "futures-core",
@@ -3978,7 +3978,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-base-encoding"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3988,7 +3988,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-hash"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -4006,13 +4006,13 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-io"
 version = "0.0.0-alpha.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "bytes",
  "futures-util",
  "harmonia-utils-hash",
  "libc",
- "nix",
+ "nix 0.32.0",
  "pin-project-lite",
  "tokio",
 ]
@@ -4020,7 +4020,7 @@ dependencies = [
 [[package]]
 name = "harmonia-utils-signature"
 version = "3.3.0"
-source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#d63aba254a8e54914270c4be147a4539c071ac61"
+source = "git+https://github.com/DerDennisOP/harmonia.git?branch=build-resource-usage#9b85c80e350d37dc62c2d0395caab0d4bd5b3f52"
 dependencies = [
  "data-encoding",
  "ed25519-dalek",
@@ -4877,9 +4877,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -4971,7 +4971,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3d0581a75c45969c63afd2bb87b1d8b25cfcc556c7a918cf9bb13b0fe8d2381"
 dependencies = [
- "nix",
+ "nix 0.31.3",
  "serde",
  "windows-sys 0.61.2",
 ]
@@ -5189,9 +5189,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "nix-bindings"
 version = "0.2356.0"
-source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#3aea84e66ce070b0b42b62f5791273c723e394a7"
+source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#0c8cd3a9eeb63368373199cd887d277f5d227311"
 dependencies = [
  "nix-bindings-sys",
 ]
@@ -5199,7 +5212,7 @@ dependencies = [
 [[package]]
 name = "nix-bindings-sys"
 version = "0.2356.0"
-source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#3aea84e66ce070b0b42b62f5791273c723e394a7"
+source = "git+https://github.com/DerDennisOP/nix-bindings?branch=feat%2Fnix-2.36.0#0c8cd3a9eeb63368373199cd887d277f5d227311"
 dependencies = [
  "bindgen",
  "cc",
@@ -5253,7 +5266,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5604,7 +5617,7 @@ dependencies = [
  "hyper",
  "itertools 0.15.0",
  "md-5",
- "nix",
+ "nix 0.31.3",
  "parking_lot",
  "percent-encoding",
  "quick-xml",
@@ -5764,7 +5777,7 @@ checksum = "9cf20a545b305cf1da722b236b5155c9bb35f1d5ceb28c048bd96ca842f41b5b"
 dependencies = [
  "android_system_properties",
  "log",
- "nix",
+ "nix 0.31.3",
  "objc2",
  "objc2-foundation",
  "objc2-ui-kit",
@@ -6540,7 +6553,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6877,19 +6890,18 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags",
  "fallible-iterator",
@@ -6916,7 +6928,7 @@ dependencies = [
  "cipher 0.5.2",
  "crypto-bigint",
  "ctr 0.10.1",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "delegate",
  "der 0.8.2",
@@ -6974,7 +6986,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
 dependencies = [
  "log",
- "nix",
+ "nix 0.31.3",
  "ssh-encoding",
  "windows-sys 0.61.2",
 ]
@@ -7108,7 +7120,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7167,7 +7179,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7956,14 +7968,12 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -8343,7 +8353,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9252,7 +9262,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ba782755fc073877e567c2253c0be48e4aa9a254c232d36d3985dfae0bd5205"
 dependencies = [
  "libc",
- "nix",
+ "nix 0.31.3",
 ]
 
 [[package]]
@@ -9431,7 +9441,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
