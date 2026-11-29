@@ -2794,6 +2794,7 @@ dependencies = [
  "gradient-util",
  "gradient-wire",
  "inventory",
+ "proptest",
  "sea-orm",
  "sea-orm-migration",
  "serde",

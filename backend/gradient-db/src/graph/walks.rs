@@ -149,35 +149,37 @@ pub fn eval_closure_cte_body() -> String {
     )
 }
 
-pub fn reachable_derivations_cte() -> String {
-    format!("WITH RECURSIVE {}", reachable_derivations_cte_body())
+pub fn derivation_is_garbage_collection_root_predicate(derivation: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {derivation}) \
+         OR EXISTS (SELECT 1 FROM entry_point ep WHERE ep.derivation = {derivation}))"
+    )
 }
 
-pub fn reachable_derivations_cte_body() -> String {
-    dependency_closure_cte_body(
-        "reachable",
-        "SELECT derivation FROM entry_point UNION SELECT derivation FROM build_job",
+const GC_CANDIDATE_UPWARD_DEPENDENT_WALK_CTE_NAME_SUFFIX: &str = "_upward_dependent_walk";
+
+pub fn build_gc_root_reachability_cte_bodies(name: &str, seed_select: &str) -> String {
+    let upward_name = format!("{name}{GC_CANDIDATE_UPWARD_DEPENDENT_WALK_CTE_NAME_SUFFIX}");
+    let upward = lateral_step(
+        &upward_name,
+        "CASE WHEN s.is_root THEN c.derivation ELSE s.next END, s.is_root",
+        &format!(
+            "SELECT e.derivation AS next, {root} AS is_root FROM derivation_dependency e \
+             WHERE e.dependency = c.derivation",
+            root = derivation_is_garbage_collection_root_predicate("e.derivation"),
+        ),
+    );
+    let downward = bounded_dependency_closure_cte_body(
+        name,
+        &format!("SELECT derivation FROM {upward_name} WHERE has_direct_root_dependent"),
         ClosureDirection::Dependencies,
-    )
-}
-
-pub fn live_cached_paths_cte() -> String {
+        "",
+        Some(&upward_name),
+    );
     format!(
-        "WITH RECURSIVE {reachable}, {runtime}, {kept}",
-        reachable = reachable_derivations_cte_body(),
-        runtime = runtime_closure_cte_body("runtime", "SELECT derivation FROM reachable"),
-        kept = kept_hashes_cte_body("runtime"),
-    )
-}
-
-pub fn kept_hashes_cte_body(runtime: &str) -> String {
-    format!(
-        "live(hash) AS (\
-         SELECT o.hash FROM derivation_output o JOIN {runtime} t ON t.derivation = o.derivation \
-         UNION \
-         SELECT d.hash FROM derivation d \
-         UNION \
-         SELECT s.hash FROM derivation_input_source s)"
+        "{upward_name}(derivation, has_direct_root_dependent) AS (\
+         SELECT seed.derivation, false FROM ({seed_select}) seed(derivation) \
+         UNION {upward} WHERE NOT c.has_direct_root_dependent), {downward}"
     )
 }
 
@@ -294,26 +296,31 @@ mod tests {
     }
 
     #[test]
-    fn test_live_cached_path_sql_keeps_reachable_derivation_outputs_and_recorded_derivation_and_input_source_hashes()
-     {
-        let cte = norm(&live_cached_paths_cte());
+    fn gc_root_reachability_walks_up_reverse_dependency_then_down_inside_upward_set() {
+        let cte = norm(&build_gc_root_reachability_cte_bodies(
+            "reachable_non_root_derivations",
+            "SELECT $1::uuid",
+        ));
+        let upward = "reachable_non_root_derivations_upward_dependent_walk";
 
         assert!(
-            cte.starts_with("WITH RECURSIVE reachable(derivation) AS ("),
-            "{cte}"
-        );
-        assert!(
             cte.contains(
-                "runtime(derivation) AS (SELECT derivation FROM reachable UNION SELECT s.next"
+                "FROM derivation_dependency e WHERE e.dependency = c.derivation OFFSET 0) s \
+                 WHERE NOT c.has_direct_root_dependent)"
             ),
             "{cte}"
         );
         assert!(
-            cte.contains(concat!(
-                "live(hash) AS (SELECT o.hash FROM derivation_output o ",
-                "JOIN runtime t ON t.derivation = o.derivation UNION ",
-                "SELECT d.hash FROM derivation d UNION ",
-                "SELECT s.hash FROM derivation_input_source s)",
+            cte.contains(&format!(
+                "reachable_non_root_derivations(derivation) AS (SELECT derivation FROM {upward} \
+                 WHERE has_direct_root_dependent UNION"
+            )),
+            "{cte}"
+        );
+        assert!(
+            cte.ends_with(&format!(
+                "WHERE e.derivation = c.derivation OFFSET 0) s OFFSET 0) t \
+                 WHERE EXISTS (SELECT 1 FROM {upward} x WHERE x.derivation = t.next))"
             )),
             "{cte}"
         );
@@ -402,27 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn reachable_cte_closes_over_roots_and_dependency_edges() {
-        let cte = norm(&reachable_derivations_cte());
-        assert!(
-            cte.contains("FROM entry_point"),
-            "entry points are roots: {cte}"
-        );
-        assert!(
-            cte.contains("FROM build_job"),
-            "build_job derivations are roots: {cte}"
-        );
-        assert!(
-            cte.contains("SELECT e.dependency AS next"),
-            "recursion walks toward dependencies (the inputs a root needs): {cte}"
-        );
-    }
-
-    #[test]
     fn every_recursive_term_is_fenced_into_a_nested_loop() {
         for cte in [
             norm(&eval_closure_cte()),
-            norm(&reachable_derivations_cte()),
+            norm(&build_gc_root_reachability_cte_bodies(
+                "reachable",
+                "SELECT $1::uuid",
+            )),
             norm(&dependency_closure_cte(
                 "wanted_by",
                 "SELECT $1::uuid",

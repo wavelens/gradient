@@ -24,7 +24,7 @@ All shared walks live in `gradient-db/src/graph/walks.rs` in the backend. Each c
 |---|---|---|
 | Build closure, failure cascade | `dependency_closure_cte` | Yes |
 | Runtime closure (`kind IN (1, 2)`) | `runtime_closure_cte` | Yes |
-| GC keep-set | `live_cached_paths_cte` | Yes |
+| GC reachability check from candidates | `build_gc_root_reachability_cte_bodies` | Yes |
 | Walk completeness | `graph/walk_completeness.rs` (hand-written) | Yes |
 | Runtime recount | `graph/runtime_can_start.rs`, `recount_sql` | No |
 | Task board dependency counts | `task_board/mod.rs`, `DEP_COUNTS_SQL` | No |
