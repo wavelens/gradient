@@ -42,6 +42,7 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             store_path_mapping: Arc::clone(&state.extensions.store_path_mapping),
             period: secs(config.cache.sign_sweep_interval_secs),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
+            last_orphan_claim_repair_examined_cached_path_id: Default::default(),
             last_signing_started_at: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
