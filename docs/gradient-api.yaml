@@ -7410,8 +7410,8 @@ paths:
         Stores a connection token pasted from servers.gradient.ci. `scope = project` creates a
         worker registration for the project (same permission as registering a worker);
         `scope = team` creates a worker of the team (Admin in the team). The server
-        dials `wss://<gradientCi.url host>/proto` within 15 s, a team connection only once a
-        project grants the team its workers. Turned off by `gradientCi.enable = false`.
+        can dial `/proto` on the host from `gradientCi.computeShopBaseUrl` within 15 seconds, with `wss://`, or with `ws://` when `http://` is in that URL.
+        Connections for a team wait until a project can give its workers to the team. Turned off by `gradientCi.enable = false`.
       operationId: connectGradientCi
       requestBody:
         content:

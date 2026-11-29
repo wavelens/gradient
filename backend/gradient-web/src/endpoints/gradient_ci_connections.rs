@@ -147,7 +147,7 @@ impl StoredToken {
     operation_id = "connectGradientCi",
     tag = "workers",
     summary = "Connect Gradient.CI Servers",
-    description = "Stores a connection token pasted from servers.gradient.ci. `scope = project` creates a\nworker registration for the project (same permission as registering a worker);\n`scope = team` creates a worker of the team (Admin in the team). The server\ndials `wss://<gradientCi.url host>/proto` within 15 s, a team connection only once a\nproject grants the team its workers. Turned off by `gradientCi.enable = false`.",
+    description = "Stores a connection token pasted from servers.gradient.ci. `scope = project` creates a\nworker registration for the project (same permission as registering a worker);\n`scope = team` creates a worker of the team (Admin in the team). The server\ncan dial `/proto` on the host from `gradientCi.computeShopBaseUrl` within 15 seconds, with `wss://`, or with `ws://` when `http://` is in that URL.\nConnections for a team wait until a project can give its workers to the team. Turned off by `gradientCi.enable = false`.",
     request_body = ConnectionRequest,
     responses((status = OK, description = "Connection stored", body = ConnectionResponse), WebError)
 )]
