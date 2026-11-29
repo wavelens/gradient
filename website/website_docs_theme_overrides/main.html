@@ -1,0 +1,12 @@
+{#
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+#}
+{% extends "base.html" %}
+
+{% block extrahead %}
+  <link rel="stylesheet" href="/fonts/inter.css">
+  <link rel="stylesheet" href="/fonts/space-mono.css">
+  <link rel="stylesheet" href="{{ 'website-docs.css' | url }}">
+  <script src="{{ 'mermaid.min.js' | url }}"></script>
+{% endblock %}

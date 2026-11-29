@@ -85,6 +85,7 @@
       gradient = pkgs.callPackage ./nix/packages/gradient.nix { inherit craneLib; };
       gradient-logo = pkgs.callPackage ./nix/packages/gradient-logo.nix { };
       gradient-frontend = pkgs.callPackage ./nix/packages/gradient-frontend.nix { inherit gradient-logo; };
+      website = pkgs.callPackage ./nix/packages/website.nix { };
       gradient-cli = pkgs.callPackage ./nix/packages/gradient-cli.nix {
         inherit craneLib;
         cargoFeatures = [ "nix" ];

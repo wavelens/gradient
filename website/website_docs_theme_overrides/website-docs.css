@@ -1,0 +1,36 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+:root {
+  --md-text-font: 'Inter';
+  --md-code-font: 'Space Mono';
+}
+
+body[data-md-color-primary] {
+  --md-primary-fg-color: #e9edf2;
+  --md-primary-fg-color--light: #eaeef2;
+  --md-primary-fg-color--dark: #d1d9e2;
+  --md-primary-bg-color: #1f2328;
+  --md-primary-bg-color--light: #525a62;
+  --md-accent-fg-color: #366340;
+  --md-typeset-a-color: #366340;
+}
+
+body[data-md-color-scheme='slate'][data-md-color-primary] {
+  --md-default-bg-color: #0d1118;
+  --md-code-bg-color: #050708;
+  --md-primary-fg-color: #050708;
+  --md-primary-fg-color--light: #0d1118;
+  --md-primary-fg-color--dark: #050708;
+  --md-primary-bg-color: #eaeef2;
+  --md-primary-bg-color--light: #c2c9d1;
+  --md-accent-fg-color: #4ade80;
+  --md-typeset-a-color: #22c55e;
+}
+
+.md-header,
+.md-tabs {
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+}
