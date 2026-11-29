@@ -1,0 +1,43 @@
+{#
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+#}
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ t.title }}{% endblock %}</title>
+  <meta name="description" content="{{ t.description }}">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="alternate" hreflang="{{ switch_lang }}" href="{{ switch_url }}">
+  <link rel="stylesheet" href="/fonts/inter.css">
+  <link rel="stylesheet" href="/fonts/space-mono.css">
+  <link rel="stylesheet" href="/website-pages.css">
+</head>
+<body>
+  <a class="skip-link" href="#content">{{ t.skip_link }}</a>
+  <header class="site-header">
+    <a class="brand" href="{{ urls.home }}">
+      <img src="/logo.svg" alt="" width="22" height="28">
+      <span>Gradient</span>
+    </a>
+    <nav class="site-nav">
+      <a href="/docs/">{{ t.nav_docs }}</a>
+      <a href="https://public.gradient.ci">{{ t.nav_instance }}</a>
+      <a href="https://servers.gradient.ci">{{ t.nav_servers }}</a>
+      <a href="https://github.com/wavelens/gradient">{{ t.nav_source }}</a>
+      <a href="{{ switch_url }}" hreflang="{{ switch_lang }}" lang="{{ switch_lang }}">{{ t.other_language }}</a>
+    </nav>
+  </header>
+  <main id="content">
+{% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <span>&copy; 2026 Wavelens GmbH</span>
+    <a href="{{ urls.impressum }}">{{ t.footer_impressum }}</a>
+    <a href="{{ urls.privacy }}">{{ t.footer_privacy }}</a>
+    <a href="https://github.com/wavelens/gradient/blob/main/LICENSE">AGPL-3.0</a>
+  </footer>
+</body>
+</html>

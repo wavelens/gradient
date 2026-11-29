@@ -1,0 +1,94 @@
+{#
+SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+SPDX-License-Identifier: AGPL-3.0-only
+#}
+{% extends "layout.html" %}
+{% macro timeline_row(label, builds) %}
+      <div class="timeline-row">
+        <span class="timeline-label">{{ label }}</span>
+        <div class="timeline-lanes" aria-hidden="true">
+          <span class="bar bar-evaluation" style="--start: 0; --end: 56"></span>
+          {% for start, end in builds %}
+          <span class="bar bar-build" style="--start: {{ start }}; --end: {{ end }}"></span>
+          {% endfor %}
+        </div>
+      </div>
+{% endmacro %}
+{% block content %}
+    <section class="hero">
+      <div class="hero-text">
+        <h1>{{ t.hero_title }}</h1>
+        <p class="lead">{{ t.hero_lead }}</p>
+        <div class="actions">
+          <a class="button button-primary" href="https://public.gradient.ci">{{ t.cta_instance }}</a>
+          <a class="button" href="https://servers.gradient.ci">{{ t.cta_servers }}</a>
+          <a class="text-link" href="/docs/get-started/quick-start/">{{ t.cta_selfhost }}</a>
+        </div>
+      </div>
+      <figure class="timeline">
+        <div class="timeline-legend" aria-hidden="true">
+          <span class="legend-evaluation">{{ t.timeline_evaluation }}</span>
+          <span class="legend-build">{{ t.timeline_builds }}</span>
+        </div>
+{{ timeline_row(t.timeline_others, [(56, 78), (56, 90), (56, 100)]) }}
+{{ timeline_row("Gradient", [(10, 32), (18, 44), (28, 62)]) }}
+        <figcaption>{{ t.timeline_caption }}</figcaption>
+      </figure>
+    </section>
+
+    <section class="options" aria-labelledby="options-title">
+      <h2 id="options-title">{{ t.options_title }}</h2>
+      <div class="option-list">
+        <article class="option">
+          <h3><a href="https://public.gradient.ci">{{ t.nav_instance }}</a></h3>
+          <p class="option-host">public.gradient.ci</p>
+          <p>{{ t.instance_text }}</p>
+        </article>
+        <article class="option">
+          <h3><a href="https://servers.gradient.ci">{{ t.nav_servers }}</a></h3>
+          <p class="option-host">servers.gradient.ci</p>
+          <p>{{ t.servers_text }}</p>
+        </article>
+        <article class="option">
+          <h3><a href="/docs/get-started/quick-start/">{{ t.cta_selfhost }}</a></h3>
+          <p class="option-host">NixOS</p>
+          <p>{{ t.selfhost_text }}</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="compare" aria-labelledby="compare-title">
+      <h2 id="compare-title">{{ t.compare_title }}</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><td></td><th scope="col">Hydra</th><th scope="col">GitHub Actions + Cachix</th><th scope="col">Gradient</th></tr>
+          </thead>
+          <tbody>
+            {% for topic, hydra, actions, gradient in t.compare %}
+            <tr><th scope="row">{{ topic }}</th><td>{{ hydra }}</td><td>{{ actions }}</td><td>{{ gradient }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="features" aria-labelledby="features-title">
+      <h2 id="features-title">{{ t.features_title }}</h2>
+      <dl class="feature-list">
+        {% for name, docs_path, text in t.features %}
+        <div>
+          <dt><a href="/docs/{{ docs_path }}">{{ name }}</a></dt>
+          <dd>{{ text | safe }}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </section>
+
+    <section class="try" aria-labelledby="try-title">
+      <h2 id="try-title">{{ t.try_title }}</h2>
+      <p>{{ t.try_text }} <a href="/docs/get-started/standalone/">{{ t.nav_docs }}</a></p>
+      <pre><code>docker run -dt --name gradient --privileged --cgroupns=host -p 127.0.0.1:8080:80 -v gradient:/var/lib ghcr.io/wavelens/gradient-standalone
+nix run github:wavelens/gradient/latest#standalone</code></pre>
+    </section>
+{% endblock %}
