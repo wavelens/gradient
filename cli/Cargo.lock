@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "connector"
-version = "2.1.0-rc.1"
+version = "2.1.0"
 dependencies = [
  "bytes",
  "futures",
@@ -1238,7 +1238,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gradient-api-types"
-version = "2.1.0-rc.1"
+version = "2.1.0"
 dependencies = [
  "chrono",
  "cron",
@@ -1251,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-cli"
-version = "2.1.0-rc.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-eval"
-version = "2.1.0-rc.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-wildcard"
-version = "2.1.0-rc.1"
+version = "2.1.0"
 
 [[package]]
 name = "h2"

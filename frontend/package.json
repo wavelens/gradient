@@ -1,6 +1,6 @@
 {
   "name": "gradient-frontend",
-  "version": "2.1.0-rc.1",
+  "version": "2.1.0",
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
