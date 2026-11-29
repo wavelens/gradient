@@ -44,6 +44,7 @@ unmaintained = "workspace"
 ignore       = [
   { id = "RUSTSEC-2023-0071", reason = "No fixed rsa release exists. age needs it for RSA SSH keys. See #1181 for details." },
   { id = "RUSTSEC-2026-0543", reason = "No maintained release. See #1182 for the chrono replacement." },
+  { id = "RUSTSEC-2026-0620", reason = "Only nightly builds of curve25519-dalek 4.1.3 have this bug and gradient can build on stable Rust. age 0.11 cannot drop this crate yet, so remove this entry after the age 0.13 release." },
 ]
 
 [sources]
