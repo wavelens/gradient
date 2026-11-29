@@ -14944,7 +14944,7 @@ paths:
       tags:
       - user
       summary: Update user settings
-      description: Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. The changed address can become unverified. The server can send a new verification email if email verification is enabled. Sign-in again can proceed only with a verified address.
+      description: Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. Changes to the address always leave that address unverified. A server with outgoing email can send a new verification email. When email verification is on, sign-in can continue only with a verified address.
       operationId: patchUserSettings
       requestBody:
         content:

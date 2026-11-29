@@ -1291,7 +1291,7 @@ pub async fn get_settings(
     operation_id = "patchUserSettings",
     tag = "user",
     summary = "Update user settings",
-    description = "Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. The changed address can become unverified. The server can send a new verification email if email verification is enabled. Sign-in again can proceed only with a verified address.",
+    description = "Update one or more fields of a user profile. Only fields present in the request body change. Managed users (accounts declared in NixOS configuration) can't change through the API. A new `email` must be a valid address. No other account can have that address. The comparison is case-insensitive. Changes to the address always leave that address unverified. A server with outgoing email can send a new verification email. When email verification is on, sign-in can continue only with a verified address.",
     request_body = PatchUserSettingsRequest,
     responses((status = OK, description = "Settings updated", body = String, content_type = "application/json"), WebError)
 )]
@@ -1313,11 +1313,6 @@ pub async fn patch_settings(
     let user_id = user.id;
     let previous_email_address = user.email.clone();
     let verification_email_recipient_name = user.name.clone();
-    let requires_verification = state
-        .config
-        .email
-        .as_ref()
-        .is_some_and(|e| e.require_verification);
     let mut new_email_verification_token = None;
     let fields = changed_fields([
         ("username", body.username.is_some()),
@@ -1356,14 +1351,14 @@ pub async fn patch_settings(
             return Err(WebError::already_exists(Resource::Email));
         }
 
-        if requires_verification && !email.eq_ignore_ascii_case(&previous_email_address) {
-            let token = gradient_notify::generate_token();
-            auser.email_verified = Set(false);
-            auser.email_verification_token = Set(Some(token.clone()));
-            auser.email_verification_token_expires =
-                Set(Some(gradient_types::now() + Duration::hours(24)));
-            new_email_verification_token = Some((email.clone(), token));
-        }
+        new_email_verification_token =
+            mark_email_unverified_and_replace_verification_token_if_email_changed_case_insensitively(
+                &mut auser,
+                &email,
+                &previous_email_address,
+                state.email.is_enabled(),
+            )
+            .map(|token| (email.clone(), token));
 
         auser.email = Set(email);
     }
@@ -1407,6 +1402,25 @@ pub async fn patch_settings(
     Ok(Json(res))
 }
 
+fn mark_email_unverified_and_replace_verification_token_if_email_changed_case_insensitively(
+    auser: &mut AUser,
+    email: &str,
+    previous_email_address: &str,
+    email_sending_is_configured: bool,
+) -> Option<String> {
+    if email.eq_ignore_ascii_case(previous_email_address) {
+        return None;
+    }
+
+    let token = email_sending_is_configured.then(gradient_notify::generate_token);
+    auser.email_verified = Set(false);
+    auser.email_verification_token = Set(token.clone());
+    auser.email_verification_token_expires = Set(token
+        .as_ref()
+        .map(|_| gradient_types::now() + Duration::hours(24)));
+    token
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PinNames, api_key_info_from_api_key_row_and_pinned_names, is_version};
@@ -1424,6 +1438,51 @@ mod tests {
                 &user, false,
             );
             assert_eq!(info.email_verified, verified);
+        }
+    }
+
+    fn verified_user_row() -> gradient_types::AUser {
+        gradient_types::MUser {
+            email: "owner@example.com".into(),
+            email_verified: true,
+            email_verification_token: Some("old-token".into()),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn changing_email_when_email_sending_is_disabled_marks_email_unverified_and_creates_no_verification_token()
+     {
+        let mut auser = verified_user_row();
+        let token =
+            super::mark_email_unverified_and_replace_verification_token_if_email_changed_case_insensitively(
+                &mut auser,
+                "victim@example.com",
+                "owner@example.com",
+                false,
+            );
+        assert_eq!(token, None);
+        assert_eq!(auser.email_verified, sea_orm::ActiveValue::Set(false));
+        assert_eq!(
+            auser.email_verification_token,
+            sea_orm::ActiveValue::Set(None)
+        );
+    }
+
+    #[test]
+    fn test_saving_same_email_with_any_letter_case_keeps_email_verified_flag() {
+        for email in ["owner@example.com", "Owner@Example.com"] {
+            let mut auser = verified_user_row();
+            let token =
+                super::mark_email_unverified_and_replace_verification_token_if_email_changed_case_insensitively(
+                    &mut auser,
+                    email,
+                    "owner@example.com",
+                    true,
+                );
+            assert_eq!(token, None, "{email}");
+            assert!(!auser.email_verified.is_set(), "{email}");
         }
     }
 
