@@ -23,16 +23,9 @@ use uuid::Uuid;
 use crate::messages::{GcReport, GcRequest};
 use crate::writer::GraphMsg;
 
-fn fresh_cte() -> String {
-    dependency_closure_cte_body(
-        "fresh",
-        "SELECT derivation FROM build_job WHERE created_at >= $2 \
-         UNION SELECT derivation FROM entry_point WHERE created_at >= $2",
-        ClosureDirection::Dependencies,
-    )
-}
-
 const MAX_CONCURRENT_NAR_OBJECT_DELETES: usize = 16;
+
+const MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS: usize = 5_000;
 
 const DELETE_DERIVATIONS_SQL: &str = "WITH RECURSIVE kept(derivation) AS ( \
          SELECT c.id FROM unnest($1::uuid[]) AS c(id) \
@@ -48,22 +41,31 @@ const DELETE_DERIVATIONS_SQL: &str = "WITH RECURSIVE kept(derivation) AS ( \
        AND NOT EXISTS (SELECT 1 FROM kept k WHERE k.derivation = d.id) \
      RETURNING d.id";
 
-fn stale_after_scan_sql() -> String {
+fn candidate_store_path_hashes_still_safe_to_delete_query() -> String {
     format!(
-        "WITH RECURSIVE {fresh}, \
-         roots(derivation) AS ( \
-             SELECT derivation FROM fresh \
-             UNION SELECT id FROM derivation WHERE created_at >= $2 \
-             UNION SELECT derivation FROM derivation_output WHERE created_at >= $2), \
-         {runtime}, {live} \
-         SELECT u.h AS hash FROM unnest($1::text[]) AS u(h) \
-         WHERE NOT EXISTS (SELECT 1 FROM live l WHERE l.hash = u.h)",
-        fresh = fresh_cte(),
-        runtime = gradient_db::graph::walks::runtime_closure_cte_body(
-            "runtime",
-            "SELECT derivation FROM roots",
+        "WITH not_a_derivation_file_or_input_source AS MATERIALIZED ( \
+             SELECT u.h AS hash FROM unnest($1::text[]) AS u(h) \
+             WHERE NOT EXISTS (SELECT 1 FROM derivation d WHERE d.hash = u.h) \
+               AND NOT EXISTS (SELECT 1 FROM derivation_input_source s WHERE s.hash = u.h)) \
+         SELECT candidate.hash FROM not_a_derivation_file_or_input_source candidate \
+         WHERE NOT EXISTS ( \
+             WITH RECURSIVE {above} \
+             SELECT 1 FROM ( \
+                 SELECT a.derivation, row_number() OVER () AS n FROM above a LIMIT {limit_plus_one}) a \
+             WHERE a.n > {limit} OR EXISTS ( \
+                 SELECT 1 FROM build_job bj WHERE bj.derivation = a.derivation \
+                 UNION ALL SELECT 1 FROM entry_point ep WHERE ep.derivation = a.derivation \
+                 UNION ALL SELECT 1 FROM derivation d \
+                     WHERE d.id = a.derivation AND d.created_at >= $2 \
+                 UNION ALL SELECT 1 FROM derivation_output o \
+                     WHERE o.derivation = a.derivation AND o.created_at >= $2))",
+        above = dependency_closure_cte_body(
+            "above",
+            "SELECT o.derivation FROM derivation_output o WHERE o.hash = candidate.hash",
+            ClosureDirection::WantedBy,
         ),
-        live = gradient_db::graph::walks::kept_hashes_cte_body("runtime"),
+        limit = MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS,
+        limit_plus_one = MAX_DEPENDENT_DERIVATION_UPWARD_WALK_STEPS + 1,
     )
 }
 
@@ -74,10 +76,9 @@ gradient_db::sql! {
 }
 
 gradient_db::sql_fn! {
-    GC_STALE_AFTER_SCAN = stale_after_scan_sql,
+    CANDIDATE_STORE_PATH_HASHES_STILL_SAFE_TO_DELETE_QUERY = candidate_store_path_hashes_still_safe_to_delete_query,
         params = [CachedPathHashes(64), Now],
-        tier = Sweep,
-        flags = [Walk];
+        tier = Sweep;
 }
 
 gradient_db::sql! {
@@ -348,10 +349,12 @@ async fn recheck_path_hashes(
 
     Ok(ctx
         .worker_db
-        .query_all_raw(GC_STALE_AFTER_SCAN.bind([
-            hashes.to_vec().into(),
-            Value::ChronoDateTime(Some(scanned_at)),
-        ]))
+        .query_all_raw(
+            CANDIDATE_STORE_PATH_HASHES_STILL_SAFE_TO_DELETE_QUERY.bind([
+                hashes.to_vec().into(),
+                Value::ChronoDateTime(Some(scanned_at)),
+            ]),
+        )
         .await
         .context("GC: re-check what became live since the scan")?
         .iter()

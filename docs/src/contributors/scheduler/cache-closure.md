@@ -104,7 +104,7 @@ The `cache-maintenance` pass in `gradient-cache/src/schedule.rs` runs on a sched
 | Orphan NAR files | Objects without any referencing row | Older than `gc.narUploadGraceHours` (24 h) |
 
 - **Derivation re-check:** the graph writer can delete a listed derivation only if the current rows still leave it unreachable. Any job, entry point or dependent outside the list will keep the derivation and its listed closure alive.
-- **Path re-check:** re-check each chunk of paths against roots created after the scan (`scanned_at`). Remove objects only for rows the graph writer reported as retired.
+- **Path re-check:** The graph writer can split enumerated paths into chunks of 64 and process each chunk in one transaction. Paths stay when the path is a `.drv` file or an input source for any derivation. A walk can start at a derivation with that output and follow dependents. Paths also stay when that walk can reach a job, an entry point, or a derivation or output that came after the scan (`scanned_at`). Paths stay when a walk can cover more than 5000 derivations. Object deletion can happen only for rows that the graph writer can report as retired.
 - **Live paths:** outputs of the keep-set's runtime closure, plus the `.drv` NAR and `inputSrcs` of every reachable derivation.
 - **Fetch time:** every NAR download bumps `cached_path_signature.last_fetched_at` and `fetch_count` (`gradient-web/src/endpoints/caches/nar.rs`).
 - **Per-cache storage use:** a cache's use is the sum over its own claims. Evicting a cache's unused claim lowers that cache's use, even while another cache keeps the path.

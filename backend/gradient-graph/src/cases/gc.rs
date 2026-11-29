@@ -335,6 +335,42 @@ async fn c07_the_output_of_a_build_input_of_a_pending_named_parent_is_live() {
 }
 
 #[tokio::test]
+async fn c07b_cached_output_path_without_build_job_is_live_when_dependent_derivation_has_build_job_and_entry_point()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .build_status(BuildStatus::Queued)
+            .derivation(B)
+            .walked()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Completed)
+            .cached_output(B),
+    )
+    .await;
+
+    gc_paths(&case, [B_OUT.to_owned()]).await;
+
+    let path = stored(&case, B_OUT).await;
+    assert!(
+        path,
+        "Path re-checks keep B_OUT because of a dependency from derivation A with the job to B."
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn c08_evaluation_gc_cascades_jobs_and_a_live_evaluation_adopts_the_open_builds() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = Case::start(

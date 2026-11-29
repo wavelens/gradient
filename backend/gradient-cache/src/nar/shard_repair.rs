@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::expiry::MAX_CACHED_PATH_HASHES_PER_RETIRE_TRANSACTION;
+use super::expiry::MAX_CACHED_PATH_HASHES_PER_GC_REQUEST;
 use anyhow::{Context, Result};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::{GcRequest, Graph};
@@ -117,7 +117,7 @@ async fn purge_zombie_cached_paths(
     }
 
     let mut purged = 0u64;
-    for chunk in zombies.chunks(MAX_CACHED_PATH_HASHES_PER_RETIRE_TRANSACTION) {
+    for chunk in zombies.chunks(MAX_CACHED_PATH_HASHES_PER_GC_REQUEST) {
         match graph
             .gc(GcRequest::RetireCachedPathsWithMissingNarFiles {
                 ids: chunk.to_vec(),

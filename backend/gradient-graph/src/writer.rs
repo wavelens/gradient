@@ -17,7 +17,7 @@ use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use sea_orm::{ConnectionTrait, TransactionTrait};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
@@ -74,6 +74,15 @@ impl GraphWriterTransactionLimits {
         }
     }
 
+    pub const fn for_maintenance_unit(message_kind: &'static str) -> Self {
+        Self {
+            message_kind,
+            transaction_wall_clock_time_limit: Duration::from_secs(30),
+            statement_lock_wait_timeout: Duration::from_secs(2),
+            max_transaction_attempts: 2,
+        }
+    }
+
     pub const fn for_consistency_check_step(step: BuildGraphConsistencyCheckStep) -> Self {
         Self::for_consistency_check_message_kind(step.step_name())
     }
@@ -122,6 +131,7 @@ pub enum GraphMsg {
     Demote(Demotion, Reply<DemoteReport>),
     Gc(GcRequest, Reply<GcReport>),
     Flush,
+    RunNextMaintenanceUnit,
 }
 
 pub struct GraphArgs {
@@ -137,6 +147,15 @@ pub struct GraphState {
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     flush_pending: bool,
+    maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
+    run_next_maintenance_unit_message_is_queued: bool,
+}
+
+enum QueuedMaintenanceWork {
+    Transition(Box<Transition>, Reply<TransitionReport>),
+    Requeue(RequeueScope, Reply<u64>),
+    Demote(Demotion, Reply<DemoteReport>),
+    Gc(GcRequest, Reply<GcReport>),
 }
 
 impl GraphState {
@@ -174,6 +193,8 @@ impl Actor for GraphWriter {
             queued_upstream_probe_answers: Vec::new(),
             nars: Vec::new(),
             flush_pending: false,
+            maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
+            run_next_maintenance_unit_message_is_queued: false,
         })
     }
 
@@ -184,6 +205,32 @@ impl Actor for GraphWriter {
         st: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match msg {
+            GraphMsg::RunNextMaintenanceUnit => {
+                st.run_next_maintenance_unit_message_is_queued = false;
+                flush(&myself, st).await;
+                run_next_maintenance_work(st).await;
+                send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
+                    &myself, st,
+                );
+            }
+            GraphMsg::Transition(
+                t @ (Transition::RunConsistencyCheckStep { .. }
+                | Transition::DemoteCompletedBuildsMissingNeededStoredOutputCopies),
+                reply,
+            ) => queue_maintenance_work(
+                &myself,
+                st,
+                QueuedMaintenanceWork::Transition(Box::new(t), reply),
+            ),
+            GraphMsg::Requeue(scope, reply) => {
+                queue_maintenance_work(&myself, st, QueuedMaintenanceWork::Requeue(scope, reply))
+            }
+            GraphMsg::Demote(demotion, reply) => {
+                queue_maintenance_work(&myself, st, QueuedMaintenanceWork::Demote(demotion, reply))
+            }
+            GraphMsg::Gc(request, reply) => {
+                queue_maintenance_work(&myself, st, QueuedMaintenanceWork::Gc(request, reply))
+            }
             GraphMsg::Record(batch, reply) => {
                 st.queued_rows += batch.derivations.len();
                 st.queued.push((batch, reply));
@@ -215,66 +262,114 @@ impl Actor for GraphWriter {
             }
             GraphMsg::Transition(t, reply) => {
                 flush(&myself, st).await;
-                let limits = graph_writer_transaction_limits_for_transition_message(&t);
-                let t = &t;
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    transition::apply(&scoped, t.clone()).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                let _ = reply.send(result);
-            }
-            GraphMsg::Requeue(scope, reply) => {
-                flush(&myself, st).await;
-                let scope = &scope;
-                let limits = GraphWriterTransactionLimits::for_message_kind("requeue");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    requeue::apply(&scoped, *scope).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                let _ = reply.send(result);
-            }
-            GraphMsg::Demote(demotion, reply) => {
-                flush(&myself, st).await;
-                let object_present =
-                    demote::check_nar_object_exists_in_object_storage(&st.ctx, &demotion).await;
-                let demotion = &demotion;
-                let limits = GraphWriterTransactionLimits::for_message_kind("demote");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    demote::apply(&scoped, demotion.clone(), object_present).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                let result = match result {
-                    Ok(demoted) => Ok(
-                        demote::delete_nar_object_from_object_storage_after_demotion_commit(
-                            &st.ctx, demoted,
-                        )
-                        .await,
-                    ),
-                    Err(e) => Err(e),
-                };
-                let _ = reply.send(result);
-            }
-            GraphMsg::Gc(request, reply) => {
-                flush(&myself, st).await;
-                let request = &request;
-                let limits = GraphWriterTransactionLimits::for_message_kind("gc");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    gc::apply(&scoped, request.clone()).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                if let Ok(report) = &result {
-                    gc::delete_gc_removed_and_orphan_nar_objects(&st.ctx, report).await;
-                }
-                let _ = reply.send(result);
+                let _ = reply.send(apply_transition(st, t).await);
             }
         }
 
         Ok(())
     }
+}
+
+fn queue_maintenance_work(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+    work: QueuedMaintenanceWork,
+) {
+    st.maintenance_work_waiting_behind_foreground_messages
+        .push_back(work);
+    send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
+        myself, st,
+    );
+}
+
+fn send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+) {
+    if !st
+        .maintenance_work_waiting_behind_foreground_messages
+        .is_empty()
+        && !st.run_next_maintenance_unit_message_is_queued
+    {
+        st.run_next_maintenance_unit_message_is_queued = myself
+            .send_message(GraphMsg::RunNextMaintenanceUnit)
+            .is_ok();
+    }
+}
+
+async fn apply_transition(st: &mut GraphState, t: Transition) -> anyhow::Result<TransitionReport> {
+    let limits = graph_writer_transaction_limits_for_transition_message(&t);
+    let t = &t;
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        transition::apply(&scoped, t.clone()).await
+    })
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    result
+}
+
+async fn run_next_maintenance_work(st: &mut GraphState) {
+    let Some(work) = st
+        .maintenance_work_waiting_behind_foreground_messages
+        .pop_front()
+    else {
+        return;
+    };
+    match work {
+        QueuedMaintenanceWork::Transition(t, reply) => {
+            let _ = reply.send(apply_transition(st, *t).await);
+        }
+        QueuedMaintenanceWork::Requeue(scope, reply) => {
+            let _ = reply.send(requeue(st, scope).await);
+        }
+        QueuedMaintenanceWork::Demote(demotion, reply) => {
+            let _ = reply.send(demote(st, demotion).await);
+        }
+        QueuedMaintenanceWork::Gc(request, reply) => {
+            let _ = reply.send(collect_garbage(st, request).await);
+        }
+    }
+}
+
+async fn requeue(st: &mut GraphState, scope: RequeueScope) -> anyhow::Result<u64> {
+    let scope = &scope;
+    let result = transact(
+        &st.ctx,
+        GraphWriterTransactionLimits::for_maintenance_unit("requeue"),
+        move |scoped| async move { requeue::apply(&scoped, *scope).await },
+    )
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    result
+}
+
+async fn demote(st: &mut GraphState, demotion: Demotion) -> anyhow::Result<DemoteReport> {
+    let object_present =
+        demote::check_nar_object_exists_in_object_storage(&st.ctx, &demotion).await;
+    let demotion = &demotion;
+    let result = transact(
+        &st.ctx,
+        GraphWriterTransactionLimits::for_maintenance_unit("demote"),
+        move |scoped| async move { demote::apply(&scoped, demotion.clone(), object_present).await },
+    )
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    Ok(demote::delete_nar_object_from_object_storage_after_demotion_commit(&st.ctx, result?).await)
+}
+
+async fn collect_garbage(st: &mut GraphState, request: GcRequest) -> anyhow::Result<GcReport> {
+    let request = &request;
+    let result = transact(
+        &st.ctx,
+        GraphWriterTransactionLimits::for_maintenance_unit("gc"),
+        move |scoped| async move { gc::apply(&scoped, request.clone()).await },
+    )
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    if let Ok(report) = &result {
+        gc::delete_gc_removed_and_orphan_nar_objects(&st.ctx, report).await;
+    }
+    result
 }
 
 fn graph_writer_transaction_limits_for_transition_message(
