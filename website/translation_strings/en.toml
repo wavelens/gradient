@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+# SPDX-License-Identifier: AGPL-3.0-only
+
+title = "Gradient: Nix CI for teams"
+description = "Gradient can evaluate and build Nix flakes on a pool of workers, start builds during evaluation and serve results from a built-in binary cache."
+other_language = "Deutsch"
+skip_link = "Skip to content"
+
+nav_docs = "Documentation"
+nav_instance = "Free instance"
+nav_servers = "Build server"
+nav_source = "Source code"
+
+hero_title = "Nix CI for teams"
+hero_lead = "Build every flake once. Cache the result for everyone, on any machine."
+cta_instance = "Use free instance"
+cta_servers = "Buy build server"
+cta_selfhost = "Self-host"
+
+timeline_caption = "A build can start while evaluation is still running. Hydra and GitHub Actions wait for the whole evaluation to finish first."
+timeline_others = "Hydra, GitHub Actions"
+timeline_evaluation = "Evaluation"
+timeline_builds = "Build"
+
+options_title = "Three Ways to Use Gradient"
+instance_text = "Sign in with GitHub to build public repositories for free."
+servers_text = "Rent build machines in Frankfurt with vCPU-hour billing. A machine can connect to a free instance or a customer-hosted Gradient server."
+selfhost_text = "Set up a server, local workers, PostgreSQL and a reverse proxy with a single NixOS module."
+selfhost_link = "Read quickstart"
+
+compare_title = "Gradient Alongside Hydra and GitHub Actions"
+compare = [
+  ["Build start", "After the full evaluation", "After the full evaluation", "During ongoing evaluation"],
+  ["Evaluation", "On a server, one machine only", "In each job, the runner cap", "On workers, capacity can match the worker count"],
+  ["Nix store", "Server and builders keep it", "All jobs start empty and fetch the closure each time", "Workers keep it between builds"],
+  ["Build outputs", "Everything through the server", "Pushed from the runner to Cachix", "Large outputs go from worker straight to S3"],
+  ["Server host", "Needs a writable Nix store", "Hosted by GitHub", "No Nix store needed, microVMs supported"],
+  ["Heavy build jobs", "Static machine list with speed factors", "Fixed size of runner", "Placement based on memory predicted from past builds"],
+  ["Private cache", "One store per instance", "Free plan: 5 GB, full closures fill it fast", "Per-project cache, access control, on self-hosted S3 or disk"],
+  ["Import from derivation (IFD)", "Not actively supported", "Built by the runner inside the job", "Built on the workers as shared builds, cached and logged like any build"],
+]
+
+features_title = "Features"
+features = [
+  ["Git Host Integration", "guides/github/", "GitHub, Gitea / Forgejo, GitLab: run a build on push and on pull request, then send status checks back."],
+  ["Build Before Pushing", "guides/build-before-push/", "CI workers build uncommitted changes with <code>gradient build</code>."],
+  ["Built-in Binary Cache", "concepts/caches/", "A per-project cache with S3 storage, signing and sharing across projects."],
+  ["Scales With Workers", "concepts/workers/", "Evaluation and build both run on workers. Extra machines give more capacity."],
+  ["MCP Server", "guides/mcp/", "Any AI assistant can read failed builds, logs and evaluations."],
+  ["Pull Deployment", "guides/pull-deployment/", "A machine can fetch the latest prebuilt NixOS configuration on its own and switch to it."],
+  ["Declarative Setup", "reference/state/", "Build-time checks validate the NixOS options for users, projects, caches and workers."],
+  ["SSO and Teams", "guides/sso/", "OIDC login, SCIM provisioning and roles and invitations for each project and each cache."],
+]
+
+try_title = "Try Gradient on a local machine"
+try_text = "A standalone instance can run everything in a single container or VM. Try this setup first on a personal repository."
+
+footer_impressum = "Imprint"
+footer_privacy = "Privacy"

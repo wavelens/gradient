@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+# SPDX-License-Identifier: AGPL-3.0-only
+
+title = "Gradient: Nix-CI für Teams"
+description = "Gradient evaluiert und baut Nix-Flakes auf einem Pool von Workern, startet Builds schon während der Evaluierung und liefert jedes Ergebnis aus einem eingebauten Binary Cache aus."
+other_language = "English"
+skip_link = "Zum Inhalt springen"
+
+nav_docs = "Doku"
+nav_instance = "Kostenlose Instanz"
+nav_servers = "Build-Server"
+nav_source = "Quellcode"
+
+hero_title = "Nix-CI für Teams"
+hero_lead = "Jeder Flake einmal gebaut, auf jeder Maschine, für alle gecacht."
+cta_instance = "Kostenlose Instanz nutzen"
+cta_servers = "Build-Server kaufen"
+cta_selfhost = "Selbst hosten"
+
+timeline_caption = "Ein Build kann starten, während die Evaluierung noch läuft. Hydra und GitHub Actions warten erst auf die ganze Evaluierung."
+timeline_others = "Hydra, GitHub Actions"
+timeline_evaluation = "Evaluierung"
+timeline_builds = "Builds"
+
+options_title = "Drei Wege, Gradient zu nutzen"
+instance_text = "Mit GitHub anmelden und öffentliche Repositories kostenlos bauen."
+servers_text = "Build-Maschinen in Frankfurt mieten, abgerechnet pro vCPU-Stunde. Eine Maschine kann sich mit der kostenlosen Instanz oder mit einem selbst gehosteten Gradient-Server verbinden."
+selfhost_text = "Ein einziges NixOS-Modul richtet Server, einen lokalen Worker, PostgreSQL und den Reverse Proxy ein."
+selfhost_link = "Schnellstart lesen"
+
+compare_title = "Gradient neben Hydra und GitHub Actions"
+compare = [
+  ["Build-Start", "Nach der ganzen Evaluierung", "Nach der ganzen Evaluierung", "Schon während der Evaluierung"],
+  ["Evaluierung", "Auf dem Server, begrenzt auf eine Maschine", "In jedem Job, begrenzt durch den Runner", "Auf den Workern, wächst mit ihrer Anzahl"],
+  ["Nix-Store", "Bleibt auf Server und Buildern", "Leer in jedem Job, jeder Job lädt seine Closure neu", "Bleibt auf den Workern zwischen Builds"],
+  ["Build-Ausgaben", "Alles über den Server", "Vom Runner zu Cachix hochgeladen", "Große Ausgaben gehen vom Worker direkt zu S3"],
+  ["Server-Host", "Braucht einen beschreibbaren Nix-Store", "Von GitHub gehostet", "Braucht keinen Nix-Store, bereit für Micro-VMs"],
+  ["Schwere Builds", "Feste Maschinenliste mit Geschwindigkeitsfaktoren", "Feste Runner-Größen", "Platziert nach vorhergesagtem Speicher, gelernt aus früheren Builds"],
+  ["Private Caches", "Ein Store für die ganze Instanz", "Kostenloser Plan: 5 GB, schnell voll durch ganze Closures", "Cache pro Projekt mit Zugriffskontrolle, auf eigenem S3 oder Disk"],
+  ["Import from Derivation (IFD)", "Nicht aktiv unterstützt", "Vom Runner im Job gebaut", "Auf den Workern als geteilte Builds gebaut, gecacht und geloggt wie jeder Build"],
+]
+
+features_title = "Funktionen"
+features = [
+  ["Git-Host-Integration", "guides/github/", "GitHub, Gitea / Forgejo und GitLab: Builds bei Push und Pull Request, Status-Checks gehen zurück."],
+  ["Bauen vor dem Pushen", "guides/build-before-push/", "Nicht committete Änderungen mit <code>gradient build</code> auf den CI-Workern bauen."],
+  ["Eingebauter Binary Cache", "concepts/caches/", "Caches pro Projekt mit S3-Speicher, Signierung und Teilen zwischen Projekten."],
+  ["Skaliert mit Workern", "concepts/workers/", "Evaluierung und Builds laufen auf Workern, jede weitere Maschine bringt mehr Kapazität."],
+  ["MCP-Server", "guides/mcp/", "Fehlgeschlagene Builds, Logs und Evaluierungen, lesbar für jeden KI-Assistenten."],
+  ["Pull-Deployment", "guides/pull-deployment/", "Maschinen holen ihre zuletzt gebaute NixOS-Konfiguration selbst und wechseln darauf."],
+  ["Deklaratives Setup", "reference/state/", "Benutzer, Projekte, Caches und Worker als NixOS-Optionen, beim Build geprüft."],
+  ["SSO und Teams", "guides/sso/", "OIDC-Login, SCIM-Provisionierung, Rollen und Einladungen pro Projekt und Cache."],
+]
+
+try_title = "Gradient lokal ausprobieren"
+try_text = "Die Standalone-Instanz läuft komplett in einem Container oder einer VM. Gut für einen ersten Test mit einem persönlichen Repository."
+
+footer_impressum = "Impressum"
+footer_privacy = "Datenschutz"
