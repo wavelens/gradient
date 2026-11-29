@@ -16,7 +16,7 @@ use crate::graph::can_start::{
     ids, lock_seed_shared_builds, lock_shared_builds, lost_fetchability, promote,
     seed_blocking_deps, unpromote_ungated, update_and_settle_need,
 };
-use crate::graph::predicates::output_needed_predicate;
+use crate::graph::predicates::{open_predicate, output_needed_predicate};
 use crate::graph::runtime_can_start::{
     complete_among, lost_completeness, reset_uncached_producers,
 };
@@ -31,16 +31,25 @@ fn needed_outputs_sql() -> String {
     )
 }
 
+/// Only an entry point for that derivation or a wanted open parent can make an output needed.
+/// Those rows form the start of the lookup. They avoid a scan of all parents of all builds
+/// that have unneeded outputs.
 fn unneeded_outputs_now_needed_sql() -> String {
     format!(
         "SELECT db.derivation FROM derivation_build db \
          WHERE db.unneeded_outputs <> '{{}}' AND db.status <> {building} AND {idle} \
+           AND db.derivation IN (SELECT ep.derivation FROM entry_point ep \
+                                 UNION ALL \
+                                 SELECT e.dependency FROM derivation_build p \
+                                 JOIN derivation_dependency e ON e.derivation = p.derivation \
+                                 WHERE p.wanted AND {open}) \
            AND EXISTS (SELECT 1 FROM derivation_output o \
                        WHERE o.derivation = db.derivation AND o.name = ANY(db.unneeded_outputs) \
                          AND {needed}) \
          ORDER BY db.derivation",
         building = crate::sql::status::build(gradient_entity::build::BuildStatus::Building),
         idle = no_open_assignment_predicate(&build_job_key_sql("db.id")),
+        open = open_predicate("p"),
         needed = output_needed_predicate("o"),
     )
 }
