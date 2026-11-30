@@ -2621,6 +2621,31 @@ mod tests {
     }
 
     #[test]
+    fn a_refit_keeps_the_known_output_size_of_a_pending_build() {
+        let mut tracker = JobTracker::new();
+        let mut job = build_job(gradient_fixtures::ids::project_id(), vec![]);
+        let PendingJob::Build(build) = &mut job else {
+            unreachable!()
+        };
+        build.estimate.output_nar_bytes = Some(1_000);
+        build.estimate.output_nar_bytes_known = true;
+        tracker.add_pending("known".into(), job);
+
+        tracker.learn_estimates(vec![(
+            "known".into(),
+            BuildEstimate {
+                output_nar_bytes: Some(5_000),
+                ..BuildEstimate::default()
+            },
+        )]);
+
+        let Some(PendingJob::Build(build)) = tracker.pending_job("known") else {
+            unreachable!()
+        };
+        assert_eq!(build.estimate.output_nar_bytes, Some(1_000));
+    }
+
+    #[test]
     fn a_pending_build_follows_an_out_of_memory_kill_read_after_its_admission() {
         let mut tracker = JobTracker::new();
         let killed = keyed_build(&mut tracker, "torch", "torch");

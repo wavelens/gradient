@@ -15,7 +15,6 @@ use uuid::Uuid;
 
 pub(crate) struct LoadedSample {
     pub id: Uuid,
-    pub created_at: NaiveDateTime,
     pub oom_killed: bool,
     pub worker_registration_id: Option<WorkerRegistrationId>,
     pub reporting_team_worker_id: Option<TeamWorkerId>,
@@ -59,7 +58,7 @@ impl Changes {
 
 #[derive(Default)]
 pub(crate) struct SampleStore {
-    seen: HashSet<Uuid>,
+    row_positions_by_id: HashMap<Uuid, usize>,
     rows: Vec<LoadedSample>,
     by_pname: HashMap<(String, String), Vec<usize>>,
     out_of_memory_sample_row_positions_by_derivation: HashMap<DerivationId, Vec<usize>>,
@@ -72,12 +71,14 @@ pub(crate) struct SampleStore {
 impl SampleStore {
     pub fn add(&mut self, loaded: Vec<LoadedSample>) {
         for row in loaded {
-            if !self.seen.insert(row.id) {
+            if let Some(&position) = self.row_positions_by_id.get(&row.id) {
+                self.fill_output_size_known_after_upload(position, row.sample.output_nar_bytes);
                 continue;
             }
+            self.row_positions_by_id.insert(row.id, self.rows.len());
             self.changes.record(&row.sample);
             self.samples_changed_since_last_fit = true;
-            self.newest = self.newest.max(Some(row.created_at));
+            self.newest = self.newest.max(Some(row.sample.created_at));
             if row.oom_killed && row.sample.cores.is_some() {
                 self.out_of_memory_sample_row_positions_by_derivation
                     .entry(row.sample.derivation)
@@ -90,6 +91,20 @@ impl SampleStore {
                 .push(self.rows.len());
             self.rows.push(row);
         }
+    }
+
+    fn fill_output_size_known_after_upload(
+        &mut self,
+        position: usize,
+        output_nar_bytes: Option<u64>,
+    ) {
+        let sample = &mut self.rows[position].sample;
+        if sample.output_nar_bytes.is_some() || output_nar_bytes.is_none() {
+            return;
+        }
+        sample.output_nar_bytes = output_nar_bytes;
+        self.changes.record(&self.rows[position].sample);
+        self.samples_changed_since_last_fit = true;
     }
 
     pub fn samples(&self) -> Vec<Sample> {
@@ -165,13 +180,13 @@ impl SampleStore {
     }
 
     pub fn prune_before(&mut self, oldest: NaiveDateTime) {
-        if self.rows.iter().all(|r| r.created_at >= oldest) {
+        if self.rows.iter().all(|r| r.sample.created_at >= oldest) {
             return;
         }
         let newest = self.newest;
         let kept: Vec<LoadedSample> = std::mem::take(&mut self.rows)
             .into_iter()
-            .filter(|r| r.created_at >= oldest)
+            .filter(|r| r.sample.created_at >= oldest)
             .collect();
         *self = Self {
             trusted_projects_by_worker_credential: std::mem::take(
@@ -207,7 +222,6 @@ mod tests {
     fn row(id: Uuid, derivation: DerivationId, cores: u32, oom: bool) -> LoadedSample {
         LoadedSample {
             id,
-            created_at: gradient_types::now(),
             oom_killed: oom,
             worker_registration_id: Some(trusted_worker_registration_id()),
             reporting_team_worker_id: None,
@@ -222,6 +236,7 @@ mod tests {
                 build_ms: (!oom).then_some(1.0),
                 output_nar_bytes: None,
                 lower_bound: oom,
+                created_at: gradient_types::now(),
             },
         }
     }
@@ -234,6 +249,24 @@ mod tests {
         store.add(vec![row(id, derivation, 64, false)]);
         store.add(vec![row(id, derivation, 64, false)]);
         assert_eq!(store.samples().len(), 1);
+    }
+
+    #[test]
+    fn a_row_read_again_after_its_upload_learns_the_output_size() {
+        let mut store = SampleStore::default();
+        let id = Uuid::now_v7();
+        let derivation = DerivationId::now_v7();
+        store.add(vec![row(id, derivation, 64, false)]);
+        store.samples_changed_since_last_fit = false;
+        let mut uploaded = row(id, derivation, 64, false);
+        uploaded.sample.output_nar_bytes = Some(4_096);
+
+        store.add(vec![uploaded]);
+
+        assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
+        assert!(store.samples_changed_since_last_fit);
+        store.add(vec![row(id, derivation, 64, false)]);
+        assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
     }
 
     #[test]

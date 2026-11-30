@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::estimate::BuildEstimate;
-use crate::score::context::{InstanceContext, SubstituteCost, WorkerMetricsView};
+use crate::score::context::{InstanceContext, SubstituteCost, UploadCost, WorkerMetricsView};
 use crate::score::rule::{JobContext, ScoreRule, WorkerContext};
 use crate::score::weights;
 
@@ -28,6 +28,7 @@ pub enum Fallback {
     PerPathSecs,
     OutputNarSize,
     SubstituteCost,
+    UploadCost,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -148,7 +149,7 @@ fn upload_secs(
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> f64 {
-    transfer_secs(Transfer {
+    let bandwidth_secs = transfer_secs(Transfer {
         nar_bytes: output_nar_bytes,
         worker_mbps: speed(
             worker.and_then(|m| m.upload_speed_mbps),
@@ -164,7 +165,14 @@ fn upload_secs(
         .unwrap_or(weights::STORAGE_WRITE_FALLBACK_MBPS),
         stored_per_nar_byte: stored_per_nar_byte(instance, fallbacks),
         in_flight: instance.uploads_in_flight,
-    })
+    });
+    match known(instance.upload_cost, Fallback::UploadCost, fallbacks) {
+        Some(UploadCost {
+            fixed_secs,
+            secs_per_mb,
+        }) => bandwidth_secs.max(fixed_secs + output_nar_bytes / BYTES_PER_MB * secs_per_mb),
+        None => bandwidth_secs,
+    }
 }
 
 fn core_ratio(built_on: Option<f64>, runs_on: Option<f64>) -> f64 {
@@ -374,8 +382,17 @@ impl ScoreRule for EstimatedTimeRule {
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
     ) -> f64 {
-        let estimate = estimate(job, worker, instance).total().min(self.cap_secs);
-        self.points_per_sec * (self.cap_secs - estimate)
+        self.score_with_estimate(job, worker, instance, &estimate(job, worker, instance))
+    }
+
+    fn score_with_estimate(
+        &self,
+        _job: &JobContext<'_>,
+        _worker: &WorkerContext<'_>,
+        _instance: &InstanceContext,
+        estimate: &TimeEstimate,
+    ) -> f64 {
+        self.points_per_sec * (self.cap_secs - estimate.total().min(self.cap_secs))
     }
 
     fn description(&self) -> &'static str {
@@ -621,6 +638,36 @@ mod tests {
         assert!((e.upload_secs - 20.0).abs() < 1e-9);
         assert_eq!(e.total(), e.upload_secs);
         assert_eq!(e.build_secs, 0.0);
+        assert!(e.fallbacks.contains(&Fallback::UploadCost), "{e:?}");
+    }
+
+    #[test]
+    fn an_upload_takes_the_fitted_cost_unless_the_worker_bandwidth_is_slower() {
+        let job = build_job(BuildEstimate {
+            output_nar_bytes: Some(GIGABYTE_BYTES),
+            ..built(100_000)
+        });
+        let inst = InstanceContext {
+            storage_write_mbps: Some(1_000_000.0),
+            upload_cost: Some(UploadCost {
+                fixed_secs: 0.2,
+                secs_per_mb: 0.01,
+            }),
+            ..Default::default()
+        };
+        let upload = |mbps: f32| {
+            let w = worker(WorkerMetricsView {
+                upload_speed_mbps: Some(mbps),
+                ..Default::default()
+            });
+            estimate(&ctx(&job, 0, true), &w, &inst)
+        };
+
+        let fast = upload(100_000.0);
+        let slow = upload(80.0);
+        assert!((fast.upload_secs - 10.2).abs() < 1e-9, "{fast:?}");
+        assert!((slow.upload_secs - 100.0).abs() < 1e-9, "{slow:?}");
+        assert!(!fast.fallbacks.contains(&Fallback::UploadCost));
     }
 
     #[test]
@@ -729,6 +776,7 @@ mod tests {
                 Fallback::CompressionRatio,
                 Fallback::PerPathSecs,
                 Fallback::OutputNarSize,
+                Fallback::UploadCost,
             ]
         );
     }
@@ -754,6 +802,10 @@ mod tests {
             storage_write_mbps: Some(1_000.0),
             compression_ratio: Some(0.5),
             per_path_secs: Some(0.1),
+            upload_cost: Some(UploadCost {
+                fixed_secs: 0.2,
+                secs_per_mb: 0.01,
+            }),
             ..Default::default()
         };
 

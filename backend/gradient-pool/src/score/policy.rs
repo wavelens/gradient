@@ -86,8 +86,9 @@ impl ScoringPolicy for RulePolicy {
         let mut rules = std::collections::BTreeMap::new();
         let mut vetoes = Vec::new();
         let mut total = 0.0;
+        let estimate = crate::score::rules::estimated_time::estimate(job, worker, instance);
         for r in &self.rules {
-            let s = r.score(job, worker, instance);
+            let s = r.score_with_estimate(job, worker, instance, &estimate);
             total += s;
             rules.insert(r.name().to_string(), s);
             if r.veto(job, worker, instance) {
@@ -98,9 +99,7 @@ impl ScoringPolicy for RulePolicy {
             rules,
             total,
             vetoes,
-            estimate: Some(crate::score::rules::estimated_time::estimate(
-                job, worker, instance,
-            )),
+            estimate: Some(estimate),
         }
     }
 

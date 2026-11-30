@@ -570,6 +570,7 @@ impl BuildAssignMaps {
             .unwrap_or_default();
         if let Some(Some(size)) = self.output_nar_sizes.get(&derivation) {
             estimate.output_nar_bytes = Some(*size);
+            estimate.output_nar_bytes_known = true;
         }
         estimate
     }

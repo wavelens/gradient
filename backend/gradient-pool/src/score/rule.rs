@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use crate::estimate::{BuildEstimate, CoreChoice, NO_ESTIMATE, choose_cores};
 use crate::score::context::{InstanceContext, RamNeed, ScoredJob, WorkerMetricsView};
+use crate::score::rules::estimated_time::TimeEstimate;
 
 static DEFAULT_JOB: LazyLock<ScoredJob<'static>> = LazyLock::new(|| {
     ScoredJob::new_eval(
@@ -104,6 +105,15 @@ pub trait ScoreRule: Send + Sync + std::fmt::Debug {
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
     ) -> f64;
+    fn score_with_estimate(
+        &self,
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+        _estimate: &TimeEstimate,
+    ) -> f64 {
+        self.score(job, worker, instance)
+    }
     /// A veto is holding the job off this worker for the round, regardless of the summed score.
     /// Penalties dragging the sum under the floor could be out-voted by unrelated bonuses.
     fn veto(

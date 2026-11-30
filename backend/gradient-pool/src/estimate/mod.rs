@@ -51,6 +51,7 @@ pub struct BuildEstimate {
     pub ram: Option<LogCurve>,
     pub build_time: Option<LogCurve>,
     pub output_nar_bytes: Option<u64>,
+    pub output_nar_bytes_known: bool,
     pub own_samples: u32,
     pub ram_floor: Vec<(u32, u64)>,
     pub max_cores: Option<u32>,
@@ -61,6 +62,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram: None,
     build_time: None,
     output_nar_bytes: None,
+    output_nar_bytes_known: false,
     own_samples: 0,
     ram_floor: Vec::new(),
     max_cores: None,
@@ -102,7 +104,12 @@ impl BuildEstimate {
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {
-        let output_nar_bytes = self.output_nar_bytes.or(fresh.output_nar_bytes);
+        let output_nar_bytes = if self.output_nar_bytes_known {
+            self.output_nar_bytes
+        } else {
+            fresh.output_nar_bytes.or(self.output_nar_bytes)
+        };
+        let output_nar_bytes_known = self.output_nar_bytes_known || fresh.output_nar_bytes_known;
         let mut ram_floor = fresh.ram_floor.clone();
         ram_floor.extend(
             self.ram_floor
@@ -111,6 +118,7 @@ impl BuildEstimate {
         );
         *self = BuildEstimate {
             output_nar_bytes,
+            output_nar_bytes_known,
             ram_floor,
             ..fresh
         };
@@ -135,5 +143,39 @@ mod tests {
         assert_eq!(killed.ram_mb(16), Some(22_000));
         assert_eq!(killed.ram_mb(64), Some(22_000));
         assert_eq!(killed.ram_mb(8), None);
+    }
+
+    #[test]
+    fn a_fresh_output_size_replaces_the_learned_one_and_a_missing_one_keeps_it() {
+        let mut learned = BuildEstimate {
+            output_nar_bytes: Some(1_000),
+            ..BuildEstimate::default()
+        };
+
+        learned.learn(BuildEstimate {
+            output_nar_bytes: Some(5_000),
+            ..BuildEstimate::default()
+        });
+        assert_eq!(learned.output_nar_bytes, Some(5_000));
+
+        learned.learn(BuildEstimate::default());
+        assert_eq!(learned.output_nar_bytes, Some(5_000));
+    }
+
+    #[test]
+    fn a_learned_output_size_never_replaces_a_known_one() {
+        let mut known = BuildEstimate {
+            output_nar_bytes: Some(1_000),
+            output_nar_bytes_known: true,
+            ..BuildEstimate::default()
+        };
+
+        known.learn(BuildEstimate {
+            output_nar_bytes: Some(5_000),
+            ..BuildEstimate::default()
+        });
+
+        assert_eq!(known.output_nar_bytes, Some(1_000));
+        assert!(known.output_nar_bytes_known);
     }
 }

@@ -36,6 +36,8 @@ const ABORT_CONFIRM_GRACE: Duration = Duration::from_secs(300);
 
 const UNRECLAIMED_JOB_SWEEP_PERIOD: Duration = Duration::from_secs(10);
 
+const LONG_WINDOW_FITS_REUSE_PERIOD: Duration = Duration::from_secs(300);
+
 pub(crate) fn liveness_period(config: &RuntimeConfig) -> Option<Duration> {
     let timeout_secs = config.proto.worker_heartbeat_timeout_secs;
     (timeout_secs != 0)
@@ -241,6 +243,7 @@ impl Pass for UnreclaimedJobSweep {
 pub(crate) struct InstanceMetrics {
     pub(crate) scheduler: Arc<Scheduler>,
     pub(crate) period: Duration,
+    pub(crate) long_window_fits: tokio::sync::Mutex<crate::instance::LongWindowFits>,
 }
 
 impl Pass for InstanceMetrics {
@@ -252,7 +255,7 @@ impl Pass for InstanceMetrics {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        instance_metrics_pass(&self.scheduler)
+        instance_metrics_pass(&self.scheduler, &self.long_window_fits)
             .await
             .map_err(Into::into)
     }
@@ -281,7 +284,10 @@ impl Pass for BuildHistoryRefit {
     }
 }
 
-async fn instance_metrics_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+async fn instance_metrics_pass(
+    scheduler: &Scheduler,
+    cached_fits: &tokio::sync::Mutex<crate::instance::LongWindowFits>,
+) -> anyhow::Result<()> {
     let c = scheduler.counts().await?;
     let counts = crate::instance::InstanceCounts {
         active_builds: c.active_builds,
@@ -296,22 +302,18 @@ async fn instance_metrics_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
         upload_slots: u32::try_from(scheduler.db.config.upload.concurrency.get())
             .unwrap_or(u32::MAX),
     };
-    let ctx = crate::instance::compute_instance_context(
-        &scheduler.db.worker_db,
-        counts,
-        gradient_types::now(),
-    )
-    .await;
-    let fleet_core_score = ctx.cpu_core_score_mean;
+    let now = gradient_types::now();
+    let mut fits = cached_fits.lock().await;
+    fits.refresh_stale(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
+        .await;
+    let ctx =
+        crate::instance::compute_instance_context(&scheduler.db.worker_db, counts, &fits, now)
+            .await;
+    scheduler
+        .scoring
+        .eval_history
+        .store(Arc::new(fits.eval_history(ctx.cpu_core_score_mean)));
     scheduler.scoring.instance.store(Arc::new(ctx));
-
-    let eval_history = crate::instance::compute_eval_history(
-        &scheduler.db.worker_db,
-        gradient_types::now(),
-        fleet_core_score,
-    )
-    .await;
-    scheduler.scoring.eval_history.store(Arc::new(eval_history));
     Ok(())
 }
 

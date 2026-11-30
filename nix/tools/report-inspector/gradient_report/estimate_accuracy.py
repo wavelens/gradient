@@ -35,6 +35,7 @@ FEEDS = {
     "per_path_secs": ("paths",),
     "output_nar_size": ("substitute", "upload"),
     "substitute_cost": ("substitute",),
+    "upload_cost": ("upload",),
 }
 
 SUBJECTS_SQL = (
