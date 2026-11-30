@@ -13,6 +13,7 @@ use gradient_db::cached_paths::{
 };
 use gradient_db::caches::capacity::sum_file_sizes_for_cache;
 use gradient_db::maintenance::gc::scan_deletable_path_hashes;
+use gradient_db::scheduling::build_attempt::latest_attempt_evaluation;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{self, AttemptOutcome};
 use gradient_entity::cache;
@@ -460,8 +461,13 @@ async fn c09_without_an_adopter_a_queued_build_is_skipped_and_a_building_build_f
         let status = case.sb(path).await.status;
         assert_eq!(status, BuildStatus::Skipped, "after 1: sb({path})");
     }
-    let job = case.latest_attempt(C).await.build_job;
-    assert_eq!(job, None, "after 1: attempt(C, latest).build_job");
+    let shared_build = case.sb(C).await.id;
+    let evaluation = latest_attempt_evaluation(&case.db.connection(), shared_build).await;
+    assert_eq!(
+        evaluation.expect("the query runs"),
+        None,
+        "after 1: the attempt of C names no evaluation"
+    );
     case.zero_drift("step 1").await;
 
     case.commit_nar(with_references(nar(C_OUT, "c"), &[(C_OUT, "c")]))

@@ -16,6 +16,7 @@ mod m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_in
 mod m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently;
 mod m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metrics;
 mod m20270117_000000_set_derivation_fillfactor_and_drop_unused_phase_event_subject_index_concurrently;
+mod m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -77,6 +78,9 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(
                 m20270117_000000_set_derivation_fillfactor_and_drop_unused_phase_event_subject_index_concurrently::Migration,
+            ),
+            Box::new(
+                m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently::Migration,
             ),
         ]
     }
