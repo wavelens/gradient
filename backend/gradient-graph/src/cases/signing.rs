@@ -3998,3 +3998,110 @@ async fn insert_keeps_signature_signed_by_another_writer_after_page_read() {
     );
     case.finish().await;
 }
+
+async fn start_two_project_case_with_x_uploaded_into_c1(
+    e1: EvaluationId,
+    e2: EvaluationId,
+    c1: CacheId,
+    c2: CacheId,
+) -> Case {
+    let case = Case::start(
+        chain(e1)
+            .into_cache(c1)
+            .keyed(Case::key())
+            .evaluation(e2)
+            .into_cache(c2)
+            .keyed(Case::key())
+            .worker_registration("w2"),
+    )
+    .await;
+    case.commit_nar(with_verified_content_from_nar_bytes(
+        NarCommit {
+            producer: content_upload_producer_for_binary_cache_over_rest(c1),
+            ..nar(X_OUT, "x")
+        },
+        b"uploaded x",
+    ))
+    .await;
+    case
+}
+
+async fn mixed_project_commits(
+    case: &Case,
+    e1: EvaluationId,
+    e2: EvaluationId,
+    c2: CacheId,
+) -> Vec<NarCommit> {
+    let first_project = case.make_worker_producer_for_evaluation_project(e1).await;
+    let second_project = case.make_worker_producer_for_evaluation_project(e2).await;
+    vec![
+        NarCommit {
+            producer: first_project.clone(),
+            ..nar(C_OUT, "c")
+        },
+        NarCommit {
+            producer: second_project,
+            ..nar(D_OUT, "d")
+        },
+        with_verified_content_from_nar_bytes(
+            NarCommit {
+                producer: first_project,
+                ..nar(X_OUT, "x")
+            },
+            b"built x",
+        ),
+        NarCommit {
+            producer: content_upload_producer_for_binary_cache_over_rest(c2),
+            ..nar(B_OUT, "b")
+        },
+    ]
+}
+
+#[tokio::test]
+async fn batch_commit_of_two_projects_and_a_path_held_by_other_content_signs_each_path_like_single_commits()
+ {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let (c1, c2) = (CacheId::now_v7(), CacheId::now_v7());
+
+    let single = start_two_project_case_with_x_uploaded_into_c1(e1, e2, c1, c2).await;
+    let mut signed_one_by_one = Vec::new();
+    for commit in mixed_project_commits(&single, e1, e2, c2).await {
+        signed_one_by_one.push(single.commit_nar(commit).await.signed);
+    }
+    single.zero_drift("single commits").await;
+    single.finish().await;
+
+    let batched = start_two_project_case_with_x_uploaded_into_c1(e1, e2, c1, c2).await;
+    let commits = mixed_project_commits(&batched, e1, e2, c2).await;
+    for commit in &commits {
+        crate::testing::write_commit_compressed_object_to_object_storage(&batched.ctx, commit)
+            .await;
+    }
+    let existing_object_keys =
+        crate::nar::find_object_keys_in_storage_at_batch_start(&batched.ctx, &commits).await;
+    let (commits, existing_object_keys) = (&commits, &existing_object_keys);
+    let signed_in_batch: Vec<Vec<CacheId>> = batched
+        .run_in_transaction_with_limits(
+            crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+            move |scoped| async move {
+                crate::nar::commit_batch(&scoped, commits, existing_object_keys).await
+            },
+        )
+        .await
+        .expect("the NAR batch is committed")
+        .into_iter()
+        .map(|committed| committed.signed)
+        .collect();
+
+    assert_eq!(
+        signed_one_by_one,
+        vec![vec![c1], vec![c2], vec![], vec![c2]],
+        "Each project signs only into its own cache and C1 does not sign X because it holds other content of X."
+    );
+    assert_eq!(
+        signed_in_batch, signed_one_by_one,
+        "A batch signs each path into the same caches as single commits."
+    );
+    batched.zero_drift("batch commit").await;
+    batched.finish().await;
+}

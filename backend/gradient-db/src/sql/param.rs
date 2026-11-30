@@ -24,6 +24,7 @@ pub enum Param {
     EntryPointId,
     EntryPointIds(usize),
     ProjectId,
+    ProjectIds(usize),
     UserId,
     CacheId,
     CacheIds(usize),

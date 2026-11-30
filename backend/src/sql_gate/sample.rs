@@ -60,6 +60,9 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM entry_point ORDER BY id LIMIT $1) s"
         }
         Param::ProjectId => "SELECT id AS v FROM project ORDER BY id LIMIT 1",
+        Param::ProjectIds(_) => {
+            "SELECT array_agg(id) AS v FROM (SELECT id FROM project ORDER BY id LIMIT $1) s"
+        }
         Param::UserId => r#"SELECT id AS v FROM "user" ORDER BY id LIMIT 1"#,
         Param::CacheId => "SELECT id AS v FROM cache ORDER BY id LIMIT 1",
         Param::CacheIds(_) => {
@@ -118,6 +121,7 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::EntryPointIds(n)
         | Param::CachedPathIds(n)
         | Param::CacheIds(n)
+        | Param::ProjectIds(n)
         | Param::TaskIds(n) => Shape::Uuids(*n),
         Param::DerivationHash
         | Param::CachedPathHash

@@ -6,8 +6,9 @@
 
 use anyhow::Context as _;
 use gradient_db::store_path_content_variant_trust::{
-    AllowedCache, caches_allowed_to_sign_committed_store_path_content_variant,
-    get_project_build_output_cache_ids, get_project_sign_output_cache_ids,
+    AllowedCache, CommittedContentVariantSigningCandidates,
+    caches_allowed_to_sign_committed_store_path_content_variants,
+    get_build_output_cache_ids_by_project, get_project_sign_output_cache_ids,
     lock_cache_deletion_counts_for_share_in_cache_id_order,
 };
 use gradient_db::{DbContext, WorkerDb};
@@ -652,18 +653,39 @@ fn new_row(
 }
 
 impl StoredContentProducer {
-    async fn commit_signing_caches(
-        &self,
-        db: &WorkerDb,
-    ) -> anyhow::Result<(Option<ProjectId>, Vec<CacheId>, bool)> {
-        let (project, is_project_upload_commit) = match self {
-            Self::Upload { caches, .. } => return Ok((None, caches.clone(), false)),
-            Self::ProjectUserContentUpload { project, .. } => (*project, true),
-            Self::Worker { project, .. } => (*project, false),
-        };
-        let caches = get_project_build_output_cache_ids(db, project).await?;
+    fn build_output_project(&self) -> Option<ProjectId> {
+        match self {
+            Self::Upload { .. } => None,
+            Self::ProjectUserContentUpload { project, .. } | Self::Worker { project, .. } => {
+                Some(*project)
+            }
+        }
+    }
 
-        Ok((Some(project), caches, is_project_upload_commit))
+    fn signing_candidates<'a>(
+        &'a self,
+        variant: CachedPathId,
+        build_output_caches: &'a HashMap<ProjectId, Vec<CacheId>>,
+    ) -> CommittedContentVariantSigningCandidates<'a> {
+        let project_caches = |project: &ProjectId| {
+            build_output_caches
+                .get(project)
+                .map_or(&[][..], Vec::as_slice)
+        };
+        let (project, caches, is_project_upload_commit) = match self {
+            Self::Upload { caches, .. } => (None, caches.as_slice(), false),
+            Self::ProjectUserContentUpload { project, .. } => {
+                (Some(*project), project_caches(project), true)
+            }
+            Self::Worker { project, .. } => (Some(*project), project_caches(project), false),
+        };
+
+        CommittedContentVariantSigningCandidates {
+            variant,
+            project,
+            caches,
+            is_project_upload_commit,
+        }
     }
 }
 
@@ -678,21 +700,21 @@ async fn sign_into_caches(
         .map(|(_, sp, _)| sp.hash().to_owned())
         .collect();
     let private = gradient_db::graph::reachability::private_output_hashes(db, &hashes).await?;
-    let mut allowed_caches_per_committed_path = Vec::with_capacity(committed.len());
-    for &(producer, _, upserted) in committed {
-        let (project, targets, is_project_upload_commit) =
-            producer.commit_signing_caches(db).await?;
-        allowed_caches_per_committed_path.push(
-            caches_allowed_to_sign_committed_store_path_content_variant(
-                db,
-                upserted.row.id,
-                project,
-                &targets,
-                is_project_upload_commit,
-            )
-            .await?,
-        );
-    }
+    let projects: Vec<ProjectId> = committed
+        .iter()
+        .filter_map(|(producer, _, _)| producer.build_output_project())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let build_output_caches = get_build_output_cache_ids_by_project(db, &projects).await?;
+    let candidates: Vec<CommittedContentVariantSigningCandidates> = committed
+        .iter()
+        .map(|(producer, _, upserted)| {
+            producer.signing_candidates(upserted.row.id, &build_output_caches)
+        })
+        .collect();
+    let allowed_caches_per_committed_path =
+        caches_allowed_to_sign_committed_store_path_content_variants(db, &candidates).await?;
     let caches = share_lock_caches_for_signing_and_read_signatures_of_unlocked_caches(
         ctx,
         allowed_caches_per_committed_path
