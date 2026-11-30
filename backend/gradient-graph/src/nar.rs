@@ -899,32 +899,60 @@ pub(crate) async fn insert_signatures(
     Ok(())
 }
 
+gradient_db::sql! {
+    SIGNATURE_UPSERT = r#"
+INSERT INTO cached_path_signature
+    (id, cached_path, cache, signature, previous_signing_key_signature, last_fetched_at, fetch_count, created_at, pinned_at, pinned_by_user_id, reference_closure_established_at_cache_deletion_count)
+SELECT s.id, s.cached_path, s.cache, NULLIF(s.signature, ''::bytea), NULL, NULL, 0, s.created_at, NULL, NULL,
+       NULLIF(s.reference_closure_established_at_cache_deletion_count, -1)
+FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::bytea[], $5::timestamp[], $6::bigint[])
+     AS s(id, cached_path, cache, signature, created_at, reference_closure_established_at_cache_deletion_count)
+ON CONFLICT (cache, store_path_hash) DO UPDATE SET
+    signature = coalesce(cached_path_signature.signature, excluded.signature),
+    reference_closure_established_at_cache_deletion_count = greatest(
+        cached_path_signature.reference_closure_established_at_cache_deletion_count,
+        excluded.reference_closure_established_at_cache_deletion_count
+    )
+WHERE cached_path_signature.cached_path = excluded.cached_path
+"#,
+        params = [
+            NewUuids(64), CachedPathIds(64), RepeatedCacheIds(64), Texts("", 64),
+            Texts("2026-01-01 00:00:00", 64), Ints(-1, 64),
+        ];
+}
+
 async fn upsert_cached_path_signatures<C: ConnectionTrait>(
     db: &C,
     rows: Vec<MCachedPathSignature>,
 ) -> anyhow::Result<()> {
-    ECachedPathSignature::insert_many(rows.into_iter().map(IntoActiveModel::into_active_model))
-        .on_conflict(
-            OnConflict::columns([Alias::new("cache"), Alias::new("store_path_hash")])
-                .value(
-                    CCachedPathSignature::Signature,
-                    Expr::cust("coalesce(cached_path_signature.signature, excluded.signature)"),
-                )
-                .value(
-                    CCachedPathSignature::ReferenceClosureEstablishedAtCacheDeletionCount,
-                    Expr::cust(
-                        "greatest(cached_path_signature.reference_closure_established_at_cache_deletion_count, \
-                         excluded.reference_closure_established_at_cache_deletion_count)",
-                    ),
-                )
-                .action_and_where(Expr::cust(
-                    "cached_path_signature.cached_path = excluded.cached_path",
-                ))
-                .to_owned(),
-        )
-        .exec(db)
-        .await
-        .context("insert the cache claim row")?;
+    let mut ids: Vec<uuid::Uuid> = Vec::with_capacity(rows.len());
+    let mut cached_paths: Vec<uuid::Uuid> = Vec::with_capacity(rows.len());
+    let mut caches: Vec<uuid::Uuid> = Vec::with_capacity(rows.len());
+    let mut signatures: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+    let mut created_ats: Vec<chrono::NaiveDateTime> = Vec::with_capacity(rows.len());
+    let mut reference_closure_deletion_counts: Vec<i64> = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.id.into_inner());
+        cached_paths.push(row.cached_path.into_inner());
+        caches.push(row.cache.into_inner());
+        signatures.push(row.signature.unwrap_or_default());
+        created_ats.push(row.created_at);
+        reference_closure_deletion_counts.push(
+            row.reference_closure_established_at_cache_deletion_count
+                .unwrap_or(-1),
+        );
+    }
+
+    db.execute_raw(SIGNATURE_UPSERT.bind([
+        ids.into(),
+        cached_paths.into(),
+        caches.into(),
+        signatures.into(),
+        created_ats.into(),
+        reference_closure_deletion_counts.into(),
+    ]))
+    .await
+    .context("insert the cache claim row")?;
 
     Ok(())
 }

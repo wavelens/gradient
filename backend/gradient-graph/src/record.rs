@@ -28,8 +28,6 @@ use tracing::{debug, error, warn};
 
 use crate::messages::{EvaluationBatchDerivation, RecordBatch, RecordReport, UpstreamHit};
 
-const BATCH_SIZE: usize = 1000;
-
 gradient_db::sql! {
     WALKED_UPSERT = r#"
 INSERT INTO derivation
@@ -68,6 +66,10 @@ ON CONFLICT (hash, name) DO NOTHING
 
     RESOLVE_IDS = "SELECT id, hash FROM derivation WHERE hash = ANY($1::text[])",
         params = [DerivationHashes(64)];
+
+    SHARED_BUILD_IDS_OF_DERIVATIONS =
+        "SELECT derivation, id FROM derivation_build WHERE derivation = ANY($1::uuid[])",
+        params = [DerivationIds(64)];
 
     EDGE_INSERT = r#"
 INSERT INTO derivation_dependency (derivation, dependency, dependency_outputs)
@@ -109,6 +111,19 @@ FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS j(id, derivation, derivation_
 ON CONFLICT (evaluation, derivation) DO NOTHING
 "#,
         params = [NewUuids(64), DerivationIds(64), SharedBuildIds(64), EvaluationId, Now];
+
+    ENTRY_POINT_INSERT = r#"
+INSERT INTO entry_point
+    (id, task, evaluation, derivation, eval, created_at, repo_check_id, dep_counts_version, dep_counts_computed_at, licenses, exec)
+SELECT e.id, $6, $7, e.derivation, e.eval, $8, NULL, NULL, NULL, e.licenses, NULLIF(e.exec, 'null'::jsonb)
+FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::jsonb[], $5::jsonb[]) AS e(id, derivation, eval, licenses, exec)
+ON CONFLICT (evaluation, eval) DO NOTHING
+RETURNING id
+"#,
+        params = [
+            NewUuids(64), DerivationIds(64), Texts("packages.x86_64-linux.hello", 64),
+            Texts("[]", 64), Texts("null", 64), TaskId, EvaluationId, Now,
+        ];
 
     INPUT_SOURCE_INSERT = r#"
 INSERT INTO derivation_input_source (derivation, hash, store_path, created_at)
@@ -741,7 +756,7 @@ impl BatchWriter<'_> {
         self.db()
             .execute_raw(SHARED_BUILD_INSERT.bind([
                 build_ids.into(),
-                build_derivations.into(),
+                build_derivations.clone().into(),
                 build_statuses.into(),
                 build_substituted.into(),
                 Value::ChronoDateTime(Some(now)),
@@ -750,17 +765,19 @@ impl BatchWriter<'_> {
             .context("upsert shared builds")?;
 
         let db = self.db();
-        let shared_build_by_drv: HashMap<DerivationId, DerivationBuildId> =
-            gradient_db::fetch_in_chunks(&all_ids, |chunk| async move {
-                EDerivationBuild::find()
-                    .filter(CDerivationBuild::Derivation.is_in(chunk))
-                    .all(db)
-                    .await
-            })
-            .await?
+        let shared_build_by_drv: HashMap<DerivationId, DerivationBuildId> = db
+            .query_all_raw(SHARED_BUILD_IDS_OF_DERIVATIONS.bind([build_derivations.into()]))
+            .await
+            .context("read the shared builds of the batch")?
             .into_iter()
-            .map(|a| (a.derivation, a.id))
-            .collect();
+            .map(|r| {
+                Ok((
+                    DerivationId::new(r.try_get::<uuid::Uuid>("", "derivation")?),
+                    DerivationBuildId::new(r.try_get::<uuid::Uuid>("", "id")?),
+                ))
+            })
+            .collect::<std::result::Result<_, sea_orm::DbErr>>()
+            .context("decode the shared builds of the batch")?;
 
         let mut job_ids: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
         let mut job_derivations: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
@@ -1100,8 +1117,12 @@ impl BatchWriter<'_> {
         let refused = self.refused_exec_attrs(task_id, derivations).await?;
         let mut exec_ids: HashSet<EntryPointId> = HashSet::new();
 
-        let mut active_entry_points: Vec<AEntryPoint> = Vec::new();
         let mut entry_point_drvs: Vec<DerivationId> = Vec::new();
+        let mut entry_point_ids: Vec<uuid::Uuid> = Vec::new();
+        let mut entry_point_derivations: Vec<uuid::Uuid> = Vec::new();
+        let mut entry_point_attrs: Vec<String> = Vec::new();
+        let mut entry_point_license_lists: Vec<sea_orm::JsonValue> = Vec::new();
+        let mut entry_point_exec_specs: Vec<sea_orm::JsonValue> = Vec::new();
 
         for d in derivations {
             if d.attr.is_empty() || refused.contains(&d.attr) {
@@ -1114,36 +1135,40 @@ impl BatchWriter<'_> {
                 if d.exec.is_some() {
                     exec_ids.insert(id);
                 }
-                active_entry_points.push(
-                    MEntryPoint {
-                        id,
-                        task: task_id,
-                        evaluation: self.evaluation_id,
-                        derivation: drv_id,
-                        eval: d.attr.clone(),
-                        licenses: entry_point_licenses(&d.licenses),
-                        exec: entry_point_exec(d),
-                        created_at: now,
-                        ..Default::default()
-                    }
-                    .into_active_model(),
+                entry_point_ids.push(id.into_inner());
+                entry_point_derivations.push(drv_id.into_inner());
+                entry_point_attrs.push(d.attr.clone());
+                entry_point_license_lists.push(
+                    serde_json::to_value(entry_point_licenses(&d.licenses))
+                        .context("encode the licenses of an entry point")?,
                 );
+                entry_point_exec_specs.push(entry_point_exec(d).unwrap_or_default());
             }
         }
 
-        let mut exec_entry_points = 0;
-        for chunk in active_entry_points.chunks(BATCH_SIZE) {
-            match insert_entry_points(chunk.to_vec())
-                .exec_with_returning_keys(&self.ctx.worker_db)
-                .await
-            {
-                Ok(inserted) => {
-                    exec_entry_points += inserted.iter().filter(|id| exec_ids.contains(id)).count();
-                }
-                Err(sea_orm::DbErr::RecordNotInserted) => {}
-                Err(e) => return Err(e).context("insert entry points"),
-            }
+        if entry_point_ids.is_empty() {
+            return Ok((entry_point_drvs, 0));
         }
+
+        let exec_entry_points = self
+            .ctx
+            .worker_db
+            .query_all_raw(ENTRY_POINT_INSERT.bind([
+                entry_point_ids.into(),
+                entry_point_derivations.into(),
+                entry_point_attrs.into(),
+                entry_point_license_lists.into(),
+                entry_point_exec_specs.into(),
+                task_id.into_inner().into(),
+                self.evaluation_id.into_inner().into(),
+                Value::ChronoDateTime(Some(now)),
+            ]))
+            .await
+            .context("insert entry points")?
+            .into_iter()
+            .filter_map(|r| r.try_get::<uuid::Uuid>("", "id").ok())
+            .filter(|id| exec_ids.contains(&EntryPointId::new(*id)))
+            .count();
 
         Ok((entry_point_drvs, exec_entry_points))
     }
@@ -1262,14 +1287,6 @@ fn entry_point_licenses(licenses: &[License]) -> Licenses {
                 License::Name { name } => entry_point::License::Name { name: name.clone() },
             })
             .collect(),
-    )
-}
-
-fn insert_entry_points(rows: Vec<AEntryPoint>) -> sea_orm::InsertMany<AEntryPoint> {
-    EEntryPoint::insert_many(rows).on_conflict(
-        sea_orm::sea_query::OnConflict::columns([CEntryPoint::Evaluation, CEntryPoint::Eval])
-            .do_nothing()
-            .to_owned(),
     )
 }
 
