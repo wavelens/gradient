@@ -2942,6 +2942,7 @@ dependencies = [
  "gradient-derivation",
  "gradient-entity",
  "gradient-fixtures",
+ "gradient-migration",
  "gradient-sources",
  "gradient-storage",
  "gradient-types",

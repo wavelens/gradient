@@ -52,6 +52,7 @@ uuid       = { workspace = true }
 
 [dev-dependencies]
 gradient-fixtures = { workspace = true }
+gradient-migration = { workspace = true }
 gradient-storage = { workspace = true, features = ["testing"] }
 clap     = { workspace = true }
 tempfile = { workspace = true }

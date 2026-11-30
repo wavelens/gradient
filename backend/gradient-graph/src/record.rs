@@ -106,14 +106,6 @@ RETURNING db.derivation
 "#,
         params = [DerivationIds(64)];
 
-    WAITING_INPUTS = "SELECT DISTINCT e.dependency AS derivation FROM derivation_dependency e \
-         JOIN derivation_build db ON db.derivation = e.dependency \
-         WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2) \
-           AND db.wanted AND db.probed AND NOT db.cache_available \
-         ORDER BY 1",
-        params = [DerivationIds(64)],
-        tier = Bulk;
-
     MARK_IFD = "UPDATE derivation SET ifd = true WHERE hash = ANY($1::text[]) AND NOT ifd",
         params = [DerivationHashes(64)];
 
@@ -138,6 +130,10 @@ gradient_db::sql_fn! {
 
     FORGET_EARLIER_MISSES = forget_earlier_misses_sql,
         params = [DerivationIds(64), EvaluationId];
+
+    WAITING_INPUTS = waiting_inputs_sql,
+        params = [DerivationIds(64)],
+        tier = Bulk;
 
     SELECT_DERIVATION_OUTPUT_IDS_WITH_TRUSTED_CONTENT_VARIANT_FOR_ALL_LIVE_PROJECTS_ON_SHARED_BUILD =
         select_outputs_trusted_by_projects_with_live_jobs_sql,
@@ -188,6 +184,23 @@ async fn cached_output_ids_trusted_by_live_project_jobs<C: ConnectionTrait>(
         );
     }
     Ok(trusted)
+}
+
+fn waiting_input_predicate(alias: &str) -> String {
+    format!("({alias}.wanted AND {alias}.probed AND NOT {alias}.cache_available)")
+}
+
+fn waiting_inputs_sql() -> String {
+    format!(
+        "WITH batch_dependency AS MATERIALIZED ( \
+           SELECT DISTINCT e.dependency FROM derivation_dependency e \
+           WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2)) \
+         SELECT bd.dependency AS derivation FROM batch_dependency bd \
+         JOIN derivation_build db ON db.derivation = bd.dependency \
+         WHERE {predicate} \
+         ORDER BY 1",
+        predicate = waiting_input_predicate("db"),
+    )
 }
 
 fn forget_earlier_misses_sql() -> String {
@@ -1823,5 +1836,15 @@ mod tests {
         assert!(accepts_batches(EvaluationStatus::Waiting, true));
         assert!(!accepts_batches(EvaluationStatus::Building, false));
         assert!(!accepts_batches(EvaluationStatus::Aborted, true));
+    }
+
+    #[test]
+    fn waiting_inputs_index_uses_the_waiting_input_predicate() {
+        let index = gradient_migration::index_sql("idx-derivation_build-waiting-input");
+        let predicate = waiting_input_predicate("derivation_build");
+        assert!(
+            index.ends_with(&format!(" WHERE {predicate};")),
+            "{index}\n{predicate}"
+        );
     }
 }
