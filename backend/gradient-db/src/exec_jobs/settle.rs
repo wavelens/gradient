@@ -34,22 +34,35 @@ static QUEUE_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE exec_job r SET status = {queued}, waiting_reason = NULL \
          WHERE r.status = {created} AND NOT r.waits_for_manual_start AND {program_done} \
          AND (r.image_derivation IS NULL OR {image_done}) \
+         AND NOT EXISTS (SELECT 1 FROM entry_point d WHERE d.id = ANY(r.waits_for_entry_points) \
+              AND (NOT {dependency_built} OR EXISTS (SELECT 1 FROM exec_job x \
+                   WHERE x.entry_point = d.id AND x.status <> {completed}))) \
          RETURNING r.*",
         queued = exec(ExecJobStatus::Queued),
         created = exec(ExecJobStatus::Created),
+        completed = exec(ExecJobStatus::Completed),
         program_done = build_in_state("r.program_derivation", &BuildStatus::TERMINAL_SUCCESS),
         image_done = build_in_state("r.image_derivation", &BuildStatus::TERMINAL_SUCCESS),
+        dependency_built = build_in_state("d.derivation", &BuildStatus::TERMINAL_SUCCESS),
     )
 });
 
 static FAIL_SQL: LazyLock<String> = LazyLock::new(|| {
     let program_failed = build_in_state("r.program_derivation", &BuildStatus::REQUEUEABLE);
     let image_failed = build_in_state("r.image_derivation", &BuildStatus::REQUEUEABLE);
+    let dependency_failed = format!(
+        "EXISTS (SELECT 1 FROM entry_point d WHERE d.id = ANY(r.waits_for_entry_points) \
+         AND ({build_failed} OR EXISTS (SELECT 1 FROM exec_job x WHERE x.entry_point = d.id \
+         AND x.status IN ({exec_failed}))))",
+        build_failed = build_in_state("d.derivation", &BuildStatus::REQUEUEABLE),
+        exec_failed = exec_in(&[ExecJobStatus::Failed, ExecJobStatus::Aborted]),
+    );
     format!(
         "UPDATE exec_job r SET status = {failed}, finished_at = (now() AT TIME ZONE 'UTC'), \
          message = CASE WHEN {program_failed} THEN 'the program build failed' \
-                        ELSE 'the image build failed' END \
-         WHERE r.status = {created} AND ({program_failed} OR {image_failed}) \
+                        WHEN {image_failed} THEN 'the image build failed' \
+                        ELSE 'an attribute of dependsOn failed' END \
+         WHERE r.status = {created} AND ({program_failed} OR {image_failed} OR {dependency_failed}) \
          RETURNING r.*",
         failed = exec(ExecJobStatus::Failed),
         created = exec(ExecJobStatus::Created),

@@ -1565,3 +1565,100 @@ async fn one_run_starts_every_node_of_a_manual_job() {
     );
     case.finish().await;
 }
+
+const FOLLOWER_ATTR: &str = "apps.x86_64-linux.b";
+
+async fn manual_and_follower_case() -> (Case, EvaluationId) {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    switch_exec_jobs_on(&case).await;
+    add_active_webhook_for_each_project(&case).await;
+    let follower = DiscoveredDerivation {
+        exec: Some(ExecSpec {
+            program: format!("{B_OUT}/bin/b"),
+            depends_on: vec![ATTR.to_owned()],
+            ..spec()
+        }),
+        ..entry_point(B, B_OUT, FOLLOWER_ATTR)
+    };
+    case.walk(
+        case.tasked(e1, vec![exec_root_with(manual(1)), follower])
+            .await,
+    )
+    .await;
+    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
+        .await;
+    for (path, out, name) in [(A, A_OUT, "a"), (B, B_OUT, "b")] {
+        case.build_started(path).await;
+        case.commit_nar(with_references(nar(out, name), &[(out, name)]))
+            .await;
+        case.build_completed(path).await;
+    }
+    case.transition(Transition::SettleExecJobs).await;
+    (case, e1)
+}
+
+async fn manual_then_follower(case: &Case, evaluation: EvaluationId) -> Vec<exec_job::Model> {
+    let mut rows = node_rows(case, evaluation).await;
+    rows.sort_by_key(|job| !job.waits_for_entry_points.is_empty());
+    assert_eq!(rows.len(), 2, "a manual job and its follower");
+    rows
+}
+
+#[tokio::test]
+async fn a_follower_of_a_manual_job_lets_the_evaluation_finish_and_starts_after_the_manual_job() {
+    let (case, e1) = manual_and_follower_case().await;
+    let rows = manual_then_follower(&case, e1).await;
+    assert_eq!(
+        statuses(&rows),
+        vec![
+            (ExecJobStatus::Created, true),
+            (ExecJobStatus::Created, false)
+        ],
+        "after 1: both jobs wait"
+    );
+    assert_eq!(
+        rows[1].waits_for_entry_points,
+        vec![rows[0].entry_point.into_inner()],
+        "after 1: the follower waits for the manual app"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed,
+        "after 1: the evaluation"
+    );
+
+    run(&case, rows[0].id).await;
+    assert_eq!(
+        statuses(&manual_then_follower(&case, e1).await),
+        vec![
+            (ExecJobStatus::Queued, false),
+            (ExecJobStatus::Created, false)
+        ],
+        "after 2: only the manual job is queued"
+    );
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "after 2: the run reopens the evaluation"
+    );
+
+    let attempt = assign_node(&case, &rows[0], 1).await;
+    end_attempt(&case, attempt, AttemptEndReason::Completed).await;
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "after 3: the follower keeps the evaluation building"
+    );
+
+    case.transition(Transition::SettleExecJobs).await;
+    assert_eq!(
+        statuses(&manual_then_follower(&case, e1).await),
+        vec![
+            (ExecJobStatus::Completed, false),
+            (ExecJobStatus::Queued, false)
+        ],
+        "after 4: the follower is queued"
+    );
+    case.finish().await;
+}

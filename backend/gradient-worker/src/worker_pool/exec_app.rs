@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gradient_eval::ipc::ExecApp;
+use gradient_types::wildcard::Wildcard;
 use gradient_wire::types::{DeviceRequest, ExecSpec, GuestSize, SopsFile, validate_secret_name};
 use serde::Deserialize;
 
@@ -40,15 +41,15 @@ struct NixBlock {
     memory_mb: Option<u64>,
     disk_mb: Option<u64>,
     #[serde(default = "starts_by_itself")]
-    autostart: bool,
+    depends_on: Option<Vec<String>>,
 }
 
 fn one_node() -> u32 {
     1
 }
 
-fn starts_by_itself() -> bool {
-    true
+fn starts_by_itself() -> Option<Vec<String>> {
+    Some(Vec::new())
 }
 
 impl NixBlock {
@@ -88,6 +89,7 @@ fn spec_of(app: ExecApp) -> Result<ExecSpec, String> {
         return Err("ports: port 0 cannot be forwarded".into());
     }
     check_secret_names(&block.secrets)?;
+    check_depends_on(block.depends_on.as_deref())?;
     let guest = block.guest()?;
 
     Ok(ExecSpec {
@@ -116,9 +118,21 @@ fn spec_of(app: ExecApp) -> Result<ExecSpec, String> {
         max_silent_secs: block.max_silent,
         retries: block.retries,
         guest,
-        manual_start: !block.autostart,
+        manual_start: block.depends_on.is_none(),
+        depends_on: block.depends_on.unwrap_or_default(),
         wait_for_terminal: false,
     })
+}
+
+fn check_depends_on(patterns: Option<&[String]>) -> Result<(), String> {
+    match patterns {
+        Some(patterns) if !patterns.is_empty() => patterns
+            .join(",")
+            .parse::<Wildcard>()
+            .map(drop)
+            .map_err(|e| format!("dependsOn: {e}")),
+        _ => Ok(()),
+    }
 }
 
 fn check_secret_names(names: &[String]) -> Result<(), String> {
@@ -222,18 +236,33 @@ mod tests {
     }
 
     #[test]
-    fn an_app_starts_by_itself_unless_autostart_is_off() {
-        assert!(!exec_spec(app("{}")).unwrap().manual_start);
+    fn an_app_starts_by_itself_waits_for_its_dependencies_or_for_a_manual_start() {
+        let by_itself = exec_spec(app("{}")).unwrap();
+        assert!(!by_itself.manual_start && by_itself.depends_on.is_empty());
+
         assert!(
-            exec_spec(app(r#"{"autostart":false}"#))
+            exec_spec(app(r#"{"dependsOn":null}"#))
                 .unwrap()
                 .manual_start
         );
-        assert!(
-            exec_spec(app(r#"{"autostart":"no"}"#))
-                .unwrap_err()
-                .contains("autostart")
+
+        let after_checks = exec_spec(app(
+            r#"{"dependsOn":["checks.x86_64-linux.*","!checks.x86_64-linux.slow"]}"#,
+        ))
+        .unwrap();
+        assert!(!after_checks.manual_start);
+        assert_eq!(
+            after_checks.depends_on,
+            ["checks.x86_64-linux.*", "!checks.x86_64-linux.slow"]
         );
+
+        for invalid in [r#"{"dependsOn":"checks.*"}"#, r#"{"dependsOn":[""]}"#] {
+            assert!(
+                exec_spec(app(invalid)).unwrap_err().contains("dependsOn"),
+                "{invalid}"
+            );
+        }
+        assert!(exec_spec(app(r#"{"autostart":false}"#)).is_err());
     }
 
     #[test]

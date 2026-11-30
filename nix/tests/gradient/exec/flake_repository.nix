@@ -38,7 +38,8 @@
       sized = app "sized" { labels = [ "stop" ]; cpus = 2; memoryMb = 768; diskMb = 256; };
       shared = app "shared" { labels = [ "stop" ]; mounts = [ "scratch" ]; };
       toolarge = app "toolarge" { labels = [ "stop" ]; cpus = 64; };
-      manual = app "manual" { labels = [ "stop" ]; autostart = false; };
+      manual = app "manual" { labels = [ "stop" ]; dependsOn = null; };
+      after-manual = app "manual" { labels = [ "stop" ]; dependsOn = [ "apps.x86_64-linux.manual" ]; };
       pair = app "pair" {
         nodes = 2;
         labels = [ "pair" ];

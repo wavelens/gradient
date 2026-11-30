@@ -370,6 +370,9 @@ pub struct ExecSpec {
     #[proto(57, default)]
     #[serde(default)]
     pub wait_for_terminal: bool,
+    #[proto(69, default)]
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -150,7 +150,7 @@ mod tests {
             "nodes": 1,
             "labels": [],
             "devices": [],
-            "autostart": true,
+            "depends_on": [],
             "keep_vm_running": false,
         });
         summary

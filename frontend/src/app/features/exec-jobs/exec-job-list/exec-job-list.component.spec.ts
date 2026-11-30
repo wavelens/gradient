@@ -29,7 +29,7 @@ function queuedJob(): ExecJobSummary {
     nodes: 1,
     labels: ['lab-a'],
     devices: [{ name: 'gpu:h100', count: 8 }],
-    autostart: true,
+    depends_on: [],
     keep_vm_running: false,
   };
 }
@@ -85,7 +85,7 @@ describe('ExecJobListComponent', () => {
     const waiting: ExecJobSummary = {
       ...queuedJob(),
       status: 'created',
-      autostart: false,
+      depends_on: null,
       waiting_reason: { kind: 'manual_start' },
     };
     TestBed.configureTestingModule({

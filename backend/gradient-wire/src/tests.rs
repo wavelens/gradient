@@ -666,6 +666,24 @@ fn a_spec_from_before_version_52_starts_by_itself() {
 }
 
 #[test]
+fn a_spec_from_before_version_69_waits_for_no_dependency() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::ExecSpec;
+
+    let spec = ExecSpec {
+        program: "/nix/store/aaaa-train/bin/train".into(),
+        depends_on: vec!["checks.x86_64-linux.*".into()],
+        ..ExecSpec::default()
+    };
+    assert_eq!(
+        from_bytes::<ExecSpec>(to_bytes(&spec, 69).unwrap(), 69).unwrap(),
+        spec
+    );
+    let older: ExecSpec = from_bytes(to_bytes(&spec, 68).unwrap(), 68).unwrap();
+    assert!(older.depends_on.is_empty());
+}
+
+#[test]
 fn abort_requests_and_program_exits_cross_the_wire_since_version_52() {
     use crate::codec::{EncodeError, from_bytes, to_bytes};
     use crate::messages::{ClientMessage, JobUpdateKind};

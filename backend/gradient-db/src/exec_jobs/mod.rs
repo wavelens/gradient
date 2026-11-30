@@ -30,7 +30,16 @@ use sea_orm::{ConnectionTrait, DbErr};
 use std::sync::LazyLock;
 
 use crate::evaluations::EvaluationItemFailureAndAbortFlags;
-use crate::sql::status::exec_in;
+use crate::sql::status::{exec, exec_in};
+
+pub(crate) fn waits_for_manual_start_sql(alias: &str) -> String {
+    format!(
+        "({alias}.waits_for_manual_start OR EXISTS (SELECT 1 FROM exec_job m \
+         WHERE m.entry_point = ANY({alias}.waits_for_entry_points) \
+         AND m.waits_for_manual_start AND m.status = {created}))",
+        created = exec(ExecJobStatus::Created),
+    )
+}
 
 pub fn exec_job_waiting_reason(job: &MExecJob) -> Option<WaitingReason> {
     if job.waits_for_manual_start && job.status == ExecJobStatus::Created {
@@ -47,17 +56,19 @@ pub fn log_key(attempt: ExecJobAttemptId) -> BuildAttemptId {
 
 static HAS_OPEN_EXEC_JOBS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT EXISTS (SELECT 1 FROM exec_job WHERE evaluation = $1 AND status IN ({open}) \
-         AND NOT waits_for_manual_start) AS open",
+        "SELECT EXISTS (SELECT 1 FROM exec_job j WHERE j.evaluation = $1 \
+         AND j.status IN ({open}) AND NOT {manual}) AS open",
         open = exec_in(&ExecJobStatus::OPEN),
+        manual = waits_for_manual_start_sql("j"),
     )
 });
 
 static COUNT_WAITING_EXEC_JOBS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT count(*)::bigint AS waiting FROM exec_job WHERE evaluation = $1 \
-         AND status IN ({open}) AND waiting_reason IS NOT NULL AND NOT waits_for_manual_start",
+        "SELECT count(*)::bigint AS waiting FROM exec_job j WHERE j.evaluation = $1 \
+         AND j.status IN ({open}) AND j.waiting_reason IS NOT NULL AND NOT {manual}",
         open = exec_in(&ExecJobStatus::OPEN),
+        manual = waits_for_manual_start_sql("j"),
     )
 });
 

@@ -1309,7 +1309,7 @@ export interface ExecJobResponse {
   waiting_reason?: WaitingReason | null;
   message?: string | null;
   retries_left: number;
-  autostart: boolean;
+  depends_on?: string[] | null;
   keep_vm_running: boolean;
   program_exit_code?: number | null;
   created_at: string;
@@ -1341,7 +1341,7 @@ export interface ExecJobSummary {
   nodes: number;
   labels: string[];
   devices: DeviceRequest[];
-  autostart: boolean;
+  depends_on?: string[] | null;
   keep_vm_running: boolean;
   program_exit_code?: number | null;
   started_at?: string | null;

@@ -77,7 +77,7 @@ function job(status: ExecJobStatus, sshCommand: string | null = SSH): ExecJobRes
     ports: [6006],
     retries: 0,
     retries_left: 0,
-    autostart: true,
+    depends_on: [],
     keep_vm_running: false,
     created_at: '2026-01-01T00:00:00',
     worker: 'w1',
@@ -269,7 +269,7 @@ describe('ExecJobPageComponent', () => {
   it('starts a job that waits for its manual start', () => {
     const waiting: ExecJobResponse = {
       ...job('created'),
-      autostart: false,
+      depends_on: null,
       worker: null,
       attempts: [],
       waiting_reason: { kind: 'manual_start' },
