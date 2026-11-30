@@ -1281,10 +1281,8 @@ impl JobTracker {
                 .flatten(),
             ..build_scoring_job_context_for_pending_job(job, score, project_work_share, now)
         };
-        let breakdown = policy.score_detailed(&ctx, worker_ctx, instance);
-        let choice = breakdown
-            .core_choice
-            .filter(|_| matches!(job, PendingJob::Build(_)));
+        let (breakdown, choice) = policy.score_detailed(&ctx, worker_ctx, instance);
+        let choice = choice.filter(|_| matches!(job, PendingJob::Build(_)));
         ScoredCandidate {
             total: breakdown.total,
             choice,

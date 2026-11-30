@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::estimate::CoreChoice;
 use crate::score::rules::estimated_time::TimeEstimate;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -21,8 +20,6 @@ pub struct ScoreBreakdown {
     pub vetoes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<TimeEstimate>,
-    #[serde(skip)]
-    pub core_choice: Option<CoreChoice>,
 }
 
 #[cfg(test)]

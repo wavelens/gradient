@@ -392,6 +392,7 @@ pub struct LongWindowFits {
 }
 
 impl LongWindowFits {
+    #[cfg(test)]
     pub async fn refresh_stale(
         &mut self,
         db: &impl ConnectionTrait,
@@ -1033,6 +1034,10 @@ mod tests {
     const REUSE: std::time::Duration = std::time::Duration::from_secs(300);
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only a mock database can fail a query on demand"
+    )]
     async fn a_failed_query_keeps_the_previous_fit_and_is_retried_on_the_next_pass() {
         let task = TaskId::now_v7();
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -1068,6 +1073,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test reuses the query results of the mock test above"
+    )]
     async fn the_cached_eval_history_takes_the_fleet_core_score_of_each_pass() {
         let task = TaskId::now_v7();
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
