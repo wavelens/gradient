@@ -92,7 +92,7 @@ impl ScoringPolicy for RulePolicy {
         for r in &self.rules {
             let s = r.score_with_estimate(job, worker, instance, &estimate);
             total += s;
-            rules.insert(r.name().to_string(), s);
+            rules.insert(std::borrow::Cow::Borrowed(r.name()), s);
             if r.veto(job, worker, instance, &estimate) {
                 vetoes.push(r.name().to_string());
             }
@@ -447,6 +447,37 @@ mod tests {
             breakdown.rules["EstimatedTimeRule"],
             rule.points_per_sec * (rule.cap_secs - estimate.total().min(rule.cap_secs)),
             "the stored estimate matches the rule's score"
+        );
+    }
+
+    #[test]
+    fn score_detailed_serialises_to_the_stored_breakdown_shape() {
+        let policy = RulePolicy::new("simple", simple_rules(), false);
+        let archs = vec!["x86_64-linux".to_string()];
+        let feats: Vec<String> = vec![];
+        let at = now();
+        let job = scored_job("x86_64-linux");
+        let context = JobContext {
+            job: &job,
+            missing_count: 2,
+            missing_nar_size: 1_000_000,
+            dependency_count: 3,
+            queued_at: at - chrono::Duration::seconds(600),
+            ready_at: at - chrono::Duration::seconds(600),
+            now: at,
+            ..Default::default()
+        };
+
+        let (mut breakdown, _) = policy.score_detailed(
+            &context,
+            &worker_ctx(&archs, &feats),
+            &InstanceContext::default(),
+        );
+        breakdown.estimate = None;
+
+        assert_eq!(
+            serde_json::to_string(&breakdown).unwrap(),
+            r#"{"rules":{"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333}"#
         );
     }
 

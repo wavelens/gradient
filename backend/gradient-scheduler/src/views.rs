@@ -54,7 +54,7 @@ impl WorkerContextView {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct EstimateView {
     pub own_samples: u32,
     pub cores: u32,
@@ -90,7 +90,7 @@ impl EstimateView {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct JobContextView {
     pub kind: &'static str,
     pub architecture: String,

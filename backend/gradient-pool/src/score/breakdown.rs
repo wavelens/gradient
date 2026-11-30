@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::score::rules::estimated_time::TimeEstimate;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScoreBreakdown {
-    pub rules: BTreeMap<String, f64>,
+    pub rules: BTreeMap<Cow<'static, str>, f64>,
     pub total: f64,
     /// Vetoing rules are blocking this worker regardless of `total`. Rows recorded before vetoes
     /// existed are missing the field.
