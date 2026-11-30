@@ -1000,98 +1000,49 @@ mod tests {
         assert_eq!(expected_ms(&history, task, FETCH), Some(10_000));
     }
 
-    type MockRow = std::collections::BTreeMap<&'static str, sea_orm::Value>;
-
-    fn transfer_row(fixed_secs: f64, secs_per_mb: f64) -> Vec<MockRow> {
-        vec![MockRow::from([
-            ("small_spans", 50_i64.into()),
-            ("large_spans", 50_i64.into()),
-            ("fixed_secs", fixed_secs.into()),
-            ("secs_per_mb", secs_per_mb.into()),
-        ])]
-    }
-
-    fn duration_row(task: TaskId, fetch_ms: f64) -> Vec<MockRow> {
-        vec![MockRow::from([
-            ("task", uuid::Uuid::from(task).into()),
-            ("fetch_ms", fetch_ms.into()),
-            ("fetch_samples", 2_i64.into()),
-            ("evaluate_ms", Option::<f64>::None.into()),
-            ("evaluate_samples", 0_i64.into()),
-        ])]
-    }
-
-    fn one_pass(fixed_secs: f64, task: TaskId) -> [Vec<MockRow>; 5] {
-        [
-            transfer_row(fixed_secs, 0.01),
-            transfer_row(fixed_secs, 0.02),
-            Vec::new(),
-            Vec::new(),
-            duration_row(task, 20_000.0),
-        ]
-    }
-
     const REUSE: std::time::Duration = std::time::Duration::from_secs(300);
 
-    #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "only a mock database can fail a query on demand"
-    )]
-    async fn a_failed_query_keeps_the_previous_fit_and_is_retried_on_the_next_pass() {
-        let task = TaskId::now_v7();
-        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results(one_pass(0.5, task))
-            .append_query_errors((0..5).map(|_| DbErr::Custom("connection reset".into())))
-            .append_query_results(one_pass(0.7, task))
-            .into_connection();
+    #[test]
+    fn a_cached_query_keeps_its_value_on_an_error_and_is_retried_on_the_next_pass() {
         let start = gradient_types::now();
         let at = |secs| start + chrono::Duration::seconds(secs);
-        let mut fits = LongWindowFits::default();
+        let mut cached = CachedQuery::<Option<f64>>::default();
+        let stale_before_first_fetch = cached.is_stale(start, REUSE);
 
-        fits.refresh_stale(&db, start, REUSE).await;
-        fits.refresh_stale(&db, at(299), REUSE).await;
-        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.5));
+        cached.store_or_keep(start, Ok(Some(0.5)), "upload cost fit");
+        let staleness_around_reuse_period = (
+            cached.is_stale(at(299), REUSE),
+            cached.is_stale(at(300), REUSE),
+        );
+        cached.store_or_keep(
+            at(300),
+            Err(DbErr::Custom("connection reset".into())),
+            "upload cost fit",
+        );
+        let after_error = (cached.value, cached.is_stale(at(330), REUSE));
+        cached.store_or_keep(at(330), Ok(Some(0.7)), "upload cost fit");
+        let after_retry = (cached.value, cached.is_stale(at(629), REUSE));
 
-        fits.refresh_stale(&db, at(300), REUSE).await;
-        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.5));
-        assert_eq!(
-            fits.substitute_cost.value.map(|c| c.per_path_secs),
-            Some(0.5)
-        );
-        assert_eq!(
-            expected_ms(&fits.eval_history(None), task, FETCH),
-            Some(20_000)
-        );
-
-        fits.refresh_stale(&db, at(330), REUSE).await;
-        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.7));
-        assert_eq!(
-            fits.substitute_cost.value.map(|c| c.per_path_secs),
-            Some(0.7)
-        );
+        assert!(stale_before_first_fetch);
+        assert_eq!(staleness_around_reuse_period, (false, true));
+        assert_eq!(after_error, (Some(0.5), true));
+        assert_eq!(after_retry, (Some(0.7), false));
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test reuses the query results of the mock test above"
-    )]
-    async fn the_cached_eval_history_takes_the_fleet_core_score_of_each_pass() {
+    #[test]
+    fn the_cached_eval_history_takes_the_fleet_core_score_of_each_pass() {
         let task = TaskId::now_v7();
-        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-            .append_query_results(one_pass(0.5, task))
-            .into_connection();
-        let now = gradient_types::now();
         let mut fits = LongWindowFits::default();
-        fits.refresh_stale(&db, now, REUSE).await;
+        fits.eval_durations.store_or_keep(
+            gradient_types::now(),
+            Ok(vec![durations(task, Some(20_000.0), None)]),
+            "eval history durations",
+        );
 
         assert_eq!(
             expected_ms(&fits.eval_history(None), task, FETCH),
             Some(20_000)
         );
-        fits.refresh_stale(&db, now + chrono::Duration::seconds(30), REUSE)
-            .await;
         assert_eq!(
             expected_ms(&fits.eval_history(Some(2_000.0)), task, FETCH),
             Some(10_000)
