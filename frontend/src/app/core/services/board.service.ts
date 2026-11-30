@@ -59,7 +59,16 @@ export interface DerivationRef { build_id: string; drv_path: string; pname: stri
 export interface JobEstimateView {
   own_samples: number; cores: number; ram_mb: number | null; build_ms: number | null;
   output_nar_bytes: number | null; similar_builds: [string, number][];
+  build_time_prior?: BuildTimePriorSource | null;
 }
+
+export type BuildTimePriorSource =
+  | 'similar_builds'
+  | 'architecture_features_local_outputs'
+  | 'architecture_features_local'
+  | 'architecture_features'
+  | 'features'
+  | 'architecture';
 
 export interface JobContextView {
   kind: 'Build' | 'Eval' | 'Exec';

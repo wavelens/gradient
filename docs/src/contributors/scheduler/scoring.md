@@ -105,7 +105,7 @@ flowchart LR
 - **Lower bounds:** out-of-memory rows and rows without a build time set a lower bound for RAM only.
 - **Similar builds:** the 10 pnames whose newest build shares the most input pnames, at least 30 %. The weight of each is the square of that overlap. Lower-bound rows stay out.
 - **Build groups:** groups hold the rows with the same attributes known before the build. The attributes are architecture, sorted required system features, `prefer_local_build` and the output count up to 3.
-- **Group estimate:** the median in log space at 16 cores over the first group with enough rows, in this order:
+- **Group estimate:** the median in log space at 16 cores over the first group with enough rows. Lower-bound rows (out-of-memory kills and rows without a build time) stay out of the medians. The order of the groups:
   - architecture, features, `prefer_local_build`, output count: 5 rows
   - architecture, features, `prefer_local_build`: 5 rows
   - architecture, features: 5 rows

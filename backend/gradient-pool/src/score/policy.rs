@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::estimate::CoreChoice;
 use crate::score::context::InstanceContext;
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::{
@@ -24,14 +25,14 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
-    ) -> crate::score::ScoreBreakdown {
-        crate::score::ScoreBreakdown {
+    ) -> (crate::score::ScoreBreakdown, Option<CoreChoice>) {
+        let breakdown = crate::score::ScoreBreakdown {
             rules: std::collections::BTreeMap::new(),
             total: self.score(job, worker, instance),
             vetoes: Vec::new(),
             estimate: None,
-            core_choice: job.core_choice_on_worker(worker, instance),
-        }
+        };
+        (breakdown, job.core_choice_on_worker(worker, instance))
     }
     fn uses_history(&self) -> bool {
         false
@@ -83,7 +84,7 @@ impl ScoringPolicy for RulePolicy {
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
-    ) -> crate::score::ScoreBreakdown {
+    ) -> (crate::score::ScoreBreakdown, Option<CoreChoice>) {
         let mut rules = std::collections::BTreeMap::new();
         let mut vetoes = Vec::new();
         let mut total = 0.0;
@@ -96,13 +97,13 @@ impl ScoringPolicy for RulePolicy {
                 vetoes.push(r.name().to_string());
             }
         }
-        crate::score::ScoreBreakdown {
+        let breakdown = crate::score::ScoreBreakdown {
             rules,
             total,
             vetoes,
             estimate: Some(estimate.time),
-            core_choice: estimate.core_choice,
-        }
+        };
+        (breakdown, estimate.core_choice)
     }
 
     fn uses_history(&self) -> bool {
@@ -420,7 +421,7 @@ mod tests {
             ..Default::default()
         };
 
-        let breakdown = policy.score_detailed(&c, &w, &InstanceContext::default());
+        let (breakdown, _) = policy.score_detailed(&c, &w, &InstanceContext::default());
         let total = policy.score(&c, &w, &InstanceContext::default());
 
         assert!(
@@ -517,13 +518,20 @@ mod tests {
         ];
         let inst = InstanceContext::default();
 
+        let mut vetoed = 0;
         for job in &jobs {
             for w in &workers {
-                let breakdown = policy.score_detailed(job, w, &inst);
-                assert_eq!(breakdown.core_choice, job.core_choice_on_worker(w, &inst));
+                let (breakdown, choice) = policy.score_detailed(job, w, &inst);
+                let independent = w
+                    .metrics
+                    .as_ref()
+                    .map(|m| job.core_choice(m, inst.unmeasured_build_ram_mb()));
+                assert_eq!(choice, independent);
                 assert!((breakdown.total - policy.score(job, w, &inst)).abs() < 1e-9);
+                vetoed += usize::from(!breakdown.vetoes.is_empty());
             }
         }
+        assert!(vetoed > 0, "a worker too small for the build is vetoed");
     }
 
     /// Rule names are persisted in `dispatched_job.score_breakdown` and served by the rule-catalog

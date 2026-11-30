@@ -316,17 +316,14 @@ impl Model {
         key: &GroupKey,
         target: Target,
     ) -> Option<(PriorSource, LogCurve)> {
-        let group = self.group_prior(key, target);
-        match (builds.curve(similar, target), group) {
-            (Some(from_similar), Some(group))
-                if target == Target::BuildTime
-                    && group.1.at_reference > from_similar.at_reference =>
-            {
-                Some(group)
-            }
-            (Some(from_similar), _) => Some((PriorSource::SimilarBuilds, from_similar)),
-            (None, group) => group,
-        }
+        let Some(from_similar) = builds.curve(similar, target) else {
+            return self.group_prior(key, target);
+        };
+        let longer_group = (target == Target::BuildTime)
+            .then(|| self.group_prior(key, target))
+            .flatten()
+            .filter(|(_, group)| group.at_reference > from_similar.at_reference);
+        longer_group.or(Some((PriorSource::SimilarBuilds, from_similar)))
     }
 
     #[expect(
@@ -340,11 +337,15 @@ impl Model {
         };
         let similar = builds.similar(key);
         let prior = |target: Target| self.prior(builds, &similar, key, target);
-        let curve = |target: Target| Some(blend(prior(target)?.1, own, target));
+        let blended = |target: Target, prior: Option<(PriorSource, LogCurve)>| {
+            prior.map(|(_, curve)| blend(curve, own, target))
+        };
+        let curve = |target: Target| blended(target, prior(target));
+        let build_time_prior = prior(Target::BuildTime);
         BuildEstimate {
             ram: curve(Target::Ram),
-            build_time: curve(Target::BuildTime),
-            build_time_prior: prior(Target::BuildTime).map(|(source, _)| source),
+            build_time: blended(Target::BuildTime, build_time_prior),
+            build_time_prior: build_time_prior.map(|(source, _)| source),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,

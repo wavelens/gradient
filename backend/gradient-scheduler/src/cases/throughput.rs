@@ -108,6 +108,10 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the quantile index is rounded and lies inside the sample list"
+)]
 fn describe(samples: &[Duration]) -> String {
     if samples.is_empty() {
         return "n=0".into();
@@ -221,11 +225,16 @@ fn reset_spans() {
     lock(&SPAN_CLOCK.closed).clear();
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the measurement reads Postgres statistics views that no entity covers"
+)]
+fn statistics_query(sql: &str) -> Statement {
+    Statement::from_string(DbBackend::Postgres, sql)
+}
+
 async fn scalar(conn: &DatabaseConnection, sql: &str) -> Option<i64> {
-    let row = conn
-        .query_one_raw(Statement::from_string(DbBackend::Postgres, sql))
-        .await
-        .ok()??;
+    let row = conn.query_one_raw(statistics_query(sql)).await.ok()??;
     row.try_get_by_index::<i64>(0).ok()
 }
 
@@ -237,10 +246,7 @@ struct DbCounters {
 async fn db_counters(conn: &DatabaseConnection) -> DbCounters {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let _ = conn
-        .execute_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT pg_stat_clear_snapshot()",
-        ))
+        .execute_raw(statistics_query("SELECT pg_stat_clear_snapshot()"))
         .await;
     DbCounters {
         commits: scalar(
@@ -259,8 +265,7 @@ async fn db_counters(conn: &DatabaseConnection) -> DbCounters {
 }
 
 async fn statements_reset(conn: &DatabaseConnection) -> bool {
-    let run =
-        |sql: &'static str| conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql));
+    let run = |sql: &'static str| conn.execute_raw(statistics_query(sql));
     run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
         .await
         .is_ok()
@@ -272,10 +277,7 @@ async fn statements_report(conn: &DatabaseConnection, label: &str, per: usize) {
     let totals = format!(
         "SELECT sum(calls)::bigint AS calls, sum(total_exec_time)::float8 AS ms FROM pg_stat_statements WHERE {OWN_DB}"
     );
-    if let Ok(Some(row)) = conn
-        .query_one_raw(Statement::from_string(DbBackend::Postgres, totals))
-        .await
-    {
+    if let Ok(Some(row)) = conn.query_one_raw(statistics_query(&totals)).await {
         let calls: i64 = row.try_get("", "calls").unwrap_or(0);
         let total: f64 = row.try_get("", "ms").unwrap_or(0.0);
         println!(
@@ -293,7 +295,7 @@ async fn statements_report(conn: &DatabaseConnection, label: &str, per: usize) {
              FROM pg_stat_statements WHERE {OWN_DB} ORDER BY {order} DESC LIMIT 10"
         );
         let rows = conn
-            .query_all_raw(Statement::from_string(DbBackend::Postgres, top))
+            .query_all_raw(statistics_query(&top))
             .await
             .unwrap_or_default();
         for row in rows {
@@ -635,7 +637,8 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
         )
     });
     let case = SchedulerCase::start(seeded).await;
-    let building = (BUILDING_EVALUATIONS * BUILDING_PER_EVALUATION) as u32;
+    let building =
+        u32::try_from(BUILDING_EVALUATIONS * BUILDING_PER_EVALUATION).unwrap_or(u32::MAX);
     case.connect(BUILD_WORKER, w_all().slots(building)).await;
     case.admit_startable_moves().await;
     let mut started_builds = 0;
@@ -799,7 +802,7 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
             Arc::clone(&stop),
             Arc::clone(&passes),
         );
-        tokio::spawn(async move {
+        case.shutdown.spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 if tokio::time::timeout(Duration::from_millis(100), kicked.notified())
                     .await
