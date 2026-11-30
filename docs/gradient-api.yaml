@@ -15386,11 +15386,6 @@ paths:
         required: true
         schema:
           type: string
-      - name: user
-        in: path
-        required: true
-        schema:
-          type: string
       responses:
         '200':
           description: Access summary
@@ -15418,11 +15413,6 @@ paths:
       description: Remove direct membership in the user's projects and caches, team memberships, and pending invitations in one transaction. Rows from the server configuration and from groups of the identity provider remain. A rule to keep the last admin does not apply here. A project or cache can have no admin. Only instance administrators.
       operationId: revokeUserAccess
       parameters:
-      - name: user
-        in: path
-        required: true
-        schema:
-          type: string
       - name: user
         in: path
         required: true

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::api_spec::{CachePath, ProjectPath, UserPath};
+use crate::api_spec::{CachePath, ProjectPath};
 use crate::endpoints::membership::cache::CacheOwner;
 use crate::endpoints::membership::project::ProjectOwner;
 use crate::endpoints::membership::{
@@ -365,7 +365,7 @@ pub async fn get_own_access(
     tag = "user",
     summary = "Get user access",
     description = "List every project, cache and team that the user can access. Include the reason for each. Instance admins only.",
-    params(UserPath),
+    params(("user" = String, Path)),
     responses((status = OK, description = "Access summary", body = UserAccessSummary), WebError)
 )]
 pub async fn get_user_access(
@@ -385,7 +385,7 @@ pub async fn get_user_access(
     tag = "user",
     summary = "Revoke user access",
     description = "Remove direct membership in the user's projects and caches, team memberships, and pending invitations in one transaction. Rows from the server configuration and from groups of the identity provider remain. A rule to keep the last admin does not apply here. A project or cache can have no admin. Only instance administrators.",
-    params(UserPath),
+    params(("user" = String, Path)),
     responses((status = OK, description = "Number of removed rows", body = RevokedUserAccessCounts), WebError)
 )]
 pub async fn post_revoke_user_access(
