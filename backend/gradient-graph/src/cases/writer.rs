@@ -549,6 +549,52 @@ async fn m09_an_entry_point_keeps_the_licenses_of_its_attribute() {
 }
 
 #[tokio::test]
+async fn m09b_two_derivations_with_one_attribute_in_a_batch_leave_one_entry_point_on_the_first_without_exec()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+
+    case.walk(
+        case.tasked(
+            e1,
+            vec![
+                entry_point(A, A_OUT, "pkg.a"),
+                entry_point(B, B_OUT, "pkg.a"),
+            ],
+        )
+        .await,
+    )
+    .await;
+
+    let points = case.entry_points(e1).await;
+    let columns: Vec<_> = points
+        .iter()
+        .map(|p| {
+            (
+                p.eval.as_str(),
+                p.derivation,
+                p.exec.clone(),
+                p.repo_check_id,
+                p.dep_counts_version,
+                p.dep_counts_computed_at,
+                p.licenses.clone(),
+            )
+        })
+        .collect();
+    let expected = vec![(
+        "pkg.a",
+        case.db.id_of(A).await,
+        None,
+        None,
+        None,
+        None,
+        Licenses(vec![]),
+    )];
+    assert_eq!(columns, expected, "after 1: entry points of E1");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn m10_two_batches_of_one_evaluation_queued_together_are_written_in_one_pass() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
