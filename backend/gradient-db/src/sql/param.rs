@@ -25,9 +25,11 @@ pub enum Param {
     EntryPointIds(usize),
     ProjectId,
     ProjectIds(usize),
+    RepeatedProjectIds(usize),
     UserId,
     CacheId,
     CacheIds(usize),
+    RepeatedCacheIds(usize),
     TaskId,
     TaskIds(usize),
     TaskActionId,
@@ -42,6 +44,7 @@ pub enum Param {
     Texts(&'static str, usize),
     Ints(i64, usize),
     Bools(bool, usize),
+    Positions(usize),
     Now,
 }
 
@@ -57,6 +60,7 @@ impl Param {
                 | Self::Texts(..)
                 | Self::Ints(..)
                 | Self::Bools(..)
+                | Self::Positions(_)
                 | Self::Now
         )
     }
