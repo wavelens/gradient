@@ -3063,8 +3063,14 @@ mod eval_shard_request_tests {
         have_source: bool,
     ) -> EvalShardOutcome {
         let job_id = format!("eval:{}:{member}", split.evaluation);
+        let evaluating = gradient_entity::evaluation::Model {
+            id: split.evaluation,
+            status: gradient_entity::evaluation::EvaluationStatus::EvaluatingDerivation,
+            ..Default::default()
+        };
         let db = mock_db()
             .append_query_results([vec![split]])
+            .append_query_results([vec![evaluating]])
             .into_connection();
         let state = TestState::new().worker_db(db).build();
         let (mut session, mut sent, _admitted) = TestSession::new(&state).await;

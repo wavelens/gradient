@@ -14,6 +14,7 @@ use gradient_entity::eval_shard::Model as MEvalShard;
 use gradient_entity::eval_split::{
     Column as CEvalSplit, Entity as EEvalSplit, Model as MEvalSplit,
 };
+use gradient_entity::evaluation::Entity as EEvaluation;
 use gradient_types::ids::{EvalShardId, EvaluationId};
 use gradient_wire::types::{
     BuildFailureKind, EvalShard, EvalShardOutcome, EvalShardSpec, FinishedShard,
@@ -94,6 +95,14 @@ impl Scheduler {
             info!(%job_id, "shard request from a job that is not a split evaluation member");
             return Ok(EvalShardOutcome::Finished);
         };
+        let evaluation_is_active = EEvaluation::find_by_id(split.evaluation)
+            .one(&self.db.worker_db)
+            .await?
+            .is_some_and(|evaluation| evaluation.status.is_active());
+        if !evaluation_is_active {
+            info!(%job_id, evaluation = %split.evaluation, "shard request for an evaluation that has ended");
+            return Ok(EvalShardOutcome::Finished);
+        }
 
         let member = MemberView {
             have_source,
@@ -435,6 +444,43 @@ mod tests {
         }
     }
 
+    fn evaluation_with_status(
+        id: EvaluationId,
+        status: gradient_entity::evaluation::EvaluationStatus,
+    ) -> gradient_entity::evaluation::Model {
+        gradient_entity::evaluation::Model {
+            id,
+            status,
+            ..Default::default()
+        }
+    }
+
+    fn evaluating(id: EvaluationId) -> gradient_entity::evaluation::Model {
+        evaluation_with_status(
+            id,
+            gradient_entity::evaluation::EvaluationStatus::EvaluatingDerivation,
+        )
+    }
+
+    #[tokio::test]
+    async fn member_of_failed_evaluation_gets_finished_reply_instead_of_next_shard() {
+        let evaluation = EvaluationId::now_v7();
+        let db = mock_db()
+            .append_query_results([vec![split(evaluation, true, true)]])
+            .append_query_results([vec![evaluation_with_status(
+                evaluation,
+                gradient_entity::evaluation::EvaluationStatus::Failed,
+            )]])
+            .into_connection();
+
+        let outcome = scheduler(db)
+            .eval_shard_request(&format!("eval:{evaluation}:1"), true, &[])
+            .await
+            .expect("reply");
+
+        assert_eq!(outcome, EvalShardOutcome::Finished);
+    }
+
     #[test]
     fn the_next_step_follows_source_and_plan() {
         let source = Some(("/nix/store/s".to_owned(), "fp".to_owned()));
@@ -503,6 +549,7 @@ mod tests {
         let evaluation = EvaluationId::now_v7();
         let db = mock_db()
             .append_query_results([vec![split(evaluation, true, false)]])
+            .append_query_results([vec![evaluating(evaluation)]])
             .into_connection();
         let scheduler = scheduler(db);
 
@@ -672,6 +719,7 @@ mod tests {
         let job = format!("eval:{evaluation}:1");
         let db = mock_db()
             .append_query_results([vec![split(evaluation, true, true)]])
+            .append_query_results([vec![evaluating(evaluation)]])
             .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([Vec::<MEvalShard>::new()])
             .append_query_results([Vec::<MEvalShard>::new()])
