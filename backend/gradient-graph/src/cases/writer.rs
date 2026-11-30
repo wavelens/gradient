@@ -1106,6 +1106,52 @@ async fn m15_two_batches_of_different_evaluations_committed_in_separate_transact
     case.finish().await;
 }
 
+gradient_db::sql! {
+    READ_PLAN_CACHE_MODE_AND_BACKEND_PROCESS_ID = "SELECT current_setting('plan_cache_mode') AS plan_cache_mode, pg_backend_pid() AS backend_process_id",
+        params = [];
+}
+
+async fn read_plan_cache_mode_and_backend_process_id<C: ConnectionTrait>(db: &C) -> (String, i32) {
+    let row = db
+        .query_one_raw(READ_PLAN_CACHE_MODE_AND_BACKEND_PROCESS_ID.stmt())
+        .await
+        .expect("read the plan cache mode")
+        .expect("the settings row is present");
+    (
+        row.try_get("", "plan_cache_mode").unwrap(),
+        row.try_get("", "backend_process_id").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn m16_writer_transaction_forces_generic_plans_and_its_connection_returns_to_the_pool_without_it()
+ {
+    let case = Case::start(shape()).await;
+
+    let (inside, writer_backend_process_id) = case
+        .run_in_transaction_with_limits(
+            DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+            |scoped| async move {
+                Ok(read_plan_cache_mode_and_backend_process_id(&scoped.worker_db).await)
+            },
+        )
+        .await
+        .expect("the writer transaction commits");
+    let mut after_commit_on_writer_connection = None;
+    for _ in 0..64 {
+        let (mode, backend_process_id) =
+            read_plan_cache_mode_and_backend_process_id(&case.ctx.worker_db).await;
+        if backend_process_id == writer_backend_process_id {
+            after_commit_on_writer_connection = Some(mode);
+            break;
+        }
+    }
+
+    assert_eq!(inside, "force_generic_plan");
+    assert_eq!(after_commit_on_writer_connection.as_deref(), Some("auto"));
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn call_while_graph_writer_is_down_reaches_restarted_graph_writer() {
     let mut case = Case::start(shape().evaluation(EvaluationId::now_v7())).await;

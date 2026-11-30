@@ -21,7 +21,7 @@ use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob}
 use sea_orm::sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement, Value};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, IntoActiveModel,
-    Iterable, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    Iterable, QueryFilter, QueryOrder, QuerySelect,
 };
 use std::collections::HashMap;
 
@@ -249,17 +249,25 @@ pub async fn eval_attempts<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
 ) -> Result<u64, DbErr> {
-    EDispatchedJob::find()
-        .filter(CDispatchedJob::Kind.eq(DispatchedJobKind::Eval))
-        .filter(CDispatchedJob::JobId.starts_with(EVAL_KEY_PREFIX))
-        .filter(CDispatchedJob::EvaluationId.eq(evaluation))
-        .filter(
-            CDispatchedJob::Outcome
-                .is_null()
-                .or(CDispatchedJob::Outcome.ne(DispatchedJobOutcome::Abandoned)),
-        )
-        .count(db)
+    COUNT_EVAL_ATTEMPTS
+        .scalar::<_, _, i64>(db, [evaluation.into()], "attempts")
         .await
+        .map(|attempts| attempts as u64)
+}
+
+fn count_eval_attempts_sql() -> String {
+    format!(
+        "SELECT count(*) AS attempts FROM dispatched_job \
+         WHERE kind = {eval} AND job_id LIKE '{EVAL_KEY_PREFIX}%' AND evaluation_id = $1 \
+           AND (outcome IS NULL OR outcome <> {abandoned})",
+        eval = i16::from(DispatchedJobKind::Eval),
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+    )
+}
+
+crate::sql_fn! {
+    COUNT_EVAL_ATTEMPTS = count_eval_attempts_sql,
+        params = [EvaluationId];
 }
 
 pub async fn abandon_open_assignments_for_worker<C: ConnectionTrait>(

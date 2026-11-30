@@ -745,12 +745,11 @@ where
     }
 }
 
-fn build_graph_writer_transaction_timeouts_and_application_name_sql(
-    limits: GraphWriterTransactionLimits,
-) -> String {
+fn build_graph_writer_transaction_settings_sql(limits: GraphWriterTransactionLimits) -> String {
     format!(
         "SET LOCAL statement_timeout = {}; SET LOCAL lock_timeout = {}; \
-         SET LOCAL application_name = 'gradient graph: {}'",
+         SET LOCAL application_name = 'gradient graph: {}'; \
+         SET LOCAL plan_cache_mode = force_generic_plan",
         limits.transaction_wall_clock_time_limit.as_millis(),
         limits.effective_statement_lock_wait_timeout().as_millis(),
         limits.message_kind
@@ -843,10 +842,12 @@ where
     let budget = limits.transaction_wall_clock_time_limit;
     let tx = Arc::new(ctx.worker_db.begin().await.context("begin")?);
     tx.execute_unprepared(
-        &build_graph_writer_transaction_timeouts_and_application_name_sql(limits),
+        &build_graph_writer_transaction_settings_sql(limits),
     )
     .await
-    .context("Set the statement timeout, the lock timeout and the application name.")?;
+    .context(
+        "Set the statement timeout, the lock timeout, the application name and the plan cache mode.",
+    )?;
     let scoped = ctx.in_transaction(Arc::clone(&tx));
     let startable_set = scoped.memory.startable_set.clone();
     let probe_requests = scoped.memory.probe_requests.clone();
@@ -1069,25 +1070,25 @@ mod tests {
 
     #[test]
     fn lock_timeout_never_exceeds_transaction_time_budget() {
-        let defaults = build_graph_writer_transaction_timeouts_and_application_name_sql(
+        let defaults = build_graph_writer_transaction_settings_sql(
             DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
         );
-        let short = build_graph_writer_transaction_timeouts_and_application_name_sql(
-            GraphWriterTransactionLimits {
-                transaction_wall_clock_time_limit: Duration::from_millis(50),
-                ..GraphWriterTransactionLimits::for_message_kind("record")
-            },
-        );
+        let short = build_graph_writer_transaction_settings_sql(GraphWriterTransactionLimits {
+            transaction_wall_clock_time_limit: Duration::from_millis(50),
+            ..GraphWriterTransactionLimits::for_message_kind("record")
+        });
 
         assert_eq!(
             defaults,
             "SET LOCAL statement_timeout = 120000; SET LOCAL lock_timeout = 10000; \
-             SET LOCAL application_name = 'gradient graph: message'"
+             SET LOCAL application_name = 'gradient graph: message'; \
+             SET LOCAL plan_cache_mode = force_generic_plan"
         );
         assert_eq!(
             short,
             "SET LOCAL statement_timeout = 50; SET LOCAL lock_timeout = 49; \
-             SET LOCAL application_name = 'gradient graph: record'"
+             SET LOCAL application_name = 'gradient graph: record'; \
+             SET LOCAL plan_cache_mode = force_generic_plan"
         );
     }
 
@@ -1159,12 +1160,13 @@ mod tests {
         );
         assert_eq!(
             (
-                build_graph_writer_transaction_timeouts_and_application_name_sql(limits),
+                build_graph_writer_transaction_settings_sql(limits),
                 limits.max_transaction_attempts
             ),
             (
                 "SET LOCAL statement_timeout = 10000; SET LOCAL lock_timeout = 2000; \
-                 SET LOCAL application_name = 'gradient graph: insert_signed_dependency_output_rows'"
+                 SET LOCAL application_name = 'gradient graph: insert_signed_dependency_output_rows'; \
+                 SET LOCAL plan_cache_mode = force_generic_plan"
                     .to_owned(),
                 1
             )
