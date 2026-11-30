@@ -22,8 +22,8 @@ use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
 
 use super::{
-    ARM, CaseShapes, SchedulerCase, attr_of, drv, eval_key, lock, output_nar, w_all, w_network_eval,
-    with_attr,
+    ARM, CaseShapes, SchedulerCase, attr_of, drv, eval_key, lock, output_nar, w_all,
+    w_network_eval, with_attr,
 };
 use crate::jobs::Assignment;
 
@@ -150,7 +150,11 @@ fn timed(metadata: &Metadata<'_>) -> bool {
 
 impl Subscriber for SpanClockSubscriber {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if timed(metadata) { Interest::always() } else { Interest::never() }
+        if timed(metadata) {
+            Interest::always()
+        } else {
+            Interest::never()
+        }
     }
 
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -191,7 +195,10 @@ impl Subscriber for SpanClockSubscriber {
         }
         let (name, started, _) = open.remove(&id.into_u64()).expect("the span is open");
         drop(open);
-        lock(&self.0.closed).entry(name).or_default().push(started.elapsed());
+        lock(&self.0.closed)
+            .entry(name)
+            .or_default()
+            .push(started.elapsed());
         true
     }
 }
@@ -230,21 +237,33 @@ struct DbCounters {
 async fn db_counters(conn: &DatabaseConnection) -> DbCounters {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let _ = conn
-        .execute_raw(Statement::from_string(DbBackend::Postgres, "SELECT pg_stat_clear_snapshot()"))
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT pg_stat_clear_snapshot()",
+        ))
         .await;
     DbCounters {
-        commits: scalar(conn, "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()")
-            .await
-            .unwrap_or(-1),
-        xids: scalar(conn, "SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint")
-            .await
-            .unwrap_or(-1),
+        commits: scalar(
+            conn,
+            "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+        )
+        .await
+        .unwrap_or(-1),
+        xids: scalar(
+            conn,
+            "SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint",
+        )
+        .await
+        .unwrap_or(-1),
     }
 }
 
 async fn statements_reset(conn: &DatabaseConnection) -> bool {
-    let run = |sql: &'static str| conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql));
-    run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").await.is_ok()
+    let run =
+        |sql: &'static str| conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql));
+    run("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+        .await
+        .is_ok()
         && run("SELECT pg_stat_statements_reset()").await.is_ok()
 }
 
@@ -253,7 +272,10 @@ async fn statements_report(conn: &DatabaseConnection, label: &str, per: usize) {
     let totals = format!(
         "SELECT sum(calls)::bigint AS calls, sum(total_exec_time)::float8 AS ms FROM pg_stat_statements WHERE {OWN_DB}"
     );
-    if let Ok(Some(row)) = conn.query_one_raw(Statement::from_string(DbBackend::Postgres, totals)).await {
+    if let Ok(Some(row)) = conn
+        .query_one_raw(Statement::from_string(DbBackend::Postgres, totals))
+        .await
+    {
         let calls: i64 = row.try_get("", "calls").unwrap_or(0);
         let total: f64 = row.try_get("", "ms").unwrap_or(0.0);
         println!(
@@ -337,7 +359,10 @@ impl WorkerSession {
 
     async fn request(&self, case: &SchedulerCase) -> Option<Assignment> {
         let _serial = self.serial.lock().await;
-        let assignment = self.request.time(case.request_job(BUILD_WORKER, JobKind::Build)).await;
+        let assignment = self
+            .request
+            .time(case.request_job(BUILD_WORKER, JobKind::Build))
+            .await;
         if assignment.is_some() {
             self.assigned.fetch_add(1, Ordering::Relaxed);
         }
@@ -348,12 +373,20 @@ impl WorkerSession {
         let key = assignment.job_id();
         {
             let _serial = self.serial.lock().await;
-            self.building.time(case.report_building(BUILD_WORKER, key)).await;
+            self.building
+                .time(case.report_building(BUILD_WORKER, key))
+                .await;
         }
         {
             let _serial = self.serial.lock().await;
             self.output
-                .time(case.report_build_output(BUILD_WORKER, key, instant_outputs(assignment), false, None))
+                .time(case.report_build_output(
+                    BUILD_WORKER,
+                    key,
+                    instant_outputs(assignment),
+                    false,
+                    None,
+                ))
                 .await;
         }
         let _serial = self.serial.lock().await;
@@ -370,7 +403,9 @@ impl WorkerSession {
                     idle_since = None;
                     self.finish_instantly(case, &assignment).await;
                 }
-                None if idle_since.is_some_and(|at| at.elapsed() > Duration::from_secs(2)) => return,
+                None if idle_since.is_some_and(|at| at.elapsed() > Duration::from_secs(2)) => {
+                    return;
+                }
                 None => {
                     idle_since.get_or_insert_with(Instant::now);
                     tokio::time::sleep(POLL).await;
@@ -394,21 +429,40 @@ impl WorkerSession {
         let tenth = requests.len() / 10;
         println!("THROUGHPUT {label} request_job: {}", describe(&requests));
         if tenth > 0 {
-            println!("THROUGHPUT {label} request_job first10%: {}", describe(&requests[..tenth]));
-            println!("THROUGHPUT {label} request_job last10%: {}", describe(&requests[requests.len() - tenth..]));
+            println!(
+                "THROUGHPUT {label} request_job first10%: {}",
+                describe(&requests[..tenth])
+            );
+            println!(
+                "THROUGHPUT {label} request_job last10%: {}",
+                describe(&requests[requests.len() - tenth..])
+            );
         }
-        println!("THROUGHPUT {label} report_building: {}", describe(&self.building.take()));
-        println!("THROUGHPUT {label} report_build_output: {}", describe(&self.output.take()));
-        println!("THROUGHPUT {label} complete: {}", describe(&self.complete.take()));
+        println!(
+            "THROUGHPUT {label} report_building: {}",
+            describe(&self.building.take())
+        );
+        println!(
+            "THROUGHPUT {label} report_build_output: {}",
+            describe(&self.output.take())
+        );
+        println!(
+            "THROUGHPUT {label} complete: {}",
+            describe(&self.complete.take())
+        );
     }
 }
 
 async fn ready_case(builds: usize) -> SchedulerCase {
     let case = SchedulerCase::start(ready_builds(shape(), EvaluationId::now_v7(), builds)).await;
-    case.connect(BUILD_WORKER, w_all().slots(WORKER_SLOTS)).await;
+    case.connect(BUILD_WORKER, w_all().slots(WORKER_SLOTS))
+        .await;
     let admitted = Instant::now();
     case.admit_startable_moves().await;
-    println!("THROUGHPUT admission of {builds} builds: {:.0}ms", ms(admitted.elapsed()));
+    println!(
+        "THROUGHPUT admission of {builds} builds: {:.0}ms",
+        ms(admitted.elapsed())
+    );
     case
 }
 
@@ -422,8 +476,15 @@ async fn m1a_assignment_throughput_with_instant_completion() {
     session.instant_worker(&case, READY_BUILDS).await;
     let wall = started.elapsed();
     session.report("m1a", wall);
-    measure_end(&case, measured, "m1a", session.assigned.load(Ordering::Relaxed)).await;
-    case.stop_actors_and_delete_test_database_without_final_checks().await;
+    measure_end(
+        &case,
+        measured,
+        "m1a",
+        session.assigned.load(Ordering::Relaxed),
+    )
+    .await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -462,10 +523,14 @@ async fn m1b_pure_claim_cost_until_slots_are_full() {
     println!("THROUGHPUT m1b fill 32 slots: {}", describe(&claims.take()));
     session.report("m1b(all messages)", claiming);
     measure_end(&case, measured, "m1b", assigned).await;
-    case.stop_actors_and_delete_test_database_without_final_checks().await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }
 
-async fn uploaded_eval_result(case: &SchedulerCase, evaluation: EvaluationId) -> Vec<DiscoveredDerivation> {
+async fn uploaded_eval_result(
+    case: &SchedulerCase,
+    evaluation: EvaluationId,
+) -> Vec<DiscoveredDerivation> {
     let project = case.db.project_of(evaluation).await;
     let upload = |i: usize| async move {
         let path = package_path('c', i);
@@ -502,7 +567,8 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
         "THROUGHPUT m2 upload of {EVAL_RESULT_DERIVATIONS} derivation files (untimed): {:.0}ms",
         ms(uploading.elapsed())
     );
-    case.connect(BUILD_WORKER, w_all().slots(WORKER_SLOTS)).await;
+    case.connect(BUILD_WORKER, w_all().slots(WORKER_SLOTS))
+        .await;
     case.admit_startable_moves().await;
 
     let session = WorkerSession::new();
@@ -512,7 +578,12 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
     let recorder = async {
         for batch in derivations.chunks(EVAL_RESULT_BATCH) {
             let recorded = batches
-                .time(case.scheduler.handle_eval_result(&key, batch.to_vec(), Vec::new(), Vec::new()))
+                .time(case.scheduler.handle_eval_result(
+                    &key,
+                    batch.to_vec(),
+                    Vec::new(),
+                    Vec::new(),
+                ))
                 .await;
             if let Err(e) = recorded {
                 println!("THROUGHPUT m2 eval batch failed: {e:#}");
@@ -528,8 +599,15 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
         ms(recorded_in),
         describe(&batches.take()),
     );
-    measure_end(&case, measured, "m2", session.assigned.load(Ordering::Relaxed)).await;
-    case.stop_actors_and_delete_test_database_without_final_checks().await;
+    measure_end(
+        &case,
+        measured,
+        "m2",
+        session.assigned.load(Ordering::Relaxed),
+    )
+    .await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }
 
 async fn median_of<F: Future>(label: &str, mut step: impl FnMut() -> F) {
@@ -562,28 +640,42 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
     case.admit_startable_moves().await;
     let mut started_builds = 0;
     while let Some(assignment) = case.request_job(BUILD_WORKER, JobKind::Build).await {
-        case.report_building(BUILD_WORKER, assignment.job_id()).await;
+        case.report_building(BUILD_WORKER, assignment.job_id())
+            .await;
         started_builds += 1;
     }
-    println!("THROUGHPUT m3 seeded: {BUILDING_EVALUATIONS} evaluations, {started_builds} builds building");
+    println!(
+        "THROUGHPUT m3 seeded: {BUILDING_EVALUATIONS} evaluations, {started_builds} builds building"
+    );
 
     let scheduler = Arc::clone(&case.scheduler);
     let s = &scheduler;
     median_of("admit_startable_moves (no moves)", || async {
-        crate::loops::admit_startable_moves(s).await.expect("admission runs");
+        crate::loops::admit_startable_moves(s)
+            .await
+            .expect("admission runs");
     })
     .await;
-    median_of("build history refresh (reestimate_pending part 1)", || async {
-        s.scoring.build_history.refresh(&s.db.worker_db).await.expect("history refresh");
-        let _ = s.scoring.build_history.take_changes();
-    })
+    median_of(
+        "build history refresh (reestimate_pending part 1)",
+        || async {
+            s.scoring
+                .build_history
+                .refresh(&s.db.worker_db)
+                .await
+                .expect("history refresh");
+            let _ = s.scoring.build_history.take_changes();
+        },
+    )
     .await;
     median_of("settle_input_waits", || async {
         s.settle_input_waits().await.expect("input waits settle");
     })
     .await;
     median_of("refresh_waiting_state", || async {
-        s.refresh_waiting_state().await.expect("waiting state refreshes");
+        s.refresh_waiting_state()
+            .await
+            .expect("waiting state refreshes");
     })
     .await;
     median_of("settle_import_waits", || async {
@@ -591,7 +683,9 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
     })
     .await;
     median_of("recover_drv_stuck_evals", || async {
-        crate::waiting_state::recover_drv_stuck_evals(s).await.expect("recovery runs");
+        crate::waiting_state::recover_drv_stuck_evals(s)
+            .await
+            .expect("recovery runs");
     })
     .await;
     median_of("build_assign_pass (kick, nothing new)", || async {
@@ -622,7 +716,8 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
         describe(&with_new)
     );
     drop(scheduler);
-    case.stop_actors_and_delete_test_database_without_final_checks().await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }
 
 fn chain_of_builds(evaluation: EvaluationId) -> Shape {
@@ -698,14 +793,23 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
         });
     }
     let dispatcher = {
-        let (scheduler, kicked, stop, passes) =
-            (Arc::clone(&case.scheduler), Arc::clone(&kicked), Arc::clone(&stop), Arc::clone(&passes));
+        let (scheduler, kicked, stop, passes) = (
+            Arc::clone(&case.scheduler),
+            Arc::clone(&kicked),
+            Arc::clone(&stop),
+            Arc::clone(&passes),
+        );
         tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                if tokio::time::timeout(Duration::from_millis(100), kicked.notified()).await.is_err() {
+                if tokio::time::timeout(Duration::from_millis(100), kicked.notified())
+                    .await
+                    .is_err()
+                {
                     continue;
                 }
-                passes.time(crate::loops::build_assign_pass(&scheduler, false, false)).await;
+                passes
+                    .time(crate::loops::build_assign_pass(&scheduler, false, false))
+                    .await;
             }
         })
     };
@@ -762,11 +866,24 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
         ms(chain),
         ms(chain) / to_assigned.len() as f64
     );
-    println!("THROUGHPUT m4 output upload commit (before the hop): {}", describe(&uploading.take()));
+    println!(
+        "THROUGHPUT m4 output upload commit (before the hop): {}",
+        describe(&uploading.take())
+    );
     println!("THROUGHPUT m4 completion call: {}", describe(&completing));
-    println!("THROUGHPUT m4 completion reported -> dependent pending: {}", describe(&to_pending));
-    println!("THROUGHPUT m4 completion reported -> dependent assigned: {}", describe(&to_assigned));
-    println!("THROUGHPUT m4 dispatch passes: {}", describe(&passes.take()));
+    println!(
+        "THROUGHPUT m4 completion reported -> dependent pending: {}",
+        describe(&to_pending)
+    );
+    println!(
+        "THROUGHPUT m4 completion reported -> dependent assigned: {}",
+        describe(&to_assigned)
+    );
+    println!(
+        "THROUGHPUT m4 dispatch passes: {}",
+        describe(&passes.take())
+    );
     measure_end(&case, measured, "m4", to_assigned.len()).await;
-    case.stop_actors_and_delete_test_database_without_final_checks().await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
 }

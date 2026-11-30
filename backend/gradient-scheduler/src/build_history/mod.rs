@@ -127,6 +127,7 @@ impl BuildHistory {
                 output_nar_bytes: None,
                 lower_bound: true,
                 created_at: gradient_types::now(),
+                traits: key.traits,
             },
         }]);
         history

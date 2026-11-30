@@ -5,7 +5,7 @@
  */
 
 use chrono::NaiveDateTime;
-use gradient_pool::estimate::Sample;
+use gradient_pool::estimate::{DerivationTraits, Sample};
 use gradient_pool::score::contention_factor;
 use gradient_pool::score::weights::REFERENCE_CORE_SCORE;
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
@@ -21,10 +21,20 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       (SELECT sum(coalesce(o.nar_size,
-                            (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))
-        FROM derivation_output o WHERE o.derivation = m.derivation)::bigint AS output_nar_bytes
+       outputs.output_nar_bytes, outputs.output_count, d.prefer_local_build,
+       coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
+                 FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
+                 WHERE f.derivation = m.derivation AND s.kind = 'feature'),
+                '{}') AS required_features
 FROM derivation_metric m
+JOIN derivation d ON d.id = m.derivation
+CROSS JOIN LATERAL (
+    SELECT sum(coalesce(o.nar_size,
+                        (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
+               AS output_nar_bytes,
+           count(*) AS output_count
+    FROM derivation_output o WHERE o.derivation = m.derivation
+) outputs
 WHERE m.created_at >= $1
 ORDER BY m.created_at
 "#,
@@ -49,6 +59,9 @@ struct SampleRow {
     team_worker: Option<TeamWorkerId>,
     project: Option<ProjectId>,
     output_nar_bytes: Option<i64>,
+    output_count: i64,
+    prefer_local_build: bool,
+    required_features: Vec<String>,
 }
 
 pub(crate) async fn load_since(
@@ -96,6 +109,11 @@ impl SampleRow {
                 output_nar_bytes: positive(self.output_nar_bytes),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
                 created_at: self.created_at,
+                traits: DerivationTraits {
+                    required_features: self.required_features,
+                    prefer_local_build: self.prefer_local_build,
+                    outputs: u32::try_from(self.output_count).unwrap_or(u32::MAX),
+                },
             },
         }
     }
@@ -149,5 +167,107 @@ mod tests {
         assert_eq!(alone_on_reference, 100_000.0);
         assert_eq!(on_a_core_twice_as_fast, 200_000.0);
         assert!(beside_five < 100_000.0);
+    }
+
+    #[tokio::test]
+    async fn a_loaded_sample_carries_the_features_local_build_flag_and_output_count_of_its_derivation()
+     {
+        use gradient_entity::feature::FeatureKind;
+        use gradient_entity::ids::{DerivationFeatureId, DerivationMetricId, FeatureId};
+        use gradient_entity::{
+            derivation, derivation_feature, derivation_metric, derivation_output, feature,
+        };
+        use gradient_fixtures::{rows, test_date};
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let (local, plain) = (DerivationId::now_v7(), DerivationId::now_v7());
+        gradient_db::rows::insert::<derivation::Entity, _>(
+            &conn,
+            derivation::Model {
+                prefer_local_build: true,
+                ..rows::derivation_named(local, "local")
+            },
+        )
+        .await
+        .expect("the local derivation is written");
+        gradient_db::rows::insert::<derivation::Entity, _>(
+            &conn,
+            rows::derivation_named(plain, "plain"),
+        )
+        .await
+        .expect("the plain derivation is written");
+        for name in ["kvm", "big-parallel"] {
+            let required = gradient_db::rows::insert::<feature::Entity, _>(
+                &conn,
+                feature::Model {
+                    id: FeatureId::now_v7(),
+                    name: name.into(),
+                    kind: FeatureKind::Feature,
+                },
+            )
+            .await
+            .expect("the feature is written");
+            gradient_db::rows::insert::<derivation_feature::Entity, _>(
+                &conn,
+                derivation_feature::Model {
+                    id: DerivationFeatureId::now_v7(),
+                    derivation: local,
+                    feature: required.id,
+                },
+            )
+            .await
+            .expect("the feature link is written");
+        }
+        for (name, hash) in [("out", "hash-out"), ("dev", "hash-dev")] {
+            gradient_db::rows::insert::<derivation_output::Entity, _>(
+                &conn,
+                derivation_output::Model {
+                    name: name.into(),
+                    ..rows::derivation_output(local, hash, Some(10))
+                },
+            )
+            .await
+            .expect("the output is written");
+        }
+        for derivation in [local, plain] {
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(
+                &conn,
+                derivation_metric::Model {
+                    id: DerivationMetricId::now_v7(),
+                    derivation,
+                    architecture: "x86_64-linux".into(),
+                    created_at: test_date(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the metric row is written");
+        }
+
+        let loaded = load_since(&conn, None, None)
+            .await
+            .expect("the samples load");
+
+        let mut traits: Vec<(DerivationId, DerivationTraits)> = loaded
+            .into_iter()
+            .map(|l| (l.sample.derivation, l.sample.traits))
+            .collect();
+        traits.sort_by_key(|(derivation, _)| *derivation);
+        assert_eq!(
+            traits,
+            vec![
+                (
+                    local,
+                    DerivationTraits {
+                        required_features: vec!["big-parallel".into(), "kvm".into()],
+                        prefer_local_build: true,
+                        outputs: 2,
+                    }
+                ),
+                (plain, DerivationTraits::default()),
+            ]
+        );
+        db.finish().await;
     }
 }

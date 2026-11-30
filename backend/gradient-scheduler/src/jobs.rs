@@ -2600,6 +2600,7 @@ mod tests {
             architecture: "x86_64-linux".into(),
             pname: pname.into(),
             input_pnames: vec!["cmake".into()],
+            traits: Default::default(),
         });
         let derivation = build.derivation;
         tracker.add_pending(job_id.into(), job);
@@ -2653,6 +2654,7 @@ mod tests {
                 architecture: "x86_64-linux".into(),
                 pname: "torch".into(),
                 input_pnames: vec!["cmake".into()],
+                traits: Default::default(),
             },
             killed,
             64,
@@ -2675,6 +2677,7 @@ mod tests {
                 architecture: "x86_64-linux".into(),
                 pname: "torch".into(),
                 input_pnames: vec!["cmake".into()],
+                traits: Default::default(),
             },
             killed,
             64,

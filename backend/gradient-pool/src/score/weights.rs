@@ -62,4 +62,6 @@ pub const MIN_SPREAD: f64 = 0.05;
 pub const RAM_CORE_SLOPE: f64 = 0.5;
 pub const BUILD_TIME_CORE_SLOPE: f64 = -0.5;
 pub const SIMILAR_BUILDS: usize = 10;
+pub const GROUP_PRIOR_MIN_SAMPLES: usize = 5;
+pub const OUTPUT_COUNT_BUCKETS: u32 = 3;
 pub const RAM_FLOOR_MARGIN: f64 = 1.1;
