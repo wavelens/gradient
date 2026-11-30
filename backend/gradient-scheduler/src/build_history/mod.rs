@@ -112,7 +112,6 @@ impl BuildHistory {
         )]);
         history.store().add(vec![store::LoadedSample {
             id: uuid::Uuid::now_v7(),
-            created_at: gradient_types::now(),
             oom_killed: true,
             worker_registration_id: Some(trusted_out_of_memory_worker_registration_id),
             reporting_team_worker_id: None,
@@ -127,6 +126,7 @@ impl BuildHistory {
                 build_ms: None,
                 output_nar_bytes: None,
                 lower_bound: true,
+                created_at: gradient_types::now(),
             },
         }]);
         history
@@ -139,7 +139,10 @@ impl BuildHistory {
         project: ProjectId,
     ) -> BuildEstimate {
         let store = self.store();
-        let mut estimate = self.model.load().estimate(key, &store.own(key, project));
+        let mut estimate =
+            self.model
+                .load()
+                .estimate(key, &store.own(key, project), gradient_types::now());
         estimate.max_cores = store.max_cores(derivation, project);
         estimate
     }
@@ -175,11 +178,12 @@ impl BuildHistory {
         };
 
         let model = self.model.load();
+        let now = gradient_types::now();
         let by_scope: HashMap<&(GroupKey, ProjectId), BuildEstimate> = own
             .iter()
             .map(|(scope, samples)| {
                 let samples: Vec<(f64, &Sample)> = samples.iter().map(|(o, s)| (*o, s)).collect();
-                (scope, model.estimate(&scope.0, &samples))
+                (scope, model.estimate(&scope.0, &samples, now))
             })
             .collect();
 

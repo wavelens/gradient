@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use gradient_pool::score::BuildEstimate;
 use gradient_types::ids::TaskId;
 use gradient_wire::types::FlakeStep;
-use sea_orm::{ConnectionTrait, FromQueryResult};
+use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 use tracing::error;
 
 pub struct InstanceCounts {
@@ -223,7 +223,8 @@ gradient_db::sql! {
                SUM(b * b)::float8 AS sbb, SUM(p * p)::float8 AS spp, SUM(b * p)::float8 AS sbp,
                SUM(b * y)::float8 AS sby, SUM(p * y)::float8 AS spy
         FROM (
-          SELECT (end_ms - start_ms) / 1000.0 AS y, bytes / 1000000.0 AS b, paths::numeric AS p
+          SELECT (end_ms - start_ms)::float8 / 1000.0 AS y, bytes::float8 / 1000000.0 AS b,
+                 paths::float8 AS p
           FROM dispatched_job_phase
           WHERE phase = $2 AND created_at >= $1
         ) span
@@ -235,47 +236,79 @@ const PER_PATH_WINDOW_HOURS: i64 = 24;
 const PER_PATH_MIN_SPANS: f64 = 100.0;
 
 #[derive(Debug, Default, FromQueryResult)]
-struct SubstituteFitRow {
-    n: f64,
-    sb: Option<f64>,
-    sy: Option<f64>,
-    sbb: Option<f64>,
-    sby: Option<f64>,
+struct TransferCostFitRow {
+    small_spans: i64,
+    large_spans: i64,
+    fixed_secs: Option<f64>,
+    secs_per_mb: Option<f64>,
 }
 
 gradient_db::sql! {
-    SUBSTITUTE_TIME_FIT = r#"
-        SELECT COUNT(*)::float8 AS n,
-               SUM(b)::float8 AS sb, SUM(y)::float8 AS sy,
-               SUM(b * b)::float8 AS sbb, SUM(b * y)::float8 AS sby
-        FROM (
-          SELECT (end_ms - start_ms) / 1000.0 AS y, bytes / 1000000.0 AS b
+    TRANSFER_COST_FIT = r#"
+        WITH span AS (
+          SELECT (end_ms - start_ms)::float8 / 1000.0 AS secs,
+                 bytes,
+                 bytes::float8 / 1000000.0 AS mb,
+                 CASE WHEN $3 THEN greatest(paths, 1) ELSE 1 END::float8 AS paths
           FROM dispatched_job_phase
-          WHERE phase = $2 AND created_at >= $1 AND bytes > 0
-        ) span
+          WHERE phase = $2 AND created_at >= $1 AND parent_seq IS NULL AND end_ms > start_ms
+        ),
+        fixed AS (
+          SELECT COUNT(*) AS spans,
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY secs / paths) AS secs
+          FROM span WHERE bytes < $4
+        )
+        SELECT fixed.spans::bigint AS small_spans,
+               fixed.secs::float8 AS fixed_secs,
+               large.spans::bigint AS large_spans,
+               large.secs_per_mb::float8 AS secs_per_mb
+        FROM fixed
+        CROSS JOIN LATERAL (
+          SELECT COUNT(*) AS spans,
+                 percentile_cont(0.5) WITHIN GROUP (
+                   ORDER BY (span.secs - fixed.secs * span.paths) / span.mb
+                 ) AS secs_per_mb
+          FROM span WHERE span.bytes >= $5
+        ) large
     "#,
-        params = [Now, Int(14)];
+        params = [Now, Int(11), Bool(false), Int(1_000_000), Int(50_000_000)];
 }
 
-const SUBSTITUTE_MIN_SPANS: f64 = 20.0;
+const TRANSFER_COST_WINDOW_DAYS: i64 = 7;
+const TRANSFER_COST_MIN_SPANS: i64 = 20;
+const FIXED_COST_MAX_BYTES: i64 = 1_000_000;
+const UPLOAD_SLOPE_MIN_BYTES: i64 = 50_000_000;
+const SUBSTITUTE_SLOPE_MIN_BYTES: i64 = 10_000_000;
 
-fn substitute_cost(row: &SubstituteFitRow) -> Option<gradient_pool::score::SubstituteCost> {
-    if row.n < SUBSTITUTE_MIN_SPANS {
+fn transfer_cost(row: &TransferCostFitRow) -> Option<(f64, f64)> {
+    if row.small_spans < TRANSFER_COST_MIN_SPANS || row.large_spans < TRANSFER_COST_MIN_SPANS {
         return None;
     }
 
-    let (sb, sy, sbb, sby) = (row.sb?, row.sy?, row.sbb?, row.sby?);
-    let det = row.n * sbb - sb * sb;
-    if det.abs() < f64::EPSILON {
-        return None;
-    }
+    let fixed_secs = row.fixed_secs.filter(|s| s.is_finite())?.max(0.0);
+    let secs_per_mb = row.secs_per_mb.filter(|s| s.is_finite() && *s > 0.0)?;
+    Some((fixed_secs, secs_per_mb))
+}
 
-    let secs_per_mb = (row.n * sby - sb * sy) / det;
-    let per_path_secs = (sy - secs_per_mb * sb) / row.n;
-    (secs_per_mb.is_finite() && secs_per_mb > 0.0).then_some(gradient_pool::score::SubstituteCost {
-        per_path_secs: per_path_secs.max(0.0),
-        secs_per_mb,
-    })
+async fn learned_transfer_cost(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+    phase: gradient_wire::types::JobPhase,
+    per_path: bool,
+    slope_min_bytes: i64,
+) -> Result<Option<(f64, f64)>, DbErr> {
+    let since = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
+    let row = TransferCostFitRow::find_by_statement(TRANSFER_COST_FIT.bind([
+        since.into(),
+        phase.as_i16().into(),
+        per_path.into(),
+        FIXED_COST_MAX_BYTES.into(),
+        slope_min_bytes.into(),
+    ]))
+    .one(db)
+    .await?;
+
+    Ok(row.as_ref().and_then(transfer_cost))
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -310,7 +343,7 @@ fn per_path_secs(row: &PathFitRow) -> Option<f64> {
 async fn learned_per_path_secs(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
-) -> Option<f64> {
+) -> Result<Option<f64>, DbErr> {
     use gradient_wire::types::JobPhase;
 
     let since = now - chrono::Duration::hours(PER_PATH_WINDOW_HOURS);
@@ -318,33 +351,114 @@ async fn learned_per_path_secs(
         PREFETCH_TIME_FIT.bind([since.into(), JobPhase::Prefetch.as_i16().into()]),
     )
     .one(db)
-    .await
-    .unwrap_or_else(|e| {
-        error!(error = %e, "instance metrics: per-path fit query failed");
-        None
-    })?;
+    .await?;
 
-    per_path_secs(&row)
+    Ok(row.as_ref().and_then(per_path_secs))
 }
 
-async fn learned_substitute_cost(
-    db: &impl ConnectionTrait,
-    now: chrono::NaiveDateTime,
-) -> Option<gradient_pool::score::SubstituteCost> {
-    use gradient_wire::types::JobPhase;
+#[derive(Debug, Default)]
+pub struct CachedQuery<T> {
+    pub value: T,
+    fetched_at: Option<chrono::NaiveDateTime>,
+}
 
-    let since = now - chrono::Duration::hours(PER_PATH_WINDOW_HOURS);
-    let row = SubstituteFitRow::find_by_statement(
-        SUBSTITUTE_TIME_FIT.bind([since.into(), JobPhase::SubstituteFetch.as_i16().into()]),
-    )
-    .one(db)
-    .await
-    .unwrap_or_else(|e| {
-        error!(error = %e, "instance metrics: substitute fit query failed");
-        None
-    })?;
+impl<T> CachedQuery<T> {
+    fn is_stale(&self, now: chrono::NaiveDateTime, reuse_period: std::time::Duration) -> bool {
+        !self
+            .fetched_at
+            .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age < reuse_period))
+    }
 
-    substitute_cost(&row)
+    fn store_or_keep(&mut self, now: chrono::NaiveDateTime, result: Result<T, DbErr>, query: &str) {
+        match result {
+            Ok(value) => {
+                self.value = value;
+                self.fetched_at = Some(now);
+            }
+            Err(e) => {
+                error!(error = %e, query, "instance metrics: query failed, keeping the previous result");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LongWindowFits {
+    pub per_path_secs: CachedQuery<Option<f64>>,
+    pub substitute_cost: CachedQuery<Option<gradient_pool::score::SubstituteCost>>,
+    pub upload_cost: CachedQuery<Option<gradient_pool::score::UploadCost>>,
+    eval_ram: CachedQuery<Vec<EvalHistoryRow>>,
+    eval_durations: CachedQuery<Vec<EvalDurationRow>>,
+}
+
+impl LongWindowFits {
+    pub async fn refresh_stale(
+        &mut self,
+        db: &impl ConnectionTrait,
+        now: chrono::NaiveDateTime,
+        reuse_period: std::time::Duration,
+    ) {
+        use gradient_wire::types::JobPhase;
+
+        if self.substitute_cost.is_stale(now, reuse_period) {
+            let fit = learned_transfer_cost(
+                db,
+                now,
+                JobPhase::SubstituteFetch,
+                true,
+                SUBSTITUTE_SLOPE_MIN_BYTES,
+            )
+            .await
+            .map(|fit| {
+                fit.map(
+                    |(per_path_secs, secs_per_mb)| gradient_pool::score::SubstituteCost {
+                        per_path_secs,
+                        secs_per_mb,
+                    },
+                )
+            });
+            self.substitute_cost
+                .store_or_keep(now, fit, "substitute cost fit");
+        }
+        if self.upload_cost.is_stale(now, reuse_period) {
+            let fit =
+                learned_transfer_cost(db, now, JobPhase::Compress, false, UPLOAD_SLOPE_MIN_BYTES)
+                    .await
+                    .map(|fit| {
+                        fit.map(
+                            |(fixed_secs, secs_per_mb)| gradient_pool::score::UploadCost {
+                                fixed_secs,
+                                secs_per_mb,
+                            },
+                        )
+                    });
+            self.upload_cost.store_or_keep(now, fit, "upload cost fit");
+        }
+        if self.per_path_secs.is_stale(now, reuse_period) {
+            let fit = learned_per_path_secs(db, now).await;
+            self.per_path_secs.store_or_keep(now, fit, "per-path fit");
+        }
+        if self.eval_ram.is_stale(now, reuse_period) {
+            let rows = eval_ram_rows(db, now).await;
+            self.eval_ram
+                .store_or_keep(now, rows, "eval history p95 RAM");
+        }
+        if self.eval_durations.is_stale(now, reuse_period) {
+            let rows = eval_duration_rows(db, now).await;
+            self.eval_durations
+                .store_or_keep(now, rows, "eval history durations");
+        }
+    }
+
+    pub fn eval_history(&self, fleet_core_score: Option<f64>) -> EvalHistory {
+        EvalHistory {
+            fleet_core_score,
+            ..EvalHistory::from_rows(
+                self.eval_ram.value.clone(),
+                self.eval_durations.value.clone(),
+            )
+        }
+    }
 }
 
 async fn storage_throughput(
@@ -386,6 +500,7 @@ async fn storage_throughput(
 pub async fn compute_instance_context(
     db: &impl ConnectionTrait,
     counts: InstanceCounts,
+    fits: &LongWindowFits,
     now: chrono::NaiveDateTime,
 ) -> gradient_pool::score::InstanceContext {
     let c5m = now - chrono::Duration::minutes(5);
@@ -424,8 +539,6 @@ pub async fn compute_instance_context(
         };
 
     let (storage, compression_ratio) = storage_throughput(db, now).await;
-    let per_path_secs = learned_per_path_secs(db, now).await;
-    let substitute_cost = learned_substitute_cost(db, now).await;
 
     gradient_pool::score::InstanceContext {
         wait_secs: windowed(
@@ -479,15 +592,16 @@ pub async fn compute_instance_context(
         storage_read_mbps: storage.read_mbps,
         storage_write_mbps: storage.write_mbps,
         compression_ratio,
-        per_path_secs,
-        substitute_cost,
+        per_path_secs: fits.per_path_secs.value,
+        substitute_cost: fits.substitute_cost.value,
+        upload_cost: fits.upload_cost.value,
         download_slots: counts.download_slots,
         upload_slots: counts.upload_slots,
         ..Default::default()
     }
 }
 
-#[derive(Debug, Default, FromQueryResult)]
+#[derive(Clone, Debug, Default, FromQueryResult)]
 struct EvalHistoryRow {
     task: TaskId,
     p95_ram: f64,
@@ -507,7 +621,7 @@ gradient_db::sql! {
         params = [Now];
 }
 
-#[derive(Debug, Default, FromQueryResult)]
+#[derive(Clone, Debug, Default, FromQueryResult)]
 struct EvalDurationRow {
     task: TaskId,
     fetch_ms: Option<f64>,
@@ -530,9 +644,10 @@ gradient_db::sql! {
           GROUP BY d.id, d.task, d.worker_elapsed_ms
         )
         SELECT task,
-               AVG(fetch_ms)::float8 AS fetch_ms,
+               (percentile_cont(0.5) WITHIN GROUP (ORDER BY fetch_ms))::float8 AS fetch_ms,
                COUNT(fetch_ms)::bigint AS fetch_samples,
-               (AVG(elapsed - COALESCE(fetch_ms, 0)) FILTER (WHERE evaluated))::float8 AS evaluate_ms,
+               (percentile_cont(0.5) WITHIN GROUP (ORDER BY elapsed - COALESCE(fetch_ms, 0))
+                 FILTER (WHERE evaluated))::float8 AS evaluate_ms,
                (COUNT(*) FILTER (WHERE evaluated))::bigint AS evaluate_samples
         FROM job
         GROUP BY task
@@ -674,24 +789,24 @@ impl EvalHistory {
     }
 }
 
-pub async fn compute_eval_history(
+async fn eval_ram_rows(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
-    fleet_core_score: Option<f64>,
-) -> EvalHistory {
+) -> Result<Vec<EvalHistoryRow>, DbErr> {
+    let since = now - chrono::Duration::hours(24);
+    EvalHistoryRow::find_by_statement(EVAL_HISTORY_P95_RAM.bind([since.into()]))
+        .all(db)
+        .await
+}
+
+async fn eval_duration_rows(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<EvalDurationRow>, DbErr> {
     use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
     use gradient_wire::types::JobPhase;
 
-    let since = now - chrono::Duration::hours(24);
-    let ram = EvalHistoryRow::find_by_statement(EVAL_HISTORY_P95_RAM.bind([since.into()]))
-        .all(db)
-        .await
-        .unwrap_or_else(|e| {
-            error!(error = %e, "eval history query failed");
-            Vec::new()
-        });
-
-    let durations = EvalDurationRow::find_by_statement(EVAL_HISTORY_DURATION.bind([
+    EvalDurationRow::find_by_statement(EVAL_HISTORY_DURATION.bind([
         (now - chrono::Duration::days(EVAL_DURATION_WINDOW_DAYS)).into(),
         i16::from(DispatchedJobKind::Eval).into(),
         i16::from(DispatchedJobOutcome::Completed).into(),
@@ -701,15 +816,6 @@ pub async fn compute_eval_history(
     ]))
     .all(db)
     .await
-    .unwrap_or_else(|e| {
-        error!(error = %e, "eval duration query failed");
-        Vec::new()
-    });
-
-    EvalHistory {
-        fleet_core_score,
-        ..EvalHistory::from_rows(ram, durations)
-    }
 }
 
 #[cfg(test)]
@@ -747,29 +853,43 @@ mod tests {
     }
 
     #[test]
-    fn the_substitute_cost_splits_a_path_overhead_from_the_megabytes() {
-        let mut row = SubstituteFitRow {
-            n: 50.0,
-            ..Default::default()
+    fn a_transfer_cost_needs_enough_small_and_large_spans_and_a_rising_slope() {
+        let row = TransferCostFitRow {
+            small_spans: 50,
+            large_spans: 50,
+            fixed_secs: Some(0.18),
+            secs_per_mb: Some(0.01),
         };
-        let add = |sum: &mut Option<f64>, value: f64| *sum = Some(sum.unwrap_or(0.0) + value);
-        for i in 0..50 {
-            let b = f64::from(i % 13) * 40.0;
-            let y = 5.0 + 0.2 * b;
-            add(&mut row.sb, b);
-            add(&mut row.sy, y);
-            add(&mut row.sbb, b * b);
-            add(&mut row.sby, b * y);
-        }
 
-        let cost = substitute_cost(&row).unwrap();
-        assert!((cost.per_path_secs - 5.0).abs() < 1e-9, "{cost:?}");
-        assert!((cost.secs_per_mb - 0.2).abs() < 1e-9, "{cost:?}");
+        assert_eq!(transfer_cost(&row), Some((0.18, 0.01)));
         assert_eq!(
-            substitute_cost(&SubstituteFitRow { n: 10.0, ..row }),
-            None,
-            "too few spans"
+            transfer_cost(&TransferCostFitRow {
+                fixed_secs: Some(-1.0),
+                ..row
+            }),
+            Some((0.0, 0.01)),
+            "a negative fixed part is clamped"
         );
+        for broken in [
+            TransferCostFitRow {
+                small_spans: 5,
+                ..row
+            },
+            TransferCostFitRow {
+                large_spans: 5,
+                ..row
+            },
+            TransferCostFitRow {
+                secs_per_mb: Some(-0.01),
+                ..row
+            },
+            TransferCostFitRow {
+                secs_per_mb: None,
+                ..row
+            },
+        ] {
+            assert_eq!(transfer_cost(&broken), None, "{broken:?}");
+        }
     }
 
     const FETCH: &[FlakeStep] = &[FlakeStep::FetchFlake];
@@ -858,5 +978,95 @@ mod tests {
         };
 
         assert_eq!(expected_ms(&history, task, FETCH), Some(10_000));
+    }
+
+    type MockRow = std::collections::BTreeMap<&'static str, sea_orm::Value>;
+
+    fn transfer_row(fixed_secs: f64, secs_per_mb: f64) -> Vec<MockRow> {
+        vec![MockRow::from([
+            ("small_spans", 50_i64.into()),
+            ("large_spans", 50_i64.into()),
+            ("fixed_secs", fixed_secs.into()),
+            ("secs_per_mb", secs_per_mb.into()),
+        ])]
+    }
+
+    fn duration_row(task: TaskId, fetch_ms: f64) -> Vec<MockRow> {
+        vec![MockRow::from([
+            ("task", uuid::Uuid::from(task).into()),
+            ("fetch_ms", fetch_ms.into()),
+            ("fetch_samples", 2_i64.into()),
+            ("evaluate_ms", Option::<f64>::None.into()),
+            ("evaluate_samples", 0_i64.into()),
+        ])]
+    }
+
+    fn one_pass(fixed_secs: f64, task: TaskId) -> [Vec<MockRow>; 5] {
+        [
+            transfer_row(fixed_secs, 0.01),
+            transfer_row(fixed_secs, 0.02),
+            Vec::new(),
+            Vec::new(),
+            duration_row(task, 20_000.0),
+        ]
+    }
+
+    const REUSE: std::time::Duration = std::time::Duration::from_secs(300);
+
+    #[tokio::test]
+    async fn a_failed_query_keeps_the_previous_fit_and_is_retried_on_the_next_pass() {
+        let task = TaskId::now_v7();
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(one_pass(0.5, task))
+            .append_query_errors((0..5).map(|_| DbErr::Custom("connection reset".into())))
+            .append_query_results(one_pass(0.7, task))
+            .into_connection();
+        let start = gradient_types::now();
+        let at = |secs| start + chrono::Duration::seconds(secs);
+        let mut fits = LongWindowFits::default();
+
+        fits.refresh_stale(&db, start, REUSE).await;
+        fits.refresh_stale(&db, at(299), REUSE).await;
+        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.5));
+
+        fits.refresh_stale(&db, at(300), REUSE).await;
+        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.5));
+        assert_eq!(
+            fits.substitute_cost.value.map(|c| c.per_path_secs),
+            Some(0.5)
+        );
+        assert_eq!(
+            expected_ms(&fits.eval_history(None), task, FETCH),
+            Some(20_000)
+        );
+
+        fits.refresh_stale(&db, at(330), REUSE).await;
+        assert_eq!(fits.upload_cost.value.map(|c| c.fixed_secs), Some(0.7));
+        assert_eq!(
+            fits.substitute_cost.value.map(|c| c.per_path_secs),
+            Some(0.7)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cached_eval_history_takes_the_fleet_core_score_of_each_pass() {
+        let task = TaskId::now_v7();
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(one_pass(0.5, task))
+            .into_connection();
+        let now = gradient_types::now();
+        let mut fits = LongWindowFits::default();
+        fits.refresh_stale(&db, now, REUSE).await;
+
+        assert_eq!(
+            expected_ms(&fits.eval_history(None), task, FETCH),
+            Some(20_000)
+        );
+        fits.refresh_stale(&db, now + chrono::Duration::seconds(30), REUSE)
+            .await;
+        assert_eq!(
+            expected_ms(&fits.eval_history(Some(2_000.0)), task, FETCH),
+            Some(10_000)
+        );
     }
 }

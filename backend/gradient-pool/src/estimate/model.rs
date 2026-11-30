@@ -6,12 +6,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::NaiveDateTime;
 use gradient_types::ids::DerivationId;
 
 use super::{BuildEstimate, LogCurve, log_cores};
 use crate::score::weights::{
     BUILD_TIME_CORE_SLOPE, FEW_SAMPLES_SPREAD, MIN_INPUT_OVERLAP, MIN_SPREAD,
-    OWN_SAMPLE_PRIOR_WEIGHT, RAM_CORE_SLOPE, REFERENCE_CORES, SIMILAR_BUILDS,
+    OWN_SAMPLE_CLIP_LOG_DISTANCE, OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT, RAM_CORE_SLOPE,
+    REFERENCE_CORES, SIMILAR_BUILDS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +46,7 @@ pub struct Sample {
     pub build_ms: Option<f64>,
     pub output_nar_bytes: Option<u64>,
     pub lower_bound: bool,
+    pub created_at: NaiveDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -217,17 +220,23 @@ impl Model {
         clippy::cast_sign_loss,
         reason = "rounded and positive"
     )]
-    pub fn estimate(&self, key: &GroupKey, own: &[(f64, &Sample)]) -> BuildEstimate {
+    pub fn estimate(
+        &self,
+        key: &GroupKey,
+        own: &[(f64, &Sample)],
+        now: NaiveDateTime,
+    ) -> BuildEstimate {
         let Some(builds) = self.architectures.get(&key.architecture) else {
             return BuildEstimate::default();
         };
         let similar = builds.similar(key);
-        let curve = |target: Target| Some(blend(builds.curve(&similar, target)?, own, target));
+        let curve = |target: Target| Some(blend(builds.curve(&similar, target)?, own, target, now));
         BuildEstimate {
             ram: curve(Target::Ram),
             build_time: curve(Target::BuildTime),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
+            output_nar_bytes_known: false,
             own_samples: u32::try_from(own.iter().filter(|(_, s)| !s.lower_bound).count())
                 .unwrap_or(u32::MAX),
             ram_floor: own
@@ -246,21 +255,18 @@ impl Model {
 
 /// Own builds count at the cores they ran with. The core term only shapes the estimate from
 /// similar builds, so it fades as own builds add up.
-fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
-    let measured: Vec<(f64, f64)> = own
-        .iter()
-        .filter(|(_, s)| !s.censored(target))
-        .filter_map(|(weight, s)| Some((*weight, s.value(target)?)))
-        .collect();
-    let total: f64 = measured.iter().map(|(weight, _)| weight).sum();
+fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target, now: NaiveDateTime) -> LogCurve {
+    let measured = weighted_own_values(own, target, now);
+    let total: f64 = measured.iter().map(|(_, weight, _)| weight).sum();
     if total <= 0.0 {
         return model;
     }
-    let own_mean = measured.iter().map(|(w, v)| w * v).sum::<f64>() / total;
-    let spread = if total >= 3.0 {
+    let own_mean = measured.iter().map(|(_, w, v)| w * v).sum::<f64>() / total;
+    let overlap: f64 = measured.iter().map(|(overlap, _, _)| overlap).sum();
+    let spread = if overlap >= 3.0 {
         let variance = measured
             .iter()
-            .map(|(w, v)| w * (v - own_mean).powi(2))
+            .map(|(_, w, v)| w * (v - own_mean).powi(2))
             .sum::<f64>()
             / total;
         variance.sqrt().max(MIN_SPREAD)
@@ -273,6 +279,54 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
         per_log_core: model_share * model.per_log_core,
         spread,
     }
+}
+
+fn weighted_own_values(
+    own: &[(f64, &Sample)],
+    target: Target,
+    now: NaiveDateTime,
+) -> Vec<(f64, f64, f64)> {
+    let robust = target != Target::Ram;
+    let mut measured: Vec<(f64, f64, f64)> = own
+        .iter()
+        .filter(|(_, s)| !s.censored(target))
+        .filter_map(|(overlap, s)| {
+            let value = s.value(target)?;
+            if !robust {
+                return Some((*overlap, *overlap, value));
+            }
+            let age_days = (now - s.created_at).num_seconds().max(0) as f64 / 86_400.0;
+            Some((
+                *overlap,
+                overlap * (-age_days / OWN_SAMPLE_DECAY_DAYS).exp(),
+                value,
+            ))
+        })
+        .collect();
+    let undecayed: f64 = measured.iter().map(|(overlap, _, _)| overlap).sum();
+    let decayed: f64 = measured.iter().map(|(_, weight, _)| weight).sum();
+    if decayed > 0.0 {
+        for (_, weight, _) in &mut measured {
+            *weight *= undecayed / decayed;
+        }
+    }
+    if robust && measured.len() >= 3 {
+        let mut values: Vec<f64> = measured.iter().map(|(_, _, v)| *v).collect();
+        values.sort_by(f64::total_cmp);
+        let middle = values.len() / 2;
+        let median = if values.len() % 2 == 0 {
+            f64::midpoint(values[middle - 1], values[middle])
+        } else {
+            values[middle]
+        };
+        for (_, _, value) in &mut measured {
+            *value = value.clamp(
+                median - OWN_SAMPLE_CLIP_LOG_DISTANCE,
+                median + OWN_SAMPLE_CLIP_LOG_DISTANCE,
+            );
+        }
+    }
+    measured
 }
 
 #[cfg(test)]
@@ -290,7 +344,12 @@ mod tests {
             build_ms: Some(ms),
             output_nar_bytes: Some(1_000_000),
             lower_bound: false,
+            created_at: now(),
         }
+    }
+
+    fn now() -> NaiveDateTime {
+        chrono::DateTime::UNIX_EPOCH.naive_utc()
     }
 
     fn key(pname: &str, inputs: &[&str]) -> GroupKey {
@@ -355,11 +414,11 @@ mod tests {
         let wheel = key("torch", &["python3-wheel", "autoPatchelfHook"]);
 
         let source_ram = model
-            .estimate(&source, &own(&samples, &source))
+            .estimate(&source, &own(&samples, &source), now())
             .ram_mb(64)
             .unwrap();
         let wheel_ram = model
-            .estimate(&wheel, &own(&samples, &wheel))
+            .estimate(&wheel, &own(&samples, &wheel), now())
             .ram_mb(64)
             .unwrap();
 
@@ -381,7 +440,7 @@ mod tests {
             ],
         );
 
-        let estimate = model.estimate(&unseen, &[]);
+        let estimate = model.estimate(&unseen, &[], now());
 
         let median = estimate.ram.unwrap().median(16);
         assert!(median > 60.0 && median < 250.0, "{estimate:?}");
@@ -393,7 +452,7 @@ mod tests {
     fn a_build_without_similar_inputs_gets_the_median_of_all_builds() {
         let model = Model::fit(&python_packages());
 
-        let estimate = model.estimate(&key("never-built", &["also-unknown"]), &[]);
+        let estimate = model.estimate(&key("never-built", &["also-unknown"]), &[], now());
 
         let median = estimate.ram.unwrap().median(16);
         assert!((median - 126.0).abs() < 1.0, "{estimate:?}");
@@ -416,7 +475,11 @@ mod tests {
         samples.push(killed);
         let model = Model::fit(&samples);
 
-        let estimate = model.estimate(&key("other", &["python3", "hatchling", "openai"]), &[]);
+        let estimate = model.estimate(
+            &key("other", &["python3", "hatchling", "openai"]),
+            &[],
+            now(),
+        );
 
         assert!(estimate.ram_mb(16).unwrap() < 1_000, "{estimate:?}");
     }
@@ -431,7 +494,7 @@ mod tests {
         let changed = key("lib", &["cmake", "extra"]);
 
         let median = model
-            .estimate(&changed, &own(&samples, &changed))
+            .estimate(&changed, &own(&samples, &changed), now())
             .ram
             .unwrap()
             .median(16);
@@ -448,7 +511,7 @@ mod tests {
         samples.push(killed);
         let model = Model::fit(&samples);
         let big = key("big", &["cmake"]);
-        let estimate = model.estimate(&big, &own(&samples, &big));
+        let estimate = model.estimate(&big, &own(&samples, &big), now());
 
         assert!(estimate.ram_mb(64).unwrap() > 117_905, "{estimate:?}");
         assert!(estimate.ram_mb(43).unwrap() < estimate.ram_mb(64).unwrap());
@@ -462,7 +525,7 @@ mod tests {
         }
         let model = Model::fit(&samples);
         let flat = key("flat", &["cc"]);
-        let estimate = model.estimate(&flat, &own(&samples, &flat));
+        let estimate = model.estimate(&flat, &own(&samples, &flat), now());
 
         let (at_16, at_64) = (estimate.ram_mb(16).unwrap(), estimate.ram_mb(64).unwrap());
         assert!(
@@ -475,7 +538,7 @@ mod tests {
     fn a_similar_build_counts_at_the_cores_it_ran_with() {
         let model = Model::fit(&[sample("par", &["cc", "make"], 64, 16_000, 6_000.0)]);
 
-        let estimate = model.estimate(&key("other", &["cc", "make"]), &[]);
+        let estimate = model.estimate(&key("other", &["cc", "make"]), &[], now());
 
         assert!(estimate.ram.unwrap().median(16) < 16_000.0, "{estimate:?}");
         assert!(estimate.ram_mb(64).unwrap() > estimate.ram_mb(16).unwrap());
@@ -488,9 +551,95 @@ mod tests {
         let mut other = key("torch", &["cmake"]);
         other.architecture = "aarch64-linux".into();
 
-        let estimate = model.estimate(&other, &[]);
+        let estimate = model.estimate(&other, &[], now());
 
         assert_eq!((estimate.ram, estimate.build_time), (None, None));
-        assert!(Model::fit(&[]).estimate(&other, &[]).ram.is_none());
+        assert!(Model::fit(&[]).estimate(&other, &[], now()).ram.is_none());
+    }
+
+    fn built_days_ago(ms: f64, days: i64) -> Sample {
+        let mut built = sample("lib", &["cc"], 16, 1_000, ms);
+        built.created_at = now() - chrono::Duration::days(days);
+        built
+    }
+
+    fn prior(at_reference: f64) -> LogCurve {
+        LogCurve {
+            at_reference,
+            per_log_core: BUILD_TIME_CORE_SLOPE,
+            spread: FEW_SAMPLES_SPREAD,
+        }
+    }
+
+    #[test]
+    fn a_fresh_own_build_outweighs_an_old_one() {
+        let (fresh, old) = (built_days_ago(10_000.0, 0), built_days_ago(1_000.0, 28));
+        let midpoint = f64::midpoint(10_000f64.ln(), 1_000f64.ln());
+
+        let curve = blend(
+            prior(midpoint),
+            &[(1.0, &old), (1.0, &fresh)],
+            Target::BuildTime,
+            now(),
+        );
+
+        assert!(curve.at_reference > midpoint + 0.5, "{curve:?}");
+    }
+
+    #[test]
+    fn an_outlier_own_build_is_clipped_to_the_band_around_the_median() {
+        let usual = built_days_ago(10_000.0, 0);
+        let outlier = built_days_ago(1_000_000.0, 0);
+        let own = [(1.0, &usual), (1.0, &usual), (1.0, &usual), (1.0, &outlier)];
+
+        let curve = blend(prior(10_000f64.ln()), &own, Target::BuildTime, now());
+
+        let clipped_mean = 10_000f64.ln() + OWN_SAMPLE_CLIP_LOG_DISTANCE / 4.0;
+        let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (4.0 + OWN_SAMPLE_PRIOR_WEIGHT);
+        let expected = clipped_mean + model_share * (10_000f64.ln() - clipped_mean);
+        assert!((curve.at_reference - expected).abs() < 1e-9, "{curve:?}");
+    }
+
+    #[test]
+    fn own_builds_of_equal_age_without_outliers_take_the_weighted_mean() {
+        for days in [0, 7] {
+            let builds = [
+                built_days_ago(10_000.0, days),
+                built_days_ago(12_000.0, days),
+                built_days_ago(15_000.0, days),
+            ];
+            let own = [(1.0, &builds[0]), (0.5, &builds[1]), (0.8, &builds[2])];
+            let weighted_mean = own
+                .iter()
+                .map(|(w, s)| w * s.build_ms.unwrap().ln())
+                .sum::<f64>()
+                / 2.3;
+
+            let curve = blend(prior(weighted_mean), &own, Target::BuildTime, now());
+
+            assert!(
+                (curve.at_reference - weighted_mean).abs() < 1e-9,
+                "{curve:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_age_of_own_builds_leaves_the_share_of_the_similar_builds_estimate_unchanged() {
+        let similar = 1_000f64.ln();
+        let own = 10_000f64.ln();
+        let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (1.0 + OWN_SAMPLE_PRIOR_WEIGHT);
+        let expected = own + model_share * (similar - own);
+
+        for days in [0, 28] {
+            let built = built_days_ago(10_000.0, days);
+
+            let curve = blend(prior(similar), &[(1.0, &built)], Target::BuildTime, now());
+
+            assert!(
+                (curve.at_reference - expected).abs() < 1e-9,
+                "{days} days: {curve:?}"
+            );
+        }
     }
 }

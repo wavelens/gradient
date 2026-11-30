@@ -398,8 +398,10 @@ impl SchedulerCase {
     }
 
     pub async fn instance_context(&self, now: NaiveDateTime) -> InstanceContext {
+        let db = &self.scheduler.db.worker_db;
+        let fits = Self::long_window_fits(db, now).await;
         crate::instance::compute_instance_context(
-            &self.scheduler.db.worker_db,
+            db,
             InstanceCounts {
                 active_builds: 0,
                 pending_builds: 0,
@@ -411,6 +413,7 @@ impl SchedulerCase {
                 download_slots: 1,
                 upload_slots: 1,
             },
+            &fits,
             now,
         )
         .await
@@ -426,7 +429,18 @@ impl SchedulerCase {
     }
 
     pub async fn eval_history(&self, now: NaiveDateTime) -> EvalHistory {
-        crate::instance::compute_eval_history(&self.scheduler.db.worker_db, now, None).await
+        Self::long_window_fits(&self.scheduler.db.worker_db, now)
+            .await
+            .eval_history(None)
+    }
+
+    async fn long_window_fits(
+        db: &impl sea_orm::ConnectionTrait,
+        now: NaiveDateTime,
+    ) -> crate::instance::LongWindowFits {
+        let mut fits = crate::instance::LongWindowFits::default();
+        fits.refresh_stale(db, now, std::time::Duration::ZERO).await;
+        fits
     }
 
     pub async fn commit_nar(&self, commit: NarCommit) -> NarCommitted {

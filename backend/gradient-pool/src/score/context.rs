@@ -43,6 +43,12 @@ pub struct SubstituteCost {
     pub secs_per_mb: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UploadCost {
+    pub fixed_secs: f64,
+    pub secs_per_mb: f64,
+}
+
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InstanceContext {
     pub wait_secs: Windowed,
@@ -74,6 +80,7 @@ pub struct InstanceContext {
     pub compression_ratio: Option<f64>,
     pub per_path_secs: Option<f64>,
     pub substitute_cost: Option<SubstituteCost>,
+    pub upload_cost: Option<UploadCost>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

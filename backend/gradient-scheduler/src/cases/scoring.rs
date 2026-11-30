@@ -115,14 +115,14 @@ async fn m12_an_instance_without_rows_has_empty_windows_and_zero_completed() {
 }
 
 #[tokio::test]
-async fn m07_eval_history_takes_the_p95_rss_per_task_and_the_fleet_fetch_mean() {
+async fn m07_eval_history_takes_the_p95_rss_and_the_fetch_median_per_task() {
     let now = whole_second_now();
     let before = |secs: i64| now - Duration::seconds(secs);
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let mut seed = shape()
         .evaluation(e1)
         .evaluation_status(EvaluationStatus::Completed);
-    for (age, fetch_ms) in [(3600, 900), (1800, 1100)] {
+    for (age, fetch_ms) in [(3600, 900), (2700, 1000), (1800, 4000)] {
         seed = seed
             .eval_assignment()
             .dispatched_at(before(age))
@@ -159,7 +159,7 @@ async fn m07_eval_history_takes_the_p95_rss_per_task_and_the_fleet_fetch_mean() 
             own.own_samples > 0,
         ),
         (Some(119), Some(1000.0), true),
-        "after 1: result[T1].peak_rss_p95, fetch_mean"
+        "after 1: result[T1].peak_rss_p95, fetch_median"
     );
     let other = history.for_job(t2, &steps);
     assert_eq!(
@@ -169,8 +169,114 @@ async fn m07_eval_history_takes_the_p95_rss_per_task_and_the_fleet_fetch_mean() 
             other.own_samples,
         ),
         (None, Some(1000.0), 0),
-        "after 1: result[T2].peak_rss_p95, fetch_mean of every run"
+        "after 1: result[T2].peak_rss_p95, fetch_median of the task with runs"
     );
+
+    case.finish().await;
+}
+
+struct TransferSpans {
+    phase: JobPhase,
+    first_seq: i32,
+    count: i32,
+    paths: i32,
+    bytes: i64,
+    millis: i64,
+    age: Duration,
+}
+
+impl TransferSpans {
+    fn insert(&self, job: uuid::Uuid, now: NaiveDateTime) -> String {
+        format!(
+            "INSERT INTO dispatched_job_phase \
+             (id, dispatched_job, seq, phase, start_ms, end_ms, paths, bytes, created_at) \
+             SELECT gen_random_uuid(), '{job}', {first_seq} + s, {phase}, 0, {millis}, {paths}, \
+             {bytes}, '{at}'::timestamp FROM generate_series(0, {count} - 1) s",
+            first_seq = self.first_seq,
+            phase = self.phase.as_i16(),
+            millis = self.millis,
+            paths = self.paths,
+            bytes = self.bytes,
+            at = now - self.age,
+            count = self.count,
+        )
+    }
+}
+
+#[tokio::test]
+async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans() {
+    let now = whole_second_now();
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let job = uuid::Uuid::now_v7();
+    case.db
+        .execute(&format!(
+            "INSERT INTO dispatched_job (id, kind, evaluation_id, project, worker_id, queued_at, \
+             dispatched_at, score_breakdown, worker_context, job_context, created_at) \
+             VALUES ('{job}', 1, gen_random_uuid(), gen_random_uuid(), '{W1}', '{now}', '{now}', \
+             '{{}}', '{{}}', '{{}}', '{now}')"
+        ))
+        .await;
+    let recent = Duration::hours(1);
+    let rows = |phase, first_seq, count, paths, bytes, millis, age| TransferSpans {
+        phase,
+        first_seq,
+        count,
+        paths,
+        bytes,
+        millis,
+        age,
+    };
+    for spans in [
+        rows(JobPhase::Compress, 0, 25, 1, 1_000, 200, recent),
+        rows(JobPhase::Compress, 100, 25, 1, 100_000_000, 1_200, recent),
+        rows(
+            JobPhase::Compress,
+            200,
+            30,
+            1,
+            100_000_000,
+            100_200,
+            Duration::days(8),
+        ),
+        rows(JobPhase::SubstituteFetch, 300, 25, 4, 1_000, 200, recent),
+        rows(
+            JobPhase::SubstituteFetch,
+            400,
+            25,
+            2,
+            20_000_000,
+            500,
+            recent,
+        ),
+    ] {
+        case.db.execute(&spans.insert(job, now)).await;
+    }
+
+    let context = case.instance_context(now).await;
+    let upload = context.upload_cost.expect("enough upload spans");
+    let substitute = context.substitute_cost.expect("enough substitute spans");
+    let close = |actual: f64, expected: f64| (actual - expected).abs() < 1e-9;
+    assert!(
+        close(upload.fixed_secs, 0.2) && close(upload.secs_per_mb, 0.01),
+        "upload: {upload:?}"
+    );
+    assert!(
+        close(substitute.per_path_secs, 0.05) && close(substitute.secs_per_mb, 0.02),
+        "substitute: {substitute:?}"
+    );
+
+    case.db
+        .execute(&format!(
+            "DELETE FROM dispatched_job_phase WHERE dispatched_job = '{job}' \
+             AND seq BETWEEN 119 AND 124"
+        ))
+        .await;
+    let context = case.instance_context(now).await;
+    assert!(
+        context.upload_cost.is_none(),
+        "19 large upload spans are below the minimum"
+    );
+    assert!(context.substitute_cost.is_some());
 
     case.finish().await;
 }

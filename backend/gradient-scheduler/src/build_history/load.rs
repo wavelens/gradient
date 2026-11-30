@@ -21,8 +21,9 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       (SELECT sum(o.nar_size) FROM derivation_output o WHERE o.derivation = m.derivation)::bigint
-           AS output_nar_bytes
+       (SELECT sum(coalesce(o.nar_size,
+                            (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))
+        FROM derivation_output o WHERE o.derivation = m.derivation)::bigint AS output_nar_bytes
 FROM derivation_metric m
 WHERE m.created_at >= $1
 ORDER BY m.created_at
@@ -78,7 +79,6 @@ impl SampleRow {
         let positive = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0);
         LoadedSample {
             id: self.id,
-            created_at: self.created_at,
             oom_killed: self.oom_killed,
             worker_registration_id: self.worker_registration,
             reporting_team_worker_id: self.team_worker,
@@ -95,6 +95,7 @@ impl SampleRow {
                     .map(|ms| normalized_build_ms(ms, self.concurrent_builds, self.cpu_core_score)),
                 output_nar_bytes: positive(self.output_nar_bytes),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
+                created_at: self.created_at,
             },
         }
     }

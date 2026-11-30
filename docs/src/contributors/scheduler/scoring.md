@@ -39,7 +39,7 @@ flowchart LR
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
 | `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics` | `worker_context_of` from the worker's `WorkerCaps` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
-| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `storage_read_mbps`, `storage_write_mbps`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `uploads_in_flight` | `instance_metrics_pass`, see below. The two in-flight counts come from the build stages at assignment time |
+| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `storage_read_mbps`, `storage_write_mbps`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `uploads_in_flight` | `instance_metrics_pass`, see below. The two in-flight counts come from the build stages at assignment time |
 
 - Three fields `missing_count`, `missing_nar_size`, `outputs_present` are per worker. The server can compare the direct inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
@@ -83,8 +83,8 @@ A released job drops out of these counts together with its slot.
 |---|---|
 | Closure size | `derivation.closure_size`, or one batched `transitive_closure_sizes` walk as fallback. The graph writer can persist computed sizes |
 | Build estimate | `BuildHistory::estimate` per pname, input pnames and architecture. Section [Build Estimates](#build-estimates) has the details |
-| Output size | The model's output NAR size. Once all of the job's own outputs have a `nar_size`, their sum replaces the estimate |
-| Evaluation estimate | `compute_eval_history`: per-task p95 of `evaluation_metric.peak_rss_mb` over 24 h and the mean run time of the task |
+| Output size | The model's output NAR size. Once all of the job's own outputs have a `nar_size`, their sum replaces the estimate. Later refits keep that sum and replace only a learned size |
+| Evaluation estimate | `LongWindowFits::eval_history`: per-task p95 of `evaluation_metric.peak_rss_mb` over 24 h and the median run time of the task |
 
 - Only real builds can write a `derivation_metric` row. Substituted outputs write none.
 - Failed builds can only write a row, after an out-of-memory kill.
@@ -107,9 +107,10 @@ flowchart LR
 - **No similar build:** the median over the newest build of every pname.
 - **Cores:** values move to 16 cores by `log(cores / 16)` times `+0.5` for RAM and `-0.5` for build time.
 - **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart.
+- **Age and outliers:** for build time and output size, the weight of an own sample also falls with `exp(-age / 14 days)`. The weights are then scaled back to the summed overlap, so age shifts weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
 - **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, and output NAR size, all in log space.
 - **Refresh:** `BuildHistoryRefit` can rebuild the similar builds every 300 s on each instance.
-- **Blend:** the estimate is `(W * own + 0.1 * similar) / (W + 0.1)`, with `W` the summed weight of the own samples. Own samples keep the core count of their run. Never-measured derivations still get the estimate of their similar builds.
+- **Blend:** the estimate is `(W * own + 0.1 * similar) / (W + 0.1)`, with `W` the summed overlap of the own samples and `own` their weighted mean after age weights and clipping. Own samples keep the core count of their run. Never-measured derivations still get the estimate of their similar builds.
 - **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.
 - **No samples:** architectures without rows give no estimate. Their builds count as `RamNeed::Unmeasured`.
 
@@ -145,8 +146,14 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 - `STORAGE_PEAK_THROUGHPUT`: read the `NarFetch` and `NarPush` spans of the last hour. Between start and end on the server clock, each span contributes its rate. The maximum sum of rates gives `storage_read_mbps` or `storage_write_mbps`.
 - `PREFETCH_TIME_FIT`: fit the `Prefetch` seconds of the last 24 hours over a constant, megabytes and paths. Least squares on these sums yield `per_path_secs` from 100 spans on.
 - The same fit on C3D2 gave the fallback of 0.18 s per path. The data were 16938 prefetches in 3 days, with 3.6 s fixed and 29 MB/s.
-- `SUBSTITUTE_TIME_FIT`: fit the `SubstituteFetch` seconds of the last 24 hours over a constant and megabytes. Spans carry the NAR bytes of their output. Least squares yield `substitute_cost` from 20 spans on.
-- `EVAL_HISTORY_DURATION`: average the top-level `Fetch` span and the remaining time of completed eval jobs per task over 7 days. Only jobs with an evaluation span contribute the remaining time. Tasks without runs of a part use the mean of all runs.
+- `TRANSFER_COST_FIT`: fit the seconds of top-level spans over 7 days in two steps. The fixed part is the median seconds of spans under 1 MB. The slope is the median of (seconds - fixed part) per MB over large spans. Medians ignore the slow outliers that pulled a least squares fit off. Each fit needs 20 small and 20 large spans.
+    - `Compress`: large spans start at 50 MB and yield `upload_cost` with a fixed part per job.
+    - `SubstituteFetch`: large spans start at 10 MB and yield `substitute_cost` with a fixed part per output path.
+- `EstimatedTimeRule` takes `upload_cost` for the upload seconds, but never less than the bandwidth model of the worker. A worker with a slow measured upload speed stays behind a fast one. Without a fit, the bandwidth model applies and the estimate records the `upload_cost` fallback.
+- `EVAL_HISTORY_DURATION`: take the median of the top-level `Fetch` span and of the remaining time of completed eval jobs per task over 7 days. Only jobs with an evaluation span contribute the remaining time. Tasks without runs of a part use the mean over all tasks, weighted by runs.
+- `TRANSFER_COST_FIT`, `PREFETCH_TIME_FIT`, `EVAL_HISTORY_DURATION` and the 24 h p95 RAM query `EVAL_HISTORY_P95_RAM` read long windows. The pass runs each at most every 5 minutes and reuses the last result in between.
+- A failed long-window query keeps its last result and runs again on the next pass.
+- Every pass scales the reused eval history with the current mean core score of the workers.
 - `STORED_TO_NAR_RATIO`: divide the `NarPush` bytes by the NAR bytes of their parent `Compress` span. Spans record stored bytes. This ratio can convert the throughput into NAR bytes.
 - Each `Windowed` value can hold 5 min, 1 h and 24 h averages. `None` means no samples. A measured zero stays zero.
 - Rules read `w1h_or(fallback)` or `w24h_or(fallback)` for instance-relative thresholds.

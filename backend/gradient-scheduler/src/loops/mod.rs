@@ -118,6 +118,7 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ChildSpec::pass(InstanceMetrics {
             scheduler: Arc::clone(scheduler),
             period: Duration::from_secs(metrics.instance_interval_secs.get()),
+            long_window_fits: tokio::sync::Mutex::default(),
         }),
         ChildSpec::pass(BuildHistoryRefit {
             scheduler: Arc::clone(scheduler),
