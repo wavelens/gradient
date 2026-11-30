@@ -283,6 +283,19 @@ pub fn present_value(alias: &str) -> String {
     )
 }
 
+pub fn select_derivation_ids_with_complete_shared_build(candidates: &str) -> String {
+    format!(
+        "SELECT db.derivation FROM ({candidates}) candidate(derivation) \
+         JOIN derivation_build db ON db.derivation = candidate.derivation \
+                                  AND db.missing_runtime_deps = 0 \
+         JOIN derivation_output o ON o.derivation = db.derivation \
+         LEFT JOIN cached_path cp ON cp.hash = o.hash \
+         GROUP BY db.id \
+         HAVING {all_outputs}",
+        all_outputs = all_outputs_cached_or_unneeded("db"),
+    )
+}
+
 pub fn shared_build_complete_predicate(alias: &str) -> String {
     format!(
         "({alias}.missing_runtime_deps = 0 AND {present})",
