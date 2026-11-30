@@ -116,6 +116,33 @@ const CASCADES: &[(RollupGranularity, RollupGranularity, &str)] = &[
 
 const MINUTE_WINDOW: &str = "15 minutes";
 
+const COUNT_COLUMNS: &[&str] = &["scope", "count"];
+
+const COUNT_AND_SUM_COLUMNS: &[&str] = &["scope", "count", "sum"];
+
+const STATISTICS_COLUMNS: &[&str] = &["scope", "count", "sum", "min", "max", "sum_sq"];
+
+fn on_conflict_update_changed(columns: &[&str]) -> String {
+    let list = |prefix: &str| {
+        columns
+            .iter()
+            .map(|column| format!("{prefix}.{column}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let set = columns
+        .iter()
+        .map(|column| format!("{column} = EXCLUDED.{column}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "ON CONFLICT (metric, granularity, bucket_start, scope_hash) DO UPDATE SET {set} \
+         WHERE ({current}) IS DISTINCT FROM ({excluded})",
+        current = list("metric_rollup"),
+        excluded = list("EXCLUDED"),
+    )
+}
+
 struct ExecJobStatusCountMetric {
     name: &'static str,
     status: ExecJobStatus,
@@ -167,8 +194,8 @@ fn build_recent_exec_job_status_count_rollup_sql(m: &ExecJobStatusCountMetric) -
          WHERE j.finished_at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
            AND j.status = {status} \
          GROUP BY date_trunc('minute', j.finished_at), t.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count",
+         {upsert}",
+        upsert = on_conflict_update_changed(COUNT_COLUMNS),
         name = m.name,
         minute = i16::from(RollupGranularity::Minute),
         window = MINUTE_WINDOW,
@@ -190,8 +217,8 @@ fn build_builds_created_per_task_rollup_sql() -> String {
          JOIN task pr ON pr.id = ev.task \
          WHERE b.created_at >= date_trunc('minute', (now() AT TIME ZONE 'UTC') - interval '{window}') \
          GROUP BY date_trunc('minute', b.created_at), pr.id \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count",
+         {upsert}",
+        upsert = on_conflict_update_changed(COUNT_COLUMNS),
         name = metric::BUILDS_CREATED_PER_TASK,
         minute = i16::from(RollupGranularity::Minute),
         window = MINUTE_WINDOW,
@@ -216,8 +243,8 @@ fn build_worker_time_metric_rollup_sql(m: &WorkerTimeRollupMetric, max_gap_secs:
            AND s.ms IS NOT NULL AND s.ms <= {max_gap_ms} \
            AND ({condition}) \
          GROUP BY date_trunc('minute', s.at), s.worker_id \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum",
+         {upsert}",
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
         name = m.name,
         minute = i16::from(RollupGranularity::Minute),
         window = MINUTE_WINDOW,
@@ -258,9 +285,8 @@ fn cache_traffic_sql(m: &CacheTrafficMetric) -> String {
     WHERE cm.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
       AND cm.{nars} > 0 \
     GROUP BY cm.bucket_time, cm.cache \
-    ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-    DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                  min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq",
+    {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -275,8 +301,8 @@ fn cache_storage_sql() -> String {
     FROM cached_path_signature cps JOIN cached_path cp ON cp.id = cps.cached_path \
     WHERE cps.created_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
     GROUP BY date_trunc('minute', cps.created_at), cps.cache \
-    ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-    DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum",
+    {upsert}",
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -291,8 +317,8 @@ fn upstream_latency_sql() -> String {
     FROM upstream_metric um \
     WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
     GROUP BY um.bucket_time, um.upstream_url \
-    ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-    DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum",
+    {upsert}",
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -307,8 +333,8 @@ fn upstream_hits_sql() -> String {
     FROM upstream_metric um \
     WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
     GROUP BY um.bucket_time, um.upstream_url \
-    ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-    DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum",
+    {upsert}",
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -323,8 +349,8 @@ fn upstream_misses_sql() -> String {
     FROM upstream_metric um \
     WHERE um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
     GROUP BY um.bucket_time, um.upstream_url \
-    ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-    DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum",
+    {upsert}",
+        upsert = on_conflict_update_changed(COUNT_AND_SUM_COLUMNS),
         minute = i16::from(RollupGranularity::Minute)
     )
 }
@@ -463,8 +489,8 @@ fn build_count_sql(m: &BuildCount) -> String {
            AND b.{col} >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
            AND ({filter}) \
          GROUP BY date_trunc('minute', b.{col}), pr.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count",
+         {upsert}",
+        upsert = on_conflict_update_changed(COUNT_COLUMNS),
         name = m.name,
         col = m.time_col,
         window = MINUTE_WINDOW,
@@ -492,9 +518,8 @@ fn build_duration_sql(m: &BuildDuration) -> String {
            AND b.{end} >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
            AND ({filter}) \
          GROUP BY date_trunc('minute', b.{end}), pr.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                       min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq",
+         {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
         name = m.name,
         end = m.end_col,
         start = m.start_col,
@@ -526,9 +551,8 @@ fn build_duration_attempt_sql() -> String {
                AND (later.created_at > ba.created_at \
                     OR (later.created_at = ba.created_at AND later.id > ba.id))) \
          GROUP BY date_trunc('minute', ba.build_finished_at), pr.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                       min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq",
+         {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
         ms = ms,
         window = MINUTE_WINDOW,
         completed = crate::sql::status::build(gradient_entity::build::BuildStatus::Completed),
@@ -549,9 +573,8 @@ fn dispatch_wait_sql() -> String {
            AND dj.ready_at IS NOT NULL \
            AND dj.dispatched_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
          GROUP BY date_trunc('minute', dj.dispatched_at), dj.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                       min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq",
+         {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
         minute = i16::from(RollupGranularity::Minute),
         build = i16::from(DispatchedJobKind::Build),
         window = MINUTE_WINDOW,
@@ -601,9 +624,8 @@ fn phase_duration_sql() -> String {
              AND p.phase BETWEEN 0 AND {last} \
          ) s \
          GROUP BY s.metric, s.bucket_start, s.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                       min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq",
+         {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
         minute = i16::from(RollupGranularity::Minute),
         window = MINUTE_WINDOW,
         kinds = kinds,
@@ -625,8 +647,8 @@ fn eval_count_sql(m: &EvalCount) -> String {
            AND e.finished_at >= (now() AT TIME ZONE 'UTC') - interval '{window}' \
            AND ({filter}) \
          GROUP BY date_trunc('minute', e.finished_at), p.project \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count",
+         {upsert}",
+        upsert = on_conflict_update_changed(COUNT_COLUMNS),
         name = m.name,
         window = MINUTE_WINDOW,
         filter = m.filter,
@@ -650,9 +672,8 @@ fn cascade_sql(target: RollupGranularity, source: RollupGranularity, window: &st
          WHERE granularity = {source} \
            AND bucket_start >= date_trunc('{unit}', (now() AT TIME ZONE 'UTC') - interval '{window}') \
          GROUP BY metric, scope_hash, date_trunc('{unit}', bucket_start) \
-         ON CONFLICT (metric, granularity, bucket_start, scope_hash) \
-         DO UPDATE SET scope = EXCLUDED.scope, count = EXCLUDED.count, sum = EXCLUDED.sum, \
-                       min = EXCLUDED.min, max = EXCLUDED.max, sum_sq = EXCLUDED.sum_sq"
+         {upsert}",
+        upsert = on_conflict_update_changed(STATISTICS_COLUMNS),
     )
 }
 

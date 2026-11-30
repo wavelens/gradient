@@ -12,6 +12,7 @@
 pub use sea_orm_migration::prelude::*;
 
 mod m20270113_000000_baseline;
+mod m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -39,11 +40,25 @@ pub fn function_sql(name: &str) -> &'static str {
     &sql[start..end]
 }
 
+pub fn index_sql(name: &str) -> String {
+    use m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently as indexes;
+    let (name, definition) = indexes::INDEXES
+        .iter()
+        .find(|(index, _)| *index == name)
+        .expect("the index in a migration");
+    indexes::create_index_sql(name, definition)
+}
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20270113_000000_baseline::Migration)]
+        vec![
+            Box::new(m20270113_000000_baseline::Migration),
+            Box::new(
+                m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently::Migration,
+            ),
+        ]
     }
 }
