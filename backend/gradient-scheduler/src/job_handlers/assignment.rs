@@ -70,16 +70,46 @@ impl Scheduler {
                     info!(%worker_id, job_id = %a.job_id(), ?kind, attempt, "job assigned via RequestJob");
                     return Some(a);
                 }
-                Ok(false) => self.claim_lost(worker_id, &a).await,
+                Ok(false) => {
+                    self.claim_lost(worker_id, &a).await;
+                    self.restore_idle_slot(worker_id, &kind).await;
+                }
                 Err(e) => {
                     warn!(error = format!("{e:#}"), %worker_id, job_id = %a.job_id(), "dispatch record not written; assignment withdrawn");
-                    self.job_rejected(worker_id, a.job_id()).await;
+                    self.withdraw_unclaimed_assignment(worker_id, a.job_id())
+                        .await;
+                    self.restore_idle_slot(worker_id, &kind).await;
                     return None;
                 }
             }
         }
 
+        let _ = self.cast(SchedulerMsg::ReOffer).await;
         None
+    }
+
+    async fn withdraw_unclaimed_assignment(&self, worker_id: &str, job_id: &str) {
+        if gradient_db::scheduling::assignment_record::exec_job_of_key(job_id).is_some() {
+            return self.exec_rejected(worker_id, job_id).await;
+        }
+        let worker = worker_id.to_owned();
+        let job_id = job_id.to_owned();
+        let _ = self
+            .call(|reply| SchedulerMsg::WithdrawUnclaimedAssignment {
+                worker,
+                job_id,
+                reply,
+            })
+            .await;
+    }
+
+    async fn restore_idle_slot(&self, worker_id: &str, kind: &JobKind) {
+        let _ = self
+            .cast(SchedulerMsg::RestoreIdleSlot {
+                worker: worker_id.to_owned(),
+                kind: kind.clone(),
+            })
+            .await;
     }
 
     async fn claim_lost(&self, worker_id: &str, a: &Assignment) {

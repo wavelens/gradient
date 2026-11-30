@@ -1644,13 +1644,15 @@ impl JobTracker {
         }
     }
 
-    pub fn release_to_pending(&mut self, job_id: &str) {
+    pub fn release_to_pending(&mut self, job_id: &str) -> bool {
         if let Some(active) = self.active.remove(job_id)
             && active.cluster.is_none()
             && !matches!(active.job, PendingJob::Exec(_))
         {
             self.pending.insert(job_id.to_owned(), active.job);
+            return true;
         }
+        false
     }
 
     pub fn add_member(
@@ -1924,15 +1926,18 @@ impl JobTracker {
         }
     }
 
-    pub fn return_unreclaimed(&mut self, unreclaimed: &[(String, AwaitingReclaim)]) {
+    pub fn return_unreclaimed(&mut self, unreclaimed: &[(String, AwaitingReclaim)]) -> bool {
+        let mut returned = false;
         for (job_id, held) in unreclaimed {
             if let Some(job) = &held.job
                 && !matches!(job, PendingJob::Exec(_))
                 && !self.contains_job(job_id)
             {
                 self.pending.insert(job_id.clone(), job.clone());
+                returned = true;
             }
         }
+        returned
     }
 
     pub fn contains_job(&self, job_id: &str) -> bool {
@@ -3942,9 +3947,9 @@ mod tests {
 
         let gone = tracker.worker_disconnected("w1");
         assert_eq!(gone.requeued.len(), 2);
-        gone.requeued_keys
-            .iter()
-            .for_each(|key| tracker.release_to_pending(key));
+        gone.requeued_keys.iter().for_each(|key| {
+            tracker.release_to_pending(key);
+        });
         assert_eq!(tracker.pending_count(), 2);
         assert_eq!(tracker.active_count(), 0);
     }
@@ -4434,9 +4439,9 @@ mod tests {
         assert_eq!(tracker.active_cluster("m1"), Some(attempt));
 
         let gone = tracker.worker_disconnected("w1");
-        gone.requeued_keys
-            .iter()
-            .for_each(|key| tracker.release_to_pending(key));
+        gone.requeued_keys.iter().for_each(|key| {
+            tracker.release_to_pending(key);
+        });
 
         assert_eq!(gone.requeued.len(), 1);
         assert_eq!(gone.cluster_members.len(), 1);

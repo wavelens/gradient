@@ -39,7 +39,10 @@ pub(crate) use background::{
 pub(crate) use build::BuildKick;
 pub(crate) use build::pending_build_jobs;
 #[cfg(test)]
-pub(crate) use build::{admit_startable_moves, build_assign_pass, resync_startable_set};
+pub(crate) use build::{
+    admit_startable_moves, admit_untracked_startable_builds, build_assign_pass,
+    resync_startable_set,
+};
 #[cfg(test)]
 pub(crate) use eval::assign_queued_evals;
 pub(crate) use eval::pending_eval_jobs;

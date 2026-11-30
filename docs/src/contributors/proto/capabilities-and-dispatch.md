@@ -71,10 +71,10 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 ## Assignment
 
 - A worker sends `RequestJob { kind }` for each free slot.
-- While slots remain open, the worker repeats the request after every `AssignJob` and every 10 s while idle.
+- While slots remain open, the worker repeats the request after every `AssignJob`, after every ended input fetch and every 10 s while idle.
 - Unanswered requests leave an idle slot valid for 25 seconds. That slot can act as a standing request. [Cluster placement](../scheduler/clusters.md#tracking) can read the same slot.
-- New work arrivals cause the scheduler to send `SessionSignal::JobsAvailableForRequestedKinds` to each worker session with free capacity for that kind and a live idle slot. Signals stay inside the server. No new messages travel over the transport.
-- The session can request a job from `Scheduler::fulfill_job_request_for_live_idle_slot` afterward. Expired slots get no assignment. The scheduler cannot extend an expired slot. Only the next `RequestJob` from the worker can refresh the slot.
+- A job that enters or returns to the pending jobs, freed capacity on a worker (a finished, rejected or reaped job, a released input fetch), a capability change and an ended cluster reservation cause one `SessionSignal::JobsAvailableForRequestedKinds` at the end of that scheduler core message. It can reach each worker session with free capacity for that kind and a live idle slot while a job is pending. A failed claim sends no signal. The 5 s re-offer of the build dispatch can offer the job again. Signals stay inside the server. No new messages travel over the transport.
+- The session can request a job from `Scheduler::fulfill_job_request_for_live_idle_slot` afterward. Expired slots get no assignment. The scheduler cannot extend an expired slot. A lost or failed claim can record the slot again with a fresh 25 s lifetime, only while the worker has free capacity for that kind. Otherwise only the next `RequestJob` from the worker can refresh the slot.
 - The server can scan pending jobs of that kind in dispatch order on request. Priority jobs come first, then the oldest `ready_at`, then the job ID. Jobs that the worker can't run or access never appear in that scan.
 - A build job and its `BuildJob` message carry a `requirement` with the Nix system and required system features. Evaluation jobs for flakes leave out this field.
 - The server can score at most 2,048 of the remaining jobs. It can stop after 512 jobs without a veto (`MAX_SCORED_JOBS_PER_REQUEST`). The rest wait for a later request.
@@ -98,4 +98,4 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 | Kind | Pool Entry |
 |---|---|
 | Evaluation | Every 5 s, each `Queued` evaluation without an open assignment joins the pool. The worker caps this with `GRADIENT_WORKER_EVAL_MAX_CONCURRENT` (1) |
-| Build | Every build ready to start joins the pool. A kick (a build that can now start, a capability change, a finished job) or a 5 s tick adds entries. A full resync happens every 60 s |
+| Build | Every build ready to start joins the pool. A kick (a build that can now start, a capability change, a finished job) or a 5 s tick adds entries. A full resync happens every 60 s. The resync reads each build again after it checks which builds the scheduler already tracks, so a build that finished during the scan does not queue again |

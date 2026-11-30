@@ -271,6 +271,11 @@ pub enum SchedulerMsg {
         job_id: String,
         reply: RpcReplyPort<()>,
     },
+    WithdrawUnclaimedAssignment {
+        worker: String,
+        job_id: String,
+        reply: RpcReplyPort<()>,
+    },
     Release {
         worker: String,
         job_id: String,
@@ -427,6 +432,10 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<()>,
     },
     ReOffer,
+    RestoreIdleSlot {
+        worker: String,
+        kind: JobKind,
+    },
 }
 
 pub struct CoreArgs {
@@ -443,10 +452,20 @@ pub struct SchedulerCore {
     idle: crate::cluster::IdleSlots,
     reservation: Option<crate::cluster::Reservation>,
     unmeasured_build_ram_mb: u64,
+    signal_idle_workers_after_message: bool,
 }
 
 impl SchedulerCore {
-    fn send_jobs_available_signal_to_workers_with_free_capacity(&mut self) {
+    fn request_idle_worker_signal(&mut self) {
+        self.signal_idle_workers_after_message = true;
+    }
+
+    fn send_requested_idle_worker_signal(&mut self) {
+        if !std::mem::take(&mut self.signal_idle_workers_after_message)
+            || !self.tracker.has_pending()
+        {
+            return;
+        }
         let waiting = self.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now());
         for (worker, requested_job_kinds_with_new_work) in waiting {
             self.pool.signal(
@@ -455,6 +474,21 @@ impl SchedulerCore {
                     requested_job_kinds_with_new_work,
                 },
             );
+        }
+    }
+
+    fn release_job(&mut self, worker: &str, job_id: &str) -> bool {
+        self.request_idle_worker_signal();
+        self.pool.release_job(worker, job_id)
+    }
+
+    fn return_rejected_job_to_pending(&mut self, worker: &str, job_id: &str) {
+        self.release_job(worker, job_id);
+        if self.tracker.is_active_job_on_worker(worker, job_id) {
+            self.return_to_pending(&[job_id.to_owned()]);
+            info!(%worker, %job_id, "job rejected; re-queued");
+        } else {
+            warn!(%worker, %job_id, "Rejection from a worker that doesn't run the job. Ignored.");
         }
     }
 
@@ -503,12 +537,14 @@ impl SchedulerCore {
 
     fn return_to_pending(&mut self, job_ids: &[String]) {
         for job_id in job_ids {
-            self.tracker.release_to_pending(job_id);
+            if self.tracker.release_to_pending(job_id) {
+                self.request_idle_worker_signal();
+            }
         }
     }
 
-    /// New values enter the pool before `send_jobs_available_signal_to_workers_with_free_capacity`. The next offer can't return aborted jobs
-    /// directly to this worker.
+    /// New values enter the pool before the idle worker signal at the end of the message. The next
+    /// offer can't return aborted jobs directly to this worker.
     fn replace_worker_authorization(
         &mut self,
         worker: &str,
@@ -526,7 +562,7 @@ impl SchedulerCore {
             held.seats_worker(worker)
                 && !core.every_seated_worker_can_run_its_assigned_member(&held.placement)
         });
-        self.send_jobs_available_signal_to_workers_with_free_capacity();
+        self.request_idle_worker_signal();
         aborted.into_iter().map(|(_, job)| job).collect()
     }
 
@@ -586,7 +622,7 @@ impl SchedulerCore {
         for (job_id, job, reason) in lost {
             self.pool
                 .send_abort(worker, job_id.clone(), reason.to_owned());
-            self.pool.release_job(worker, &job_id);
+            self.release_job(worker, &job_id);
             job_ids.push(job_id.clone());
             aborted.push((job_id, job));
         }
@@ -638,19 +674,17 @@ impl SchedulerCore {
         }
         let (project_access, _) = self.auth_and_caps(worker);
         let capabilities = self.pool.gradient_caps_for(worker).unwrap_or_default();
-        let revoked = self.abort_and_requeue_jobs_worker_is_not_allowed_to_run(
+        self.abort_and_requeue_jobs_worker_is_not_allowed_to_run(
             worker,
             &project_access,
             &capabilities,
-        );
-        if !revoked.is_empty() {
-            self.send_jobs_available_signal_to_workers_with_free_capacity();
-        }
-        revoked
+        )
     }
 
     fn return_unreclaimed(&mut self, unreclaimed: &[(String, AwaitingReclaim)]) {
-        self.tracker.return_unreclaimed(unreclaimed);
+        if self.tracker.return_unreclaimed(unreclaimed) {
+            self.request_idle_worker_signal();
+        }
     }
 
     fn with_live_transfers(&self, instance: &InstanceContext) -> InstanceContext {
@@ -945,7 +979,7 @@ impl SchedulerCore {
     ) {
         for (worker, key) in seats {
             self.tracker.remove_active(key);
-            self.pool.release_job(worker, key);
+            self.release_job(worker, key);
         }
         self.tracker.restore_cluster(cluster);
     }
@@ -1049,6 +1083,7 @@ impl Actor for CoreActor {
             idle: Default::default(),
             reservation: None,
             unmeasured_build_ram_mb: 0,
+            signal_idle_workers_after_message: false,
         })
     }
 
@@ -1173,6 +1208,7 @@ impl Actor for CoreActor {
                 reply,
             } => {
                 core.pool.update_capabilities(&worker, caps);
+                core.request_idle_worker_signal();
                 let _ = reply.send(());
             }
             SchedulerMsg::UpdateWorkerLocalStoreBloomFilter {
@@ -1221,7 +1257,7 @@ impl Actor for CoreActor {
             } => core.pool.enter_stage(&worker, &job_id, stage),
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);
-                core.send_jobs_available_signal_to_workers_with_free_capacity();
+                core.request_idle_worker_signal();
                 let _ = reply.send(());
             }
             SchedulerMsg::EnqueueMember {
@@ -1231,7 +1267,7 @@ impl Actor for CoreActor {
                 reply,
             } => {
                 core.tracker.add_member(of, key, job);
-                core.send_jobs_available_signal_to_workers_with_free_capacity();
+                core.request_idle_worker_signal();
                 let _ = reply.send(());
             }
             SchedulerMsg::ClusterSnapshot { reply } => {
@@ -1260,7 +1296,6 @@ impl Actor for CoreActor {
                 reply,
             } => {
                 core.restore_placement(cluster, &seats);
-                core.send_jobs_available_signal_to_workers_with_free_capacity();
                 let _ = reply.send(());
             }
             SchedulerMsg::DropWaiting { cluster, reply } => {
@@ -1307,7 +1342,7 @@ impl Actor for CoreActor {
                     .is_some_and(|r| r.cluster() == cluster)
                 {
                     core.reservation = None;
-                    core.send_jobs_available_signal_to_workers_with_free_capacity();
+                    core.request_idle_worker_signal();
                 }
             }
             SchedulerMsg::Reservation { reply } => {
@@ -1316,7 +1351,7 @@ impl Actor for CoreActor {
             SchedulerMsg::DropCluster { seats, reply } => {
                 for (worker, key) in &seats {
                     core.tracker.remove_active(key);
-                    core.pool.release_job(worker, key);
+                    core.release_job(worker, key);
                 }
                 let _ = reply.send(());
             }
@@ -1345,8 +1380,7 @@ impl Actor for CoreActor {
                 fetch_id,
                 reply,
             } => {
-                core.pool
-                    .release_job(&worker, &crate::input_waits::input_fetch_key(&fetch_id));
+                core.release_job(&worker, &crate::input_waits::input_fetch_key(&fetch_id));
                 let _ = reply.send(());
             }
             SchedulerMsg::Assign {
@@ -1369,13 +1403,17 @@ impl Actor for CoreActor {
                 job_id,
                 reply,
             } => {
-                core.pool.release_job(&worker, &job_id);
-                if core.tracker.is_active_job_on_worker(&worker, &job_id) {
-                    core.return_to_pending(std::slice::from_ref(&job_id));
-                    info!(%worker, %job_id, "job rejected; re-queued");
-                } else {
-                    warn!(%worker, %job_id, "Rejection from a worker that doesn't run the job. Ignored.");
-                }
+                core.return_rejected_job_to_pending(&worker, &job_id);
+                let _ = reply.send(());
+            }
+            SchedulerMsg::WithdrawUnclaimedAssignment {
+                worker,
+                job_id,
+                reply,
+            } => {
+                core.return_rejected_job_to_pending(&worker, &job_id);
+                // A failed claim waits for the 5 s re-offer, so a failing database cannot bounce the job between idle workers.
+                core.signal_idle_workers_after_message = false;
                 let _ = reply.send(());
             }
             SchedulerMsg::Release {
@@ -1384,7 +1422,7 @@ impl Actor for CoreActor {
                 job_succeeded,
                 reply,
             } => {
-                let worker_idle = core.pool.release_job(&worker, &job_id);
+                let worker_idle = core.release_job(&worker, &job_id);
                 let dispatched_job = core
                     .tracker
                     .active_build_dispatch(&worker, &job_id)
@@ -1433,7 +1471,7 @@ impl Actor for CoreActor {
             SchedulerMsg::ReapOverdueAborts { grace, reply } => {
                 let reaped = core.tracker.take_overdue_aborts(Instant::now(), grace);
                 for (worker, job_id) in &reaped {
-                    core.pool.release_job(worker, job_id);
+                    core.release_job(worker, job_id);
                 }
 
                 let _ = reply.send(reaped.into_iter().map(|(_, job_id)| job_id).collect());
@@ -1632,12 +1670,16 @@ impl Actor for CoreActor {
                 core.tracker.bump_rescore_counts();
                 let _ = reply.send(());
             }
-            SchedulerMsg::ReOffer => {
-                if core.tracker.has_pending() {
-                    core.send_jobs_available_signal_to_workers_with_free_capacity();
+            SchedulerMsg::ReOffer => core.request_idle_worker_signal(),
+            SchedulerMsg::RestoreIdleSlot { worker, kind } => {
+                if core.pool.has_capacity(&worker, &kind) {
+                    core.record_worker_waiting_for_job_kind_when_capabilities_accept(
+                        &worker, &kind,
+                    );
                 }
             }
         }
+        core.send_requested_idle_worker_signal();
         Ok(())
     }
 }
@@ -1675,6 +1717,7 @@ mod tests {
             idle: Default::default(),
             reservation: None,
             unmeasured_build_ram_mb: 0,
+            signal_idle_workers_after_message: false,
         };
         let caps = GradientCapabilities {
             build: true,

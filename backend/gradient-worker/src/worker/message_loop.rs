@@ -124,6 +124,10 @@ pub(super) async fn run_message_loop(
                 state.on_heartbeat().await?;
             }
 
+            Some(_) = state.fetches.join_next(), if !state.fetches.is_empty() => {
+                state.on_input_fetch_ended().await?;
+            }
+
             _ = build_ram_sample_interval.tick(), if daemon_cgroup.is_some() => {
                 if let Some(daemon_cgroup) = daemon_cgroup.clone()
                     && crate::executor::worker_has_any_running_build()
@@ -186,7 +190,6 @@ pub(super) struct MessageLoopState {
     executor: JobExecutor,
     downloader: Arc<dyn InputDownloader>,
     fetches: tokio::task::JoinSet<()>,
-    running_fetches: Arc<std::sync::atomic::AtomicU32>,
     config: WorkerConfig,
     draining: bool,
     server_draining: bool,
@@ -220,7 +223,6 @@ impl MessageLoopState {
                 executor.evaluator.resolver().config().clone(),
             )),
             fetches: tokio::task::JoinSet::new(),
-            running_fetches: Arc::default(),
             executor,
             config,
             draining: false,
@@ -334,9 +336,7 @@ impl MessageLoopState {
 
     fn occupied(&self, kind: JobKind) -> u32 {
         let fetches = match kind {
-            JobKind::Build => self
-                .running_fetches
-                .load(std::sync::atomic::Ordering::Acquire),
+            JobKind::Build => u32::try_from(self.fetches.len()).unwrap_or(u32::MAX),
             JobKind::Flake | JobKind::Exec => 0,
         };
         self.jobs.registry.lock().active(kind.clone()) + self.holds.held(&kind) + fetches
@@ -945,8 +945,18 @@ impl MessageLoopState {
         });
     }
 
+    async fn on_input_fetch_ended(&mut self) -> Result<()> {
+        if !self.draining && self.occupied(JobKind::Build) < self.max_for(JobKind::Build) {
+            self.writer
+                .send(ClientMessage::RequestJob {
+                    kind: JobKind::Build,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     fn on_fetch_input(&mut self, fetch: InputFetchJob) {
-        while self.fetches.try_join_next().is_some() {}
         let updater = self.jobs.updater(
             fetch.fetch_id.clone(),
             AssignmentHandle::new(String::new()),
@@ -957,9 +967,7 @@ impl MessageLoopState {
         let downloader = Arc::clone(&self.downloader);
         let writer = self.writer.clone();
         let binpath_ssh = self.executor.binpath_ssh.clone();
-        let running = RunningFetch::start(Arc::clone(&self.running_fetches));
         self.fetches.spawn(async move {
-            let _running = running;
             let fetch_id = fetch.fetch_id.clone();
             let report = UpdaterFetchReport {
                 updater,
@@ -1163,21 +1171,6 @@ impl MessageLoopState {
         for fp in &failed_peers {
             warn!(peer_id = %fp.peer_id, reason = %fp.reason, "peer auth failed");
         }
-    }
-}
-
-struct RunningFetch(Arc<std::sync::atomic::AtomicU32>);
-
-impl RunningFetch {
-    fn start(count: Arc<std::sync::atomic::AtomicU32>) -> Self {
-        count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self(count)
-    }
-}
-
-impl Drop for RunningFetch {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -1458,6 +1451,62 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stands in for the server by hand"
+    )]
+    async fn an_ended_input_fetch_requests_a_build_job_for_the_freed_slot() {
+        let server = gradient_test_support::prelude::MockProtoServer::bind().await;
+        let (mut sc, conn) = tokio::join!(
+            server.accept(),
+            gradient_worker_client::connection::ProtoConnection::open(server.url())
+        );
+        let (writer, reader, _flush) = conn.unwrap().split();
+        let gcroots = tempfile::tempdir().unwrap();
+        let config = WorkerConfig {
+            base_dir: gcroots.path().to_owned(),
+            ..WorkerConfig::default()
+        };
+        let jobs = Arc::new(WorkerJobs::new(&config));
+        let job_session = jobs.start_session(writer.clone()).await.unwrap();
+        let mut state = MessageLoopState::new(
+            writer,
+            &jobs,
+            config,
+            super::super::test_executor(gcroots.path()),
+            parse_allowlist_entries_and_build_http_client(&[]).unwrap(),
+        );
+        state.downloader = Arc::new(OfflineDownloader);
+        let stop = CancellationToken::new();
+        let running = tokio::spawn(run_message_loop(state, reader, job_session, stop.clone()));
+
+        sc.send(ServerMessage::FetchInput {
+            fetch_id: "f1".into(),
+            project: "p1".into(),
+            request: r#"{"builtin":"fetchTree","args":{"type":"github","owner":"o","repo":"r"}}"#
+                .into(),
+            ssh_key: None,
+            ssh_host_keys: Vec::new(),
+            https_git_credentials: Vec::new(),
+        })
+        .await
+        .unwrap();
+        sc.recv_until(|msg| matches!(msg, ClientMessage::InputFetched { .. }).then_some(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sc.recv().await.unwrap(),
+            ClientMessage::RequestJob {
+                kind: JobKind::Build
+            },
+            "the worker asks for a build job right after the fetch, before its next heartbeat"
+        );
+
+        stop.cancel();
+        running.await.unwrap().unwrap();
     }
 
     #[expect(
