@@ -55,13 +55,10 @@ pub struct ExecCandidate<'a> {
 
 pub fn score(job: &ExecCandidate<'_>, worker: &ExecInventory) -> ScoreBreakdown {
     let rules = BTreeMap::from([
-        (WARM_GUEST.to_owned(), warm_guest(job.requirement, worker)),
-        (
-            PROGRAM_CACHED.to_owned(),
-            program_cached(job.missing_nar_size),
-        ),
-        (DEVICE_FIT.to_owned(), device_fit(job.requirement, worker)),
-        (WAIT_TIME.to_owned(), wait_time(job.waited_secs)),
+        (WARM_GUEST.into(), warm_guest(job.requirement, worker)),
+        (PROGRAM_CACHED.into(), program_cached(job.missing_nar_size)),
+        (DEVICE_FIT.into(), device_fit(job.requirement, worker)),
+        (WAIT_TIME.into(), wait_time(job.waited_secs)),
     ]);
     let vetoes = waits_for_warm_guest_elsewhere(job, worker)
         .then(|| WARM_GUEST_ELSEWHERE.to_owned())
@@ -371,7 +368,7 @@ mod tests {
             breakdown
                 .rules
                 .keys()
-                .map(String::as_str)
+                .map(AsRef::as_ref)
                 .collect::<Vec<_>>(),
             [DEVICE_FIT, PROGRAM_CACHED, WAIT_TIME, WARM_GUEST]
         );

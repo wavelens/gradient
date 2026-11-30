@@ -9,9 +9,12 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gradient_pool::score::{InstanceContext, policy_for};
+use gradient_pool::estimate::LogCurve;
+use gradient_pool::score::{BuildEstimate, InstanceContext, WorkerMetricsView, policy_for};
 use gradient_pool::{ProjectAccess, WorkerCaps};
-use gradient_scheduler::jobs::{JobTracker, PendingBuildJob, PendingJob, build_job_key};
+use gradient_scheduler::jobs::{
+    JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob, PendingJob, build_job_key,
+};
 use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
 use gradient_types::ids::{DerivationBuildId, DerivationId, EvaluationId, ProjectId};
 use gradient_wire::types::{
@@ -40,10 +43,12 @@ const WORKER_BLOOM_FILTER_BYTE_SIZE_FOR_100_000_PATHS: usize =
 struct AllocatedByteCountingAllocator {
     currently_allocated_bytes: AtomicUsize,
     peak_allocated_bytes: AtomicUsize,
+    allocation_count: AtomicUsize,
 }
 
 impl AllocatedByteCountingAllocator {
     fn add_allocated_bytes_and_raise_peak(&self, bytes: usize) {
+        self.allocation_count.fetch_add(1, Ordering::Relaxed);
         let now = self
             .currently_allocated_bytes
             .fetch_add(bytes, Ordering::Relaxed)
@@ -97,6 +102,7 @@ static ALLOCATED_BYTE_COUNTING_ALLOCATOR: AllocatedByteCountingAllocator =
     AllocatedByteCountingAllocator {
         currently_allocated_bytes: AtomicUsize::new(0),
         peak_allocated_bytes: AtomicUsize::new(0),
+        allocation_count: AtomicUsize::new(0),
     };
 
 fn next_splitmix64_u64(state: &mut u64) -> u64 {
@@ -120,13 +126,28 @@ fn build_deterministic_store_path_probe_word_pair_pool() -> Vec<[u64; 2]> {
 }
 
 fn create_job_tracker_with_50000_pending_builds(pool: &[[u64; 2]]) -> JobTracker {
+    create_job_tracker_with_pending_builds(
+        pool,
+        PENDING_BUILD_COUNT,
+        &SUPPORTED_BUILD_ARCHITECTURES,
+        |_| BuildEstimate::default(),
+    )
+}
+
+fn create_job_tracker_with_pending_builds(
+    pool: &[[u64; 2]],
+    pending_build_count: usize,
+    architectures: &[&str],
+    estimate_for_random_value: impl Fn(u64) -> BuildEstimate,
+) -> JobTracker {
     let mut state = 2;
     let projects: Vec<ProjectId> = (0..NUMBER_OF_PROJECTS)
         .map(|_| ProjectId::now_v7())
         .collect();
     let now = gradient_types::now();
     let mut tracker = JobTracker::new();
-    for index in 0..PENDING_BUILD_COUNT {
+    for index in 0..pending_build_count {
+        let estimate = estimate_for_random_value(next_splitmix64_u64(&mut state));
         let mut random = || next_splitmix64_u64(&mut state);
         let inputs: Vec<PendingJobInputStorePath> = (0..DIRECT_INPUTS_PER_PENDING_BUILD)
             .map(|_| PendingJobInputStorePath {
@@ -138,8 +159,7 @@ fn create_job_tracker_with_50000_pending_builds(pool: &[[u64; 2]]) -> JobTracker
             .collect();
         let ready_at = now - chrono::Duration::seconds((random() % 86_400) as i64);
         let derivation_build = DerivationBuildId::now_v7();
-        let architecture =
-            SUPPORTED_BUILD_ARCHITECTURES[index % SUPPORTED_BUILD_ARCHITECTURES.len()];
+        let architecture = architectures[index % architectures.len()];
         let job = PendingJob::Build(PendingBuildJob {
             derivation_build,
             derivation: DerivationId::now_v7(),
@@ -168,7 +188,7 @@ fn create_job_tracker_with_50000_pending_builds(pool: &[[u64; 2]]) -> JobTracker
             closure_size: None,
             prefer_local_build: false,
             is_fixed_output: false,
-            estimate: Default::default(),
+            estimate,
             history_key: None,
             queued_at: ready_at,
             ready_at,
@@ -322,4 +342,200 @@ fn fifty_thousand_pending_builds_with_two_hundred_bloom_filter_workers_stay_with
         all_workers.assigned_job_ids.len(),
         "Job assigned twice"
     );
+}
+
+const DISPATCH_PASS_PENDING_BUILD_COUNTS: [usize; 4] = [100, 1_000, 10_000, 50_000];
+const DISPATCH_PASS_WORKER_COUNTS: [usize; 3] = [1, 8, 32];
+const DISPATCH_PASS_REPETITIONS: usize = 7;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Random values become plausible build times and RAM sizes."
+)]
+fn build_estimate_with_history(random: u64) -> BuildEstimate {
+    let build_secs = 10.0 + (random % 600) as f64;
+    let ram_mb = 200.0 + ((random >> 16) % 8_000) as f64;
+    BuildEstimate {
+        ram: Some(LogCurve {
+            at_reference: ram_mb.ln(),
+            per_log_core: 0.2,
+            spread: 0.3,
+        }),
+        build_time: Some(LogCurve {
+            at_reference: (build_secs * 1000.0).ln(),
+            per_log_core: -0.6,
+            spread: 0.4,
+        }),
+        output_nar_bytes: Some((random >> 32) % (512 << 20)),
+        output_nar_bytes_known: true,
+        own_samples: u32::try_from((random >> 8) % 6).unwrap_or_default(),
+        similar_builds: vec![
+            ("python3.12-requests".to_owned(), 0.8),
+            ("python3.12-urllib3".to_owned(), 0.6),
+        ],
+        ..BuildEstimate::default()
+    }
+}
+
+fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
+    WorkerCaps {
+        metrics: Some(WorkerMetricsView {
+            cpu_count: 32,
+            build_cores: 32,
+            cpu_core_score: 1_500,
+            ram_total_mb: 128_000,
+            ram_free_mb: Some(96_000),
+            cpu_usage_pct: Some(40.0),
+            disk_speed_mbps: Some(800.0),
+            upload_speed_mbps: Some(100.0),
+            download_speed_mbps: Some(500.0),
+            running_builds: 4,
+            ram_reserved_mb: 16_000,
+            ram_reserved_unused_mb: None,
+            ram_reserved_for_waiting_build_mb: 0,
+        }),
+        ..build_worker_caps_for_arch(architecture)
+    }
+}
+
+struct DispatchPassScenario {
+    name: &'static str,
+    scoring_policy: gradient_types::ScoringPolicy,
+    job_architectures: &'static [&'static str],
+    workers_send_bloom_filters: bool,
+}
+
+struct DispatchPassMeasurement {
+    elapsed: Duration,
+    allocations: usize,
+    assigned_job_ids: Vec<String>,
+}
+
+fn measure_one_request_per_worker(
+    scenario: &DispatchPassScenario,
+    pending_build_count: usize,
+    worker_count: usize,
+    pool: &[[u64; 2]],
+    templates: &[WorkerStorePathBloomFilter],
+) -> DispatchPassMeasurement {
+    let mut tracker = create_job_tracker_with_pending_builds(
+        pool,
+        pending_build_count,
+        scenario.job_architectures,
+        build_estimate_with_history,
+    );
+    let policy = policy_for(scenario.scoring_policy);
+    let instance = InstanceContext::default();
+    let worker_ids: Vec<String> = (0..worker_count).map(|i| format!("worker-{i}")).collect();
+    let caps = build_worker_caps_with_metrics("x86_64-linux");
+    let filters: Vec<WorkerStorePathBloomFilter> = (0..worker_count)
+        .map(|i| templates[i % templates.len()].clone())
+        .collect();
+    let mut assigned_job_ids = Vec::with_capacity(worker_count);
+
+    let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
+        .allocation_count
+        .load(Ordering::Relaxed);
+    let started = Instant::now();
+    for (worker_id, filter) in worker_ids.iter().zip(&filters) {
+        let assignment = tracker.take_best_of_kind(
+            worker_id,
+            &ProjectAccess::AllProjects,
+            Some(&caps),
+            scenario.workers_send_bloom_filters.then_some(filter),
+            &JobKind::Build,
+            &*policy,
+            &instance,
+            &[],
+        );
+        assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
+    }
+    let elapsed = started.elapsed();
+    let allocations = ALLOCATED_BYTE_COUNTING_ALLOCATOR
+        .allocation_count
+        .load(Ordering::Relaxed)
+        - allocations_before;
+
+    DispatchPassMeasurement {
+        elapsed,
+        allocations,
+        assigned_job_ids,
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
+    let scenarios = [
+        DispatchPassScenario {
+            name: "resource-aware",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+        },
+        DispatchPassScenario {
+            name: "resource-aware-without-bloom-filters",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: false,
+        },
+        DispatchPassScenario {
+            name: "simple",
+            scoring_policy: gradient_types::ScoringPolicy::Simple,
+            job_architectures: &["x86_64-linux"],
+            workers_send_bloom_filters: true,
+        },
+        DispatchPassScenario {
+            name: "resource-aware-three-quarters-other-architecture",
+            scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+            job_architectures: &[
+                "aarch64-linux",
+                "aarch64-linux",
+                "aarch64-linux",
+                "x86_64-linux",
+            ],
+            workers_send_bloom_filters: true,
+        },
+    ];
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let templates = build_worker_store_path_bloom_filters(&pool);
+    println!(
+        "scenario pending workers min_us median_us ns_per_scored_pair allocations_per_request"
+    );
+    for scenario in &scenarios {
+        for pending in DISPATCH_PASS_PENDING_BUILD_COUNTS {
+            for workers in DISPATCH_PASS_WORKER_COUNTS {
+                let mut runs: Vec<DispatchPassMeasurement> = (0..DISPATCH_PASS_REPETITIONS)
+                    .map(|_| {
+                        measure_one_request_per_worker(
+                            scenario, pending, workers, &pool, &templates,
+                        )
+                    })
+                    .collect();
+                runs.sort_by_key(|run| run.elapsed);
+                let visible = pending
+                    * scenario
+                        .job_architectures
+                        .iter()
+                        .filter(|a| **a == "x86_64-linux")
+                        .count()
+                    / scenario.job_architectures.len();
+                assert!(
+                    runs.iter()
+                        .all(|run| run.assigned_job_ids.len() == workers.min(visible))
+                );
+                let scored_pairs = workers * visible.min(MAX_SCORED_JOBS_PER_REQUEST);
+                let min = runs[0].elapsed;
+                let median = runs[runs.len() / 2].elapsed;
+                println!(
+                    "{} {pending} {workers} {} {} {} {}",
+                    scenario.name,
+                    min.as_micros(),
+                    median.as_micros(),
+                    min.as_nanos() / u128::try_from(scored_pairs).unwrap_or(1),
+                    runs[0].allocations / workers,
+                );
+            }
+        }
+    }
 }
