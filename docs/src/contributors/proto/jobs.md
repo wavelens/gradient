@@ -70,7 +70,7 @@ sequenceDiagram
         W->>S: QueryKnownDerivations { drv_paths }
         S->>W: KnownDerivations { known }
     end
-    loop every 500 derivations with reported or known inputs
+    loop every 500 derivations, 1 MiB or 5 s of derivations with reported or known inputs
         W->>S: CacheQuery { Push } + uploads (.drv files, sources)
         W->>S: JobUpdate { EvalResult { derivations } }
     end
@@ -85,6 +85,9 @@ sequenceDiagram
 - Input `.drv` files travel with the batch walking the input.
 - Walk and batch uploads run side by side. Uploads of consecutive batches overlap.
 - Batch uploads come before the `EvalResult` message for each batch. Batches go out when they reach 500 derivations or 1 MiB during traversal. A derivation can only join a batch, if each input derivation is in that batch, in an earlier batch of the job, or in `known`.
+- Batches also go out 5 s after their first derivation (`EVAL_RESULT_BATCH_MAX_AGE`). Builds can then start while discovery of other attributes is still active.
+- A batch closed by age comes at least 5 s after the batch before it. A slow stream of derivations can then send at most one batch per 5 s. The serial event queue of the worker on the server stays short.
+- The batch still open at the end of the walk travels with the last `EvalResult` and its warnings. That message follows the walk at once.
 - Workers query and upload each path no more than once per evaluation, apart from the input upload of the fetch step.
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
 - Consecutive `EvalResult` batches of a job, already waiting in the session queue, reach the graph writer together. Limits of the merge: 5000 derivations, and no other event in between.

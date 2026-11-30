@@ -632,6 +632,13 @@ impl FoundAttrs {
 
 type KnownAnswer = (Vec<String>, HashSet<String>);
 
+async fn sleep_until_batch_send_time(send_time: Option<tokio::time::Instant>) {
+    match send_time {
+        Some(send_time) => tokio::time::sleep_until(send_time).await,
+        None => std::future::pending().await,
+    }
+}
+
 struct ClosureWalker<'a> {
     imports: Imports<'a>,
     known_queries: FuturesOrdered<BoxFuture<'a, KnownAnswer>>,
@@ -667,6 +674,23 @@ impl<'a> ClosureWalker<'a> {
         self.pending.push_front(Queued::Root(Box::new(root)));
     }
 
+    async fn next_attr_while_sending_aged_batches(
+        &mut self,
+        attrs: &mut mpsc::UnboundedReceiver<ResolvedDerivation>,
+    ) -> Result<Option<ResolvedDerivation>> {
+        loop {
+            let send_time = self
+                .derivation_records_waiting_for_inputs
+                .send_time_of_batch_being_filled();
+            tokio::select! {
+                attr = attrs.recv() => return Ok(attr),
+                () = sleep_until_batch_send_time(send_time) => {
+                    self.send_pending_paths_and_report_batches_to_publisher().await?;
+                }
+            }
+        }
+    }
+
     async fn walk_found(
         mut self,
         attrs: &mut mpsc::UnboundedReceiver<ResolvedDerivation>,
@@ -677,7 +701,7 @@ impl<'a> ClosureWalker<'a> {
             let next = if self.has_work_left() {
                 attrs.try_recv().ok()
             } else {
-                attrs.recv().await
+                self.next_attr_while_sending_aged_batches(attrs).await?
             };
             match next {
                 Some(attr) => {
@@ -744,7 +768,7 @@ impl<'a> ClosureWalker<'a> {
     async fn send_pending_paths_and_report_batches_to_publisher(&mut self) -> Result<()> {
         for derivations in self
             .derivation_records_waiting_for_inputs
-            .take_full_report_batches()
+            .take_report_batches_ready_to_send()
         {
             let paths = std::mem::take(&mut self.paths);
             self.flush(Flush { paths, derivations }).await?;
@@ -1263,7 +1287,8 @@ async fn report_rest(
 mod tests {
     use super::*;
     use crate::executor::eval_derivation_report_batches::{
-        EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE, discovered_derivation_encoded_size,
+        EVAL_RESULT_BATCH_MAX_AGE, EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE,
+        discovered_derivation_encoded_size,
     };
     use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
     use gradient_test_support::prelude::*;
@@ -2937,6 +2962,154 @@ mod tests {
             reporter.events().iter().any(|e| matches!(e,
                 ReportedEvent::RealisationsRegistered { realisations } if realisations == std::slice::from_ref(&realised))),
             "the realised derivation is registered locally"
+        );
+    }
+
+    fn resolved_entry_point(attr: &str, drv_path: &str) -> ResolvedDerivation {
+        (
+            attr.to_owned(),
+            Ok(Resolved {
+                drv_path: drv_path.to_owned(),
+                licenses: vec![],
+                exec: None,
+            }),
+        )
+    }
+
+    fn drv_paths_per_batch(batches: &[Vec<DiscoveredDerivation>]) -> Vec<Vec<String>> {
+        batches
+            .iter()
+            .map(|batch| batch.iter().map(|d| d.drv_path.clone()).collect())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partly_filled_batch_is_reported_while_discovery_still_runs() {
+        let early = numbered_drv(1);
+        let late = numbered_drv(2);
+        let reader = FakeDrvReader::from_raw_drvs(
+            [
+                (early.clone(), drv_needing(&[])),
+                (late.clone(), drv_needing(&[])),
+            ]
+            .into(),
+        );
+        let reporter = RecordingJobReporter::new();
+        let abort = never_abort();
+        let (found_tx, mut found_rx) = mpsc::unbounded_channel();
+        let (flushes, published) = mpsc::channel(PUBLISH_BACKLOG);
+        let discovery = async {
+            found_tx
+                .send(resolved_entry_point("early", &early))
+                .unwrap();
+            tokio::time::sleep(EVAL_RESULT_BATCH_MAX_AGE + std::time::Duration::from_secs(1)).await;
+            let reported_during_discovery = reported_eval_result_derivations_per_batch(&reporter);
+            found_tx.send(resolved_entry_point("late", &late)).unwrap();
+            drop(found_tx);
+            reported_during_discovery
+        };
+        let walk = ClosureWalker::new(Imports::new(&reporter, &reader, never_abort()), flushes)
+            .walk_found(&mut found_rx, &abort);
+
+        let (reported_during_discovery, walked, published) =
+            tokio::join!(discovery, walk, publish(&reporter, published));
+        published.unwrap();
+        let (_, last_batch) = walked.unwrap();
+
+        assert_eq!(
+            drv_paths_per_batch(&reported_during_discovery),
+            [[early.clone()]]
+        );
+        assert_eq!(drv_paths_per_batch(&[last_batch]), [[late]]);
+        assert!(reporter.all_pushed_paths().contains(&early));
+    }
+
+    #[derive(Debug)]
+    struct PausesDiscoveryAfterOneEntryPoint {
+        drv_path: String,
+    }
+
+    #[async_trait::async_trait]
+    impl DerivationResolver for PausesDiscoveryAfterOneEntryPoint {
+        async fn list_flake_derivations(
+            &self,
+            _: &gradient_sources::FlakeEvalTarget,
+            _: Vec<String>,
+            _: Option<&str>,
+            _: &dyn gradient_sources::EvalDependencies,
+            found: gradient_sources::FoundDerivations<'_>,
+        ) -> Result<FlakeDiscovery> {
+            found(vec![resolved_entry_point("early", &self.drv_path)]);
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(FlakeDiscovery {
+                warnings: vec!["a warning".into(), "a warning".into()],
+                errors: vec![AttrError {
+                    attr: "broken".into(),
+                    message: "boom".into(),
+                }],
+                deferred: vec![],
+            })
+        }
+
+        async fn release_evaluators(&self) {}
+
+        async fn get_derivation(&self, _: String) -> Result<gradient_derivation::Derivation> {
+            std::future::pending().await
+        }
+
+        async fn get_features(&self, _: String) -> Result<(String, Vec<String>)> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_eval_result_keeps_warnings_and_attribute_errors_after_an_early_batch() {
+        let early = numbered_drv(1);
+        let resolver = PausesDiscoveryAfterOneEntryPoint {
+            drv_path: early.clone(),
+        };
+        let mut reporter = RecordingJobReporter::new();
+
+        evaluate_derivations_with(
+            &resolver,
+            &FakeDrvReader::from_raw_drvs([(early.clone(), drv_needing(&[]))].into()),
+            &make_flake_job("https://example.com/repo"),
+            None,
+            &mut reporter,
+            &mut never_abort(),
+        )
+        .await
+        .unwrap();
+
+        let results: Vec<(Vec<String>, Vec<String>, Vec<String>)> = reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ReportedEvent::EvalResult {
+                    derivations,
+                    warnings,
+                    errors,
+                } => Some((
+                    derivations.into_iter().map(|d| d.drv_path).collect(),
+                    warnings,
+                    errors,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (vec![early], vec![], vec![]),
+                (vec![], vec!["a warning".to_owned()], vec![]),
+            ]
+        );
+        assert_eq!(
+            failed_attr_messages(&reporter),
+            [(
+                "nix-eval:broken".to_owned(),
+                "failed to evaluate 'broken': boom".to_owned()
+            )]
         );
     }
 }
