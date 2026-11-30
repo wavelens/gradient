@@ -15,19 +15,19 @@ const RESET_LOCK_TIMEOUT_SQL: &str = "RESET lock_timeout;";
 pub(crate) const INDEXES: [(&str, &str); 6] = [
     (
         "idx-derivation_build-created_at",
-        "ON public.derivation_build USING btree (created_at)",
+        "ON public.derivation_build USING brin (created_at) WITH (pages_per_range = 16)",
     ),
     (
         "idx-derivation_build-updated_at",
-        "ON public.derivation_build USING btree (updated_at)",
+        "ON public.derivation_build USING brin (updated_at) WITH (pages_per_range = 16)",
     ),
     (
         "idx-derivation_build-dispatched_at",
-        "ON public.derivation_build USING btree (dispatched_at) WHERE (dispatched_at IS NOT NULL)",
+        "ON public.derivation_build USING brin (dispatched_at) WITH (pages_per_range = 16)",
     ),
     (
         "idx-derivation_build-ready_at",
-        "ON public.derivation_build USING btree (ready_at) WHERE (ready_at IS NOT NULL)",
+        "ON public.derivation_build USING brin (ready_at) WITH (pages_per_range = 16)",
     ),
     (
         "idx-cached_path_signature-created_at",
