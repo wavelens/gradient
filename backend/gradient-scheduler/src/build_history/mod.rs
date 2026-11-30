@@ -125,6 +125,7 @@ impl BuildHistory {
                 peak_ram_mb: Some(peak_ram_mb),
                 build_ms: None,
                 output_nar_bytes: None,
+                upload_ms: None,
                 lower_bound: true,
                 created_at: gradient_types::now(),
                 traits: key.traits,

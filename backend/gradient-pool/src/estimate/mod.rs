@@ -10,8 +10,13 @@ pub mod model;
 pub use cores::{CoreChoice, choose_cores, core_steps, fewer_cores};
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
 
-use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
+use crate::score::weights::{
+    OWN_SAMPLE_PRIOR_WEIGHT, RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES,
+};
 use serde::Serialize;
+
+const MILLISECONDS_PER_SECOND: f64 = 1000.0;
+const MIN_UPLOAD_SECS: f64 = 0.001;
 
 pub fn log_cores(cores: u32) -> f64 {
     (f64::from(cores.max(1)) / f64::from(REFERENCE_CORES)).ln()
@@ -53,10 +58,23 @@ pub struct BuildEstimate {
     pub build_time_prior: Option<PriorSource>,
     pub output_nar_bytes: Option<u64>,
     pub output_nar_bytes_known: bool,
+    pub own_upload_time: Option<OwnUploadTime>,
     pub own_samples: u32,
     pub ram_floor: Vec<(u32, u64)>,
     pub max_cores: Option<u32>,
     pub similar_builds: Vec<(String, f64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct OwnUploadTime {
+    pub mean_log_ms: f64,
+    pub weight: f64,
+}
+
+impl OwnUploadTime {
+    pub fn ms(&self) -> f64 {
+        self.mean_log_ms.exp()
+    }
 }
 
 pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
@@ -65,6 +83,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     build_time_prior: None,
     output_nar_bytes: None,
     output_nar_bytes_known: false,
+    own_upload_time: None,
     own_samples: 0,
     ram_floor: Vec::new(),
     max_cores: None,
@@ -103,6 +122,17 @@ impl BuildEstimate {
 
     pub fn build_ms(&self, cores: u32) -> Option<f64> {
         self.build_time.map(|curve| curve.median(cores))
+    }
+
+    pub fn upload_secs(&self, fitted_upload_secs: Option<f64>) -> Option<f64> {
+        let own = self.own_upload_time?;
+        let own_log_secs = own.mean_log_ms - MILLISECONDS_PER_SECOND.ln();
+        let Some(fitted_secs) = fitted_upload_secs else {
+            return Some(own_log_secs.exp());
+        };
+        let fitted_share = OWN_SAMPLE_PRIOR_WEIGHT / (own.weight + OWN_SAMPLE_PRIOR_WEIGHT);
+        let fitted_log_secs = fitted_secs.max(MIN_UPLOAD_SECS).ln();
+        Some((own_log_secs + fitted_share * (fitted_log_secs - own_log_secs)).exp())
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {

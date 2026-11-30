@@ -63,6 +63,8 @@ pub struct EstimateView {
     pub output_nar_bytes: Option<u64>,
     pub similar_builds: Vec<(String, f64)>,
     pub build_time_prior: Option<PriorSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_upload_ms: Option<u64>,
 }
 
 impl EstimateView {
@@ -81,6 +83,9 @@ impl EstimateView {
             output_nar_bytes: estimate.output_nar_bytes,
             similar_builds: estimate.similar_builds.clone(),
             build_time_prior: estimate.build_time_prior,
+            own_upload_ms: estimate
+                .own_upload_time
+                .map(|time| time.ms().round() as u64),
         }
     }
 }
