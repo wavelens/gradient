@@ -235,6 +235,26 @@ fn state_validation_rejects_extra_allowed_url_prefix_with_whitespace() {
 }
 
 #[test]
+fn state_validation_rejects_an_empty_or_invalid_wildcard_pattern() {
+    for wildcard in [
+        vec![],
+        vec!["packages.**".into(), "".into()],
+        vec!["#".into()],
+    ] {
+        let mut cfg = reporter_cfg("github", "{}");
+        cfg.tasks.get_mut("web").unwrap().wildcard = wildcard.clone();
+
+        let v = cfg.validate();
+
+        assert!(
+            v.errors.iter().any(|e| e.field == "tasks.web.wildcard"),
+            "{wildcard:?}: {:?}",
+            v.errors
+        );
+    }
+}
+
+#[test]
 fn state_reporter_trigger_accepts_declared_receiving_connection() {
     let connections = r#"{
         "git-host": { "name": "git-host", "owner": "project/acme", "git_host_type": "forgejo", "base_url": "https://example.com", "secret_file": "/dev/null", "created_by": "alice" }

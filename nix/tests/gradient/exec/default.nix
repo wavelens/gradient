@@ -250,7 +250,7 @@ in {
                 task = {
                   project = "project";
                   repository = "git://server/test";
-                  wildcard = "apps.x86_64-linux.*";
+                  wildcard = [ "apps.x86_64-linux.*" ];
                   created_by = "admin";
                   exec_enabled = true;
                   triggers = [{
@@ -262,7 +262,7 @@ in {
                 images = {
                   project = "project";
                   repository = "git://server/images?dir=nix";
-                  wildcard = "apps.x86_64-linux.*";
+                  wildcard = [ "apps.x86_64-linux.*" ];
                   created_by = "admin";
                   exec_enabled = true;
                   triggers = [{

@@ -90,7 +90,7 @@ in {
           project = "stateproject";
           display_name = "State Task";
           repository = "git@gitea.example.com:Wavelens/Gradient.git";
-          wildcard = "packages.x86_64-linux.**";
+          wildcard = [ "packages.x86_64-linux.**" ];
           concurrency = "hard_abort";
           keep_evaluations = 5;
           created_by = "stateadmin";

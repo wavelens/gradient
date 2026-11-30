@@ -117,7 +117,7 @@ pkgs.testers.runNixOSTest ({ lib, ... }: {
             "small.lock" = "${e2e}/flake_repository.lock";
           };
           tasks = {
-            large = benchTask "large" // { wildcard = "hydraJobs.**"; };
+            large = benchTask "large" // { wildcard = [ "hydraJobs.**" ]; };
             small = benchTask "small";
           };
         })

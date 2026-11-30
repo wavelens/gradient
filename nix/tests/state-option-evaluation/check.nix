@@ -10,6 +10,7 @@ let
     modules = [
       "${pkgs.path}/nixos/modules/misc/assertions.nix"
       ../../modules/gradient-state.nix
+      ../../modules/renamed-options.nix
       { services.gradient.state = state; }
     ];
   }).config;
@@ -51,7 +52,19 @@ let
   failsWith = state: expected:
     let messages = failedAssertionMessages state;
     in builtins.length messages == 1 && lib.all (part: lib.hasInfix part (builtins.head messages)) expected;
+
+  taskWithWildcard = wildcard: {
+    tasks.web = {
+      project = "acme";
+      repository = "https://example.com/acme/web.git";
+      created_by = "admin";
+      inherit wildcard;
+    };
+  };
 in
+assert failedAssertionMessages (taskWithWildcard [ "packages.x86_64-linux.*" ]) == [ ];
+assert failsWith (taskWithWildcard "packages.x86_64-linux.*,checks.x86_64-linux.*")
+  [ "services.gradient.state.tasks.web.wildcard" "list of patterns" ];
 assert failedAssertionMessages (cacheWithUpstreams [ external internal ]) == [ ];
 assert failedAssertionMessages { caches.main = { created_by = "admin"; signing_key_file = "/run/keys/cache"; }; } == [ ];
 assert failsWith (cacheWithUpstreams [ (external // { display_name = null; }) ])

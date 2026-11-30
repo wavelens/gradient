@@ -5,7 +5,19 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Evaluation Wildcards
 
-Each task lists attribute paths, separated by commas. Gradient builds the flake outputs that these paths select. By default the list contains `packages.x86_64-linux.**`.
+Each task lists attribute paths. Gradient builds the flake outputs that these paths select. By default the list contains `packages.x86_64-linux.**`.
+
+| Where | Form |
+|---|---|
+| UI, API and `/gradient run` | One string, patterns separated by commas |
+| `services.gradient.state` | A Nix list, one pattern per entry |
+
+```nix
+services.gradient.state.tasks.web.wildcard = [
+  "packages.x86_64-linux.*"
+  "!packages.x86_64-linux.broken"
+];
+```
 
 ## Examples
 

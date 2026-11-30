@@ -133,7 +133,7 @@ impl<'a> StateApplicator<'a> {
                 proj.display_name = Set(state_task.display_name.clone());
                 proj.description = Set(state_task.description.clone().unwrap_or_default());
                 proj.repository = Set(state_task.repository.clone());
-                proj.wildcard = Set(state_task.wildcard.clone());
+                proj.wildcard = Set(state_task.wildcard.join(","));
                 proj.keep_evaluations = Set(state_task.keep_evaluations);
                 proj.created_by = Set(created_by_id);
                 proj.concurrency = Set(state_task.concurrency);
@@ -162,7 +162,7 @@ impl<'a> StateApplicator<'a> {
                     display_name: state_task.display_name.clone(),
                     description: state_task.description.clone().unwrap_or_default(),
                     repository: state_task.repository.clone(),
-                    wildcard: state_task.wildcard.clone(),
+                    wildcard: state_task.wildcard.join(","),
                     created_by: created_by_id,
                     last_check_at: now,
                     created_at: now,
