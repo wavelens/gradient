@@ -8,8 +8,8 @@ use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_types::*;
 use sea_orm::{
-    ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType,
-    QueryFilter, QuerySelect, RelationTrait, Statement, Value,
+    ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, Iterable,
+    JoinType, QueryFilter, QuerySelect, RelationTrait, Statement, Value,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -522,6 +522,29 @@ pub fn cache_can_sign_content_variant_sql_condition(variant: &str, cache: &str) 
                 variant, cache
             ),
         trusted = cache_trusts_content_producer_sql("trust_producer", cache),
+    )
+}
+
+pub fn signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition(
+    signature_row: &str,
+) -> String {
+    let producer_kinds_trusted_without_signature = StoredContentVariantProducerKind::iter()
+        .filter(|producer_kind| {
+            *producer_kind != StoredContentVariantProducerKind::SignedCacheBackfill
+        })
+        .map(|producer_kind| kind(producer_kind).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "(coalesce({signature_row}.signature, {signature_row}.previous_signing_key_signature) IS NOT NULL \
+          OR EXISTS (SELECT 1 FROM store_path_content_producer producer_trusted_without_signature \
+                     WHERE producer_trusted_without_signature.cached_path = {signature_row}.cached_path \
+                       AND producer_trusted_without_signature.kind IN ({producer_kinds_trusted_without_signature}) \
+                     OFFSET 0) \
+          OR EXISTS (SELECT 1 FROM cached_path_signature signature_in_other_cache \
+                     WHERE signature_in_other_cache.cached_path = {signature_row}.cached_path \
+                       AND signature_in_other_cache.cache <> {signature_row}.cache \
+                       AND coalesce(signature_in_other_cache.signature, signature_in_other_cache.previous_signing_key_signature) IS NOT NULL))"
     )
 }
 

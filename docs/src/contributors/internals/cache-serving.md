@@ -46,7 +46,11 @@ sequenceDiagram
         - The response to a push doesn't wait for this insert. The server can add the pushed hashes that were already stored to a per-project queue. One background pass (`pushed-store-path-unsigned-signature-placeholder-insert` in `gradient-cache/src/pushed_store_path_signature_placeholder_insert.rs`) can run one statement per project for all hashes queued so far. Queued hashes disappear on server restart. The next push of a path with those hashes in a closure can create the rows.
     - A signature claim can stop the reference walk only at a signed row that has a non-NULL value. Unsigned rows below that row can still reach the signer.
     - Recorded batches sign the already cached outputs of their jobs into their project's caches. Builds finished earlier for another project qualify too.
-    - The sign sweep (`sign_missing_signatures` in `gradient-cache/src/signatures.rs`) fills rows inserted with a later subscription.
+    - The sign sweep (`SignSweep` in `gradient-cache/src/signatures.rs`) fills rows inserted with a later subscription.
+        - A wake can start signing at most once per 2 seconds. The publish step shares this gap. A run after a full batch of 1000 rows continues without the gap.
+        - The repair of paths without a cache claim scans all of `cached_path` once per `sign_sweep_interval_secs`, at least every 300 seconds. Runs that are all wakes still repair at that rate. Without a wake the next step of an unfinished scan runs one period later.
+        - Each run spends about 1 second on the scan, then signs. The next run continues an unfinished scan. A new scan starts one period after the start of the previous scan, once that scan has reached its end.
+        - A run that inserts claims always signs, even when a later scan statement fails. After a failure the scan waits one period, then continues where it stopped.
     - Subscriptions that start signing record the request time in `project_cache`. The backfill process for signatures (`signature-backfill` in `gradient-cache/src/signature_backfill_pass.rs`) can write unsigned rows for earlier project outputs. This process can then start the signature sweep. Those rows get their signatures from the sweep.
     - Signatures from the signature sweep also go on unsigned rows that pass `cache_can_sign_content_variant_sql_condition`.
 

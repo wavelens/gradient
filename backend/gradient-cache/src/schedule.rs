@@ -8,7 +8,7 @@ use crate::debug_index::DebugIndex;
 use crate::eval_cache::EvalCacheSweep;
 use crate::pushed_store_path_signature_placeholder_insert::PushedStorePathSignaturePlaceholderInsertPass;
 use crate::signature_backfill_pass::StartedSigningSubscriptionSignatureBackfillPass;
-use crate::signatures::{SignSweep, SignatureSweepPublishStartAndPendingWake};
+use crate::signatures::{SignSweep, SignSweepPublishAndSigningGapWithDelayedWake};
 use crate::units::Step;
 use crate::{blobs, deep_gc, evaluations, nar, storage_migrations};
 use gradient_core::ServerState;
@@ -42,7 +42,8 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             store_path_mapping: Arc::clone(&state.extensions.store_path_mapping),
             period: secs(config.cache.sign_sweep_interval_secs),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
-            last_orphan_claim_repair_examined_cached_path_id: Default::default(),
+            orphan_claim_repair_scan: Default::default(),
+            last_signing_batch_was_full: Default::default(),
             last_signing_started_at: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
@@ -51,9 +52,8 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
                 .db
                 .dependency_output_publish_requests
                 .clone(),
-            publish_start_and_scheduled_delayed_wake: SignatureSweepPublishStartAndPendingWake::new(
-                state.shutdown.clone(),
-            ),
+            publish_and_signing_gap_with_delayed_wake:
+                SignSweepPublishAndSigningGapWithDelayedWake::new(state.shutdown.clone()),
             wake: Arc::clone(&state.wake.run_signature_sweep_now),
         }),
         ChildSpec::pass(StartedSigningSubscriptionSignatureBackfillPass {
