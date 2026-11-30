@@ -3999,9 +3999,8 @@ async fn insert_keeps_signature_signed_by_another_writer_after_page_read() {
     case.finish().await;
 }
 
-async fn start_two_project_case_with_x_uploaded_into_c1(
-    e1: EvaluationId,
-    e2: EvaluationId,
+async fn start_three_project_case_with_x_uploaded_into_c1(
+    [e1, e2, e3]: [EvaluationId; 3],
     c1: CacheId,
     c2: CacheId,
 ) -> Case {
@@ -4012,7 +4011,8 @@ async fn start_two_project_case_with_x_uploaded_into_c1(
             .evaluation(e2)
             .into_cache(c2)
             .keyed(Case::key())
-            .worker_registration("w2"),
+            .worker_registration("w2")
+            .evaluation(e3),
     )
     .await;
     case.commit_nar(with_verified_content_from_nar_bytes(
@@ -4028,12 +4028,12 @@ async fn start_two_project_case_with_x_uploaded_into_c1(
 
 async fn mixed_project_commits(
     case: &Case,
-    e1: EvaluationId,
-    e2: EvaluationId,
+    [e1, e2, e3]: [EvaluationId; 3],
     c2: CacheId,
 ) -> Vec<NarCommit> {
     let first_project = case.make_worker_producer_for_evaluation_project(e1).await;
     let second_project = case.make_worker_producer_for_evaluation_project(e2).await;
+    let project_without_caches = case.make_worker_producer_for_evaluation_project(e3).await;
     vec![
         NarCommit {
             producer: first_project.clone(),
@@ -4054,25 +4054,50 @@ async fn mixed_project_commits(
             producer: content_upload_producer_for_binary_cache_over_rest(c2),
             ..nar(B_OUT, "b")
         },
+        NarCommit {
+            producer: StoredContentProducer::ProjectUserContentUpload {
+                project: case.db.project_of(e1).await,
+                user: gradient_fixtures::rows::user().id,
+                channel: CacheUploadChannel::SshNixStoreUpload,
+            },
+            ..nar(F_OUT, "f")
+        },
+        NarCommit {
+            producer: project_without_caches,
+            ..nar(G_OUT, "g")
+        },
+        NarCommit {
+            producer: StoredContentProducer::Upload {
+                caches: vec![c2, c2],
+                user: None,
+                api_key: None,
+                channel: CacheUploadChannel::RestHttpApiUpload,
+            },
+            ..nar(H_OUT, "h")
+        },
     ]
 }
 
 #[tokio::test]
-async fn batch_commit_of_two_projects_and_a_path_held_by_other_content_signs_each_path_like_single_commits()
+async fn batch_commit_of_mixed_producers_and_a_path_held_by_other_content_signs_each_path_like_single_commits()
  {
-    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let evaluations = [
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+    ];
     let (c1, c2) = (CacheId::now_v7(), CacheId::now_v7());
 
-    let single = start_two_project_case_with_x_uploaded_into_c1(e1, e2, c1, c2).await;
+    let single = start_three_project_case_with_x_uploaded_into_c1(evaluations, c1, c2).await;
     let mut signed_one_by_one = Vec::new();
-    for commit in mixed_project_commits(&single, e1, e2, c2).await {
+    for commit in mixed_project_commits(&single, evaluations, c2).await {
         signed_one_by_one.push(single.commit_nar(commit).await.signed);
     }
     single.zero_drift("single commits").await;
     single.finish().await;
 
-    let batched = start_two_project_case_with_x_uploaded_into_c1(e1, e2, c1, c2).await;
-    let commits = mixed_project_commits(&batched, e1, e2, c2).await;
+    let batched = start_three_project_case_with_x_uploaded_into_c1(evaluations, c1, c2).await;
+    let commits = mixed_project_commits(&batched, evaluations, c2).await;
     for commit in &commits {
         crate::testing::write_commit_compressed_object_to_object_storage(&batched.ctx, commit)
             .await;
@@ -4095,8 +4120,16 @@ async fn batch_commit_of_two_projects_and_a_path_held_by_other_content_signs_eac
 
     assert_eq!(
         signed_one_by_one,
-        vec![vec![c1], vec![c2], vec![], vec![c2]],
-        "Each project signs only into its own cache and C1 does not sign X because it holds other content of X."
+        vec![
+            vec![c1],
+            vec![c2],
+            vec![],
+            vec![c2],
+            vec![c1],
+            vec![],
+            vec![c2]
+        ],
+        "Each project signs only into its own cache, C1 does not sign X because it holds other content of X, a project without caches signs nowhere and a repeated cache signs once."
     );
     assert_eq!(
         signed_in_batch, signed_one_by_one,

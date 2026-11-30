@@ -60,12 +60,12 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM entry_point ORDER BY id LIMIT $1) s"
         }
         Param::ProjectId => "SELECT id AS v FROM project ORDER BY id LIMIT 1",
-        Param::ProjectIds(_) => {
+        Param::ProjectIds(_) | Param::RepeatedProjectIds(_) => {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM project ORDER BY id LIMIT $1) s"
         }
         Param::UserId => r#"SELECT id AS v FROM "user" ORDER BY id LIMIT 1"#,
         Param::CacheId => "SELECT id AS v FROM cache ORDER BY id LIMIT 1",
-        Param::CacheIds(_) => {
+        Param::CacheIds(_) | Param::RepeatedCacheIds(_) => {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM cache ORDER BY id LIMIT $1) s"
         }
         Param::TaskId => "SELECT id AS v FROM task ORDER BY id LIMIT 1",
@@ -90,6 +90,7 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         | Param::Texts(..)
         | Param::Ints(..)
         | Param::Bools(..)
+        | Param::Positions(_)
         | Param::Now => return None,
     })
 }
@@ -97,6 +98,7 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
 enum Shape {
     Uuid,
     Uuids(usize),
+    RepeatedUuids(usize),
     Text,
     Texts(usize),
 }
@@ -123,6 +125,7 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::CacheIds(n)
         | Param::ProjectIds(n)
         | Param::TaskIds(n) => Shape::Uuids(*n),
+        Param::RepeatedProjectIds(n) | Param::RepeatedCacheIds(n) => Shape::RepeatedUuids(*n),
         Param::DerivationHash
         | Param::CachedPathHash
         | Param::CommitPrefixLow
@@ -136,6 +139,7 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::Texts(..)
         | Param::Ints(..)
         | Param::Bools(..)
+        | Param::Positions(_)
         | Param::Now => return None,
     })
 }
@@ -172,11 +176,13 @@ impl Sampler {
         };
 
         let stmt = match shape {
-            Shape::Uuids(width) | Shape::Texts(width) => Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                sql,
-                [Value::from(width as i64)],
-            ),
+            Shape::Uuids(width) | Shape::RepeatedUuids(width) | Shape::Texts(width) => {
+                Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    sql,
+                    [Value::from(width as i64)],
+                )
+            }
             Shape::Uuid | Shape::Text => Statement::from_string(DatabaseBackend::Postgres, sql),
         };
 
@@ -191,6 +197,12 @@ impl Sampler {
                 .try_get::<Option<Vec<Uuid>>>("", "v")?
                 .filter(|values| !values.is_empty())
                 .map(Value::from),
+            Shape::RepeatedUuids(width) => row
+                .try_get::<Option<Vec<Uuid>>>("", "v")?
+                .filter(|values| !values.is_empty())
+                .map(|values| {
+                    Value::from(values.into_iter().cycle().take(width).collect::<Vec<_>>())
+                }),
             Shape::Texts(_) => row
                 .try_get::<Option<Vec<String>>>("", "v")?
                 .filter(|values| !values.is_empty())
@@ -211,6 +223,7 @@ fn literal(param: &Param) -> Option<Value> {
         Param::Texts(text, width) => Value::from(vec![(*text).to_string(); *width]),
         Param::Ints(n, width) => Value::from(vec![*n; *width]),
         Param::Bools(b, width) => Value::from(vec![*b; *width]),
+        Param::Positions(width) => Value::from((0..*width as i64).collect::<Vec<i64>>()),
         Param::Now => Value::from(sea_orm::prelude::DateTimeUtc::from(
             std::time::SystemTime::now(),
         )),
@@ -311,6 +324,7 @@ mod tests {
             Param::Texts("x", 4),
             Param::Ints(1, 4),
             Param::Bools(true, 4),
+            Param::Positions(4),
             Param::Now,
         ] {
             assert!(draw_sql(&param).is_none(), "{param:?} must not query");

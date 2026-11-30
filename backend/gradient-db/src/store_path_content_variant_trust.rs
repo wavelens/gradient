@@ -15,26 +15,30 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 crate::sql_fn! {
     CACHES_ALLOWED_TO_SIGN_COMMITTED_STORE_PATH_CONTENT_VARIANTS = || format!(
-        "SELECT candidate.request, target.id AS cache, \
-                (candidate.project IS NULL OR EXISTS (SELECT 1 FROM project_cache signature_requesting_subscription \
+        "SELECT candidate.batch_position, target.id AS cache, \
+                (NOT candidate.has_producer_project OR EXISTS (SELECT 1 FROM project_cache signature_requesting_subscription \
                   WHERE signature_requesting_subscription.project = candidate.project \
                     AND signature_requesting_subscription.cache = target.id AND {signing})) AS sign_allowed \
-         FROM (SELECT submitted.request, submitted.variant, submitted.cache, submitted.is_project_upload_commit, \
-                      NULLIF(submitted.project, '00000000-0000-0000-0000-000000000000'::uuid) AS project \
-               FROM unnest($1::int8[], $2::uuid[], $3::uuid[], $4::uuid[], $5::bool[]) \
-                    AS submitted(request, variant, project, cache, is_project_upload_commit)) candidate \
+         FROM (SELECT submitted.batch_position, submitted.variant, submitted.cache, submitted.is_project_upload_commit, \
+                      submitted.has_producer_project, \
+                      CASE WHEN submitted.has_producer_project THEN submitted.project END AS project \
+               FROM unnest($1::int8[], $2::uuid[], $3::bool[], $4::uuid[], $5::uuid[], $6::bool[]) \
+                    AS submitted(batch_position, variant, has_producer_project, project, cache, is_project_upload_commit)) candidate \
          JOIN cache target ON target.id = candidate.cache AND target.active \
          WHERE NOT EXISTS (SELECT 1 FROM cached_path_signature held \
                            JOIN cached_path committed ON committed.id = candidate.variant \
                            WHERE held.cache = target.id AND held.store_path_hash = committed.hash \
                              AND held.cached_path <> committed.id) \
            AND (candidate.is_project_upload_commit OR {uploaded} OR {trusted}) \
-         ORDER BY candidate.request, target.id",
+         ORDER BY candidate.batch_position, target.id",
         signing = signing_subscription("signature_requesting_subscription"),
         uploaded = uploaded_into_cache("candidate.variant", "target.id"),
         trusted = project_trusts_content_variant_exists_sql("candidate.variant", "candidate.project"),
     ),
-        params = [Ints(0, 64), CachedPathIds(64), ProjectIds(64), CacheIds(64), Bools(false, 64)],
+        params = [
+            Positions(64), CachedPathIds(64), Bools(true, 64), RepeatedProjectIds(64), RepeatedCacheIds(64),
+            Bools(false, 64),
+        ],
         tier = Bulk;
 
     CACHES_WHOSE_PROJECT_SUBSCRIPTION_ASKS_FOR_SIGNATURES = || format!(
@@ -1206,7 +1210,7 @@ pub struct CommittedContentVariantSigningCandidates<'a> {
 
 #[derive(FromQueryResult)]
 struct AllowedCacheOfCandidate {
-    request: i64,
+    batch_position: i64,
     cache: CacheId,
     sign_allowed: bool,
 }
@@ -1215,33 +1219,37 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
     db: &C,
     candidates: &[CommittedContentVariantSigningCandidates<'_>],
 ) -> Result<Vec<Vec<AllowedCache>>, DbErr> {
-    let mut requests = Vec::new();
+    let mut batch_positions = Vec::new();
     let mut variants = Vec::new();
+    let mut has_producer_projects = Vec::new();
     let mut projects = Vec::new();
     let mut caches = Vec::new();
     let mut project_upload_commits = Vec::new();
-    for (request, candidate) in (0_i64..).zip(candidates) {
+    for (batch_position, candidate) in (0_i64..).zip(candidates) {
         let distinct: BTreeSet<CacheId> = candidate.caches.iter().copied().collect();
         for cache in distinct {
-            requests.push(request);
+            batch_positions.push(batch_position);
             variants.push(candidate.variant.into_inner());
+            has_producer_projects.push(candidate.project.is_some());
             projects.push(
                 candidate
                     .project
-                    .map_or(uuid::Uuid::nil(), |project| project.into_inner()),
+                    .map(ProjectId::into_inner)
+                    .unwrap_or_default(),
             );
             caches.push(cache.into_inner());
             project_upload_commits.push(candidate.is_project_upload_commit);
         }
     }
-    if requests.is_empty() {
+    if batch_positions.is_empty() {
         return Ok(vec![Vec::new(); candidates.len()]);
     }
 
     let rows = AllowedCacheOfCandidate::find_by_statement(
         CACHES_ALLOWED_TO_SIGN_COMMITTED_STORE_PATH_CONTENT_VARIANTS.bind([
-            requests.into(),
+            batch_positions.into(),
             variants.into(),
+            has_producer_projects.into(),
             projects.into(),
             caches.into(),
             project_upload_commits.into(),
@@ -1252,8 +1260,8 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
     let mut rows = rows.into_iter().peekable();
     Ok((0_i64..)
         .take(candidates.len())
-        .map(|request| {
-            std::iter::from_fn(|| rows.next_if(|row| row.request == request))
+        .map(|batch_position| {
+            std::iter::from_fn(|| rows.next_if(|row| row.batch_position == batch_position))
                 .map(|row| AllowedCache {
                     cache: row.cache,
                     sign_allowed: row.sign_allowed,
