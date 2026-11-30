@@ -72,7 +72,7 @@ impl SampleStore {
     pub fn add(&mut self, loaded: Vec<LoadedSample>) {
         for row in loaded {
             if let Some(&position) = self.row_positions_by_id.get(&row.id) {
-                self.fill_output_size_known_after_upload(position, row.sample.output_nar_bytes);
+                self.fill_values_known_after_upload(position, &row.sample);
                 continue;
             }
             self.row_positions_by_id.insert(row.id, self.rows.len());
@@ -93,16 +93,16 @@ impl SampleStore {
         }
     }
 
-    fn fill_output_size_known_after_upload(
-        &mut self,
-        position: usize,
-        output_nar_bytes: Option<u64>,
-    ) {
+    fn fill_values_known_after_upload(&mut self, position: usize, reread: &Sample) {
         let sample = &mut self.rows[position].sample;
-        if sample.output_nar_bytes.is_some() || output_nar_bytes.is_none() {
+        let fills_output_size =
+            sample.output_nar_bytes.is_none() && reread.output_nar_bytes.is_some();
+        let fills_upload_time = sample.upload_ms.is_none() && reread.upload_ms.is_some();
+        if !fills_output_size && !fills_upload_time {
             return;
         }
-        sample.output_nar_bytes = output_nar_bytes;
+        sample.output_nar_bytes = sample.output_nar_bytes.or(reread.output_nar_bytes);
+        sample.upload_ms = sample.upload_ms.or(reread.upload_ms);
         self.changes.record(&self.rows[position].sample);
         self.samples_changed_since_last_fit = true;
     }
@@ -235,6 +235,7 @@ mod tests {
                 peak_ram_mb: Some(100_000),
                 build_ms: (!oom).then_some(1.0),
                 output_nar_bytes: None,
+                upload_ms: None,
                 lower_bound: oom,
                 created_at: gradient_types::now(),
                 traits: Default::default(),
@@ -253,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_read_again_after_its_upload_learns_the_output_size() {
+    fn a_row_read_again_after_its_upload_learns_the_output_size_and_upload_time() {
         let mut store = SampleStore::default();
         let id = Uuid::now_v7();
         let derivation = DerivationId::now_v7();
@@ -261,13 +262,39 @@ mod tests {
         store.samples_changed_since_last_fit = false;
         let mut uploaded = row(id, derivation, 64, false);
         uploaded.sample.output_nar_bytes = Some(4_096);
+        uploaded.sample.upload_ms = Some(800.0);
 
         store.add(vec![uploaded]);
 
         assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
+        assert_eq!(store.samples()[0].upload_ms, Some(800.0));
         assert!(store.samples_changed_since_last_fit);
         store.add(vec![row(id, derivation, 64, false)]);
         assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
+        assert_eq!(store.samples()[0].upload_ms, Some(800.0));
+    }
+
+    #[test]
+    fn only_upload_times_from_trusted_workers_reach_the_project_estimate() {
+        let mut store = empty_sample_store_trusting_fixed_test_worker_for_fixture_project();
+        let mut trusted = with_inputs(&["cmake"]);
+        trusted.sample.upload_ms = Some(2_000.0);
+        let mut untrusted = with_inputs(&["cmake"]);
+        untrusted.sample.upload_ms = Some(90_000.0);
+        untrusted.worker_registration_id = Some(WorkerRegistrationId::new(Uuid::from_u128(2)));
+        store.add(vec![trusted, untrusted]);
+        let model = gradient_pool::estimate::Model::fit(&store.samples());
+        let key = key(&["cmake"]);
+
+        let upload = |project| {
+            model
+                .estimate(&key, &store.own(&key, project))
+                .own_upload_time
+                .map(|time| time.ms().round())
+        };
+
+        assert_eq!(upload(project_id()), Some(2_000.0));
+        assert_eq!(upload(ProjectId::now_v7()), None);
     }
 
     #[test]

@@ -60,6 +60,7 @@ export interface JobEstimateView {
   own_samples: number; cores: number; ram_mb: number | null; build_ms: number | null;
   output_nar_bytes: number | null; similar_builds: [string, number][];
   build_time_prior?: BuildTimePriorSource | null;
+  own_upload_ms?: number;
 }
 
 export type BuildTimePriorSource =

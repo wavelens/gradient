@@ -25,7 +25,16 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
                  FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
                  WHERE f.derivation = m.derivation AND s.kind = 'feature'),
-                '{}') AS required_features
+                '{}') AS required_features,
+       (SELECT sum(p.end_ms - p.start_ms)::bigint
+        FROM derivation_build b
+        CROSS JOIN LATERAL (
+            SELECT j.id FROM dispatched_job j
+            WHERE j.job_id = 'build:' || b.id AND j.worker_id = m.worker_id AND j.outcome = 0
+            ORDER BY j.dispatched_at DESC LIMIT 1
+        ) job
+        JOIN dispatched_job_phase p ON p.dispatched_job = job.id
+        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms
 FROM derivation_metric m
 JOIN derivation d ON d.id = m.derivation
 CROSS JOIN LATERAL (
@@ -38,7 +47,7 @@ CROSS JOIN LATERAL (
 WHERE m.created_at >= $1
 ORDER BY m.created_at
 "#,
-        params = [Now];
+        params = [Now, Int(11)];
 }
 
 #[derive(FromQueryResult)]
@@ -62,6 +71,7 @@ struct SampleRow {
     output_count: i64,
     prefer_local_build: bool,
     required_features: Vec<String>,
+    upload_ms: Option<i64>,
 }
 
 pub(crate) async fn load_since(
@@ -70,9 +80,12 @@ pub(crate) async fn load_since(
     oldest_retained_sample_creation_time: Option<NaiveDateTime>,
 ) -> Result<Vec<LoadedSample>, DbErr> {
     let since = read_since(newest, oldest_retained_sample_creation_time);
-    let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([since.into()]))
-        .all(db)
-        .await?;
+    let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([
+        since.into(),
+        gradient_wire::types::JobPhase::Compress.as_i16().into(),
+    ]))
+    .all(db)
+    .await?;
 
     Ok(rows.into_iter().map(SampleRow::into_loaded).collect())
 }
@@ -107,6 +120,7 @@ impl SampleRow {
                     .build_time_ms
                     .map(|ms| normalized_build_ms(ms, self.concurrent_builds, self.cpu_core_score)),
                 output_nar_bytes: positive(self.output_nar_bytes),
+                upload_ms: positive(self.upload_ms).map(|ms| ms as f64),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
                 created_at: self.created_at,
                 traits: DerivationTraits {
@@ -170,14 +184,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_loaded_sample_carries_the_features_local_build_flag_and_output_count_of_its_derivation()
+    async fn a_loaded_sample_carries_its_derivation_traits_and_the_upload_time_of_the_latest_completed_job_on_its_worker()
      {
+        use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
         use gradient_entity::feature::FeatureKind;
-        use gradient_entity::ids::{DerivationFeatureId, DerivationMetricId, FeatureId};
+        use gradient_entity::ids::{
+            DerivationBuildId, DerivationFeatureId, DerivationMetricId, DispatchedJobId,
+            DispatchedJobPhaseId, FeatureId,
+        };
         use gradient_entity::{
-            derivation, derivation_feature, derivation_metric, derivation_output, feature,
+            derivation, derivation_build, derivation_feature, derivation_metric, derivation_output,
+            dispatched_job, dispatched_job_phase, feature,
         };
         use gradient_fixtures::{rows, test_date};
+        use gradient_wire::types::JobPhase;
 
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
@@ -237,6 +257,7 @@ mod tests {
                     id: DerivationMetricId::now_v7(),
                     derivation,
                     architecture: "x86_64-linux".into(),
+                    worker_id: "measured-worker".into(),
                     created_at: test_date(),
                     ..Default::default()
                 },
@@ -245,15 +266,97 @@ mod tests {
             .expect("the metric row is written");
         }
 
+        let build = DerivationBuildId::now_v7();
+        gradient_db::rows::insert::<derivation_build::Entity, _>(
+            &conn,
+            derivation_build::Model {
+                id: build,
+                derivation: local,
+                created_at: test_date(),
+                updated_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the build is written");
+        let compress = JobPhase::Compress.as_i16();
+        let hour = chrono::Duration::hours(1);
+        for (worker_id, outcome, dispatched_at, compress_ms) in [
+            (
+                "measured-worker",
+                DispatchedJobOutcome::Completed,
+                test_date() - hour * 2,
+                800,
+            ),
+            (
+                "measured-worker",
+                DispatchedJobOutcome::Completed,
+                test_date() - hour,
+                1_500,
+            ),
+            (
+                "measured-worker",
+                DispatchedJobOutcome::Failed,
+                test_date(),
+                4_000,
+            ),
+            (
+                "other-worker",
+                DispatchedJobOutcome::Completed,
+                test_date() + hour,
+                6_000,
+            ),
+        ] {
+            let job = DispatchedJobId::now_v7();
+            gradient_db::rows::insert::<dispatched_job::Entity, _>(
+                &conn,
+                dispatched_job::Model {
+                    id: job,
+                    kind: DispatchedJobKind::Build,
+                    job_id: Some(format!("build:{build}")),
+                    worker_id: worker_id.into(),
+                    outcome: Some(outcome),
+                    queued_at: dispatched_at,
+                    dispatched_at,
+                    finished_at: Some(dispatched_at + chrono::Duration::minutes(10)),
+                    created_at: dispatched_at,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the job is written");
+            for (seq, parent_seq, phase, end_ms) in [
+                (0, None, JobPhase::Build.as_i16(), 9_000),
+                (1, None, compress, compress_ms),
+                (2, Some(1), compress, 700),
+            ] {
+                gradient_db::rows::insert::<dispatched_job_phase::Entity, _>(
+                    &conn,
+                    dispatched_job_phase::Model {
+                        id: DispatchedJobPhaseId::now_v7(),
+                        dispatched_job: job,
+                        seq,
+                        parent_seq,
+                        phase,
+                        end_ms,
+                        created_at: dispatched_at,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the phase is written");
+            }
+        }
+
         let loaded = load_since(&conn, None, None)
             .await
             .expect("the samples load");
 
-        let mut traits: Vec<(DerivationId, DerivationTraits)> = loaded
+        let mut traits: Vec<(DerivationId, DerivationTraits, Option<f64>)> = loaded
             .into_iter()
-            .map(|l| (l.sample.derivation, l.sample.traits))
+            .map(|l| (l.sample.derivation, l.sample.traits, l.sample.upload_ms))
             .collect();
-        traits.sort_by_key(|(derivation, _)| *derivation);
+        traits.sort_by_key(|(derivation, _, _)| *derivation);
         assert_eq!(
             traits,
             vec![
@@ -263,9 +366,10 @@ mod tests {
                         required_features: vec!["big-parallel".into(), "kvm".into()],
                         prefer_local_build: true,
                         outputs: 2,
-                    }
+                    },
+                    Some(1_500.0)
                 ),
-                (plain, DerivationTraits::default()),
+                (plain, DerivationTraits::default(), None),
             ]
         );
         db.finish().await;

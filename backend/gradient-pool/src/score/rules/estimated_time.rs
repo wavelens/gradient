@@ -29,6 +29,7 @@ pub enum Fallback {
     OutputNarSize,
     SubstituteCost,
     UploadCost,
+    UploadHistory,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -144,12 +145,30 @@ fn path_secs(paths: f64, instance: &InstanceContext, fallbacks: &mut Vec<Fallbac
 }
 
 fn upload_secs(
+    estimate: &BuildEstimate,
     output_nar_bytes: f64,
     worker: Option<&WorkerMetricsView>,
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> f64 {
-    let bandwidth_secs = transfer_secs(Transfer {
+    let bandwidth_secs = upload_bandwidth_secs(output_nar_bytes, worker, instance, fallbacks);
+    let fitted_secs = fitted_upload_secs(output_nar_bytes, instance, fallbacks);
+    let package_secs = known(
+        estimate.upload_secs(fitted_secs),
+        Fallback::UploadHistory,
+        fallbacks,
+    )
+    .or(fitted_secs);
+    package_secs.map_or(bandwidth_secs, |secs| bandwidth_secs.max(secs))
+}
+
+fn upload_bandwidth_secs(
+    output_nar_bytes: f64,
+    worker: Option<&WorkerMetricsView>,
+    instance: &InstanceContext,
+    fallbacks: &mut Vec<Fallback>,
+) -> f64 {
+    transfer_secs(Transfer {
         nar_bytes: output_nar_bytes,
         worker_mbps: speed(
             worker.and_then(|m| m.upload_speed_mbps),
@@ -165,14 +184,20 @@ fn upload_secs(
         .unwrap_or(weights::STORAGE_WRITE_FALLBACK_MBPS),
         stored_per_nar_byte: stored_per_nar_byte(instance, fallbacks),
         in_flight: instance.uploads_in_flight,
-    });
-    match known(instance.upload_cost, Fallback::UploadCost, fallbacks) {
-        Some(UploadCost {
-            fixed_secs,
-            secs_per_mb,
-        }) => bandwidth_secs.max(fixed_secs + output_nar_bytes / BYTES_PER_MB * secs_per_mb),
-        None => bandwidth_secs,
-    }
+    })
+}
+
+fn fitted_upload_secs(
+    output_nar_bytes: f64,
+    instance: &InstanceContext,
+    fallbacks: &mut Vec<Fallback>,
+) -> Option<f64> {
+    known(instance.upload_cost, Fallback::UploadCost, fallbacks).map(
+        |UploadCost {
+             fixed_secs,
+             secs_per_mb,
+         }| fixed_secs + output_nar_bytes / BYTES_PER_MB * secs_per_mb,
+    )
 }
 
 fn core_ratio(built_on: Option<f64>, runs_on: Option<f64>) -> f64 {
@@ -250,7 +275,7 @@ fn upload_estimate(
 ) -> TimeEstimate {
     let output_nar_bytes = output_nar_bytes(estimate, fallbacks);
     TimeEstimate {
-        upload_secs: upload_secs(output_nar_bytes, worker, instance, fallbacks),
+        upload_secs: upload_secs(estimate, output_nar_bytes, worker, instance, fallbacks),
         output_nar_bytes,
         ..Default::default()
     }
@@ -286,7 +311,7 @@ fn substitute_estimate(
     let output_nar_bytes = output_nar_bytes(estimate, fallbacks);
     TimeEstimate {
         download_secs: substitute_secs(outputs, output_nar_bytes, worker, instance, fallbacks),
-        upload_secs: upload_secs(output_nar_bytes, worker, instance, fallbacks),
+        upload_secs: upload_secs(estimate, output_nar_bytes, worker, instance, fallbacks),
         nar_bytes: output_nar_bytes,
         output_nar_bytes,
         ..Default::default()
@@ -318,7 +343,7 @@ fn build_estimate(
         download_secs: download_secs(nar_bytes, worker, instance, fallbacks),
         path_secs: path_secs(paths, instance, fallbacks),
         build_secs,
-        upload_secs: upload_secs(output_nar_bytes, worker, instance, fallbacks),
+        upload_secs: upload_secs(estimate, output_nar_bytes, worker, instance, fallbacks),
         nar_bytes,
         paths,
         output_nar_bytes,
@@ -408,7 +433,7 @@ impl ScoreRule for EstimatedTimeRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::NO_ESTIMATE;
+    use crate::estimate::{NO_ESTIMATE, OwnUploadTime};
     use crate::score::context::{ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
 
@@ -681,6 +706,116 @@ mod tests {
         assert!((fast.upload_secs - 10.2).abs() < 1e-9, "{fast:?}");
         assert!((slow.upload_secs - 100.0).abs() < 1e-9, "{slow:?}");
         assert!(!fast.fallbacks.contains(&Fallback::UploadCost));
+        assert!(fast.fallbacks.contains(&Fallback::UploadHistory));
+    }
+
+    #[test]
+    fn a_package_with_earlier_uploads_takes_their_time_over_the_fitted_cost() {
+        let inst = InstanceContext {
+            storage_write_mbps: Some(1_000_000.0),
+            upload_cost: Some(UploadCost {
+                fixed_secs: 0.2,
+                secs_per_mb: 0.01,
+            }),
+            ..Default::default()
+        };
+        let w = worker(WorkerMetricsView {
+            upload_speed_mbps: Some(100_000.0),
+            ..Default::default()
+        });
+        let warm = build_job(BuildEstimate {
+            output_nar_bytes: Some(1_000_000),
+            own_upload_time: Some(OwnUploadTime {
+                mean_log_ms: 30_000f64.ln(),
+                weight: 5.0,
+            }),
+            ..built(100_000)
+        });
+        let cold = build_job(BuildEstimate {
+            output_nar_bytes: Some(1_000_000),
+            ..built(100_000)
+        });
+
+        let warm = estimate(&ctx(&warm, 0, true), &w, &inst);
+        let cold = estimate(&ctx(&cold, 0, true), &w, &inst);
+
+        let instance_share =
+            weights::OWN_SAMPLE_PRIOR_WEIGHT / (5.0 + weights::OWN_SAMPLE_PRIOR_WEIGHT);
+        let expected = (30f64.ln() + instance_share * (0.21f64.ln() - 30f64.ln())).exp();
+        assert!((warm.upload_secs - expected).abs() < 1e-9, "{warm:?}");
+        assert!(!warm.fallbacks.contains(&Fallback::UploadHistory));
+        assert!((cold.upload_secs - 0.21).abs() < 1e-9, "{cold:?}");
+        assert!(cold.fallbacks.contains(&Fallback::UploadHistory));
+    }
+
+    #[test]
+    fn fast_earlier_uploads_never_beat_the_bandwidth_of_a_slow_worker() {
+        let job = build_job(BuildEstimate {
+            output_nar_bytes: Some(GIGABYTE_BYTES),
+            own_upload_time: Some(OwnUploadTime {
+                mean_log_ms: 5_000f64.ln(),
+                weight: 5.0,
+            }),
+            ..built(100_000)
+        });
+        let inst = InstanceContext {
+            storage_write_mbps: Some(1_000_000.0),
+            upload_cost: Some(UploadCost {
+                fixed_secs: 0.2,
+                secs_per_mb: 0.01,
+            }),
+            ..Default::default()
+        };
+        let upload = |mbps: f32| {
+            let w = worker(WorkerMetricsView {
+                upload_speed_mbps: Some(mbps),
+                ..Default::default()
+            });
+            estimate(&ctx(&job, 0, true), &w, &inst)
+        };
+
+        let fast = upload(100_000.0);
+        let slow = upload(80.0);
+
+        let fitted_share =
+            weights::OWN_SAMPLE_PRIOR_WEIGHT / (5.0 + weights::OWN_SAMPLE_PRIOR_WEIGHT);
+        let blended = (5f64.ln() + fitted_share * (10.2f64.ln() - 5f64.ln())).exp();
+        assert!((fast.upload_secs - blended).abs() < 1e-9, "{fast:?}");
+        assert!((slow.upload_secs - 100.0).abs() < 1e-9, "{slow:?}");
+    }
+
+    #[test]
+    fn without_a_fitted_cost_a_package_takes_its_own_upload_time() {
+        let inst = InstanceContext {
+            storage_write_mbps: Some(1_000_000.0),
+            ..Default::default()
+        };
+        let w = worker(WorkerMetricsView {
+            upload_speed_mbps: Some(500.0),
+            ..Default::default()
+        });
+        let warm = build_job(BuildEstimate {
+            output_nar_bytes: Some(100_000),
+            own_upload_time: Some(OwnUploadTime {
+                mean_log_ms: 10_000f64.ln(),
+                weight: 1.0,
+            }),
+            ..built(100_000)
+        });
+        let cold = build_job(BuildEstimate {
+            output_nar_bytes: Some(100_000),
+            ..built(100_000)
+        });
+
+        let warm = estimate(&ctx(&warm, 0, true), &w, &inst);
+        let cold = estimate(&ctx(&cold, 0, true), &w, &inst);
+
+        assert!((warm.upload_secs - 10.0).abs() < 1e-9, "{warm:?}");
+        assert!(warm.fallbacks.contains(&Fallback::UploadCost), "{warm:?}");
+        assert!(!warm.fallbacks.contains(&Fallback::UploadHistory));
+        assert!((cold.upload_secs - 0.0016).abs() < 1e-9, "{cold:?}");
+        assert!(cold.fallbacks.contains(&Fallback::UploadCost), "{cold:?}");
+        assert!(cold.fallbacks.contains(&Fallback::UploadHistory));
     }
 
     #[test]
@@ -790,6 +925,7 @@ mod tests {
                 Fallback::PerPathSecs,
                 Fallback::OutputNarSize,
                 Fallback::UploadCost,
+                Fallback::UploadHistory,
             ]
         );
     }
@@ -798,6 +934,10 @@ mod tests {
     fn a_fully_measured_build_guesses_nothing() {
         let job = build_job(BuildEstimate {
             output_nar_bytes: Some(1),
+            own_upload_time: Some(OwnUploadTime {
+                mean_log_ms: 500f64.ln(),
+                weight: 3.0,
+            }),
             ..built(30_000)
         });
         let c = JobContext {

@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use gradient_types::ids::DerivationId;
 use serde::Serialize;
 
-use super::{BuildEstimate, LogCurve, log_cores};
+use super::{BuildEstimate, LogCurve, OwnUploadTime, log_cores};
 use crate::score::weights::{
     BUILD_TIME_CORE_SLOPE, FEW_SAMPLES_SPREAD, GROUP_PRIOR_MIN_SAMPLES, MIN_INPUT_OVERLAP,
     MIN_SPREAD, OUTPUT_COUNT_BUCKETS, OWN_SAMPLE_CLIP_LOG_DISTANCE, OWN_SAMPLE_DECAY_DAYS,
@@ -22,6 +22,7 @@ enum Target {
     Ram,
     BuildTime,
     OutputNar,
+    UploadTime,
 }
 
 impl Target {
@@ -31,7 +32,7 @@ impl Target {
         match self {
             Self::Ram => RAM_CORE_SLOPE,
             Self::BuildTime => BUILD_TIME_CORE_SLOPE,
-            Self::OutputNar => 0.0,
+            Self::OutputNar | Self::UploadTime => 0.0,
         }
     }
 }
@@ -46,6 +47,7 @@ pub struct Sample {
     pub peak_ram_mb: Option<u64>,
     pub build_ms: Option<f64>,
     pub output_nar_bytes: Option<u64>,
+    pub upload_ms: Option<f64>,
     pub lower_bound: bool,
     pub created_at: NaiveDateTime,
     pub traits: DerivationTraits,
@@ -148,7 +150,8 @@ impl Sample {
             Target::Ram => self.peak_ram_mb.map(|mb| mb as f64),
             Target::BuildTime if !self.lower_bound => self.build_ms,
             Target::OutputNar if !self.lower_bound => self.output_nar_bytes.map(|b| b as f64),
-            Target::BuildTime | Target::OutputNar => None,
+            Target::UploadTime if !self.lower_bound => self.upload_ms,
+            Target::BuildTime | Target::OutputNar | Target::UploadTime => None,
         };
         raw.filter(|v| *v > 0.0).map(f64::ln)
     }
@@ -349,6 +352,12 @@ impl Model {
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,
+            own_upload_time: weighted_mean(&weighted_own_values(own, Target::UploadTime)).map(
+                |(mean_log_ms, weight)| OwnUploadTime {
+                    mean_log_ms,
+                    weight,
+                },
+            ),
             own_samples: u32::try_from(own.iter().filter(|(_, s)| !s.lower_bound).count())
                 .unwrap_or(u32::MAX),
             ram_floor: own
@@ -369,11 +378,9 @@ impl Model {
 /// similar builds, so it fades as own builds add up.
 fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
     let measured = weighted_own_values(own, target);
-    let total: f64 = measured.iter().map(|m| m.weight).sum();
-    if total <= 0.0 {
+    let Some((own_mean, total)) = weighted_mean(&measured) else {
         return model;
-    }
-    let own_mean = measured.iter().map(|m| m.weight * m.value).sum::<f64>() / total;
+    };
     let overlap: f64 = measured.iter().map(|m| m.overlap).sum();
     let spread = if overlap >= 3.0 {
         let variance = measured
@@ -397,6 +404,16 @@ struct OwnValue {
     overlap: f64,
     weight: f64,
     value: f64,
+}
+
+fn weighted_mean(measured: &[OwnValue]) -> Option<(f64, f64)> {
+    let total: f64 = measured.iter().map(|m| m.weight).sum();
+    (total > 0.0).then(|| {
+        (
+            measured.iter().map(|m| m.weight * m.value).sum::<f64>() / total,
+            total,
+        )
+    })
 }
 
 fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> {
@@ -464,6 +481,7 @@ mod tests {
             peak_ram_mb: Some(ram),
             build_ms: Some(ms),
             output_nar_bytes: Some(1_000_000),
+            upload_ms: None,
             lower_bound: false,
             created_at: now(),
             traits: DerivationTraits::default(),
@@ -835,6 +853,61 @@ mod tests {
         let mut built = sample("lib", &["cc"], 16, 1_000, ms);
         built.created_at = now() - chrono::Duration::days(days);
         built
+    }
+
+    fn uploaded_in(upload_ms: f64) -> Sample {
+        Sample {
+            upload_ms: Some(upload_ms),
+            ..built_days_ago(10_000.0, 0)
+        }
+    }
+
+    #[test]
+    fn own_builds_give_their_upload_time_and_builds_without_uploads_give_none() {
+        let builds = [
+            uploaded_in(2_000.0),
+            uploaded_in(2_000.0),
+            built_days_ago(10_000.0, 0),
+        ];
+        let model = Model::fit(&builds);
+        let key = builds[0].group();
+
+        let warm = model
+            .estimate(&key, &own(&builds, &key))
+            .own_upload_time
+            .unwrap();
+        let cold = model
+            .estimate(&key, &own(&builds[2..], &key))
+            .own_upload_time;
+
+        assert!((warm.ms() - 2_000.0).abs() < 1e-6, "{warm:?}");
+        assert!((warm.weight - 2.0).abs() < 1e-9, "{warm:?}");
+        assert_eq!(cold, None);
+    }
+
+    #[test]
+    fn one_slow_upload_moves_the_upload_time_only_to_the_clipping_band() {
+        let builds = [
+            uploaded_in(1_000.0),
+            uploaded_in(1_000.0),
+            uploaded_in(1_000.0),
+            uploaded_in(1_000.0),
+            uploaded_in(600_000.0),
+        ];
+        let model = Model::fit(&builds);
+        let key = builds[0].group();
+
+        let upload = model
+            .estimate(&key, &own(&builds, &key))
+            .own_upload_time
+            .unwrap();
+
+        let clipped_mean = 1_000f64.ln() + OWN_SAMPLE_CLIP_LOG_DISTANCE / 5.0;
+        assert!(
+            (upload.mean_log_ms - clipped_mean).abs() < 1e-9,
+            "{upload:?}"
+        );
+        assert!(upload.ms() < 1_200.0, "{upload:?}");
     }
 
     fn prior(at_reference: f64) -> LogCurve {
