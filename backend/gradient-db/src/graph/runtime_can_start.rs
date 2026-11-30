@@ -598,6 +598,52 @@ mod tests {
     use gradient_fixtures::mock::{mock_db, raw_statements};
     use sea_orm::Value;
 
+    #[tokio::test]
+    async fn complete_output_hashes_drop_hash_also_produced_by_incomplete_build_of_other_derivation()
+     {
+        let evaluation = EvaluationId::now_v7();
+        let shared_hash = "5".repeat(32);
+        let first = format!("/nix/store/{}-first.drv", "a".repeat(32));
+        let second = format!("/nix/store/{}-second.drv", "b".repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .derivation(&first)
+            .walked()
+            .output(&shared_hash)
+            .job()
+            .cached_output(&first)
+            .mark_cached_path_built_by_team_worker()
+            .derivation(&second)
+            .walked()
+            .output(&shared_hash)
+            .job()
+            .into_database()
+            .await;
+        let requested = [shared_hash.clone(), "8".repeat(32)];
+        let reported_while_both_builds_complete =
+            complete_output_hashes(&db.connection(), evaluation, &requested)
+                .await
+                .expect("The selection ran.");
+        let second_id = db.id_of(&second).await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET missing_runtime_deps = 1 WHERE derivation = '{second_id}'"
+        ))
+        .await;
+        let reported_while_second_build_incomplete =
+            complete_output_hashes(&db.connection(), evaluation, &requested)
+                .await
+                .expect("The selection ran.");
+        db.finish().await;
+        assert_eq!(
+            (
+                reported_while_both_builds_complete,
+                reported_while_second_build_incomplete
+            ),
+            (vec![shared_hash], Vec::<String>::new()),
+            "A stored output hash is complete only while every build that produces it is complete."
+        );
+    }
+
     fn seed_row(id: DerivationId, was_complete: bool, complete: bool) -> BTreeMap<String, Value> {
         BTreeMap::from([
             ("derivation".to_owned(), Value::from(id.into_inner())),
