@@ -48,20 +48,23 @@ crate::sql! {
         params = [DerivationIds(64)];
 
     SEED_UNWALKED_INPUTS = r#"
-UPDATE derivation d SET unwalked_inputs = x.n
-FROM (SELECT s.id,
-             (d0.walked AND d0.unwalked_inputs = 0 AND NOT s.fresh) AS was_complete,
-             (SELECT count(*) FROM derivation_dependency e
-                JOIN derivation dep ON dep.id = e.dependency
-                LEFT JOIN unnest($1::uuid[], $2::bool[]) AS f(id, fresh)
-                  ON f.id = e.dependency
-               WHERE e.derivation = s.id AND e.kind IN (0, 2)
-                 AND NOT (dep.walked AND dep.unwalked_inputs = 0
-                          AND NOT coalesce(f.fresh, false)))::int AS n
-      FROM unnest($1::uuid[], $2::bool[]) AS s(id, fresh)
-      JOIN derivation d0 ON d0.id = s.id) x
-WHERE d.id = x.id
-RETURNING d.id, x.was_complete, (d.walked AND d.unwalked_inputs = 0) AS complete
+WITH seed AS MATERIALIZED (
+    SELECT id, fresh FROM unnest($1::uuid[], $2::bool[]) AS s(id, fresh)),
+incomplete_input_counts AS (
+    SELECT e.derivation AS id, count(*)::int AS n
+    FROM seed s
+    JOIN derivation_dependency e ON e.derivation = s.id AND e.kind IN (0, 2)
+    JOIN derivation dep ON dep.id = e.dependency
+    LEFT JOIN seed f ON f.id = e.dependency
+    WHERE NOT (dep.walked AND dep.unwalked_inputs = 0 AND NOT coalesce(f.fresh, false))
+    GROUP BY e.derivation)
+UPDATE derivation d SET unwalked_inputs = coalesce(c.n, 0)
+FROM seed s
+JOIN derivation d0 ON d0.id = s.id
+LEFT JOIN incomplete_input_counts c ON c.id = s.id
+WHERE d.id = s.id
+RETURNING d.id, (d0.walked AND d0.unwalked_inputs = 0 AND NOT s.fresh) AS was_complete,
+          (d.walked AND d.unwalked_inputs = 0) AS complete
 "#,
         params = [DerivationIds(64), Bools(false, 64)],
         tier = Bulk;
@@ -329,7 +332,7 @@ mod tests {
         let log = raw_statements(db.into_transaction_log());
         let seed = log
             .iter()
-            .find(|s| s.sql.contains("SET unwalked_inputs = x.n"))
+            .find(|s| s.sql.contains("WITH seed AS MATERIALIZED"))
             .unwrap();
         assert!(
             format!("{:?}", seed.values).contains("Bool(Some(true))"),
