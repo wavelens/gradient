@@ -10,6 +10,7 @@ use gradient_db::lookup::by_ids;
 use gradient_db::store_path_content_variant_trust::{
     build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds,
     cache_can_sign_content_variant_sql_condition,
+    signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition,
 };
 use gradient_graph::Graph;
 use gradient_sources::CacheSigner;
@@ -29,42 +30,48 @@ use tracing::{debug, warn};
 
 const SIGN_SWEEP_BATCH: u64 = 1000;
 
-const MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR: u64 = 10_000;
+const MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR_STATEMENT: u64 = 10_000;
 
 const SIGN_SWEEP_MAXIMUM_WAIT_BETWEEN_RUNS: Duration = Duration::from_secs(300);
 
 const DEPENDENCY_OUTPUT_PUBLISH_ROUND_DEADLINE: Duration = Duration::from_secs(150);
 
-const SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS: Duration = Duration::from_secs(2);
+const ORPHAN_CLAIM_REPAIR_STEP_TIME_BUDGET_PER_SWEEP_RUN: Duration = Duration::from_secs(1);
 
-/// A wake can start a run. That run can begin the publish step at most once per SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS. An early wake can schedule one notification for the end of that interval. The server shutdown can track this as a task. Those wakes arrive late. They never get lost. A server shutdown can happen first. That's the exception. The task can end right away without a notification.
-pub(crate) struct SignatureSweepPublishStartAndPendingWake {
-    last_publish_step_started_at: Mutex<Option<tokio::time::Instant>>,
+const SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS: Duration =
+    Duration::from_secs(2);
+
+/// A wake can start a run. That run can begin the publish and signing steps at most once per SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS. An early wake can schedule one notification for the end of that interval. The server shutdown can track this as a task. Those wakes arrive late. They never get lost. A server shutdown can happen first. That's the exception. The task can end right away without a notification.
+pub(crate) struct SignSweepPublishAndSigningGapWithDelayedWake {
+    last_publish_and_signing_started_at: Mutex<Option<tokio::time::Instant>>,
     signature_sweep_delayed_wake_scheduled: Arc<AtomicBool>,
     server_shutdown: Shutdown,
 }
 
-impl SignatureSweepPublishStartAndPendingWake {
+impl SignSweepPublishAndSigningGapWithDelayedWake {
     pub(crate) fn new(server_shutdown: Shutdown) -> Self {
         Self {
-            last_publish_step_started_at: Mutex::new(None),
+            last_publish_and_signing_started_at: Mutex::new(None),
             signature_sweep_delayed_wake_scheduled: Arc::default(),
             server_shutdown,
         }
     }
 
-    fn try_start_publish_or_schedule_next_publish_wake(
+    fn try_start_publish_and_signing_or_schedule_next_wake(
         &self,
         woken: bool,
         wake: &Arc<Notify>,
     ) -> bool {
         let now = tokio::time::Instant::now();
-        let mut last_publish_step_started_at = self.last_publish_step_started_at.lock();
-        let next_publish_allowed_at = last_publish_step_started_at
-            .map(|started| started + SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS)
+        let mut last_publish_and_signing_started_at =
+            self.last_publish_and_signing_started_at.lock();
+        let next_publish_and_signing_allowed_at = last_publish_and_signing_started_at
+            .map(|started| {
+                started + SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS
+            })
             .filter(|allowed_at| woken && now < *allowed_at);
-        let Some(next_publish_allowed_at) = next_publish_allowed_at else {
-            *last_publish_step_started_at = Some(now);
+        let Some(next_publish_and_signing_allowed_at) = next_publish_and_signing_allowed_at else {
+            *last_publish_and_signing_started_at = Some(now);
             return true;
         };
         if !self
@@ -78,7 +85,7 @@ impl SignatureSweepPublishStartAndPendingWake {
                 tokio::select! {
                     biased;
                     _ = shutdown_token.cancelled() => {}
-                    _ = tokio::time::sleep_until(next_publish_allowed_at) => {
+                    _ = tokio::time::sleep_until(next_publish_and_signing_allowed_at) => {
                         scheduled.store(false, Ordering::Release);
                         wake.notify_one();
                     }
@@ -92,9 +99,10 @@ impl SignatureSweepPublishStartAndPendingWake {
 gradient_db::sql_fn! {
     /// A NAR that was committed without a resolvable owning job got no cache claim. The signing pass
     /// can only fill existing rows and cannot repair those paths, so they always return 404 from
-    /// the narinfo endpoint. Each run can check a limited range of cached_path rows in id order.
-    /// The next run can continue after that range. A path that no cache can claim cannot hide a
-    /// claimable path after that path.
+    /// the narinfo endpoint. One statement checks a limited range of cached_path rows in id order.
+    /// A sweep run repeats it for a short time budget and the next run continues the unfinished
+    /// scan after the last range. A full scan starts again one period after the previous full scan
+    /// started. A path that no cache can claim cannot hide a claimable path after that path.
     REPAIR_ORPHAN_CLAIMS = || format!(
         r#"
 WITH cached_path_rows_examined_this_repair_run AS MATERIALIZED (
@@ -137,7 +145,7 @@ SELECT CASE
     /// Use OFFSET 0 to keep the check for outputs that get no signature inside a subquery. Such subqueries run once per candidate row, so batch cost is proportional to batch size.
     PENDING_SIGNATURES_THE_CACHE_MAY_SIGN = || format!(
         "SELECT s.* FROM cached_path_signature s \
-         WHERE s.signature IS NULL AND {accepted} \
+         WHERE s.signature IS NULL AND {producer_or_signature_present} AND {accepted} \
            AND EXISTS (SELECT 1 FROM cache keyed_cache \
                        WHERE keyed_cache.id = s.cache AND keyed_cache.private_key <> '') \
            AND NOT EXISTS (SELECT 1 FROM cached_path pending_path \
@@ -146,6 +154,8 @@ SELECT CASE
                            OFFSET 0) \
          ORDER BY s.id \
          LIMIT $1",
+        producer_or_signature_present =
+            signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition("s"),
         accepted = cache_can_sign_content_variant_sql_condition("s.cached_path", "s.cache"),
         must_not_be_signed = sql_condition_for_output_that_must_not_be_signed("pending_output"),
     ),
@@ -176,6 +186,41 @@ async fn insert_missing_cached_path_signatures_after_id<C: ConnectionTrait>(
     Ok((next_continue_after.map(CachedPathId::new), inserted as u64))
 }
 
+pub(crate) struct OrphanClaimRepairScan {
+    cached_path_rows_per_statement: u64,
+    time_budget_per_sweep_run: Duration,
+    progress: Mutex<OrphanClaimRepairScanProgress>,
+}
+
+#[derive(Default)]
+struct OrphanClaimRepairScanProgress {
+    continue_after_cached_path_id: Option<CachedPathId>,
+    unfinished_scan_started_at: Option<Instant>,
+    next_step_not_before: Option<Instant>,
+}
+
+impl Default for OrphanClaimRepairScan {
+    fn default() -> Self {
+        Self::with_rows_per_statement_and_time_budget(
+            MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR_STATEMENT,
+            ORPHAN_CLAIM_REPAIR_STEP_TIME_BUDGET_PER_SWEEP_RUN,
+        )
+    }
+}
+
+impl OrphanClaimRepairScan {
+    fn with_rows_per_statement_and_time_budget(
+        cached_path_rows_per_statement: u64,
+        time_budget_per_sweep_run: Duration,
+    ) -> Self {
+        Self {
+            cached_path_rows_per_statement,
+            time_budget_per_sweep_run,
+            progress: Mutex::default(),
+        }
+    }
+}
+
 pub(crate) struct SignSweep {
     pub(crate) db: WorkerDb,
     pub(crate) graph: Arc<Graph>,
@@ -184,12 +229,14 @@ pub(crate) struct SignSweep {
     pub(crate) period: Duration,
     pub(crate) wake: Arc<Notify>,
     pub(crate) last_signing_pass_handled_parent_build_derivation_id: Mutex<Option<DerivationId>>,
-    pub(crate) last_orphan_claim_repair_examined_cached_path_id: Mutex<Option<CachedPathId>>,
+    pub(crate) orphan_claim_repair_scan: OrphanClaimRepairScan,
+    pub(crate) last_signing_batch_was_full: AtomicBool,
     pub(crate) last_signing_started_at: Mutex<Option<Instant>>,
     pub(crate) last_complete_sweep_finished_at: Mutex<Option<Instant>>,
     pub(crate) last_full_parent_builds_publish_round_start: Mutex<Option<Instant>>,
     pub(crate) dependency_output_publish_requests: gradient_db::DependencyOutputPublishRequests,
-    pub(crate) publish_start_and_scheduled_delayed_wake: SignatureSweepPublishStartAndPendingWake,
+    pub(crate) publish_and_signing_gap_with_delayed_wake:
+        SignSweepPublishAndSigningGapWithDelayedWake,
 }
 
 impl Pass for SignSweep {
@@ -206,25 +253,33 @@ impl Pass for SignSweep {
 
     async fn run(&self) -> Result<(), PassError> {
         // Supervisor runs finish with a sleep of one full period. Runs that start inside that period
-        // are wakes. Wake events always trigger a signature. Timer runs sign only at the end of the
-        // signing interval.
+        // are wakes. A wake signs once the shared publish and signing gap allows it and the gap
+        // schedules a later wake otherwise. Runs after a full signing batch, or after the orphan
+        // claim repair added rows, sign right away. Timer runs sign only at the end of the signing
+        // interval.
         let woken = self
             .last_complete_sweep_finished_at
             .lock()
             .is_some_and(|finished| finished.elapsed() < self.period());
-        let signing_due = woken
-            || self
-                .last_signing_started_at
-                .lock()
-                .is_none_or(|started| started.elapsed() >= self.period);
-        let publish = if self
-            .publish_start_and_scheduled_delayed_wake
-            .try_start_publish_or_schedule_next_publish_wake(woken, &self.wake)
-        {
+        let publish_and_signing_started = self
+            .publish_and_signing_gap_with_delayed_wake
+            .try_start_publish_and_signing_or_schedule_next_wake(woken, &self.wake);
+        let publish = if publish_and_signing_started {
             self.publish_pending_requests().await
         } else {
             Ok(())
         };
+        let previous_signing_batch_was_full = self
+            .last_signing_batch_was_full
+            .swap(false, Ordering::AcqRel);
+        let orphan_claims_added = self.repair_orphan_claims_if_due().await;
+        let signing_due = (woken && publish_and_signing_started)
+            || previous_signing_batch_was_full
+            || orphan_claims_added
+            || self
+                .last_signing_started_at
+                .lock()
+                .is_none_or(|started| started.elapsed() >= self.period);
         let sign = if signing_due {
             *self.last_signing_started_at.lock() = Some(Instant::now());
             self.sign().await
@@ -304,23 +359,67 @@ impl SignSweep {
         round.failure.map_or(Ok(()), Err)
     }
 
-    async fn repair_orphan_claims(&self) -> anyhow::Result<()> {
-        let continue_after = *self.last_orphan_claim_repair_examined_cached_path_id.lock();
-        let (next_continue_after, inserted) = insert_missing_cached_path_signatures_after_id(
-            &self.db,
-            continue_after,
-            MAX_CACHED_PATH_ROWS_SCANNED_PER_ORPHAN_CLAIM_REPAIR,
-            SIGN_SWEEP_BATCH,
-        )
-        .await?;
-        *self.last_orphan_claim_repair_examined_cached_path_id.lock() = next_continue_after;
-        if inserted > 0 {
+    async fn repair_orphan_claims_if_due(&self) -> bool {
+        let scan = &self.orphan_claim_repair_scan;
+        let step_started_at = Instant::now();
+        let (mut continue_after, scan_started_at) = {
+            let mut progress = scan.progress.lock();
+            if progress
+                .next_step_not_before
+                .is_some_and(|not_before| step_started_at < not_before)
+            {
+                return false;
+            }
+            (
+                progress.continue_after_cached_path_id,
+                *progress
+                    .unfinished_scan_started_at
+                    .get_or_insert(step_started_at),
+            )
+        };
+        let step_deadline = step_started_at + scan.time_budget_per_sweep_run;
+        let mut inserted_total = 0;
+        let failure = loop {
+            match insert_missing_cached_path_signatures_after_id(
+                &self.db,
+                continue_after,
+                scan.cached_path_rows_per_statement,
+                SIGN_SWEEP_BATCH,
+            )
+            .await
+            {
+                Err(error) => break Some(error),
+                Ok((next_continue_after, inserted)) => {
+                    continue_after = next_continue_after;
+                    inserted_total += inserted;
+                    if continue_after.is_none() || Instant::now() >= step_deadline {
+                        break None;
+                    }
+                }
+            }
+        };
+        {
+            let mut progress = scan.progress.lock();
+            progress.continue_after_cached_path_id = continue_after;
+            progress.next_step_not_before = if failure.is_some() {
+                Some(Instant::now() + self.period())
+            } else if continue_after.is_none() {
+                progress.unfinished_scan_started_at = None;
+                Some(scan_started_at + self.period())
+            } else {
+                None
+            };
+        }
+        if inserted_total > 0 {
             tracing::info!(
-                count = inserted,
+                count = inserted_total,
                 "sign sweep: re-created cache claims for paths that had none"
             );
         }
-        Ok(())
+        if let Some(error) = failure {
+            warn!(error = %error, "sign sweep: orphan claim repair failed");
+        }
+        inserted_total > 0
     }
 
     async fn sign(&self) -> anyhow::Result<()> {
@@ -328,10 +427,6 @@ impl SignSweep {
     }
 
     async fn sign_pending_signature_batch(&self, batch_size: u64) -> anyhow::Result<()> {
-        if let Err(e) = self.repair_orphan_claims().await {
-            warn!(error = %e, "sign sweep: orphan claim repair failed");
-        }
-
         let pending = ECachedPathSignature::find()
             .from_raw_sql(
                 PENDING_SIGNATURES_THE_CACHE_MAY_SIGN
@@ -358,6 +453,8 @@ impl SignSweep {
         if stored > 0 {
             tracing::info!(count = stored, "sign sweep: signatures filled");
             if batch_was_full {
+                self.last_signing_batch_was_full
+                    .store(true, Ordering::Release);
                 self.wake.notify_one();
             }
         }
@@ -858,7 +955,8 @@ mod sign_sweep_pending_signature_query_tests {
             period,
             wake: Arc::new(tokio::sync::Notify::new()),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
-            last_orphan_claim_repair_examined_cached_path_id: Default::default(),
+            orphan_claim_repair_scan: Default::default(),
+            last_signing_batch_was_full: Default::default(),
             last_signing_started_at: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
@@ -867,8 +965,8 @@ mod sign_sweep_pending_signature_query_tests {
                 .db
                 .dependency_output_publish_requests
                 .clone(),
-            publish_start_and_scheduled_delayed_wake:
-                super::SignatureSweepPublishStartAndPendingWake::new(state.shutdown.clone()),
+            publish_and_signing_gap_with_delayed_wake:
+                super::SignSweepPublishAndSigningGapWithDelayedWake::new(state.shutdown.clone()),
         }
     }
 
@@ -1066,10 +1164,8 @@ mod sign_sweep_pending_signature_query_tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn pending_signature_query_without_offset_returns_same_rows_in_same_order_as_with_offset()
-    {
-        let previous_text = PREVIOUS_PENDING_SIGNATURE_SQL_TEMPLATE_WITHOUT_OFFSET
+    fn previous_pending_signature_sql_text() -> String {
+        PREVIOUS_PENDING_SIGNATURE_SQL_TEMPLATE_WITHOUT_OFFSET
             .replace(
                 "{accepted}",
                 &super::cache_can_sign_content_variant_sql_condition("s.cached_path", "s.cache"),
@@ -1077,7 +1173,475 @@ mod sign_sweep_pending_signature_query_tests {
             .replace(
                 "{must_not_be_signed}",
                 &super::sql_condition_for_output_that_must_not_be_signed("pending_output"),
-            );
+            )
+    }
+
+    async fn current_and_previous_pending_signature_ids(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> (Vec<CachedPathSignatureId>, Vec<CachedPathSignatureId>) {
+        (
+            run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
+                db,
+                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.text().into_owned(),
+                1000,
+            )
+            .await,
+            run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
+                db,
+                previous_pending_signature_sql_text(),
+                1000,
+            )
+            .await,
+        )
+    }
+
+    async fn pending_signature_ids_of_store_path(
+        db: &gradient_fixtures::database::TestDatabase,
+        hash: &str,
+    ) -> Vec<CachedPathSignatureId> {
+        db.signatures(hash).await.iter().map(|row| row.id).collect()
+    }
+
+    #[tokio::test]
+    async fn pending_signature_query_with_producer_or_signature_precondition_returns_same_rows_as_previous_query_while_rows_become_signable()
+     {
+        let (db, _sweep, _guards) =
+            database_with_forbidden_unkeyed_and_signable_pending_signatures(2).await;
+        db.execute("UPDATE cached_path_signature SET previous_signing_key_signature = NULL")
+            .await;
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (Vec::new(), Vec::new()),
+            "Rows without a signature, an uploader or a signature in another cache are pending for neither query."
+        );
+
+        db.execute(&format!(
+            "INSERT INTO store_path_content_producer (id, cached_path, kind, cache, upload_channel, created_at) \
+             SELECT uuidv7(), s.cached_path, {uploaded_by_user_or_api_key}, s.cache, {rest_http_api_upload}, now() \
+             FROM cached_path_signature s JOIN cached_path cp ON cp.id = s.cached_path \
+             WHERE cp.hash = '{hash}'",
+            uploaded_by_user_or_api_key =
+                gradient_entity::store_path_content_producer::StoredContentVariantProducerKind::UploadedByUserOrApiKey as i32,
+            rest_http_api_upload =
+                gradient_entity::store_path_content_producer::CacheUploadChannel::RestHttpApiUpload as i32,
+            hash = SIGNABLE_STORE_PATH_HASHES[0],
+        ))
+        .await;
+        let uploaded =
+            pending_signature_ids_of_store_path(&db, SIGNABLE_STORE_PATH_HASHES[0]).await;
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (uploaded.clone(), uploaded.clone()),
+            "A row that was rejected becomes pending for both queries once an upload into its cache is recorded."
+        );
+
+        db.execute(&format!(
+            "UPDATE cached_path_signature SET previous_signing_key_signature = decode('01', 'hex') \
+             WHERE cached_path IN (SELECT id FROM cached_path WHERE hash = '{}')",
+            SIGNABLE_STORE_PATH_HASHES[1]
+        ))
+        .await;
+        let mut both = uploaded;
+        both.extend(pending_signature_ids_of_store_path(&db, SIGNABLE_STORE_PATH_HASHES[1]).await);
+        both.sort();
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (both.clone(), both),
+            "A row with a signature of the previous key is pending for both queries again."
+        );
+        db.finish().await;
+    }
+
+    const WORKER_BUILT_STORE_PATH_HASH: &str = "13131313131313131313131313131313";
+    const MEMBER_UPLOADED_STORE_PATH_HASH: &str = "14141414141414141414141414141414";
+    const BACKFILLED_STORE_PATH_HASH: &str = "15151515151515151515151515151515";
+
+    #[tokio::test]
+    async fn pending_signature_query_returns_same_rows_as_previous_query_for_worker_member_upload_and_backfill_signed_in_other_cache()
+     {
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+        use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
+        use sea_orm::ActiveEnum;
+
+        let signing_cache = CacheId::now_v7();
+        let cache_the_project_reads = CacheId::now_v7();
+        let cache_the_project_does_not_read = CacheId::now_v7();
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(WORKER_BUILT_STORE_PATH_HASH, "worker-built")
+            .cached_path(MEMBER_UPLOADED_STORE_PATH_HASH, "member-uploaded")
+            .cached_path(BACKFILLED_STORE_PATH_HASH, "backfilled")
+            .into_cache(signing_cache)
+            .keyed("key")
+            .into_cache(cache_the_project_reads)
+            .evaluation(EvaluationId::now_v7())
+            .into_cache(cache_the_project_does_not_read)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE project_cache SET mode = {read_write}, sign_outputs = true; \
+             UPDATE store_path_content_producer \
+                 SET kind = {member_upload}, worker_registration = NULL, team_worker = NULL, \
+                     uploading_member_project_id = (SELECT project FROM project_cache WHERE cache = '{signing_cache}') \
+                 WHERE cached_path = (SELECT id FROM cached_path WHERE hash = '{MEMBER_UPLOADED_STORE_PATH_HASH}'); \
+             UPDATE store_path_content_producer \
+                 SET kind = {backfill}, worker_registration = NULL, team_worker = NULL \
+                 WHERE cached_path = (SELECT id FROM cached_path WHERE hash = '{BACKFILLED_STORE_PATH_HASH}'); \
+             INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+                 SELECT uuidv7(), id, '{signing_cache}', 0, now() FROM cached_path \
+                 WHERE hash IN ('{WORKER_BUILT_STORE_PATH_HASH}', '{MEMBER_UPLOADED_STORE_PATH_HASH}', '{BACKFILLED_STORE_PATH_HASH}');",
+            read_write = CacheSubscriptionMode::ReadWrite.to_value(),
+            member_upload = StoredContentVariantProducerKind::UploadedByProjectMember.to_value(),
+            backfill = StoredContentVariantProducerKind::SignedCacheBackfill.to_value(),
+        ))
+        .await;
+        let signing_cache_row_ids = async |hashes: &[&str]| {
+            let mut ids = Vec::new();
+            for hash in hashes {
+                ids.extend(
+                    db.signatures(hash)
+                        .await
+                        .iter()
+                        .filter(|row| row.cache == signing_cache)
+                        .map(|row| row.id),
+                );
+            }
+            ids.sort();
+            ids
+        };
+        let sign_backfilled_path_in_cache = |cache: CacheId| {
+            format!(
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
+                 SELECT uuidv7(), id, '{cache}', decode('01', 'hex'), 0, now() FROM cached_path \
+                 WHERE hash = '{BACKFILLED_STORE_PATH_HASH}'"
+            )
+        };
+
+        let worker_and_member = signing_cache_row_ids(&[
+            WORKER_BUILT_STORE_PATH_HASH,
+            MEMBER_UPLOADED_STORE_PATH_HASH,
+        ])
+        .await;
+        assert_eq!(worker_and_member.len(), 2);
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (worker_and_member.clone(), worker_and_member.clone()),
+            "Rows of a trusted worker build or a member upload are pending for both queries. A backfilled row without any signature is pending for neither."
+        );
+
+        db.execute(&sign_backfilled_path_in_cache(
+            cache_the_project_does_not_read,
+        ))
+        .await;
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (worker_and_member.clone(), worker_and_member),
+            "A backfilled row signed only in a cache the project does not read stays rejected by both queries."
+        );
+
+        db.execute(&sign_backfilled_path_in_cache(cache_the_project_reads))
+            .await;
+        let all_three = signing_cache_row_ids(&[
+            WORKER_BUILT_STORE_PATH_HASH,
+            MEMBER_UPLOADED_STORE_PATH_HASH,
+            BACKFILLED_STORE_PATH_HASH,
+        ])
+        .await;
+        assert_eq!(
+            current_and_previous_pending_signature_ids(&db).await,
+            (all_three.clone(), all_three),
+            "A backfilled row signed in another cache the project reads is pending for both queries."
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn woken_run_inside_publish_and_signing_gap_skips_signing_but_run_after_full_batch_signs_without_waiting()
+     {
+        use gradient_util::supervision::Pass;
+
+        let (db, sweep, _guards) =
+            database_with_forbidden_unkeyed_and_signable_pending_signatures(2).await;
+        sweep.run().await.expect("the first sign sweep runs");
+        let signed_rows = async || {
+            let mut signed = 0;
+            for hash in SIGNABLE_STORE_PATH_HASHES {
+                signed += db
+                    .signatures(hash)
+                    .await
+                    .iter()
+                    .filter(|row| row.signature.is_some())
+                    .count();
+            }
+            signed
+        };
+        assert_eq!(signed_rows().await, 2);
+
+        db.execute("UPDATE cached_path_signature SET signature = NULL")
+            .await;
+        let close_publish_and_signing_gap = || {
+            *sweep
+                .publish_and_signing_gap_with_delayed_wake
+                .last_publish_and_signing_started_at
+                .lock() = Some(tokio::time::Instant::now());
+        };
+        close_publish_and_signing_gap();
+        sweep.run().await.expect("the woken sign sweep runs");
+        assert_eq!(
+            signed_rows().await,
+            0,
+            "A woken run inside the gap leaves signing to the wake scheduled for the end of the gap."
+        );
+
+        sweep
+            .sign_pending_signature_batch(1)
+            .await
+            .expect("the full batch is signed");
+        close_publish_and_signing_gap();
+        sweep.run().await.expect("the continuation sign sweep runs");
+        assert_eq!(
+            signed_rows().await,
+            2,
+            "A run after a full batch signs the remaining rows inside the gap."
+        );
+        db.finish().await;
+    }
+
+    async fn database_with_two_orphan_cached_paths_and_sign_sweep_with_longest_period(
+        orphan_claim_repair_scan: super::OrphanClaimRepairScan,
+    ) -> (
+        gradient_fixtures::database::TestDatabase,
+        super::SignSweep,
+        Vec<CachedPathId>,
+        impl Sized,
+    ) {
+        use gradient_entity::evaluation::EvaluationStatus;
+        use gradient_storage::NarStore;
+
+        let second_derivation = format!("{}-b.drv", "b".repeat(32));
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv")
+            .walked()
+            .probed()
+            .entry_point("a")
+            .job()
+            .output("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")
+            .cached_output("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv")
+            .derivation(&second_derivation)
+            .walked()
+            .probed()
+            .job()
+            .output("b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0")
+            .cached_output(&second_derivation)
+            .into_cache(CacheId::now_v7())
+            .into_database()
+            .await;
+        db.execute("DELETE FROM cached_path_signature").await;
+        let mut cached_path_ids_in_scan_order: Vec<_> = ECachedPath::find()
+            .all(&db.connection())
+            .await
+            .expect("cached paths read")
+            .into_iter()
+            .map(|path| path.id)
+            .collect();
+        cached_path_ids_in_scan_order.sort();
+        let nar_dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::test_support::build_test_server_state_with_running_graph_writer(
+            NarStore::local(nar_dir.path()).expect("store"),
+            db.connection(),
+            |_| {},
+        )
+        .await;
+        let mut sweep = build_sign_sweep_from_test_server_state(
+            &state,
+            super::SIGN_SWEEP_MAXIMUM_WAIT_BETWEEN_RUNS,
+        );
+        sweep.orphan_claim_repair_scan = orphan_claim_repair_scan;
+        (db, sweep, cached_path_ids_in_scan_order, (nar_dir, state))
+    }
+
+    async fn claimed_cached_path_ids(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> Vec<CachedPathId> {
+        let mut claimed: Vec<_> = ECachedPathSignature::find()
+            .all(&db.connection())
+            .await
+            .expect("claims read")
+            .into_iter()
+            .map(|claim| claim.cached_path)
+            .collect();
+        claimed.sort();
+        claimed
+    }
+
+    fn make_next_orphan_claim_repair_step_due(sweep: &super::SignSweep) {
+        sweep
+            .orphan_claim_repair_scan
+            .progress
+            .lock()
+            .next_step_not_before = Some(std::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn orphan_claim_repair_runs_once_per_period_even_when_every_run_is_woken() {
+        use gradient_util::supervision::Pass;
+
+        let (db, sweep, cached_path_ids, _guards) =
+            database_with_two_orphan_cached_paths_and_sign_sweep_with_longest_period(
+                super::OrphanClaimRepairScan::default(),
+            )
+            .await;
+
+        sweep.run().await.expect("the first sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids,
+            "The first run repairs the orphan claims."
+        );
+
+        db.execute("DELETE FROM cached_path_signature").await;
+        sweep.run().await.expect("the woken sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            Vec::new(),
+            "A woken run inside the repair period leaves the orphans for the next repair."
+        );
+
+        make_next_orphan_claim_repair_step_due(&sweep);
+        sweep.run().await.expect("the woken sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids,
+            "A woken run after one repair period repairs the orphan claims again."
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_orphan_claim_repair_scan_continues_on_next_run_and_next_scan_waits_for_the_period()
+     {
+        use gradient_util::supervision::Pass;
+
+        let (db, sweep, cached_path_ids, _guards) =
+            database_with_two_orphan_cached_paths_and_sign_sweep_with_longest_period(
+                super::OrphanClaimRepairScan::with_rows_per_statement_and_time_budget(
+                    1,
+                    std::time::Duration::ZERO,
+                ),
+            )
+            .await;
+
+        sweep.run().await.expect("the first sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids[..1],
+            "A run with no time left after one statement claims only the first path."
+        );
+
+        sweep.run().await.expect("the woken sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids,
+            "The next run continues the unfinished scan inside the repair period."
+        );
+
+        sweep.run().await.expect("the woken sign sweep runs");
+        let scan_restart_waits_for_period = {
+            let progress = sweep.orphan_claim_repair_scan.progress.lock();
+            progress.unfinished_scan_started_at.is_none()
+                && progress
+                    .next_step_not_before
+                    .is_some_and(|not_before| not_before > std::time::Instant::now())
+        };
+        assert!(
+            scan_restart_waits_for_period,
+            "A run that reaches the end of cached_path finishes the scan and waits for the period."
+        );
+
+        db.execute("DELETE FROM cached_path_signature").await;
+        sweep.run().await.expect("the woken sign sweep runs");
+        assert_eq!(
+            claimed_cached_path_ids(&db).await,
+            Vec::new(),
+            "A finished scan does not start again inside the repair period."
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn orphan_claim_repair_forces_signing_when_it_inserted_rows_even_if_a_later_statement_fails()
+     {
+        use gradient_util::supervision::Pass;
+
+        let (db, sweep, cached_path_ids, _guards) =
+            database_with_two_orphan_cached_paths_and_sign_sweep_with_longest_period(
+                super::OrphanClaimRepairScan::with_rows_per_statement_and_time_budget(
+                    1,
+                    std::time::Duration::from_secs(3600),
+                ),
+            )
+            .await;
+        db.execute(&format!(
+            "CREATE FUNCTION reject_cache_claim_for_test() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'cache claim rejected by test'; END $$; \
+             CREATE TRIGGER reject_cache_claim_of_second_path BEFORE INSERT ON cached_path_signature \
+             FOR EACH ROW WHEN (NEW.cached_path = '{}') EXECUTE FUNCTION reject_cache_claim_for_test();",
+            cached_path_ids[1]
+        ))
+        .await;
+        let run_without_wake_or_due_timer_signing = async || {
+            let signing_started_before_run = std::time::Instant::now();
+            *sweep.last_complete_sweep_finished_at.lock() = None;
+            *sweep.last_signing_started_at.lock() = Some(signing_started_before_run);
+            sweep.run().await.expect("the sign sweep runs");
+            *sweep.last_signing_started_at.lock() != Some(signing_started_before_run)
+        };
+
+        let signing_started = run_without_wake_or_due_timer_signing().await;
+        let continue_after = sweep
+            .orphan_claim_repair_scan
+            .progress
+            .lock()
+            .continue_after_cached_path_id;
+        assert_eq!(
+            (
+                claimed_cached_path_ids(&db).await,
+                signing_started,
+                continue_after
+            ),
+            (
+                cached_path_ids[..1].to_vec(),
+                true,
+                Some(cached_path_ids[0])
+            ),
+            "A repair that inserted a row before a failing statement still starts signing and keeps its position."
+        );
+
+        db.execute("DROP TRIGGER reject_cache_claim_of_second_path ON cached_path_signature")
+            .await;
+        let signing_started = run_without_wake_or_due_timer_signing().await;
+        assert_eq!(
+            (claimed_cached_path_ids(&db).await, signing_started),
+            (cached_path_ids[..1].to_vec(), false),
+            "After a failed repair the next run waits one period and does not start signing."
+        );
+
+        make_next_orphan_claim_repair_step_due(&sweep);
+        let signing_started = run_without_wake_or_due_timer_signing().await;
+        assert_eq!(
+            (claimed_cached_path_ids(&db).await, signing_started),
+            (cached_path_ids.clone(), true),
+            "The repair after the wait continues after the last claimed path and starts signing."
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pending_signature_query_without_offset_returns_same_rows_in_same_order_as_with_offset()
+    {
+        let previous_text = previous_pending_signature_sql_text();
         let states = [
             (
                 "Private output and cache without key, no signable row",
@@ -1690,9 +2254,10 @@ mod orphan_claim_tests {
 }
 
 #[cfg(test)]
-mod sign_sweep_publish_step_gap_tests {
+mod sign_sweep_publish_and_signing_gap_tests {
     use super::{
-        SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS, SignatureSweepPublishStartAndPendingWake,
+        SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS,
+        SignSweepPublishAndSigningGapWithDelayedWake,
     };
     use gradient_util::shutdown::Shutdown;
     use std::sync::Arc;
@@ -1701,48 +2266,48 @@ mod sign_sweep_publish_step_gap_tests {
     use tokio::time::Instant;
 
     #[tokio::test(start_paused = true)]
-    async fn second_wake_within_two_second_publish_gap_adds_exactly_one_publish_step() {
-        let gate = SignatureSweepPublishStartAndPendingWake::new(Shutdown::new());
+    async fn second_wake_within_two_second_publish_and_signing_gap_adds_exactly_one_start() {
+        let gate = SignSweepPublishAndSigningGapWithDelayedWake::new(Shutdown::new());
         let wake = Arc::new(Notify::new());
-        let first_publish_started_at = Instant::now();
-        let mut publish_step_starts = vec![first_publish_started_at];
-        assert!(gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
+        let first_publish_and_signing_started_at = Instant::now();
+        let mut publish_and_signing_starts = vec![first_publish_and_signing_started_at];
+        assert!(gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
         tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(!gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
-        assert!(!gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
+        assert!(!gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
+        assert!(!gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
 
         while tokio::time::timeout(Duration::from_secs(30), wake.notified())
             .await
             .is_ok()
         {
-            if gate.try_start_publish_or_schedule_next_publish_wake(true, &wake) {
-                publish_step_starts.push(Instant::now());
+            if gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake) {
+                publish_and_signing_starts.push(Instant::now());
             }
         }
 
         assert_eq!(
             (
-                publish_step_starts.len(),
-                publish_step_starts.last().is_some_and(|started| {
-                    *started - first_publish_started_at
-                        >= SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS
+                publish_and_signing_starts.len(),
+                publish_and_signing_starts.last().is_some_and(|started| {
+                    *started - first_publish_and_signing_started_at
+                        >= SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS
                 })
             ),
             (2, true),
-            "Two wake events within 2 seconds cause two publish steps. The first and second publish steps start right away and after 2 seconds pass."
+            "Two wake events within 2 seconds cause two publish and signing starts. The first and second start right away and after 2 seconds pass."
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shutdown_with_tiny_drain_budget_cancels_delayed_wake_armed_by_two_wakes_inside_publish_gap_and_no_publish_step_starts_after_gap()
+    async fn shutdown_with_tiny_drain_budget_cancels_delayed_wake_armed_by_two_wakes_inside_publish_and_signing_gap_and_nothing_starts_after_gap()
      {
         let server_shutdown = Shutdown::new();
-        let gate = SignatureSweepPublishStartAndPendingWake::new(server_shutdown.clone());
+        let gate = SignSweepPublishAndSigningGapWithDelayedWake::new(server_shutdown.clone());
         let wake = Arc::new(Notify::new());
-        assert!(gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
+        assert!(gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
         tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(!gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
-        assert!(!gate.try_start_publish_or_schedule_next_publish_wake(true, &wake));
+        assert!(!gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
+        assert!(!gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake));
 
         let drain_started_at = Instant::now();
         let drained = server_shutdown
@@ -1750,14 +2315,15 @@ mod sign_sweep_publish_step_gap_tests {
             .await;
         let cancel_and_drain_elapsed_on_paused_clock = drain_started_at.elapsed();
 
-        tokio::time::advance(SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS * 2).await;
-        let mut publish_steps_started_after_shutdown = 0;
+        tokio::time::advance(SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS * 2)
+            .await;
+        let mut publish_and_signing_starts_after_shutdown = 0;
         while tokio::time::timeout(Duration::from_secs(30), wake.notified())
             .await
             .is_ok()
         {
-            if gate.try_start_publish_or_schedule_next_publish_wake(true, &wake) {
-                publish_steps_started_after_shutdown += 1;
+            if gate.try_start_publish_and_signing_or_schedule_next_wake(true, &wake) {
+                publish_and_signing_starts_after_shutdown += 1;
             }
         }
 
@@ -1765,11 +2331,11 @@ mod sign_sweep_publish_step_gap_tests {
             (
                 drained,
                 cancel_and_drain_elapsed_on_paused_clock
-                    < SIGN_SWEEP_PUBLISH_MINIMUM_TIME_BETWEEN_STARTS,
-                publish_steps_started_after_shutdown
+                    < SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS,
+                publish_and_signing_starts_after_shutdown
             ),
             (true, true, 0),
-            "Server shutdowns drain immediately with a delayed wake scheduled, before the end of the 2 second gap. No publish step can start after shutdown."
+            "Server shutdowns drain immediately with a delayed wake scheduled, before the end of the 2 second gap. No publish and signing can start after shutdown."
         );
     }
 }
