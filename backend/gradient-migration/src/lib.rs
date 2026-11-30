@@ -14,6 +14,7 @@ pub use sea_orm_migration::prelude::*;
 mod m20270113_000000_baseline;
 mod m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently;
 mod m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently;
+mod m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metrics;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -54,6 +55,9 @@ pub fn index_sql(name: &str) -> String {
     indexes::create_index_sql(name, definition)
 }
 
+pub const FILL_PROJECT_AND_WORKER_CREDENTIAL_OF_OLD_DERIVATION_METRICS_SQL: &str =
+    m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metrics::FILL_SQL;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -66,6 +70,9 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(
                 m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently::Migration,
+            ),
+            Box::new(
+                m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metrics::Migration,
             ),
         ]
     }
