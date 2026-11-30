@@ -8,25 +8,15 @@ use super::*;
 use gradient_entity::{git_host_connection, user};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::user_id;
-use gradient_migration::{Migrator, MigratorTrait};
 use sea_orm::DatabaseConnection;
 
-async fn create_test_database_with_gitea_connection_without_base_url_by_reverting_before_base_url_check_and_running_migrations_up()
+async fn create_test_database_with_user_and_gitea_connection_without_base_url()
 -> (TestDatabase, DatabaseConnection, MGitHostConnection) {
     let database = TestDatabase::create().await;
     let db = database.connection();
     crate::rows::insert::<user::Entity, _>(&db, gradient_fixtures::rows::user())
         .await
         .expect("user");
-    let migrations = Migrator::migrations();
-    let position = migrations
-        .iter()
-        .position(|m| m.name().starts_with("m20261228_000000_"))
-        .expect("migrator list includes the migration for the base_url check");
-    let steps = u32::try_from(migrations.len() - position).expect("the count fits in u32");
-    Migrator::down(&db, Some(steps))
-        .await
-        .expect("migration for the base_url check did not revert");
     let id = GitHostConnectionId::now_v7();
     let connection = crate::rows::insert::<git_host_connection::Entity, _>(
         &db,
@@ -45,9 +35,6 @@ async fn create_test_database_with_gitea_connection_without_base_url_by_revertin
     )
     .await
     .expect("connection");
-    Migrator::up(&db, None)
-        .await
-        .expect("running database migrations");
     (database, db, connection)
 }
 
@@ -61,7 +48,7 @@ async fn stored(db: &DatabaseConnection, id: GitHostConnectionId) -> Option<MGit
 #[tokio::test]
 async fn count_refused_signature_upgrades_gitea_connection_without_base_url() {
     let (database, db, connection) =
-        create_test_database_with_gitea_connection_without_base_url_by_reverting_before_base_url_check_and_running_migrations_up().await;
+        create_test_database_with_user_and_gitea_connection_without_base_url().await;
 
     count_refused_signature(&db, connection.id)
         .await
@@ -77,7 +64,7 @@ async fn count_refused_signature_upgrades_gitea_connection_without_base_url() {
 async fn upgraded_database_gitea_connection_without_base_url_can_be_turned_off_by_writing_all_columns()
  {
     let (database, db, connection) =
-        create_test_database_with_gitea_connection_without_base_url_by_reverting_before_base_url_check_and_running_migrations_up().await;
+        create_test_database_with_user_and_gitea_connection_without_base_url().await;
 
     write_all_columns_of_git_host_connection(
         &db,
@@ -100,7 +87,7 @@ async fn upgraded_database_gitea_connection_without_base_url_can_be_turned_off_b
 #[tokio::test]
 async fn test_delete_gitea_connection_without_base_url_on_upgraded_database() {
     let (database, db, connection) =
-        create_test_database_with_gitea_connection_without_base_url_by_reverting_before_base_url_check_and_running_migrations_up().await;
+        create_test_database_with_user_and_gitea_connection_without_base_url().await;
 
     crate::rows::delete::<EGitHostConnection, _>(&db, connection.clone())
         .await
@@ -114,7 +101,7 @@ async fn test_delete_gitea_connection_without_base_url_on_upgraded_database() {
 async fn test_gitea_connection_without_base_url_on_upgraded_database_can_be_repaired_by_setting_base_url()
  {
     let (database, db, connection) =
-        create_test_database_with_gitea_connection_without_base_url_by_reverting_before_base_url_check_and_running_migrations_up().await;
+        create_test_database_with_user_and_gitea_connection_without_base_url().await;
 
     write_all_columns_of_git_host_connection(
         &db,

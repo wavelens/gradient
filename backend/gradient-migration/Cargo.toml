@@ -20,7 +20,4 @@ workspace = true
 [dependencies]
 async-trait       = { workspace = true }
 sea-orm-migration = { workspace = true }
-sha2              = { workspace = true }
 tokio             = { workspace = true, features = ["macros"] }
-uuid              = { workspace = true }
-url               = { workspace = true }

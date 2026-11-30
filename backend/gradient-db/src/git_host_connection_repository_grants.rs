@@ -450,9 +450,6 @@ pub async fn make_state_file_repository_grants_match_state_file<C: ConnectionTra
 }
 
 #[cfg(test)]
-mod repository_grant_upgrade_migration_tests;
-
-#[cfg(test)]
 mod repository_grant_postgres_tests {
     use super::*;
     use gradient_entity::{git_host_connection, project, task, team, user};

@@ -11,43 +11,6 @@ Upcoming releases with the features of each.
 
 <div class="timeline-item now" markdown>
 
-## v2.1.0
-
-Exec jobs outside the Nix sandbox and faster evaluation of large flakes.
-
-<div class="grid cards" markdown>
-
--   :material-play-network: **Exec Jobs**
-
-    Programs in a VM on a worker, outside the Nix build sandbox.
-
-    - Integration tests that need network access
-    - Test driver for NixOS
-    - Deployments with credentials
-    - VM clusters across multiple workers
-
--   :material-graph: **Multi-Node Evaluations**
-
-    Evaluations spread across many workers. Large flakes such as nixpkgs or a fleet of NixOS hosts finish in a fraction of the time.
-
--   :material-clipboard-list: **SBOM Support**
-
-    A CycloneDX software bill of materials for every build. License audits and vulnerability scanners get the full runtime closure.
-
--   :material-graph-outline: **Dynamic Derivations and Recursive Nix**
-
-    Builds generate derivations at build time. Dynamic derivations and nested Nix invocations inside a build both count. Gradient can build and cache each generated derivation like any other.
-
-</div>
-
-!!! warning "Upgrade"
-
-    Servers reject workers below protocol 67. Workers reject servers below protocol 67. Upgrade both in one maintenance window.
-
-</div>
-
-<div class="timeline-item next" markdown>
-
 ## v2.2.0
 
 Plugins extend Gradient.
@@ -66,7 +29,7 @@ Plugins extend Gradient.
 
 </div>
 
-<div class="timeline-item later" markdown>
+<div class="timeline-item next" markdown>
 
 ## v3.0.0
 

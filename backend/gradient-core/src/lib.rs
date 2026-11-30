@@ -11,7 +11,6 @@ pub mod login_provider;
 pub mod state_root;
 pub mod upstream;
 pub mod upstream_source;
-pub mod upstream_url_credentials;
 
 pub use cache_creation_limit::{CacheCreationLimit, NoCacheCreationLimit};
 pub use extensions::ServerExtensions;
@@ -54,10 +53,6 @@ pub enum InitError {
     Database(#[source] anyhow::Error),
     #[error("web database pool failed: {0}")]
     WebDatabase(#[source] anyhow::Error),
-    #[error(
-        "failed to migrate the username and password from the upstream cache URL to encrypted credentials: {0}"
-    )]
-    UpstreamCacheUrlCredentialMoveFailed(#[source] anyhow::Error),
     #[error("cache database pool failed: {0}")]
     CacheDatabase(#[source] anyhow::Error),
     #[error("failed to load state configuration: {0}")]
@@ -247,12 +242,6 @@ pub async fn init_state(
     } = load_and_check_secret_files_and_external_endpoints_before_database(&cli).await?;
 
     let db = connect_db(&cli).await.map_err(InitError::Database)?;
-    upstream_url_credentials::move_userinfo_of_stored_upstream_urls_into_encrypted_credentials(
-        &db,
-        &cli.secrets.crypt_file,
-    )
-    .await
-    .map_err(InitError::UpstreamCacheUrlCredentialMoveFailed)?;
     let web_db = connect_web_db(&cli).await.map_err(InitError::WebDatabase)?;
     let cache_db = connect_cache_db(&cli)
         .await

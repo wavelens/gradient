@@ -69,9 +69,7 @@ mod tests {
      {
         let db = TestDatabase::create().await;
         let connection = db.connection();
-        Migrator::down(&connection, Some(1))
-            .await
-            .expect("revert the latest migration");
+        db.execute("DELETE FROM seaql_migrations").await;
 
         let (first, second) = tokio::join!(
             bring_database_schema_up_to_date(&connection),
@@ -94,9 +92,7 @@ mod tests {
     async fn starting_instance_waits_for_schema_preparation_lock() {
         let db = TestDatabase::create().await;
         let connection = db.connection();
-        Migrator::down(&connection, Some(1))
-            .await
-            .expect("revert the latest migration");
+        db.execute("DELETE FROM seaql_migrations").await;
         let migrations = Migrator::migrations().len();
         let lock = take_schema_preparation_lock(&connection)
             .await

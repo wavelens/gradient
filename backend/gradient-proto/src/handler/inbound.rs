@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gradient_types::events::{build, evaluation};
@@ -49,8 +48,6 @@ use super::socket::{ProtoWriter, send_error, send_job_with_credentials, send_ser
 use super::store_paths::{inbound_or_refuse, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
-use gradient_db::eval_cache::is_pre_upgrade_eval_cache_segment_cleanup_applied;
-use gradient_db::maintenance::storage_migrations::DELETE_EVALUATION_CACHE_SEGMENTS_WRITTEN_BEFORE_UPGRADE_MIGRATION_NAME;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader, StorePathInputClosureHashes,
 };
@@ -970,26 +967,6 @@ impl<'a> InboundContext<'a> {
             .active
             .eval(&job_id)
             .and_then(|_| self.active.project(&job_id));
-        let evaluation_project = match evaluation_project {
-            Some(project) => is_pre_upgrade_eval_cache_segment_cleanup_applied(db)
-                .await
-                .unwrap_or_else(|e| {
-                    warn!(peer_id = %self.peer_id, %job_id, error = %e, "Failed to read the cleanup reference for the evaluation cache");
-                    false
-                })
-                .then_some(project)
-                .or_else(|| {
-                    static EVALUATION_CACHE_MISS_WARNING_LOGGED: AtomicBool = AtomicBool::new(false);
-                    if !EVALUATION_CACHE_MISS_WARNING_LOGGED.swap(true, Ordering::Relaxed) {
-                        warn!(
-                            storage_migration = DELETE_EVALUATION_CACHE_SEGMENTS_WRITTEN_BEFORE_UPGRADE_MIGRATION_NAME,
-                            "All evaluation cache pulls get a miss until the storage migration has run."
-                        );
-                    }
-                    None
-                }),
-            None => None,
-        };
         let readable = match evaluation_project {
             Some(project) => project_read_caches(db, project).await.unwrap_or_else(|e| {
                 warn!(peer_id = %self.peer_id, %job_id, error = %e, "readable caches lookup failed");
@@ -3180,11 +3157,6 @@ mod eval_cache_pull_tests {
 
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn mock_database_rows_for_applied_evaluation_cache_segment_cleanup()
-    -> Vec<BTreeMap<&'static str, Value>> {
-        vec![BTreeMap::from([("applied", Value::Int(Some(1)))])]
-    }
-
     fn mock_rows_for_one_project_readable_cache(
         cache: CacheId,
     ) -> Vec<BTreeMap<&'static str, Value>> {
@@ -3196,10 +3168,7 @@ mod eval_cache_pull_tests {
 
     fn readable_cache(cache: CacheId) -> sea_orm::DatabaseConnection {
         mock_db()
-            .append_query_results([
-                mock_database_rows_for_applied_evaluation_cache_segment_cleanup(),
-                mock_rows_for_one_project_readable_cache(cache),
-            ])
+            .append_query_results([mock_rows_for_one_project_readable_cache(cache)])
             .into_connection()
     }
 
@@ -3245,45 +3214,6 @@ mod eval_cache_pull_tests {
             panic!("the evaluation gets the segment of its project")
         };
         assert_eq!(keys, vec![mine]);
-    }
-
-    #[tokio::test]
-    async fn pull_returns_miss_until_cleanup_of_evaluation_cache_segments_written_before_upgrade_is_applied()
-     {
-        let cache = CacheId::now_v7();
-        let applied_and_readable = mock_rows_for_one_project_readable_cache(cache);
-        let state = test_state(
-            mock_db()
-                .append_query_results([
-                    Vec::new(),
-                    applied_and_readable.clone(),
-                    applied_and_readable.clone(),
-                    applied_and_readable,
-                ])
-                .into_connection(),
-        );
-        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
-        let project = session
-            .active
-            .project(JOB)
-            .expect("the session runs an evaluation");
-        let segment = put_segment(&session, cache, project).await;
-        let (mut ctx, _uploads) = session.split();
-
-        ctx.on_eval_cache_pull(JOB.into(), FINGERPRINT.into(), Vec::new())
-            .await;
-        assert!(matches!(
-            pull_outcome(sent.try_recv().unwrap()),
-            EvalCachePullOutcome::Miss
-        ));
-
-        ctx.on_eval_cache_pull(JOB.into(), FINGERPRINT.into(), Vec::new())
-            .await;
-        let EvalCachePullOutcome::Segments { keys, .. } = pull_outcome(sent.try_recv().unwrap())
-        else {
-            panic!("The evaluation can fetch its segment once cleanup is complete.")
-        };
-        assert_eq!(keys, vec![segment]);
     }
 
     #[tokio::test]

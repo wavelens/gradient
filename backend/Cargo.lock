@@ -2717,7 +2717,6 @@ dependencies = [
  "gradient-wire",
  "harmonia-file-nar",
  "hex",
- "percent-encoding",
  "reqwest",
  "sea-orm",
  "serde",
@@ -2999,10 +2998,7 @@ version = "2.1.0"
 dependencies = [
  "async-trait",
  "sea-orm-migration",
- "sha2 0.11.1",
  "tokio",
- "url",
- "uuid",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, Statement};
 
-const PROVISIONED_MARKER: &str = "team";
+const PROVISIONED_MARKER: &str = "git_host_connection";
 
 fn provisioned_sql() -> String {
     format!("SELECT to_regclass('public.{PROVISIONED_MARKER}') IS NOT NULL AS provisioned")
@@ -32,14 +32,14 @@ impl MigrationTrait for Migration {
             return Ok(());
         }
 
-        db.execute_unprepared(include_str!("m20261013_000000_baseline.sql"))
+        db.execute_unprepared(include_str!("m20270113_000000_baseline.sql"))
             .await?;
         Ok(())
     }
 
     async fn down(&self, _: &SchemaManager) -> Result<(), DbErr> {
         Err(DbErr::Migration(
-            "m20261013_000000_baseline is irreversible".into(),
+            "m20270113_000000_baseline is irreversible".into(),
         ))
     }
 }

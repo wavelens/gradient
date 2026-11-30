@@ -14,6 +14,3 @@ pub mod rollup;
 pub mod series;
 pub mod worker_load;
 pub mod worker_samples;
-
-#[cfg(test)]
-mod add_worker_credential_and_project_columns_to_derivation_metric_migration_tests;

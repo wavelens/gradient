@@ -42,7 +42,6 @@ base64                = { workspace = true }
 bytes                 = { workspace = true }
 chrono                = { workspace = true }
 futures               = { workspace = true }
-percent-encoding      = { workspace = true }
 harmonia-file-nar              = { workspace = true }
 hex                   = { workspace = true }
 reqwest               = { workspace = true }

@@ -42,11 +42,11 @@ Starting instances prepare the schema one at a time. Instances that prepare the 
 ## Policy
 
 - **Additive Changes:** Migrations in a release only add new tables, nullable columns or columns with a default value, and new indexes. Drop a column or table one release after the last code to read it.
-- **Indexes on Existing Tables:** Put `DROP INDEX CONCURRENTLY IF EXISTS` first. Use `CREATE INDEX CONCURRENTLY` with `use_transaction()` and return `Some(false)`. See `m20261201_000002_add_job_id_dispatched_at_desc_index_to_dispatched_job_concurrently.rs` for an example.
+- **Indexes on Existing Tables:** Put `DROP INDEX CONCURRENTLY IF EXISTS` first. Use `CREATE INDEX CONCURRENTLY` with `use_transaction()` and return `Some(false)`.
 - **Lock Wait:** DDL migrations on an existing table wait up to 5 seconds for a lock.
-    - Transaction migrations start with `SET LOCAL lock_timeout = '5s'`, as in `m20261216_000000_add_revision_to_pending_delivery.rs`.
+    - Transaction migrations start with `SET LOCAL lock_timeout = '5s'`.
     - `CONCURRENTLY` migrations run outside a transaction. `SET LOCAL` can't take effect outside a transaction. These migrations start with `SET lock_timeout = '5s'` and end with `RESET lock_timeout`.
-    - Run these statements in one session through `run_sql_statements_on_one_connection` (`backend/gradient-migration/src/sql_on_one_connection.rs`), as in `m20261218_000000_add_wanted_open_index_to_derivation_build_concurrently.rs`. Separate calls go to different pooled connections. Timeouts then miss `CREATE INDEX` and remain on a connection in the pool.
+    - Run these statements in one session through `run_sql_statements_on_one_connection` (`backend/gradient-migration/src/sql_on_one_connection.rs`). Separate calls go to different pooled connections. Timeouts then miss `CREATE INDEX` and remain on a connection in the pool.
     - Five seconds is still below the 10-second lock wait for transactions of the graph writer. Queued migrations therefore give up before graph transactions of running instances.
     - Timeouts cause a server exit and a systemd restart.
 - **Backfills:** Migrations update at most a limited number of rows. Larger backfills run as a background pass with checkpoints after startup. The module `backend/gradient-cache/src/storage_migrations/mod.rs` and the `storage_migration` table are an example. Code can read both states until that pass is complete.
@@ -57,7 +57,7 @@ Starting instances prepare the schema one at a time. Instances that prepare the 
 
 ## Baseline
 
-Before the v2.0.0 release, `m20261013_000000_baseline` replaced the entire prior migration chain.
+`m20270113_000000_baseline` replaced the entire earlier migration chain in the v2.1.0 cleanup.
 
 | Database | Baseline behavior |
 |---|---|
@@ -89,12 +89,12 @@ A database behind a squash into the baseline has no migration files left to appl
 
 | Field | Meaning | Value |
 |---|---|---|
-| `release` | Release to start first on a refused database | `v2.0.0` |
-| `last_migration` | Last database migration of that release | `m20261012_000001_wildcard_grammar` |
-| `storage_migrations` | [Storage migrations](internals/nar-storage.md#storage-migrations) of that release, each with `applied_at` in the `storage_migration` table | `m20261001_000000_shard_build_logs` |
+| `release` | Release to start first on a refused database | `v2.1.0` |
+| `last_migration` | Last database migration of that release | `m20270112_000000_add_derivation_build_pending_missing_runtime_deps_recheck` |
+| `storage_migrations` | [Storage migrations](internals/nar-storage.md#storage-migrations) of that release, each with `applied_at` in the `storage_migration` table | `m20261019_000000_eval_cache_per_cache`, `m20261025_000000_eval_cache_segments`, `m20261230_000000_delete_eval_cache_segments_modified_before_project_column` |
 
 - **Storage:** The `storage_migration` table apply to both an S3 store and a local NAR store, and the check include both.
-- **Baseline Name:** On a squash, rename the baseline file. Databases from an earlier baseline lack the new name and stop before the floor.
+- **Baseline Name:** Rename the baseline file during a squash to a name later than the last removed migration. Databases from a previous baseline have no new name. They stop before the floor. Names earlier than an applied migration make `require_known_migrations` reject every upgraded database.
 
 ## Newer Database
 

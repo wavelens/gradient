@@ -5,7 +5,6 @@
  */
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,15 +19,11 @@ use gradient_types::{EEvalCacheStore, MEvalCacheStore};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ConnectionTrait, DbErr, EntityTrait, IntoActiveModel};
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::DbContext;
 use crate::deliveries::pending::{PendingDeliveryKind, enqueue_after};
-use crate::maintenance::storage_migrations::{
-    DELETE_EVALUATION_CACHE_SEGMENTS_WRITTEN_BEFORE_UPGRADE_MIGRATION_NAME,
-    is_storage_migration_applied,
-};
 
 pub const COMPACTION_DELAY: Duration = Duration::from_secs(15 * 60);
 
@@ -146,37 +141,11 @@ pub async fn record_segment(
     .await
 }
 
-// Segments written before the upgrade can come from a worker of another project. Pull and compaction don't read those segments until the storage migration has deleted them. Store only a true answer. The storage migration can't reverse after the first application.
-pub async fn is_pre_upgrade_eval_cache_segment_cleanup_applied(
-    db: &impl ConnectionTrait,
-) -> Result<bool> {
-    static APPLIED: AtomicBool = AtomicBool::new(false);
-    if APPLIED.load(Ordering::Relaxed) {
-        return Ok(true);
-    }
-    let applied = is_storage_migration_applied(
-        db,
-        DELETE_EVALUATION_CACHE_SEGMENTS_WRITTEN_BEFORE_UPGRADE_MIGRATION_NAME,
-    )
-    .await?;
-    if applied {
-        APPLIED.store(true, Ordering::Relaxed);
-    }
-    Ok(applied)
-}
-
 pub async fn compact(
     ctx: &DbContext,
     store: &EvalCacheStoreRowKey,
     copies: &[CacheId],
 ) -> Result<()> {
-    if !is_pre_upgrade_eval_cache_segment_cleanup_applied(&ctx.worker_db).await? {
-        info!(
-            %store,
-            "The code doesn't compact the eval cache until the one-time deletion can apply to segments written before the upgrade."
-        );
-        return Ok(());
-    }
     let nar_storage = &ctx.storage.nar_storage;
     let plan = plan_compaction(nar_storage, store).await?;
     apply_compaction(&ctx.worker_db, nar_storage, store, copies, plan).await
@@ -292,7 +261,6 @@ mod tests {
     };
     use gradient_types::{ECache, EProject, EUser};
     use sea_orm::{DatabaseConnection, Value};
-    use sea_orm_migration::{MigratorTrait, SchemaManager};
 
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -360,29 +328,6 @@ mod tests {
             .await
             .expect("the cache is written");
         (db, cache.id, mine.id, other.id)
-    }
-
-    #[tokio::test]
-    async fn compaction_without_old_segment_cleanup_writes_nothing_and_leaves_old_segments_unchanged()
-     {
-        let store = store_key(CacheId::now_v7(), ProjectId::now_v7());
-        let dir = tempfile::TempDir::new().unwrap();
-        let cleanup_not_applied = mock_db()
-            .append_query_results([Vec::<std::collections::BTreeMap<String, Value>>::new()])
-            .into_connection();
-        let (ctx, _pool) = crate::test_ctx::ctx_at(cleanup_not_applied, dir.path()).await;
-        let nar_storage = &ctx.storage.nar_storage;
-        let planted = put_segment(nar_storage, &store, &[row("a", 2, "planted")]).await;
-        let uploaded = put_segment(nar_storage, &store, &[row("b", 2, "uploaded")]).await;
-
-        compact(&ctx, &store, &[CacheId::now_v7()]).await.unwrap();
-
-        let mut keys = listed(nar_storage, &store).await;
-        keys.sort_unstable();
-        let mut expected = vec![planted, uploaded];
-        expected.sort_unstable();
-        assert_eq!(keys, expected);
-        crate::test_ctx::settle(ctx).await;
     }
 
     #[tokio::test]
@@ -564,135 +509,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eval_cache_project_migrations_keep_rows_without_project_for_old_binary_then_delete_them_swap_unique_index_and_reapply()
-     {
-        let (db, cache, mine, other) = database_with_a_cache_and_two_projects().await;
-        let connection = db.connection();
-        let migration_named = |prefix: &str| {
-            gradient_migration::Migrator::migrations()
-                .into_iter()
-                .find(|m| m.name().starts_with(prefix))
-                .expect("register the eval cache project migrations")
-        };
-        let add_project = migration_named("m20261230_000000_");
-        let swap_unique_index = migration_named("m20261230_000003_");
-        let manager = SchemaManager::new(&connection);
-        let old_server_insert_eval_cache_store_row_without_project_sql = |fingerprint: &str| {
-            format!(
-                "INSERT INTO eval_cache_store (id, cache, fingerprint, storage_path, size_bytes, \
-                 created_at, updated_at) VALUES \
-                 (gen_random_uuid(), '{cache}', '{fingerprint}', 'old', 1, now(), now()) \
-                 ON CONFLICT (cache, fingerprint) DO UPDATE SET updated_at = now()"
-            )
-        };
-        let build_eval_cache_store_insert_sql = |project: ProjectId, fingerprint: &str| {
-            format!(
-                "INSERT INTO eval_cache_store (id, cache, project, fingerprint, storage_path, \
-                 size_bytes, created_at, updated_at) VALUES \
-                 (gen_random_uuid(), '{cache}', '{project}', '{fingerprint}', 'new', 0, now(), now())"
-            )
-        };
-        let count_eval_cache_store_rows_with_and_without_project_as_text = || {
-            db.texts(
-                "SELECT count(project)::text || ' with, ' || \
-                 (count(*) - count(project))::text || ' without' FROM eval_cache_store",
-            )
-        };
-        swap_unique_index
-            .down(&manager)
-            .await
-            .expect("the index swap reverts");
-        add_project
-            .down(&manager)
-            .await
-            .expect("the project column migration reverts");
-        db.execute(&old_server_insert_eval_cache_store_row_without_project_sql(
-            FINGERPRINT,
-        ))
-        .await;
-
-        add_project
-            .up(&manager)
-            .await
-            .expect("the project column migration runs");
-        let old_server_insert_during_upgrade = connection
-            .execute_unprepared(&old_server_insert_eval_cache_store_row_without_project_sql(
-                "written-by-old-server",
-            ))
-            .await;
-        db.execute(&build_eval_cache_store_insert_sql(mine, "kept"))
-            .await;
-        let rows_before_swap = count_eval_cache_store_rows_with_and_without_project_as_text().await;
-        swap_unique_index
-            .up(&manager)
-            .await
-            .expect("the index swap runs");
-        let rows_after_swap = count_eval_cache_store_rows_with_and_without_project_as_text().await;
-        let old_server_insert_after_swap = connection
-            .execute_unprepared(&old_server_insert_eval_cache_store_row_without_project_sql(
-                FINGERPRINT,
-            ))
-            .await;
-        let first = connection
-            .execute_unprepared(&build_eval_cache_store_insert_sql(mine, FINGERPRINT))
-            .await;
-        let same_fingerprint_other_project = connection
-            .execute_unprepared(&build_eval_cache_store_insert_sql(other, FINGERPRINT))
-            .await;
-        let duplicate = connection
-            .execute_unprepared(&build_eval_cache_store_insert_sql(mine, FINGERPRINT))
-            .await;
-        swap_unique_index
-            .down(&manager)
-            .await
-            .expect("the index swap reverts with rows of two projects");
-        add_project
-            .down(&manager)
-            .await
-            .expect("the project column migration reverts");
-        let rows_after_down = db
-            .texts("SELECT fingerprint::text FROM eval_cache_store ORDER BY 1")
-            .await;
-        let project_columns = db
-            .texts(
-                "SELECT column_name::text FROM information_schema.columns \
-                 WHERE table_name = 'eval_cache_store' AND column_name = 'project'",
-            )
-            .await;
-        add_project
-            .up(&manager)
-            .await
-            .expect("the project column migration runs again");
-        swap_unique_index
-            .up(&manager)
-            .await
-            .expect("the index swap runs again");
-
-        assert!(
-            old_server_insert_during_upgrade.is_ok(),
-            "{old_server_insert_during_upgrade:?}"
-        );
-        assert_eq!(rows_before_swap, vec!["1 with, 2 without"]);
-        assert_eq!(rows_after_swap, vec!["1 with, 0 without"]);
-        assert!(
-            old_server_insert_after_swap.is_err(),
-            "{old_server_insert_after_swap:?}"
-        );
-        assert!(first.is_ok(), "{first:?}");
-        assert!(
-            same_fingerprint_other_project.is_ok(),
-            "{same_fingerprint_other_project:?}"
-        );
-        assert!(duplicate.is_err(), "{duplicate:?}");
-        assert_eq!(
-            rows_after_down,
-            vec![FINGERPRINT.to_string(), "kept".to_string()]
-        );
-        assert!(project_columns.is_empty(), "{project_columns:?}");
-        db.finish().await;
-    }
-
-    #[tokio::test]
     async fn deleting_project_deletes_eval_cache_store_rows() {
         let (db, cache, mine, other) = database_with_a_cache_and_two_projects().await;
         let connection = db.connection();
@@ -712,34 +528,6 @@ mod tests {
 
         let projects_left = db.texts("SELECT project::text FROM eval_cache_store").await;
         assert_eq!(projects_left, vec![other.to_string()]);
-        db.finish().await;
-    }
-
-    #[tokio::test]
-    async fn eval_cache_store_project_column_migration_applied_at_is_read_from_seaql_migrations_and_unapplied_is_none()
-     {
-        let db = TestDatabase::create().await;
-        let connection = db.connection();
-        let before_test = chrono::Utc::now().timestamp() - 3600;
-
-        let applied_at = crate::maintenance::storage_migrations::migration_applied_at_unix_seconds(
-            &connection,
-            crate::maintenance::storage_migrations::add_project_to_eval_cache_store_migration_version(),
-        )
-        .await
-        .expect("seaql_migrations is readable");
-        let missing = crate::maintenance::storage_migrations::migration_applied_at_unix_seconds(
-            &connection,
-            "m00000000_000000_never_applied",
-        )
-        .await
-        .expect("seaql_migrations is readable");
-
-        assert!(
-            applied_at.is_some_and(|at| at > before_test),
-            "{applied_at:?}"
-        );
-        assert_eq!(missing, None);
         db.finish().await;
     }
 }
