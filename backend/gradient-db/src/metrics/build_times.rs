@@ -170,14 +170,11 @@ impl From<QueryResult> for TopProjectBuildTime {
 fn top_projects_by_buildtime_sql(window_days: i64) -> String {
     format!(
         "WITH {metric}, shared_build AS ( \
-           SELECT b.id AS derivation_build, b.derivation, named.project \
+           SELECT DISTINCT b.id AS derivation_build, b.derivation, pr.project \
            FROM derivation_build b \
-           CROSS JOIN LATERAL ( \
-             SELECT DISTINCT pr.project FROM build_job bj \
-             JOIN evaluation ev ON ev.id = bj.evaluation \
-             JOIN task pr ON pr.id = ev.task \
-             WHERE bj.derivation_build = b.id \
-           ) named \
+           JOIN build_job bj ON bj.derivation_build = b.id \
+           JOIN evaluation ev ON ev.id = bj.evaluation \
+           JOIN task pr ON pr.id = ev.task \
            WHERE {clauses} \
          ) \
          SELECT a.project, p.name AS project_name, p.display_name AS project_display_name, \

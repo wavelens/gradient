@@ -43,10 +43,12 @@ static ADOPT_REFERENCED_OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
 INSERT INTO derivation_dependency (derivation, dependency, kind)
-SELECT DISTINCT a.referrer, a.producer, 1
+SELECT a.referrer, a.producer, 1
 FROM (
     SELECT r.derivation AS referrer, o.derivation AS producer
     FROM derivation_output o
+    CROSS JOIN LATERAL (SELECT array_agg(tw.derivation) AS twins
+                        FROM derivation_output tw WHERE tw.hash = o.hash) tw
     CROSS JOIN LATERAL (VALUES (ARRAY[o.hash || '-' || o.package, '/nix/store/' || o.hash || '-' || o.package])) AS t(tokens)
     JOIN LATERAL (
         SELECT cp.hash FROM cached_path cp WHERE string_to_array(cp."references", ' ') && t.tokens
@@ -55,13 +57,10 @@ FROM (
     ) h ON true
     JOIN LATERAL (
         SELECT p.derivation FROM derivation_output p
-        WHERE p.hash = h.hash
-          AND NOT EXISTS (SELECT 1 FROM derivation_output own
-                          WHERE own.derivation = p.derivation AND own.hash = o.hash)
-        OFFSET 0) r
-      ON r.derivation <> o.derivation
+        WHERE p.hash = h.hash AND p.derivation <> ALL(tw.twins)
+        OFFSET 0) r ON true
     WHERE o.derivation = ANY($1::uuid[])
-    UNION ALL
+    UNION
     SELECT o.derivation, p.derivation
     FROM derivation_output o
     JOIN cached_path cp ON cp.hash = o.hash
@@ -73,7 +72,10 @@ FROM (
      AND p.derivation <> ALL(tw.twins)
     WHERE o.derivation = ANY($1::uuid[])
 ) a
-WHERE {no_cycle}
+WHERE (SELECT NOT EXISTS (SELECT 1 FROM derivation_dependency known
+                          WHERE known.derivation = a.referrer AND known.dependency = a.producer
+                            AND known.kind <> 0)
+              AND {no_cycle})
 ON CONFLICT (derivation, dependency) DO UPDATE SET kind = 2 WHERE derivation_dependency.kind = 0
 RETURNING derivation
 "#,
@@ -326,6 +328,102 @@ mod tests {
         assert_eq!(
             edges,
             [linked, linked, linked, linked, None, None, linked, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_referenced_outputs_keeps_runtime_edges_upgrades_buildtime_edges_and_skips_edges_back()
+     {
+        use gradient_entity::derivation_dependency::EdgeKind;
+
+        let [
+            cyclic,
+            producer,
+            runtime_known,
+            both_known,
+            buildtime_known,
+            fresh,
+        ] = ["1", "2", "3", "4", "5", "6"];
+        let referrers = [cyclic, runtime_known, both_known, buildtime_known, fresh];
+        let hash = |key: &str| key.repeat(32);
+        let mut shape = gradient_fixtures::shape::shape()
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&drv_path(cyclic))
+            .output(&hash(cyclic))
+            .cached_path(&hash(cyclic), "cyclic")
+            .derivation(&drv_path(producer))
+            .output(&hash(producer))
+            .depends_on(&drv_path(cyclic));
+        for key in [runtime_known, both_known, buildtime_known] {
+            shape = shape
+                .derivation(&drv_path(key))
+                .output(&hash(key))
+                .cached_path(&hash(key), "known")
+                .depends_on(&drv_path(producer));
+        }
+        let db = shape
+            .derivation(&drv_path(fresh))
+            .output(&hash(fresh))
+            .cached_path(&hash(fresh), "fresh")
+            .into_database()
+            .await;
+        let output = db.output_of(&drv_path(producer), "out").await;
+        let token = format!(
+            "{}-{}",
+            output.hash.expect("a hash"),
+            output.package.expect("a package")
+        );
+        let producer_id = db.id_of(&drv_path(producer)).await;
+        let mut statements: Vec<String> = referrers
+            .iter()
+            .map(|key| {
+                format!(
+                    "UPDATE cached_path SET \"references\" = '{token}' WHERE hash = '{}';",
+                    hash(key)
+                )
+            })
+            .collect();
+        for (key, kind) in [
+            (runtime_known, EdgeKind::Runtime),
+            (both_known, EdgeKind::Both),
+        ] {
+            statements.push(format!(
+                "UPDATE derivation_dependency SET kind = {} \
+                 WHERE derivation = '{}' AND dependency = '{producer_id}';",
+                kind as i16,
+                db.id_of(&drv_path(key)).await
+            ));
+        }
+        db.execute(&statements.concat()).await;
+
+        let adopted = adopt_referenced_outputs(&db.connection(), &[producer_id])
+            .await
+            .unwrap();
+        let mut edges = Vec::new();
+        for key in referrers {
+            edges.push(
+                db.edge(&drv_path(key), &drv_path(producer))
+                    .await
+                    .map(|edge| edge.kind),
+            );
+        }
+        let mut expected_adopted = vec![
+            db.id_of(&drv_path(buildtime_known)).await,
+            db.id_of(&drv_path(fresh)).await,
+        ];
+        expected_adopted.sort_unstable();
+        db.finish().await;
+
+        assert_eq!(adopted, expected_adopted);
+        assert_eq!(
+            edges,
+            [
+                None,
+                Some(EdgeKind::Runtime),
+                Some(EdgeKind::Both),
+                Some(EdgeKind::Both),
+                Some(EdgeKind::Runtime)
+            ]
         );
     }
 
