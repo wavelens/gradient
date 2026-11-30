@@ -14,10 +14,22 @@ use gradient_db::{
 };
 use gradient_entity::build::BuildStatus;
 use gradient_types::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::EntityTrait;
 use tracing::debug;
 
 use crate::messages::RequeueScope;
+
+fn find_transient_failed_shared_builds_sql() -> String {
+    format!(
+        "SELECT * FROM derivation_build WHERE status = {failed_transient}",
+        failed_transient = gradient_db::sql::status::build(BuildStatus::FailedTransient),
+    )
+}
+
+gradient_db::sql_fn! {
+    FIND_TRANSIENT_FAILED_SHARED_BUILDS = find_transient_failed_shared_builds_sql,
+        params = [];
+}
 
 pub(crate) async fn apply(ctx: &DbContext, scope: RequeueScope) -> anyhow::Result<u64> {
     match scope {
@@ -42,7 +54,7 @@ async fn transient_retries(ctx: &DbContext) -> anyhow::Result<u64> {
     let base = ctx.config.build.retry_backoff_secs;
     let now = gradient_types::now();
     let transient = EDerivationBuild::find()
-        .filter(CDerivationBuild::Status.eq(BuildStatus::FailedTransient))
+        .from_raw_sql(FIND_TRANSIENT_FAILED_SHARED_BUILDS.stmt())
         .all(&ctx.worker_db)
         .await?;
     let mut requeued = Vec::new();
