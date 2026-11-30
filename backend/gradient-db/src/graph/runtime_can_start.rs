@@ -19,7 +19,7 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, Transact
 use crate::graph::can_start::{ids, lock_shared_builds};
 use crate::graph::predicates::{
     content_variant_trusted_by_all_projects_with_live_job_on_shared_build, present_predicate,
-    select_derivation_ids_with_complete_shared_build, shared_build_complete_predicate,
+    shared_build_complete_predicate,
 };
 use crate::sql::StatusWrite;
 use crate::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
@@ -86,28 +86,30 @@ fn recheck_missing_runtime_deps_counter_drift_sql() -> String {
     format!(
         "WITH queued AS (\
              DELETE FROM derivation_build_pending_missing_runtime_deps_recheck RETURNING derivation), \
+         queued_derivations AS MATERIALIZED (SELECT DISTINCT derivation FROM queued), \
          rechecked(derivation) AS MATERIALIZED (\
-             SELECT derivation FROM queued \
+             SELECT derivation FROM queued_derivations \
              UNION \
-             SELECT e.derivation FROM (SELECT DISTINCT derivation FROM queued) q \
-             JOIN derivation_dependency e ON e.dependency = q.derivation AND e.kind IN (1, 2)), \
+             SELECT s.derivation FROM queued_derivations q, \
+             LATERAL (SELECT e.derivation FROM derivation_dependency e \
+                      WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s), \
          runtime_edges AS MATERIALIZED (\
-             SELECT e.derivation, e.dependency FROM rechecked r \
-             JOIN derivation_dependency e ON e.derivation = r.derivation AND e.kind IN (1, 2) \
-             JOIN derivation_build dep ON dep.derivation = e.dependency), \
-         complete_dependencies AS MATERIALIZED ({complete}), \
+             SELECT r.derivation, s.dependency FROM rechecked r, \
+             LATERAL (SELECT e.dependency FROM derivation_dependency e \
+                      WHERE e.derivation = r.derivation AND e.kind IN (1, 2) OFFSET 0) s), \
+         incomplete_runtime_dependencies AS MATERIALIZED (\
+             SELECT dep.derivation FROM (SELECT DISTINCT dependency FROM runtime_edges) d(derivation) \
+             JOIN derivation_build dep ON dep.derivation = d.derivation \
+             WHERE NOT {dep_complete}), \
          counts AS (\
              SELECT e.derivation, count(*) AS n FROM runtime_edges e \
-             WHERE NOT EXISTS (SELECT 1 FROM complete_dependencies c \
-                               WHERE c.derivation = e.dependency) \
+             JOIN incomplete_runtime_dependencies i ON i.derivation = e.dependency \
              GROUP BY e.derivation) \
          SELECT 1 FROM rechecked r JOIN derivation_build db ON db.derivation = r.derivation \
          LEFT JOIN counts c ON c.derivation = r.derivation \
          WHERE db.missing_runtime_deps <> coalesce(c.n, 0) \
          LIMIT 1",
-        complete = select_derivation_ids_with_complete_shared_build(
-            "SELECT DISTINCT dependency FROM runtime_edges"
-        ),
+        dep_complete = shared_build_complete_predicate("dep"),
     )
 }
 

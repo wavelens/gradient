@@ -161,6 +161,44 @@ const TARGETS: &[Target] = &[
 ];
 
 pub async fn run(db: &DatabaseConnection, scale: u32) -> Result<()> {
+    let last_pending_recheck = last_pending_missing_runtime_deps_recheck_id(db).await?;
+    clone_targets(db, scale).await?;
+    delete_pending_missing_runtime_deps_rechecks_after(db, last_pending_recheck).await
+}
+
+async fn last_pending_missing_runtime_deps_recheck_id(db: &DatabaseConnection) -> Result<i64> {
+    const SQL: &str = "SELECT coalesce(max(id), 0) AS id FROM derivation_build_pending_missing_runtime_deps_recheck";
+
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, SQL))
+        .await?
+        .context("max() returned no row")?
+        .try_get("", "id")
+        .context("read the last pending recheck id")
+}
+
+async fn delete_pending_missing_runtime_deps_rechecks_after(
+    db: &DatabaseConnection,
+    last: i64,
+) -> Result<()> {
+    const SQL: &str =
+        "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck WHERE id > $1";
+
+    let deleted = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            SQL,
+            [Value::from(last)],
+        ))
+        .await
+        .context("delete the rechecks queued by the clones")?
+        .rows_affected();
+    analyze(db, "derivation_build_pending_missing_runtime_deps_recheck").await?;
+
+    println!("amplify: dropped {deleted} rechecks queued by the clones");
+    Ok(())
+}
+
+async fn clone_targets(db: &DatabaseConnection, scale: u32) -> Result<()> {
     let mut counts: HashMap<&str, i32> = HashMap::new();
 
     for target in TARGETS {
