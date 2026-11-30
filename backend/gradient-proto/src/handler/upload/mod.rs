@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gradient_db::caches::capacity::FreeBytesForUploads;
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
+use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count;
 use gradient_storage::admission::{AdmissionSession, Admitted, ObjectKey};
 use gradient_storage::eval_cache_segment::{
     CheckedEvalCacheFingerprint, SEGMENT_MAX_BYTES, eval_cache_segment_key,
@@ -183,6 +184,10 @@ impl InboundContext<'_> {
         let Some(queued) = uploads.table.take_queued(id) else {
             return;
         };
+        if self.project_trusts_uploaded_derivation_file(&queued).await {
+            drop(permit);
+            return self.grant(id, GrantTarget::Skip).await;
+        }
         match self.open_transfer(&key, queued.size, uploads).await {
             Ok((target, transfer, lease)) => {
                 uploads.table.grant(
@@ -273,6 +278,39 @@ impl InboundContext<'_> {
             target,
             eval_cache_segment_key(target, project, fingerprint, Uuid::now_v7()),
         ))
+    }
+
+    async fn project_trusts_uploaded_derivation_file(&self, queued: &Queued) -> bool {
+        let UploadObject::Nar { store_path } = &queued.object else {
+            return false;
+        };
+        let Some(stored) = StorePath::parse_stored(store_path)
+            .ok()
+            .filter(StorePath::is_derivation)
+        else {
+            return false;
+        };
+        let trusted =
+            trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count(
+                &self.handles.db.worker_db,
+                queued.project,
+                stored.hash(),
+                1,
+            )
+            .await
+            .inspect_err(|error| {
+                warn!(peer_id = %self.peer_id, project = %queued.project, %store_path, error = format!("{error:#}"), "trusted derivation file lookup failed");
+            })
+            .is_ok_and(|variants| !variants.is_empty());
+        if trusted {
+            self.handles
+                .db
+                .queue_store_path_hashes_for_unsigned_signature_placeholder_insertion(
+                    queued.project,
+                    [stored.hash().to_owned()],
+                );
+        }
+        trusted
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -661,6 +699,58 @@ mod tests {
                 target: GrantTarget::Passthrough { resume_offset: 0 }
             }
         ));
+    }
+
+    async fn grant_for_derivation_file_upload_with_trusted_variants(
+        trusted: Vec<MCachedPath>,
+    ) -> GrantTarget {
+        let state = test_state(
+            mock_database_with_no_project_cache_subscriptions()
+                .append_query_results([trusted])
+                .into_connection(),
+        );
+        let (mut session, mut sent, mut admitted) = TestSession::new(&state).await;
+        let (mut ctx, uploads) = session.split();
+        let drv = UploadObject::Nar {
+            store_path: format!("/nix/store/{}-p.drv", "d".repeat(32)),
+        };
+        ctx.on_upload_request(JOB.into(), 1, drv, SMALL_UPLOAD_BYTES, uploads)
+            .await;
+        ctx.on_upload_admitted(admitted.recv().await.unwrap(), uploads)
+            .await;
+        let ServerMessage::UploadGrant {
+            request_id: 1,
+            target,
+        } = decode(sent.try_recv().unwrap())
+        else {
+            panic!("request 1 is granted");
+        };
+        assert_eq!(
+            state.memory.upload_admission.in_flight(),
+            usize::from(!matches!(target, GrantTarget::Skip))
+        );
+        target
+    }
+
+    #[tokio::test]
+    async fn derivation_file_upload_the_project_already_trusts_is_skipped() {
+        let trusted = MCachedPath {
+            hash: "d".repeat(32),
+            nar_object_storage_key: "d".repeat(32),
+            ..Default::default()
+        };
+        assert_eq!(
+            grant_for_derivation_file_upload_with_trusted_variants(vec![trusted]).await,
+            GrantTarget::Skip
+        );
+    }
+
+    #[tokio::test]
+    async fn derivation_file_upload_without_trusted_variant_gets_transfer_grant() {
+        assert_eq!(
+            grant_for_derivation_file_upload_with_trusted_variants(Vec::new()).await,
+            GrantTarget::Passthrough { resume_offset: 0 }
+        );
     }
 
     #[tokio::test]
