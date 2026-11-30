@@ -1282,11 +1282,9 @@ impl JobTracker {
             ..build_scoring_job_context_for_pending_job(job, score, project_work_share, now)
         };
         let breakdown = policy.score_detailed(&ctx, worker_ctx, instance);
-        let choice = worker_ctx
-            .metrics
-            .as_ref()
-            .filter(|_| matches!(job, PendingJob::Build(_)))
-            .map(|m| ctx.core_choice(m, instance.unmeasured_build_ram_mb()));
+        let choice = breakdown
+            .core_choice
+            .filter(|_| matches!(job, PendingJob::Build(_)));
         ScoredCandidate {
             total: breakdown.total,
             choice,
@@ -3518,6 +3516,7 @@ mod tests {
             job: &JobContext<'_>,
             _: &WorkerContext<'_>,
             _: &gradient_pool::score::InstanceContext,
+            _: &gradient_pool::score::CandidateEstimate,
         ) -> bool {
             job.job.job_id == "vetoed"
         }
@@ -3552,6 +3551,7 @@ mod tests {
             job: &JobContext<'_>,
             _: &WorkerContext<'_>,
             _: &gradient_pool::score::InstanceContext,
+            _: &gradient_pool::score::CandidateEstimate,
         ) -> bool {
             job.job.job_id.starts_with("vetoed")
         }

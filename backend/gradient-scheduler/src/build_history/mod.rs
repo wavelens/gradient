@@ -139,10 +139,7 @@ impl BuildHistory {
         project: ProjectId,
     ) -> BuildEstimate {
         let store = self.store();
-        let mut estimate =
-            self.model
-                .load()
-                .estimate(key, &store.own(key, project), gradient_types::now());
+        let mut estimate = self.model.load().estimate(key, &store.own(key, project));
         estimate.max_cores = store.max_cores(derivation, project);
         estimate
     }
@@ -178,12 +175,11 @@ impl BuildHistory {
         };
 
         let model = self.model.load();
-        let now = gradient_types::now();
         let by_scope: HashMap<&(GroupKey, ProjectId), BuildEstimate> = own
             .iter()
             .map(|(scope, samples)| {
                 let samples: Vec<(f64, &Sample)> = samples.iter().map(|(o, s)| (*o, s)).collect();
-                (scope, model.estimate(&scope.0, &samples, now))
+                (scope, model.estimate(&scope.0, &samples))
             })
             .collect();
 

@@ -72,6 +72,7 @@ pub fn score(job: &ExecCandidate<'_>, worker: &ExecInventory) -> ScoreBreakdown 
         rules,
         vetoes,
         estimate: None,
+        core_choice: None,
     }
 }
 

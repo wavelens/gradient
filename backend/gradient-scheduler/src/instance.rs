@@ -398,6 +398,17 @@ impl LongWindowFits {
         now: chrono::NaiveDateTime,
         reuse_period: std::time::Duration,
     ) {
+        self.refresh_stale_transfer_costs(db, now, reuse_period)
+            .await;
+        self.refresh_stale_eval_history(db, now, reuse_period).await;
+    }
+
+    pub async fn refresh_stale_transfer_costs(
+        &mut self,
+        db: &impl ConnectionTrait,
+        now: chrono::NaiveDateTime,
+        reuse_period: std::time::Duration,
+    ) {
         use gradient_wire::types::JobPhase;
 
         if self.substitute_cost.is_stale(now, reuse_period) {
@@ -438,6 +449,14 @@ impl LongWindowFits {
             let fit = learned_per_path_secs(db, now).await;
             self.per_path_secs.store_or_keep(now, fit, "per-path fit");
         }
+    }
+
+    pub async fn refresh_stale_eval_history(
+        &mut self,
+        db: &impl ConnectionTrait,
+        now: chrono::NaiveDateTime,
+        reuse_period: std::time::Duration,
+    ) {
         if self.eval_ram.is_stale(now, reuse_period) {
             let rows = eval_ram_rows(db, now).await;
             self.eval_ram

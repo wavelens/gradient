@@ -5,7 +5,7 @@
  */
 
 use crate::score::context::InstanceContext;
-use crate::score::rule::{JobContext, ScoreRule, WorkerContext};
+use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::{
     EstimatedTimeRule, FairShareRule, QosRule, ReserveFetchWorkersRule, ResourceSaturationRule,
     TransferLimitRule, WaitTimeRule,
@@ -30,6 +30,7 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
             total: self.score(job, worker, instance),
             vetoes: Vec::new(),
             estimate: None,
+            core_choice: job.core_choice_on_worker(worker, instance),
         }
     }
     fn uses_history(&self) -> bool {
@@ -86,12 +87,12 @@ impl ScoringPolicy for RulePolicy {
         let mut rules = std::collections::BTreeMap::new();
         let mut vetoes = Vec::new();
         let mut total = 0.0;
-        let estimate = crate::score::rules::estimated_time::estimate(job, worker, instance);
+        let estimate = CandidateEstimate::new(job, worker, instance);
         for r in &self.rules {
             let s = r.score_with_estimate(job, worker, instance, &estimate);
             total += s;
             rules.insert(r.name().to_string(), s);
-            if r.veto(job, worker, instance) {
+            if r.veto(job, worker, instance, &estimate) {
                 vetoes.push(r.name().to_string());
             }
         }
@@ -99,7 +100,8 @@ impl ScoringPolicy for RulePolicy {
             rules,
             total,
             vetoes,
-            estimate: Some(estimate),
+            estimate: Some(estimate.time),
+            core_choice: estimate.core_choice,
         }
     }
 
@@ -445,6 +447,83 @@ mod tests {
             rule.points_per_sec * (rule.cap_secs - estimate.total().min(rule.cap_secs)),
             "the stored estimate matches the rule's score"
         );
+    }
+
+    #[test]
+    fn score_detailed_reuses_the_core_choice_each_rule_would_compute() {
+        use crate::estimate::LogCurve;
+        use crate::score::context::WorkerMetricsView;
+        let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let archs = vec!["x86_64-linux".to_string()];
+        let feats: Vec<String> = vec![];
+        let estimate = BuildEstimate {
+            ram: Some(LogCurve {
+                at_reference: 24_000f64.ln(),
+                per_log_core: 0.3,
+                spread: 0.25,
+            }),
+            build_time: BuildEstimate::fixed(None, Some(600_000), 0).build_time,
+            own_samples: 6,
+            ..Default::default()
+        };
+        let build = ScoredJob::new_build(
+            "build",
+            ProjectId::now_v7(),
+            "x86_64-linux",
+            false,
+            false,
+            None,
+            None,
+            &estimate,
+        );
+        let eval = ScoredJob::new_eval("eval", ProjectId::now_v7(), false, &estimate);
+        let jobs = [
+            JobContext {
+                job: &build,
+                ..Default::default()
+            },
+            JobContext {
+                job: &build,
+                outputs_present: true,
+                ..Default::default()
+            },
+            JobContext {
+                job: &build,
+                substitute_outputs: Some(2),
+                ..Default::default()
+            },
+            JobContext {
+                job: &eval,
+                ..Default::default()
+            },
+        ];
+        let worker = |ram_free_mb, ram_reserved_mb| WorkerContext {
+            architectures: &archs,
+            system_features: &feats,
+            metrics: Some(WorkerMetricsView {
+                cpu_count: 128,
+                ram_total_mb: 128_000,
+                ram_free_mb: Some(ram_free_mb),
+                ram_reserved_mb,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let workers = [
+            worker(120_000, 0),
+            worker(20_000, 0),
+            worker(60_000, 50_000),
+            worker_ctx(&archs, &feats),
+        ];
+        let inst = InstanceContext::default();
+
+        for job in &jobs {
+            for w in &workers {
+                let breakdown = policy.score_detailed(job, w, &inst);
+                assert_eq!(breakdown.core_choice, job.core_choice_on_worker(w, &inst));
+                assert!((breakdown.total - policy.score(job, w, &inst)).abs() < 1e-9);
+            }
+        }
     }
 
     /// Rule names are persisted in `dispatched_job.score_breakdown` and served by the rule-catalog

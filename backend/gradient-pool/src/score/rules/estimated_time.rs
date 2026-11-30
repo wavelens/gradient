@@ -6,9 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::estimate::BuildEstimate;
+use crate::estimate::{BuildEstimate, CoreChoice};
 use crate::score::context::{InstanceContext, SubstituteCost, UploadCost, WorkerMetricsView};
-use crate::score::rule::{JobContext, ScoreRule, WorkerContext};
+use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
@@ -297,12 +297,11 @@ fn build_estimate(
     job: &JobContext<'_>,
     worker: Option<&WorkerMetricsView>,
     instance: &InstanceContext,
+    core_choice: Option<CoreChoice>,
     fallbacks: &mut Vec<Fallback>,
 ) -> TimeEstimate {
     let estimate = job.build_estimate();
-    let cores = worker.map_or(weights::REFERENCE_CORES, |m| {
-        job.core_choice(m, instance.unmeasured_build_ram_mb()).cores
-    });
+    let cores = core_choice.map_or(weights::REFERENCE_CORES, |c| c.cores);
     let nar_bytes = job.missing_nar_size as f64;
     let paths = f64::from(job.missing_count);
     let median = instance.build_time_median_ms;
@@ -332,6 +331,7 @@ pub fn estimate(
     job: &JobContext<'_>,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
+    core_choice: Option<CoreChoice>,
 ) -> TimeEstimate {
     let metrics = worker.metrics.as_ref();
     let mut fallbacks = Vec::new();
@@ -348,7 +348,7 @@ pub fn estimate(
             &mut fallbacks,
         )
     } else {
-        build_estimate(job, metrics, instance, &mut fallbacks)
+        build_estimate(job, metrics, instance, core_choice, &mut fallbacks)
     };
     fallbacks.sort_unstable();
     fallbacks.dedup();
@@ -382,7 +382,12 @@ impl ScoreRule for EstimatedTimeRule {
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
     ) -> f64 {
-        self.score_with_estimate(job, worker, instance, &estimate(job, worker, instance))
+        self.score_with_estimate(
+            job,
+            worker,
+            instance,
+            &CandidateEstimate::new(job, worker, instance),
+        )
     }
 
     fn score_with_estimate(
@@ -390,9 +395,9 @@ impl ScoreRule for EstimatedTimeRule {
         _job: &JobContext<'_>,
         _worker: &WorkerContext<'_>,
         _instance: &InstanceContext,
-        estimate: &TimeEstimate,
+        estimate: &CandidateEstimate,
     ) -> f64 {
-        self.points_per_sec * (self.cap_secs - estimate.total().min(self.cap_secs))
+        self.points_per_sec * (self.cap_secs - estimate.time.total().min(self.cap_secs))
     }
 
     fn description(&self) -> &'static str {
@@ -406,6 +411,14 @@ mod tests {
     use crate::estimate::NO_ESTIMATE;
     use crate::score::context::{ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
+
+    fn estimate(
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> TimeEstimate {
+        CandidateEstimate::new(job, worker, instance).time
+    }
 
     const GIGABYTE_BYTES: u64 = 1_000_000_000;
     const GIGABYTE: f64 = GIGABYTE_BYTES as f64;
