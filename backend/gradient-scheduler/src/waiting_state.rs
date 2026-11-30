@@ -976,23 +976,20 @@ async fn eval_blocking_shared_builds(
     db: &WorkerDb,
     evaluation_id: EvaluationId,
 ) -> Result<Vec<MDerivationBuild>> {
-    use sea_orm::sea_query::Query;
+    use sea_orm::sea_query::{Expr, Query};
     let named = Query::select()
         .column(CBuildJob::DerivationBuild)
         .from(EBuildJob::default())
         .and_where(CBuildJob::Evaluation.eq(evaluation_id))
         .to_owned();
-    let pending = EDerivationBuild::find()
+    EDerivationBuild::find()
         .filter(CDerivationBuild::Id.in_subquery(named))
-        .filter(CDerivationBuild::Status.is_in(gradient_db::graph::predicates::NEED_BUILD_STATUSES))
+        .filter(Expr::cust(
+            gradient_db::graph::predicates::blocks_evaluation_predicate("derivation_build"),
+        ))
         .all(db)
         .await
-        .context("fetch pending shared builds")?;
-
-    Ok(pending
-        .into_iter()
-        .filter(|a| gradient_db::graph::predicates::blocks_evaluation(a.status, a.wanted))
-        .collect())
+        .context("fetch pending shared builds")
 }
 
 fn pre_build_capability(

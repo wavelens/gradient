@@ -6,10 +6,12 @@
 
 //! The `evaluation_shared_build_*` triggers are the only writers of the ledger.
 
+use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait, Value};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct EvalCounters {
@@ -83,8 +85,44 @@ crate::sql! {
         FROM s WHERE e.id = s.evaluation",
         params = [],
         tier = Bulk;
+}
 
-    RECOUNT_EVAL_COUNTERS = "WITH locked AS (SELECT id FROM evaluation \
+fn shared_build_counter_conditions(alias: &str) -> [(&'static str, String); 4] {
+    [
+        (
+            "active",
+            crate::graph::predicates::blocks_evaluation_predicate(alias),
+        ),
+        (
+            "failed",
+            format!(
+                "{alias}.status IN ({})",
+                crate::sql::status::build_in(&BuildStatus::REQUEUEABLE)
+            ),
+        ),
+        (
+            "queued",
+            format!(
+                "{alias}.status = {}",
+                crate::sql::status::build(BuildStatus::Queued)
+            ),
+        ),
+        (
+            "building",
+            format!(
+                "{alias}.status = {}",
+                crate::sql::status::build(BuildStatus::Building)
+            ),
+        ),
+    ]
+}
+
+static RECOUNT_EVAL_COUNTERS_SQL: LazyLock<String> = LazyLock::new(|| {
+    let counts = shared_build_counter_conditions("db")
+        .map(|(name, condition)| format!("coalesce(sum(({condition})::int), 0)::int AS {name}"))
+        .join(", ");
+    format!(
+        "WITH locked AS (SELECT id FROM evaluation \
         WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE SKIP LOCKED), \
         gone AS (DELETE FROM evaluation_shared_build_delta d USING locked \
         WHERE d.evaluation = locked.id RETURNING \
@@ -92,12 +130,9 @@ crate::sql! {
         pending AS (SELECT evaluation, sum(named)::int AS named, sum(active)::int AS active, \
               sum(failed)::int AS failed, sum(queued)::int AS queued, \
               sum(building)::int AS building FROM gone GROUP BY evaluation), \
-        c AS (SELECT e.id, count(bj.id)::int AS named, coalesce(sum(x.active), 0)::int AS active, \
-              coalesce(sum(x.failed), 0)::int AS failed, coalesce(sum(x.queued), 0)::int AS queued, \
-              coalesce(sum(x.building), 0)::int AS building \
+        c AS (SELECT e.id, count(bj.id)::int AS named, {counts} \
               FROM locked e LEFT JOIN build_job bj ON bj.evaluation = e.id \
               LEFT JOIN derivation_build db ON db.id = bj.derivation_build \
-              LEFT JOIN LATERAL evaluation_shared_build_counts(db.status, db.wanted) x ON db.id IS NOT NULL \
               GROUP BY e.id) \
         UPDATE evaluation e SET named_shared_builds = c.named, active_shared_builds = c.active, \
         failed_shared_builds = c.failed, queued_shared_builds = c.queued, building_shared_builds = c.building \
@@ -109,7 +144,12 @@ crate::sql! {
         old.active_shared_builds + coalesce(p.active, 0), old.failed_shared_builds + coalesce(p.failed, 0), \
         old.queued_shared_builds + coalesce(p.queued, 0), \
         old.building_shared_builds + coalesce(p.building, 0)) IS DISTINCT FROM \
-        (c.named, c.active, c.failed, c.queued, c.building) AS drifted",
+        (c.named, c.active, c.failed, c.queued, c.building) AS drifted"
+    )
+});
+
+crate::sql_lazy! {
+    RECOUNT_EVAL_COUNTERS = || RECOUNT_EVAL_COUNTERS_SQL.as_str(),
         params = [EvaluationIds(64)],
         tier = Sweep;
 }
@@ -222,7 +262,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_entity::build::BuildStatus;
     use gradient_fixtures::mock::mock_db;
     use sea_orm::Value;
     use std::collections::BTreeMap;
@@ -230,30 +269,12 @@ mod tests {
     #[test]
     fn membership_matches_the_graph_predicates() {
         let f = gradient_migration::function_sql("evaluation_shared_build_counts");
-        let alias = "evaluation_shared_build_counts";
+        let body = shared_build_counter_conditions("evaluation_shared_build_counts")
+            .map(|(_, condition)| format!("({condition})::int"))
+            .join(", ");
         assert!(
-            f.contains(&crate::graph::predicates::blocks_evaluation_predicate(
-                alias
-            )),
-            "{f}"
-        );
-        assert!(
-            f.contains(&format!(
-                "{alias}.status IN ({})",
-                crate::sql::status::build_in(&BuildStatus::REQUEUEABLE)
-            )),
-            "{f}"
-        );
-        assert!(
-            f.contains(&format!("{alias}.status = {}", BuildStatus::Queued as i32)),
-            "{f}"
-        );
-        assert!(
-            f.contains(&format!(
-                "{alias}.status = {}",
-                BuildStatus::Building as i32
-            )),
-            "{f}"
+            f.contains(&format!("AS $$ SELECT {body} $$;")),
+            "{f}\n{body}"
         );
     }
 

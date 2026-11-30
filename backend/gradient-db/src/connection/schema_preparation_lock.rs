@@ -93,7 +93,6 @@ mod tests {
         let db = TestDatabase::create().await;
         let connection = db.connection();
         db.execute("DELETE FROM seaql_migrations").await;
-        let migrations = Migrator::migrations().len();
         let lock = take_schema_preparation_lock(&connection)
             .await
             .expect("test: acquire lock for schema preparation");
@@ -109,7 +108,7 @@ mod tests {
         assert_eq!(
             db.texts("SELECT count(*)::text FROM seaql_migrations")
                 .await,
-            [(migrations - 1).to_string()],
+            ["0"],
             "migration pending, lock held by another instance"
         );
 

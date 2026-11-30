@@ -968,6 +968,16 @@ mod tests {
         assert_eq!(open, expected_open);
     }
 
+    #[test]
+    fn blocking_index_uses_the_blocks_evaluation_predicate() {
+        let index = gradient_migration::index_sql("idx-derivation_build-blocks-evaluation");
+        let predicate = blocks_evaluation_predicate("derivation_build");
+        assert!(
+            index.ends_with(&format!(" WHERE {predicate};")),
+            "{index}\n{predicate}"
+        );
+    }
+
     #[tokio::test]
     async fn gates_and_promotable_predicates_accept_build_only_when_walked_named_wanted_and_cache_available_or_probe_has_no_blocking_deps_and_stored_drv()
      {
