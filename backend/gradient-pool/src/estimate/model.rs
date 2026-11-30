@@ -8,12 +8,13 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use gradient_types::ids::DerivationId;
+use serde::Serialize;
 
 use super::{BuildEstimate, LogCurve, log_cores};
 use crate::score::weights::{
-    BUILD_TIME_CORE_SLOPE, FEW_SAMPLES_SPREAD, MIN_INPUT_OVERLAP, MIN_SPREAD,
-    OWN_SAMPLE_CLIP_LOG_DISTANCE, OWN_SAMPLE_DECAY_DAYS, OWN_SAMPLE_PRIOR_WEIGHT, RAM_CORE_SLOPE,
-    REFERENCE_CORES, SIMILAR_BUILDS,
+    BUILD_TIME_CORE_SLOPE, FEW_SAMPLES_SPREAD, GROUP_PRIOR_MIN_SAMPLES, MIN_INPUT_OVERLAP,
+    MIN_SPREAD, OUTPUT_COUNT_BUCKETS, OWN_SAMPLE_CLIP_LOG_DISTANCE, OWN_SAMPLE_DECAY_DAYS,
+    OWN_SAMPLE_PRIOR_WEIGHT, RAM_CORE_SLOPE, REFERENCE_CORES, SIMILAR_BUILDS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,6 +48,7 @@ pub struct Sample {
     pub output_nar_bytes: Option<u64>,
     pub lower_bound: bool,
     pub created_at: NaiveDateTime,
+    pub traits: DerivationTraits,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +56,72 @@ pub struct GroupKey {
     pub architecture: String,
     pub pname: String,
     pub input_pnames: Vec<String>,
+    pub traits: DerivationTraits,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DerivationTraits {
+    pub required_features: Vec<String>,
+    pub prefer_local_build: bool,
+    pub outputs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorSource {
+    SimilarBuilds,
+    ArchitectureFeaturesLocalOutputs,
+    ArchitectureFeaturesLocal,
+    ArchitectureFeatures,
+    Features,
+    Architecture,
+}
+
+impl PriorSource {
+    const GROUPS: [(Self, usize); 5] = [
+        (
+            Self::ArchitectureFeaturesLocalOutputs,
+            GROUP_PRIOR_MIN_SAMPLES,
+        ),
+        (Self::ArchitectureFeaturesLocal, GROUP_PRIOR_MIN_SAMPLES),
+        (Self::ArchitectureFeatures, GROUP_PRIOR_MIN_SAMPLES),
+        (Self::Features, 1),
+        (Self::Architecture, 1),
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PriorGroup {
+    source: PriorSource,
+    architecture: Option<String>,
+    required_features: Vec<String>,
+    prefer_local_build: Option<bool>,
+    output_bucket: Option<u32>,
+}
+
+impl PriorGroup {
+    fn of(source: PriorSource, architecture: &str, traits: &DerivationTraits) -> Option<Self> {
+        let with = |by_architecture: bool, features: bool, local: bool, outputs: bool| PriorGroup {
+            source,
+            architecture: by_architecture.then(|| architecture.to_owned()),
+            required_features: if features {
+                traits.required_features.clone()
+            } else {
+                Vec::new()
+            },
+            prefer_local_build: local.then_some(traits.prefer_local_build),
+            output_bucket: outputs.then(|| traits.outputs.min(OUTPUT_COUNT_BUCKETS)),
+        };
+        Some(match source {
+            PriorSource::SimilarBuilds => return None,
+            PriorSource::ArchitectureFeaturesLocalOutputs => with(true, true, true, true),
+            PriorSource::ArchitectureFeaturesLocal => with(true, true, true, false),
+            PriorSource::ArchitectureFeatures => with(true, true, false, false),
+            PriorSource::Features if traits.required_features.is_empty() => return None,
+            PriorSource::Features => with(false, true, false, false),
+            PriorSource::Architecture => with(true, false, false, false),
+        })
+    }
 }
 
 pub fn input_overlap(a: &[String], b: &[String]) -> f64 {
@@ -71,6 +139,7 @@ impl Sample {
             architecture: self.architecture.clone(),
             pname: self.pname.clone(),
             input_pnames: self.input_pnames.clone(),
+            traits: self.traits.clone(),
         }
     }
 
@@ -99,7 +168,6 @@ impl Sample {
 struct Builds {
     newest: HashMap<String, Sample>,
     by_input: HashMap<String, Vec<String>>,
-    overall: HashMap<Target, LogCurve>,
 }
 
 impl Builds {
@@ -117,21 +185,7 @@ impl Builds {
                     .push(sample.pname.clone());
             }
         }
-        let overall = Target::ALL
-            .into_iter()
-            .filter_map(|target| {
-                let mut values: Vec<f64> = newest
-                    .values()
-                    .filter_map(|s| s.at_reference(target))
-                    .collect();
-                Some((target, median_curve(&mut values, target)?))
-            })
-            .collect();
-        Self {
-            newest,
-            by_input,
-            overall,
-        }
+        Self { newest, by_input }
     }
 
     fn similar(&self, key: &GroupKey) -> Vec<(f64, &Sample)> {
@@ -163,7 +217,7 @@ impl Builds {
             .collect();
         let total: f64 = points.iter().map(|(weight, _)| weight).sum();
         if total <= 0.0 {
-            return self.overall.get(&target).copied();
+            return None;
         }
         let mean = points.iter().map(|(w, v)| w * v).sum::<f64>() / total;
         let variance = points
@@ -196,22 +250,82 @@ fn median_curve(values: &mut [f64], target: Target) -> Option<LogCurve> {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     architectures: HashMap<String, Builds>,
+    group_priors: HashMap<PriorGroup, HashMap<Target, LogCurve>>,
 }
 
 impl Model {
     pub fn fit(samples: &[Sample]) -> Self {
         let mut by_architecture: HashMap<&str, Vec<&Sample>> = HashMap::new();
+        let mut group_values: HashMap<PriorGroup, HashMap<Target, Vec<f64>>> = HashMap::new();
         for sample in samples {
             by_architecture
                 .entry(&sample.architecture)
                 .or_default()
                 .push(sample);
+            if sample.lower_bound {
+                continue;
+            }
+            for (source, _) in PriorSource::GROUPS {
+                let Some(group) = PriorGroup::of(source, &sample.architecture, &sample.traits)
+                else {
+                    continue;
+                };
+                let values = group_values.entry(group).or_default();
+                for target in Target::ALL {
+                    if let Some(value) = sample.at_reference(target) {
+                        values.entry(target).or_default().push(value);
+                    }
+                }
+            }
         }
+        let min_samples: HashMap<PriorSource, usize> = PriorSource::GROUPS.into_iter().collect();
+        let group_priors = group_values
+            .into_iter()
+            .map(|(group, by_target)| {
+                let needed = min_samples[&group.source];
+                let curves = by_target
+                    .into_iter()
+                    .filter(|(_, values)| values.len() >= needed)
+                    .filter_map(|(target, mut values)| {
+                        Some((target, median_curve(&mut values, target)?))
+                    })
+                    .collect();
+                (group, curves)
+            })
+            .collect();
         Self {
             architectures: by_architecture
                 .into_iter()
                 .map(|(architecture, samples)| (architecture.to_owned(), Builds::new(samples)))
                 .collect(),
+            group_priors,
+        }
+    }
+
+    fn group_prior(&self, key: &GroupKey, target: Target) -> Option<(PriorSource, LogCurve)> {
+        PriorSource::GROUPS.into_iter().find_map(|(source, _)| {
+            let group = PriorGroup::of(source, &key.architecture, &key.traits)?;
+            Some((source, *self.group_priors.get(&group)?.get(&target)?))
+        })
+    }
+
+    fn prior(
+        &self,
+        builds: &Builds,
+        similar: &[(f64, &Sample)],
+        key: &GroupKey,
+        target: Target,
+    ) -> Option<(PriorSource, LogCurve)> {
+        let group = self.group_prior(key, target);
+        match (builds.curve(similar, target), group) {
+            (Some(from_similar), Some(group))
+                if target == Target::BuildTime
+                    && group.1.at_reference > from_similar.at_reference =>
+            {
+                Some(group)
+            }
+            (Some(from_similar), _) => Some((PriorSource::SimilarBuilds, from_similar)),
+            (None, group) => group,
         }
     }
 
@@ -225,10 +339,12 @@ impl Model {
             return BuildEstimate::default();
         };
         let similar = builds.similar(key);
-        let curve = |target: Target| Some(blend(builds.curve(&similar, target)?, own, target));
+        let prior = |target: Target| self.prior(builds, &similar, key, target);
+        let curve = |target: Target| Some(blend(prior(target)?.1, own, target));
         BuildEstimate {
             ram: curve(Target::Ram),
             build_time: curve(Target::BuildTime),
+            build_time_prior: prior(Target::BuildTime).map(|(source, _)| source),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,
@@ -318,7 +434,7 @@ fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> 
         let mut values: Vec<f64> = measured.iter().map(|m| m.value).collect();
         values.sort_by(f64::total_cmp);
         let middle = values.len() / 2;
-        let median = if values.len() % 2 == 0 {
+        let median = if values.len().is_multiple_of(2) {
             f64::midpoint(values[middle - 1], values[middle])
         } else {
             values[middle]
@@ -349,6 +465,7 @@ mod tests {
             output_nar_bytes: Some(1_000_000),
             lower_bound: false,
             created_at: now(),
+            traits: DerivationTraits::default(),
         }
     }
 
@@ -555,6 +672,162 @@ mod tests {
 
         assert_eq!((estimate.ram, estimate.build_time), (None, None));
         assert!(Model::fit(&[]).estimate(&other, &[]).ram.is_none());
+    }
+
+    fn traits(features: &[&str], prefer_local_build: bool, outputs: u32) -> DerivationTraits {
+        DerivationTraits {
+            required_features: features.iter().map(|f| (*f).to_owned()).collect(),
+            prefer_local_build,
+            outputs,
+        }
+    }
+
+    fn grouped(
+        architecture: &str,
+        traits: &DerivationTraits,
+        ms: f64,
+        count: usize,
+    ) -> Vec<Sample> {
+        (0..count)
+            .map(|i| {
+                let mut built = sample(&format!("{architecture}-{ms}-{i}"), &[], 16, 1_000, ms);
+                built.architecture = architecture.into();
+                built.traits = traits.clone();
+                built
+            })
+            .collect()
+    }
+
+    fn cold(inputs: &[&str], traits: DerivationTraits) -> GroupKey {
+        GroupKey {
+            traits,
+            ..key("never-built", inputs)
+        }
+    }
+
+    fn build_time_prior(model: &Model, key: &GroupKey) -> (Option<PriorSource>, f64) {
+        let estimate = model.estimate(key, &[]);
+        (estimate.build_time_prior, estimate.build_ms(16).unwrap())
+    }
+
+    fn assert_near(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-6 * expected,
+            "{actual} != {expected}"
+        );
+    }
+
+    #[test]
+    fn the_group_prior_takes_the_most_specific_group_with_five_builds() {
+        let big = traits(&["big-parallel"], false, 1);
+        let mut samples = grouped("x86_64-linux", &big, 100_000.0, 5);
+        samples.extend(grouped(
+            "x86_64-linux",
+            &traits(&["big-parallel"], true, 1),
+            1_000.0,
+            5,
+        ));
+        let model = Model::fit(&samples);
+
+        let (source, ms) = build_time_prior(&model, &cold(&[], big));
+
+        assert_eq!(source, Some(PriorSource::ArchitectureFeaturesLocalOutputs));
+        assert_near(ms, 100_000.0);
+    }
+
+    #[test]
+    fn the_group_prior_falls_back_one_level_at_a_time() {
+        let mut samples = grouped(
+            "x86_64-linux",
+            &traits(&["big-parallel"], false, 1),
+            100_000.0,
+            4,
+        );
+        samples.extend(grouped(
+            "x86_64-linux",
+            &traits(&["big-parallel"], false, 2),
+            50_000.0,
+            5,
+        ));
+        let model = Model::fit(&samples);
+
+        for (wanted, expected) in [
+            (
+                traits(&["big-parallel"], false, 1),
+                PriorSource::ArchitectureFeaturesLocal,
+            ),
+            (
+                traits(&["big-parallel"], true, 1),
+                PriorSource::ArchitectureFeatures,
+            ),
+            (traits(&[], false, 1), PriorSource::Architecture),
+        ] {
+            let (source, ms) = build_time_prior(&model, &cold(&[], wanted));
+
+            assert_eq!(source, Some(expected));
+            assert_near(ms, 50_000.0);
+        }
+    }
+
+    #[test]
+    fn one_build_with_the_same_features_on_another_architecture_comes_before_the_architecture_median()
+     {
+        let kvm = traits(&["kvm"], false, 1);
+        let mut samples = grouped("aarch64-linux", &kvm, 1_000_000.0, 1);
+        samples.extend(grouped("x86_64-linux", &traits(&[], false, 1), 1_000.0, 5));
+        let model = Model::fit(&samples);
+
+        let (source, ms) = build_time_prior(&model, &cold(&[], kvm));
+
+        assert_eq!(source, Some(PriorSource::Features));
+        assert_near(ms, 1_000_000.0);
+    }
+
+    #[test]
+    fn similar_builds_below_the_group_prior_are_raised_to_it() {
+        let big = traits(&["big-parallel"], false, 1);
+        let mut samples = grouped("x86_64-linux", &big, 1_000_000.0, 5);
+        samples.push(sample("small", &["cc", "make"], 16, 1_000, 1_000.0));
+        let model = Model::fit(&samples);
+
+        let (source, ms) = build_time_prior(&model, &cold(&["cc", "make"], big));
+
+        assert_eq!(source, Some(PriorSource::ArchitectureFeaturesLocalOutputs));
+        assert_near(ms, 1_000_000.0);
+    }
+
+    #[test]
+    fn similar_builds_above_the_group_prior_are_kept() {
+        let big = traits(&["big-parallel"], false, 1);
+        let mut samples = grouped("x86_64-linux", &big, 1_000.0, 5);
+        samples.push(sample("large", &["cc", "make"], 16, 1_000, 1_000_000.0));
+        let model = Model::fit(&samples);
+
+        let (source, ms) = build_time_prior(&model, &cold(&["cc", "make"], big));
+
+        assert_eq!(source, Some(PriorSource::SimilarBuilds));
+        assert_near(ms, 1_000_000.0);
+    }
+
+    #[test]
+    fn own_builds_blend_with_an_unchanged_prior_as_before() {
+        let big = traits(&["big-parallel"], false, 1);
+        let mut samples = grouped("x86_64-linux", &big, 1_000.0, 5);
+        samples.push(sample("other", &["cc"], 16, 1_000, 10_000.0));
+        let model = Model::fit(&samples);
+        let lib = GroupKey {
+            traits: big,
+            ..key("lib", &["cc"])
+        };
+        let built = sample("lib", &["cc"], 16, 1_000, 20_000.0);
+
+        let estimate = model.estimate(&lib, &[(1.0, &built)]);
+
+        let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (1.0 + OWN_SAMPLE_PRIOR_WEIGHT);
+        let expected = 20_000f64.ln() + model_share * (10_000f64.ln() - 20_000f64.ln());
+        let curve = estimate.build_time.unwrap();
+        assert!((curve.at_reference - expected).abs() < 1e-9, "{curve:?}");
+        assert_eq!(estimate.build_time_prior, Some(PriorSource::SimilarBuilds));
     }
 
     fn built_days_ago(ms: f64, days: i64) -> Sample {

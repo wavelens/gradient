@@ -237,6 +237,7 @@ mod tests {
                 output_nar_bytes: None,
                 lower_bound: oom,
                 created_at: gradient_types::now(),
+                traits: Default::default(),
             },
         }
     }

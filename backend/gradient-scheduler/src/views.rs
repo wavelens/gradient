@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_pool::estimate::PriorSource;
 use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_pool::score::{BuildEstimate, CoreChoice, DerivationRef, JobContext, WorkerContext};
 use gradient_wire::types::{FlakeStep, GradientCapabilities};
@@ -61,6 +62,7 @@ pub struct EstimateView {
     pub build_ms: Option<u64>,
     pub output_nar_bytes: Option<u64>,
     pub similar_builds: Vec<(String, f64)>,
+    pub build_time_prior: Option<PriorSource>,
 }
 
 impl EstimateView {
@@ -78,6 +80,7 @@ impl EstimateView {
             build_ms: estimate.build_ms(cores).map(|ms| ms.round() as u64),
             output_nar_bytes: estimate.output_nar_bytes,
             similar_builds: estimate.similar_builds.clone(),
+            build_time_prior: estimate.build_time_prior,
         }
     }
 }

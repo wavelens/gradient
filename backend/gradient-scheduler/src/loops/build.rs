@@ -31,7 +31,7 @@ use crate::pending_job_input_store_paths::{
     stored_store_path_to_bloom_filter_probe_words,
 };
 use gradient_entity::store_path_mapping::StorePathMapper;
-use gradient_pool::estimate::{BuildEstimate, GroupKey};
+use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey};
 use gradient_wire::types::{
     BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CacheInfo, DerivationOutput, Realisation,
     RequiredPath,
@@ -521,10 +521,30 @@ impl BuildAssignMaps {
                         Some((shared_build.derivation, *project))
                     })
                     .collect();
+                let traits_by_derivation: HashMap<DerivationId, DerivationTraits> = derivations
+                    .iter()
+                    .map(|(id, drv)| {
+                        let mut required_features: Vec<String> = features_by_drv
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|feature| feature_names.get(feature).cloned())
+                            .collect();
+                        required_features.sort_unstable();
+                        let outputs = self_outputs.get(id).map_or(0, Vec::len);
+                        let traits = DerivationTraits {
+                            required_features,
+                            prefer_local_build: drv.prefer_local_build,
+                            outputs: clamp_to_u32(outputs),
+                        };
+                        (*id, traits)
+                    })
+                    .collect();
                 estimates_for(
                     db,
                     history,
                     &derivations,
+                    &traits_by_derivation,
                     &driving_project_by_derivation,
                     &deps_by_drv,
                     &dep_drv_ids,
@@ -856,6 +876,7 @@ async fn estimates_for(
     db: &WorkerDb,
     history: &BuildHistory,
     derivations: &HashMap<DerivationId, MDerivation>,
+    traits_by_derivation: &HashMap<DerivationId, DerivationTraits>,
     driving_project_by_derivation: &HashMap<DerivationId, ProjectId>,
     deps_by_drv: &HashMap<DerivationId, Vec<DerivationId>>,
     dep_drv_ids: &[DerivationId],
@@ -882,6 +903,7 @@ async fn estimates_for(
                 architecture: drv.architecture.clone(),
                 pname: drv.history_name().to_owned(),
                 input_pnames,
+                traits: traits_by_derivation.get(id).cloned().unwrap_or_default(),
             };
             let estimate = history.estimate(&key, *id, project);
             ((*id, project), (key, estimate))
