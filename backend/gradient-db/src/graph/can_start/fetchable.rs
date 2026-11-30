@@ -43,7 +43,7 @@ fn parents_counted(alias: &str) -> String {
 pub(super) static SEED_BLOCKING_DEPS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE derivation_build db SET blocking_deps = {count} \
-         WHERE db.derivation = ANY($1::uuid[])",
+         WHERE db.derivation = ANY($1::uuid[]) AND db.blocking_deps <> {count}",
         count = blocking_dependency_count("db"),
     )
 });
@@ -432,6 +432,42 @@ mod tests {
         db.finish().await;
 
         assert_eq!((seeded, moved, after), (1, true, 1));
+    }
+
+    #[tokio::test]
+    async fn seed_rewrites_a_changed_counter_and_leaves_an_unchanged_row_unwritten() {
+        let [dependency, parent] = ["1", "2"];
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&gate_path(dependency))
+            .derivation(&gate_path(parent))
+            .depends_on(&gate_path(dependency))
+            .into_database()
+            .await;
+        reset_gate_counters(&db).await;
+        let connection = db.connection();
+        let parent_id = db.id_of(&gate_path(parent)).await;
+        let row_version = format!(
+            "SELECT xmin::text || ctid::text FROM derivation_build WHERE derivation = '{parent_id}'"
+        );
+        let mut seeded = Vec::new();
+        let mut versions = Vec::new();
+        for _ in 0..2 {
+            let txn = connection.begin().await.unwrap();
+            let lock = lock_seed_shared_builds(&txn, &[parent_id]).await.unwrap();
+            let changed = seed_blocking_deps(&lock).await.unwrap();
+            drop(lock);
+            txn.commit().await.unwrap();
+            seeded.push((
+                changed,
+                db.shared_build(&gate_path(parent)).await.blocking_deps,
+            ));
+            versions.extend(db.texts(&row_version).await);
+        }
+        db.finish().await;
+
+        assert_eq!(seeded, [(1, 1), (0, 1)]);
+        assert_eq!(versions[0], versions[1]);
     }
 
     #[tokio::test]
