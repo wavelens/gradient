@@ -325,6 +325,39 @@ async fn export_rows_include_dependency_build_job_phase_path_and_cluster_member_
     db.finish().await;
 }
 
+#[tokio::test]
+async fn exported_attempt_whose_job_was_deleted_names_no_job() {
+    let (collected, kept) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let a = drv('a', "a");
+    let db = shape()
+        .evaluation(collected)
+        .derivation(&a)
+        .job()
+        .attempt(AttemptOutcome::Built, None)
+        .evaluation(kept)
+        .derivation(&a)
+        .job()
+        .into_database()
+        .await;
+    let deleted_job = db.job(collected, &a).await.expect("collected job").id;
+    db.execute(&format!("DELETE FROM build_job WHERE id = '{deleted_job}'"))
+        .await;
+
+    assert_eq!(
+        exported_column(&db, "build_attempt", "id", kept).await,
+        ids(db.attempts(&a).await.into_iter().map(|attempt| attempt.id))
+    );
+    assert_eq!(
+        exported_column(&db, "build_attempt", "build_job", kept).await,
+        BTreeSet::new()
+    );
+    assert_eq!(
+        exported_column(&db, "build_job", "id", kept).await,
+        ids([db.job(kept, &a).await.expect("kept job").id])
+    );
+    db.finish().await;
+}
+
 async fn seed_credential_rows(db: &TestDatabase) -> Vec<String> {
     let conn = db.connection();
     let owner = user_id();

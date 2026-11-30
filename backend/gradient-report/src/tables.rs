@@ -416,7 +416,7 @@ pub fn eval_scope_tables() -> &'static [TableSpec] {
             "build_attempt",
             "CREATE TABLE build_attempt (id TEXT, build_job TEXT, derivation_build TEXT, dispatched_job TEXT, substitute INTEGER, outcome INTEGER, reason INTEGER, failure_message TEXT, build_context TEXT, build_started_at TEXT, build_finished_at TEXT, created_at TEXT)",
             concat!(
-                "SELECT a.id::text, a.build_job::text, a.derivation_build::text, a.dispatched_job::text, a.substitute::int::text, a.outcome::text, a.reason::text, a.failure_message::text, a.build_context::text, a.build_started_at::text, a.build_finished_at::text, a.created_at::text FROM build_attempt a WHERE a.derivation_build IN (",
+                "SELECT a.id::text, job.id::text, a.derivation_build::text, a.dispatched_job::text, a.substitute::int::text, a.outcome::text, a.reason::text, a.failure_message::text, a.build_context::text, a.build_started_at::text, a.build_finished_at::text, a.created_at::text FROM build_attempt a LEFT JOIN build_job job ON job.id = a.build_job WHERE a.derivation_build IN (",
                 own_shared_builds!(),
                 ")"
             ),

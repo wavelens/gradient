@@ -88,8 +88,9 @@ pub enum AttemptFailureReason {
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: BuildAttemptId,
-    /// `None` is set once the driving evaluation is garbage-collected. The attempt and its log are
-    /// kept with the `derivation_build` shared build until the derivation is reclaimed.
+    /// Still names the job after garbage collection deletes it, so readers join `build_job`. The
+    /// attempt and its log are kept with the `derivation_build` shared build until the derivation
+    /// is reclaimed.
     pub build_job: Option<BuildJobId>,
     pub derivation_build: DerivationBuildId,
     pub dispatched_job: Option<DispatchedJobId>,
@@ -117,8 +118,7 @@ pub enum Relation {
     #[sea_orm(
         belongs_to = "super::build_job::Entity",
         from = "Column::BuildJob",
-        to = "super::build_job::Column::Id",
-        on_delete = "SetNull"
+        to = "super::build_job::Column::Id"
     )]
     BuildJob,
     #[sea_orm(

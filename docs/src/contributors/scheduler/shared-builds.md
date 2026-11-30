@@ -32,7 +32,7 @@ flowchart LR
 |---|---|---|
 | `derivation_build.derivation` | `CASCADE` | A shared build gets removed together with its derivation |
 | `build_job.evaluation` | `CASCADE` | Garbage collection of an evaluation also removes its links |
-| `build_attempt.build_job` | `SET NULL` | An attempt and its log can outlive the evaluation that drove them |
+| `build_attempt.build_job` | No key | An attempt and its log can outlive the evaluation that drove them. The column keeps the id of the deleted job and readers join `build_job`, so such an attempt counts for no evaluation |
 | `build_attempt.derivation_build` | `CASCADE` | Attempts get removed together with their shared build |
 
 ## Sharing

@@ -20,7 +20,8 @@ crate::sql! {
     SUBSTITUTE_MISS_COUNTS = r#"SELECT ba.derivation_build AS shared_build, bj.evaluation AS evaluation,
                           count(*) AS misses
                    FROM build_attempt ba
-                   JOIN build_job bj ON bj.id = ba.build_job
+                   JOIN (SELECT j.id, j.evaluation FROM build_job j
+                         WHERE j.derivation_build = ANY($1) OFFSET 0) bj ON bj.id = ba.build_job
                    WHERE ba.derivation_build = ANY($1) AND ba.reason = $2
                    GROUP BY ba.derivation_build, bj.evaluation"#,
         params = [SharedBuildIds(64), Int(0)];
@@ -432,6 +433,40 @@ mod tests {
         assert_eq!(attempt.reason, Some(AttemptFailureReason::WorkerLost));
         assert_eq!(attempt.failure_message.as_deref(), Some("lost"));
         assert!(attempt.build_finished_at.is_some());
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn attempts_whose_job_was_deleted_count_for_no_evaluation() {
+        let (kept, collected) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let miss = Some(AttemptFailureReason::SubstituteUnavailable);
+        let db = shape()
+            .evaluation(kept)
+            .derivation(BUILT)
+            .job()
+            .attempt(AttemptOutcome::Failed, miss)
+            .evaluation(collected)
+            .derivation(BUILT)
+            .job()
+            .attempt(AttemptOutcome::Failed, miss)
+            .attempt(AttemptOutcome::Failed, miss)
+            .into_database()
+            .await;
+        let shared_build = db.shared_build(BUILT).await.id;
+        let latest = latest_attempt_evaluation(&db.connection(), shared_build).await;
+        assert_eq!(latest.expect("the query runs"), Some(collected));
+
+        let deleted_job = db.job(collected, BUILT).await.expect("collected job").id;
+        db.execute(&format!("DELETE FROM build_job WHERE id = '{deleted_job}'"))
+            .await;
+
+        let latest = latest_attempt_evaluation(&db.connection(), shared_build).await;
+        assert_eq!(latest.expect("the query runs"), Some(kept));
+        let misses = substitute_miss_counts(&db.connection(), &[shared_build]).await;
+        assert_eq!(
+            misses.expect("the query runs"),
+            [((shared_build, kept), 1)].into()
+        );
         db.finish().await;
     }
 }
