@@ -56,5 +56,5 @@ gradient-graph = { workspace = true, features = ["testing"] }
 gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 proptest    = { workspace = true }
-tokio       = { workspace = true, features = ["macros", "sync", "time", "rt-multi-thread"] }
+tokio       = { workspace = true, features = ["macros", "sync", "time", "rt-multi-thread", "test-util"] }
 wiremock    = { workspace = true }

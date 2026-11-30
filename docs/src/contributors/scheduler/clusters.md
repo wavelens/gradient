@@ -61,7 +61,7 @@ The `claim_cluster` function in `backend/gradient-db/src/scheduling/cluster/clai
 | Running | Active jobs, marked with its attempt | A reject, a revoked peer or a disconnect can never requeue a member as a single job. |
 
 - Member evaluations always run in one job, never as a split fetch-only job. A split job can place its follow-up outside the cluster. Companions of a [split evaluation](#split-evaluations) evaluate from the source the primary fetched.
-- An empty answer to `RequestJob` record an idle slot `(worker, kind)` for the worker. An assignment, a full worker or a disconnect clear the slot. The planner can ignore entries older than 25 s (two worker heartbeats). Idle slots give the planner the only view of free capacity.
+- An empty answer to `RequestJob` record an idle slot `(worker, kind)` for the worker. An assignment, a full worker or a disconnect clear the slot. A lost or failed claim keeps it while the worker has free capacity. The planner can ignore entries older than 25 s (two worker heartbeats). Idle slots give the planner the only view of free capacity.
 - The placement pass can score members against the [store summary](../proto/capabilities-and-dispatch.md#store-summary) of each connected worker. The function for single-job assignment (`take_best_of_kind`) cannot select a member.
 
 ## Placement

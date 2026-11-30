@@ -14,8 +14,9 @@ use gradient_types::InputError;
 use gradient_wire::types::{InputOutcome, JobKind};
 
 use super::{
-    A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar,
-    remove_jobs_available_for_requested_kinds_signals, w_all, w_network_eval, w_network_secrets,
+    A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, jobs_available_signal_for_one_kind,
+    output_nar, remove_jobs_available_for_requested_kinds_signals, w_all, w_network_eval,
+    w_network_secrets,
 };
 
 const W1: &str = "w1";
@@ -718,6 +719,40 @@ async fn i10_a_running_fetch_takes_a_build_slot() {
     assert_eq!(build.job_id(), case.key(A).await, "after 3: build:A");
     case.signals(W2);
     case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn i10b_a_finished_fetch_signals_its_worker_for_a_build_queued_during_the_fetch() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().evalq(e1).one(e2, A, A_OUT)).await;
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_all()).await;
+    case.idle(W2, JobKind::Build).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    let fetches = fetch_signals(&case, W2);
+    let [SessionSignal::FetchInput { fetch_id, .. }] = fetches.as_slice() else {
+        panic!("after 1: W2 gets one FetchInput, got {fetches:?}");
+    };
+    case.admit_startable_moves().await;
+    assert_eq!(
+        case.signals(W2),
+        vec![],
+        "after 1: the fetch holds the only build slot of W2"
+    );
+    case.check("step 1").await;
+
+    case.input_fetched(W2, fetch_id, fetched()).await;
+    case.signals(W1);
+    assert_eq!(
+        case.signals(W2),
+        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
+        "after 2: signals(W2)"
+    );
+    case.check("step 2").await;
 
     case.finish().await;
 }

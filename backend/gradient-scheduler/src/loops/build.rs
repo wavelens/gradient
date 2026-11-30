@@ -973,7 +973,25 @@ pub(crate) async fn resync_startable_set(scheduler: &Scheduler) -> anyhow::Resul
         );
     }
 
-    enqueue_startable_shared_builds(scheduler, shared_builds).await
+    admit_untracked_startable_builds(scheduler, shared_builds).await
+}
+
+pub(crate) async fn admit_untracked_startable_builds(
+    scheduler: &Scheduler,
+    shared_builds: Vec<MDerivationBuild>,
+) -> anyhow::Result<()> {
+    let keys = shared_builds
+        .iter()
+        .map(|a| crate::jobs::build_job_key(a.id))
+        .collect();
+    let untracked: HashSet<String> = scheduler.untracked(keys).await.into_iter().collect();
+    scheduler.db.memory.startable_set.enter(
+        shared_builds
+            .iter()
+            .filter(|a| untracked.contains(&crate::jobs::build_job_key(a.id)))
+            .map(|a| a.derivation),
+    );
+    admit_startable_moves(scheduler).await
 }
 
 async fn enqueue_startable_shared_builds(
