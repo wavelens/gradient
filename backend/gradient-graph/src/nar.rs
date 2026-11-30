@@ -916,8 +916,8 @@ ON CONFLICT (cache, store_path_hash) DO UPDATE SET
 WHERE cached_path_signature.cached_path = excluded.cached_path
 "#,
         params = [
-            NewUuids(64), CachedPathIds(64), RepeatedCacheIds(64), Texts("", 64),
-            Texts("2026-01-01 00:00:00", 64), Ints(-1, 64),
+            NewUuids(32), CachedPathIds(32), RepeatedCacheIds(32), Texts("", 32),
+            Texts("2026-01-01 00:00:00", 32), Ints(-1, 32),
         ];
 }
 
