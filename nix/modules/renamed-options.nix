@@ -8,15 +8,17 @@
   option = path: [ "services" "gradient" ] ++ path;
   removed = path: lib.mkRemovedOptionModule (option path);
 
-  removedStateOptions = [ ];
+  removedStateOptions = [
+    { path = [ "tasks" "*" "wildcard" ]; isRemoved = lib.isString; reason = "the comma-separated string became a list of patterns, such as [ \"packages.x86_64-linux.*\" ]"; }
+  ];
 
-  findDefinitionPathsMatchingPattern = value: pattern:
+  findDefinitionPathsMatchingPattern = isRemoved: value: pattern:
     let
       key = lib.head pattern;
       rest = lib.tail pattern;
-      prefixed = name: child: map (path: [ name ] ++ path) (findDefinitionPathsMatchingPattern child rest);
+      prefixed = name: child: map (path: [ name ] ++ path) (findDefinitionPathsMatchingPattern isRemoved child rest);
     in
-    if pattern == [ ] then [ [ ] ]
+    if pattern == [ ] then lib.optional (isRemoved value) [ ]
     else if key == "*" && lib.isAttrs value then lib.concatLists (lib.mapAttrsToList prefixed value)
     else if key == "*" && lib.isList value then lib.concatLists (lib.imap0 (index: prefixed (toString index)) value)
     else if lib.isAttrs value && value ? ${key} then prefixed key value.${key}
@@ -29,7 +31,7 @@ in {
       map (path: let option = lib.concatStringsSep "." path; in {
         assertion = false;
         message = "Gradient removed the option `services.gradient.state.${option}' that was defined in ${def.file}: ${r.reason}.";
-      }) (findDefinitionPathsMatchingPattern def.value r.path)
+      }) (findDefinitionPathsMatchingPattern (r.isRemoved or (_: true)) def.value r.path)
     ) removedStateOptions
   ) options.services.gradient.state.definitionsWithLocations;
 }

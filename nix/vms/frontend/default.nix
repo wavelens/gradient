@@ -224,7 +224,7 @@ in {
               display_name = "Failing Task";
               description = "One build failed in this task.";
               repository = "git://gradient.local/test";
-              wildcard = "packages.**.buildFail,packages.**.lib1";
+              wildcard = [ "packages.**.buildFail" "packages.**.lib1" ];
               created_by = "alice";
               triggers = [
                 {
@@ -239,7 +239,7 @@ in {
               display_name = "Exec Task";
               description = "One exec job per task.";
               repository = "git://gradient.local/exec";
-              wildcard = "apps.x86_64-linux.*";
+              wildcard = [ "apps.x86_64-linux.*" ];
               exec_enabled = true;
               created_by = "admin";
               triggers = [
@@ -255,7 +255,7 @@ in {
               display_name = "MyTask";
               description = "My Test Task";
               repository = "git://gradient.local/test";
-              wildcard = "packages.**.buildWait5Sec,packages.**.deployment";
+              wildcard = [ "packages.**.buildWait5Sec" "packages.**.deployment" ];
               keep_evaluations = 10;
               created_by = "admin";
               triggers = [

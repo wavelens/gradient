@@ -7,6 +7,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 The sections for each release cover only the work that admins do after an upgrade, and the changes that users see. New features are in the release notes.
 
+## 2.2
+
+### Task Wildcard
+
+- Task wildcards in `services.gradient.state.tasks.<name>.wildcard` are lists of patterns now.
+- A comma-separated string from 2.1 fails the evaluation with a message that names the task.
+
 ## 2.1
 
 ### Fork Pull Requests

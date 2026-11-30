@@ -11,6 +11,7 @@ use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::input::check_allowed_uri_prefix_has_remote_nix_scheme;
 use gradient_types::input::check_task_name;
 use gradient_types::triggers::TriggerType;
+use gradient_types::wildcard::Wildcard;
 use gradient_types::{ActionType, RepositoryLocation};
 use sea_orm::Iterable;
 use std::collections::{HashMap, HashSet};
@@ -54,6 +55,11 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         if let Err(e) = RepositoryLocation::check(&task.repository) {
             errors.push(format!("tasks.{}.repository", task.name), e.to_string());
         }
+
+        errors.record_input_error_at_field(
+            format!("tasks.{}.wildcard", task.name),
+            task.wildcard.join(",").parse::<Wildcard>().map(drop),
+        );
 
         if task.keep_evaluations < 1 {
             errors.push(

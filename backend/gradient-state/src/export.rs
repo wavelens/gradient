@@ -468,7 +468,11 @@ fn export_task(
         id: Some(task.id.to_string()),
         description: opt(&task.description),
         repository: task.repository.clone(),
-        wildcard: task.wildcard.clone(),
+        wildcard: task
+            .wildcard
+            .split(',')
+            .map(|pattern| pattern.trim().to_owned())
+            .collect(),
         active: task.active,
         created_by: name_or_blank(username, task.created_by),
         keep_evaluations: task.keep_evaluations,
@@ -867,6 +871,22 @@ mod tests {
         let reread: StateTask =
             serde_json::from_value(serde_json::to_value(&exported).unwrap()).unwrap();
         assert!(reread.exec_enabled);
+    }
+
+    #[test]
+    fn wildcard_of_a_task_exports_as_a_list_of_patterns() {
+        let task = gradient_entity::task::Model {
+            name: "web".into(),
+            wildcard: "packages.**,!packages.x86_64-linux.broken".into(),
+            ..Default::default()
+        };
+
+        let exported =
+            serde_json::to_value(export_task(&task, &HashMap::new(), &HashMap::new())).unwrap();
+        assert_eq!(
+            exported["wildcard"],
+            serde_json::json!(["packages.**", "!packages.x86_64-linux.broken"])
+        );
     }
 
     #[test]

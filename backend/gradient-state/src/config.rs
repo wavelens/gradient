@@ -86,7 +86,7 @@ pub struct StateTask {
     pub description: Option<String>,
     pub repository: String,
     #[serde(default = "default_wildcard")]
-    pub wildcard: String,
+    pub wildcard: Vec<String>,
     #[serde(default = "default_true")]
     pub active: bool,
     pub created_by: String,
@@ -459,8 +459,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_wildcard() -> String {
-    DEFAULT_TASK_WILDCARD.to_string()
+fn default_wildcard() -> Vec<String> {
+    vec![DEFAULT_TASK_WILDCARD.to_string()]
 }
 
 fn default_upstream_caches() -> Vec<StateUpstream> {
