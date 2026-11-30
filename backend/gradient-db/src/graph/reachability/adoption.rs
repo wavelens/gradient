@@ -61,7 +61,8 @@ fn adopt_insert() -> &'static str {
      (id, evaluation, derivation, derivation_build, score, score_breakdown, created_at) \
      SELECT uuidv7(), p.evaluation, p.derivation, db.id, 0, '{}'::jsonb, \
      (now() AT TIME ZONE 'UTC') \
-     FROM pending p JOIN derivation_build db ON db.derivation = p.derivation \
+     FROM pending p CROSS JOIN LATERAL (SELECT db.id FROM derivation_build db \
+                                        WHERE db.derivation = p.derivation OFFSET 0) db \
      ON CONFLICT (evaluation, derivation) DO NOTHING \
      RETURNING evaluation, derivation"
 }
