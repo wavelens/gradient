@@ -254,13 +254,77 @@ pub fn fetchable_predicate(alias: &str) -> String {
 
 /// The presence predicate must count every content variant of each output hash. A check in `store_path_content_variant_reader_choice` at read time tells whether a reader can consume that variant.
 pub fn present_predicate(alias: &str) -> String {
+    let [has_output, no_needed_output_without_cached_path] =
+        shared_build_complete_conditions(alias).presence;
     format!(
-        "(EXISTS (SELECT 1 FROM derivation_output o2 WHERE o2.derivation = {alias}.derivation) \
-         AND NOT EXISTS (SELECT 1 FROM derivation_output o \
-                         WHERE o.derivation = {alias}.derivation AND {needed_without_cached_path}))",
+        "({} AND {})",
+        has_output.when_complete, no_needed_output_without_cached_path.when_complete
+    )
+}
+
+struct SharedBuildCompletenessConditions {
+    no_missing_runtime_dependency: CompletenessCondition,
+    presence: [CompletenessCondition; 2],
+}
+
+struct CompletenessCondition {
+    when_complete: String,
+    when_incomplete: String,
+}
+
+fn shared_build_complete_conditions(alias: &str) -> SharedBuildCompletenessConditions {
+    let has_output = format!(
+        "EXISTS (SELECT 1 FROM derivation_output o2 WHERE o2.derivation = {alias}.derivation)"
+    );
+    let has_needed_output_without_cached_path = format!(
+        "EXISTS (SELECT 1 FROM derivation_output o \
+         WHERE o.derivation = {alias}.derivation AND {needed_without_cached_path})",
         needed_without_cached_path =
             sql_condition_for_needed_output_without_cached_path("o", alias),
+    );
+    SharedBuildCompletenessConditions {
+        no_missing_runtime_dependency: CompletenessCondition {
+            when_complete: format!("{alias}.missing_runtime_deps = 0"),
+            when_incomplete: format!("{alias}.missing_runtime_deps <> 0"),
+        },
+        presence: [
+            CompletenessCondition {
+                when_incomplete: format!("NOT {has_output}"),
+                when_complete: has_output,
+            },
+            CompletenessCondition {
+                when_complete: format!("NOT {has_needed_output_without_cached_path}"),
+                when_incomplete: has_needed_output_without_cached_path,
+            },
+        ],
+    }
+}
+
+fn shared_builds_where_any_holds_sql<'a>(
+    conditions: impl IntoIterator<Item = &'a CompletenessCondition>,
+) -> String {
+    conditions
+        .into_iter()
+        .map(|condition| {
+            format!(
+                "SELECT db.derivation FROM derivation_build db WHERE {}",
+                condition.when_incomplete
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ")
+}
+
+/// One `UNION` branch per violated condition, so Postgres can plan each one as a set-wise anti or semi join.
+pub fn incomplete_shared_builds_sql() -> String {
+    let conditions = shared_build_complete_conditions("db");
+    shared_builds_where_any_holds_sql(
+        std::iter::once(&conditions.no_missing_runtime_dependency).chain(&conditions.presence),
     )
+}
+
+pub fn shared_builds_not_present_sql() -> String {
+    shared_builds_where_any_holds_sql(&shared_build_complete_conditions("db").presence)
 }
 
 pub fn sql_condition_for_needed_output_without_cached_path(output: &str, build: &str) -> String {
@@ -285,7 +349,10 @@ pub fn present_value(alias: &str) -> String {
 
 pub fn shared_build_complete_predicate(alias: &str) -> String {
     format!(
-        "({alias}.missing_runtime_deps = 0 AND {present})",
+        "({} AND {present})",
+        shared_build_complete_conditions(alias)
+            .no_missing_runtime_dependency
+            .when_complete,
         present = present_predicate(alias),
     )
 }
@@ -1094,5 +1161,66 @@ mod tests {
 
         assert_eq!(fetchable, expected_fetchable);
         assert_eq!(incomplete, expected_incomplete);
+    }
+
+    #[tokio::test]
+    async fn incomplete_shared_builds_set_matches_the_negated_complete_predicate() {
+        let path = |key: &str| format!("/nix/store/{}-complete.drv", key.repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(gradient_entity::ids::EvaluationId::now_v7())
+            .derivation(&path("1"))
+            .output(&"1".repeat(32))
+            .build_status(BuildStatus::Completed)
+            .cached_path(&"1".repeat(32), "1")
+            .derivation(&path("2"))
+            .output(&"2".repeat(32))
+            .build_status(BuildStatus::Completed)
+            .cached_path(&"2".repeat(32), "2")
+            .derivation(&path("3"))
+            .output(&"3".repeat(32))
+            .unneeded_output(&format!("{}d", "3".repeat(31)), "dev")
+            .build_status(BuildStatus::Completed)
+            .cached_path(&"3".repeat(32), "3")
+            .derivation(&path("4"))
+            .output(&"4".repeat(32))
+            .unneeded_output(&format!("{}d", "4".repeat(31)), "dev")
+            .build_status(BuildStatus::Completed)
+            .derivation(&path("5"))
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET missing_runtime_deps = 0; \
+             UPDATE derivation_build SET missing_runtime_deps = 2 WHERE derivation = '{}'",
+            db.id_of(&path("2")).await,
+        ))
+        .await;
+
+        let negated = derivation_ids_matching(
+            &db,
+            &format!("NOT {}", shared_build_complete_predicate("db")),
+        )
+        .await;
+        let negated_present =
+            derivation_ids_matching(&db, &format!("NOT {}", present_predicate("db"))).await;
+        let mut sets = Vec::new();
+        for set_sql in [
+            incomplete_shared_builds_sql(),
+            shared_builds_not_present_sql(),
+        ] {
+            let set: std::collections::BTreeSet<String> = db
+                .texts(&format!("SELECT derivation::text FROM ({set_sql}) set"))
+                .await
+                .into_iter()
+                .collect();
+            sets.push(set);
+        }
+        let (missing_runtime_dep, uncached_output, no_outputs) = (path("2"), path("4"), path("5"));
+        let incomplete = ids_of(&db, &[&missing_runtime_dep, &uncached_output, &no_outputs]).await;
+        let not_present = ids_of(&db, &[&uncached_output, &no_outputs]).await;
+        db.finish().await;
+
+        assert_eq!((&sets[0], &negated), (&incomplete, &incomplete));
+        assert_eq!((&sets[1], &negated_present), (&not_present, &not_present));
     }
 }

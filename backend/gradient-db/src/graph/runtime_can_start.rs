@@ -18,8 +18,8 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, Transact
 
 use crate::graph::can_start::{ids, lock_shared_builds};
 use crate::graph::predicates::{
-    content_variant_trusted_by_all_projects_with_live_job_on_shared_build, present_predicate,
-    shared_build_complete_predicate,
+    content_variant_trusted_by_all_projects_with_live_job_on_shared_build,
+    incomplete_shared_builds_sql, shared_build_complete_predicate, shared_builds_not_present_sql,
 };
 use crate::sql::StatusWrite;
 use crate::store_path_content_variant_trust::project_trusts_content_variant_exists_sql;
@@ -70,10 +70,7 @@ fn recount_sql() -> String {
          WHERE db.id = b.id AND b.missing_runtime_deps <> coalesce(c.n, 0)",
         incomplete = crate::graph::walks::bounded_dependency_closure_cte_body(
             "incomplete",
-            &format!(
-                "SELECT db.derivation FROM derivation_build db WHERE NOT {}",
-                present_predicate("db")
-            ),
+            &shared_builds_not_present_sql(),
             crate::graph::walks::ClosureDirection::WantedBy,
             "e.kind IN (1, 2)",
             None,
@@ -86,20 +83,21 @@ fn recheck_missing_runtime_deps_counter_drift_sql() -> String {
     format!(
         "WITH queued AS (\
              DELETE FROM derivation_build_pending_missing_runtime_deps_recheck RETURNING derivation), \
-         rechecked(derivation) AS MATERIALIZED (\
-             SELECT derivation FROM queued \
-             UNION \
-             SELECT s.derivation FROM (SELECT DISTINCT derivation FROM queued) q, \
-             LATERAL (SELECT e.derivation FROM derivation_dependency e \
-                      WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s), \
-         incomplete AS MATERIALIZED (\
-             SELECT db.derivation FROM derivation_build db WHERE NOT {complete}), \
+         rechecked AS MATERIALIZED (\
+             SELECT db.derivation, db.missing_runtime_deps FROM (\
+                 SELECT derivation FROM queued \
+                 UNION \
+                 SELECT s.derivation FROM (SELECT DISTINCT derivation FROM queued) q, \
+                 LATERAL (SELECT e.derivation FROM derivation_dependency e \
+                          WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s) r \
+             JOIN derivation_build db ON db.derivation = r.derivation), \
+         incomplete AS MATERIALIZED ({incomplete}), \
          {counts} \
-         SELECT 1 FROM rechecked r JOIN derivation_build db ON db.derivation = r.derivation \
+         SELECT 1 FROM rechecked r \
          LEFT JOIN counts c ON c.derivation = r.derivation \
-         WHERE db.missing_runtime_deps <> coalesce(c.n, 0) \
+         WHERE r.missing_runtime_deps <> coalesce(c.n, 0) \
          LIMIT 1",
-        complete = shared_build_complete_predicate("db"),
+        incomplete = incomplete_shared_builds_sql(),
         counts = runtime_dependents_counted("incomplete"),
     )
 }
