@@ -9,6 +9,12 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ## 2.2
 
+### Exec App Start
+
+- The exec app option `autostart` is gone. Apps that still set `autostart` fail at evaluation.
+- Apps with `autostart = false` need `dependsOn = null` instead. Apps without `autostart` need no change, see [Choose the Start](../exec/apps.md#start).
+- The API field `autostart` of exec jobs gave way to `depends_on`. Jobs with a manual start have `null` in `depends_on`.
+
 ### Task Wildcard
 
 - Task wildcards in `services.gradient.state.tasks.<name>.wildcard` are lists of patterns now.

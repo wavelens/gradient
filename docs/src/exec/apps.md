@@ -66,14 +66,43 @@ passthru.gradient = {
 | `timeout` | none | Total seconds, capped by the worker |
 | `maxSilent` | worker default | Seconds without output, capped by the worker |
 | `retries` | `0` | Restarts after a non-zero exit or a timeout, capped by the worker |
-| `autostart` | `true` | Start after the program build. `false` waits for **Run**, see [Start by Hand](#manual-start) |
+| `dependsOn` | `[ ]` | Start after the program build and the listed attributes. `null` waits for **Run**, see [Choose the Start](#start) |
 
 - Workers report the labels, devices and limits they allow. Requests outside those limits rule out that worker. Downgrades of a request never happen.
 - Lost workers lead to a restart without using a retry. Ten losses in a row fail the job.
 
-## 3. Start by Hand { #manual-start }
+## 3. Choose the Start { #start }
 
-Apps with `autostart = false` get a job without a start after the build.
+```nix
+passthru.gradient = {
+  dependsOn = [ "checks.x86_64-linux.*" "!checks.x86_64-linux.slow" ]; # (1)!
+};
+```
+
+1.  Patterns use the syntax of the task wildcard, see [Evaluation Wildcards](../reference/wildcards.md).
+
+| `dependsOn` | Start |
+|---|---|
+| `[ ]` (default) | Once the program is built |
+| `[ "<pattern>" ... ]` | Once the program is built and every matching attribute finished |
+| `null` | On a click on **Run**, see [Start by Hand](#manual-start) |
+
+### Wait for Other Attributes { #depends-on }
+
+- Only attributes of the same evaluation count. Attributes outside the task wildcard never match.
+- Patterns without a match fail the job at creation with "dependsOn pattern `<pattern>` matches no attribute of this evaluation". Exclusions with `!` never fail.
+- Programs from `gradient run` skip `dependsOn` and start after the program build, see [Run a Program from the CLI](run.md).
+- Apps never wait for themselves.
+- A matching attribute finished once its build succeeded. Exec apps also need every exec job of the attribute in `completed`.
+- A failed build or a `failed` or `aborted` exec job of a matching attribute fails the job with "an attribute of dependsOn failed".
+- Apps that wait for each other fail at creation with "dependsOn waits for an app that waits for this app".
+- Dependencies on a job with **Keep VM running** keep the job waiting until the held guest stops, see [Keep the VM Running](terminals.md#keep-vm-running).
+- Dependencies on a job with `dependsOn = null` keep the job waiting until a click on **Run** and the end of that job.
+- Jobs waiting for attributes hold the evaluation in `Building`. Jobs behind a job without a start hold no evaluation in `Building`.
+
+### Start by Hand { #manual-start }
+
+Apps with `dependsOn = null` get a job without a start after the build.
 
 - Jobs with no start stay in `created` and show the wait reason "waits for a manual start".
 - Click **Run** on the job page to start the job. Clicks during the program build wait for the build, then start the job.

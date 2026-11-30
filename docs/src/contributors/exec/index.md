@@ -122,7 +122,7 @@ Jobs with the fewest qualifying workers go first. Assign each node to a qualifyi
 
 | Status | Meaning |
 |---|---|
-| `Created` | Waiting for the program (and image) build, or for a manual start |
+| `Created` | Waiting for the program (and image) build, the `dependsOn` attributes or a manual start |
 | `Queued` | Builds cached, waiting for a worker |
 | `Starting` | Attempt open, program not started yet |
 | `Running` | The worker reported `ProgramStarted` |
@@ -133,7 +133,12 @@ Jobs with the fewest qualifying workers go first. Assign each node to a qualifyi
 - `Lost` attempts never use a retry. Ten losses in a row fail the job.
 - Final reasons for these jobs append the failure text the worker reported when every loss in that row reported the same text. Otherwise, those reasons keep the generic text.
 - Late reports for a closed attempt change nothing. Aborted jobs don't restart.
-- Specs with `manual_start` (Nix `autostart = false`) create rows with `waits_for_manual_start`. Those rows stay `Created` and don't queue.
+- Specs with `manual_start` (Nix `dependsOn = null`) create rows with `waits_for_manual_start`. Those rows stay `Created` and don't queue.
+- `exec_jobs::create` can match `ExecSpec.depends_on` against `entry_point.eval` of the evaluation. `exec_job.waits_for_entry_points` can hold the matched entry points and everything those entry points wait for, the own entry point excluded.
+- Rows in a wait cycle or with a positive pattern without a match start as `Failed`. Interactive evaluations from `gradient run` skip `depends_on`.
+- Rows behind a row with `waits_for_manual_start` in `Created` count as waiting rows too, through `exec_jobs::waits_for_manual_start_sql`.
+- Settle passes queue a row once the builds of every entry point in `waits_for_entry_points` succeeded and their exec jobs are `Completed`.
+- A failed build or a `Failed` or `Aborted` exec job of such an entry point can fail the row.
 - Waiting rows stay out of `has_open_exec_jobs` and the consistency check. Evaluation can finish without them.
 - `run_again::requeue` can clear the flag on every node. The next settle pass can queue those nodes once builds finish.
 - Waiting rows carry the wait reason `manual_start` in the job JSON.

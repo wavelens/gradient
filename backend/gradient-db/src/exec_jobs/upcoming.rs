@@ -36,7 +36,8 @@ static WITHOUT_IMAGE_SQL: LazyLock<String> = LazyLock::new(|| {
          JOIN task t ON t.id = e.task \
          JOIN derivation d ON d.id = r.program_derivation \
          WHERE r.status IN ({waiting}) AND r.node_index = 0 AND r.image_derivation IS NULL \
-         AND NOT r.waits_for_manual_start",
+         AND NOT {manual}",
+        manual = super::waits_for_manual_start_sql("r"),
         terminal = eval_in(&EvaluationStatus::TERMINAL),
         waiting = exec_in(&[ExecJobStatus::Created, ExecJobStatus::Queued]),
     )

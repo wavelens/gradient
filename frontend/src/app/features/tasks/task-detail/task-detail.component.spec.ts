@@ -1175,7 +1175,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
     const row = () => (fixture.nativeElement as HTMLElement).querySelector('.entry-row.pkg')?.getAttribute('data-phase');
     const execJobList = fixture.debugElement.query(By.directive(ExecJobListComponent)).componentInstance as ExecJobListComponent;
     for (const status of ['queued', 'running'] as const) {
-      execJobList.allExecJobsLoadedOrPolled.emit([{ id: 'x1', entry_point: 'apps.x86_64-linux.app', status, nodes: 1, labels: [], devices: [], autostart: true, keep_vm_running: false }]);
+      execJobList.allExecJobsLoadedOrPolled.emit([{ id: 'x1', entry_point: 'apps.x86_64-linux.app', status, nodes: 1, labels: [], devices: [], depends_on: [], keep_vm_running: false }]);
       fixture.detectChanges();
       expect(row()).toBe('success');
     }

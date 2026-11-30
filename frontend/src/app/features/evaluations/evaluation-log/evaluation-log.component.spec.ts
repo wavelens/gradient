@@ -1315,7 +1315,7 @@ describe('EvaluationLogComponent', () => {
       const fixture = setupEvaluationLogPageFixture([build('ok', 'hash-zlib.drv')], undefined, { status: 'Building', task_name: 'ci' });
       const job = {
         id: 'j1', entry_point: 'apps.x86_64-linux.train', status: 'created', waiting_reason: { kind: 'manual_start' },
-        nodes: 1, labels: [], devices: [], autostart: false, keep_vm_running: false,
+        nodes: 1, labels: [], devices: [], depends_on: null, keep_vm_running: false,
       } as ExecJobSummary;
       fixture.componentInstance.execJobsWaitingWithReason.set([job, { ...job, id: 'j2', entry_point: 'apps.x86_64-linux.deploy' }]);
       fixture.detectChanges();

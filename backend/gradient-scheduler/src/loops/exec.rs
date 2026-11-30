@@ -459,6 +459,7 @@ mod tests {
                 keep_vm_running: false,
                 program_exit_code: None,
                 waits_for_manual_start: false,
+                waits_for_entry_points: Vec::new(),
             },
             node_index: 0,
             entry_point: "app".into(),

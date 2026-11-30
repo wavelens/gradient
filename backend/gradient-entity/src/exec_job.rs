@@ -36,6 +36,7 @@ pub struct Model {
     pub keep_vm_running: bool,
     pub program_exit_code: Option<i32>,
     pub waits_for_manual_start: bool,
+    pub waits_for_entry_points: Vec<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

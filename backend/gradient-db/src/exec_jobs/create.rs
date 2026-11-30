@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDateTime;
 use gradient_entity::cluster_job::{ClusterJobStatus, Entity as EClusterJob, Model as MClusterJob};
@@ -12,9 +12,11 @@ use gradient_entity::cluster_member::{Entity as EClusterMember, Model as MCluste
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::ids::{ClusterJobId, ClusterMemberId};
 use gradient_types::exec::{ExecDefaults, ExecSpec, exec_image_attr};
+use gradient_types::wildcard::Wildcard;
 use gradient_types::{
     CExecJob, DerivationId, EExecJob, EntryPointId, EvaluationId, ExecJobId, MExecJob,
 };
+use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult, IntoActiveModel,
@@ -51,28 +53,68 @@ static CANDIDATES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+#[derive(Debug, FromQueryResult)]
+struct Attribute {
+    entry_point: EntryPointId,
+    eval: String,
+    waits_for: Vec<Uuid>,
+}
+
 crate::sql_lazy! {
     EXEC_JOB_CANDIDATES = || CANDIDATES_SQL.as_str(),
         params = [EvaluationId];
 }
 
+crate::sql! {
+    EVALUATION_ATTRIBUTES = "SELECT e.id AS entry_point, e.eval, \
+         COALESCE(j.waits_for_entry_points, '{}') AS waits_for FROM entry_point e \
+         LEFT JOIN exec_job j ON j.entry_point = e.id AND j.node_index = 0 \
+         WHERE e.evaluation = $1",
+        params = [EvaluationId];
+}
+
+const CYCLE_MESSAGE: &str = "dependsOn waits for an app that waits for this app";
+
 pub async fn for_evaluation<C>(db: &C, evaluation: EvaluationId) -> Result<Vec<MExecJob>, DbErr>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
 {
-    let candidates = Candidate::find_by_statement(
-        EXEC_JOB_CANDIDATES.bind([Value::Uuid(Some(evaluation.into_inner()))]),
-    )
-    .all(db)
-    .await?;
+    let evaluation_id = Value::Uuid(Some(evaluation.into_inner()));
+    let candidates =
+        Candidate::find_by_statement(EXEC_JOB_CANDIDATES.bind([evaluation_id.clone()]))
+            .all(db)
+            .await?;
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
+    let specs: Vec<_> = candidates
+        .iter()
+        .map(|candidate| serde_json::from_value::<ExecSpec>(candidate.exec.clone()))
+        .collect();
+    let attributes = if candidates
+        .iter()
+        .zip(&specs)
+        .any(|(candidate, spec)| uses_depends_on(candidate, spec))
+    {
+        Attribute::find_by_statement(EVALUATION_ATTRIBUTES.bind([evaluation_id]))
+            .all(db)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let mut waits_for = waits_for_of_candidates(&candidates, &specs, &attributes);
+
     let waits_for_terminal = waits_for_terminal(&candidates);
     let rows: Vec<exec_job::ActiveModel> = candidates
         .into_iter()
-        .flat_map(|candidate| created_jobs(evaluation, candidate))
+        .zip(specs)
+        .flat_map(|(candidate, spec)| {
+            let waits_for = waits_for
+                .remove(&candidate.entry_point)
+                .unwrap_or_else(|| Ok(Vec::new()));
+            created_jobs(evaluation, candidate, spec, waits_for)
+        })
         .map(|job| match waits_for_terminal {
             true => with_terminal_start(job),
             false => job,
@@ -179,7 +221,106 @@ pub fn cluster_rows(
     Some((cluster, members))
 }
 
-fn created_jobs(evaluation: EvaluationId, candidate: Candidate) -> Vec<MExecJob> {
+type Dependencies = BTreeMap<EntryPointId, Vec<EntryPointId>>;
+
+fn uses_depends_on(candidate: &Candidate, spec: &Result<ExecSpec, serde_json::Error>) -> bool {
+    !candidate.interactive_run && spec.as_ref().is_ok_and(|spec| !spec.depends_on.is_empty())
+}
+
+fn waits_for_of_candidates(
+    candidates: &[Candidate],
+    specs: &[Result<ExecSpec, serde_json::Error>],
+    attributes: &[Attribute],
+) -> BTreeMap<EntryPointId, Result<Vec<EntryPointId>, String>> {
+    let mut direct: Dependencies = attributes
+        .iter()
+        .filter(|attribute| !attribute.waits_for.is_empty())
+        .map(|attribute| {
+            let waits_for = attribute.waits_for.iter().copied().map(EntryPointId::new);
+            (attribute.entry_point, waits_for.collect())
+        })
+        .collect();
+    let mut refused = BTreeMap::new();
+    for (candidate, spec) in candidates.iter().zip(specs) {
+        let (true, Ok(spec)) = (uses_depends_on(candidate, spec), spec) else {
+            continue;
+        };
+        match direct_dependencies(candidate.entry_point, &spec.depends_on, attributes) {
+            Ok(found) => {
+                direct.insert(candidate.entry_point, found);
+            }
+            Err(message) => {
+                refused.insert(candidate.entry_point, message);
+            }
+        }
+    }
+
+    candidates
+        .iter()
+        .map(|candidate| {
+            let start = candidate.entry_point;
+            let waits_for = refused.remove(&start).map(Err).unwrap_or_else(|| {
+                let all = transitive_dependencies(start, &direct);
+                match all.contains(&start) {
+                    true => Err(CYCLE_MESSAGE.to_owned()),
+                    false => Ok(all.into_iter().collect()),
+                }
+            });
+            (start, waits_for)
+        })
+        .collect()
+}
+
+fn direct_dependencies(
+    app: EntryPointId,
+    depends_on: &[String],
+    attributes: &[Attribute],
+) -> Result<Vec<EntryPointId>, String> {
+    let matches_any = |pattern: &str| {
+        pattern.parse::<Wildcard>().is_ok_and(|wildcard| {
+            attributes
+                .iter()
+                .any(|a| a.entry_point != app && wildcard.matches(&a.eval))
+        })
+    };
+    if let Some(pattern) = depends_on
+        .iter()
+        .filter(|pattern| !pattern.starts_with('!'))
+        .find(|pattern| !matches_any(pattern))
+    {
+        return Err(format!(
+            "dependsOn pattern `{pattern}` matches no attribute of this evaluation"
+        ));
+    }
+    let wildcard = depends_on
+        .join(",")
+        .parse::<Wildcard>()
+        .map_err(|_| "the dependsOn patterns could not be read".to_owned())?;
+    Ok(attributes
+        .iter()
+        .filter(|attribute| attribute.entry_point != app)
+        .filter(|attribute| wildcard.matches(&attribute.eval))
+        .map(|attribute| attribute.entry_point)
+        .collect())
+}
+
+fn transitive_dependencies(start: EntryPointId, direct: &Dependencies) -> BTreeSet<EntryPointId> {
+    let mut next: Vec<EntryPointId> = direct.get(&start).cloned().unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    while let Some(entry_point) = next.pop() {
+        if seen.insert(entry_point) {
+            next.extend(direct.get(&entry_point).into_iter().flatten());
+        }
+    }
+    seen
+}
+
+fn created_jobs(
+    evaluation: EvaluationId,
+    candidate: Candidate,
+    spec: Result<ExecSpec, serde_json::Error>,
+    waits_for: Result<Vec<EntryPointId>, String>,
+) -> Vec<MExecJob> {
     let job = MExecJob {
         id: ExecJobId::now_v7(),
         evaluation,
@@ -189,8 +330,9 @@ fn created_jobs(evaluation: EvaluationId, candidate: Candidate) -> Vec<MExecJob>
         created_at: gradient_types::now(),
         ..Default::default()
     };
-    match serde_json::from_value::<ExecSpec>(candidate.exec.clone()) {
-        Ok(spec) => {
+    match (spec, waits_for) {
+        (Ok(_), Err(message)) => vec![failed_job(job, candidate.exec, &message)],
+        (Ok(spec), Ok(waits_for)) => {
             let node = MExecJob {
                 requirement: serde_json::to_value(
                     spec.requirement_on(&candidate.architecture, &ExecDefaults::default()),
@@ -199,12 +341,13 @@ fn created_jobs(evaluation: EvaluationId, candidate: Candidate) -> Vec<MExecJob>
                 retries_left: retries_of(&spec),
                 status: ExecJobStatus::Created,
                 waits_for_manual_start: spec.manual_start,
+                waits_for_entry_points: waits_for.into_iter().map(Uuid::from).collect(),
                 spec: candidate.exec,
                 ..job
             };
             node_rows(node, spec.nodes)
         }
-        Err(error) => {
+        (Err(error), _) => {
             tracing::warn!(entry_point = %candidate.entry_point, %error, "exec spec does not decode");
             vec![failed_job(
                 job,
@@ -262,6 +405,166 @@ mod tests {
         }
     }
 
+    fn created_without_dependencies(
+        evaluation: EvaluationId,
+        candidate: Candidate,
+    ) -> Vec<MExecJob> {
+        let spec = serde_json::from_value(candidate.exec.clone());
+        created_jobs(evaluation, candidate, spec, Ok(Vec::new()))
+    }
+
+    fn attribute(eval: &str) -> Attribute {
+        Attribute {
+            entry_point: EntryPointId::now_v7(),
+            eval: eval.into(),
+            waits_for: Vec::new(),
+        }
+    }
+
+    fn app(depends_on: &[&str]) -> (Candidate, Result<ExecSpec, serde_json::Error>) {
+        let spec = ExecSpec {
+            depends_on: depends_on.iter().map(|p| (*p).to_owned()).collect(),
+            ..ExecSpec::default()
+        };
+        (candidate(serde_json::to_value(&spec).unwrap()), Ok(spec))
+    }
+
+    fn attribute_of(app: &Candidate, eval: &str) -> Attribute {
+        Attribute {
+            entry_point: app.entry_point,
+            ..attribute(eval)
+        }
+    }
+
+    #[test]
+    fn depends_on_waits_for_every_other_matching_attribute_of_the_evaluation() {
+        let check = attribute("checks.x86_64-linux.unit");
+        let slow = attribute("checks.x86_64-linux.slow");
+        let package = attribute("packages.x86_64-linux.web");
+        let (deploy, deploy_spec) = app(&["checks.x86_64-linux.*", "!checks.x86_64-linux.slow"]);
+        let (alone, alone_spec) = app(&[]);
+        let (deploy_id, alone_id, check_id) =
+            (deploy.entry_point, alone.entry_point, check.entry_point);
+        let deploy_attribute = attribute_of(&deploy, "checks.x86_64-linux.deploy");
+
+        let found = waits_for_of_candidates(
+            &[deploy, alone],
+            &[deploy_spec, alone_spec],
+            &[check, slow, package, deploy_attribute],
+        );
+
+        assert_eq!(found[&deploy_id], Ok(vec![check_id]));
+        assert_eq!(found[&alone_id], Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_follower_waits_for_everything_its_dependencies_wait_for() {
+        let earlier = attribute("checks.x86_64-linux.unit");
+        let manual = Attribute {
+            waits_for: vec![earlier.entry_point.into_inner()],
+            ..attribute("apps.x86_64-linux.manual")
+        };
+        let (middle, middle_spec) = app(&["apps.x86_64-linux.manual"]);
+        let (last, last_spec) = app(&["apps.x86_64-linux.middle"]);
+        let expected =
+            BTreeSet::from([earlier.entry_point, manual.entry_point, middle.entry_point]);
+        let last_id = last.entry_point;
+        let attributes = [
+            attribute_of(&middle, "apps.x86_64-linux.middle"),
+            attribute_of(&last, "apps.x86_64-linux.last"),
+            earlier,
+            manual,
+        ];
+
+        let found =
+            waits_for_of_candidates(&[middle, last], &[middle_spec, last_spec], &attributes);
+
+        let waits_for = found[&last_id].clone().expect("no failure");
+        assert_eq!(waits_for.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
+
+    #[test]
+    fn apps_that_wait_for_each_other_fail_and_their_followers_do_not() {
+        let (a, a_spec) = app(&["apps.x86_64-linux.b"]);
+        let (b, b_spec) = app(&["apps.x86_64-linux.a"]);
+        let (c, c_spec) = app(&["apps.x86_64-linux.a"]);
+        let ids = [a.entry_point, b.entry_point, c.entry_point];
+        let attributes = [
+            attribute_of(&a, "apps.x86_64-linux.a"),
+            attribute_of(&b, "apps.x86_64-linux.b"),
+            attribute_of(&c, "apps.x86_64-linux.c"),
+        ];
+
+        let mut found = waits_for_of_candidates(&[a, b, c], &[a_spec, b_spec, c_spec], &attributes);
+
+        assert_eq!(found[&ids[0]], Err(CYCLE_MESSAGE.to_owned()));
+        assert_eq!(found[&ids[1]], Err(CYCLE_MESSAGE.to_owned()));
+        assert!(found[&ids[2]].is_ok());
+
+        let (cyclic, spec) = app(&["apps.*.*"]);
+        let waits_for = found.remove(&ids[0]).unwrap();
+        let jobs = created_jobs(EvaluationId::now_v7(), cyclic, spec, waits_for);
+        assert_eq!(
+            (jobs[0].status, jobs[0].message.as_deref()),
+            (ExecJobStatus::Failed, Some(CYCLE_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn a_pattern_without_a_match_fails_the_job_unless_the_evaluation_is_an_interactive_run() {
+        let check = attribute("checks.x86_64-linux.unit");
+        let (deploy, deploy_spec) = app(&["checks.x86_64-linux.*", "nixosTests.*"]);
+        let interactive = Candidate {
+            entry_point: EntryPointId::now_v7(),
+            interactive_run: true,
+            ..candidate(deploy.exec.clone())
+        };
+        let interactive_spec = serde_json::from_value(interactive.exec.clone());
+        let (deploy_id, interactive_id) = (deploy.entry_point, interactive.entry_point);
+
+        let found = waits_for_of_candidates(
+            &[deploy, interactive],
+            &[deploy_spec, interactive_spec],
+            &[check],
+        );
+
+        assert_eq!(
+            found[&deploy_id],
+            Err("dependsOn pattern `nixosTests.*` matches no attribute of this evaluation".into())
+        );
+        assert_eq!(found[&interactive_id], Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_pattern_matching_only_the_app_itself_fails_the_job() {
+        let (deploy, spec) = app(&["apps.x86_64-linux.*"]);
+        let itself = Attribute {
+            entry_point: deploy.entry_point,
+            eval: "apps.x86_64-linux.deploy".into(),
+            ..attribute("apps.x86_64-linux.deploy")
+        };
+        let deploy_id = deploy.entry_point;
+
+        let found = waits_for_of_candidates(&[deploy], &[spec], &[itself]);
+
+        assert!(found[&deploy_id].is_err());
+    }
+
+    #[test]
+    fn every_node_waits_for_the_same_entry_points() {
+        let (job, spec) = app(&["checks.*.*"]);
+        let waits_for = vec![EntryPointId::now_v7()];
+        let spec = spec.map(|spec| ExecSpec { nodes: 2, ..spec });
+
+        let jobs = created_jobs(EvaluationId::now_v7(), job, spec, Ok(waits_for.clone()));
+
+        assert!(
+            jobs.iter()
+                .all(|job| job.waits_for_entry_points == [waits_for[0].into_inner()])
+        );
+        assert_eq!(jobs.len(), 2);
+    }
+
     fn node_row(node_index: i16) -> MExecJob {
         MExecJob {
             id: ExecJobId::now_v7(),
@@ -272,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_spec_that_does_not_decode_fails_its_job_instead_of_dropping_it() {
-        let jobs = created_jobs(
+        let jobs = created_without_dependencies(
             EvaluationId::now_v7(),
             candidate(serde_json::json!({ "nodes": "two" })),
         );
@@ -287,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_decoded_spec_waits_for_its_builds_with_its_retries() {
-        let jobs = created_jobs(
+        let jobs = created_without_dependencies(
             EvaluationId::now_v7(),
             candidate(
                 serde_json::to_value(ExecSpec {
@@ -319,7 +622,7 @@ mod tests {
 
     #[test]
     fn node_zero_of_a_multi_node_job_holds_the_terminal_start() {
-        let jobs = created_jobs(
+        let jobs = created_without_dependencies(
             EvaluationId::now_v7(),
             candidate(
                 serde_json::to_value(ExecSpec {
@@ -343,7 +646,7 @@ mod tests {
 
     #[test]
     fn every_node_of_a_manual_spec_waits_for_a_manual_start() {
-        let jobs = created_jobs(
+        let jobs = created_without_dependencies(
             EvaluationId::now_v7(),
             candidate(
                 serde_json::to_value(ExecSpec {
@@ -364,7 +667,7 @@ mod tests {
 
     #[test]
     fn every_node_gets_its_own_row_of_the_same_entry_point() {
-        let jobs = created_jobs(
+        let jobs = created_without_dependencies(
             EvaluationId::now_v7(),
             candidate(
                 serde_json::to_value(ExecSpec {

@@ -71,9 +71,10 @@ fn wedged_building_evals_sql() -> String {
          WHERE ev.status = {building} AND ev.active_shared_builds = 0 \
          AND NOT EXISTS (SELECT 1 FROM exec_job ej \
                          WHERE ej.evaluation = ev.id AND ej.status IN ({open_exec}) \
-                         AND NOT ej.waits_for_manual_start) \
+                         AND NOT {manual}) \
          AND NOT EXISTS (SELECT 1 FROM exec_job_continuation c \
                          WHERE c.evaluation = ev.id AND c.status = {queued})",
+        manual = crate::exec_jobs::waits_for_manual_start_sql("ej"),
         building = crate::sql::status::eval(EvaluationStatus::Building),
         open_exec = crate::sql::status::exec_in(&ExecJobStatus::OPEN),
         queued = i16::from(ContinuationStatus::Queued),

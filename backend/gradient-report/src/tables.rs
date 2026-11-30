@@ -801,8 +801,8 @@ pub fn exec_tables() -> &'static [TableSpec] {
     const SPECS: &[TableSpec] = &[
         spec!(
             "exec_job",
-            "CREATE TABLE exec_job (id TEXT, evaluation TEXT, entry_point TEXT, program_derivation TEXT, image_derivation TEXT, node_index INTEGER, requirement TEXT, spec TEXT, retries_left INTEGER, status INTEGER, waiting_reason TEXT, message TEXT, keep_vm_running INTEGER, waits_for_manual_start INTEGER, program_exit_code INTEGER, created_at TEXT, started_at TEXT, finished_at TEXT)",
-            "SELECT e.id::text, e.evaluation::text, e.entry_point::text, e.program_derivation::text, e.image_derivation::text, e.node_index::text, e.requirement::text, (e.spec - 'env' - 'args')::text, e.retries_left::text, e.status::text, e.waiting_reason::text, e.message::text, e.keep_vm_running::int::text, e.waits_for_manual_start::int::text, e.program_exit_code::text, e.created_at::text, e.started_at::text, e.finished_at::text FROM exec_job e WHERE e.evaluation = $1",
+            "CREATE TABLE exec_job (id TEXT, evaluation TEXT, entry_point TEXT, program_derivation TEXT, image_derivation TEXT, node_index INTEGER, requirement TEXT, spec TEXT, retries_left INTEGER, status INTEGER, waiting_reason TEXT, message TEXT, keep_vm_running INTEGER, waits_for_manual_start INTEGER, waits_for_entry_points TEXT, program_exit_code INTEGER, created_at TEXT, started_at TEXT, finished_at TEXT)",
+            "SELECT e.id::text, e.evaluation::text, e.entry_point::text, e.program_derivation::text, e.image_derivation::text, e.node_index::text, e.requirement::text, (e.spec - 'env' - 'args')::text, e.retries_left::text, e.status::text, e.waiting_reason::text, e.message::text, e.keep_vm_running::int::text, e.waits_for_manual_start::int::text, e.waits_for_entry_points::text, e.program_exit_code::text, e.created_at::text, e.started_at::text, e.finished_at::text FROM exec_job e WHERE e.evaluation = $1",
             "the evaluation, without each job's environment and arguments",
             [
                 "id",
@@ -819,6 +819,7 @@ pub fn exec_tables() -> &'static [TableSpec] {
                 "message",
                 "keep_vm_running",
                 "waits_for_manual_start",
+                "waits_for_entry_points",
                 "program_exit_code",
                 "created_at",
                 "started_at",
