@@ -73,7 +73,7 @@ static ADOPT_LIVE: LazyLock<String> = LazyLock::new(|| {
     )))
 });
 
-const ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL: &str = "EXISTS (SELECT 1 FROM build_job x WHERE x.evaluation = c.evaluation AND x.derivation = e.dependency)";
+const ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL: &str = "EXISTS (SELECT 1 FROM build_job x WHERE x.evaluation = c.evaluation AND x.derivation = e.dependency OFFSET 0)";
 
 static ADOPT_EVAL: LazyLock<String> = LazyLock::new(|| {
     format!(
