@@ -86,30 +86,21 @@ fn recheck_missing_runtime_deps_counter_drift_sql() -> String {
     format!(
         "WITH queued AS (\
              DELETE FROM derivation_build_pending_missing_runtime_deps_recheck RETURNING derivation), \
-         queued_derivations AS MATERIALIZED (SELECT DISTINCT derivation FROM queued), \
          rechecked(derivation) AS MATERIALIZED (\
-             SELECT derivation FROM queued_derivations \
+             SELECT derivation FROM queued \
              UNION \
-             SELECT s.derivation FROM queued_derivations q, \
+             SELECT s.derivation FROM (SELECT DISTINCT derivation FROM queued) q, \
              LATERAL (SELECT e.derivation FROM derivation_dependency e \
                       WHERE e.dependency = q.derivation AND e.kind IN (1, 2) OFFSET 0) s), \
-         runtime_edges AS MATERIALIZED (\
-             SELECT r.derivation, s.dependency FROM rechecked r, \
-             LATERAL (SELECT e.dependency FROM derivation_dependency e \
-                      WHERE e.derivation = r.derivation AND e.kind IN (1, 2) OFFSET 0) s), \
-         incomplete_runtime_dependencies AS MATERIALIZED (\
-             SELECT dep.derivation FROM (SELECT DISTINCT dependency FROM runtime_edges) d(derivation) \
-             JOIN derivation_build dep ON dep.derivation = d.derivation \
-             WHERE NOT {dep_complete}), \
-         counts AS (\
-             SELECT e.derivation, count(*) AS n FROM runtime_edges e \
-             JOIN incomplete_runtime_dependencies i ON i.derivation = e.dependency \
-             GROUP BY e.derivation) \
+         incomplete AS MATERIALIZED (\
+             SELECT db.derivation FROM derivation_build db WHERE NOT {complete}), \
+         {counts} \
          SELECT 1 FROM rechecked r JOIN derivation_build db ON db.derivation = r.derivation \
          LEFT JOIN counts c ON c.derivation = r.derivation \
          WHERE db.missing_runtime_deps <> coalesce(c.n, 0) \
          LIMIT 1",
-        dep_complete = shared_build_complete_predicate("dep"),
+        complete = shared_build_complete_predicate("db"),
+        counts = runtime_dependents_counted("incomplete"),
     )
 }
 
@@ -932,6 +923,49 @@ mod tests {
                 repaired_after_edge_insert
             ),
             (2, 1, 1, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn drift_check_counts_a_runtime_dependency_without_outputs_as_incomplete() {
+        let db = runtime_chain_over_a_missing_dependency().await;
+        recount_missing_runtime_deps(&db.connection())
+            .await
+            .unwrap();
+        let queue_waiting_parent = format!(
+            "DELETE FROM derivation_build_pending_missing_runtime_deps_recheck; \
+             INSERT INTO derivation_build_pending_missing_runtime_deps_recheck (derivation) \
+             SELECT id FROM derivation WHERE hash = '{}'",
+            WAITING_PARENT.repeat(32)
+        );
+        let drifted = async || {
+            db.connection()
+                .query_one_raw(RECHECK_MISSING_RUNTIME_DEPS_COUNTER_DRIFT.stmt())
+                .await
+                .unwrap()
+                .is_some()
+        };
+
+        db.execute(&format!(
+            "DELETE FROM derivation_output WHERE hash = '{}'",
+            NOT_PRESENT.repeat(32)
+        ))
+        .await;
+        db.execute(&queue_waiting_parent).await;
+        let drifted_with_outputless_dependency = drifted().await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET missing_runtime_deps = 0 \
+             WHERE derivation = (SELECT id FROM derivation WHERE hash = '{}')",
+            WAITING_PARENT.repeat(32)
+        ))
+        .await;
+        db.execute(&queue_waiting_parent).await;
+        let drifted_after_corruption = drifted().await;
+        db.finish().await;
+
+        assert_eq!(
+            (drifted_with_outputless_dependency, drifted_after_corruption),
+            (false, true)
         );
     }
 }
