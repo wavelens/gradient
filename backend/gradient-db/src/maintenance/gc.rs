@@ -68,10 +68,11 @@ fn scan_deletable_path_hashes_sql() -> String {
          FROM cached_paths_with_unused_cache_claims_and_hash_not_derivation_file_or_input_source c
          WHERE NOT EXISTS (
              SELECT 1 FROM derivation_output o
-             WHERE o.hash = c.hash
-               AND ({output_root}
-                    OR EXISTS (SELECT 1 FROM reachable_non_root_derivations r
-                               WHERE r.derivation = o.derivation)))",
+             WHERE o.hash = c.hash AND {output_root})
+           AND NOT EXISTS (
+             SELECT 1 FROM derivation_output o
+             JOIN reachable_non_root_derivations r ON r.derivation = o.derivation
+             WHERE o.hash = c.hash)",
         output_root = derivation_is_garbage_collection_root_predicate("o.derivation"),
         reachability = build_gc_root_reachability_cte_bodies(
             "reachable_non_root_derivations",

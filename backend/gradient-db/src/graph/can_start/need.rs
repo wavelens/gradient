@@ -121,13 +121,17 @@ pub async fn settle_skipped<C: ConnectionTrait>(db: &C) -> Result<Vec<Transition
 pub(crate) static RECOUNT_WANTED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH RECURSIVE {cte}, \
-         reached AS MATERIALIZED (SELECT DISTINCT derivation FROM wanted) \
+         reached AS MATERIALIZED (SELECT DISTINCT derivation FROM wanted), \
+         flips AS (\
+             SELECT s.id, false AS wanted FROM derivation_build s \
+             WHERE s.wanted AND ({open} OR s.fetchable) \
+               AND NOT EXISTS (SELECT 1 FROM reached r WHERE r.derivation = s.derivation) \
+             UNION ALL \
+             SELECT s.id, true FROM reached r JOIN derivation_build s ON s.derivation = r.derivation \
+             WHERE NOT s.wanted AND ({open} OR s.fetchable)) \
          UPDATE derivation_build db \
-         SET wanted = x.wanted, updated_at = (now() AT TIME ZONE 'UTC') \
-         FROM (SELECT s.derivation, (r.derivation IS NOT NULL) AS wanted \
-               FROM derivation_build s LEFT JOIN reached r ON r.derivation = s.derivation \
-               WHERE ({open} OR s.fetchable)) x \
-         WHERE db.derivation = x.derivation AND db.wanted <> x.wanted \
+         SET wanted = f.wanted, updated_at = (now() AT TIME ZONE 'UTC') \
+         FROM flips f WHERE db.id = f.id \
          RETURNING db.derivation, db.wanted",
         cte = crate::graph::walks::need_walk_dependency_recursive_cte_body_until_after_index_lookup(
             "wanted",
@@ -699,6 +703,45 @@ mod tests {
             adopt.values.map(|v| v.0),
             Some(vec![Value::from(below)]),
             "the roots and the gained shared build seed the naming walk together"
+        );
+    }
+
+    #[tokio::test]
+    async fn recount_wanted_flips_unreached_wanted_rows_off_and_reached_unwanted_rows_on() {
+        let path = |c: &str| format!("/nix/store/{}-need.drv", c.repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&path("1"))
+            .output(&"a".repeat(32))
+            .entry_point("reached")
+            .derivation(&path("2"))
+            .output(&"b".repeat(32))
+            .into_database()
+            .await;
+        recount_wanted(&db.connection()).await.unwrap();
+        db.execute(&format!(
+            "UPDATE derivation_build SET wanted = NOT wanted \
+             WHERE derivation IN (SELECT id FROM derivation WHERE hash IN ('{}', '{}'))",
+            "1".repeat(32),
+            "2".repeat(32)
+        ))
+        .await;
+        let corrupted = (
+            db.shared_build(&path("1")).await.wanted,
+            db.shared_build(&path("2")).await.wanted,
+        );
+
+        let rewritten = recount_wanted(&db.connection()).await.unwrap();
+        let repaired = (
+            db.shared_build(&path("1")).await.wanted,
+            db.shared_build(&path("2")).await.wanted,
+        );
+        let rewritten_again = recount_wanted(&db.connection()).await.unwrap();
+        db.finish().await;
+
+        assert_eq!(
+            (corrupted, rewritten, repaired, rewritten_again),
+            ((false, true), 2, (true, false), 0)
         );
     }
 }
