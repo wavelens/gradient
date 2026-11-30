@@ -169,20 +169,25 @@ impl From<QueryResult> for TopProjectBuildTime {
 
 fn top_projects_by_buildtime_sql(window_days: i64) -> String {
     format!(
-        "WITH {metric}, shared_build AS ( \
-           SELECT DISTINCT b.id AS derivation_build, b.derivation, pr.project \
-           FROM derivation_build b \
-           JOIN build_job bj ON bj.derivation_build = b.id \
+        "WITH {metric}, completed_build AS MATERIALIZED ( \
+           SELECT b.id AS derivation_build, b.derivation FROM derivation_build b WHERE {clauses} \
+         ), project_build AS ( \
+           SELECT DISTINCT c.derivation_build, c.derivation, pr.project \
+           FROM completed_build c \
+           JOIN build_job bj ON bj.derivation_build = c.derivation_build \
            JOIN evaluation ev ON ev.id = bj.evaluation \
            JOIN task pr ON pr.id = ev.task \
-           WHERE {clauses} \
+         ), timed_build AS ( \
+           SELECT a.derivation_build, {BUILD_TIME_MS} AS build_time_ms \
+           FROM (SELECT DISTINCT derivation_build, derivation FROM project_build) a {timing} \
+           WHERE {BUILD_IS_TIMED} \
          ) \
-         SELECT a.project, p.name AS project_name, p.display_name AS project_display_name, \
-         sum({BUILD_TIME_MS})::bigint AS total, count(*)::bigint AS cnt \
-         FROM shared_build a \
-         JOIN project p ON p.id = a.project {timing} \
-         WHERE {BUILD_IS_TIMED} \
-         GROUP BY a.project, p.name, p.display_name ORDER BY total DESC LIMIT 15",
+         SELECT pb.project, p.name AS project_name, p.display_name AS project_display_name, \
+         sum(t.build_time_ms)::bigint AS total, count(*)::bigint AS cnt \
+         FROM project_build pb \
+         JOIN timed_build t ON t.derivation_build = pb.derivation_build \
+         JOIN project p ON p.id = pb.project \
+         GROUP BY pb.project, p.name, p.display_name ORDER BY total DESC LIMIT 15",
         metric = latest_build_metric_cte(window_days),
         clauses = completed_build_clauses(window_days).join(" AND "),
         timing = build_time_joins("a"),
