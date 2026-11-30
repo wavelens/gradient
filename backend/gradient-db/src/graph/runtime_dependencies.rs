@@ -428,6 +428,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopt_referenced_outputs_creates_one_edge_when_the_batch_holds_referrer_and_producer()
+    {
+        use gradient_entity::derivation_dependency::EdgeKind;
+
+        let [producer, referrer] = ["1", "2"];
+        let hash = |key: &str| key.repeat(32);
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&drv_path(producer))
+            .output(&hash(producer))
+            .derivation(&drv_path(referrer))
+            .output(&hash(referrer))
+            .cached_path(&hash(referrer), "referrer")
+            .into_database()
+            .await;
+        let output = db.output_of(&drv_path(producer), "out").await;
+        let token = format!(
+            "{}-{}",
+            output.hash.expect("a hash"),
+            output.package.expect("a package")
+        );
+        db.execute(&format!(
+            "UPDATE cached_path SET \"references\" = '{token}' WHERE hash = '{}';",
+            hash(referrer)
+        ))
+        .await;
+        let producer_id = db.id_of(&drv_path(producer)).await;
+        let referrer_id = db.id_of(&drv_path(referrer)).await;
+
+        let adopted = adopt_referenced_outputs(&db.connection(), &[referrer_id, producer_id])
+            .await
+            .unwrap();
+        let edges = [
+            db.edge(&drv_path(referrer), &drv_path(producer))
+                .await
+                .map(|edge| edge.kind),
+            db.edge(&drv_path(producer), &drv_path(referrer))
+                .await
+                .map(|edge| edge.kind),
+        ];
+        db.finish().await;
+
+        assert_eq!(adopted, vec![referrer_id]);
+        assert_eq!(edges, [Some(EdgeKind::Runtime), None]);
+    }
+
+    #[tokio::test]
     async fn adoption_reports_each_grown_parent_once() {
         use std::collections::BTreeMap;
 
