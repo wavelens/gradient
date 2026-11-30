@@ -248,6 +248,18 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
             500,
             recent,
         ),
+        rows(JobPhase::Compress, 500, 5, 1, 1_000, 30_000, recent),
+        rows(JobPhase::Compress, 600, 5, 1, 100_000_000, 60_000, recent),
+        rows(JobPhase::SubstituteFetch, 700, 5, 4, 1_000, 20_000, recent),
+        rows(
+            JobPhase::SubstituteFetch,
+            800,
+            5,
+            2,
+            20_000_000,
+            50_000,
+            recent,
+        ),
     ] {
         case.db.execute(&spans.insert(job, now)).await;
     }
@@ -268,7 +280,7 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
     case.db
         .execute(&format!(
             "DELETE FROM dispatched_job_phase WHERE dispatched_job = '{job}' \
-             AND seq BETWEEN 119 AND 124"
+             AND (seq BETWEEN 119 AND 124 OR seq BETWEEN 600 AND 604)"
         ))
         .await;
     let context = case.instance_context(now).await;

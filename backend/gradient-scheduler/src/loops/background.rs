@@ -304,16 +304,20 @@ async fn instance_metrics_pass(
     };
     let now = gradient_types::now();
     let mut fits = cached_fits.lock().await;
-    fits.refresh_stale(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
+    fits.refresh_stale_transfer_costs(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
         .await;
     let ctx =
         crate::instance::compute_instance_context(&scheduler.db.worker_db, counts, &fits, now)
             .await;
+    let fleet_core_score = ctx.cpu_core_score_mean;
+    scheduler.scoring.instance.store(Arc::new(ctx));
+
+    fits.refresh_stale_eval_history(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
+        .await;
     scheduler
         .scoring
         .eval_history
-        .store(Arc::new(fits.eval_history(ctx.cpu_core_score_mean)));
-    scheduler.scoring.instance.store(Arc::new(ctx));
+        .store(Arc::new(fits.eval_history(fleet_core_score)));
     Ok(())
 }
 

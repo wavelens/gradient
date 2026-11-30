@@ -220,17 +220,12 @@ impl Model {
         clippy::cast_sign_loss,
         reason = "rounded and positive"
     )]
-    pub fn estimate(
-        &self,
-        key: &GroupKey,
-        own: &[(f64, &Sample)],
-        now: NaiveDateTime,
-    ) -> BuildEstimate {
+    pub fn estimate(&self, key: &GroupKey, own: &[(f64, &Sample)]) -> BuildEstimate {
         let Some(builds) = self.architectures.get(&key.architecture) else {
             return BuildEstimate::default();
         };
         let similar = builds.similar(key);
-        let curve = |target: Target| Some(blend(builds.curve(&similar, target)?, own, target, now));
+        let curve = |target: Target| Some(blend(builds.curve(&similar, target)?, own, target));
         BuildEstimate {
             ram: curve(Target::Ram),
             build_time: curve(Target::BuildTime),
@@ -255,18 +250,18 @@ impl Model {
 
 /// Own builds count at the cores they ran with. The core term only shapes the estimate from
 /// similar builds, so it fades as own builds add up.
-fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target, now: NaiveDateTime) -> LogCurve {
-    let measured = weighted_own_values(own, target, now);
-    let total: f64 = measured.iter().map(|(_, weight, _)| weight).sum();
+fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target) -> LogCurve {
+    let measured = weighted_own_values(own, target);
+    let total: f64 = measured.iter().map(|m| m.weight).sum();
     if total <= 0.0 {
         return model;
     }
-    let own_mean = measured.iter().map(|(_, w, v)| w * v).sum::<f64>() / total;
-    let overlap: f64 = measured.iter().map(|(overlap, _, _)| overlap).sum();
+    let own_mean = measured.iter().map(|m| m.weight * m.value).sum::<f64>() / total;
+    let overlap: f64 = measured.iter().map(|m| m.overlap).sum();
     let spread = if overlap >= 3.0 {
         let variance = measured
             .iter()
-            .map(|(_, w, v)| w * (v - own_mean).powi(2))
+            .map(|m| m.weight * (m.value - own_mean).powi(2))
             .sum::<f64>()
             / total;
         variance.sqrt().max(MIN_SPREAD)
@@ -281,37 +276,46 @@ fn blend(model: LogCurve, own: &[(f64, &Sample)], target: Target, now: NaiveDate
     }
 }
 
-fn weighted_own_values(
-    own: &[(f64, &Sample)],
-    target: Target,
-    now: NaiveDateTime,
-) -> Vec<(f64, f64, f64)> {
-    let robust = target != Target::Ram;
-    let mut measured: Vec<(f64, f64, f64)> = own
+struct OwnValue {
+    overlap: f64,
+    weight: f64,
+    value: f64,
+}
+
+fn weighted_own_values(own: &[(f64, &Sample)], target: Target) -> Vec<OwnValue> {
+    let decay_and_clip = target != Target::Ram;
+    let usable: Vec<(f64, &Sample, f64)> = own
         .iter()
         .filter(|(_, s)| !s.censored(target))
-        .filter_map(|(overlap, s)| {
-            let value = s.value(target)?;
-            if !robust {
-                return Some((*overlap, *overlap, value));
-            }
-            let age_days = (now - s.created_at).num_seconds().max(0) as f64 / 86_400.0;
-            Some((
-                *overlap,
-                overlap * (-age_days / OWN_SAMPLE_DECAY_DAYS).exp(),
+        .filter_map(|(overlap, s)| Some((*overlap, *s, s.value(target)?)))
+        .collect();
+    let Some(newest) = usable.iter().map(|(_, s, _)| s.created_at).max() else {
+        return Vec::new();
+    };
+    let mut measured: Vec<OwnValue> = usable
+        .into_iter()
+        .map(|(overlap, s, value)| {
+            let age_days = (newest - s.created_at).num_seconds() as f64 / 86_400.0;
+            let weight = if decay_and_clip {
+                overlap * (-age_days / OWN_SAMPLE_DECAY_DAYS).exp()
+            } else {
+                overlap
+            };
+            OwnValue {
+                overlap,
+                weight,
                 value,
-            ))
+            }
         })
         .collect();
-    let undecayed: f64 = measured.iter().map(|(overlap, _, _)| overlap).sum();
-    let decayed: f64 = measured.iter().map(|(_, weight, _)| weight).sum();
-    if decayed > 0.0 {
-        for (_, weight, _) in &mut measured {
-            *weight *= undecayed / decayed;
-        }
+    let undecayed: f64 = measured.iter().map(|m| m.overlap).sum();
+    let decayed: f64 = measured.iter().map(|m| m.weight).sum();
+    let scale = undecayed / decayed.max(f64::MIN_POSITIVE);
+    for m in &mut measured {
+        m.weight *= scale;
     }
-    if robust && measured.len() >= 3 {
-        let mut values: Vec<f64> = measured.iter().map(|(_, _, v)| *v).collect();
+    if decay_and_clip && measured.len() >= 3 {
+        let mut values: Vec<f64> = measured.iter().map(|m| m.value).collect();
         values.sort_by(f64::total_cmp);
         let middle = values.len() / 2;
         let median = if values.len() % 2 == 0 {
@@ -319,8 +323,8 @@ fn weighted_own_values(
         } else {
             values[middle]
         };
-        for (_, _, value) in &mut measured {
-            *value = value.clamp(
+        for m in &mut measured {
+            m.value = m.value.clamp(
                 median - OWN_SAMPLE_CLIP_LOG_DISTANCE,
                 median + OWN_SAMPLE_CLIP_LOG_DISTANCE,
             );
@@ -414,11 +418,11 @@ mod tests {
         let wheel = key("torch", &["python3-wheel", "autoPatchelfHook"]);
 
         let source_ram = model
-            .estimate(&source, &own(&samples, &source), now())
+            .estimate(&source, &own(&samples, &source))
             .ram_mb(64)
             .unwrap();
         let wheel_ram = model
-            .estimate(&wheel, &own(&samples, &wheel), now())
+            .estimate(&wheel, &own(&samples, &wheel))
             .ram_mb(64)
             .unwrap();
 
@@ -440,7 +444,7 @@ mod tests {
             ],
         );
 
-        let estimate = model.estimate(&unseen, &[], now());
+        let estimate = model.estimate(&unseen, &[]);
 
         let median = estimate.ram.unwrap().median(16);
         assert!(median > 60.0 && median < 250.0, "{estimate:?}");
@@ -452,7 +456,7 @@ mod tests {
     fn a_build_without_similar_inputs_gets_the_median_of_all_builds() {
         let model = Model::fit(&python_packages());
 
-        let estimate = model.estimate(&key("never-built", &["also-unknown"]), &[], now());
+        let estimate = model.estimate(&key("never-built", &["also-unknown"]), &[]);
 
         let median = estimate.ram.unwrap().median(16);
         assert!((median - 126.0).abs() < 1.0, "{estimate:?}");
@@ -475,11 +479,7 @@ mod tests {
         samples.push(killed);
         let model = Model::fit(&samples);
 
-        let estimate = model.estimate(
-            &key("other", &["python3", "hatchling", "openai"]),
-            &[],
-            now(),
-        );
+        let estimate = model.estimate(&key("other", &["python3", "hatchling", "openai"]), &[]);
 
         assert!(estimate.ram_mb(16).unwrap() < 1_000, "{estimate:?}");
     }
@@ -494,7 +494,7 @@ mod tests {
         let changed = key("lib", &["cmake", "extra"]);
 
         let median = model
-            .estimate(&changed, &own(&samples, &changed), now())
+            .estimate(&changed, &own(&samples, &changed))
             .ram
             .unwrap()
             .median(16);
@@ -511,7 +511,7 @@ mod tests {
         samples.push(killed);
         let model = Model::fit(&samples);
         let big = key("big", &["cmake"]);
-        let estimate = model.estimate(&big, &own(&samples, &big), now());
+        let estimate = model.estimate(&big, &own(&samples, &big));
 
         assert!(estimate.ram_mb(64).unwrap() > 117_905, "{estimate:?}");
         assert!(estimate.ram_mb(43).unwrap() < estimate.ram_mb(64).unwrap());
@@ -525,7 +525,7 @@ mod tests {
         }
         let model = Model::fit(&samples);
         let flat = key("flat", &["cc"]);
-        let estimate = model.estimate(&flat, &own(&samples, &flat), now());
+        let estimate = model.estimate(&flat, &own(&samples, &flat));
 
         let (at_16, at_64) = (estimate.ram_mb(16).unwrap(), estimate.ram_mb(64).unwrap());
         assert!(
@@ -538,7 +538,7 @@ mod tests {
     fn a_similar_build_counts_at_the_cores_it_ran_with() {
         let model = Model::fit(&[sample("par", &["cc", "make"], 64, 16_000, 6_000.0)]);
 
-        let estimate = model.estimate(&key("other", &["cc", "make"]), &[], now());
+        let estimate = model.estimate(&key("other", &["cc", "make"]), &[]);
 
         assert!(estimate.ram.unwrap().median(16) < 16_000.0, "{estimate:?}");
         assert!(estimate.ram_mb(64).unwrap() > estimate.ram_mb(16).unwrap());
@@ -551,10 +551,10 @@ mod tests {
         let mut other = key("torch", &["cmake"]);
         other.architecture = "aarch64-linux".into();
 
-        let estimate = model.estimate(&other, &[], now());
+        let estimate = model.estimate(&other, &[]);
 
         assert_eq!((estimate.ram, estimate.build_time), (None, None));
-        assert!(Model::fit(&[]).estimate(&other, &[], now()).ram.is_none());
+        assert!(Model::fit(&[]).estimate(&other, &[]).ram.is_none());
     }
 
     fn built_days_ago(ms: f64, days: i64) -> Sample {
@@ -580,7 +580,6 @@ mod tests {
             prior(midpoint),
             &[(1.0, &old), (1.0, &fresh)],
             Target::BuildTime,
-            now(),
         );
 
         assert!(curve.at_reference > midpoint + 0.5, "{curve:?}");
@@ -592,7 +591,7 @@ mod tests {
         let outlier = built_days_ago(1_000_000.0, 0);
         let own = [(1.0, &usual), (1.0, &usual), (1.0, &usual), (1.0, &outlier)];
 
-        let curve = blend(prior(10_000f64.ln()), &own, Target::BuildTime, now());
+        let curve = blend(prior(10_000f64.ln()), &own, Target::BuildTime);
 
         let clipped_mean = 10_000f64.ln() + OWN_SAMPLE_CLIP_LOG_DISTANCE / 4.0;
         let model_share = OWN_SAMPLE_PRIOR_WEIGHT / (4.0 + OWN_SAMPLE_PRIOR_WEIGHT);
@@ -615,7 +614,7 @@ mod tests {
                 .sum::<f64>()
                 / 2.3;
 
-            let curve = blend(prior(weighted_mean), &own, Target::BuildTime, now());
+            let curve = blend(prior(weighted_mean), &own, Target::BuildTime);
 
             assert!(
                 (curve.at_reference - weighted_mean).abs() < 1e-9,
@@ -634,7 +633,7 @@ mod tests {
         for days in [0, 28] {
             let built = built_days_ago(10_000.0, days);
 
-            let curve = blend(prior(similar), &[(1.0, &built)], Target::BuildTime, now());
+            let curve = blend(prior(similar), &[(1.0, &built)], Target::BuildTime);
 
             assert!(
                 (curve.at_reference - expected).abs() < 1e-9,

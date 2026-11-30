@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::score::context::{InstanceContext, RamFit, WorkerMetricsView};
-use crate::score::rule::{JobContext, ScoreRule, WorkerContext};
+use crate::score::context::{InstanceContext, RamFit};
+use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 
 /// Substitute-only `builtin` jobs are getting a more lenient CPU threshold. RAM saturation is still
 /// applying because a RAM-starved worker can fail a fetch too.
@@ -31,21 +31,11 @@ impl Default for ResourceSaturationRule {
 impl ResourceSaturationRule {
     pub const NAME: &'static str = "ResourceSaturationRule";
 
-    fn ram_fit(job: &JobContext<'_>, m: &WorkerMetricsView, instance: &InstanceContext) -> RamFit {
-        job.core_choice(m, instance.unmeasured_build_ram_mb()).fit
-    }
-}
-
-impl ScoreRule for ResourceSaturationRule {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    fn score(
+    fn penalties(
         &self,
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
-        instance: &InstanceContext,
+        ram_fit: Option<RamFit>,
     ) -> f64 {
         let Some(m) = worker.metrics else { return 0.0 };
 
@@ -68,24 +58,51 @@ impl ScoreRule for ResourceSaturationRule {
             s -= self.penalty;
         }
 
-        if Self::ram_fit(job, &m, instance) != RamFit::Fits {
+        if ram_fit != Some(RamFit::Fits) {
             s -= self.penalty;
         }
 
         s
+    }
+}
+
+impl ScoreRule for ResourceSaturationRule {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn score(
+        &self,
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> f64 {
+        let ram_fit = job.core_choice_on_worker(worker, instance).map(|c| c.fit);
+        self.penalties(job, worker, ram_fit)
+    }
+
+    fn score_with_estimate(
+        &self,
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        _instance: &InstanceContext,
+        estimate: &CandidateEstimate,
+    ) -> f64 {
+        self.penalties(job, worker, estimate.core_choice.map(|c| c.fit))
     }
 
     /// Vetoes need reserved RAM that the worker can free, or a larger worker that the project can
     /// use. A build with too little RAM can only get a penalty on a worker without reservations.
     fn veto(
         &self,
-        job: &JobContext<'_>,
-        worker: &WorkerContext<'_>,
-        instance: &InstanceContext,
+        _job: &JobContext<'_>,
+        _worker: &WorkerContext<'_>,
+        _instance: &InstanceContext,
+        estimate: &CandidateEstimate,
     ) -> bool {
-        worker.metrics.is_some_and(|m| {
+        estimate.core_choice.is_some_and(|c| {
             matches!(
-                Self::ram_fit(job, &m, instance),
+                c.fit,
                 RamFit::FitsOnceRamIsReleased | RamFit::WaitsForLargerWorker
             )
         })
@@ -279,8 +296,17 @@ mod tests {
         })
     }
 
+    fn held_on(
+        rule: &ResourceSaturationRule,
+        job: &JobContext<'_>,
+        w: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> bool {
+        rule.veto(job, w, instance, &CandidateEstimate::new(job, w, instance))
+    }
+
     fn held(rule: &ResourceSaturationRule, job: &JobContext<'_>, w: &WorkerContext<'_>) -> bool {
-        rule.veto(job, w, &InstanceContext::default())
+        held_on(rule, job, w, &InstanceContext::default())
     }
 
     #[test]
@@ -314,8 +340,9 @@ mod tests {
             },
             ..Default::default()
         };
-        let held =
-            |job: &JobContext<'_>, reserved| rule.veto(job, &just_reconnected(reserved), &instance);
+        let held = |job: &JobContext<'_>, reserved| {
+            held_on(&rule, job, &just_reconnected(reserved), &instance)
+        };
 
         assert!(!held(&ctx(&unmeasured), 127_000));
         assert!(held(&ctx(&unmeasured), 128_000));
@@ -326,7 +353,8 @@ mod tests {
             ..ctx(&unmeasured)
         };
         assert!(!held(&substitution, 128_000));
-        assert!(!rule.veto(
+        assert!(!held_on(
+            &rule,
             &ctx(&unmeasured),
             &just_reconnected(128_000),
             &InstanceContext::default()

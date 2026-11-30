@@ -107,7 +107,7 @@ flowchart LR
 - **No similar build:** the median over the newest build of every pname.
 - **Cores:** values move to 16 cores by `log(cores / 16)` times `+0.5` for RAM and `-0.5` for build time.
 - **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart.
-- **Age and outliers:** for build time and output size, the weight of an own sample also falls with `exp(-age / 14 days)`. The weights are then scaled back to the summed overlap, so age shifts weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
+- **Age and outliers:** for build time and output size, the weight of an own sample also falls with `exp(-age / 14 days)`, with age counted from the newest own sample. The weights are then scaled back to the summed overlap, so age shifts weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
 - **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, and output NAR size, all in log space.
 - **Refresh:** `BuildHistoryRefit` can rebuild the similar builds every 300 s on each instance.
 - **Blend:** the estimate is `(W * own + 0.1 * similar) / (W + 0.1)`, with `W` the summed overlap of the own samples and `own` their weighted mean after age weights and clipping. Own samples keep the core count of their run. Never-measured derivations still get the estimate of their similar builds.
@@ -116,7 +116,7 @@ flowchart LR
 
 ### Core Choice
 
-`choose_cores` can pick the core count per candidate worker. The steps start at the worker's `build_cores`, else its CPU count, and each step is `min(c - 1, ceil(2c / 3))` down to 1.
+`choose_cores` can pick the core count per candidate worker. `score_detailed` computes it once per job and worker; `EstimatedTimeRule`, `ResourceSaturationRule` and the assignment reuse that choice. The steps start at the worker's `build_cores`, else its CPU count, and each step is `min(c - 1, ceil(2c / 3))` down to 1.
 
 Target step: largest where predicted RAM can fit the larger of worker's `ram_total_mb` and `largest_usable_worker_ram_mb`. Build can keep it and wait, not use fewer cores.
 
@@ -136,7 +136,7 @@ Target step: largest where predicted RAM can fit the larger of worker's `ram_tot
 
 ## Instance Windows
 
-Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and publish a snapshot through an `ArcSwap` value.
+Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and publish a snapshot through an `ArcSwap` value. It publishes the instance context first and refreshes the evaluation history afterwards, so a slow evaluation history query can't delay the live counts.
 
 | Source table | Windows |
 |---|---|

@@ -19,5 +19,5 @@ pub use context::{
     ScoredJob, SubstituteCost, UploadCost, Windowed, WorkerMetricsView,
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};
-pub use rule::{JobContext, ScoreRule, WorkerContext};
+pub use rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 pub use rules::estimated_time::contention_factor;

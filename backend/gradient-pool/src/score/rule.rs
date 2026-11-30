@@ -84,6 +84,36 @@ impl<'a> JobContext<'a> {
             |cores| RamNeed::of_build(estimate.ram_mb(cores), substitution, build.is_fetch()),
         )
     }
+
+    pub fn core_choice_on_worker(
+        &self,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> Option<CoreChoice> {
+        worker
+            .metrics
+            .as_ref()
+            .map(|m| self.core_choice(m, instance.unmeasured_build_ram_mb()))
+    }
+}
+
+pub struct CandidateEstimate {
+    pub time: TimeEstimate,
+    pub core_choice: Option<CoreChoice>,
+}
+
+impl CandidateEstimate {
+    pub fn new(
+        job: &JobContext<'_>,
+        worker: &WorkerContext<'_>,
+        instance: &InstanceContext,
+    ) -> Self {
+        let core_choice = job.core_choice_on_worker(worker, instance);
+        Self {
+            time: crate::score::rules::estimated_time::estimate(job, worker, instance, core_choice),
+            core_choice,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -110,7 +140,7 @@ pub trait ScoreRule: Send + Sync + std::fmt::Debug {
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
-        _estimate: &TimeEstimate,
+        _estimate: &CandidateEstimate,
     ) -> f64 {
         self.score(job, worker, instance)
     }
@@ -121,6 +151,7 @@ pub trait ScoreRule: Send + Sync + std::fmt::Debug {
         _job: &JobContext<'_>,
         _worker: &WorkerContext<'_>,
         _instance: &InstanceContext,
+        _estimate: &CandidateEstimate,
     ) -> bool {
         false
     }
