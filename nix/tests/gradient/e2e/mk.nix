@@ -2843,11 +2843,24 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT gen_random_uuid(), 'gate', 'gate', 0, id, created_at "
         "FROM \"user\" ORDER BY created_at LIMIT 1;"
     )
+    sql(
+        "INSERT INTO system_requirement (id, name, kind) "
+        "SELECT gen_random_uuid(), name, 'feature' FROM unnest(ARRAY['kvm', 'big-parallel']) name "
+        "ON CONFLICT (name, kind) DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO derivation_feature (id, derivation, feature) "
+        "SELECT gen_random_uuid(), d.id, s.id "
+        "FROM derivation d JOIN system_requirement s ON s.kind = 'feature' "
+        "WHERE (s.name = 'kvm' AND get_byte(uuid_send(d.id), 15) % 10 = 0) "
+        "OR (s.name = 'big-parallel' AND get_byte(uuid_send(d.id), 15) % 25 = 0) "
+        "ON CONFLICT (derivation, feature) DO NOTHING;"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "
         "--database-url postgresql://postgres@127.0.0.1/gradient "
-        "--max-unmeasured 33 2>/dev/console"
+        "--max-unmeasured 31 2>/dev/console"
     ))
 
     banner("E2E test PASSED")
