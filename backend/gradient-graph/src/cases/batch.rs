@@ -10,13 +10,15 @@ use gradient_entity::build::BuildStatus::{self, Completed, Created, Queued, Skip
 use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
-use gradient_entity::{derivation_feature, feature};
+use gradient_entity::{derivation_feature, derivation_input_source, derivation_output, feature};
 use gradient_fixtures::shape::shape;
-use gradient_wire::types::DiscoveredDerivation;
+use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 use super::{
-    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, F_OUT, F1, F2, X, X_OUT, Y, Y_OUT, Z, Z_OUT, as_set,
-    batch, chain, chain_done, drv, drv_nar, with_attr, with_ifd, with_limits, with_output,
+    A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, D, F_OUT, F1, F2, X, X_OUT, Y, Y_OUT, Z, Z_OUT,
+    as_set, batch, chain, chain_done, drv, drv_nar, store_path, with_attr, with_ifd, with_limits,
+    with_output,
 };
 use crate::messages::Transition;
 use crate::test_ctx::{Batch, BatchReport};
@@ -1083,4 +1085,61 @@ async fn b24_recording_three_derivations_in_one_combined_batch_leaves_the_same_s
     combined.zero_drift("combined").await;
     separate.finish().await;
     combined.finish().await;
+}
+
+#[tokio::test]
+async fn b25_a_batch_writes_the_first_of_two_outputs_with_one_name_a_floating_output_without_path_its_input_source_and_an_unscored_job()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let mut a = with_output(with_attr(drv(A, &[]), "pkg.a"), A_OUT);
+    a.outputs.push(DerivationOutput {
+        name: "out".into(),
+        path: store_path(A_OUT2, "a"),
+    });
+    a.outputs.push(DerivationOutput {
+        name: "dev".into(),
+        path: String::new(),
+    });
+    a.input_sources = vec![store_path(C_OUT, "src"), store_path(C_OUT, "src")];
+
+    walk(&case, e1, vec![a]).await;
+
+    let out = case.output_of(A, "out").await;
+    let expected = derivation_output::Model {
+        id: out.id,
+        derivation: out.derivation,
+        name: "out".into(),
+        hash: Some(A_OUT.into()),
+        package: Some("a".into()),
+        created_at: out.created_at,
+        ..Default::default()
+    };
+    assert_eq!(out, expected, "after 1: output(A,out)");
+    let dev = case.output_of(A, "dev").await;
+    let expected = derivation_output::Model {
+        id: dev.id,
+        derivation: dev.derivation,
+        name: "dev".into(),
+        path_known_after_build: true,
+        created_at: dev.created_at,
+        ..Default::default()
+    };
+    assert_eq!(dev, expected, "after 1: output(A,dev)");
+    let sources: Vec<(String, String)> = derivation_input_source::Entity::find()
+        .filter(derivation_input_source::Column::Derivation.eq(case.db.id_of(A).await))
+        .all(&case.db.connection())
+        .await
+        .expect("read the input sources of A")
+        .into_iter()
+        .map(|row| (row.hash, row.store_path.base()))
+        .collect();
+    let expected = vec![(C_OUT.to_owned(), format!("{C_OUT}-src"))];
+    assert_eq!(sources, expected, "after 1: input sources of A");
+    let job = case.job(e1, A).await.expect("E1 has a job on A");
+    let columns = (job.score, job.score_breakdown, job.aborted);
+    let expected = (0.0, serde_json::json!({}), false);
+    assert_eq!(columns, expected, "after 1: job of E1 on A");
+    case.zero_drift("step 1").await;
+    case.finish().await;
 }

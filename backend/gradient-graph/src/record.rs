@@ -21,8 +21,8 @@ use gradient_types::exec::{TaskExecSwitch, exec_image_attr, exec_refusal};
 use gradient_types::*;
 use gradient_wire::types::{DiscoveredDerivation, License, attr_eval_source};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
-    QueryFilter, QuerySelect, Value,
+    ActiveEnum, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
+    IntoActiveModel, QueryFilter, QuerySelect, Value,
 };
 use tracing::{debug, error, warn};
 
@@ -78,6 +78,48 @@ SET kind = 2, dependency_outputs = EXCLUDED.dependency_outputs WHERE derivation_
 RETURNING derivation
 "#,
         params = [DerivationIds(64), DerivationIds(64), Texts("out", 64)];
+
+    OUTPUT_INSERT = r#"
+INSERT INTO derivation_output
+    (id, derivation, name, hash, package, ca, nar_size, external_url, verified_by_upstream, nar_hash, file_hash, file_size, references_list, deriver, path_known_after_build, created_at)
+SELECT o.id, o.derivation, o.name, NULLIF(o.hash, ''), NULLIF(o.package, ''), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+       o.path_known_after_build, $7
+FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[], $6::bool[])
+     AS o(id, derivation, name, hash, package, path_known_after_build)
+ON CONFLICT (derivation, name) DO NOTHING
+"#,
+        params = [
+            NewUuids(64), DerivationIds(64), Texts("out", 64),
+            Texts("0123456789abcdfghijklmnpqrsvwxyz", 64), Texts("hello-1.0", 64), Bools(false, 64), Now,
+        ];
+
+    SHARED_BUILD_INSERT = r#"
+INSERT INTO derivation_build
+    (id, derivation, status, cache_available, unneeded_outputs, probed, probed_at, substituted, fetchable, blocking_deps, missing_runtime_deps, wanted, prioritized, attempt, created_at, updated_at, queued_at, ready_at, dispatched_at)
+SELECT b.id, b.derivation, b.status, false, '{}', false, NULL, b.substituted, false, 0, 0, false, false, 0, $5, $5, NULL, NULL, NULL
+FROM unnest($1::uuid[], $2::uuid[], $3::int[], $4::bool[]) AS b(id, derivation, status, substituted)
+ON CONFLICT (derivation) DO NOTHING
+"#,
+        params = [NewUuids(64), DerivationIds(64), Ints(0, 64), Bools(false, 64), Now];
+
+    BUILD_JOB_INSERT = r#"
+INSERT INTO build_job (id, evaluation, derivation, derivation_build, score, score_breakdown, aborted, created_at)
+SELECT j.id, $4, j.derivation, j.derivation_build, 0, '{}', false, $5
+FROM unnest($1::uuid[], $2::uuid[], $3::uuid[]) AS j(id, derivation, derivation_build)
+ON CONFLICT (evaluation, derivation) DO NOTHING
+"#,
+        params = [NewUuids(64), DerivationIds(64), SharedBuildIds(64), EvaluationId, Now];
+
+    INPUT_SOURCE_INSERT = r#"
+INSERT INTO derivation_input_source (derivation, hash, store_path, created_at)
+SELECT s.derivation, s.hash, s.store_path, $4
+FROM unnest($1::uuid[], $2::text[], $3::text[]) AS s(derivation, hash, store_path)
+ON CONFLICT (derivation, hash) DO NOTHING
+"#,
+        params = [
+            DerivationIds(64), Texts("0123456789abcdfghijklmnpqrsvwxyz", 64),
+            Texts("0123456789abcdfghijklmnpqrsvwxyz-hello-1.0", 64), Now,
+        ];
 
     SYSTEM_REQUIREMENT_FEATURE_NAME_INSERT_IF_ABSENT = r#"
 INSERT INTO system_requirement (id, name, kind)
@@ -529,28 +571,25 @@ impl BatchWriter<'_> {
         derivations: &[DiscoveredDerivation],
         ids: &HashMap<String, DerivationId>,
     ) -> Result<Vec<DerivationId>> {
-        let now = gradient_types::now();
-        let mut outputs: Vec<ADerivationOutput> = Vec::new();
+        let mut output_ids: Vec<uuid::Uuid> = Vec::new();
+        let mut output_derivations: Vec<uuid::Uuid> = Vec::new();
+        let mut output_names: Vec<String> = Vec::new();
+        let mut output_hashes: Vec<String> = Vec::new();
+        let mut output_packages: Vec<String> = Vec::new();
+        let mut output_paths_known_after_build: Vec<bool> = Vec::new();
         let mut edges = EdgeOutputs::default();
         for d in derivations {
             let Some(&id) = ids.get(&d.drv_path) else {
                 continue;
             };
             for output in &d.outputs {
-                let (hash, package) = output_hash_name(&output.path).unzip();
-                outputs.push(
-                    MDerivationOutput {
-                        id: DerivationOutputId::now_v7(),
-                        derivation: id,
-                        name: output.name.clone(),
-                        hash,
-                        package,
-                        path_known_after_build: output.path.is_empty(),
-                        created_at: now,
-                        ..Default::default()
-                    }
-                    .into_active_model(),
-                );
+                let (hash, package) = output_hash_name(&output.path).unwrap_or_default();
+                output_ids.push(DerivationOutputId::now_v7().into_inner());
+                output_derivations.push(id.into_inner());
+                output_names.push(output.name.clone());
+                output_hashes.push(hash);
+                output_packages.push(package);
+                output_paths_known_after_build.push(output.path.is_empty());
             }
 
             for (at, dep) in d.dependencies.iter().enumerate() {
@@ -560,23 +599,19 @@ impl BatchWriter<'_> {
             }
         }
 
-        for chunk in outputs.chunks(BATCH_SIZE) {
-            let res = EDerivationOutput::insert_many(chunk.to_vec())
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        CDerivationOutput::Derivation,
-                        CDerivationOutput::Name,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .exec(self.db())
-                .await;
-            if let Err(e) = res
-                && !matches!(e, sea_orm::DbErr::RecordNotInserted)
-            {
-                return Err(anyhow::Error::new(e).context("insert derivation outputs"));
-            }
+        if !output_ids.is_empty() {
+            self.db()
+                .execute_raw(OUTPUT_INSERT.bind([
+                    output_ids.into(),
+                    output_derivations.into(),
+                    output_names.into(),
+                    output_hashes.into(),
+                    output_packages.into(),
+                    output_paths_known_after_build.into(),
+                    Value::ChronoDateTime(Some(gradient_types::now())),
+                ]))
+                .await
+                .context("insert derivation outputs")?;
         }
 
         if edges.is_empty() {
@@ -683,45 +718,36 @@ impl BatchWriter<'_> {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let shared_builds: Vec<ADerivationBuild> = all_ids
-            .iter()
-            .map(|&drv_id| {
-                let status = if stored.contains(&drv_id) {
-                    BuildStatus::Substituted
-                } else {
-                    BuildStatus::Created
-                };
-                MDerivationBuild {
-                    id: DerivationBuildId::now_v7(),
-                    derivation: drv_id,
-                    status,
-                    cache_available: false,
-                    probed: false,
-                    substituted: status == BuildStatus::Substituted,
-                    wanted: false,
-                    created_at: now,
-                    updated_at: now,
-                    ..Default::default()
-                }
-                .into_active_model()
-            })
-            .collect();
-
-        for chunk in shared_builds.chunks(BATCH_SIZE) {
-            let res = EDerivationBuild::insert_many(chunk.to_vec())
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::column(CDerivationBuild::Derivation)
-                        .do_nothing()
-                        .to_owned(),
-                )
-                .exec(self.db())
-                .await;
-            if let Err(e) = res
-                && !matches!(e, sea_orm::DbErr::RecordNotInserted)
-            {
-                return Err(anyhow::Error::new(e).context("upsert shared builds"));
-            }
+        if all_ids.is_empty() {
+            return Ok(());
         }
+
+        let mut build_ids: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
+        let mut build_derivations: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
+        let mut build_statuses: Vec<i32> = Vec::with_capacity(all_ids.len());
+        let mut build_substituted: Vec<bool> = Vec::with_capacity(all_ids.len());
+        for &drv_id in &all_ids {
+            let status = if stored.contains(&drv_id) {
+                BuildStatus::Substituted
+            } else {
+                BuildStatus::Created
+            };
+            build_ids.push(DerivationBuildId::now_v7().into_inner());
+            build_derivations.push(drv_id.into_inner());
+            build_statuses.push(status.to_value());
+            build_substituted.push(status == BuildStatus::Substituted);
+        }
+
+        self.db()
+            .execute_raw(SHARED_BUILD_INSERT.bind([
+                build_ids.into(),
+                build_derivations.into(),
+                build_statuses.into(),
+                build_substituted.into(),
+                Value::ChronoDateTime(Some(now)),
+            ]))
+            .await
+            .context("upsert shared builds")?;
 
         let db = self.db();
         let shared_build_by_drv: HashMap<DerivationId, DerivationBuildId> =
@@ -736,41 +762,27 @@ impl BatchWriter<'_> {
             .map(|a| (a.derivation, a.id))
             .collect();
 
-        let jobs: Vec<ABuildJob> = all_ids
-            .iter()
-            .filter_map(|drv_id| {
-                shared_build_by_drv.get(drv_id).map(|&shared_build_id| {
-                    MBuildJob {
-                        id: gradient_types::ids::BuildJobId::now_v7(),
-                        evaluation: self.evaluation_id,
-                        derivation: *drv_id,
-                        derivation_build: shared_build_id,
-                        score_breakdown: serde_json::json!({}),
-                        created_at: now,
-                        ..Default::default()
-                    }
-                    .into_active_model()
-                })
-            })
-            .collect();
-
-        for chunk in jobs.chunks(BATCH_SIZE) {
-            let res = EBuildJob::insert_many(chunk.to_vec())
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        CBuildJob::Evaluation,
-                        CBuildJob::Derivation,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .exec(db)
-                .await;
-            if let Err(e) = res
-                && !matches!(e, sea_orm::DbErr::RecordNotInserted)
-            {
-                return Err(anyhow::Error::new(e).context("upsert build_job rows"));
+        let mut job_ids: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
+        let mut job_derivations: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
+        let mut job_shared_builds: Vec<uuid::Uuid> = Vec::with_capacity(all_ids.len());
+        for drv_id in &all_ids {
+            if let Some(shared_build_id) = shared_build_by_drv.get(drv_id) {
+                job_ids.push(gradient_types::ids::BuildJobId::now_v7().into_inner());
+                job_derivations.push(drv_id.into_inner());
+                job_shared_builds.push(shared_build_id.into_inner());
             }
+        }
+
+        if !job_ids.is_empty() {
+            db.execute_raw(BUILD_JOB_INSERT.bind([
+                job_ids.into(),
+                job_derivations.into(),
+                job_shared_builds.into(),
+                self.evaluation_id.into_inner().into(),
+                Value::ChronoDateTime(Some(now)),
+            ]))
+            .await
+            .context("upsert build_job rows")?;
         }
 
         if !stored.is_empty() {
@@ -949,8 +961,9 @@ impl BatchWriter<'_> {
         derivations: &[DiscoveredDerivation],
         drv_path_to_id: &HashMap<String, DerivationId>,
     ) -> Result<()> {
-        let now = gradient_types::now();
-        let mut rows: Vec<ADerivationInputSource> = Vec::new();
+        let mut source_derivations: Vec<uuid::Uuid> = Vec::new();
+        let mut source_hashes: Vec<String> = Vec::new();
+        let mut source_store_paths: Vec<String> = Vec::new();
         let mut seen: HashSet<(DerivationId, String)> = HashSet::new();
         for d in derivations {
             let Some(&drv_id) = drv_path_to_id.get(&d.drv_path) else {
@@ -967,38 +980,26 @@ impl BatchWriter<'_> {
                     continue;
                 }
 
-                rows.push(
-                    MDerivationInputSource {
-                        derivation: drv_id,
-                        hash,
-                        store_path,
-                        created_at: now,
-                    }
-                    .into_active_model(),
-                );
+                source_derivations.push(drv_id.into_inner());
+                source_hashes.push(hash);
+                source_store_paths.push(store_path.base());
             }
         }
 
-        for chunk in rows.chunks(BATCH_SIZE) {
-            let res = EDerivationInputSource::insert_many(chunk.to_vec())
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        CDerivationInputSource::Derivation,
-                        CDerivationInputSource::Hash,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .exec(&self.ctx.worker_db)
-                .await;
-            match res {
-                Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-                Err(e) => {
-                    return Err(e)
-                        .context("Insert the input sources of the derivations in a batch.");
-                }
-            }
+        if source_derivations.is_empty() {
+            return Ok(());
         }
+
+        self.ctx
+            .worker_db
+            .execute_raw(INPUT_SOURCE_INSERT.bind([
+                source_derivations.into(),
+                source_hashes.into(),
+                source_store_paths.into(),
+                Value::ChronoDateTime(Some(gradient_types::now())),
+            ]))
+            .await
+            .context("Insert the input sources of the derivations in a batch.")?;
 
         Ok(())
     }
