@@ -33,9 +33,10 @@ fn seed_sql() -> String {
                          JOIN derivation_build dep ON dep.derivation = e.dependency \
                          LEFT JOIN s landed ON landed.derivation = e.dependency AND landed.fresh \
                         WHERE e.derivation = b.derivation AND e.kind IN (1, 2) \
-                          AND NOT ({dep_complete} AND landed.derivation IS NULL))::int AS n \
+                          AND NOT ({dep_complete} AND landed.derivation IS NULL))::int AS n, \
+                      s.fresh \
                FROM s JOIN derivation_build b ON b.derivation = s.derivation) x \
-         WHERE db.id = x.id \
+         WHERE db.id = x.id AND (db.missing_runtime_deps <> x.n OR x.fresh) \
          RETURNING db.derivation, x.was_complete, {complete} AS complete",
         was_complete = shared_build_complete_predicate("b"),
         dep_complete = shared_build_complete_predicate("dep"),
@@ -642,6 +643,54 @@ mod tests {
             (vec![shared_hash], Vec::<String>::new()),
             "A stored output hash is complete only while every build that produces it is complete."
         );
+    }
+
+    #[tokio::test]
+    async fn seed_leaves_an_unchanged_recounted_row_unwritten_and_still_reports_a_fresh_one() {
+        let [dependency, parent, landed] =
+            ["c", "d", "f"].map(|c| format!("/nix/store/{}-runtime-seed.drv", c.repeat(32)));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&dependency)
+            .walked()
+            .derivation(&parent)
+            .walked()
+            .runtime_depends_on(&dependency)
+            .derivation(&landed)
+            .walked()
+            .output(&"6".repeat(32))
+            .job()
+            .cached_output(&landed)
+            .mark_cached_path_built_by_team_worker()
+            .into_database()
+            .await;
+        let parent_id = db.id_of(&parent).await;
+        let landed_id = db.id_of(&landed).await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET missing_runtime_deps = 5 WHERE derivation = '{parent_id}'"
+        ))
+        .await;
+        let row_version = format!(
+            "SELECT xmin::text || ctid::text FROM derivation_build WHERE derivation = '{parent_id}'"
+        );
+        let connection = db.connection();
+        let mut counts = Vec::new();
+        let mut versions = Vec::new();
+        for _ in 0..2 {
+            let txn = connection.begin().await.unwrap();
+            seed_runtime_deps(&txn, &[], &[parent_id]).await.unwrap();
+            txn.commit().await.unwrap();
+            counts.push(db.shared_build(&parent).await.missing_runtime_deps);
+            versions.extend(db.texts(&row_version).await);
+        }
+        let txn = connection.begin().await.unwrap();
+        let fresh = seed_runtime_deps(&txn, &[landed_id], &[]).await.unwrap();
+        txn.commit().await.unwrap();
+        db.finish().await;
+
+        assert_eq!(counts, [1, 1]);
+        assert_eq!(versions[0], versions[1]);
+        assert_eq!(fresh.complete, vec![landed_id]);
     }
 
     fn seed_row(id: DerivationId, was_complete: bool, complete: bool) -> BTreeMap<String, Value> {
