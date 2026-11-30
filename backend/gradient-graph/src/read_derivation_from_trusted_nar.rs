@@ -111,37 +111,116 @@ pub async fn load_verified_trusted_derivation_record<C: ConnectionTrait>(
     }
 
     let mapper = StorePathMapper::for_project(mapping, project).await?;
+    let mut storage_read_failure = None;
     let mut refusal = None;
     for variant in &variants {
-        match read_derivation_variant_from_trusted_nar_and_verify_store_path_hashes(
+        let nar = match read_trusted_derivation_nar_retrying_storage_errors(
             nar_storage,
-            &mapper,
-            &stored,
             drv_path,
             &variant.nar_object_storage_key,
         )
         .await
         {
-            Ok(Some(record)) => return Ok(Some(record)),
-            Ok(None) => {}
+            Ok(Some(nar)) => nar,
+            Ok(None) => continue,
+            Err(source) => {
+                storage_read_failure = Some(DerivationFileStorageReadError {
+                    drv_path: stored.full(),
+                    source,
+                });
+                continue;
+            }
+        };
+        match verify_derivation_nar_against_store_path(&mapper, &stored, drv_path, &nar) {
+            Ok(record) => return Ok(Some(record)),
             Err(error) => {
                 tracing::warn!(
-                    "Verification failed for the trusted copy of {drv_path} in storage. The server can check the next copy. {error}"
+                    "Verification failed for the trusted copy of {drv_path} in storage. The server can check the next copy. {error:#}"
                 );
                 refusal = Some(error);
             }
         }
     }
-    refusal.map_or(Ok(None), Err)
+    match (storage_read_failure, refusal) {
+        (Some(failure), _) => Err(failure.into()),
+        (None, Some(refusal)) => Err(refusal),
+        (None, None) => Ok(None),
+    }
 }
 
-async fn read_derivation_variant_from_trusted_nar_and_verify_store_path_hashes(
+/// A storage error is temporary. The trusted copy can still be valid, so the caller must not report the file as missing or refused.
+#[derive(Debug, thiserror::Error)]
+#[error("the server can't read derivation file {drv_path} from storage")]
+pub struct DerivationFileStorageReadError {
+    drv_path: String,
+    #[source]
+    source: anyhow::Error,
+}
+
+#[cfg(not(test))]
+const DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
+];
+#[cfg(test)]
+const DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(1),
+    std::time::Duration::from_millis(1),
+];
+
+const DERIVATION_FILE_STORAGE_READ_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+async fn read_trusted_derivation_nar_retrying_storage_errors(
     nar_storage: &NarStore,
-    mapper: &StorePathMapper,
-    stored: &StorePath,
     drv_path: &str,
     nar_object_storage_key: &str,
-) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
+) -> anyhow::Result<Option<Vec<u8>>> {
+    tokio::time::timeout(
+        DERIVATION_FILE_STORAGE_READ_DEADLINE,
+        retry_after_each_failure(&DERIVATION_FILE_STORAGE_READ_RETRY_DELAYS, drv_path, || {
+            read_trusted_derivation_nar(nar_storage, nar_object_storage_key)
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "reading took longer than {DERIVATION_FILE_STORAGE_READ_DEADLINE:?}"
+        ))
+    })
+}
+
+async fn retry_after_each_failure<T, Attempt>(
+    delays: &[std::time::Duration],
+    drv_path: &str,
+    mut attempt: impl FnMut() -> Attempt,
+) -> anyhow::Result<T>
+where
+    Attempt: Future<Output = anyhow::Result<T>>,
+{
+    let mut delays = delays.iter();
+    loop {
+        match attempt().await {
+            Err(error) => {
+                let Some(&delay) = delays.next() else {
+                    return Err(error);
+                };
+                tracing::warn!(
+                    "Reading the stored derivation file {drv_path} failed. The server retries in {delay:?}. {error:#}"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            read => return read,
+        }
+    }
+}
+
+async fn read_trusted_derivation_nar(
+    nar_storage: &NarStore,
+    nar_object_storage_key: &str,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(source) = nar_storage.open(nar_object_storage_key, 0).await? else {
         return Ok(None);
     };
@@ -155,12 +234,21 @@ async fn read_derivation_variant_from_trusted_nar_and_verify_store_path_hashes(
         .take(MAX_DRV_FILE_BYTES_READ_INTO_MEMORY + 1)
         .read_to_end(&mut nar)
         .await?;
+    Ok(Some(nar))
+}
+
+fn verify_derivation_nar_against_store_path(
+    mapper: &StorePathMapper,
+    stored: &StorePath,
+    drv_path: &str,
+    nar: &[u8],
+) -> anyhow::Result<StorePathVerifiedDerivationRecord> {
     anyhow::ensure!(
         nar.len() as u64 <= MAX_DRV_FILE_BYTES_READ_INTO_MEMORY,
         "The stored NAR for {drv_path} is larger than {limit} bytes",
         limit = MAX_DRV_FILE_BYTES_READ_INTO_MEMORY
     );
-    let contents = read_single_regular_file_contents_from_nar(&nar).ok_or_else(|| {
+    let contents = read_single_regular_file_contents_from_nar(nar).ok_or_else(|| {
         anyhow::anyhow!("The NAR for {drv_path} doesn't contain exactly one regular file.")
     })?;
 
@@ -193,11 +281,11 @@ async fn read_derivation_variant_from_trusted_nar_and_verify_store_path_hashes(
     for dependency in &mut derivation.dependencies {
         *dependency = StorePath::parse_stored(dependency)?.base();
     }
-    Ok(Some(StorePathVerifiedDerivationRecord {
+    Ok(StorePathVerifiedDerivationRecord {
         derivation,
         original_client_derivation_store_path: original.base(),
         verified_derivation_file_bytes: Arc::from(contents),
-    }))
+    })
 }
 
 fn with_stored_paths(mapper: &StorePathMapper, mut drv: Derivation) -> anyhow::Result<Derivation> {
