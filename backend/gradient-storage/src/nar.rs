@@ -498,7 +498,7 @@ impl NarStore {
         hash: &str,
         offset: u64,
     ) -> Result<Option<(u64, BoxStream<'static, Result<Bytes>>)>> {
-        self.get_stream_object(&self.object_path(hash), Some(offset))
+        self.get_stream_object(&self.object_path(hash), (offset > 0).then_some(offset))
             .await
     }
 

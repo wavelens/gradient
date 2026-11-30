@@ -20,8 +20,8 @@ use gradient_graph::derivation_closure_input_addressed_output_verification::{
     read_transitive_input_derivations_checking_input_addressed_output_paths,
 };
 use gradient_graph::read_derivation_from_trusted_nar::{
-    StorePathVerifiedDerivationRecord, load_verified_trusted_derivation_record,
-    map_verified_derivation_records_by_store_path,
+    DerivationFileStorageReadError, StorePathVerifiedDerivationRecord,
+    load_verified_trusted_derivation_record, map_verified_derivation_records_by_store_path,
 };
 use gradient_graph::writer::derivation_save_failure_user_message;
 use gradient_graph::{EvaluationBatchDerivation, RecordBatch};
@@ -244,12 +244,10 @@ impl Scheduler {
             .await;
         let mut derivations = match verified {
             Ok(derivations) => derivations,
-            Err(drv_path) => {
+            Err(message) => {
                 self.mark_evaluation_failed_with_message(
                     job.evaluation_id,
-                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&format!(
-                        "derivation file {drv_path} was not uploaded or does not match its path"
-                    )),
+                    &mapper.rewrite_stored_store_paths_in_text_to_outbound(&message),
                 )
                 .await;
                 return Ok(());
@@ -349,7 +347,11 @@ impl Scheduler {
         reported: DiscoveredDerivation,
     ) -> Result<EvaluationBatchDerivation, String> {
         let drv_path = reported.drv_path;
-        let stored_path = StorePath::parse_stored(&drv_path).map_err(|_| drv_path.clone())?;
+        let not_uploaded_or_mismatching = |path: &str| {
+            format!("derivation file {path} was not uploaded or does not match its path")
+        };
+        let stored_path = StorePath::parse_stored(&drv_path)
+            .map_err(|_| not_uploaded_or_mismatching(&drv_path))?;
         let base = stored_path.base();
         let record = match load_verified_trusted_derivation_record(
             &self.db.worker_db,
@@ -361,10 +363,16 @@ impl Scheduler {
         .await
         {
             Ok(Some(record)) => record,
-            Ok(None) => return Err(stored_path.full()),
+            Ok(None) => return Err(not_uploaded_or_mismatching(&stored_path.full())),
+            Err(error) if error.is::<DerivationFileStorageReadError>() => {
+                warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to read the derivation file from storage");
+                return Err(format!(
+                    "{error}. The server log records the cause. Run the evaluation again."
+                ));
+            }
             Err(error) => {
-                warn!(%project, drv_path = %base, error = %error, "Failed to read the derivation file from storage or validate it");
-                return Err(stored_path.full());
+                warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to validate the derivation file");
+                return Err(not_uploaded_or_mismatching(&stored_path.full()));
             }
         };
 

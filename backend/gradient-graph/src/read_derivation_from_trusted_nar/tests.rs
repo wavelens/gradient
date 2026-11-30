@@ -251,6 +251,64 @@ async fn test_drv_file_with_nar_above_the_memory_limit_is_refused() {
     stored.db.finish().await;
 }
 
+#[tokio::test]
+async fn test_drv_file_that_storage_fails_to_read_gives_storage_read_error_instead_of_refusal() {
+    let text = drv_text("x86_64-linux", 0);
+    let stored = StoredDrv::new(&text, &text).await;
+    let key = format!("{}-abc", stored.hash);
+    let object = stored
+        .nar_storage
+        .local_base()
+        .expect("the test store is local")
+        .join("nars")
+        .join(&key[..2])
+        .join(format!("{}.nar.zst", &key[2..]));
+    std::fs::remove_file(&object).expect("the stored NAR exists");
+    std::fs::create_dir(&object).expect("a directory replaces the stored NAR");
+
+    let failed = stored.read(stored.trusting).await;
+
+    assert!(
+        failed
+            .as_ref()
+            .is_err_and(|e| e.is::<DerivationFileStorageReadError>()),
+        "A storage read error must stay separate from a missing or mismatching file. Got {failed:?}"
+    );
+    stored.db.finish().await;
+}
+
+#[tokio::test]
+async fn storage_read_that_fails_once_is_retried_and_returns_the_second_read() {
+    let mut attempts = 0;
+
+    let read = retry_after_each_failure(&[std::time::Duration::ZERO], "x.drv", || {
+        attempts += 1;
+        let failed = attempts == 1;
+        async move {
+            anyhow::ensure!(!failed, "head object");
+            Ok(attempts)
+        }
+    })
+    .await;
+
+    assert_eq!(read.expect("the second read succeeds"), 2);
+}
+
+#[tokio::test]
+async fn storage_read_that_keeps_failing_returns_the_last_error_after_all_retries() {
+    let mut attempts = 0;
+
+    let read: anyhow::Result<()> =
+        retry_after_each_failure(&[std::time::Duration::ZERO; 2], "x.drv", || {
+            attempts += 1;
+            async { anyhow::bail!("head object") }
+        })
+        .await;
+
+    assert!(read.is_err());
+    assert_eq!(attempts, 3, "one read plus one retry per delay");
+}
+
 #[test]
 fn a_derivation_read_from_the_cache_names_stored_paths() {
     use gradient_derivation::{DerivationOutput, InputDrv};
