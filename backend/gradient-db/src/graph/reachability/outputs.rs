@@ -90,21 +90,29 @@ crate::sql_fn! {
     /// subscription.
     /// Always substitute those outputs on the submitting client.
     PRIVATE_OUTPUT_HASHES = || format!(
-        "SELECT DISTINCT o.hash FROM derivation_output o \
-         WHERE o.hash = ANY($1) AND {private}",
-        private = sql_condition_for_output_that_must_not_be_signed("o"),
+        "SELECT h.hash FROM (SELECT DISTINCT unnest($1::text[]) AS hash) h \
+         WHERE EXISTS (SELECT 1 FROM derivation_output o \
+             JOIN build_job b ON b.derivation = o.derivation WHERE o.hash = h.hash) \
+         AND {unsigned}",
+        unsigned = sql_condition_for_hash_without_signing_build_job("h.hash"),
     ),
         params = [CachedPathHashes(64)];
 }
 
 pub fn sql_condition_for_output_that_must_not_be_signed(output: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM build_job b WHERE b.derivation = {output}.derivation) \
-         AND NOT EXISTS (SELECT 1 FROM derivation_output s \
+        "EXISTS (SELECT 1 FROM build_job b WHERE b.derivation = {output}.derivation) AND {unsigned}",
+        unsigned = sql_condition_for_hash_without_signing_build_job(&format!("{output}.hash")),
+    )
+}
+
+fn sql_condition_for_hash_without_signing_build_job(hash: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM derivation_output s \
              JOIN build_job b ON b.derivation = s.derivation \
              JOIN evaluation e ON e.id = b.evaluation \
              JOIN task t ON t.id = e.task \
-             WHERE s.hash = {output}.hash AND (t.name = 'build-request' OR t.project IN (SELECT pc.project \
+             WHERE s.hash = {hash} AND (t.name = 'build-request' OR t.project IN (SELECT pc.project \
                  FROM project_cache pc WHERE {signing})))",
         signing = crate::store_path_content_variant_trust::signing_subscription("pc"),
     )
@@ -150,4 +158,78 @@ pub async fn derivations_with_hashes<C: ConnectionTrait>(
         .filter_map(|r| r.try_get::<uuid::Uuid>("", "id").ok())
         .map(DerivationId::new)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gradient_fixtures::shape::shape;
+    use gradient_types::ids::{CacheId, EvaluationId};
+
+    const BUILT: &str = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
+    const ALSO_REQUESTED: &str = "3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e";
+    const NEVER_BUILT: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+    const UNKNOWN: &str = "7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b";
+    const SHARED: &str = "8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c";
+    const SIGNED: &str = "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d";
+
+    #[tokio::test]
+    async fn only_hashes_built_by_jobs_and_never_by_a_build_request_or_signing_project_are_private()
+    {
+        let project = EvaluationId::now_v7();
+        let request = EvaluationId::now_v7();
+        let signing = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(project)
+            .derivation("b5c0yypb27mfgrhnbhwfq75n9mpmn5ir-built.drv")
+            .output(BUILT)
+            .job()
+            .derivation("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-requested.drv")
+            .output(ALSO_REQUESTED)
+            .job()
+            .derivation("0123456789abcdfghijklmnpqrsvwxyz-never.drv")
+            .output(NEVER_BUILT)
+            .derivation("1111111111111111111111111111111s-shared-built.drv")
+            .output(SHARED)
+            .job()
+            .derivation("0c7kxbq0fdq6pnxpzhg5yvbbrylx4v3f-shared-unbuilt.drv")
+            .output(SHARED)
+            .derivation("3333333333333333333333333333333s-signed.drv")
+            .output(SIGNED)
+            .job()
+            .evaluation(request)
+            .derivation("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-requested.drv")
+            .job()
+            .evaluation(signing)
+            .into_cache(CacheId::now_v7())
+            .derivation("3333333333333333333333333333333s-signed.drv")
+            .job()
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE task SET name = 'build-request' \
+             WHERE id = (SELECT task FROM evaluation WHERE id = '{request}')"
+        ))
+        .await;
+        let hashes = [
+            BUILT,
+            BUILT,
+            ALSO_REQUESTED,
+            NEVER_BUILT,
+            SHARED,
+            SIGNED,
+            UNKNOWN,
+        ]
+        .map(String::from);
+
+        let private = private_output_hashes(&db.connection(), &hashes)
+            .await
+            .expect("private hashes");
+
+        assert_eq!(
+            private,
+            HashSet::from([BUILT.to_owned(), SHARED.to_owned()])
+        );
+        db.finish().await;
+    }
 }

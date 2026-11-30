@@ -13,6 +13,7 @@ pub use sea_orm_migration::prelude::*;
 
 mod m20270113_000000_baseline;
 mod m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently;
+mod m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -44,6 +45,10 @@ pub fn index_sql(name: &str) -> String {
     use m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently as indexes;
     let (name, definition) = indexes::INDEXES
         .iter()
+        .chain(
+            m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently::INDEXES
+                .iter(),
+        )
         .find(|(index, _)| *index == name)
         .expect("the index in a migration");
     indexes::create_index_sql(name, definition)
@@ -58,6 +63,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20270113_000000_baseline::Migration),
             Box::new(
                 m20270114_000000_add_metric_rollup_time_indexes_and_blocking_shared_build_index_concurrently::Migration,
+            ),
+            Box::new(
+                m20270115_000000_add_waiting_input_and_cached_path_size_indexes_concurrently::Migration,
             ),
         ]
     }

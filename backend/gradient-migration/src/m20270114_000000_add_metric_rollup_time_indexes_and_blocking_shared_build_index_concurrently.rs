@@ -44,11 +44,11 @@ pub(crate) fn create_index_sql(name: &str, definition: &str) -> String {
     format!("CREATE INDEX CONCURRENTLY \"{name}\" {definition};")
 }
 
-fn drop_index_sql(name: &str) -> String {
+pub(crate) fn drop_index_sql(name: &str) -> String {
     format!("DROP INDEX CONCURRENTLY IF EXISTS public.\"{name}\";")
 }
 
-async fn run(manager: &SchemaManager<'_>, statements: Vec<String>) -> Result<(), DbErr> {
+pub(crate) async fn run(manager: &SchemaManager<'_>, statements: Vec<String>) -> Result<(), DbErr> {
     let statements: Vec<&str> = std::iter::once(LOCK_TIMEOUT_SQL)
         .chain(statements.iter().map(String::as_str))
         .chain(std::iter::once(RESET_LOCK_TIMEOUT_SQL))
