@@ -826,6 +826,46 @@ async fn a_reservation_planned_before_the_project_was_removed_does_not_seat_the_
 }
 
 #[tokio::test]
+async fn a_disconnect_that_ends_the_reservation_signals_the_held_idle_worker() {
+    let (case, _, _) = cluster_reserved_on_w1_and_w2().await;
+    let single = serde_json::to_string(&spec()).expect("the spec encodes");
+    case.db
+        .execute(&format!(
+            "INSERT INTO entry_point SELECT (jsonb_populate_record(NULL::entry_point, to_jsonb(e) \
+             || jsonb_build_object('id', gen_random_uuid(), 'eval', 'apps.x86_64-linux.single', \
+             'exec', '{single}'::jsonb))).* FROM entry_point e WHERE e.exec IS NOT NULL"
+        ))
+        .await;
+    case.db
+        .execute(
+            "INSERT INTO exec_job (id, evaluation, entry_point, program_derivation, requirement, \
+             spec, retries_left, status, created_at) \
+             SELECT gen_random_uuid(), e.evaluation, e.id, e.derivation, '{}'::jsonb, e.exec, \
+             0, 0, now() AT TIME ZONE 'UTC' FROM entry_point e \
+             WHERE e.eval = 'apps.x86_64-linux.single'",
+        )
+        .await;
+    case.assign_exec_jobs().await;
+    case.idle(W2, JobKind::Exec).await;
+    case.signals(W2);
+    case.check("step 1").await;
+
+    case.disconnect(W1).await;
+    assert!(
+        case.reservation().await.is_none(),
+        "after 2: cluster_snapshot.reservation == none"
+    );
+    assert_eq!(
+        case.signals(W2),
+        vec![super::jobs_available_signal_for_one_kind(JobKind::Exec)],
+        "after 2: signals(W2)"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_worker_that_keeps_the_project_keeps_its_planned_cluster_seat() {
     let (case, evaluation, cluster) = cluster_reserved_on_w1_and_w2().await;
     let project = case.db.project_of(evaluation).await;

@@ -227,9 +227,18 @@ impl Scheduler {
     pub(crate) async fn exec_rejected(&self, worker_id: &str, job_id: &str) {
         let attempt = self.active_exec_attempt(worker_id, job_id).await;
         self.drop_assignment(worker_id, job_id).await;
-        let Some(attempt) = attempt else {
-            return;
-        };
+        if let Some(attempt) = attempt {
+            self.end_rejected_exec_attempt_as_lost(worker_id, job_id, attempt)
+                .await;
+        }
+    }
+
+    pub(crate) async fn end_rejected_exec_attempt_as_lost(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        attempt: ExecJobAttemptId,
+    ) {
         info!(%worker_id, %job_id, "exec job rejected; its attempt ends as lost");
         if let Err(e) = self
             .graph

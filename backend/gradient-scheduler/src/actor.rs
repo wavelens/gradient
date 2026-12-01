@@ -76,6 +76,12 @@ pub enum JobRequestOrigin {
     ServerSessionAnswersWaitingJobRequestAfterJobsAvailableSignal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnclaimedReason {
+    ClaimLost,
+    ClaimFailed,
+}
+
 pub struct Released {
     pub job: Option<PendingJob>,
     pub dispatched_job: Option<DispatchedJobId>,
@@ -271,10 +277,12 @@ pub enum SchedulerMsg {
         job_id: String,
         reply: RpcReplyPort<()>,
     },
-    WithdrawUnclaimedAssignment {
+    ReturnUnclaimedAssignment {
         worker: String,
         job_id: String,
-        reply: RpcReplyPort<()>,
+        kind: JobKind,
+        reason: UnclaimedReason,
+        reply: RpcReplyPort<Option<gradient_types::ids::ExecJobAttemptId>>,
     },
     Release {
         worker: String,
@@ -432,10 +440,6 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<()>,
     },
     ReOffer,
-    RestoreIdleSlot {
-        worker: String,
-        kind: JobKind,
-    },
 }
 
 pub struct CoreArgs {
@@ -576,6 +580,7 @@ impl SchedulerCore {
             .is_some_and(|held| release(self, held))
         {
             self.reservation = None;
+            self.request_idle_worker_signal();
         }
     }
 
@@ -1349,14 +1354,7 @@ impl Actor for CoreActor {
                 let _ = reply.send(free);
             }
             SchedulerMsg::ReleaseReservation { cluster } => {
-                if core
-                    .reservation
-                    .as_ref()
-                    .is_some_and(|r| r.cluster() == cluster)
-                {
-                    core.reservation = None;
-                    core.request_idle_worker_signal();
-                }
+                core.release_cluster_reservation_if(|_, held| held.cluster() == cluster);
             }
             SchedulerMsg::Reservation { reply } => {
                 let _ = reply.send(core.reservation.clone());
@@ -1419,15 +1417,33 @@ impl Actor for CoreActor {
                 core.return_rejected_job_to_pending(&worker, &job_id);
                 let _ = reply.send(());
             }
-            SchedulerMsg::WithdrawUnclaimedAssignment {
+            SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
                 job_id,
+                kind,
+                reason,
                 reply,
             } => {
-                core.return_rejected_job_to_pending(&worker, &job_id);
-                // A failed claim waits for the 5 s re-offer, so a failing database cannot bounce the job between idle workers.
-                core.signal_idle_workers_after_message = false;
-                let _ = reply.send(());
+                let exec_attempt = core.tracker.active_exec_attempt(&worker, &job_id);
+                core.pool.release_job(&worker, &job_id);
+                if core.tracker.is_active_job_on_worker(&worker, &job_id) {
+                    match reason {
+                        UnclaimedReason::ClaimLost => {
+                            core.tracker.remove_active(&job_id);
+                            info!(%worker, %job_id, "claim lost; dropped from the tracker");
+                        }
+                        UnclaimedReason::ClaimFailed => {
+                            core.tracker.release_to_pending(&job_id);
+                            info!(%worker, %job_id, "claim failed; job back in pending until the next re-offer");
+                        }
+                    }
+                }
+                if core.pool.has_capacity(&worker, &kind) {
+                    core.record_worker_waiting_for_job_kind_when_capabilities_accept(
+                        &worker, &kind,
+                    );
+                }
+                let _ = reply.send(exec_attempt);
             }
             SchedulerMsg::Release {
                 worker,
@@ -1684,13 +1700,6 @@ impl Actor for CoreActor {
                 let _ = reply.send(());
             }
             SchedulerMsg::ReOffer => core.request_idle_worker_signal(),
-            SchedulerMsg::RestoreIdleSlot { worker, kind } => {
-                if core.pool.has_capacity(&worker, &kind) {
-                    core.record_worker_waiting_for_job_kind_when_capabilities_accept(
-                        &worker, &kind,
-                    );
-                }
-            }
         }
         core.send_requested_idle_worker_signal();
         Ok(())
