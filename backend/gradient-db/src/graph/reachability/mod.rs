@@ -20,7 +20,7 @@ pub use build_jobs::{
     read_shared_build_failure_and_abort_flags, shared_build_status, shared_builds_by_derivation,
 };
 pub use outputs::{
-    derivations_with_hashes, inherit_names, private_output_hashes, producers_of_hashes,
-    producers_of_hashes_with_output_not_in_shared_build_unneeded_outputs,
+    derivations_with_hashes, inherit_names, lock_producers_of_hashes, private_output_hashes,
+    producers_of_hashes, producers_of_hashes_with_output_not_in_shared_build_unneeded_outputs,
     sql_condition_for_output_that_must_not_be_signed,
 };

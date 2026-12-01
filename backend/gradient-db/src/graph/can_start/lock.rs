@@ -49,8 +49,8 @@ crate::sql_fn! {
 /// Its mark and its ripple are landing or rolling back together.
 #[must_use = "a lock proves nothing unless a write runs on it"]
 pub struct SharedBuildLock<'txn> {
-    pub(super) txn: &'txn DatabaseTransaction,
-    pub(super) derivations: Vec<DerivationId>,
+    pub(crate) txn: &'txn DatabaseTransaction,
+    pub(crate) derivations: Vec<DerivationId>,
 }
 
 pub async fn lock_shared_builds<'txn>(

@@ -700,6 +700,109 @@ async fn the_cached_path_row_is_read_under_a_row_lock() {
 }
 
 #[tokio::test]
+async fn two_server_instances_committing_different_contents_of_the_same_path_at_once_take_its_runtime_parent_to_zero_missing_runtime_deps_and_not_below()
+ {
+    let e1 = EvaluationId::now_v7();
+    let seed = shape()
+        .evaluation(e1)
+        .derivation(A)
+        .walked()
+        .entry_point("pkg.a")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(A_OUT)
+        .cached_output(A)
+        .build_status(Completed)
+        .runtime_depends_on(B)
+        .derivation(B)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(B_OUT)
+        .build_status(Completed);
+    let case = Case::start_with_unstored_outputs(seed, 1).await;
+    assert_eq!(
+        case.closure_state(A).await,
+        (false, 1),
+        "after the seed: sb(A)"
+    );
+
+    let mut commits = Vec::new();
+    for content in [b"first content".as_slice(), b"second content"] {
+        let commit = case
+            .replace_nar_commit_placeholder_producer_with_first_project_worker_producer(
+                with_verified_content_from_nar_bytes(commit_of(B_OUT, "b", &[]), content),
+            )
+            .await;
+        crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+        commits.push(commit);
+    }
+    let (first_committed, release_first) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let first = case.run_in_transaction_with_limits(
+        crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        |scoped| {
+            let (commit, first_committed, release_first) =
+                (&commits[0], &first_committed, &release_first);
+            async move {
+                let keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+                    &scoped,
+                    std::slice::from_ref(commit),
+                )
+                .await;
+                let committed = crate::nar::commit(&scoped, commit, &keys).await?;
+                first_committed.notify_one();
+                release_first.notified().await;
+                Ok(committed)
+            }
+        },
+    );
+    let second = async {
+        first_committed.notified().await;
+        let second = case.run_in_transaction_with_limits(
+            crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+            |scoped| {
+                let commit = &commits[1];
+                async move {
+                    let keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+                        &scoped,
+                        std::slice::from_ref(commit),
+                    )
+                    .await;
+                    crate::nar::commit(&scoped, commit, &keys).await
+                }
+            },
+        );
+        tokio::pin!(second);
+        let waiting = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+        assert!(
+            waiting.is_err(),
+            "the second instance passed the first: {waiting:?}"
+        );
+        release_first.notify_one();
+        second.await
+    };
+    let (first, second) = tokio::join!(first, second);
+
+    assert!(
+        first.expect("the first commit").created,
+        "the first commit created its row"
+    );
+    assert!(
+        second.expect("the second commit").created,
+        "the second commit created its row"
+    );
+    assert_eq!(
+        case.closure_state(A).await.1,
+        0,
+        "after both: sb(A).missing_runtime_deps"
+    );
+    case.zero_drift("both commits").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_commit_stores_the_content_address_of_its_path() {
     let case = Case::start(shape()).await;
     let ca = "text:sha256:006vc8gixyrcynsx4lz1qxingl0mdja3l0xw1nl0j73isg37x944";

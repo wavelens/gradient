@@ -909,3 +909,60 @@ async fn s16_graph_repair_marks_build_completed_when_cache_holds_output_and_queu
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn s17_a_complete_producer_whose_unneeded_output_only_another_project_holds_turns_available_and_its_complete_runtime_parent_keeps_zero_missing_runtime_deps()
+ {
+    let (other, e1) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(other)
+            .cached_path(B_OUT2, "b-dev")
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on_outputs(B, &["out"])
+            .derivation(B)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(B_OUT)
+            .named_output(B_OUT2, "dev")
+            .cached_path(B_OUT, "b")
+            .derivation(D)
+            .walked()
+            .drv_cached()
+            .output(D_OUT)
+            .cached_output(D)
+            .build_status(BuildStatus::Completed)
+            .runtime_depends_on(B),
+    )
+    .await;
+    assert_eq!(
+        case.closure_state(D).await,
+        (true, 0),
+        "after the seed: sb(D) fetchable, missing_runtime_deps"
+    );
+
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.cache_available, b.unneeded_outputs),
+        (true, vec!["dev".to_owned()]),
+        "after 1: sb(B) cache_available, unneeded_outputs"
+    );
+    assert_eq!(
+        case.closure_state(D).await,
+        (true, 0),
+        "after 1: sb(D) fetchable, missing_runtime_deps"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
