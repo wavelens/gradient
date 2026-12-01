@@ -6,7 +6,7 @@
 
 use crate::graph::{
     predicates::{builder_predicate, open_predicate},
-    walks::{open_closure_below_seed_cte_until, open_closure_cte, open_closure_cte_until},
+    walks::{open_closure_below_seed_cte_until, open_closure_cte},
 };
 
 use gradient_entity::evaluation::EvaluationStatus;
@@ -67,26 +67,38 @@ fn adopt_insert() -> &'static str {
      RETURNING evaluation, derivation"
 }
 
-static ADOPT_LIVE: LazyLock<String> = LazyLock::new(|| {
-    adopt_sql(&named_open(&format!(
-        "EXISTS (SELECT 1 FROM evaluation ev WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
-        live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
-    )))
-});
+fn evaluation_names_derivation(evaluation: &str, derivation: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM build_job x WHERE x.evaluation = {evaluation} \
+         AND x.derivation = {derivation} OFFSET 0)"
+    )
+}
 
-const ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL: &str = "EXISTS (SELECT 1 FROM build_job x WHERE x.evaluation = c.evaluation AND x.derivation = e.dependency OFFSET 0)";
-
-static ADOPT_EVAL: LazyLock<String> = LazyLock::new(|| {
+fn adopt_below_seed_sql(seed_select: &str, unnamed_start_select: Option<&str>) -> String {
     format!(
         "{cte} {insert}",
         cte = open_closure_below_seed_cte_until(
             "pending",
-            &named_open("bj.evaluation = $1"),
-            ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL,
+            seed_select,
+            unnamed_start_select,
+            &evaluation_names_derivation("c.evaluation", "e.dependency"),
         ),
         insert = adopt_insert(),
     )
+}
+
+static ADOPT_LIVE: LazyLock<String> = LazyLock::new(|| {
+    adopt_below_seed_sql(
+        &named_open(&format!(
+            "EXISTS (SELECT 1 FROM evaluation ev WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
+            live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
+        )),
+        None,
+    )
 });
+
+static ADOPT_EVAL: LazyLock<String> =
+    LazyLock::new(|| adopt_below_seed_sql(&named_open("bj.evaluation = $1"), None));
 
 fn below_named_parents(parent_build_is_wanted: bool) -> String {
     format!(
@@ -128,15 +140,13 @@ static ADOPT_UNNAMED_BELOW: LazyLock<String> = LazyLock::new(|| {
          WHERE ev.id = bj.evaluation AND ev.status IN ({live}))",
         live = crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     ));
-    format!(
-        "{cte} {insert}",
-        cte = open_closure_cte_until(
-            "pending",
-            &format!("{named_roots} UNION {}", below_named_parents(true)),
-            ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL,
-        ),
-        insert = adopt_insert(),
-    )
+    let unnamed_below_named_parents = format!(
+        "SELECT b.evaluation, b.derivation, b.builder \
+         FROM ({below}) b(evaluation, derivation, builder) WHERE NOT {named}",
+        below = below_named_parents(true),
+        named = evaluation_names_derivation("b.evaluation", "b.derivation"),
+    );
+    adopt_below_seed_sql(&named_roots, Some(&unnamed_below_named_parents))
 });
 
 crate::sql_lazy! {
@@ -412,7 +422,7 @@ mod tests {
             closed,
             failed,
         ] = ["1", "2", "3", "4", "b", "5", "6"];
-        let [live_root, live_below, done_root, done_below] = ["7", "8", "9", "a"];
+        let [live_root, live_below, live_deeper, done_root, done_below] = ["7", "8", "c", "9", "a"];
         let (first, second, finished) = (
             EvaluationId::now_v7(),
             EvaluationId::now_v7(),
@@ -456,6 +466,10 @@ mod tests {
             .job()
             .depends_on(&path(live_below))
             .derivation(&path(live_below))
+            .walked()
+            .probed()
+            .depends_on(&path(live_deeper))
+            .derivation(&path(live_deeper))
             .evaluation(finished)
             .evaluation_status(EvaluationStatus::Completed)
             .derivation(&path(done_root))
@@ -482,7 +496,7 @@ mod tests {
             ],
         )
         .await;
-        let expected_live = sorted_pairs(&db, &[(second, live_below)]).await;
+        let expected_live = sorted_pairs(&db, &[(second, live_below), (second, live_deeper)]).await;
         let (one_evaluation, live) = (sorted(one_evaluation), sorted(live));
         db.finish().await;
 
@@ -500,6 +514,11 @@ mod tests {
             finished_root,
             below_finished_root,
         ] = ["5", "6", "7", "8"];
+        let [
+            deeper_below_named_root,
+            root_below_wanted,
+            deeper_below_wanted,
+        ] = ["9", "a", "b"];
         let (live, finished) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         let db = gradient_fixtures::shape::shape()
             .evaluation(live)
@@ -509,7 +528,13 @@ mod tests {
             .probed()
             .job()
             .depends_on(&path(below_wanted))
+            .depends_on(&path(root_below_wanted))
             .derivation(&path(below_wanted))
+            .derivation(&path(root_below_wanted))
+            .walked()
+            .probed()
+            .depends_on(&path(deeper_below_wanted))
+            .derivation(&path(deeper_below_wanted))
             .derivation(&path(unwanted_parent))
             .walked()
             .probed()
@@ -522,6 +547,10 @@ mod tests {
             .job()
             .depends_on(&path(below_named_root))
             .derivation(&path(below_named_root))
+            .walked()
+            .probed()
+            .depends_on(&path(deeper_below_named_root))
+            .derivation(&path(deeper_below_named_root))
             .evaluation(finished)
             .evaluation_status(EvaluationStatus::Completed)
             .derivation(&path(finished_root))
@@ -546,6 +575,7 @@ mod tests {
         let roots = [
             db.id_of(&path(named_root)).await,
             db.id_of(&path(finished_root)).await,
+            db.id_of(&path(root_below_wanted)).await,
         ];
 
         let below_wanted_parents = adopt_below_named(&connection, &below_both).await.unwrap();
@@ -555,7 +585,16 @@ mod tests {
         let below_roots = adopt_unnamed_below(&connection, &roots).await.unwrap();
         let expected_wanted = sorted_pairs(&db, &[(live, below_wanted)]).await;
         let expected_ignoring = sorted_pairs(&db, &[(live, below_unwanted)]).await;
-        let expected_roots = sorted_pairs(&db, &[(live, below_named_root)]).await;
+        let expected_roots = sorted_pairs(
+            &db,
+            &[
+                (live, below_named_root),
+                (live, deeper_below_named_root),
+                (live, root_below_wanted),
+                (live, deeper_below_wanted),
+            ],
+        )
+        .await;
         let results = (
             sorted(below_wanted_parents),
             sorted(ignoring_wanted),
