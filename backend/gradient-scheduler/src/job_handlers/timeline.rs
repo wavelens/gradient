@@ -90,14 +90,6 @@ impl ReportedTimeline {
     }
 }
 
-fn shared_build_of_job_key(job_key: &str) -> Option<DerivationBuildId> {
-    job_key
-        .strip_prefix("build:")?
-        .parse::<uuid::Uuid>()
-        .ok()
-        .map(DerivationBuildId::new)
-}
-
 fn top_level_upload_ms(spans: &[JobPhaseSpan]) -> Option<i64> {
     spans
         .iter()
@@ -175,7 +167,11 @@ impl Scheduler {
         let evaluation_id = row.evaluation_id;
         let completed_build = (row.kind == DispatchedJobKind::Build
             && outcome == DispatchedJobOutcome::Completed)
-            .then(|| shared_build_of_job_key(row.job_id.as_deref()?))
+            .then(|| {
+                gradient_db::scheduling::assignment_record::shared_build_of_key(
+                    row.job_id.as_deref()?,
+                )
+            })
             .flatten()
             .map(|shared_build| (shared_build, row.worker_id.clone()));
         let landing = if row.finished_at.is_some() {

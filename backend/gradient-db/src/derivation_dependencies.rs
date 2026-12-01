@@ -53,7 +53,7 @@ SELECT
 
     FILL_BUILD_METRIC_ROW_AFTER_UPLOAD = r#"
 UPDATE derivation_metric m
-SET output_nar_bytes = (
+SET output_nar_bytes = coalesce((
         SELECT CASE WHEN count(sized.nar_size) = m.output_count THEN sum(sized.nar_size)::bigint END
         FROM derivation_output o
         CROSS JOIN LATERAL (
@@ -61,7 +61,7 @@ SET output_nar_bytes = (
                             (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash))
                        AS nar_size
         ) sized
-        WHERE o.derivation = m.derivation),
+        WHERE o.derivation = m.derivation), m.output_nar_bytes),
     upload_ms = CASE WHEN m.dispatched_job = $3 THEN $4::bigint END,
     completed_at = $5
 WHERE m.id = (

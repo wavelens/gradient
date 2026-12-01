@@ -47,7 +47,7 @@ Runtime dependencies live in `derivation_dependency` alongside build dependencie
 9. Write a `cached_path_signature` row per target cache and sign each row with the cache's key. These cases leave the row unsigned. No key is in the cache, `sign_outputs` is off in the subscription, or all producing tasks keep the path private. Mark matching `derivation_output` rows cached.
 
 - **Transitions only:** Start the spread only from rows with a state change reported by the seed. Spreading from a state can drive a counter below zero, and a negative counter can never read `= 0` again.
-- **Deadlocks:** the graph writer can retry a transaction that hits `40P01`, `40001` or `25P02` up to `GRAPH_TX_ATTEMPTS` (3) times (`gradient-graph/src/writer.rs`).
+- **Deadlocks:** the graph writer can retry a transaction that hits `40P01`, `40001`, `25P02` or `55P03` up to `GRAPH_TX_ATTEMPTS` (5) times (`gradient-graph/src/writer.rs`).
 
 ## Retire
 

@@ -13,7 +13,7 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 use super::store::LoadedSample;
 
-const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(1);
+const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
 
 gradient_db::sql! {
     BUILD_SAMPLES_SINCE = r#"
