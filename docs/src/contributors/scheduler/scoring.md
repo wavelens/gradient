@@ -71,7 +71,7 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 |---|---|
 | `running_builds` | Jobs of this worker in `Build` |
 | `downloads_in_flight` | Jobs of every worker in `Prefetch`, presigned downloads included |
-| `large_downloads_in_flight` | Jobs counted in `downloads_in_flight` with more than 1 MiB of missing NAR bytes, or an unknown size after a reconnect |
+| `large_downloads_in_flight` | Jobs counted in `downloads_in_flight` with more than 1 MiB of missing NAR bytes or an unknown size. Jobs taken over after a reconnect and cluster members have an unknown size |
 | `uploads_in_flight` | Jobs of every worker in `Upload`, jobs waiting for their grant included |
 | `large_uploads_in_flight` | Jobs counted in `uploads_in_flight` whose expected output is larger than 1 MiB or unknown |
 
@@ -190,9 +190,11 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
     - Slow link: a worker speed in stored bytes below the slowest sample sharing can explain marks a link-bound worker. That sample takes `fixed_secs / sample MB + most_transfers_at_once * 8 / shared_storage_mbps` seconds per MB.
     - The sample is the smallest transfer a worker measures, 1 MiB of NAR. A link-bound worker gets the larger of the model cost and the cost at its own speed. Faster workers keep the model cost.
     - Limit: the storage sums mix the spans of every worker. Slow-link spans raise the learned cost for fast-link workers too.
+    - Limit: the fixed time caps the slow link bound. A link only a little slower than the storage stays unseen. A fixed time of 0.2 s at a shared rate of 800 Mbit/s leaves links from 40 Mbit/s on unseen.
+    - Limit: the worker speed is a moving average over whole fetch rounds and substitute fetches. Rounds of many small paths and slow upstream caches can mark a fast link as slow.
     - upload sharing: `large_uploads_in_flight + 1` for a worker that holds the outputs and only uploads. Builds and substitutes upload later and take `uploads_sharing_storage`, else `large_uploads_in_flight + 1`. Sharing times shared then equals `(T - n * fixed_secs) / B` seconds per byte.
     - download sharing: `large_downloads_in_flight + 1`. Prefetches with at most 1 MiB to fetch leave the storage rate alone, as `STORAGE_SHARING` learns from spans over 1 MiB only.
-    - Limit: a `NarFetch` span covers one fetch round of up to 8 parallel reads. The per-path read time of a round with many paths stays in the per-MB cost. The ignored case `m20` measures this gap.
+    - Limit: a `NarFetch` span covers one fetch round of up to 8 parallel reads. The per-path read time of a round with many paths stays in the per-MB cost, and `path_secs` adds the same time again. The ignored case `m20` measures an estimate 2.3 times the real time for rounds of 200 paths.
     - An unlearned `substitute_cost` takes the NAR bytes at the worker download speed, else the fleet mean, else 1200 Mbit/s. Substitutes read from upstream caches, not from this storage.
     - The 400 Mbit/s fallback is low on purpose: one hard disk writes 150 to 250 MB/s, the server writes and then reads back every byte while it commits an upload and a disk-backed S3 store can write up to 3 copies.
 - A missing upload part records the `upload_cost`, `storage_write_speed` or `upload_speed` fallback. A missing download part records `download_cost`, `storage_read_speed` or `download_speed`. The worker speed fallback counts only when the alone cost and the shared rate are both unlearned.

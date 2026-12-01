@@ -982,8 +982,8 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
 }
 
 #[tokio::test]
-#[ignore = "per-path read time of parallel fetch rounds is folded into the per-MB download cost"]
-async fn m20_a_download_estimate_learned_from_fetch_rounds_of_many_paths_matches_the_measured_time()
+#[ignore = "known gap, fails: the per-path read time of parallel fetch rounds is folded into the per-MB download cost"]
+async fn m20_a_download_estimate_learned_from_fetch_rounds_of_many_paths_is_compared_with_the_measured_time()
 {
     let rounds = measure_fetch_rounds_on_one_slow_disk();
     let history: Vec<&MeasuredTransfer> = rounds
