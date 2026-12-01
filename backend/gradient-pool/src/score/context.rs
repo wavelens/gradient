@@ -67,15 +67,31 @@ pub struct StorageTransferCost {
     pub most_transfers_at_once: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExpectedUpload {
+    pub starts_in_secs: f64,
+    pub nar_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StorageBacklog {
     pub download_secs: f64,
     pub upload_secs: f64,
+    #[serde(skip)]
+    pub expected_uploads: Vec<ExpectedUpload>,
 }
 
 impl StorageBacklog {
-    pub fn total_secs(&self) -> f64 {
-        self.download_secs + self.upload_secs
+    pub fn upload_bytes_starting_near(&self, starts_in_secs: f64, limit_secs: f64) -> u64 {
+        let uploads = &self.expected_uploads;
+        let first = uploads.partition_point(|u| u.starts_in_secs < starts_in_secs - limit_secs);
+        let end = uploads.partition_point(|u| u.starts_in_secs <= starts_in_secs + limit_secs);
+        uploads
+            .get(first..end)
+            .unwrap_or_default()
+            .iter()
+            .map(|u| u.nar_bytes)
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -90,7 +106,7 @@ impl StorageTransferCost {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InstanceContext {
     pub wait_secs: Windowed,
     pub build_time_ms: Windowed,

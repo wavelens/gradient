@@ -39,7 +39,7 @@ flowchart LR
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
 | `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics` | `worker_context_of` from the worker's `WorkerCaps` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
-| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `uploads_sharing_storage`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `large_downloads_in_flight`, `uploads_in_flight`, `large_uploads_in_flight` | `instance_metrics_pass`, see below. The four in-flight counts come from the build stages at assignment time |
+| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `uploads_sharing_storage`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `large_downloads_in_flight`, `uploads_in_flight`, `large_uploads_in_flight`, `storage_backlog_limit_secs`, `storage_backlog` | `instance_metrics_pass`, see below. The four in-flight counts and `storage_backlog` come from the build stages at assignment time |
 
 - Three fields `missing_count`, `missing_nar_size`, `outputs_present` are per worker. The server can compare the direct inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
@@ -77,19 +77,26 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 
 A released job drops out of these counts together with its slot.
 
-`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule` reads the result.
+`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule::veto` can read the result.
 
 | Field | Meaning |
 |---|---|
 | `storage_backlog_limit_secs` | `scheduler.storageBacklogSecs`, copied by the instance metrics pass. `0` switches the backlog off |
-| `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `download_cost.shared_storage_mbps`. Substitutions stay out |
-| `storage_backlog.upload_secs` | Expected output bytes over 1 MiB of build jobs in `Upload`, or with `upload_expected_at` inside the window, over `upload_cost.shared_storage_mbps` |
+| `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `download_cost.shared_storage_mbps`. Substitutions and jobs with `outputs_present` stay out |
+| `storage_backlog.expected_uploads` | `ExpectedUpload { starts_in_secs, nar_bytes }` per build job with an output over 1 MiB, sorted by `starts_in_secs`. Not serialized |
+| `storage_backlog.upload_secs` | Uploads of `expected_uploads` with `starts_in_secs <= limit`, over `upload_cost.shared_storage_mbps`. Only for the decision record and the metric |
 
-- `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the sum only in `Upload`.
-- Bytes are stored bytes, NAR bytes times `compression_ratio`. A direction without a learned rate adds 0.
-- `TransferLimitRule` can hold a build with a transfer over 1 MiB once `due + own > limit` and `due > 0`. The own upload enters `own` only when `secs_until_upload` stays below the limit.
-- A stage change out of `Prefetch` or `Upload` can request the signal to idle workers. A released job does the same.
-- Limit: a running transfer stays in the sum with its full size until the end.
+- `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the list only in `Upload`.
+- `starts_in_secs` is `0` in `Upload`, `0` for `upload_expected_at` up to `limit` seconds in the past and `upload_expected_at - now` otherwise. Older values drop out.
+- Bytes are stored bytes, NAR bytes times `compression_ratio`. A direction without a learned rate can give 0 seconds only.
+- `t_u` is `secs_until_upload` of the candidate. `upload_bytes_starting_near(t_u, limit)` can sum the uploads with `|starts_in_secs - t_u| <= limit`.
+- The veto can apply to a build job with a download or an output over 1 MiB (or an unknown output) and `waited < LONGEST_STORAGE_HOLD_IN_LIMITS * limit`, with `waited = now - ready_at`.
+- Veto condition: `download_secs > 0 && download_secs + own_download > limit`, or `upload(t_u) > 0 && upload(t_u) + own_upload > limit`, all in seconds.
+- `prioritized`, `build_request` and `ifd` jobs get no exception.
+- The slot hold is still a penalty in `TransferLimitRule::score`. The decision record can tell both apart. A backlog hold can put `TransferLimitRule` into `vetoes`. A slot hold can give the rule `-4000` points.
+- A stage change out of `Prefetch` can request the signal to idle workers while the limit is above 0. Released jobs do the same.
+- Limit: running transfers stay in the sum with their full size until the end.
+- Limit: builds without an output size estimate add 0 to the due uploads.
 
 ## Build Estimates and Closure Size
 

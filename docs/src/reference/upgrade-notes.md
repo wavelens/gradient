@@ -25,6 +25,8 @@ The sections for each release cover only the work that admins do after an upgrad
 ### Storage Backlog Limit
 
 - The new option `scheduler.storageBacklogSecs` can hold large builds while the server storage has more due transfer seconds than the limit. The default is `120` seconds and `0` switches the hold off. See [Storage Backlog](scheduler-policies.md#storage-backlog).
+- The backlog can hold a build for up to 10 times the limit, 20 minutes at the default. Prioritized builds get no exception.
+- New Prometheus metrics: `gradient_storage_backlog_seconds` and `gradient_builds_held_by_transfer_limit`.
 
 ### Fork Pull Requests
 

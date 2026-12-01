@@ -47,10 +47,12 @@ pub struct SchedulerArgs {
     #[arg(default_value = "3600")]
     pub input_fetch_timeout_secs: NonZeroU64,
 
-    /// Seconds of storage transfer work that may be due before the scheduler holds a build with a
-    /// transfer over 1 MiB. Due work is the downloads running now plus the uploads of builds that
-    /// upload or finish building within this window, timed at the learned rate of the server's
-    /// storage. 0 turns the hold off.
+    /// Seconds of storage transfer work that may be due before the scheduler holds back a build
+    /// with a transfer over 1 MiB. Downloads count from now. Uploads count within this many seconds
+    /// of the build's own expected upload. Times use the learned rate of the server's storage. A
+    /// build without an output size estimate adds nothing to the due uploads. A running transfer
+    /// counts with its full size until it ends. A build that waited ten times this value is no
+    /// longer held. 0 turns the hold off.
     #[arg(default_value = "120")]
     pub storage_backlog_secs: u64,
 }
