@@ -90,8 +90,9 @@ A released job drops out of these counts together with its slot.
 - `starts_in_secs` is `0` in `Upload`, `0` for `upload_expected_at` up to `limit` seconds in the past and `upload_expected_at - now` otherwise. Older values drop out.
 - Bytes are stored bytes, NAR bytes times `compression_ratio`. A direction without a learned rate can give 0 seconds only.
 - `t_u` is `secs_until_upload` of the candidate. `upload_bytes_starting_near(t_u, limit)` can sum the uploads with `|starts_in_secs - t_u| <= limit`.
-- The veto can apply to a build job with a download or an output over 1 MiB (or an unknown output) and `waited < LONGEST_STORAGE_HOLD_IN_LIMITS * limit`, with `waited = now - ready_at`.
+- The veto can apply to a build job with a download or an output over 1 MiB (or an unknown output).
 - Veto condition: `download_secs > 0 && download_secs + own_download > limit`, or `upload(t_u) > 0 && upload(t_u) + own_upload > limit`, all in seconds.
+- `own_download` and `own_upload` are 0 once `waited >= WAITED_LIMITS_UNTIL_OWN_TRANSFER_IS_IGNORED * limit`, with `waited = now - ready_at`. Such a build can start as soon as the transfers due fit the limit and long waiting builds start at the storage rate.
 - `prioritized`, `build_request` and `ifd` jobs get no exception.
 - The slot hold is still a penalty in `TransferLimitRule::score`. The decision record can tell both apart. A backlog hold can put `TransferLimitRule` into `vetoes`. A slot hold can give the rule `-4000` points.
 - A stage change out of `Prefetch` can request the signal to idle workers while the limit is above 0. Released jobs do the same.
