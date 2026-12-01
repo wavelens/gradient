@@ -692,11 +692,25 @@ async fn m08_only_a_real_build_or_an_oom_kill_writes_a_metric_row() {
         .derivation_metrics(B)
         .await
         .into_iter()
-        .map(|m| (m.oom_killed, m.peak_ram_mb))
+        .map(|m| {
+            (
+                m.oom_killed,
+                m.peak_ram_mb,
+                m.output_count,
+                m.output_hashes,
+                m.dispatched_job,
+            )
+        })
         .collect();
     assert_eq!(
         metrics,
-        vec![(true, Some(4000))],
+        vec![(
+            true,
+            Some(4000),
+            1,
+            vec![B_OUT.to_owned()],
+            Some(assignments[&b])
+        )],
         "after 3: derivation_metric(B)"
     );
     let first = case

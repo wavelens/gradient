@@ -8,7 +8,10 @@ use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{DerivationId, DerivationMetricId, ProjectId, TeamWorkerId, WorkerRegistrationId};
+use crate::ids::{
+    DerivationId, DerivationMetricId, DispatchedJobId, ProjectId, TeamWorkerId,
+    WorkerRegistrationId,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "derivation_metric")]
@@ -34,17 +37,16 @@ pub struct Model {
     pub worker_registration: Option<WorkerRegistrationId>,
     pub team_worker: Option<TeamWorkerId>,
     pub project: Option<ProjectId>,
+    pub required_features: Vec<String>,
+    pub prefer_local_build: bool,
+    pub output_count: i32,
+    pub output_hashes: Vec<String>,
+    pub output_nar_bytes: Option<i64>,
+    pub dispatched_job: Option<DispatchedJobId>,
     pub created_at: NaiveDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-pub enum Relation {
-    #[sea_orm(
-        belongs_to = "super::derivation::Entity",
-        from = "Column::Derivation",
-        to = "super::derivation::Column::Id"
-    )]
-    Derivation,
-}
+pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}

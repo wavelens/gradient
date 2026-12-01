@@ -3127,6 +3127,7 @@ dependencies = [
  "gradient-entity",
  "gradient-fixtures",
  "gradient-graph",
+ "gradient-migration",
  "gradient-pool",
  "gradient-sops",
  "gradient-sources",

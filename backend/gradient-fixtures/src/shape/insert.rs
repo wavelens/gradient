@@ -15,7 +15,9 @@ use gradient_entity::{
     worker_registration,
 };
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter,
+};
 
 use super::Shape;
 
@@ -118,7 +120,14 @@ pub(super) async fn all(shape: Shape, db: &DatabaseConnection) {
         shape.input_overrides
     );
     insert!(db, evaluation_input_update::Entity, shape.input_updates);
-    insert!(db, derivation_metric::Entity, shape.derivation_metrics);
+    if !shape.derivation_metrics.is_empty() {
+        insert!(db, derivation_metric::Entity, shape.derivation_metrics);
+        db.execute_unprepared(
+            gradient_migration::COPY_DERIVATION_TRAITS_TO_OLD_DERIVATION_METRICS_SQL,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("derivation traits of the metric rows: {error}"));
+    }
     insert!(db, evaluation_metric::Entity, shape.evaluation_metrics);
     insert!(db, eval_cache_store::Entity, shape.eval_caches);
 }

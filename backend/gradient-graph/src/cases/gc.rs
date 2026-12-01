@@ -17,9 +17,9 @@ use gradient_db::scheduling::build_attempt::latest_attempt_evaluation;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{self, AttemptOutcome};
 use gradient_entity::cache;
-use gradient_entity::derivation_build;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{CacheId, EvaluationId};
+use gradient_entity::{derivation_build, derivation_metric};
 use gradient_fixtures::shape::shape;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
@@ -105,6 +105,7 @@ async fn c01_derivation_gc_deletes_a_candidate_nobody_names_and_leaves_its_cache
             .probed()
             .drv_cached()
             .output(O_OUT)
+            .derivation_metric(|m| m.build_time_ms = Some(60_000))
             .build_status(BuildStatus::Completed)
             .cached_output(O)
             .attempt(AttemptOutcome::Built, None)
@@ -124,6 +125,25 @@ async fn c01_derivation_gc_deletes_a_candidate_nobody_names_and_leaves_its_cache
     assert!(build.is_none(), "after 1: sb(O) gone: {build:?}");
     let attempts = case.db.rows::<build_attempt::Entity>().await;
     assert!(attempts.is_empty(), "after 1: attempt rows of O gone");
+    let history: Vec<_> = case
+        .db
+        .rows::<derivation_metric::Entity>()
+        .await
+        .into_iter()
+        .map(|m| {
+            (
+                m.derivation,
+                m.build_time_ms,
+                m.output_count,
+                m.output_hashes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        history,
+        vec![(derivation, Some(60_000), 1, vec![O_OUT.to_owned()])],
+        "after 1: the build history row of O stays with the traits of O"
+    );
     let expected = GcReport {
         deleted_derivations: vec![derivation],
         attempt_logs: vec![attempt],

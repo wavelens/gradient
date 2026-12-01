@@ -8,7 +8,7 @@ pub mod build_times;
 pub mod cache_traffic;
 pub mod infra;
 pub mod observations;
-pub mod projects_trusting_worker_credentials_with_metrics_since;
+pub mod projects_trusting_worker_credentials;
 pub mod resource_usage;
 pub mod rollup;
 pub mod series;

@@ -90,6 +90,9 @@ A released job drops out of these counts together with its slot.
 - Only real builds can write a `derivation_metric` row. Substituted outputs write none.
 - Failed builds can only write a row, after an out-of-memory kill.
 - Each row records `concurrent_builds`, `build_cores`, `cpu_core_score` and the `input_pnames` of the direct build inputs.
+- Each row also keeps a copy of the derivation traits: required system features, `prefer_local_build`, the output count and the output hashes.
+- The row stores the summed output NAR size known at build end and the dispatched job of the attempt.
+- Rows stay after garbage collection of their derivation. Only `retentionDays` can delete them.
 
 ### Build Estimates
 
@@ -116,9 +119,9 @@ flowchart LR
 - **Similar builds and group estimate:** build time can take the larger of the two. RAM and output size keep the similar builds.
 - **Source:** `build_time_prior` in the job context estimate can name the source of the build time estimate, `similar_builds` or one of the group levels.
 - **Cores:** values move to 16 cores by `log(cores / 16)` times `+0.5` for RAM and `-0.5` for build time.
-- **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart. Only rows with a worker credential trusted by the project count. Rows written before credentials were recorded take the project of the last job dispatched for their build to their worker and the active credential that new rows of that job would record, filled once by a migration.
+- **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart. Only rows with a worker credential trusted by the project count. The trust lookup reads only the credentials of the loaded samples. Rows written before credentials were recorded take the project of the last job dispatched for their build to their worker and the active credential that new rows of that job would record, filled once by a migration.
 - **Age and outliers:** for build time, output size and upload time, the weight of an own sample also falls with `exp(-age / 14 days)`, with age counted from the newest own sample. The weights are then scaled back to the summed overlap, so age shifts weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
-- **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and upload time, all in log space. The upload time is the top-level `Compress` span of the last completed job of the sample's derivation on the same worker.
+- **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and upload time, all in log space. The upload time is the top-level `Compress` span of the dispatched job in the row. The output size is the summed NAR size of the row. Rows without that sum take the `cached_path` size of each output hash.
 - **Refresh:** `BuildHistoryRefit` can rebuild the similar builds and group medians every 300 s on each instance.
 - **Blend:** the estimate is `(W * own + 0.1 * prior) / (W + 0.1)`, with `W` the summed overlap of the own samples, `own` their weighted mean after age weights and clipping and `prior` the build-time prior described above. Own samples keep the core count of their run. Never-measured derivations get the prior alone.
 - **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.

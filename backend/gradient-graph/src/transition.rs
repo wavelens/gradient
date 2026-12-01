@@ -589,29 +589,6 @@ async fn build_output(
 
     let build_id = shared_build.id;
     let derivation_id = shared_build.derivation;
-    let end = if substituted {
-        policy::BuildEnd::Substituted
-    } else {
-        policy::BuildEnd::Built
-    };
-    if let Some(metrics) = policy::history_sample(metrics, end) {
-        let build_report_sender_worker =
-            find_worker_project_and_credentials_for_dispatched_job(ctx, Some(dispatched_job))
-                .await
-                .unwrap_or_else(|e| {
-                    warn!(%derivation_build, %dispatched_job, error = %e, "Failed to read the worker and project for the dispatched job. The row for the build metric persisted without a worker, credentials, or project.");
-                    None
-                });
-        write_derivation_metric_history_row_for_build_attempt(
-            ctx,
-            &shared_build,
-            derivation_id,
-            &metrics,
-            build_report_sender_worker,
-        )
-        .await;
-    }
-
     let mut missing: Vec<&BuildProduct> = Vec::new();
     for output in &outputs {
         let existing = EDerivationOutput::find()
@@ -675,6 +652,29 @@ async fn build_output(
                 warn!(error = %e, %build_id, output_name = %output.name, "failed to insert build_product");
             }
         }
+    }
+
+    let end = if substituted {
+        policy::BuildEnd::Substituted
+    } else {
+        policy::BuildEnd::Built
+    };
+    if let Some(metrics) = policy::history_sample(metrics, end) {
+        let build_report_sender_worker =
+            find_worker_project_and_credentials_for_dispatched_job(ctx, Some(dispatched_job))
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(%derivation_build, %dispatched_job, error = %e, "Failed to read the worker and project for the dispatched job. The row for the build metric persisted without a worker, credentials, or project.");
+                    None
+                });
+        write_derivation_metric_history_row_for_build_attempt(
+            ctx,
+            &shared_build,
+            derivation_id,
+            &metrics,
+            build_report_sender_worker,
+        )
+        .await;
     }
 
     info!(%build_id, output_count = outputs.len(), "build outputs recorded");
@@ -1344,6 +1344,7 @@ async fn check_referencing_evals_done(ctx: &DbContext, derivation: DerivationId)
 }
 
 pub(crate) struct BuildReportSenderWorker {
+    pub(crate) dispatched_job: DispatchedJobId,
     pub(crate) worker_id: String,
     pub(crate) project: ProjectId,
     pub(crate) proven_worker_credential_ids:
@@ -1374,6 +1375,7 @@ pub(crate) async fn find_worker_project_and_credentials_for_dispatched_job(
         )
         .await?;
     Ok(Some(BuildReportSenderWorker {
+        dispatched_job,
         worker_id,
         project,
         proven_worker_credential_ids,
@@ -1402,6 +1404,12 @@ async fn write_derivation_metric_history_row_for_build_attempt(
         }
     };
 
+    let traits = gradient_db::derivation_dependencies::build_metric_derivation_traits(
+        &ctx.worker_db,
+        derivation_id,
+    )
+    .await
+    .unwrap_or_default();
     let metric = MDerivationMetric {
         id: DerivationMetricId::now_v7(),
         derivation: derivation_id,
@@ -1418,11 +1426,15 @@ async fn write_derivation_metric_history_row_for_build_attempt(
         concurrent_builds: metrics.concurrent_builds.map(|v| v as i32),
         build_cores: metrics.build_cores.map(|v| v as i32),
         cpu_core_score: metrics.cpu_core_score.map(|v| v as i32),
-        input_pnames: Some(
-            gradient_db::derivation_dependencies::build_input_pnames(&ctx.worker_db, derivation_id)
-                .await
-                .unwrap_or_default(),
-        ),
+        input_pnames: Some(traits.input_pnames),
+        required_features: traits.required_features,
+        prefer_local_build: derivation.prefer_local_build,
+        output_count: traits.output_count,
+        output_hashes: traits.output_hashes,
+        output_nar_bytes: traits.output_nar_bytes,
+        dispatched_job: build_report_sender_worker
+            .as_ref()
+            .map(|sender| sender.dispatched_job),
         worker_id: build_report_sender_worker
             .as_ref()
             .map(|sender| sender.worker_id.clone())

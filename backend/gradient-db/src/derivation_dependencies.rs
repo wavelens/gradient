@@ -32,28 +32,49 @@ pub async fn build_inputs_of<C: ConnectionTrait>(
 }
 
 crate::sql! {
-    BUILD_INPUT_PNAMES = r#"
-SELECT coalesce(nullif(d.pname, ''), regexp_replace(d.name, '-[0-9][^-]*$', '')) COLLATE "C" AS pname
-FROM derivation_dependency e JOIN derivation d ON d.id = e.dependency
-WHERE e.derivation = $1 AND e.kind IN (0, 2)
-GROUP BY 1 ORDER BY 1
+    BUILD_METRIC_DERIVATION_TRAITS = r#"
+SELECT
+    coalesce((SELECT array_agg(input.pname ORDER BY input.pname)
+              FROM (SELECT DISTINCT coalesce(nullif(d.pname, ''),
+                                             regexp_replace(d.name, '-[0-9][^-]*$', '')) COLLATE "C" AS pname
+                    FROM derivation_dependency e JOIN derivation d ON d.id = e.dependency
+                    WHERE e.derivation = $1 AND e.kind IN (0, 2)) input),
+             '{}') AS input_pnames,
+    coalesce((SELECT array_agg(s.name::text ORDER BY s.name COLLATE "C")
+              FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
+              WHERE f.derivation = $1 AND s.kind = 'feature'),
+             '{}') AS required_features,
+    (SELECT count(*)::int FROM derivation_output o WHERE o.derivation = $1) AS output_count,
+    coalesce((SELECT array_agg(o.hash ORDER BY o.name COLLATE "C") FILTER (WHERE o.hash IS NOT NULL)
+              FROM derivation_output o WHERE o.derivation = $1),
+             '{}') AS output_hashes,
+    (SELECT sum(coalesce(o.nar_size,
+                         (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
+     FROM derivation_output o WHERE o.derivation = $1) AS output_nar_bytes
 "#,
         params = [DerivationId];
 }
 
-pub async fn build_input_pnames<C: ConnectionTrait>(
+#[derive(Debug, Default, PartialEq, sea_orm::FromQueryResult)]
+pub struct BuildMetricDerivationTraits {
+    pub input_pnames: Vec<String>,
+    pub required_features: Vec<String>,
+    pub output_count: i32,
+    pub output_hashes: Vec<String>,
+    pub output_nar_bytes: Option<i64>,
+}
+
+pub async fn build_metric_derivation_traits<C: ConnectionTrait>(
     db: &C,
     derivation: DerivationId,
-) -> Result<Vec<String>, DbErr> {
-    let rows = db
-        .query_all_raw(
-            BUILD_INPUT_PNAMES.bind([sea_orm::Value::Uuid(Some(derivation.into_inner()))]),
-        )
-        .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| r.try_get::<String>("", "pname").ok())
-        .collect())
+) -> Result<BuildMetricDerivationTraits, DbErr> {
+    use sea_orm::FromQueryResult;
+    Ok(BuildMetricDerivationTraits::find_by_statement(
+        BUILD_METRIC_DERIVATION_TRAITS.bind([sea_orm::Value::Uuid(Some(derivation.into_inner()))]),
+    )
+    .one(db)
+    .await?
+    .unwrap_or_default())
 }
 
 crate::sql! {

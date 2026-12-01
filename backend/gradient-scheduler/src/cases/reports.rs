@@ -236,6 +236,7 @@ async fn second_build_output_report_in_same_dispatch_is_ignored_and_first_report
                 m.worker_id,
                 m.architecture,
                 m.pname,
+                m.output_nar_bytes,
             )
         })
         .collect();
@@ -248,6 +249,7 @@ async fn second_build_output_report_in_same_dispatch_is_ignored_and_first_report
             W1.to_owned(),
             super::X86.to_owned(),
             Some(pname),
+            Some(5),
         )],
         "after 2: derivation_metric(A)"
     );

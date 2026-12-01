@@ -21,29 +21,14 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       outputs.output_nar_bytes, outputs.output_count, d.prefer_local_build,
-       coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
-                 FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
-                 WHERE f.derivation = m.derivation AND s.kind = 'feature'),
-                '{}') AS required_features,
-       (SELECT sum(p.end_ms - p.start_ms)::bigint
-        FROM derivation_build b
-        CROSS JOIN LATERAL (
-            SELECT j.id FROM dispatched_job j
-            WHERE j.job_id = 'build:' || b.id AND j.worker_id = m.worker_id AND j.outcome = 0
-            ORDER BY j.dispatched_at DESC LIMIT 1
-        ) job
-        JOIN dispatched_job_phase p ON p.dispatched_job = job.id
-        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms
+       m.required_features, m.prefer_local_build, m.output_count,
+       coalesce(m.output_nar_bytes,
+                (SELECT sum((SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = output.hash))::bigint
+                 FROM unnest(m.output_hashes) AS output(hash))) AS output_nar_bytes,
+       (SELECT sum(p.end_ms - p.start_ms)::bigint FROM dispatched_job_phase p
+        WHERE p.dispatched_job = m.dispatched_job AND p.phase = $2 AND p.parent_seq IS NULL)
+           AS upload_ms
 FROM derivation_metric m
-JOIN derivation d ON d.id = m.derivation
-CROSS JOIN LATERAL (
-    SELECT sum(coalesce(o.nar_size,
-                        (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
-               AS output_nar_bytes,
-           count(*) AS output_count
-    FROM derivation_output o WHERE o.derivation = m.derivation
-) outputs
 WHERE m.created_at >= $1
 ORDER BY m.created_at
 "#,
@@ -68,7 +53,7 @@ struct SampleRow {
     team_worker: Option<TeamWorkerId>,
     project: Option<ProjectId>,
     output_nar_bytes: Option<i64>,
-    output_count: i64,
+    output_count: i32,
     prefer_local_build: bool,
     required_features: Vec<String>,
     upload_ms: Option<i64>,
@@ -126,7 +111,7 @@ impl SampleRow {
                 traits: DerivationTraits {
                     required_features: self.required_features,
                     prefer_local_build: self.prefer_local_build,
-                    outputs: u32::try_from(self.output_count).unwrap_or(u32::MAX),
+                    outputs: u32::try_from(self.output_count).unwrap_or_default(),
                 },
             },
         }
@@ -184,20 +169,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_loaded_sample_carries_its_derivation_traits_and_the_upload_time_of_the_latest_completed_job_on_its_worker()
+    async fn a_loaded_sample_carries_the_traits_output_size_and_upload_time_read_through_its_derivation_also_after_the_derivation_is_deleted()
      {
         use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
         use gradient_entity::feature::FeatureKind;
         use gradient_entity::ids::{
-            DerivationBuildId, DerivationFeatureId, DerivationMetricId, DispatchedJobId,
-            DispatchedJobPhaseId, FeatureId,
+            CachedPathId, DerivationBuildId, DerivationFeatureId, DerivationMetricId,
+            DispatchedJobId, DispatchedJobPhaseId, FeatureId,
         };
         use gradient_entity::{
-            derivation, derivation_build, derivation_feature, derivation_metric, derivation_output,
-            dispatched_job, dispatched_job_phase, feature,
+            cached_path, derivation, derivation_build, derivation_feature, derivation_metric,
+            derivation_output, dispatched_job, dispatched_job_phase, feature,
         };
         use gradient_fixtures::{rows, test_date};
         use gradient_wire::types::JobPhase;
+        use sea_orm::EntityTrait;
 
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
@@ -239,16 +225,35 @@ mod tests {
             .await
             .expect("the feature link is written");
         }
-        for (name, hash) in [("out", "hash-out"), ("dev", "hash-dev")] {
+        for (name, hash, own_nar_size, stored_nar_size) in [
+            ("out", "hash-out", Some(10), None),
+            ("dev", "hash-dev", None, Some(25)),
+        ] {
             gradient_db::rows::insert::<derivation_output::Entity, _>(
                 &conn,
                 derivation_output::Model {
                     name: name.into(),
-                    ..rows::derivation_output(local, hash, Some(10))
+                    ..rows::derivation_output(local, hash, own_nar_size)
                 },
             )
             .await
             .expect("the output is written");
+            let Some(stored_nar_size) = stored_nar_size else {
+                continue;
+            };
+            gradient_db::rows::insert::<cached_path::Entity, _>(
+                &conn,
+                cached_path::Model {
+                    id: CachedPathId::now_v7(),
+                    hash: hash.into(),
+                    package: name.into(),
+                    nar_size: stored_nar_size,
+                    created_at: test_date(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the stored path is written");
         }
         for derivation in [local, plain] {
             gradient_db::rows::insert::<derivation_metric::Entity, _>(
@@ -348,17 +353,45 @@ mod tests {
             }
         }
 
-        let loaded = load_since(&conn, None, None)
-            .await
-            .expect("the samples load");
+        conn.execute_unprepared(
+            gradient_migration::COPY_DERIVATION_TRAITS_TO_OLD_DERIVATION_METRICS_SQL,
+        )
+        .await
+        .expect("the traits of the old metric rows are copied");
 
-        let mut traits: Vec<(DerivationId, DerivationTraits, Option<f64>)> = loaded
-            .into_iter()
-            .map(|l| (l.sample.derivation, l.sample.traits, l.sample.upload_ms))
+        let samples_by_derivation = async |statement| {
+            let mut samples: Vec<Sample> = SampleRow::find_by_statement(statement)
+                .all(&conn)
+                .await
+                .expect("the samples load")
+                .into_iter()
+                .map(|row| row.into_loaded().sample)
+                .collect();
+            samples.sort_by_key(|sample| sample.derivation);
+            samples
+        };
+        let since = chrono::DateTime::UNIX_EPOCH.naive_utc();
+        let loaded =
+            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()])).await;
+        let read_through_the_derivation = samples_by_derivation(
+            SAMPLES_READ_THROUGH_THE_DERIVATION.bind([since.into(), compress.into()]),
+        )
+        .await;
+
+        assert_eq!(loaded, read_through_the_derivation);
+        let summary: Vec<_> = loaded
+            .iter()
+            .map(|s| {
+                (
+                    s.derivation,
+                    s.traits.clone(),
+                    s.output_nar_bytes,
+                    s.upload_ms,
+                )
+            })
             .collect();
-        traits.sort_by_key(|(derivation, _, _)| *derivation);
         assert_eq!(
-            traits,
+            summary,
             vec![
                 (
                     local,
@@ -367,11 +400,55 @@ mod tests {
                         prefer_local_build: true,
                         outputs: 2,
                     },
+                    Some(35),
                     Some(1_500.0)
                 ),
-                (plain, DerivationTraits::default(), None),
+                (plain, DerivationTraits::default(), None, None),
             ]
         );
+
+        derivation::Entity::delete_by_id(local)
+            .exec(&conn)
+            .await
+            .expect("garbage collection deletes the derivation");
+        let after_deletion =
+            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()])).await;
+        assert_eq!(after_deletion, loaded);
         db.finish().await;
+    }
+
+    gradient_db::sql! {
+        SAMPLES_READ_THROUGH_THE_DERIVATION = r#"
+SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') AS pname,
+       coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
+       m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
+       m.worker_registration, m.team_worker, m.project,
+       outputs.output_nar_bytes, outputs.output_count, d.prefer_local_build,
+       coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")
+                 FROM derivation_feature f JOIN system_requirement s ON s.id = f.feature
+                 WHERE f.derivation = m.derivation AND s.kind = 'feature'),
+                '{}') AS required_features,
+       (SELECT sum(p.end_ms - p.start_ms)::bigint
+        FROM derivation_build b
+        CROSS JOIN LATERAL (
+            SELECT j.id FROM dispatched_job j
+            WHERE j.job_id = 'build:' || b.id AND j.worker_id = m.worker_id AND j.outcome = 0
+            ORDER BY j.dispatched_at DESC LIMIT 1
+        ) job
+        JOIN dispatched_job_phase p ON p.dispatched_job = job.id
+        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms
+FROM derivation_metric m
+JOIN derivation d ON d.id = m.derivation
+CROSS JOIN LATERAL (
+    SELECT sum(coalesce(o.nar_size,
+                        (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
+               AS output_nar_bytes,
+           count(*)::int AS output_count
+    FROM derivation_output o WHERE o.derivation = m.derivation
+) outputs
+WHERE m.created_at >= $1
+ORDER BY m.created_at
+"#,
+            params = [Now, Int(11)];
     }
 }

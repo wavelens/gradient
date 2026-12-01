@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use arc_swap::ArcSwap;
-use gradient_db::metrics::projects_trusting_worker_credentials_with_metrics_since::load_project_ids_trusting_worker_credentials_from_derivation_metrics_since;
+use gradient_db::metrics::projects_trusting_worker_credentials::load_project_ids_trusting_worker_credentials;
 use gradient_pool::estimate::{BuildEstimate, GroupKey, Model, Sample};
 use gradient_types::ids::{DerivationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr};
@@ -52,17 +52,14 @@ impl BuildHistory {
         let newest = self.store().newest;
         let oldest = self.oldest_retained_sample_creation_time();
         let loaded = load::load_since(db, newest, oldest).await?;
-        let trusted_projects_by_worker_credential =
-            load_project_ids_trusting_worker_credentials_from_derivation_metrics_since(
-                db,
-                load::read_since(None, oldest),
-            )
-            .await?;
-        {
+        let worker_credentials = {
             let mut store = self.store();
             store.add(loaded);
-            store.trusted_projects_by_worker_credential = trusted_projects_by_worker_credential;
-        }
+            store.worker_credentials_of_samples.clone()
+        };
+        let trusted_projects_by_worker_credential =
+            load_project_ids_trusting_worker_credentials(db, worker_credentials).await?;
+        self.store().trusted_projects_by_worker_credential = trusted_projects_by_worker_credential;
         if !self.fitted.load(Ordering::Acquire) {
             self.refit().await;
         }
@@ -105,7 +102,7 @@ impl BuildHistory {
         let trusted_out_of_memory_worker_registration_id =
             gradient_types::ids::WorkerRegistrationId::new(uuid::Uuid::from_u128(1));
         history.store().trusted_projects_by_worker_credential = HashMap::from([(
-            gradient_db::metrics::projects_trusting_worker_credentials_with_metrics_since::WorkerCredentialKey::ProjectRegisteredWorker(
+            gradient_db::metrics::projects_trusting_worker_credentials::WorkerCredentialKey::ProjectRegisteredWorker(
                 trusted_out_of_memory_worker_registration_id,
             ),
             std::collections::HashSet::from([gradient_fixtures::ids::project_id()]),

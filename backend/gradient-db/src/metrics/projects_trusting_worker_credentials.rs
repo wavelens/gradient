@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDateTime;
 use gradient_types::ids::{ProjectId, TeamWorkerId, WorkerRegistrationId};
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
@@ -19,13 +18,12 @@ pub enum WorkerCredentialKey {
 }
 
 crate::sql_fn! {
-    SELECT_DISTINCT_DERIVATION_METRIC_WORKER_CREDENTIALS_SINCE_JOINED_WITH_TRUSTING_PROJECTS = || format!(
+    SELECT_PROJECTS_TRUSTING_WORKER_CREDENTIALS = || format!(
         "SELECT credential.worker_registration, credential.team_worker, trusting.id AS project \
-         FROM (SELECT worker_registration, NULL::uuid AS team_worker FROM derivation_metric \
-               WHERE created_at >= $1 AND worker_registration IS NOT NULL \
-               UNION \
-               SELECT NULL::uuid, team_worker FROM derivation_metric \
-               WHERE created_at >= $1 AND team_worker IS NOT NULL) credential \
+         FROM (SELECT registration, NULL::uuid FROM unnest($1::uuid[]) AS registration \
+               UNION ALL \
+               SELECT NULL::uuid, team_worker FROM unnest($2::uuid[]) AS team_worker) \
+              AS credential(worker_registration, team_worker) \
          JOIN project trusting ON {}",
         project_trusts_worker_credentials_sql(
             "credential.worker_registration",
@@ -33,7 +31,7 @@ crate::sql_fn! {
             "trusting.id",
         ),
     ),
-        params = [Now];
+        params = [NewUuids(10), NewUuids(10)];
 }
 
 #[derive(FromQueryResult)]
@@ -43,13 +41,25 @@ struct WorkerRegistrationTeamWorkerProjectIdRow {
     project: ProjectId,
 }
 
-pub async fn load_project_ids_trusting_worker_credentials_from_derivation_metrics_since(
+pub async fn load_project_ids_trusting_worker_credentials(
     db: &impl ConnectionTrait,
-    since: NaiveDateTime,
+    credentials: impl IntoIterator<Item = WorkerCredentialKey>,
 ) -> Result<HashMap<WorkerCredentialKey, HashSet<ProjectId>>, DbErr> {
+    let (mut worker_registrations, mut team_workers) = (Vec::new(), Vec::new());
+    for credential in credentials {
+        match credential {
+            WorkerCredentialKey::ProjectRegisteredWorker(id) => {
+                worker_registrations.push(id.into_inner())
+            }
+            WorkerCredentialKey::TeamWorkerId(id) => team_workers.push(id.into_inner()),
+        }
+    }
+    if worker_registrations.is_empty() && team_workers.is_empty() {
+        return Ok(HashMap::new());
+    }
     let rows = WorkerRegistrationTeamWorkerProjectIdRow::find_by_statement(
-        SELECT_DISTINCT_DERIVATION_METRIC_WORKER_CREDENTIALS_SINCE_JOINED_WITH_TRUSTING_PROJECTS
-            .bind([since.into()]),
+        SELECT_PROJECTS_TRUSTING_WORKER_CREDENTIALS
+            .bind([worker_registrations.into(), team_workers.into()]),
     )
     .all(db)
     .await?;
@@ -79,7 +89,7 @@ mod tests {
     use gradient_types::ids::DerivationId;
 
     #[tokio::test]
-    async fn credential_to_trusting_projects_map_registers_own_project_team_workers_and_not_null_credentials_or_other_project()
+    async fn credential_to_trusting_projects_map_registers_own_project_team_workers_and_not_other_project()
      {
         let db = TestDatabase::create().await;
         let conn = db.connection();
@@ -156,50 +166,8 @@ mod tests {
         ))
         .await
         .expect("write the team grants");
-        let derivation_id = DerivationId::now_v7();
-        crate::rows::insert::<derivation::Entity, _>(
-            &conn,
-            rows::derivation_named(derivation_id, "sample"),
-        )
-        .await
-        .expect("the derivation is written");
-        let write_derivation_metric_row_with_optional_worker_registration_and_team_worker =
-            async |worker_registration: Option<WorkerRegistrationId>,
-                   team_worker: Option<TeamWorkerId>| {
-                crate::rows::insert::<derivation_metric::Entity, _>(
-                    &conn,
-                    derivation_metric::Model {
-                        id: DerivationMetricId::now_v7(),
-                        derivation: derivation_id,
-                        architecture: "x86_64-linux".into(),
-                        peak_ram_mb: Some(512),
-                        worker_id: "worker".into(),
-                        worker_registration,
-                        team_worker,
-                        created_at: test_date(),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("the metric row is written");
-            };
-        write_derivation_metric_row_with_optional_worker_registration_and_team_worker(
-            Some(main_project_worker_registration.id),
-            None,
-        )
-        .await;
-        write_derivation_metric_row_with_optional_worker_registration_and_team_worker(
-            Some(worker_registration_from_second_project.id),
-            None,
-        )
-        .await;
-        write_derivation_metric_row_with_optional_worker_registration_and_team_worker(
-            None,
-            Some(team_worker_row_of_team_granting_workers_to_main_project.id),
-        )
-        .await;
-        write_derivation_metric_row_with_optional_worker_registration_and_team_worker(None, None)
-            .await;
+        let credential_without_trusting_project =
+            WorkerCredentialKey::TeamWorkerId(TeamWorkerId::now_v7());
 
         let expected_trusting_project_ids_by_worker_credential = HashMap::from([
             (
@@ -220,14 +188,23 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            load_project_ids_trusting_worker_credentials_from_derivation_metrics_since(
+            load_project_ids_trusting_worker_credentials(
                 &conn,
-                test_date() - chrono::Duration::days(1),
+                expected_trusting_project_ids_by_worker_credential
+                    .keys()
+                    .copied()
+                    .chain([credential_without_trusting_project]),
             )
             .await
             .expect("the trust map is loaded"),
             expected_trusting_project_ids_by_worker_credential,
-            "Projects trust only their own worker registrations and the team workers of teams whose grant can include workers. No project can trust a metric row without credentials."
+            "Projects trust only their own worker registrations and the team workers of teams whose grant can include workers."
+        );
+        assert!(
+            load_project_ids_trusting_worker_credentials(&conn, [])
+                .await
+                .expect("the empty trust map is loaded")
+                .is_empty()
         );
         db.finish().await;
     }
