@@ -98,4 +98,4 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 | Kind | Pool Entry |
 |---|---|
 | Evaluation | Every 5 s, each `Queued` evaluation without an open assignment joins the pool. The worker caps this with `GRADIENT_WORKER_EVAL_MAX_CONCURRENT` (1) |
-| Build | Every build ready to start joins the pool. A kick (a build that can now start, a capability change, a finished job) or a 5 s tick adds entries. A full resync happens every 60 s. The resync reads each build again after it checks which builds the scheduler already tracks, so a build that finished during the scan does not queue again |
+| Build | Every build ready to start joins the pool. A kick (a build that can now start, a finished job) can add entries at once. Every kick, also after a capability change or a released input fetch, settles input and import waits. The 5 s timer pass can add entries too and refresh estimates and waiting reasons. A full resync can take place every 60 s. The resync reads each build again after it checks which builds the scheduler already tracks, so a build that finished during the scan does not queue again |

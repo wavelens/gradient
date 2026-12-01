@@ -40,8 +40,8 @@ pub(crate) use build::BuildKick;
 pub(crate) use build::pending_build_jobs;
 #[cfg(test)]
 pub(crate) use build::{
-    admit_startable_moves, admit_untracked_startable_builds, build_assign_pass,
-    resync_startable_set,
+    admit_startable_moves, admit_untracked_startable_builds, build_kick_pass, build_timer_pass,
+    child_spec as build_dispatch_child_spec, resync_startable_set,
 };
 #[cfg(test)]
 pub(crate) use eval::assign_queued_evals;

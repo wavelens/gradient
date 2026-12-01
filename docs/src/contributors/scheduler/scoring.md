@@ -101,7 +101,7 @@ flowchart LR
   own --> estimate
 ```
 
-- **Samples:** build-assign passes read the rows added since the last read. Rows count once per id, also across instances.
+- **Samples:** the build dispatch can read the rows added since the last read. Reads take place before an estimate of newly admitted builds and in every 5 s timer pass. Timer passes re-estimate pending builds of changed groups. Rows count once per id, also across instances.
 - **Lower bounds:** out-of-memory rows and rows without a build time set a lower bound for RAM only.
 - **Similar builds:** the 10 pnames whose newest build shares the most input pnames, at least 30 %. The weight of each is the square of that overlap. Lower-bound rows stay out.
 - **Build groups:** groups hold the rows with the same attributes known before the build. The attributes are architecture, sorted required system features, `prefer_local_build` and the output count up to 3.
