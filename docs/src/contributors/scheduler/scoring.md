@@ -39,7 +39,7 @@ flowchart LR
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
 | `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics` | `worker_context_of` from the worker's `WorkerCaps` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
-| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `uploads_sharing_storage`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `uploads_in_flight`, `large_uploads_in_flight` | `instance_metrics_pass`, see below. The three in-flight counts come from the build stages at assignment time |
+| `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `uploads_sharing_storage`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `large_downloads_in_flight`, `uploads_in_flight`, `large_uploads_in_flight` | `instance_metrics_pass`, see below. The four in-flight counts come from the build stages at assignment time |
 
 - Three fields `missing_count`, `missing_nar_size`, `outputs_present` are per worker. The server can compare the direct inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
@@ -71,6 +71,7 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 |---|---|
 | `running_builds` | Jobs of this worker in `Build` |
 | `downloads_in_flight` | Jobs of every worker in `Prefetch`, presigned downloads included |
+| `large_downloads_in_flight` | Jobs counted in `downloads_in_flight` with more than 1 MiB of missing NAR bytes, or an unknown size after a reconnect |
 | `uploads_in_flight` | Jobs of every worker in `Upload`, jobs waiting for their grant included |
 | `large_uploads_in_flight` | Jobs counted in `uploads_in_flight` whose expected output is larger than 1 MiB or unknown |
 
@@ -161,6 +162,7 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 | `dispatched_job` (builds with `ready_at`) | `wait_secs`, `nar_size_mb`, `missing_paths`, `dependency_cnt` |
 
 - Uploads and downloads share one storage model. Uploads read `NarPush` spans into `upload_cost`. Downloads read `NarFetch` spans into `download_cost`. One disk limits both directions.
+    - Each direction counts only its own transfers in flight. The learned rate holds the mean load of the other direction in the history window only.
 - `SMALL_TRANSFER_MEDIAN_SECS`: the median seconds of spans under 1 MB over 7 days give `fixed_secs`, the fixed time of one transfer. The model subtracts this time from the same span type. The value needs 20 spans. An unknown fixed time counts as 0 below.
 - `STORAGE_SHARING`: read the spans over 1 MiB on the server clock and count the transfers running at each moment. The query returns plain sums:
     - `n`: the number of transfers and `B`: their stored bytes.
@@ -169,9 +171,10 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
     - `T`: the transfer seconds, the time integral of the running transfers.
     - The count, seconds and stored bytes of the transfers that ran alone.
 - Transfer model: a transfer of `S` stored bytes that shares the storage with `N` transfers, itself included, takes `fixed_secs + S * N / shared rate`. The learned values invert this model:
-    - `storage_mbps`, the rate of all transfers together: `B / (busy - p * fixed_secs)`.
+    - `shared_storage_mbps`, the rate of all transfers together: `B / (busy - p * fixed_secs)`.
+    - `most_transfers_at_once`, the largest count of transfers running at one moment. The model keeps it only beside a learned shared rate.
     - The mean sharing weighted by bytes: `(T - n * fixed_secs) / (busy - p * fixed_secs)`. Uploads keep it as `uploads_sharing_storage`.
-    - `secs_per_mb`, the alone cost: (alone seconds - alone count * `fixed_secs`) / alone stored MB, a ratio of sums.
+    - `alone_secs_per_mb`, the alone cost: (alone seconds - alone count * `fixed_secs`) / alone stored MB, a ratio of sums.
     - Each value needs 5 transfers. A value stays unlearned when its transfer seconds (total minus the subtracted fixed time) fall below a tenth of the total. A fixed time close to the whole transfer would otherwise yield an extreme rate.
     - All three values come from one window: the last 24 hours when all three are learned there, else the last 7 days.
 - `PREFETCH_TIME_FIT`: fit the `Prefetch` seconds of the last 24 hours over a constant, megabytes and paths. Least squares on these sums yield `per_path_secs` from 100 spans on.
@@ -181,11 +184,16 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
     - The slope is the median of (seconds - fixed part) per MB over spans from 10 MB on.
     - Medians ignore the slow outliers that pulled a least squares fit off. The fit needs 20 small and 20 large spans.
 - `EstimatedTimeRule` estimates an upload or a download as `fixed_secs + stored MB * max(alone, sharing * shared)`, each part in seconds per stored MB. Stored MB are NAR MB times `compression_ratio`. A build without missing inputs gets no download time.
-    - alone: `secs_per_mb`, else the shared rate, else the worker speed of that direction, else the fleet mean, else 400 Mbit/s for uploads and 1200 Mbit/s for downloads.
-    - The worker speed is NAR bytes over the whole transfer. On a storage-bound instance the worker speed reflects the past sharing, not the link. The speed stands in only when no storage rate is learned.
-    - shared: one over `storage_mbps`, else alone.
+    - alone: `alone_secs_per_mb`, else the shared rate, else the worker speed of that direction, else the fleet mean, else 400 Mbit/s for uploads and 1200 Mbit/s for downloads.
+    - shared: one over `shared_storage_mbps`, else alone.
+    - The worker speed is NAR bytes over the whole transfer, fixed time included. On a storage-bound instance the worker speed reflects the past sharing, not the link.
+    - Slow link: a worker speed in stored bytes below the slowest sample sharing can explain marks a link-bound worker. That sample takes `fixed_secs / sample MB + most_transfers_at_once * 8 / shared_storage_mbps` seconds per MB.
+    - The sample is the smallest transfer a worker measures, 1 MiB of NAR. A link-bound worker gets the larger of the model cost and the cost at its own speed. Faster workers keep the model cost.
+    - Limit: the storage sums mix the spans of every worker. Slow-link spans raise the learned cost for fast-link workers too.
     - upload sharing: `large_uploads_in_flight + 1` for a worker that holds the outputs and only uploads. Builds and substitutes upload later and take `uploads_sharing_storage`, else `large_uploads_in_flight + 1`. Sharing times shared then equals `(T - n * fixed_secs) / B` seconds per byte.
-    - download sharing: `downloads_in_flight + 1`. A build starts its download right after the assignment and the live count of jobs in the prefetch stage fits better than a past mean.
+    - download sharing: `large_downloads_in_flight + 1`. Prefetches with at most 1 MiB to fetch leave the storage rate alone, as `STORAGE_SHARING` learns from spans over 1 MiB only.
+    - Limit: a `NarFetch` span covers one fetch round of up to 8 parallel reads. The per-path read time of a round with many paths stays in the per-MB cost. The ignored case `m20` measures this gap.
+    - An unlearned `substitute_cost` takes the NAR bytes at the worker download speed, else the fleet mean, else 1200 Mbit/s. Substitutes read from upstream caches, not from this storage.
     - The 400 Mbit/s fallback is low on purpose: one hard disk writes 150 to 250 MB/s, the server writes and then reads back every byte while it commits an upload and a disk-backed S3 store can write up to 3 copies.
 - A missing upload part records the `upload_cost`, `storage_write_speed` or `upload_speed` fallback. A missing download part records `download_cost`, `storage_read_speed` or `download_speed`. The worker speed fallback counts only when the alone cost and the shared rate are both unlearned.
 - Own upload times of a package count only when its output size is estimated, not recorded. The estimate then takes the longer of both. A package without own upload times records the `upload_history` fallback.
