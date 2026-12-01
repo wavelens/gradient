@@ -822,12 +822,14 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 - Retries after an out-of-memory kill always finish. Kills qualify for a free retry on fewer cores when three conditions hold. Attempts require a known project. Builds use more than 1 core. Builds use fewer cores than every earlier kill of that derivation in the same project. All three conditions trigger the free retry. Other kills consume a build attempt.
 - Kills recorded for another project on a worker that this project does not trust do not lower the core count for this project. Kills of other projects never block the free retry.
 - The new nullable columns `worker_registration`, `team_worker`, `project` in table `derivation_metric` come from a migration. No action needed.
-- A migration copies the derivation traits, output hashes, output NAR size and dispatched job into each `derivation_metric` row. The table loses its foreign key to `derivation`.
+- A migration copies the derivation traits, output hashes, output NAR size, dispatched job and upload time into each `derivation_metric` row. The table loses its foreign key to `derivation`.
+- The migration adds the columns `upload_ms` and `completed_at` and an index on `coalesce(completed_at, created_at)`. The index build can't block writes.
+- Builds completed by a server of the previous version during a rolling upgrade get no output size or upload time.
 - Build history now outlives garbage collection of the derivation. Garbage collection can no longer limit the size of table `derivation_metric`. Rows stay until the `retentionDays` pass can delete them.
 - Instances with `retentionDays = 0` keep every row and the table can grow without limit.
-- The scheduler can load at most the last 90 days of build history into memory, also with a longer `retentionDays` or `retentionDays = 0`.
+- The scheduler can load the build history of the last `retentionDays` into memory. Instances with `retentionDays = 0` load the last 90 days.
 - The migration fills existing rows in one pass. Expect seconds to minutes for millions of rows (estimate). No action needed.
-- The instance-wide CPU time on the dashboard can include builds of deleted derivations. The CPU time across selected projects still can't include them. Both totals can differ even on an instance with a single project.
+- The dashboard CPU time of superusers can include builds of deleted derivations. The CPU time of other users still can't include them. Both values can differ even on an instance with a single project.
 
 ```text
 ran out of memory with 1 core

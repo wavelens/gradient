@@ -67,7 +67,7 @@ pub use scheduler::{SchedulerArgs, ScoringPolicy};
 pub use scim::ScimArgs;
 pub use secrets::SecretsArgs;
 pub use sentry::{DEFAULT_SENTRY_DSN, SentryArgs, effective_sentry_dsn};
-pub use server::{DEFAULT_RETENTION_DAYS, ServerArgs};
+pub use server::ServerArgs;
 pub use ssh::SshArgs;
 pub use state::StateArgs;
 pub use upload::UploadArgs;

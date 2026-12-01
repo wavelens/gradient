@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use arc_swap::ArcSwap;
 use gradient_db::metrics::projects_trusting_worker_credentials::load_project_ids_trusting_worker_credentials;
 use gradient_pool::estimate::{BuildEstimate, GroupKey, Model, Sample};
-use gradient_types::cli::DEFAULT_RETENTION_DAYS;
 use gradient_types::ids::{DerivationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr};
 use tracing::warn;
@@ -22,10 +21,12 @@ use tracing::warn;
 pub use store::Changes;
 use store::SampleStore;
 
+const BUILD_HISTORY_DAYS_WITHOUT_RETENTION: u32 = 90;
+
 fn build_history_window_days(retention_days: u32) -> u32 {
     match retention_days {
-        0 => DEFAULT_RETENTION_DAYS,
-        days => days.min(DEFAULT_RETENTION_DAYS),
+        0 => BUILD_HISTORY_DAYS_WITHOUT_RETENTION,
+        days => days,
     }
 }
 
@@ -206,10 +207,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_history_window_is_the_retention_capped_at_the_default_and_the_default_without_retention()
-    {
+    fn the_history_window_is_the_retention_or_ninety_days_without_retention() {
         assert_eq!(build_history_window_days(30), 30);
-        assert_eq!(build_history_window_days(365), DEFAULT_RETENTION_DAYS);
-        assert_eq!(build_history_window_days(0), DEFAULT_RETENTION_DAYS);
+        assert_eq!(build_history_window_days(365), 365);
+        assert_eq!(build_history_window_days(0), 90);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_ends_long_after_the_build_report_replaces_the_sample_at_the_next_refresh()
+     {
+        use gradient_entity::derivation_metric;
+        use gradient_entity::ids::DerivationMetricId;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let now =
+            chrono::Timelike::with_nanosecond(&gradient_types::now(), 0).expect("a whole second");
+        let metric_row = |created_at| derivation_metric::Model {
+            id: DerivationMetricId::now_v7(),
+            derivation: DerivationId::now_v7(),
+            architecture: "x86_64-linux".into(),
+            pname: Some("hello".into()),
+            worker_id: "worker".into(),
+            build_time_ms: Some(60_000),
+            output_count: 1,
+            created_at,
+            ..Default::default()
+        };
+        let slow_upload = metric_row(now - chrono::Duration::minutes(10));
+        for row in [slow_upload.clone(), metric_row(now)] {
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(&conn, row)
+                .await
+                .expect("the metric row is written");
+        }
+        let history = BuildHistory::new_with_retention_days(30);
+        let values_known_after_upload = || {
+            let mut values: Vec<_> = history
+                .store()
+                .samples()
+                .into_iter()
+                .map(|s| (s.created_at, s.output_nar_bytes, s.upload_ms))
+                .collect();
+            values.sort_by_key(|(created_at, _, _)| *created_at);
+            values
+        };
+        history.refresh(&conn).await.expect("the first refresh");
+        assert_eq!(
+            values_known_after_upload(),
+            vec![(slow_upload.created_at, None, None), (now, None, None)]
+        );
+
+        conn.execute_unprepared(&format!(
+            "UPDATE derivation_metric SET output_nar_bytes = 4096, upload_ms = 900, \
+             completed_at = now() AT TIME ZONE 'UTC' WHERE id = '{}'",
+            slow_upload.id.into_inner()
+        ))
+        .await
+        .expect("the slow upload completes");
+        history.refresh(&conn).await.expect("the next refresh");
+
+        assert_eq!(
+            values_known_after_upload(),
+            vec![
+                (slow_upload.created_at, Some(4096), Some(900.0)),
+                (now, None, None)
+            ]
+        );
+        db.finish().await;
     }
 }

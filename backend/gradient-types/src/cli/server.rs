@@ -10,8 +10,6 @@ use crate::input::port_in_range;
 use clap::Args;
 use gradient_derive::config_group;
 
-pub const DEFAULT_RETENTION_DAYS: u32 = 90;
-
 #[config_group]
 #[derive(Args, Debug, Clone)]
 pub struct ServerArgs {
@@ -70,7 +68,7 @@ pub struct ServerArgs {
     /// without remaining members go on the next hourly pass. Active cluster jobs and the newest
     /// finished admin task of each kind stay exempt. Open worker connections stay until the
     /// next connection of the same worker. Set it to `0` to keep every record forever.
-    #[arg(default_value_t = DEFAULT_RETENTION_DAYS)]
+    #[arg(default_value_t = 90)]
     pub retention_days: u32,
     /// Control whether Gradient Wrapped, the yearly recap for this instance, can appear to all
     /// users. The web interface can open the current year's recap once per user between December 1

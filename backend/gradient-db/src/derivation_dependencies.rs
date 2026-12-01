@@ -47,25 +47,32 @@ SELECT
     (SELECT count(*)::int FROM derivation_output o WHERE o.derivation = $1) AS output_count,
     coalesce((SELECT array_agg(o.hash ORDER BY o.name COLLATE "C") FILTER (WHERE o.hash IS NOT NULL)
               FROM derivation_output o WHERE o.derivation = $1),
-             '{}') AS output_hashes,
-    (SELECT CASE WHEN count(*) = count(sized.nar_size) THEN sum(sized.nar_size)::bigint END
-     FROM derivation_output o
-     CROSS JOIN LATERAL (
-         SELECT coalesce(o.nar_size, (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash))
-                    AS nar_size
-     ) sized
-     WHERE o.derivation = $1) AS output_nar_bytes
+             '{}') AS output_hashes
 "#,
         params = [DerivationId];
 
-    POINT_NEWEST_BUILD_METRIC_ROW_OF_WORKER_AT_RETRY_JOB = r#"
-UPDATE derivation_metric SET dispatched_job = $2
-WHERE id = (SELECT m.id
-            FROM derivation_metric m JOIN dispatched_job j ON j.id = $2 AND j.worker_id = m.worker_id
-            WHERE m.derivation = $1
-            ORDER BY m.created_at DESC LIMIT 1)
+    FILL_BUILD_METRIC_ROW_AFTER_UPLOAD = r#"
+UPDATE derivation_metric m
+SET output_nar_bytes = (
+        SELECT CASE WHEN count(sized.nar_size) = m.output_count THEN sum(sized.nar_size)::bigint END
+        FROM derivation_output o
+        CROSS JOIN LATERAL (
+            SELECT coalesce(o.nar_size,
+                            (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash))
+                       AS nar_size
+        ) sized
+        WHERE o.derivation = m.derivation),
+    upload_ms = CASE WHEN m.dispatched_job = $3 THEN $4::bigint END,
+    completed_at = $5
+WHERE m.id = (
+    SELECT r.id FROM derivation_metric r
+    WHERE r.derivation = (SELECT b.derivation FROM derivation_build b WHERE b.id = $1)
+      AND r.worker_id = $2
+      AND (r.dispatched_job = $3 OR (r.completed_at IS NULL AND NOT r.oom_killed))
+    ORDER BY (r.dispatched_job = $3) IS TRUE DESC, r.created_at DESC
+    LIMIT 1)
 "#,
-        params = [DerivationId, NewUuid];
+        params = [SharedBuildId, Text("worker"), NewUuid, Int(1_000), Now];
 }
 
 #[derive(Debug, Default, PartialEq, sea_orm::FromQueryResult)]
@@ -74,7 +81,6 @@ pub struct BuildMetricValuesCopiedFromDerivation {
     pub required_features: Vec<String>,
     pub output_count: i32,
     pub output_hashes: Vec<String>,
-    pub output_nar_bytes: Option<i64>,
 }
 
 pub async fn build_metric_values_copied_from_derivation<C: ConnectionTrait>(
@@ -91,14 +97,19 @@ pub async fn build_metric_values_copied_from_derivation<C: ConnectionTrait>(
     .unwrap_or_default())
 }
 
-pub async fn point_newest_build_metric_row_of_worker_at_retry_job<C: ConnectionTrait>(
+pub async fn fill_build_metric_row_after_upload<C: ConnectionTrait>(
     db: &C,
-    derivation: DerivationId,
-    retry_job: DispatchedJobId,
+    shared_build: DerivationBuildId,
+    worker_id: &str,
+    completed_job: DispatchedJobId,
+    upload_ms: Option<i64>,
 ) -> Result<(), DbErr> {
-    db.execute_raw(POINT_NEWEST_BUILD_METRIC_ROW_OF_WORKER_AT_RETRY_JOB.bind([
-        sea_orm::Value::Uuid(Some(derivation.into_inner())),
-        sea_orm::Value::Uuid(Some(retry_job.into_inner())),
+    db.execute_raw(FILL_BUILD_METRIC_ROW_AFTER_UPLOAD.bind([
+        sea_orm::Value::Uuid(Some(shared_build.into_inner())),
+        worker_id.into(),
+        sea_orm::Value::Uuid(Some(completed_job.into_inner())),
+        upload_ms.into(),
+        now().into(),
     ]))
     .await?;
     Ok(())

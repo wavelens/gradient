@@ -511,13 +511,32 @@ async fn learned_uploads(
         compression_ratio,
     };
     let recent = learned_from(storage_write_sharing(db, day).await?);
-    if recent.cost.secs_per_mb.is_some()
-        && recent.storage_write_mbps.is_some()
-        && recent.uploads_sharing_storage.is_some()
-    {
+    if recent.learned_storage_values() == 3 {
         return Ok(recent);
     }
-    Ok(learned_from(storage_write_sharing(db, week).await?))
+    let week = learned_from(storage_write_sharing(db, week).await?);
+    Ok(recent_unless_week_learns_more(recent, week))
+}
+
+impl LearnedUploads {
+    fn learned_storage_values(&self) -> usize {
+        [
+            self.cost.secs_per_mb,
+            self.storage_write_mbps,
+            self.uploads_sharing_storage,
+        ]
+        .iter()
+        .filter(|value| value.is_some())
+        .count()
+    }
+}
+
+fn recent_unless_week_learns_more(recent: LearnedUploads, week: LearnedUploads) -> LearnedUploads {
+    if week.learned_storage_values() > recent.learned_storage_values() {
+        week
+    } else {
+        recent
+    }
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -1148,6 +1167,57 @@ mod tests {
             );
             assert_eq!(row.alone_secs_per_mb(fixed_secs), None, "{fixed_secs}");
         }
+    }
+
+    #[test]
+    fn the_week_replaces_the_day_only_when_it_learns_more_storage_values() {
+        let fixed_secs = 0.4;
+        let learned = |row: StorageWriteSharingRow| LearnedUploads {
+            cost: gradient_pool::score::UploadCost {
+                fixed_secs: Some(fixed_secs),
+                secs_per_mb: row.alone_secs_per_mb(fixed_secs),
+            },
+            storage_write_mbps: row.storage_write_mbps(fixed_secs),
+            uploads_sharing_storage: row.uploads_sharing_storage(fixed_secs),
+            compression_ratio: None,
+        };
+        let five_pairs_at_eight_mb_per_sec = StorageWriteSharingRow {
+            large_uploads: 10,
+            stored_bytes: Some(1e9),
+            busy_secs: Some(127.0),
+            busy_periods: 5,
+            upload_secs: Some(254.0),
+            ..StorageWriteSharingRow::default()
+        };
+        let plus_ten_thousand_quick_alone_uploads = StorageWriteSharingRow {
+            large_uploads: 10_010,
+            stored_bytes: Some(1e9 + 1.1e10),
+            busy_secs: Some(127.0 + 4_200.0),
+            busy_periods: 10_005,
+            upload_secs: Some(254.0 + 4_200.0),
+            alone_uploads: 10_000,
+            alone_upload_secs: Some(4_200.0),
+            alone_stored_bytes: Some(1.1e10),
+        };
+        let day = learned(five_pairs_at_eight_mb_per_sec);
+        let week = learned(plus_ten_thousand_quick_alone_uploads);
+        assert_eq!(
+            (day.learned_storage_values(), week.learned_storage_values()),
+            (2, 0)
+        );
+
+        let chosen = recent_unless_week_learns_more(day, week);
+
+        assert_eq!(chosen.storage_write_mbps, Some(64.0));
+        assert_eq!(chosen.uploads_sharing_storage, Some(2.0));
+        assert_eq!(
+            recent_unless_week_learns_more(week, day).storage_write_mbps,
+            Some(64.0)
+        );
+        assert_eq!(
+            recent_unless_week_learns_more(day, day).learned_storage_values(),
+            2
+        );
     }
 
     const FETCH: &[FlakeStep] = &[FlakeStep::FetchFlake];

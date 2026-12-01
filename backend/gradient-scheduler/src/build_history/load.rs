@@ -13,7 +13,7 @@ use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 use super::store::LoadedSample;
 
-const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(5);
+const REFRESH_OVERLAP: chrono::Duration = chrono::Duration::minutes(1);
 
 gradient_db::sql! {
     BUILD_SAMPLES_SINCE = r#"
@@ -21,19 +21,12 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       m.required_features, m.prefer_local_build, m.output_count,
-       coalesce(m.output_nar_bytes,
-                (SELECT sum((SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = output.hash))::bigint
-                 FROM unnest(m.output_hashes) AS output(hash))) AS output_nar_bytes,
-       (SELECT sum(p.end_ms - p.start_ms)::bigint
-        FROM dispatched_job j JOIN dispatched_job_phase p ON p.dispatched_job = j.id
-        WHERE j.id = m.dispatched_job AND j.outcome = 0 AND p.phase = $2 AND p.parent_seq IS NULL)
-           AS upload_ms
+       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.upload_ms
 FROM derivation_metric m
-WHERE m.created_at >= $1 AND m.output_count > 0
+WHERE coalesce(m.completed_at, m.created_at) >= $1 AND m.output_count > 0
 ORDER BY m.created_at
 "#,
-        params = [Now, Int(11)];
+        params = [Now];
 }
 
 #[derive(FromQueryResult)]
@@ -66,12 +59,9 @@ pub(crate) async fn load_since(
     oldest_sample_creation_time: NaiveDateTime,
 ) -> Result<Vec<LoadedSample>, DbErr> {
     let since = read_since(newest, oldest_sample_creation_time);
-    let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([
-        since.into(),
-        gradient_wire::types::JobPhase::Compress.as_i16().into(),
-    ]))
-    .all(db)
-    .await?;
+    let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([since.into()]))
+        .all(db)
+        .await?;
 
     Ok(rows.into_iter().map(SampleRow::into_loaded).collect())
 }
@@ -347,6 +337,18 @@ mod tests {
         )
         .await
         .expect("the traits of the old metric rows are copied");
+        let mut completion: Vec<_> = derivation_metric::Entity::find()
+            .all(&conn)
+            .await
+            .expect("the metric rows read")
+            .into_iter()
+            .map(|m| (m.derivation, m.completed_at, m.upload_ms))
+            .collect();
+        completion.sort_by_key(|(derivation, _, _)| *derivation);
+        assert_eq!(
+            completion,
+            vec![(local, Some(test_date()), Some(1_500)), (plain, None, None)]
+        );
 
         let samples_by_derivation = async |statement| {
             let mut samples: Vec<Sample> = SampleRow::find_by_statement(statement)
@@ -360,8 +362,7 @@ mod tests {
             samples
         };
         let since = chrono::DateTime::UNIX_EPOCH.naive_utc();
-        let loaded =
-            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()])).await;
+        let loaded = samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await;
         let read_through_the_derivation = samples_by_derivation(
             SAMPLES_READ_THROUGH_THE_DERIVATION.bind([since.into(), compress.into()]),
         )
@@ -408,17 +409,9 @@ mod tests {
             .exec(&conn)
             .await
             .expect("garbage collection deletes the derivation");
-        let after_deletion =
-            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()])).await;
+        let after_deletion = samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await;
         assert_eq!(after_deletion, loaded);
 
-        conn.execute_unprepared(&format!(
-            "UPDATE derivation_metric SET dispatched_job = \
-             (SELECT id FROM dispatched_job WHERE outcome <> 0) WHERE derivation = '{}'",
-            local.into_inner()
-        ))
-        .await
-        .expect("the row of the local derivation names the job that failed during the upload");
         gradient_db::rows::insert::<derivation_metric::Entity, _>(
             &conn,
             derivation_metric::Model {
@@ -432,13 +425,10 @@ mod tests {
         )
         .await
         .expect("a row of an older server without copied derivation values is written");
-        let upload_times: Vec<_> =
-            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()]))
-                .await
-                .into_iter()
-                .map(|s| (s.derivation, s.upload_ms))
-                .collect();
-        assert_eq!(upload_times, vec![(local, None), (plain, None)]);
+        assert_eq!(
+            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into()])).await,
+            loaded
+        );
         db.finish().await;
     }
 

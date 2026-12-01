@@ -20,7 +20,7 @@ The dashboard opens after sign-in. It lists every task that needs attention acro
 
 In the task list, bar height shows the duration and bar color shows the status.
 
-The two CPU time totals cover different builds. The instance-wide total can include every build within `retentionDays`, also builds of derivations that garbage collection deleted. Totals across selected projects include only builds that still belong to one of those projects.
+The **CPU time** tile of a superuser can include every build within `retentionDays`, also builds of derivations that garbage collection deleted. Other users see the CPU time of builds that still belong to a project they can view.
 
 New users without projects or caches see first steps instead of the dashboard. These steps cover creating a project, adding a task, connecting a worker and creating or subscribing to a cache.
 
