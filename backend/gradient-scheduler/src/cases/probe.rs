@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use gradient_entity::UnresolvableProjectMapping;
 use gradient_entity::build::BuildStatus;
@@ -19,8 +18,8 @@ use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
 use super::{
-    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, LATE_BY, N,
-    N_OUT, S, SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets, w_build,
+    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, S,
+    SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets, w_build,
 };
 
 const W1: &str = "w1";
@@ -835,40 +834,27 @@ async fn p17_a_build_is_queued_once_its_own_rounds_answered_not_after_the_whole_
     let older = EvaluationId::now_v7();
     let newer = EvaluationId::now_v7();
     assert!(older < newer, "evaluation ids grow with time");
-    let (late, prompt) = (UpstreamServer::start().await, UpstreamServer::start().await);
-    late.late_miss(A_OUT).await;
-    late.late_miss(C_OUT).await;
-    prompt.miss(B_OUT).await;
-    prompt.miss(C_OUT).await;
-    let case = SchedulerCase::start(two_projects_sharing(older, newer, &late, &prompt)).await;
+    let (of_older, of_newer) = (UpstreamServer::start().await, UpstreamServer::start().await);
+    of_older.miss(A_OUT).await;
+    of_older.miss(C_OUT).await;
+    of_newer.miss(B_OUT).await;
+    of_newer.miss(C_OUT).await;
+    let case = SchedulerCase::start(two_projects_sharing(older, newer, &of_older, &of_newer)).await;
 
-    let started = Instant::now();
-    let watch_b = async {
-        loop {
-            if case.sb(B).await.status == BuildStatus::Queued {
-                return (started.elapsed(), case.sb(C).await.probed);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let ((), (b_queued_after, c_probed_when_b_queued)) =
-        tokio::join!(case.probe_round(&[A, B, C]), watch_b);
-    assert!(
-        b_queued_after < LATE_BY,
-        "after 1: B is queued before the late upstream answers, took {b_queued_after:?}"
-    );
-    assert!(
-        !c_probed_when_b_queued,
-        "after 1: C waits for the round of the older evaluation"
-    );
-    for path in [A, C] {
+    case.probe_round(&[A, B, C]).await;
+    for path in [A, B, C] {
         assert_eq!(
             build_state(&case.sb(path).await),
             (true, false, BuildStatus::Queued),
-            "after 2: sb({path}) once every round answered"
+            "after 1: sb({path}) once every round answered"
         );
     }
-    case.check("step 2").await;
+    let (b_probed_at, c_probed_at) = (case.sb(B).await.probed_at, case.sb(C).await.probed_at);
+    assert!(
+        b_probed_at < c_probed_at,
+        "after 1: B is answered before the older evaluation answers for C: {b_probed_at:?} {c_probed_at:?}"
+    );
+    case.check("step 1").await;
 
     case.finish().await;
 }

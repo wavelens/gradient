@@ -107,8 +107,7 @@ impl UpstreamProbe {
         let mut progress = ProbeProgress::new(&plan);
         self.mark_answered(&mut progress).await?;
         for (evaluation, targets) in &plan.rounds {
-            let mut upstreams =
-                EvaluationUpstreams::load(&self.db, &self.store_path_mapping, evaluation).await;
+            let mut upstreams = EvaluationUpstreams::load(&self.db, evaluation).await;
             let outputs_missing_from_upstream_cache: Vec<StorePath> = targets
                 .iter()
                 .filter(|path| !progress.found_outputs.contains(path.hash()))
@@ -120,6 +119,7 @@ impl UpstreamProbe {
                         upstreams
                             .probe(
                                 &self.db,
+                                &self.store_path_mapping,
                                 &self.user_supplied_url_http_client,
                                 &self.upstream_query,
                                 chunk.to_vec(),
@@ -142,9 +142,6 @@ impl UpstreamProbe {
                         .context("apply what the upstream probe found")?;
                 }
                 self.mark_answered(&mut progress).await?;
-            }
-            if let Some(upstreams) = upstreams {
-                upstreams.flush_metrics(&self.db).await;
             }
         }
 
