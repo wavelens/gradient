@@ -56,6 +56,8 @@ const TIMED_SPANS: &[&str] = &[
     "transact_once",
     "record_one",
     "commit_nars",
+    "eval_stream_completed",
+    "repair_build_graph",
 ];
 
 fn nix_hash(kind: char, index: usize) -> String {
@@ -618,6 +620,61 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
         session.assigned.load(Ordering::Relaxed),
     )
     .await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "measurement, run explicitly"]
+async fn m6_foreground_wait_behind_the_evaluation_end_of_a_large_closure() {
+    let evaluation = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(evaluation)).await;
+    case.connect(EVAL_WORKER, w_network_eval()).await;
+    case.evalrun(EVAL_WORKER, evaluation).await;
+    let key = eval_key(evaluation);
+    case.advance_evaluation(EVAL_WORKER, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    let derivations = uploaded_eval_result(&case, evaluation).await;
+    for batch in derivations.chunks(EVAL_RESULT_BATCH) {
+        case.scheduler
+            .handle_eval_result(&key, batch.to_vec(), Vec::new(), Vec::new())
+            .await
+            .expect("the batch is recorded");
+    }
+    let graph = &case.scheduler.graph;
+    let foreground = || graph.upstream_probed(vec![gradient_entity::ids::DerivationId::now_v7()]);
+    let idle = Instant::now();
+    foreground().await.expect("the writer answers");
+    let idle = idle.elapsed();
+
+    reset_spans();
+    let ended = AtomicBool::new(false);
+    let started = Instant::now();
+    let completed = async {
+        graph
+            .transition(gradient_graph::Transition::EvalStreamCompleted { evaluation })
+            .await
+            .expect("the evaluation end is written");
+        ended.store(true, Ordering::Relaxed);
+        started.elapsed()
+    };
+    let waits = async {
+        let mut waits = Vec::new();
+        while !ended.load(Ordering::Relaxed) {
+            let sent = Instant::now();
+            foreground().await.expect("the writer answers");
+            waits.push(sent.elapsed());
+        }
+        waits
+    };
+    let (completed, waits) = futures::join!(completed, waits);
+    println!(
+        "THROUGHPUT m6 {EVAL_RESULT_DERIVATIONS} derivations: evaluation end took {:.0}ms; foreground messages sent meanwhile {} (idle writer {:.1}ms)",
+        ms(completed),
+        describe(&waits),
+        ms(idle),
+    );
+    span_report("m6");
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
 }
