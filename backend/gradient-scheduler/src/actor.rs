@@ -760,7 +760,7 @@ impl SchedulerCore {
         instance: &InstanceContext,
     ) -> AssignOutcome {
         let outcome = self.try_assign_best_pending_job_to_worker(worker, kind, instance);
-        if matches!(outcome, AssignOutcome::Nothing) {
+        if matches!(outcome, AssignOutcome::Nothing | AssignOutcome::AtCapacity) {
             self.record_worker_waiting_for_job_kind_when_capabilities_accept(worker, kind);
         }
         outcome
@@ -787,8 +787,7 @@ impl SchedulerCore {
     ) -> AssignOutcome {
         let slot = crate::cluster::SlotKind::from(kind);
         if !self.pool.has_capacity(worker, kind) {
-            debug!(%worker, ?kind, "RequestJob ignored - worker at capacity");
-            self.idle.clear(worker, slot);
+            debug!(%worker, ?kind, "RequestJob kept as an idle slot until the worker has free capacity");
             return AssignOutcome::AtCapacity;
         }
         let (authorized, caps) = self.auth_and_caps(worker);
@@ -1012,6 +1011,7 @@ impl SchedulerCore {
         let mut slots: Vec<_> = self
             .idle
             .live(now)
+            .filter(|(worker, kind)| self.pool.has_capacity(worker, &kind.job_kind()))
             .filter_map(|(worker, kind)| {
                 let (authorized, caps) = self.auth_and_caps(worker);
                 let caps = caps?;

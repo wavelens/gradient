@@ -2380,6 +2380,58 @@ async fn c40_a_restored_idle_slot_needs_free_capacity() {
 }
 
 #[tokio::test]
+async fn c42_a_job_request_that_arrives_before_the_final_report_gets_the_next_build_when_the_report_lands()
+ {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    let b = case.key(B).await;
+
+    case.admit_startable_moves().await;
+    let first = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("after 1: W1 gets a build");
+    let (finished, finished_path, finished_out, next) = if first.job_id() == a {
+        (a, A, A_OUT, b)
+    } else {
+        (b, B, B_OUT, a)
+    };
+    case.report_building(W1, &finished).await;
+    case.signals(W1);
+    case.check("step 1").await;
+
+    let early = case.request_job(W1, JobKind::Build).await;
+    assert_eq!(
+        taken(early.as_ref()),
+        None,
+        "after 2: W1 is at capacity while its report is in flight"
+    );
+    case.check("step 2").await;
+
+    case.commit_nar(output_nar(finished_path, finished_out))
+        .await;
+    case.complete(W1, &finished, first.assignment_id(), Vec::new(), 5)
+        .await;
+    assert_eq!(
+        case.signals(W1),
+        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
+        "after 3: signals(W1)"
+    );
+    let assignment = case
+        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
+        .await;
+    assert_eq!(
+        taken(assignment.as_ref()),
+        Some(next),
+        "after 3: W1 takes the other build without a heartbeat"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn c41_a_resync_admits_untracked_builds_without_waking_the_kick_pass() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let build_kick = case.scheduler.build_kick.clone();
