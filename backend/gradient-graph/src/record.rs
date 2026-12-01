@@ -21,8 +21,7 @@ use gradient_types::exec::{TaskExecSwitch, exec_image_attr, exec_refusal};
 use gradient_types::*;
 use gradient_wire::types::{DiscoveredDerivation, License, attr_eval_source};
 use sea_orm::{
-    ActiveEnum, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait,
-    IntoActiveModel, QueryFilter, QuerySelect, Value,
+    ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Value,
 };
 use tracing::{debug, error, warn};
 
@@ -162,6 +161,19 @@ WHERE db.derivation = ANY($1::uuid[]) AND NOT db.probed
 RETURNING db.derivation
 "#,
         params = [DerivationIds(64)];
+
+    PERSIST_NARINFO = r#"
+UPDATE derivation_output o SET
+    external_url = h.external_url, verified_by_upstream = h.verified_by_upstream,
+    nar_hash = h.nar_hash, file_hash = h.file_hash, file_size = h.file_size,
+    references_list = h.references_list, deriver = h.deriver,
+    nar_size = COALESCE(o.nar_size, h.nar_size), ca = COALESCE(o.ca, h.ca)
+FROM jsonb_to_recordset($1::jsonb) AS h(
+    id uuid, external_url text, verified_by_upstream uuid, nar_hash text, file_hash text,
+    file_size bigint, references_list text, deriver text, nar_size bigint, ca text)
+WHERE o.id = h.id
+"#,
+        params = [Text(r#"[{"id": "00000000-0000-0000-0000-000000000000", "nar_size": 5}]"#)];
 
     MARK_IFD = "UPDATE derivation SET ifd = true WHERE hash = ANY($1::text[]) AND NOT ifd",
         params = [DerivationHashes(64)];
@@ -1728,50 +1740,53 @@ async fn persist_narinfo(
     rows: &[MDerivationOutput],
     hits: &HashMap<String, UpstreamHit>,
 ) -> Result<()> {
-    let mut learned: Vec<(DerivationId, Vec<String>)> = Vec::new();
-    for o in rows {
-        let Some(hit) = o.hash.as_ref().and_then(|h| hits.get(h)) else {
-            continue;
-        };
+    let hit_rows: Vec<(&MDerivationOutput, &UpstreamHit)> = rows
+        .iter()
+        .filter_map(|o| Some((o, hits.get(o.hash.as_ref()?)?)))
+        .collect();
 
-        if let Some(references) = hit.references.as_deref() {
-            let tokens: Vec<String> = references.split_whitespace().map(str::to_owned).collect();
-            if !tokens.is_empty() {
-                learned.push((o.derivation, tokens));
-            }
-        }
-
-        let mut am = o.clone().into_active_model();
-        am.external_url = Set(hit.url.clone());
-        am.verified_by_upstream = Set(hit.verified_by);
-        am.nar_hash = Set(hit.nar_hash.clone());
-        am.file_hash = Set(hit.file_hash.clone());
-        am.file_size = Set(hit.file_size);
-        am.references = Set(hit.references.clone());
-        am.deriver = Set(hit.deriver.clone());
-        if o.nar_size.is_none() {
-            am.nar_size = Set(hit.nar_size);
-        }
-
-        if o.ca.is_none() {
-            am.ca = Set(hit.ca.clone());
-        }
-
-        am.update(db)
-            .await
-            .with_context(|| format!("Persist upstream availability of `{:?}`", o.hash))?;
-    }
-
-    for (derivation, tokens) in &learned {
-        let producers =
-            gradient_db::graph::runtime_dependencies::producers_of_tokens(db, tokens).await?;
-        gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
-            db,
-            *derivation,
-            &producers,
+    for chunk in hit_rows.chunks(gradient_db::IN_CHUNK_SIZE) {
+        let narinfo_rows: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|(o, hit)| {
+                serde_json::json!({
+                    "id": o.id.into_inner(),
+                    "external_url": hit.url,
+                    "verified_by_upstream": hit.verified_by.map(|u| u.into_inner()),
+                    "nar_hash": hit.nar_hash,
+                    "file_hash": hit.file_hash,
+                    "file_size": hit.file_size,
+                    "references_list": hit.references,
+                    "deriver": hit.deriver,
+                    "nar_size": hit.nar_size,
+                    "ca": hit.ca,
+                })
+            })
+            .collect();
+        db.execute_raw(
+            PERSIST_NARINFO.bind([serde_json::Value::Array(narinfo_rows).to_string().into()]),
         )
-        .await?;
+        .await
+        .context("persist the narinfo of the outputs an upstream cache holds")?;
     }
+
+    let references_by_referrer: Vec<(DerivationId, Vec<String>)> = hit_rows
+        .iter()
+        .filter_map(|(o, hit)| {
+            let tokens: Vec<String> = hit
+                .references
+                .as_deref()?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            (!tokens.is_empty()).then_some((o.derivation, tokens))
+        })
+        .collect();
+    gradient_db::graph::runtime_dependencies::insert_runtime_dependencies_from_references(
+        db,
+        &references_by_referrer,
+    )
+    .await?;
 
     Ok(())
 }

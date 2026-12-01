@@ -60,14 +60,12 @@ pub(crate) async fn commit(
     let referenced =
         gradient_db::graph::runtime_dependencies::producers_of_tokens(txn, &references).await?;
     if !referenced.is_empty() {
-        for producer in &producers {
-            gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
-                txn,
-                *producer,
-                &referenced,
-            )
-            .await?;
-        }
+        gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
+            txn,
+            &producers,
+            &referenced,
+        )
+        .await?;
 
         let settled =
             gradient_db::graph::can_start::update_and_settle_need(txn, &producers).await?;
@@ -277,14 +275,12 @@ async fn commit_runtime_dependencies(
         if referenced.is_empty() {
             continue;
         }
-        for producer in &producers {
-            gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
-                txn,
-                *producer,
-                &referenced,
-            )
-            .await?;
-        }
+        gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
+            txn,
+            &producers,
+            &referenced,
+        )
+        .await?;
         let settled =
             gradient_db::graph::can_start::update_and_settle_need(txn, &producers).await?;
         gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
