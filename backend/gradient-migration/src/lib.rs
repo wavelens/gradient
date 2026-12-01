@@ -18,7 +18,7 @@ mod m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metric
 mod m20270117_000000_set_derivation_fillfactor_and_drop_unused_phase_event_subject_index_concurrently;
 mod m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently;
 mod m20270119_000000_add_exec_job_waits_for_entry_points;
-mod m20270119_000000_keep_derivation_metric_rows_after_derivation_deletion;
+mod m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -63,7 +63,7 @@ pub const FILL_PROJECT_AND_WORKER_CREDENTIAL_OF_OLD_DERIVATION_METRICS_SQL: &str
     m20270116_000000_fill_project_and_worker_credential_of_old_derivation_metrics::FILL_SQL;
 
 pub const COPY_DERIVATION_TRAITS_TO_OLD_DERIVATION_METRICS_SQL: &str =
-    m20270119_000000_keep_derivation_metric_rows_after_derivation_deletion::COPY_SQL;
+    m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::COPY_SQL;
 
 pub struct Migrator;
 
@@ -88,7 +88,7 @@ impl MigratorTrait for Migrator {
                 m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently::Migration,
             ),
             Box::new(m20270119_000000_add_exec_job_waits_for_entry_points::Migration),
-            Box::new(m20270119_000000_keep_derivation_metric_rows_after_derivation_deletion::Migration),
+            Box::new(m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::Migration),
         ]
     }
 }
