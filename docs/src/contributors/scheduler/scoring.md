@@ -93,7 +93,7 @@ A released job drops out of these counts together with its slot.
 - Each row also keeps a copy of the derivation traits: required system features, `prefer_local_build`, the output count and the output hashes.
 - Each row keeps the dispatched job that reported the build.
 - The successful completion of that job can write the summed output NAR size, the upload time and `completed_at` into the row. The size needs a known size for every output, from the build report or from `cached_path`. The upload time is the top-level `Compress` span of the job.
-- A retry job on the same worker can fill the size of the newest row without `completed_at`. The upload time of such a row stays empty. Failed jobs write nothing.
+- A later completed job of the same derivation on the same worker can have no row of its own, for example a retried upload or a download. That job can fill the size of the newest row without `completed_at`. The upload time of such a row stays empty. Failed jobs write nothing.
 - Rows stay after garbage collection of their derivation. The `retentionDays` pass and deletion of the project can delete them.
 
 ### Build Estimates
@@ -107,7 +107,7 @@ flowchart LR
   own --> estimate
 ```
 
-- **Samples:** the build dispatch can read the rows added or completed since the last read, with 1 minute of overlap for late commits. Reads take place before an estimate of newly admitted builds and in every 5 s timer pass. Timer passes re-estimate pending builds of changed groups. Rows count once per id, also across instances.
+- **Samples:** the build dispatch can read the rows added or completed since the last read. Each read overlaps the previous one by 5 minutes for late commits and clock differences between server instances. Reads take place before an estimate of newly admitted builds and in every 5 s timer pass. Timer passes re-estimate pending builds of changed groups. Rows count once per id, also across instances.
 - **Late uploads:** a row read again with new values replaces its sample. An upload that ended long after the build report reaches the estimates at the next read.
 - **Window:** the scheduler can read rows of the last `retentionDays`. Instances with `retentionDays = 0` read the last 90 days. Rows without copied derivation values stay out. Servers of the previous version can write such rows during a rolling upgrade.
 - **Lower bounds:** out-of-memory rows and rows without a build time set a lower bound for RAM only.
