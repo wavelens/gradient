@@ -469,6 +469,7 @@ mod tests {
             .walked()
             .probed()
             .depends_on(&path(live_deeper))
+            .depends_on(&path(deeper_named))
             .derivation(&path(live_deeper))
             .evaluation(finished)
             .evaluation_status(EvaluationStatus::Completed)
@@ -496,7 +497,17 @@ mod tests {
             ],
         )
         .await;
-        let expected_live = sorted_pairs(&db, &[(second, live_below), (second, live_deeper)]).await;
+        let expected_live = sorted_pairs(
+            &db,
+            &[
+                (second, live_below),
+                (second, live_deeper),
+                (second, deeper_named),
+                (second, deeper_unnamed),
+                (second, deepest_unnamed),
+            ],
+        )
+        .await;
         let (one_evaluation, live) = (sorted(one_evaluation), sorted(live));
         db.finish().await;
 
