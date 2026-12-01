@@ -77,6 +77,20 @@ A build job passes through `Prefetch`, `Build` and `Upload`. On each entry into 
 
 A released job drops out of these counts together with its slot.
 
+`SchedulerCore::storage_backlog` in `actor.rs` can fill `InstanceContext::storage_backlog` before each assignment round. `TransferLimitRule` reads the result.
+
+| Field | Meaning |
+|---|---|
+| `storage_backlog_limit_secs` | `scheduler.storageBacklogSecs`, copied by the instance metrics pass. `0` switches the backlog off |
+| `storage_backlog.download_secs` | Missing NAR bytes over 1 MiB of build jobs with no stage or in `Prefetch`, over `download_cost.shared_storage_mbps`. Substitutions stay out |
+| `storage_backlog.upload_secs` | Expected output bytes over 1 MiB of build jobs in `Upload`, or with `upload_expected_at` inside the window, over `upload_cost.shared_storage_mbps` |
+
+- `upload_expected_at` is the assignment time plus `download_secs + path_secs + build_secs` of the winning `TimeEstimate`. Jobs taken over after a reconnect have no value and enter the sum only in `Upload`.
+- Bytes are stored bytes, NAR bytes times `compression_ratio`. A direction without a learned rate adds 0.
+- `TransferLimitRule` can hold a build with a transfer over 1 MiB once `due + own > limit` and `due > 0`. The own upload enters `own` only when `secs_until_upload` stays below the limit.
+- A stage change out of `Prefetch` or `Upload` can request the signal to idle workers. A released job does the same.
+- Limit: a running transfer stays in the sum with its full size until the end.
+
 ## Build Estimates and Closure Size
 
 `ScoredJob` can borrow values only. Scoring alone can compute nothing. `BuildAssignMaps::load` in `loops/build.rs` can only attach both values to the pending job, when `policy.uses_history()` is true.

@@ -14,7 +14,7 @@ use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{
-    BuildFailureKind, BuildMetrics, BuildOutput, BumpedInputWire, DiscoveredDerivation,
+    BuildFailureKind, BuildMetrics, BuildOutput, BuildStage, BumpedInputWire, DiscoveredDerivation,
     EvalMessageLevel, EvalStatsReport, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
@@ -425,6 +425,14 @@ impl SchedulerCase {
             prepare_secs: aliases::prepare_secs(&prepared.membership),
         };
         (membership, assignment.job.clone())
+    }
+
+    pub async fn enter_stage(&self, worker: &str, key: &str, stage: BuildStage) {
+        self.scheduler.enter_build_stage(worker, key, stage).await;
+        self.scheduler
+            .counts()
+            .await
+            .expect("the scheduler handles the stage before the next step");
     }
 
     pub async fn report_building(&self, worker: &str, key: &str) {

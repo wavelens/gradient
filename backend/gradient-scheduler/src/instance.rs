@@ -22,6 +22,7 @@ pub struct InstanceCounts {
     pub download_speed_mean_mbps: Option<f64>,
     pub download_slots: u32,
     pub upload_slots: u32,
+    pub storage_backlog_limit_secs: u64,
 }
 
 /// A window with no data must stay distinguishable from a measured zero.
@@ -774,6 +775,7 @@ pub async fn compute_instance_context(
         download_cost: fits.downloads.value.cost,
         download_slots: counts.download_slots,
         upload_slots: counts.upload_slots,
+        storage_backlog_limit_secs: counts.storage_backlog_limit_secs,
         ..Default::default()
     }
 }

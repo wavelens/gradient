@@ -301,6 +301,7 @@ async fn instance_metrics_pass(
             .unwrap_or(u32::MAX),
         upload_slots: u32::try_from(scheduler.db.config.upload.concurrency.get())
             .unwrap_or(u32::MAX),
+        storage_backlog_limit_secs: scheduler.db.config.scheduler.storage_backlog_secs,
     };
     let now = gradient_types::now();
     let mut fits = cached_fits.lock().await;

@@ -463,14 +463,16 @@ impl WorkerPool {
         }
     }
 
-    pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) {
-        if let Some(current) = self
-            .workers
+    pub fn enter_stage(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        stage: BuildStage,
+    ) -> Option<BuildStage> {
+        self.workers
             .get_mut(worker_id)
             .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-        {
-            current.stage = Some(stage);
-        }
+            .and_then(|current| current.stage.replace(stage))
     }
 
     pub fn fleet_jobs_in(&self, stage: BuildStage) -> u32 {
@@ -487,6 +489,15 @@ impl WorkerPool {
                 .iter()
                 .filter(move |(_, job)| job.stage == Some(stage))
                 .map(|(job_id, _)| job_id.as_str())
+        })
+    }
+
+    pub fn fleet_job_stages(&self) -> impl Iterator<Item = (&str, Option<BuildStage>)> {
+        self.workers.values().flat_map(|slot| {
+            slot.shared()
+                .assigned_jobs
+                .iter()
+                .map(|(job_id, job)| (job_id.as_str(), job.stage))
         })
     }
 

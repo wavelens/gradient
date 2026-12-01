@@ -25,6 +25,22 @@ impl InstanceContext {
         let mean = self.peak_ram_mb.w24h.or(self.peak_ram_mb.w1h);
         mean.map_or(0, |mb| mb.max(0.0).trunc() as u64)
     }
+
+    pub fn stored_per_nar_byte(&self) -> f64 {
+        self.compression_ratio
+            .filter(|ratio| *ratio > 0.0)
+            .unwrap_or(crate::score::weights::STORED_PER_NAR_BYTE_FALLBACK)
+    }
+
+    pub fn download_storage_secs(&self, nar_bytes: u64) -> f64 {
+        self.download_cost
+            .shared_storage_secs(nar_bytes, self.stored_per_nar_byte())
+    }
+
+    pub fn upload_storage_secs(&self, nar_bytes: u64) -> f64 {
+        self.upload_cost
+            .shared_storage_secs(nar_bytes, self.stored_per_nar_byte())
+    }
 }
 
 impl Windowed {
@@ -49,6 +65,29 @@ pub struct StorageTransferCost {
     pub alone_secs_per_mb: Option<f64>,
     pub shared_storage_mbps: Option<f64>,
     pub most_transfers_at_once: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StorageBacklog {
+    pub download_secs: f64,
+    pub upload_secs: f64,
+}
+
+impl StorageBacklog {
+    pub fn total_secs(&self) -> f64 {
+        self.download_secs + self.upload_secs
+    }
+}
+
+impl StorageTransferCost {
+    pub fn shared_storage_secs(&self, nar_bytes: u64, stored_per_nar_byte: f64) -> f64 {
+        const STORED_BYTES_PER_MEGABIT: f64 = 125_000.0;
+        self.shared_storage_mbps
+            .filter(|mbps| *mbps > 0.0)
+            .map_or(0.0, |mbps| {
+                nar_bytes as f64 * stored_per_nar_byte / (mbps * STORED_BYTES_PER_MEGABIT)
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -79,6 +118,8 @@ pub struct InstanceContext {
     pub large_uploads_in_flight: u32,
     pub download_slots: u32,
     pub upload_slots: u32,
+    pub storage_backlog_limit_secs: u64,
+    pub storage_backlog: StorageBacklog,
     pub uploads_sharing_storage: Option<f64>,
     pub compression_ratio: Option<f64>,
     pub per_path_secs: Option<f64>,

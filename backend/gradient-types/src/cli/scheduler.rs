@@ -46,4 +46,11 @@ pub struct SchedulerArgs {
     /// no connected workers remain.
     #[arg(default_value = "3600")]
     pub input_fetch_timeout_secs: NonZeroU64,
+
+    /// Seconds of storage transfer work that may be due before the scheduler holds a build with a
+    /// transfer over 1 MiB. Due work is the downloads running now plus the uploads of builds that
+    /// upload or finish building within this window, timed at the learned rate of the server's
+    /// storage. 0 turns the hold off.
+    #[arg(default_value = "120")]
+    pub storage_backlog_secs: u64,
 }

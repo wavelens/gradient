@@ -87,7 +87,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 
 ## Transfer Limits
 
-`TransferLimitRule` holds a build below 0 while all server slots stay busy.
+`TransferLimitRule` can hold a build below 0 in two cases. All server slots stay busy, or the storage backlog would grow past [`scheduler.storageBacklogSecs`](configuration.md#scheduler).
 
 | Slots | Full at | Held build |
 |---|---|---|
@@ -96,6 +96,23 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 
 - A build with local inputs or a small output can still take a free worker slot.
 - The hold of 4000 match the cap of `WaitTimeRule`. Once the wait bonus make up for the hold, the build reach 0.
+
+### Storage Backlog
+
+| Due transfer | Builds |
+|---|---|
+| Download | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
+| Upload | Expected output over 1 MiB of builds in upload and of builds expected to finish building inside the window |
+
+- Storage backlog: the seconds the server storage needs for all due transfers, at the learned rate of all transfers together. Stored bytes are NAR bytes times the learned compression ratio.
+- A build with a transfer over 1 MiB must wait while the backlog plus its own transfer would pass the limit.
+- The own upload of a build adds to the sum only for a build expected to finish inside the window.
+- An empty backlog can never hold a build. One large build can always start.
+- A direction without a learned rate adds no seconds. A fresh instance has no limit.
+- `0` switches the backlog hold off. The default is 120 seconds.
+- A build leaving prefetch or upload can wake the held builds. The retry every 5 seconds and the wait bonus release them too.
+- Limit: a running transfer stays in the backlog with its full size until the end. The scheduler has no progress of a transfer.
+- Metrics: `gradient_storage_backlog_seconds` per direction and `gradient_builds_held_for_storage`, the builds that the transfer limit held in the latest build assignment.
 
 ## Custom Policies
 

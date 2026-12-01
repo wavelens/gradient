@@ -420,6 +420,7 @@ impl SchedulerCase {
                 download_speed_mean_mbps: None,
                 download_slots: 1,
                 upload_slots: 1,
+                storage_backlog_limit_secs: self.scheduler.db.config.scheduler.storage_backlog_secs,
             },
             &fits,
             now,
