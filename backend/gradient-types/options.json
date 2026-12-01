@@ -990,6 +990,16 @@
     "values": []
   },
   {
+    "group": "scheduler",
+    "field": "storage_backlog_secs",
+    "flag": "scheduler-storage-backlog-secs",
+    "env": "GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS",
+    "type": "u64",
+    "description": "Seconds of storage transfer work that may be due before the scheduler holds a build with a\ntransfer over 1 MiB. Due work is the downloads running now plus the uploads of builds that\nupload or finish building within this window, timed at the learned rate of the server's\nstorage. 0 turns the hold off.",
+    "default": "120",
+    "values": []
+  },
+  {
     "group": "metrics",
     "field": "token_file",
     "flag": "metrics-token-file",

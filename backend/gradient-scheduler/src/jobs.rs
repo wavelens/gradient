@@ -887,6 +887,7 @@ struct ActiveJob {
     cluster: Option<ClusterAttemptId>,
     build_output_accepted: bool,
     missing_nar_size: Option<u64>,
+    upload_expected_at: Option<Instant>,
 }
 
 impl ActiveJob {
@@ -899,6 +900,7 @@ impl ActiveJob {
             cluster: None,
             build_output_accepted: false,
             missing_nar_size: None,
+            upload_expected_at: None,
         }
     }
 }
@@ -985,9 +987,20 @@ pub struct JobTracker {
     awaiting_reclaim: HashMap<String, AwaitingReclaim>,
     connected_non_draining_workers_with_project_access_and_capabilities:
         Vec<(ProjectAccess, WorkerCaps)>,
+    latest_storage_backlog: StorageBacklogSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StorageBacklogSnapshot {
+    pub backlog: gradient_pool::score::StorageBacklog,
+    pub builds_held_by_transfer_limit: usize,
 }
 
 impl JobTracker {
+    pub fn latest_storage_backlog(&self) -> StorageBacklogSnapshot {
+        self.latest_storage_backlog
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1140,6 +1153,18 @@ impl JobTracker {
         });
         if builds {
             self.choose_waiting_build(worker_id, &scored, instance);
+            self.latest_storage_backlog = StorageBacklogSnapshot {
+                backlog: instance.storage_backlog,
+                builds_held_by_transfer_limit: scored
+                    .iter()
+                    .filter(|(_, sc)| {
+                        sc.rule_score_breakdown
+                            .rules
+                            .get("TransferLimitRule")
+                            .is_some_and(|points| *points < 0.0)
+                    })
+                    .count(),
+            };
         }
 
         let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
@@ -1171,8 +1196,19 @@ impl JobTracker {
             worker_context,
             instance_context,
         );
+        let upload_expected_at = winner_sc
+            .rule_score_breakdown
+            .estimate
+            .as_ref()
+            .map(gradient_pool::score::rules::transfer_limit::secs_until_upload)
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .map(|secs| Instant::now() + secs);
 
-        self.assign_pending(worker_id, &job_id, record, caps, local_store)
+        let assignment = self.assign_pending(worker_id, &job_id, record, caps, local_store)?;
+        if let Some(active) = self.active.get_mut(&job_id) {
+            active.upload_expected_at = upload_expected_at;
+        }
+        Some(assignment)
     }
 
     #[expect(
@@ -1738,6 +1774,13 @@ impl JobTracker {
 
     pub fn active_job_missing_nar_size(&self, job_id: &str) -> Option<u64> {
         self.active.get(job_id).and_then(|a| a.missing_nar_size)
+    }
+
+    pub fn active_job_uploads_before(&self, job_id: &str, deadline: Instant) -> bool {
+        self.active
+            .get(job_id)
+            .and_then(|a| a.upload_expected_at)
+            .is_some_and(|at| at <= deadline)
     }
 
     pub fn active_eval_job(&self, job_id: &str) -> Option<&PendingEvalJob> {

@@ -27,6 +27,7 @@ mod scheduler_action_sequence_property_tests;
 mod scoring;
 mod session;
 mod shapes;
+mod storage_backlog;
 mod throughput;
 mod triggers;
 mod workers;

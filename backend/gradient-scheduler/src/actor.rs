@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
-use gradient_pool::score::weights::is_large_transfer;
-use gradient_pool::score::{InstanceContext, ScoringPolicy};
+use gradient_pool::score::weights::{SMALL_TRANSFER_BYTES, is_large_transfer};
+use gradient_pool::score::{InstanceContext, ScoringPolicy, StorageBacklog};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
@@ -100,6 +100,7 @@ pub struct Counts {
     pub cpu_core_score_mean: Option<f64>,
     pub upload_speed_mean_mbps: Option<f64>,
     pub download_speed_mean_mbps: Option<f64>,
+    pub storage_backlog: crate::jobs::StorageBacklogSnapshot,
 }
 
 #[allow(
@@ -705,7 +706,36 @@ impl SchedulerCore {
                     .active_build_job(job_id)
                     .and_then(|job| job.estimate.output_nar_bytes)
             }),
+            storage_backlog: self.storage_backlog(instance),
             ..*instance
+        }
+    }
+
+    fn storage_backlog(&self, instance: &InstanceContext) -> StorageBacklog {
+        if instance.storage_backlog_limit_secs == 0 {
+            return StorageBacklog::default();
+        }
+        let window_end = Instant::now() + Duration::from_secs(instance.storage_backlog_limit_secs);
+        let large_bytes = |bytes: Option<u64>| bytes.filter(|b| *b > SMALL_TRANSFER_BYTES);
+        let (mut download_bytes, mut upload_bytes) = (0_u64, 0_u64);
+        for (job_id, stage) in self.pool.fleet_job_stages() {
+            let Some(job) = self.tracker.active_build_job(job_id) else {
+                continue;
+            };
+            let downloading = matches!(stage, None | Some(BuildStage::Prefetch));
+            if downloading && !job.substitute {
+                download_bytes +=
+                    large_bytes(self.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0);
+            }
+            if stage == Some(BuildStage::Upload)
+                || self.tracker.active_job_uploads_before(job_id, window_end)
+            {
+                upload_bytes += large_bytes(job.estimate.output_nar_bytes).unwrap_or(0);
+            }
+        }
+        StorageBacklog {
+            download_secs: instance.download_storage_secs(download_bytes),
+            upload_secs: instance.upload_storage_secs(upload_bytes),
         }
     }
 
@@ -1281,7 +1311,12 @@ impl Actor for CoreActor {
                 worker,
                 job_id,
                 stage,
-            } => core.pool.enter_stage(&worker, &job_id, stage),
+            } => {
+                let left = core.pool.enter_stage(&worker, &job_id, stage);
+                if matches!(left, Some(BuildStage::Prefetch | BuildStage::Upload)) {
+                    core.request_idle_worker_signal();
+                }
+            }
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);
                 core.request_idle_worker_signal();
@@ -1681,6 +1716,7 @@ impl Actor for CoreActor {
                     cpu_core_score_mean: core.pool.mean_cpu_core_score(),
                     upload_speed_mean_mbps: core.pool.mean_upload_speed_mbps(),
                     download_speed_mean_mbps: core.pool.mean_download_speed_mbps(),
+                    storage_backlog: core.tracker.latest_storage_backlog(),
                 });
             }
             SchedulerMsg::PendingSnapshot { reply } => {

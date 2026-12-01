@@ -295,6 +295,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `scheduler.clusterReserveTimeoutSecs` | positive int | `1800` | `GRADIENT_SCHEDULER_CLUSTER_RESERVE_TIMEOUT_SECS` | Number of seconds to keep a reservation for a cluster job before release. Cluster jobs wait one cluster-reserve-after period before they can reserve workers again. |
 | `scheduler.inputFetchTimeoutSecs` | positive int | `3600` | `GRADIENT_SCHEDULER_INPUT_FETCH_TIMEOUT_SECS` | Seconds for a worker to respond to an input fetch. A different worker takes over a fetch with no response in time if that worker can fetch it. Waiting evaluations end in failure if no connected workers remain. |
 | `scheduler.scoringPolicy` | one of `simple` `resource-aware` | `"resource-aware"` | `GRADIENT_SCHEDULER_SCORING_POLICY` | Policy ranking queued jobs for a requesting worker. Factors of `simple`: path availability, NAR size, dependency count, waiting time, builtins and fetch worker reservation. Factors of `resource-aware`: the same plus memory fit, worker saturation, CPU, disk and network affinity and `preferLocalBuild`. |
+| `scheduler.storageBacklogSecs` | unsigned int | `120` | `GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS` | Seconds of storage transfer work that may be due before the scheduler holds a build with a transfer over 1 MiB. Due work is the downloads running now plus the uploads of builds that upload or finish building within this window, timed at the learned rate of the server's storage. 0 turns the hold off. |
 
 ## `scim`
 

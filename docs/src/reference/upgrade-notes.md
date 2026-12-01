@@ -22,6 +22,10 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ## 2.1
 
+### Storage Backlog Limit
+
+- The new option `scheduler.storageBacklogSecs` can hold large builds while the server storage has more due transfer seconds than the limit. The default is `120` seconds and `0` switches the hold off. See [Storage Backlog](scheduler-policies.md#storage-backlog).
+
 ### Fork Pull Requests
 
 - Gradient CI can evaluate fork PRs without maintainer approval. Those evaluations skip project secrets, SSH keys, and HTTPS login for Git and `OpenPr`/`StartEvaluation` actions.

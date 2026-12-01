@@ -42,6 +42,8 @@ pub(crate) struct Observations {
     pub workers_connected: i64,
     pub jobs_pending: i64,
     pub jobs_active: i64,
+    pub storage_backlog_seconds: Vec<(String, i64)>,
+    pub builds_held_for_storage: i64,
     pub cache_bytes: i64,
     pub cache_nar_bytes: i64,
     pub cache_packages: i64,
@@ -132,6 +134,26 @@ pub(crate) fn render(obs: &Observations) -> String {
     registry
         .register(Box::new(active))
         .expect("register active");
+
+    register_labelled_gauge(
+        &registry,
+        "gradient_storage_backlog_seconds",
+        "Seconds of storage transfer work already due, at the learned storage rate.",
+        "direction",
+        &obs.storage_backlog_seconds,
+    )
+    .expect("register storage backlog");
+
+    let held = IntGauge::new(
+        "gradient_builds_held_for_storage",
+        "Builds held by the transfer limit in the latest build assignment.",
+    )
+    .expect("metric");
+
+    held.set(obs.builds_held_for_storage);
+    registry
+        .register(Box::new(held))
+        .expect("register held builds");
 
     let bytes = IntGauge::new(
         "gradient_cache_bytes",
@@ -488,12 +510,26 @@ pub(crate) async fn collect(
         }
     }
 
-    let (workers, pending, active) = scheduler.metrics_snapshot().await.unwrap_or_default();
-    obs.workers_connected = workers as i64;
-    obs.jobs_pending = pending as i64;
-    obs.jobs_active = active as i64;
+    let counts = scheduler.counts().await.unwrap_or_default();
+    obs.workers_connected = counts.workers as i64;
+    obs.jobs_pending = counts.pending as i64;
+    obs.jobs_active = counts.active as i64;
+    let backlog = counts.storage_backlog;
+    obs.storage_backlog_seconds = vec![
+        ("download".into(), whole_secs(backlog.backlog.download_secs)),
+        ("upload".into(), whole_secs(backlog.backlog.upload_secs)),
+    ];
+    obs.builds_held_for_storage = backlog.builds_held_by_transfer_limit as i64;
 
     Ok(obs)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounded seconds, saturating on overflow"
+)]
+fn whole_secs(secs: f64) -> i64 {
+    secs.round() as i64
 }
 
 pub async fn metrics_auth(
@@ -582,6 +618,8 @@ mod tests {
             workers_connected: 4,
             jobs_pending: 6,
             jobs_active: 2,
+            storage_backlog_seconds: vec![("download".into(), 40), ("upload".into(), 90)],
+            builds_held_for_storage: 12,
             cache_bytes: 1024,
             cache_nar_bytes: 2048,
             cache_packages: 9,
@@ -618,6 +656,8 @@ mod tests {
             "gradient_upload_wait_seconds_total 1.5",
             "gradient_jobs_pending 6",
             "gradient_jobs_active 2",
+            "gradient_storage_backlog_seconds{direction=\"upload\"} 90",
+            "gradient_builds_held_for_storage 12",
             "gradient_cache_bytes 1024",
             "gradient_cache_nar_bytes 2048",
             "gradient_cache_packages 9",
