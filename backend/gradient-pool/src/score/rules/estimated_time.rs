@@ -164,29 +164,30 @@ fn upload_secs(
     if fixed_secs.is_none() || alone_secs_per_mb.is_none() {
         fallbacks.push(Fallback::UploadCost);
     }
-    let link_secs_per_mb = speed(
-        worker.and_then(|m| m.upload_speed_mbps),
-        instance.upload_speed_mean_mbps,
-        Fallback::UploadSpeed,
-        fallbacks,
-    )
-    .filter(|mbps| *mbps > 0.0)
-    .map(|nar_mbps| secs_per_mb(nar_mbps * stored_per_nar_byte));
-    let alone_secs_per_mb = alone_secs_per_mb
-        .or(link_secs_per_mb)
-        .unwrap_or_else(|| secs_per_mb(weights::STORAGE_WRITE_FALLBACK_MBPS));
     let shared_secs_per_mb = known(
         instance.storage_write_mbps.filter(|mbps| *mbps > 0.0),
         Fallback::StorageWriteSpeed,
         fallbacks,
     )
-    .map_or(alone_secs_per_mb, secs_per_mb);
+    .map(secs_per_mb);
+    let alone_secs_per_mb = match alone_secs_per_mb {
+        Some(alone) => alone,
+        None => speed(
+            worker.and_then(|m| m.upload_speed_mbps),
+            instance.upload_speed_mean_mbps,
+            Fallback::UploadSpeed,
+            fallbacks,
+        )
+        .filter(|mbps| *mbps > 0.0)
+        .map(|nar_mbps| secs_per_mb(nar_mbps * stored_per_nar_byte))
+        .or(shared_secs_per_mb)
+        .unwrap_or_else(|| secs_per_mb(weights::STORAGE_WRITE_FALLBACK_MBPS)),
+    };
     let stored_mb = output_nar_bytes * stored_per_nar_byte / BYTES_PER_MB;
     let size_secs = fixed_secs.unwrap_or(0.0)
         + stored_mb
             * alone_secs_per_mb
-                .max(uploads_sharing_storage * shared_secs_per_mb)
-                .max(link_secs_per_mb.unwrap_or(0.0));
+                .max(uploads_sharing_storage * shared_secs_per_mb.unwrap_or(alone_secs_per_mb));
     if estimate.output_nar_bytes_known {
         return size_secs;
     }
@@ -712,8 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn an_upload_alone_takes_the_fixed_part_and_its_stored_megabytes_unless_the_worker_link_is_slower()
-     {
+    fn a_learned_alone_upload_cost_is_the_same_for_every_worker_link_speed() {
         let job = build_job(BuildEstimate {
             output_nar_bytes: Some(GIGABYTE_BYTES),
             output_nar_bytes_known: true,
@@ -736,8 +736,55 @@ mod tests {
         let fast = upload(100_000.0);
         let slow = upload(80.0);
         assert!((fast.upload_secs - 5.2).abs() < 1e-9, "{fast:?}");
-        assert!((slow.upload_secs - 100.2).abs() < 1e-9, "{slow:?}");
+        assert_eq!(slow.upload_secs, fast.upload_secs);
         assert!(fast.fallbacks.is_empty(), "{fast:?}");
+    }
+
+    #[test]
+    fn an_unlearned_alone_cost_takes_the_worker_link_then_the_shared_rate_then_the_constant() {
+        let job = build_job(BuildEstimate {
+            output_nar_bytes: Some(GIGABYTE_BYTES),
+            output_nar_bytes_known: true,
+            ..built(100_000)
+        });
+        let fixed_only = UploadCost {
+            fixed_secs: Some(0.2),
+            secs_per_mb: None,
+        };
+        let inst = |storage_write_mbps| InstanceContext {
+            storage_write_mbps,
+            compression_ratio: Some(0.5),
+            upload_cost: fixed_only,
+            ..Default::default()
+        };
+        let linked = worker(WorkerMetricsView {
+            upload_speed_mbps: Some(80.0),
+            ..Default::default()
+        });
+
+        let by_link = estimate(&ctx(&job, 0, true), &linked, &inst(Some(1_000_000.0)));
+        let by_shared_rate = estimate(
+            &ctx(&job, 0, true),
+            &WorkerContext::default(),
+            &inst(Some(2_000.0)),
+        );
+        let by_constant = estimate(&ctx(&job, 0, true), &WorkerContext::default(), &inst(None));
+        assert!((by_link.upload_secs - 100.2).abs() < 1e-9, "{by_link:?}");
+        assert_eq!(by_link.fallbacks, vec![Fallback::UploadCost]);
+        assert!(
+            (by_shared_rate.upload_secs - 2.2).abs() < 1e-9,
+            "{by_shared_rate:?}"
+        );
+        assert_eq!(
+            by_shared_rate.fallbacks,
+            vec![Fallback::UploadSpeed, Fallback::UploadCost]
+        );
+        let constant_secs = 500.0 * secs_per_mb(weights::STORAGE_WRITE_FALLBACK_MBPS) + 0.2;
+        assert!(
+            (by_constant.upload_secs - constant_secs).abs() < 1e-9,
+            "{by_constant:?}"
+        );
+        assert!(by_constant.fallbacks.contains(&Fallback::StorageWriteSpeed));
     }
 
     #[test]
@@ -791,7 +838,6 @@ mod tests {
                 output_nar_bytes_known,
                 own_upload_time: Some(OwnUploadTime {
                     mean_log_ms: 30_000f64.ln(),
-                    weight: 5.0,
                 }),
                 ..built(100_000)
             })
@@ -952,7 +998,6 @@ mod tests {
             output_nar_bytes: Some(1),
             own_upload_time: Some(OwnUploadTime {
                 mean_log_ms: 500f64.ln(),
-                weight: 3.0,
             }),
             ..built(30_000)
         });

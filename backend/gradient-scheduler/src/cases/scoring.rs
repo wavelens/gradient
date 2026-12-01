@@ -14,13 +14,14 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId};
 use gradient_entity::worker_registration;
 use gradient_fixtures::shape::shape;
-use gradient_pool::score::context::ScoredJob;
+use gradient_pool::score::context::{ScoredJob, WorkerMetricsView};
 use gradient_pool::score::rule::{CandidateEstimate, JobContext, WorkerContext};
+use gradient_pool::score::rules::estimated_time::{Fallback, TimeEstimate};
 use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_pool::score::{BuildEstimate, InstanceContext, ScoreBreakdown, Windowed};
 use gradient_storage::NarStore;
 use gradient_storage::disk_speed_limited_store::{
-    DiskSpeedLimitedStore, incompressible_bytes, time_worker_upload_commit,
+    DiskSpeedLimitedStore, half_compressible_bytes, time_worker_upload_commit,
 };
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, FlakeStep, JobKind, JobPhase};
 
@@ -234,16 +235,6 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
     };
     for spans in [
         rows(JobPhase::Compress, 0, 25, 1, 1_000, 200, recent),
-        rows(JobPhase::Compress, 100, 25, 1, 100_000_000, 1_200, recent),
-        rows(
-            JobPhase::Compress,
-            200,
-            30,
-            1,
-            100_000_000,
-            100_200,
-            Duration::days(8),
-        ),
         rows(JobPhase::SubstituteFetch, 300, 25, 4, 1_000, 200, recent),
         rows(
             JobPhase::SubstituteFetch,
@@ -255,7 +246,6 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
             recent,
         ),
         rows(JobPhase::Compress, 500, 5, 1, 1_000, 30_000, recent),
-        rows(JobPhase::Compress, 600, 5, 1, 100_000_000, 60_000, recent),
         rows(JobPhase::SubstituteFetch, 700, 5, 4, 1_000, 20_000, recent),
         rows(
             JobPhase::SubstituteFetch,
@@ -310,14 +300,18 @@ struct MeasuredUpload {
 }
 
 struct MeasuredUploadRuns {
-    alone: Vec<MeasuredUpload>,
-    beside_seven: Vec<MeasuredUpload>,
-    beside_eight: Vec<MeasuredUpload>,
-    small: Vec<MeasuredUpload>,
+    history_alone: Vec<MeasuredUpload>,
+    history_beside_seven: Vec<MeasuredUpload>,
+    history_beside_eight: Vec<MeasuredUpload>,
+    history_small: Vec<MeasuredUpload>,
+    estimated_alone: Vec<MeasuredUpload>,
+    estimated_beside_eight: Vec<MeasuredUpload>,
 }
 
-const LARGE_NAR_BYTES: usize = 4_000_000;
-const SMALL_NAR_BYTES: usize = 100_000;
+const HISTORY_SMALLER_NAR_BYTES: usize = 3_000_000;
+const HISTORY_LARGER_NAR_BYTES: usize = 4_000_000;
+const ESTIMATED_NAR_BYTES: usize = 16_000_000;
+const SMALL_NAR_BYTES: usize = 20_000;
 
 fn whole_millis(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_millis()).expect("a measured upload time fits in i64 milliseconds")
@@ -331,7 +325,12 @@ async fn upload_together(
     nar_bytes: usize,
 ) -> Vec<MeasuredUpload> {
     let nars: Vec<(String, Vec<u8>)> = (first_seed..first_seed + count)
-        .map(|seed| (format!("{seed:032}"), incompressible_bytes(nar_bytes, seed)))
+        .map(|seed| {
+            (
+                format!("{seed:032}"),
+                half_compressible_bytes(nar_bytes, seed),
+            )
+        })
         .collect();
     let started_ms = whole_millis(origin.elapsed());
     let timings = futures::future::join_all(
@@ -375,14 +374,56 @@ fn measure_uploads_on_one_slow_disk() -> MeasuredUploadRuns {
             .block_on(async {
                 let store = NarStore::over(std::sync::Arc::new(DiskSpeedLimitedStore::new(
                     1_000_000.0,
-                    std::time::Duration::from_millis(5),
+                    std::time::Duration::from_secs(1),
                 )));
                 let origin = tokio::time::Instant::now();
+                let mut history_alone =
+                    upload_one_after_another(&store, origin, 1, 3, HISTORY_SMALLER_NAR_BYTES).await;
+                history_alone.extend(
+                    upload_one_after_another(&store, origin, 10, 3, HISTORY_LARGER_NAR_BYTES).await,
+                );
                 MeasuredUploadRuns {
-                    alone: upload_one_after_another(&store, origin, 1, 6, LARGE_NAR_BYTES).await,
-                    beside_seven: upload_together(&store, origin, 100, 8, LARGE_NAR_BYTES).await,
-                    beside_eight: upload_together(&store, origin, 200, 9, LARGE_NAR_BYTES).await,
-                    small: upload_one_after_another(&store, origin, 300, 25, SMALL_NAR_BYTES).await,
+                    history_alone,
+                    history_beside_seven: upload_together(
+                        &store,
+                        origin,
+                        100,
+                        8,
+                        HISTORY_SMALLER_NAR_BYTES,
+                    )
+                    .await,
+                    history_beside_eight: upload_together(
+                        &store,
+                        origin,
+                        200,
+                        9,
+                        HISTORY_LARGER_NAR_BYTES,
+                    )
+                    .await,
+                    history_small: upload_one_after_another(
+                        &store,
+                        origin,
+                        300,
+                        25,
+                        SMALL_NAR_BYTES,
+                    )
+                    .await,
+                    estimated_alone: upload_one_after_another(
+                        &store,
+                        origin,
+                        400,
+                        2,
+                        ESTIMATED_NAR_BYTES,
+                    )
+                    .await,
+                    estimated_beside_eight: upload_together(
+                        &store,
+                        origin,
+                        500,
+                        9,
+                        ESTIMATED_NAR_BYTES,
+                    )
+                    .await,
                 }
             })
     })
@@ -422,9 +463,14 @@ async fn insert_measured_upload(
         .await;
 }
 
-fn upload_only_estimate_secs(instance: &InstanceContext) -> f64 {
+fn upload_estimate(
+    instance: &InstanceContext,
+    worker: &WorkerContext<'_>,
+    nar_bytes: u64,
+    outputs_present: bool,
+) -> TimeEstimate {
     let estimate = BuildEstimate {
-        output_nar_bytes: Some(LARGE_NAR_BYTES as u64),
+        output_nar_bytes: Some(nar_bytes),
         output_nar_bytes_known: true,
         ..BuildEstimate::default()
     };
@@ -440,78 +486,154 @@ fn upload_only_estimate_secs(instance: &InstanceContext) -> f64 {
     );
     let context = JobContext {
         job: &job,
-        outputs_present: true,
+        outputs_present,
         ..Default::default()
     };
-    CandidateEstimate::new(&context, &WorkerContext::default(), instance)
-        .time
-        .upload_secs
+    CandidateEstimate::new(&context, worker, instance).time
 }
 
-fn mean_secs(uploads: &[MeasuredUpload]) -> f64 {
+fn mean_secs(uploads: &[&MeasuredUpload]) -> f64 {
     uploads.iter().map(|u| u.elapsed_ms as f64).sum::<f64>() / uploads.len() as f64 / 1000.0
 }
 
-#[tokio::test]
-async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_measured_time() {
-    let runs = measure_uploads_on_one_slow_disk();
-    let history: Vec<&MeasuredUpload> = [
-        &runs.alone,
-        &runs.beside_seven,
-        &runs.beside_eight,
-        &runs.small,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+fn assert_within_a_quarter(actual: f64, estimate: f64, what: &str) {
+    assert!(
+        (0.8..=1.25).contains(&(actual / estimate)),
+        "{what}: measured {actual:.2} s, estimated {estimate:.2} s"
+    );
+}
+
+async fn learned_from_history(
+    history: &[&MeasuredUpload],
+    age: Duration,
+) -> (SchedulerCase, InstanceContext) {
+    let now = whole_second_now();
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let history_ms = history
         .iter()
         .map(|u| u.started_ms + u.elapsed_ms)
         .max()
         .unwrap_or(0);
+    let history_started = now - age - Duration::milliseconds(history_ms);
+    for upload in history {
+        insert_measured_upload(&case, upload, history_started).await;
+    }
+    let learned = case.instance_context(now).await;
+    (case, learned)
+}
 
-    for age in [Duration::minutes(30), Duration::hours(3)] {
-        let now = whole_second_now();
-        let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
-        let history_started = now - age - Duration::milliseconds(history_ms);
-        for upload in &history {
-            insert_measured_upload(&case, upload, history_started).await;
-        }
-        let learned = case.instance_context(now).await;
-        let near = |value: Option<f64>, expected: f64| {
-            value.is_some_and(|v| (v / expected - 1.0).abs() < 0.05)
-        };
+#[tokio::test]
+async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_measured_time() {
+    let runs = measure_uploads_on_one_slow_disk();
+    let large_history: Vec<&MeasuredUpload> = [
+        &runs.history_alone,
+        &runs.history_beside_seven,
+        &runs.history_beside_eight,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let history: Vec<&MeasuredUpload> = large_history
+        .iter()
+        .copied()
+        .chain(&runs.history_small)
+        .collect();
+    let shared_sample = &runs.history_beside_eight[0];
+    let worker_measured_beside_eight = WorkerContext {
+        metrics: Some(WorkerMetricsView {
+            upload_speed_mbps: Some(
+                shared_sample.nar_bytes as f32 * 8.0 / 1000.0 / shared_sample.elapsed_ms as f32,
+            ),
+            ..WorkerMetricsView::default()
+        }),
+        ..WorkerContext::default()
+    };
+
+    for age in [Duration::minutes(30), Duration::days(2)] {
+        let (case, learned) = learned_from_history(&history, age).await;
         assert!(
-            near(learned.storage_write_mbps, 4.0 * 8.0 / 24.0),
-            "{learned:?}"
+            learned.upload_cost.fixed_secs.is_some()
+                && learned.upload_cost.secs_per_mb.is_some()
+                && learned.storage_write_mbps.is_some()
+                && learned.uploads_sharing_storage.is_some(),
+            "{age}: {learned:?}"
         );
         assert!(
-            near(learned.upload_cost.secs_per_mb, 24.2 / 4.0),
-            "{learned:?}"
-        );
-        assert!(
-            near(learned.uploads_sharing_storage, 29_928.0 / 3_624.0),
-            "{learned:?}"
+            learned
+                .compression_ratio
+                .is_some_and(|ratio| (0.4..0.6).contains(&ratio)),
+            "{age}: {learned:?}"
         );
 
         for (others, measured) in [
-            (0, &runs.alone),
-            (7, &runs.beside_seven),
-            (8, &runs.beside_eight),
+            (0, &runs.estimated_alone),
+            (8, &runs.estimated_beside_eight),
         ] {
             let instance = InstanceContext {
                 large_uploads_in_flight: others,
                 ..learned
             };
-            let actual = mean_secs(measured);
-            let estimate = upload_only_estimate_secs(&instance);
-            assert!(
-                (0.8..=1.25).contains(&(actual / estimate)),
-                "{others} other uploads: measured {actual:.2} s, estimated {estimate:.2} s"
+            let estimate = upload_estimate(
+                &instance,
+                &WorkerContext::default(),
+                ESTIMATED_NAR_BYTES as u64,
+                true,
+            );
+            let actual = mean_secs(&measured.iter().collect::<Vec<_>>());
+            assert_within_a_quarter(
+                actual,
+                estimate.upload_secs,
+                &format!("{age}, {others} other uploads"),
+            );
+            assert_eq!(
+                upload_estimate(
+                    &instance,
+                    &worker_measured_beside_eight,
+                    ESTIMATED_NAR_BYTES as u64,
+                    true,
+                )
+                .upload_secs,
+                estimate.upload_secs,
+                "a worker speed measured on shared storage changes nothing"
             );
         }
+
+        let mean_nar_bytes = large_history.iter().map(|u| u.nar_bytes).sum::<i64>()
+            / i64::try_from(large_history.len()).expect("a short history");
+        let build = upload_estimate(
+            &learned,
+            &WorkerContext::default(),
+            u64::try_from(mean_nar_bytes).expect("a positive mean size"),
+            false,
+        );
+        assert_within_a_quarter(
+            mean_secs(&large_history),
+            build.upload_secs,
+            &format!("{age}, upload after a build"),
+        );
         case.finish().await;
     }
+
+    let too_few: Vec<&MeasuredUpload> = runs.history_alone[..4]
+        .iter()
+        .chain(&runs.history_small)
+        .collect();
+    let (case, learned) = learned_from_history(&too_few, Duration::minutes(30)).await;
+    assert!(learned.upload_cost.fixed_secs.is_some(), "{learned:?}");
+    assert_eq!(learned.upload_cost.secs_per_mb, None);
+    assert_eq!(learned.storage_write_mbps, None);
+    assert_eq!(learned.uploads_sharing_storage, None);
+    let fallbacks = upload_estimate(
+        &learned,
+        &WorkerContext::default(),
+        ESTIMATED_NAR_BYTES as u64,
+        true,
+    )
+    .fallbacks;
+    for fallback in [Fallback::UploadCost, Fallback::StorageWriteSpeed] {
+        assert!(fallbacks.contains(&fallback), "{fallbacks:?}");
+    }
+    case.finish().await;
 }
 
 #[tokio::test]

@@ -564,7 +564,7 @@ impl NarStore {
         Ok(ServerWrittenTemporaryNarKey(upload))
     }
 
-    pub async fn move_client_upload_to_server_temporary_key(
+    async fn move_client_upload_to_server_temporary_key(
         &self,
         hash: &str,
         client_temporary_nar_storage_key: &str,
@@ -646,6 +646,59 @@ impl NarStore {
         .context("Move the verified upload to the final storage key")?;
         self.hot.invalidate(&key);
         Ok(())
+    }
+
+    pub async fn commit_client_upload_to_final_storage_key(
+        &self,
+        hash: &str,
+        client_temporary_nar_storage_key: &str,
+        claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
+        before_final_move: impl Future<Output = ()>,
+    ) -> std::result::Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
+        let temporary = match self
+            .move_client_upload_to_server_temporary_key(
+                hash,
+                client_temporary_nar_storage_key,
+                claimed.file_size,
+            )
+            .await
+        {
+            Ok(temporary) => temporary,
+            Err(e) => {
+                if let Err(e) = self
+                    .delete_temporary_nar_upload(client_temporary_nar_storage_key)
+                    .await
+                {
+                    tracing::warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
+                }
+                return Err(e);
+            }
+        };
+        let checked = match self
+            .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(&temporary, claimed)
+            .await
+        {
+            Ok(verified) => {
+                let key = verified
+                    .object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
+                self.exists(&key)
+                    .await
+                    .map(|stored| (verified, stored))
+                    .map_err(VerifyError::Store)
+            }
+            Err(e) => Err(e),
+        };
+        if let Ok((verified, false)) = &checked {
+            before_final_move.await;
+            self.move_verified_upload_to_final_storage_key(hash, &temporary, verified)
+                .await?;
+            return checked.map(|(verified, _)| verified);
+        }
+
+        if let Err(e) = self.delete_temporary_nar_upload(temporary.as_str()).await {
+            tracing::warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
+        }
+        checked.map(|(verified, _)| verified)
     }
 
     pub async fn delete_temporary_nar_upload(&self, temporary_nar_storage_key: &str) -> Result<()> {

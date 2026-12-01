@@ -486,55 +486,16 @@ async fn commit_worker_upload_to_store_path(
     meta: &NarUploadMetadata,
     after_verification_future: impl Future<Output = ()>,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, UploadOutcome> {
-    let nar_storage = &db.storage.nar_storage;
-    let temporary = match nar_storage
-        .move_client_upload_to_server_temporary_key(hash, temporary_nar_storage_key, meta.file_size)
-        .await
-    {
-        Ok(temporary) => temporary,
-        Err(e) => {
-            if let Err(e) = nar_storage
-                .delete_temporary_nar_upload(temporary_nar_storage_key)
-                .await
-            {
-                warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
-            }
-            return Err(upload_outcome_for_nar_verification_error(e));
-        }
-    };
-    let checked = match nar_storage
-        .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
-            &temporary,
+    db.storage
+        .nar_storage
+        .commit_client_upload_to_final_storage_key(
+            hash,
+            temporary_nar_storage_key,
             &borrow_client_claimed_nar_upload_fields(store_path, meta),
+            after_verification_future,
         )
         .await
-    {
-        Ok(verified) => {
-            let key =
-                verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
-            match nar_storage.exists(&key).await {
-                Ok(stored) => Ok((verified, stored)),
-                Err(e) => Err(retry(e)),
-            }
-        }
-        Err(e) => Err(upload_outcome_for_nar_verification_error(e)),
-    };
-    if let Ok((verified, false)) = &checked {
-        after_verification_future.await;
-        nar_storage
-            .move_verified_upload_to_final_storage_key(hash, &temporary, verified)
-            .await
-            .map_err(retry)?;
-        return checked.map(|(verified, _)| verified);
-    }
-
-    if let Err(e) = nar_storage
-        .delete_temporary_nar_upload(temporary.as_str())
-        .await
-    {
-        warn!(%hash, error = %e, "Failed to delete temporary NAR upload");
-    }
-    checked.map(|(verified, _)| verified)
+        .map_err(upload_outcome_for_nar_verification_error)
 }
 
 async fn complete_and_verify_multipart_nar_upload_if_no_other_content_for_path(

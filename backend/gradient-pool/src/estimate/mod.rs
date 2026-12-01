@@ -65,7 +65,6 @@ pub struct BuildEstimate {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct OwnUploadTime {
     pub mean_log_ms: f64,
-    pub weight: f64,
 }
 
 impl OwnUploadTime {
