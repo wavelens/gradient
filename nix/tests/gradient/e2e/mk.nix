@@ -2844,6 +2844,12 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "FROM \"user\" ORDER BY created_at LIMIT 1;"
     )
     sql(
+        "INSERT INTO yearly_build_resource_record (id, year, kind, value, derivation_name, recorded_at) "
+        "SELECT gen_random_uuid(), 2026, kind, 1, 'gate', now() AT TIME ZONE 'UTC' "
+        "FROM unnest(ARRAY[0, 1, 2]::smallint[]) kind "
+        "ON CONFLICT (year, kind) DO NOTHING;"
+    )
+    sql(
         "INSERT INTO system_requirement (id, name, kind) "
         "SELECT gen_random_uuid(), name, 'feature' FROM unnest(ARRAY['kvm', 'big-parallel']) name "
         "ON CONFLICT (name, kind) DO NOTHING;"

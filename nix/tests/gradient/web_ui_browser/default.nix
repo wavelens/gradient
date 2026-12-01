@@ -18,6 +18,8 @@ in {
       machine = {
         imports = [ ../api/shared-test-machine.nix ];
 
+        services.gradient.yearlyRecapEnabled = false;
+
         virtualisation = {
           memorySize = 4096;
           cores = 4;
