@@ -18,7 +18,7 @@ use gradient_pool::score::context::{ScoredJob, WorkerMetricsView};
 use gradient_pool::score::rule::{CandidateEstimate, JobContext, WorkerContext};
 use gradient_pool::score::rules::estimated_time::{Fallback, TimeEstimate};
 use gradient_pool::score::weights::REFERENCE_CORES;
-use gradient_pool::score::{BuildEstimate, InstanceContext, ScoreBreakdown, Windowed};
+use gradient_pool::score::{BuildEstimate, InstanceContext, ScoreBreakdown, UploadCost, Windowed};
 use gradient_storage::NarStore;
 use gradient_storage::disk_speed_limited_store::{
     DiskSpeedLimitedStore, half_compressible_bytes, time_worker_upload_commit,
@@ -234,7 +234,7 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
         age,
     };
     for spans in [
-        rows(JobPhase::Compress, 0, 25, 1, 1_000, 200, recent),
+        rows(JobPhase::NarPush, 0, 25, 1, 1_000, 200, recent),
         rows(JobPhase::SubstituteFetch, 300, 25, 4, 1_000, 200, recent),
         rows(
             JobPhase::SubstituteFetch,
@@ -245,7 +245,7 @@ async fn m17_transfer_costs_take_the_median_fixed_part_and_slope_of_recent_spans
             500,
             recent,
         ),
-        rows(JobPhase::Compress, 500, 5, 1, 1_000, 30_000, recent),
+        rows(JobPhase::NarPush, 500, 5, 1, 1_000, 30_000, recent),
         rows(JobPhase::SubstituteFetch, 700, 5, 4, 1_000, 20_000, recent),
         rows(
             JobPhase::SubstituteFetch,
@@ -312,6 +312,7 @@ const HISTORY_SMALLER_NAR_BYTES: usize = 3_000_000;
 const HISTORY_LARGER_NAR_BYTES: usize = 4_000_000;
 const ESTIMATED_NAR_BYTES: usize = 16_000_000;
 const SMALL_NAR_BYTES: usize = 20_000;
+const COMPRESS_BEFORE_PUSH_MS: i64 = 3_000;
 
 fn whole_millis(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_millis()).expect("a measured upload time fits in i64 milliseconds")
@@ -445,7 +446,7 @@ async fn insert_measured_upload(
              outcome, worker_elapsed_ms) \
              VALUES ('{job}', 1, gen_random_uuid(), gen_random_uuid(), '{W1}', '{finished}', \
              '{finished}', '{{}}', '{{}}', '{{}}', '{finished}', '{finished}', 0, {elapsed})",
-            elapsed = upload.elapsed_ms,
+            elapsed = COMPRESS_BEFORE_PUSH_MS + upload.elapsed_ms,
         ))
         .await;
     case.db
@@ -453,10 +454,10 @@ async fn insert_measured_upload(
             "INSERT INTO dispatched_job_phase \
              (id, dispatched_job, seq, parent_seq, phase, start_ms, end_ms, paths, bytes, created_at) \
              VALUES (gen_random_uuid(), '{job}', 0, NULL, {compress}, 0, {elapsed}, 1, {nar}, '{finished}'), \
-             (gen_random_uuid(), '{job}', 1, 0, {push}, 0, {elapsed}, 1, {stored}, '{finished}')",
+             (gen_random_uuid(), '{job}', 1, 0, {push}, {COMPRESS_BEFORE_PUSH_MS}, {elapsed}, 1, {stored}, '{finished}')",
             compress = JobPhase::Compress.as_i16(),
             push = JobPhase::NarPush.as_i16(),
-            elapsed = upload.elapsed_ms,
+            elapsed = COMPRESS_BEFORE_PUSH_MS + upload.elapsed_ms,
             nar = upload.nar_bytes,
             stored = upload.stored_bytes,
         ))
@@ -549,8 +550,19 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
         ..WorkerContext::default()
     };
 
+    let mut small_push_ms: Vec<i64> = runs.history_small.iter().map(|u| u.elapsed_ms).collect();
+    small_push_ms.sort_unstable();
+    let median_small_push_secs = small_push_ms[small_push_ms.len() / 2] as f64 / 1000.0;
+
     for age in [Duration::minutes(30), Duration::days(2)] {
         let (case, learned) = learned_from_history(&history, age).await;
+        assert!(
+            learned
+                .upload_cost
+                .fixed_secs
+                .is_some_and(|secs| (secs - median_small_push_secs).abs() < 1e-9),
+            "{age}: the fixed part is the median small NarPush span: {learned:?}"
+        );
         assert!(
             learned.upload_cost.fixed_secs.is_some()
                 && learned.upload_cost.secs_per_mb.is_some()
@@ -597,6 +609,25 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
                 "a worker speed measured on shared storage changes nothing"
             );
         }
+
+        let alone_cost_unlearned = InstanceContext {
+            upload_cost: UploadCost {
+                secs_per_mb: None,
+                ..learned.upload_cost
+            },
+            ..learned
+        };
+        assert_within_a_quarter(
+            mean_secs(&runs.estimated_alone.iter().collect::<Vec<_>>()),
+            upload_estimate(
+                &alone_cost_unlearned,
+                &worker_measured_beside_eight,
+                ESTIMATED_NAR_BYTES as u64,
+                true,
+            )
+            .upload_secs,
+            &format!("{age}, alone cost unlearned, worker speed measured beside eight"),
+        );
 
         let mean_nar_bytes = large_history.iter().map(|u| u.nar_bytes).sum::<i64>()
             / i64::try_from(large_history.len()).expect("a short history");

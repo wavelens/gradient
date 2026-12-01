@@ -1433,8 +1433,11 @@ impl Actor for CoreActor {
                             info!(%worker, %job_id, "claim lost; dropped from the tracker");
                         }
                         UnclaimedReason::ClaimFailed => {
-                            core.tracker.release_to_pending(&job_id);
-                            info!(%worker, %job_id, "claim failed; job back in pending until the next re-offer");
+                            if core.tracker.release_to_pending(&job_id) {
+                                info!(%worker, %job_id, "claim failed; job back in pending until the next re-offer");
+                            } else {
+                                info!(%worker, %job_id, "claim failed; exec or cluster job dropped from the tracker");
+                            }
                         }
                     }
                 }
