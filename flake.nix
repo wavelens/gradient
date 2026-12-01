@@ -14,6 +14,20 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, crane, ... }@inputs: let
+    mkGradient = pkgs: gradientNix: pkgs.callPackage ./nix/packages/gradient.nix {
+      craneLib = crane.mkLib pkgs;
+      gradient-nix = gradientNix;
+    };
+    mkGradientLogo = pkgs: pkgs.callPackage ./nix/packages/gradient-logo.nix { };
+    mkGradientFrontend = pkgs: pkgs.callPackage ./nix/packages/gradient-frontend.nix {
+      gradient-logo = mkGradientLogo pkgs;
+    };
+    mkGradientCli = pkgs: craneLib: gradientNix: cargoFeatures:
+      pkgs.callPackage ./nix/packages/gradient-cli.nix {
+        inherit craneLib cargoFeatures;
+        gradient-nix = gradientNix;
+      };
+
     pkgsFor = system: import nixpkgs {
       inherit system;
       overlays = map (v: self.overlays.${v}) (builtins.attrNames self.overlays);
@@ -82,22 +96,15 @@
     packages = rec {
       inherit (pkgs) gradient-nix;
       inherit gradient-report gradient-evalbench-inspector;
-      gradient = pkgs.callPackage ./nix/packages/gradient.nix { inherit craneLib; };
-      gradient-logo = pkgs.callPackage ./nix/packages/gradient-logo.nix { };
-      gradient-frontend = pkgs.callPackage ./nix/packages/gradient-frontend.nix { inherit gradient-logo; };
-      gradient-cli = pkgs.callPackage ./nix/packages/gradient-cli.nix {
-        inherit craneLib;
-        cargoFeatures = [ "nix" ];
-      };
+      gradient = mkGradient pkgs pkgs.gradient-nix;
+      gradient-logo = mkGradientLogo pkgs;
+      gradient-frontend = mkGradientFrontend pkgs;
+      gradient-cli = mkGradientCli pkgs craneLib pkgs.gradient-nix [ "nix" ];
 
-      gradient-cli-static = pkgs.pkgsStatic.callPackage ./nix/packages/gradient-cli.nix {
-        craneLib = crane.mkLib pkgs.pkgsStatic;
-      };
+      gradient-cli-static = mkGradientCli pkgs.pkgsStatic (crane.mkLib pkgs.pkgsStatic)
+        pkgs.pkgsStatic.gradient-nix [ ];
 
-      gradient-cli-full = pkgs.callPackage ./nix/packages/gradient-cli.nix {
-        inherit craneLib;
-        cargoFeatures = [ "nix" "eval" ];
-      };
+      gradient-cli-full = mkGradientCli pkgs craneLib pkgs.gradient-nix [ "nix" "eval" ];
 
       gradient-evalbench = import ./nix/tests/bench/evalbench { inherit self pkgs; };
       gradient-evalbench-multinode = import ./nix/tests/bench/evalbench-multinode { inherit self pkgs; };
@@ -185,17 +192,23 @@
     };
 
     overlays = {
-      gradient = final: prev: { inherit (self.packages.${final.stdenv.hostPlatform.system}) gradient; };
-      gradient-frontend = final: prev: { inherit (self.packages.${final.stdenv.hostPlatform.system}) gradient-frontend; };
-      gradient-cli = final: prev: { inherit (self.packages.${final.stdenv.hostPlatform.system}) gradient-cli gradient-cli-full; };
-      default = final: prev: {
-        inherit (self.packages.${final.stdenv.hostPlatform.system})
-          gradient
-          gradient-frontend
-          gradient-cli
-          gradient-cli-full
-          gradient-nix;
+      gradient = final: prev: {
+        gradient = mkGradient final (self.overlays.nix final prev).gradient-nix;
       };
+      gradient-frontend = final: prev: {
+        gradient-frontend = mkGradientFrontend final;
+      };
+      gradient-cli = final: prev: let
+        gradient-nix = (self.overlays.nix final prev).gradient-nix;
+      in {
+        gradient-cli = mkGradientCli final (crane.mkLib final) gradient-nix [ "nix" ];
+        gradient-cli-full = mkGradientCli final (crane.mkLib final) gradient-nix [ "nix" "eval" ];
+      };
+      default = final: prev:
+        (self.overlays.nix final prev)
+        // (self.overlays.gradient final prev)
+        // (self.overlays.gradient-frontend final prev)
+        // (self.overlays.gradient-cli final prev);
 
       nix = final: prev: {
         gradient-nix = ((prev.nixVersions.nixComponents_2_36.appendPatches (
