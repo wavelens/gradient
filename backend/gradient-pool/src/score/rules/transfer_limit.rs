@@ -37,7 +37,7 @@ pub fn secs_until_upload(time: &TimeEstimate) -> f64 {
     time.download_secs + time.path_secs + time.build_secs
 }
 
-pub const LONGEST_STORAGE_HOLD_IN_LIMITS: u64 = 10;
+pub const WAITED_LIMITS_UNTIL_OWN_TRANSFER_IS_IGNORED: u64 = 10;
 
 fn waits_for_storage_backlog(
     job: &JobContext<'_>,
@@ -45,11 +45,7 @@ fn waits_for_storage_backlog(
     secs_until_upload: f64,
 ) -> bool {
     let limit = instance.storage_backlog_limit_secs;
-    let waited_secs = u64::try_from((job.now - job.ready_at).num_seconds()).unwrap_or(0);
-    if limit == 0
-        || job.job.build().is_none()
-        || waited_secs >= limit.saturating_mul(LONGEST_STORAGE_HOLD_IN_LIMITS)
-    {
+    if limit == 0 || job.job.build().is_none() {
         return false;
     }
     let download_bytes = if job.outputs_present || job.substitute_outputs.is_some() {
@@ -61,13 +57,20 @@ fn waits_for_storage_backlog(
     if download_bytes <= SMALL_TRANSFER_BYTES && !is_large_transfer(output_bytes) {
         return false;
     }
+    let waited_secs = u64::try_from((job.now - job.ready_at).num_seconds()).unwrap_or(0);
+    let (own_download_bytes, own_upload_bytes) =
+        if waited_secs >= limit.saturating_mul(WAITED_LIMITS_UNTIL_OWN_TRANSFER_IS_IGNORED) {
+            (0, 0)
+        } else {
+            (download_bytes, output_bytes.unwrap_or(0))
+        };
     let limit_secs = limit as f64;
     let backlog = &instance.storage_backlog;
     let downloads_overflow = backlog.download_secs > 0.0
-        && backlog.download_secs + instance.download_storage_secs(download_bytes) > limit_secs;
+        && backlog.download_secs + instance.download_storage_secs(own_download_bytes) > limit_secs;
     let due_upload_bytes = backlog.upload_bytes_starting_near(secs_until_upload, limit_secs);
     let uploads_overflow = instance.upload_storage_secs(due_upload_bytes) > 0.0
-        && instance.upload_storage_secs(due_upload_bytes.saturating_add(output_bytes.unwrap_or(0)))
+        && instance.upload_storage_secs(due_upload_bytes.saturating_add(own_upload_bytes))
             > limit_secs;
     downloads_overflow || uploads_overflow
 }
@@ -120,7 +123,7 @@ impl ScoreRule for TransferLimitRule {
     }
 
     fn description(&self) -> &'static str {
-        "Holds a build with a larger than average download, or an output over 1 MiB, below the assignment floor while the server's download or upload slots are full. Jobs with local inputs take the slot and the wait bonus releases such a held build. It vetoes a build with a transfer over 1 MiB while the downloads due now, or the uploads due around its own upload, plus its own transfer exceed the storage backlog limit. The veto ends once the build has waited ten times the limit."
+        "Holds a build with a larger than average download, or an output over 1 MiB, below the assignment floor while the server's download or upload slots are full. Jobs with local inputs take the slot and the wait bonus releases such a held build. It vetoes a build with a transfer over 1 MiB while the downloads due now, or the uploads due around its own upload, plus its own transfer exceed the storage backlog limit. Once the build has waited ten times the limit, its own transfer no longer counts and it starts as soon as the transfers due fit the limit."
     }
 }
 
@@ -347,20 +350,18 @@ mod tests {
     }
 
     #[test]
-    fn a_build_waiting_ten_limits_is_no_longer_held() {
+    fn a_build_waiting_ten_limits_starts_once_the_due_transfers_fit_the_limit() {
         let job = build(Some(50 * MB));
-        let full = backlog(500.0, &[(0.0, 500 * MB)]);
+        let (fits, full) = (backlog(100.0, &[]), backlog(500.0, &[]));
         let waited = |secs: u64| JobContext {
             ready_at: gradient_types::now()
                 - chrono::Duration::seconds(i64::try_from(secs).expect("small")),
             ..ctx(&job, 500 * MB)
         };
 
-        assert!(vetoed_after(&waited(1199), &full, 0.0));
-        assert!(!vetoed_after(
-            &waited(120 * LONGEST_STORAGE_HOLD_IN_LIMITS),
-            &full,
-            0.0
-        ));
+        let long = 120 * WAITED_LIMITS_UNTIL_OWN_TRANSFER_IS_IGNORED;
+        assert!(vetoed_after(&waited(long - 1), &fits, 0.0));
+        assert!(!vetoed_after(&waited(long), &fits, 0.0));
+        assert!(vetoed_after(&waited(long), &full, 0.0));
     }
 }

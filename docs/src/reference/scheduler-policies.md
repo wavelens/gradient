@@ -108,7 +108,8 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 - Builds with a transfer over 1 MiB get a veto while the backlog of one direction plus their own transfer would pass the limit. A veto can't be outweighed by the wait bonus.
 - The expected upload of a build is the assignment time plus the estimated download and build time. A long build is therefore judged against the uploads due at its own end.
 - Prioritized builds, build requests and builds of imported derivations get the same veto.
-- The veto can end after a wait of 10 times the limit, counted from the moment the build could start. The slot penalty can still apply after that.
+- A build's own transfer no longer counts after a wait of 10 times the limit, counted from the moment the build could start. The build can then start as soon as the transfers due fit the limit.
+- A transfer that never ends can hold builds with large transfers until its job ends.
 - An empty backlog can never hold a build. One large build can always start.
 - A direction without a learned rate can add no seconds and never hold a build. A fresh instance has no limit.
 - `0` switches the backlog hold off. The default is 120 seconds.

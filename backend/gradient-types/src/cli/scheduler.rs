@@ -51,8 +51,8 @@ pub struct SchedulerArgs {
     /// with a transfer over 1 MiB. Downloads count from now. Uploads count within this many seconds
     /// of the build's own expected upload. Times use the learned rate of the server's storage. A
     /// build without an output size estimate adds nothing to the due uploads. A running transfer
-    /// counts with its full size until it ends. A build that waited ten times this value is no
-    /// longer held. 0 turns the hold off.
+    /// counts with its full size until it ends. A build that waited ten times this value no
+    /// longer counts its own transfer and starts once the due work fits. 0 turns the hold off.
     #[arg(default_value = "120")]
     pub storage_backlog_secs: u64,
 }
