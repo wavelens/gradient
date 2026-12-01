@@ -317,6 +317,44 @@ mod tests {
         assert_eq!(cutoff(token_sweep), Value::from(now));
     }
     #[tokio::test]
+    async fn retention_prunes_old_build_history_rows_also_when_their_derivation_was_collected() {
+        use gradient_entity::derivation_metric;
+        use gradient_types::{DerivationId, DerivationMetricId};
+        use sea_orm::EntityTrait;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let now = gradient_types::now();
+        let cutoff = now - chrono::Duration::days(90);
+        let mut kept = Vec::new();
+        for created_at in [cutoff - chrono::Duration::days(1), now] {
+            let row = crate::rows::insert::<derivation_metric::Entity, _>(
+                &conn,
+                derivation_metric::Model {
+                    id: DerivationMetricId::now_v7(),
+                    derivation: DerivationId::now_v7(),
+                    architecture: "x86_64-linux".into(),
+                    worker_id: "worker".into(),
+                    created_at,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("a metric row of a collected derivation is written");
+            kept.push(row);
+        }
+
+        prune_all(&conn, HISTORIES, cutoff).await;
+
+        let remaining = derivation_metric::Entity::find()
+            .all(&conn)
+            .await
+            .expect("the metric rows are read");
+        assert_eq!(remaining, kept.split_off(1));
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn retention_prunes_old_or_orphaned_finished_cluster_jobs_and_only_superseded_open_worker_connections()
      {
         use gradient_entity::cluster_job::Model as ClusterJob;

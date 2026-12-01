@@ -822,6 +822,10 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 - Retries after an out-of-memory kill always finish. Kills qualify for a free retry on fewer cores when three conditions hold. Attempts require a known project. Builds use more than 1 core. Builds use fewer cores than every earlier kill of that derivation in the same project. All three conditions trigger the free retry. Other kills consume a build attempt.
 - Kills recorded for another project on a worker that this project does not trust do not lower the core count for this project. Kills of other projects never block the free retry.
 - The new nullable columns `worker_registration`, `team_worker`, `project` in table `derivation_metric` come from a migration. No action needed.
+- A migration copies the derivation traits, output hashes, output NAR size and dispatched job into each `derivation_metric` row. The table loses its foreign key to `derivation`.
+- Build history now outlives garbage collection of the derivation. Rows stay until `retentionDays` and the table grows faster.
+- The migration fills existing rows in one pass. Expect seconds to minutes for millions of rows (estimate). No action needed.
+- Instance totals on the dashboard now include builds of derivations deleted by garbage collection.
 
 ```text
 ran out of memory with 1 core

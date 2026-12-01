@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
-use gradient_db::metrics::projects_trusting_worker_credentials_with_metrics_since::WorkerCredentialKey;
+use gradient_db::metrics::projects_trusting_worker_credentials::WorkerCredentialKey;
 use gradient_pool::estimate::{GroupKey, Sample, fewer_cores, input_overlap};
 use gradient_pool::score::weights::{MIN_INPUT_OVERLAP, OWN_SAMPLE_WINDOW};
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
@@ -65,6 +65,7 @@ pub(crate) struct SampleStore {
     pub newest: Option<NaiveDateTime>,
     pub samples_changed_since_last_fit: bool,
     pub changes: Changes,
+    pub worker_credentials_of_samples: HashSet<WorkerCredentialKey>,
     pub trusted_projects_by_worker_credential: HashMap<WorkerCredentialKey, HashSet<ProjectId>>,
 }
 
@@ -75,6 +76,8 @@ impl SampleStore {
                 self.fill_values_known_after_upload(position, &row.sample);
                 continue;
             }
+            self.worker_credentials_of_samples
+                .extend(worker_credentials_of(&row));
             self.row_positions_by_id.insert(row.id, self.rows.len());
             self.changes.record(&row.sample);
             self.samples_changed_since_last_fit = true;
@@ -148,15 +151,7 @@ impl SampleStore {
         sample: &LoadedSample,
         project: ProjectId,
     ) -> bool {
-        let credentials = [
-            sample
-                .worker_registration_id
-                .map(WorkerCredentialKey::ProjectRegisteredWorker),
-            sample
-                .reporting_team_worker_id
-                .map(WorkerCredentialKey::TeamWorkerId),
-        ];
-        credentials.into_iter().flatten().any(|credential| {
+        worker_credentials_of(sample).any(|credential| {
             self.trusted_projects_by_worker_credential
                 .get(&credential)
                 .is_some_and(|projects| projects.contains(&project))
@@ -198,6 +193,19 @@ impl SampleStore {
         self.newest = newest;
         self.samples_changed_since_last_fit = true;
     }
+}
+
+fn worker_credentials_of(sample: &LoadedSample) -> impl Iterator<Item = WorkerCredentialKey> {
+    [
+        sample
+            .worker_registration_id
+            .map(WorkerCredentialKey::ProjectRegisteredWorker),
+        sample
+            .reporting_team_worker_id
+            .map(WorkerCredentialKey::TeamWorkerId),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -526,6 +534,82 @@ mod tests {
                 "Projects that registered the reporting worker trust the sample after the refresh."
             );
         }
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_build_history_loaded_after_garbage_collection_of_the_derivation_estimates_the_same_build_time()
+     {
+        use gradient_entity::{derivation, derivation_metric, project, user, worker_registration};
+        use gradient_fixtures::ids::{project_id, user_id};
+        use gradient_fixtures::rows;
+        use sea_orm::EntityTrait;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        gradient_db::rows::insert::<user::Entity, _>(&conn, rows::user())
+            .await
+            .expect("the owner is written");
+        gradient_db::rows::insert::<project::Entity, _>(&conn, rows::project())
+            .await
+            .expect("the project is written");
+        let registration = gradient_db::rows::insert::<worker_registration::Entity, _>(
+            &conn,
+            worker_registration::Model {
+                id: WorkerRegistrationId::now_v7(),
+                peer_id: project_id(),
+                worker_id: "main-worker".into(),
+                created_by: Some(user_id()),
+                ..rows::worker_registration(true, false)
+            },
+        )
+        .await
+        .expect("the registration is written");
+        let collected = DerivationId::now_v7();
+        gradient_db::rows::insert::<derivation::Entity, _>(
+            &conn,
+            rows::derivation_named(collected, "hello"),
+        )
+        .await
+        .expect("the derivation is written");
+        gradient_db::rows::insert::<derivation_metric::Entity, _>(
+            &conn,
+            derivation_metric::Model {
+                id: gradient_entity::ids::DerivationMetricId::now_v7(),
+                derivation: collected,
+                pname: Some("hello".into()),
+                architecture: "x86_64-linux".into(),
+                build_time_ms: Some(600_000),
+                worker_id: "main-worker".into(),
+                worker_registration: Some(registration.id),
+                project: Some(project_id()),
+                created_at: gradient_types::now(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the metric row is written");
+        let key = GroupKey {
+            architecture: "x86_64-linux".into(),
+            pname: "hello".into(),
+            input_pnames: Vec::new(),
+            traits: Default::default(),
+        };
+        let estimate_of_next_build = async || {
+            let history = super::super::BuildHistory::new_with_retention_days(90);
+            history.refresh(&conn).await.expect("the history is loaded");
+            history.estimate(&key, DerivationId::now_v7(), project_id())
+        };
+
+        let before = estimate_of_next_build().await;
+        derivation::Entity::delete_by_id(collected)
+            .exec(&conn)
+            .await
+            .expect("garbage collection deletes the derivation");
+        let after = estimate_of_next_build().await;
+
+        assert_eq!((before.own_samples, before.build_time.is_some()), (1, true));
+        assert_eq!(after, before);
         db.finish().await;
     }
 }

@@ -87,6 +87,7 @@ Nine `derivation_metric` values and four `dispatched_job` values feed the instan
 - No backfill of the columns is planned.
 - The `AVG` aggregate skips nulls, the same way the jsonb read behaved on a missing key.
 - The longest window is one day.
+- The `derivation_metric` values also cover builds of derivations deleted by garbage collection.
 
 ## Graph API
 
