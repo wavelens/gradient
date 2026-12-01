@@ -123,10 +123,13 @@ impl ObjectStore for DiskSpeedLimitedStore {
     }
 }
 
-pub fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+pub fn half_compressible_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed | 1;
     (0..len)
-        .map(|_| {
+        .map(|index| {
+            if index % 4096 >= 2048 {
+                return 0;
+            }
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -148,19 +151,12 @@ pub async fn time_worker_upload_commit(
         .put(&client_upload, PutPayload::from(compressed.clone()))
         .await
         .expect("worker upload to the temporary key");
-    let temporary = store
-        .move_client_upload_to_server_temporary_key(
-            store_path_hash,
-            client_upload.as_ref(),
-            compressed.len() as u64,
-        )
-        .await
-        .expect("move to the server temporary key");
     let file_hash = file_hash_sri(&compressed);
     let nar_hash = file_hash_sri(nar);
-    let verified = store
-        .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
-            &temporary,
+    store
+        .commit_client_upload_to_final_storage_key(
+            store_path_hash,
+            client_upload.as_ref(),
             &ClientClaimedNarUploadHashesAndSizes {
                 file_hash: &file_hash,
                 file_size: compressed.len() as u64,
@@ -169,16 +165,9 @@ pub async fn time_worker_upload_commit(
                 claimed_store_path_references: &[],
                 uploaded_nar_with_stated_content_address_to_check: None,
             },
+            std::future::ready(()),
         )
         .await
-        .expect("verify the uploaded NAR");
-    let key =
-        verified.object_storage_key_for_store_path_hash_and_compressed_file_sha256(store_path_hash);
-    if !store.exists(&key).await.expect("exists check") {
-        store
-            .move_verified_upload_to_final_storage_key(store_path_hash, &temporary, &verified)
-            .await
-            .expect("move to the final key");
-    }
+        .expect("commit the worker upload");
     (started.elapsed(), compressed.len() as u64)
 }

@@ -182,9 +182,9 @@ struct StorageWriteSharingRow {
     stored_bytes: Option<f64>,
     busy_secs: Option<f64>,
     upload_secs: Option<f64>,
-    upload_secs_times_uploads: Option<f64>,
     alone_uploads: i64,
-    alone_secs_per_mb: Option<f64>,
+    alone_upload_secs: Option<f64>,
+    alone_stored_bytes: Option<f64>,
 }
 
 gradient_db::sql! {
@@ -204,11 +204,12 @@ gradient_db::sql! {
           SELECT dispatched_job, seq, 0, ended, -1 FROM span
         ),
         running AS (
-          SELECT dispatched_job, seq, bytes, delta,
+          SELECT bytes, delta,
                  SUM(delta) OVER w AS uploads,
                  EXTRACT(EPOCH FROM LEAD(at) OVER w - at)::float8 AS secs,
-                 LEAD(dispatched_job) OVER w AS next_job,
-                 LEAD(seq) OVER w AS next_seq
+                 delta = 1 AND SUM(delta) OVER w = 1
+                   AND LEAD(dispatched_job) OVER w = dispatched_job
+                   AND LEAD(seq) OVER w = seq AS alone
           FROM change
           WINDOW w AS (ORDER BY at, delta, dispatched_job, seq ROWS UNBOUNDED PRECEDING)
         )
@@ -216,13 +217,9 @@ gradient_db::sql! {
                SUM(bytes)::float8 AS stored_bytes,
                SUM(secs) FILTER (WHERE uploads > 0)::float8 AS busy_secs,
                SUM(uploads * secs)::float8 AS upload_secs,
-               SUM(uploads * uploads * secs)::float8 AS upload_secs_times_uploads,
-               COUNT(*) FILTER (
-                 WHERE delta = 1 AND uploads = 1 AND next_job = dispatched_job AND next_seq = seq
-               )::bigint AS alone_uploads,
-               (percentile_cont(0.5) WITHIN GROUP (ORDER BY secs * 1000000.0 / bytes) FILTER (
-                 WHERE delta = 1 AND uploads = 1 AND next_job = dispatched_job AND next_seq = seq
-               ))::float8 AS alone_secs_per_mb
+               COUNT(*) FILTER (WHERE alone)::bigint AS alone_uploads,
+               SUM(secs) FILTER (WHERE alone)::float8 AS alone_upload_secs,
+               SUM(bytes) FILTER (WHERE alone)::float8 AS alone_stored_bytes
         FROM running
     "#,
         params = [Now, Int(12), Int(1048576)];
@@ -234,30 +231,37 @@ fn positive(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && *v > 0.0)
 }
 
-impl StorageWriteSharingRow {
-    fn storage_write_mbps(&self) -> Option<f64> {
-        if self.large_uploads < STORAGE_WRITE_MIN_UPLOADS {
-            return None;
-        }
-        positive(self.stored_bytes)
-            .zip(positive(self.busy_secs))
-            .and_then(|(bytes, secs)| positive(Some(bytes * 8.0 / 1_000_000.0 / secs)))
+fn ratio(numerator: f64, denominator: f64) -> Option<f64> {
+    if numerator > 0.0 && denominator > 0.0 {
+        positive(Some(numerator / denominator))
+    } else {
+        None
     }
+}
 
+impl StorageWriteSharingRow {
     fn uploads_sharing_storage(&self) -> Option<f64> {
         if self.large_uploads < STORAGE_WRITE_MIN_UPLOADS {
             return None;
         }
-        positive(self.upload_secs_times_uploads)
-            .zip(positive(self.upload_secs))
-            .map(|(weighted, secs)| (weighted / secs).max(1.0))
+        ratio(self.upload_secs?, self.busy_secs?)
     }
 
-    fn alone_secs_per_mb(&self) -> Option<f64> {
+    fn storage_write_mbps(&self, fixed_secs: f64) -> Option<f64> {
+        let transfer_secs = self.upload_secs? - self.large_uploads as f64 * fixed_secs;
+        let bytes_per_sec = ratio(
+            self.stored_bytes? * self.uploads_sharing_storage()?,
+            transfer_secs,
+        )?;
+        Some(bytes_per_sec * 8.0 / 1_000_000.0)
+    }
+
+    fn alone_secs_per_mb(&self, fixed_secs: f64) -> Option<f64> {
         if self.alone_uploads < STORAGE_WRITE_MIN_UPLOADS {
             return None;
         }
-        positive(self.alone_secs_per_mb)
+        let transfer_secs = self.alone_upload_secs? - self.alone_uploads as f64 * fixed_secs;
+        ratio(transfer_secs * 1_000_000.0, self.alone_stored_bytes?)
     }
 }
 
@@ -331,14 +335,14 @@ gradient_db::sql! {
           SELECT (end_ms - start_ms)::float8 / 1000.0 AS secs,
                  bytes,
                  bytes::float8 / 1000000.0 AS mb,
-                 CASE WHEN $3 THEN greatest(paths, 1) ELSE 1 END::float8 AS paths
+                 greatest(paths, 1)::float8 AS paths
           FROM dispatched_job_phase
           WHERE phase = $2 AND created_at >= $1 AND parent_seq IS NULL AND end_ms > start_ms
         ),
         fixed AS (
           SELECT COUNT(*) AS spans,
                  percentile_cont(0.5) WITHIN GROUP (ORDER BY secs / paths) AS secs
-          FROM span WHERE bytes < $4
+          FROM span WHERE bytes < $3
         )
         SELECT fixed.spans::bigint AS small_spans,
                fixed.secs::float8 AS fixed_secs,
@@ -350,52 +354,86 @@ gradient_db::sql! {
                  percentile_cont(0.5) WITHIN GROUP (
                    ORDER BY (span.secs - fixed.secs * span.paths) / span.mb
                  ) AS secs_per_mb
-          FROM span WHERE span.bytes >= $5
+          FROM span WHERE span.bytes >= $4
         ) large
     "#,
-        params = [Now, Int(11), Bool(false), Int(1_000_000), Int(50_000_000)];
+        params = [Now, Int(14), Int(1_000_000), Int(10_000_000)];
+}
+
+#[derive(Debug, Default, FromQueryResult)]
+struct SmallUploadRow {
+    small_spans: i64,
+    fixed_secs: Option<f64>,
+}
+
+gradient_db::sql! {
+    SMALL_UPLOAD_MEDIAN_SECS = r#"
+        SELECT COUNT(*)::bigint AS small_spans,
+               (percentile_cont(0.5) WITHIN GROUP (ORDER BY end_ms - start_ms) / 1000.0)::float8
+                 AS fixed_secs
+        FROM dispatched_job_phase
+        WHERE phase = $2 AND created_at >= $1 AND parent_seq IS NULL AND end_ms > start_ms
+          AND bytes < $3
+    "#,
+        params = [Now, Int(11), Int(1_000_000)];
 }
 
 const TRANSFER_COST_WINDOW_DAYS: i64 = 7;
 const TRANSFER_COST_MIN_SPANS: i64 = 20;
 const FIXED_COST_MAX_BYTES: i64 = 1_000_000;
-const UPLOAD_SLOPE_MIN_BYTES: i64 = 50_000_000;
 const SUBSTITUTE_SLOPE_MIN_BYTES: i64 = 10_000_000;
 
-fn fixed_transfer_secs(row: &TransferCostFitRow) -> Option<f64> {
-    if row.small_spans < TRANSFER_COST_MIN_SPANS {
+fn fixed_transfer_secs(small_spans: i64, fixed_secs: Option<f64>) -> Option<f64> {
+    if small_spans < TRANSFER_COST_MIN_SPANS {
         return None;
     }
-    Some(row.fixed_secs.filter(|s| s.is_finite())?.max(0.0))
+    Some(fixed_secs.filter(|s| s.is_finite())?.max(0.0))
 }
 
 fn transfer_cost(row: &TransferCostFitRow) -> Option<(f64, f64)> {
     if row.large_spans < TRANSFER_COST_MIN_SPANS {
         return None;
     }
-    Some((fixed_transfer_secs(row)?, positive(row.secs_per_mb)?))
+    Some((
+        fixed_transfer_secs(row.small_spans, row.fixed_secs)?,
+        positive(row.secs_per_mb)?,
+    ))
 }
 
-async fn transfer_cost_fit(
+async fn substitute_cost_fit(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
-    phase: gradient_wire::types::JobPhase,
-    per_path: bool,
-    slope_min_bytes: i64,
 ) -> Result<TransferCostFitRow, DbErr> {
     let since = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
-    Ok(
-        TransferCostFitRow::find_by_statement(TRANSFER_COST_FIT.bind([
+    Ok(TransferCostFitRow::find_by_statement(
+        TRANSFER_COST_FIT.bind([
             since.into(),
-            phase.as_i16().into(),
-            per_path.into(),
+            gradient_wire::types::JobPhase::SubstituteFetch
+                .as_i16()
+                .into(),
             FIXED_COST_MAX_BYTES.into(),
-            slope_min_bytes.into(),
-        ]))
-        .one(db)
-        .await?
-        .unwrap_or_default(),
+            SUBSTITUTE_SLOPE_MIN_BYTES.into(),
+        ]),
     )
+    .one(db)
+    .await?
+    .unwrap_or_default())
+}
+
+async fn upload_fixed_secs(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+) -> Result<Option<f64>, DbErr> {
+    let since = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
+    let row = SmallUploadRow::find_by_statement(SMALL_UPLOAD_MEDIAN_SECS.bind([
+        since.into(),
+        gradient_wire::types::JobPhase::Compress.as_i16().into(),
+        FIXED_COST_MAX_BYTES.into(),
+    ]))
+    .one(db)
+    .await?
+    .unwrap_or_default();
+    Ok(fixed_transfer_secs(row.small_spans, row.fixed_secs))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -444,33 +482,33 @@ async fn learned_uploads(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
 ) -> Result<LearnedUploads, DbErr> {
-    use gradient_wire::types::JobPhase;
-
     let day = now - chrono::Duration::hours(UPLOAD_HISTORY_WINDOW_HOURS);
     let week = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
+    let fixed_secs = upload_fixed_secs(db, now).await?;
+    let fixed = fixed_secs.unwrap_or(0.0);
     let recent = storage_write_sharing(db, day).await?;
-    let older = if recent.storage_write_mbps().is_some() && recent.alone_secs_per_mb().is_some() {
+    let older = if recent.storage_write_mbps(fixed).is_some()
+        && recent.alone_secs_per_mb(fixed).is_some()
+    {
         None
     } else {
         Some(storage_write_sharing(db, week).await?)
     };
-    let learned = |value: fn(&StorageWriteSharingRow) -> Option<f64>| {
+    let learned = |value: &dyn Fn(&StorageWriteSharingRow) -> Option<f64>| {
         value(&recent).or_else(|| older.as_ref().and_then(value))
     };
     let compression_ratio = match stored_to_nar_ratio(db, day).await? {
         Some(ratio) => Some(ratio),
         None => stored_to_nar_ratio(db, week).await?,
     };
-    let fixed =
-        transfer_cost_fit(db, now, JobPhase::Compress, false, UPLOAD_SLOPE_MIN_BYTES).await?;
 
     Ok(LearnedUploads {
         cost: gradient_pool::score::UploadCost {
-            fixed_secs: fixed_transfer_secs(&fixed),
-            secs_per_mb: learned(StorageWriteSharingRow::alone_secs_per_mb),
+            fixed_secs,
+            secs_per_mb: learned(&|row| row.alone_secs_per_mb(fixed)),
         },
-        storage_write_mbps: learned(StorageWriteSharingRow::storage_write_mbps),
-        uploads_sharing_storage: learned(StorageWriteSharingRow::uploads_sharing_storage),
+        storage_write_mbps: learned(&|row| row.storage_write_mbps(fixed)),
+        uploads_sharing_storage: learned(&StorageWriteSharingRow::uploads_sharing_storage),
         compression_ratio,
     })
 }
@@ -574,18 +612,8 @@ impl LongWindowFits {
         now: chrono::NaiveDateTime,
         reuse_period: std::time::Duration,
     ) {
-        use gradient_wire::types::JobPhase;
-
         if self.substitute_cost.is_stale(now, reuse_period) {
-            let fit = transfer_cost_fit(
-                db,
-                now,
-                JobPhase::SubstituteFetch,
-                true,
-                SUBSTITUTE_SLOPE_MIN_BYTES,
-            )
-            .await
-            .map(|row| {
+            let fit = substitute_cost_fit(db, now).await.map(|row| {
                 transfer_cost(&row).map(|(per_path_secs, secs_per_mb)| {
                     gradient_pool::score::SubstituteCost {
                         per_path_secs,
@@ -1048,6 +1076,44 @@ mod tests {
         ] {
             assert_eq!(transfer_cost(&broken), None, "{broken:?}");
         }
+    }
+
+    #[test]
+    fn upload_sums_invert_fixed_plus_size_times_sharing_over_shared_rate() {
+        let together = StorageWriteSharingRow {
+            large_uploads: 10,
+            stored_bytes: Some(40e6),
+            busy_secs: Some(41.0),
+            upload_secs: Some(410.0),
+            alone_uploads: 5,
+            alone_upload_secs: Some(25.0),
+            alone_stored_bytes: Some(20e6),
+        };
+
+        assert_eq!(together.uploads_sharing_storage(), Some(10.0));
+        assert_eq!(together.storage_write_mbps(1.0), Some(8.0));
+        assert_eq!(together.alone_secs_per_mb(1.0), Some(1.0));
+        assert_eq!(together.alone_secs_per_mb(5.0), None, "no time left");
+        assert_eq!(together.storage_write_mbps(41.0), None, "no time left");
+        for gated in [
+            StorageWriteSharingRow {
+                large_uploads: 4,
+                ..together
+            },
+            StorageWriteSharingRow {
+                busy_secs: Some(0.0),
+                ..together
+            },
+            StorageWriteSharingRow::default(),
+        ] {
+            assert_eq!(gated.storage_write_mbps(0.0), None, "{gated:?}");
+            assert_eq!(gated.uploads_sharing_storage(), None, "{gated:?}");
+        }
+        let few_alone = StorageWriteSharingRow {
+            alone_uploads: 4,
+            ..together
+        };
+        assert_eq!(few_alone.alone_secs_per_mb(0.0), None);
     }
 
     const FETCH: &[FlakeStep] = &[FlakeStep::FetchFlake];

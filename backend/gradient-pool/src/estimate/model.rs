@@ -352,12 +352,8 @@ impl Model {
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,
-            own_upload_time: weighted_mean(&weighted_own_values(own, Target::UploadTime)).map(
-                |(mean_log_ms, weight)| OwnUploadTime {
-                    mean_log_ms,
-                    weight,
-                },
-            ),
+            own_upload_time: weighted_mean(&weighted_own_values(own, Target::UploadTime))
+                .map(|(mean_log_ms, _)| OwnUploadTime { mean_log_ms }),
             own_samples: u32::try_from(own.iter().filter(|(_, s)| !s.lower_bound).count())
                 .unwrap_or(u32::MAX),
             ram_floor: own
@@ -881,7 +877,6 @@ mod tests {
             .own_upload_time;
 
         assert!((warm.ms() - 2_000.0).abs() < 1e-6, "{warm:?}");
-        assert!((warm.weight - 2.0).abs() < 1e-9, "{warm:?}");
         assert_eq!(cold, None);
     }
 
