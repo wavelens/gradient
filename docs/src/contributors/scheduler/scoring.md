@@ -157,28 +157,36 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 | `dispatched_job` (builds with `ready_at`) | `wait_secs`, `nar_size_mb`, `missing_paths`, `dependency_cnt` |
 
 - `STORAGE_READ_PEAK_THROUGHPUT`: read the `NarFetch` spans of the last hour. Between start and end on the server clock, each span contributes its rate. The maximum sum of rates gives `storage_read_mbps`.
-- `SMALL_UPLOAD_MEDIAN_SECS`: the median seconds of top-level `Compress` spans under 1 MB over 7 days give `upload_cost.fixed_secs`, the fixed time of one upload. It needs 20 spans. An unknown fixed time counts as 0 below.
-- `STORAGE_WRITE_SHARING`: read the `NarPush` spans over 1 MiB of the last 24 hours on the server clock and count the uploads running at each moment. The query returns plain sums: the number of uploads `n`, their stored bytes `B`, the seconds with at least one upload running, the upload seconds `U` (the time integral of the running uploads) and the count, seconds and stored bytes of the uploads that ran alone. Each value needs 5 uploads. A value missing in 24 hours comes from 7 days.
+- `SMALL_UPLOAD_MEDIAN_SECS`: the median seconds of `NarPush` spans under 1 MB over 7 days give `upload_cost.fixed_secs`, the fixed time of one upload. The model subtracts this time from the same span type. The value needs 20 spans. An unknown fixed time counts as 0 below.
+- `STORAGE_WRITE_SHARING`: read the `NarPush` spans over 1 MiB on the server clock and count the uploads running at each moment. The query returns plain sums:
+    - `n`: the number of uploads and `B`: their stored bytes.
+    - `busy`: the seconds with at least one upload running.
+    - `p`: the busy periods, the number of times the count of running uploads rose from 0 to 1.
+    - `U`: the upload seconds, the time integral of the running uploads.
+    - The count, seconds and stored bytes of the uploads that ran alone.
 - Upload model: an upload of `S` stored bytes that shares the storage with `N` uploads, itself included, takes `fixed_secs + S * N / shared rate`. The learned values invert this model:
-    - `uploads_sharing_storage`: `U` divided by the seconds with at least one upload running.
-    - `storage_write_mbps`, the rate of all uploads together: `B * uploads_sharing_storage / (U - n * fixed_secs)`.
+    - `storage_write_mbps`, the rate of all uploads together: `B / (busy - p * fixed_secs)`.
+    - `uploads_sharing_storage`, the mean sharing weighted by bytes: `(U - n * fixed_secs) / (busy - p * fixed_secs)`.
     - `upload_cost.secs_per_mb`: (alone seconds - alone count * `fixed_secs`) / alone stored MB, a ratio of sums.
-    - A value whose numerator or denominator is not positive stays unlearned.
+    - Each value needs 5 uploads. A value stays unlearned when its transfer seconds (total minus the subtracted fixed time) fall below a tenth of the total. A fixed time close to the whole upload would otherwise yield an extreme rate.
+    - All three values come from one window: the last 24 hours when all three are learned there, else the last 7 days.
 - `PREFETCH_TIME_FIT`: fit the `Prefetch` seconds of the last 24 hours over a constant, megabytes and paths. Least squares on these sums yield `per_path_secs` from 100 spans on.
 - The same fit on C3D2 gave the fallback of 0.18 s per path. The data were 16938 prefetches in 3 days, with 3.6 s fixed and 29 MB/s.
-- `TRANSFER_COST_FIT`: fit the seconds of top-level spans over 7 days in two steps. The fixed part is the median seconds of spans under 1 MB. The slope is the median of (seconds - fixed part) per MB over large spans. Medians ignore the slow outliers that pulled a least squares fit off. Each fit needs 20 small and 20 large spans.
-    - `SubstituteFetch` spans: large spans start at 10 MB and yield `substitute_cost` with a fixed part per output path.
+- `SUBSTITUTE_COST_FIT`: fit the seconds of top-level `SubstituteFetch` spans over 7 days in two steps. The result is `substitute_cost`.
+    - The fixed part per output path is the median seconds per path of spans under 1 MB.
+    - The slope is the median of (seconds - fixed part) per MB over spans from 10 MB on.
+    - Medians ignore the slow outliers that pulled a least squares fit off. The fit needs 20 small and 20 large spans.
 - `EstimatedTimeRule` estimates an upload as `fixed_secs + stored MB * max(alone, sharing * shared)`, each part in seconds per stored MB. Stored MB are NAR MB times `compression_ratio`.
-    - alone: `upload_cost.secs_per_mb`, else the upload speed of the worker, else the fleet mean, else the shared rate, else 400 Mbit/s.
-    - The worker speed is NAR bytes over the whole upload. On a storage-bound instance it measures the past sharing, not the link, so it only stands in for an unlearned alone cost.
+    - alone: `upload_cost.secs_per_mb`, else the shared rate, else the upload speed of the worker, else the fleet mean, else 400 Mbit/s.
+    - The worker speed is NAR bytes over the whole upload. On a storage-bound instance the worker speed reflects the past sharing, not the link. The speed stands in only when no storage rate is learned.
     - shared: one over `storage_write_mbps`, else alone.
-    - sharing: `large_uploads_in_flight + 1` for a worker that holds the outputs and only uploads. Builds and substitutes upload later and take `uploads_sharing_storage`, else `large_uploads_in_flight + 1`.
+    - sharing: `large_uploads_in_flight + 1` for a worker that holds the outputs and only uploads. Builds and substitutes upload later and take `uploads_sharing_storage`, else `large_uploads_in_flight + 1`. Sharing times shared then equals `(U - n * fixed_secs) / B` seconds per byte.
     - The 400 Mbit/s fallback is low on purpose: one hard disk writes 150 to 250 MB/s, the server writes and then reads back every byte while it commits an upload and a disk-backed S3 store can write up to 3 copies.
-- A missing part records the `upload_cost`, `storage_write_speed` or `upload_speed` fallback. `upload_speed` counts only when the alone cost is unlearned.
+- A missing part records the `upload_cost`, `storage_write_speed` or `upload_speed` fallback. `upload_speed` counts only when the alone cost and the shared rate are both unlearned.
 - Own upload times of a package count only when its output size is estimated, not recorded. The estimate then takes the longer of both. A package without own upload times records the `upload_history` fallback.
 - An output of known size that compresses worse than the instance average is underestimated by at most the inverse of the average ratio.
 - `EVAL_HISTORY_DURATION`: take the median of the top-level `Fetch` span and of the remaining time of completed eval jobs per task over 7 days. Only jobs with an evaluation span contribute the remaining time. Tasks without runs of a part use the mean over all tasks, weighted by runs.
-- `TRANSFER_COST_FIT`, `STORAGE_WRITE_SHARING`, `STORED_TO_NAR_RATIO`, `PREFETCH_TIME_FIT`, `EVAL_HISTORY_DURATION` and the 24 h p95 RAM query `EVAL_HISTORY_P95_RAM` read long windows. The pass runs each at most every 5 minutes and reuses the last result in between.
+- `SUBSTITUTE_COST_FIT`, `SMALL_UPLOAD_MEDIAN_SECS`, `STORAGE_WRITE_SHARING`, `STORED_TO_NAR_RATIO`, `PREFETCH_TIME_FIT`, `EVAL_HISTORY_DURATION` and the 24 h p95 RAM query `EVAL_HISTORY_P95_RAM` read long windows. The pass runs each at most every 5 minutes and reuses the last result in between.
 - A failed long-window query keeps its last result and runs again on the next pass.
 - Every pass scales the reused eval history with the current mean core score of the workers.
 - `STORED_TO_NAR_RATIO`: divide the `NarPush` bytes of the last 24 hours, else 7 days, by the NAR bytes of their parent `Compress` span. Spans record stored bytes. This ratio converts NAR bytes into stored bytes.
