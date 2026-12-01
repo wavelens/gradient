@@ -691,6 +691,19 @@ impl SchedulerCore {
         InstanceContext {
             downloads_in_flight: self.pool.fleet_jobs_in(BuildStage::Prefetch),
             uploads_in_flight: self.pool.fleet_jobs_in(BuildStage::Upload),
+            large_uploads_in_flight: self
+                .pool
+                .fleet_job_ids_in(BuildStage::Upload)
+                .filter(|job_id| {
+                    self.tracker.active_build_job(job_id).is_none_or(|job| {
+                        job.estimate
+                            .output_nar_bytes
+                            .is_none_or(|bytes| bytes > gradient_wire::messages::SMALL_UPLOAD_BYTES)
+                    })
+                })
+                .count()
+                .try_into()
+                .unwrap_or(u32::MAX),
             ..*instance
         }
     }

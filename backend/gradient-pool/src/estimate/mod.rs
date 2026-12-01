@@ -10,13 +10,10 @@ pub mod model;
 pub use cores::{CoreChoice, choose_cores, core_steps, fewer_cores};
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
 
-use crate::score::weights::{
-    OWN_SAMPLE_PRIOR_WEIGHT, RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES,
-};
+use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
 use serde::Serialize;
 
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
-const MIN_UPLOAD_SECS: f64 = 0.001;
 
 pub fn log_cores(cores: u32) -> f64 {
     (f64::from(cores.max(1)) / f64::from(REFERENCE_CORES)).ln()
@@ -124,15 +121,9 @@ impl BuildEstimate {
         self.build_time.map(|curve| curve.median(cores))
     }
 
-    pub fn upload_secs(&self, fitted_upload_secs: Option<f64>) -> Option<f64> {
-        let own = self.own_upload_time?;
-        let own_log_secs = own.mean_log_ms - MILLISECONDS_PER_SECOND.ln();
-        let Some(fitted_secs) = fitted_upload_secs else {
-            return Some(own_log_secs.exp());
-        };
-        let fitted_share = OWN_SAMPLE_PRIOR_WEIGHT / (own.weight + OWN_SAMPLE_PRIOR_WEIGHT);
-        let fitted_log_secs = fitted_secs.max(MIN_UPLOAD_SECS).ln();
-        Some((own_log_secs + fitted_share * (fitted_log_secs - own_log_secs)).exp())
+    pub fn own_upload_secs(&self) -> Option<f64> {
+        self.own_upload_time
+            .map(|own| own.ms() / MILLISECONDS_PER_SECOND)
     }
 
     pub fn learn(&mut self, fresh: BuildEstimate) {

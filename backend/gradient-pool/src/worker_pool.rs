@@ -480,6 +480,16 @@ impl WorkerPool {
             .sum()
     }
 
+    pub fn fleet_job_ids_in(&self, stage: BuildStage) -> impl Iterator<Item = &str> {
+        self.workers.values().flat_map(move |slot| {
+            slot.shared()
+                .assigned_jobs
+                .iter()
+                .filter(move |(_, job)| job.stage == Some(stage))
+                .map(|(job_id, _)| job_id.as_str())
+        })
+    }
+
     pub fn release_job(&mut self, worker_id: &str, job_id: &str) -> bool {
         match self.workers.get_mut(worker_id) {
             Some(slot) => {
