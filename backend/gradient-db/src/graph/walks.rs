@@ -190,13 +190,6 @@ pub fn open_closure_cte(name: &str, seed_select: &str) -> String {
     )
 }
 
-pub fn open_closure_cte_until(name: &str, seed_select: &str, stop_at: &str) -> String {
-    format!(
-        "WITH RECURSIVE {}",
-        open_closure_cte_body_until(name, seed_select, None, stop_at)
-    )
-}
-
 pub fn open_closure_cte_body(name: &str, seed_select: &str, within: Option<&str>) -> String {
     open_closure_cte_body_until(name, seed_select, within, "")
 }
@@ -249,15 +242,23 @@ pub fn need_walk_dependency_recursive_cte_body_until_after_index_lookup(
     )
 }
 
-pub fn open_closure_below_seed_cte_until(name: &str, seed_select: &str, stop_at: &str) -> String {
+pub fn open_closure_below_seed_cte_until(
+    name: &str,
+    seed_select: &str,
+    unnamed_start_select: Option<&str>,
+    stop_at: &str,
+) -> String {
     let seed_name = format!("{name}_seed");
-    let first_step = closure_step(
+    let mut first_step = closure_step(
         &seed_name,
         None,
         stop_at,
         &builder_predicate("dep", "w"),
         None,
     );
+    if let Some(unnamed_start) = unnamed_start_select {
+        first_step = format!("{first_step} UNION {unnamed_start}");
+    }
     format!(
         "WITH RECURSIVE {seed_name}(evaluation, derivation, builder) AS ({seed_select}), {}",
         open_closure_cte_body_until(name, &first_step, None, stop_at)
