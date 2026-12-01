@@ -171,3 +171,21 @@ pub async fn time_worker_upload_commit(
         .expect("commit the worker upload");
     (started.elapsed(), compressed.len() as u64)
 }
+
+pub async fn store_zstd_nar(store: &NarStore, store_path_hash: &str, nar: &[u8]) {
+    let compressed = zstd::encode_all(nar, 1).expect("zstd compression of an in-memory NAR");
+    store
+        .put(store_path_hash, compressed)
+        .await
+        .expect("store the compressed NAR");
+}
+
+pub async fn time_worker_download(store: &NarStore, store_path_hash: &str) -> (Duration, u64) {
+    let started = Instant::now();
+    let stored = store
+        .get(store_path_hash)
+        .await
+        .expect("read the stored NAR")
+        .expect("the stored NAR exists");
+    (started.elapsed(), stored.len() as u64)
+}
