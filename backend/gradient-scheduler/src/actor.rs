@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use gradient_pool::score::weights::is_large_transfer;
 use gradient_pool::score::{InstanceContext, ScoringPolicy};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
@@ -695,22 +696,30 @@ impl SchedulerCore {
     fn with_live_transfers(&self, instance: &InstanceContext) -> InstanceContext {
         InstanceContext {
             downloads_in_flight: self.pool.fleet_jobs_in(BuildStage::Prefetch),
+            large_downloads_in_flight: self.large_transfers_in(BuildStage::Prefetch, |job_id| {
+                self.tracker.active_job_missing_nar_size(job_id)
+            }),
             uploads_in_flight: self.pool.fleet_jobs_in(BuildStage::Upload),
-            large_uploads_in_flight: self
-                .pool
-                .fleet_job_ids_in(BuildStage::Upload)
-                .filter(|job_id| {
-                    self.tracker.active_build_job(job_id).is_none_or(|job| {
-                        job.estimate
-                            .output_nar_bytes
-                            .is_none_or(|bytes| bytes > gradient_wire::messages::SMALL_UPLOAD_BYTES)
-                    })
-                })
-                .count()
-                .try_into()
-                .unwrap_or(u32::MAX),
+            large_uploads_in_flight: self.large_transfers_in(BuildStage::Upload, |job_id| {
+                self.tracker
+                    .active_build_job(job_id)
+                    .and_then(|job| job.estimate.output_nar_bytes)
+            }),
             ..*instance
         }
+    }
+
+    fn large_transfers_in(
+        &self,
+        stage: BuildStage,
+        nar_bytes: impl Fn(&str) -> Option<u64>,
+    ) -> u32 {
+        self.pool
+            .fleet_job_ids_in(stage)
+            .filter(|job_id| is_large_transfer(nar_bytes(job_id)))
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX)
     }
 
     fn warm_exec_peers(&self, worker: &str, kind: &JobKind) -> Vec<crate::jobs::ExecPeer> {

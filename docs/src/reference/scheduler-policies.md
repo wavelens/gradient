@@ -65,14 +65,14 @@ The saturation check can use live worker load and the predicted peak memory. The
 
 | Part | Estimate |
 |---|---|
-| Download | Missing NAR size divided by the slower of the worker's download speed and its share of the storage read throughput |
+| Download | Missing size at the learned storage read cost, shared with the other downloads over 1 MiB in flight. A worker link too slow for that sharing adds its own, longer time |
 | Paths | Missing paths times the per-path time of recent prefetches |
 | Build | Predicted build time at the chosen core count, scaled by the CPU score of the worker, plus 4% per build already running there |
-| Upload | Output size divided by the slower of the worker's upload speed and its share of the storage write throughput |
+| Upload | Output size at the learned storage write cost, shared with the other uploads over 1 MiB in flight. A worker link too slow for that sharing adds its own, longer time |
 
 - A worker that already has every output only performs the upload.
 - All outputs in an upstream cache remove the build. The download then amounts to a time per output plus a time per megabyte.
-- A least-squares fit over the substitutions of the last 24 hours can yield both of those times. With fewer than 20 substitutions, the download speed stand in as the default.
+- Medians over the substitutions of the last 7 days can yield both of those times. Below 20 small and 20 large substitutions, the worker download speed is the default.
 - The job's own outputs can supply the output size once all of them have a size. An upstream narinfo can supply it before any build, and otherwise earlier builds of the package can.
 - An evaluation can take the mean fetch time and mean evaluation time of its task over the last 7 days. A job only counts the parts it actually performs, so downloads and paths drop out.
 - With no recorded runs of a part for a task, the mean across all tasks fill in.

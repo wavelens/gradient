@@ -29,12 +29,13 @@ FEEDS = {
     "core_score": ("build", "substitute", "eval"),
     "download_speed": ("download", "substitute"),
     "upload_speed": ("upload",),
-    "storage_read_speed": ("download", "substitute"),
+    "storage_read_speed": ("download",),
     "storage_write_speed": ("upload",),
-    "compression_ratio": ("download", "substitute", "upload"),
+    "compression_ratio": ("download", "upload"),
     "per_path_secs": ("paths",),
     "output_nar_size": ("substitute", "upload"),
     "substitute_cost": ("substitute",),
+    "download_cost": ("download",),
     "upload_cost": ("upload",),
 }
 

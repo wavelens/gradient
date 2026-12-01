@@ -46,8 +46,9 @@ pub struct SubstituteCost {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StorageTransferCost {
     pub fixed_secs: Option<f64>,
-    pub secs_per_mb: Option<f64>,
-    pub storage_mbps: Option<f64>,
+    pub alone_secs_per_mb: Option<f64>,
+    pub shared_storage_mbps: Option<f64>,
+    pub most_transfers_at_once: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -73,6 +74,7 @@ pub struct InstanceContext {
     pub upload_speed_mean_mbps: Option<f64>,
     pub download_speed_mean_mbps: Option<f64>,
     pub downloads_in_flight: u32,
+    pub large_downloads_in_flight: u32,
     pub uploads_in_flight: u32,
     pub large_uploads_in_flight: u32,
     pub download_slots: u32,

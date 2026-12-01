@@ -27,6 +27,11 @@ pub const STORAGE_READ_FALLBACK_MBPS: f64 = 1200.0;
 pub const STORAGE_WRITE_FALLBACK_MBPS: f64 = 400.0;
 pub const STORED_PER_NAR_BYTE_FALLBACK: f64 = 1.0;
 pub const PER_PATH_FALLBACK_SECS: f64 = 0.18;
+pub const SMALL_TRANSFER_BYTES: u64 = 1024 * 1024;
+
+pub fn is_large_transfer(bytes: Option<u64>) -> bool {
+    bytes.is_none_or(|bytes| bytes > SMALL_TRANSFER_BYTES)
+}
 
 pub const RESOURCE_SATURATION_PENALTY: f64 =
     5000.0 + ESTIMATED_TIME_POINTS_PER_SEC * ESTIMATED_TIME_CAP_SECS;

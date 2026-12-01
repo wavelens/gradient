@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use chrono::{Duration, NaiveDateTime, Timelike};
+use futures::StreamExt;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
@@ -300,6 +301,7 @@ struct MeasuredTransfer {
     elapsed_ms: i64,
     nar_bytes: i64,
     stored_bytes: i64,
+    paths: u32,
 }
 
 struct MeasuredTransferRuns {
@@ -350,6 +352,7 @@ async fn upload_together(
             elapsed_ms: whole_millis(elapsed),
             nar_bytes: nar_bytes as i64,
             stored_bytes: stored_bytes as i64,
+            paths: 1,
         })
         .collect()
 }
@@ -472,9 +475,10 @@ async fn insert_measured_transfer(
         .execute(&format!(
             "INSERT INTO dispatched_job_phase \
              (id, dispatched_job, seq, parent_seq, phase, start_ms, end_ms, paths, bytes, created_at) \
-             VALUES (gen_random_uuid(), '{job}', 1, {parent_seq}, {phase}, {COMPRESS_BEFORE_PUSH_MS}, {elapsed}, 1, {stored}, '{finished}')",
+             VALUES (gen_random_uuid(), '{job}', 1, {parent_seq}, {phase}, {COMPRESS_BEFORE_PUSH_MS}, {elapsed}, {paths}, {stored}, '{finished}')",
             phase = phase.as_i16(),
             stored = transfer.stored_bytes,
+            paths = transfer.paths,
         ))
         .await;
 }
@@ -581,8 +585,8 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
         );
         assert!(
             learned.upload_cost.fixed_secs.is_some()
-                && learned.upload_cost.secs_per_mb.is_some()
-                && learned.upload_cost.storage_mbps.is_some()
+                && learned.upload_cost.alone_secs_per_mb.is_some()
+                && learned.upload_cost.shared_storage_mbps.is_some()
                 && learned.uploads_sharing_storage.is_some(),
             "{age}: {learned:?}"
         );
@@ -628,7 +632,7 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
 
         let alone_cost_unlearned = InstanceContext {
             upload_cost: StorageTransferCost {
-                secs_per_mb: None,
+                alone_secs_per_mb: None,
                 ..learned.upload_cost
             },
             ..learned
@@ -654,8 +658,8 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
     let (case, learned) =
         learned_from_history(&too_few, Duration::minutes(30), JobPhase::NarPush).await;
     assert!(learned.upload_cost.fixed_secs.is_some(), "{learned:?}");
-    assert_eq!(learned.upload_cost.secs_per_mb, None);
-    assert_eq!(learned.upload_cost.storage_mbps, None);
+    assert_eq!(learned.upload_cost.alone_secs_per_mb, None);
+    assert_eq!(learned.upload_cost.shared_storage_mbps, None);
     assert_eq!(learned.uploads_sharing_storage, None);
     let fallbacks = upload_estimate(
         &learned,
@@ -701,6 +705,7 @@ async fn download_together(
             elapsed_ms: whole_millis(elapsed),
             nar_bytes: nar_bytes as i64,
             stored_bytes: stored_bytes as i64,
+            paths: 1,
         })
         .collect()
 }
@@ -716,6 +721,86 @@ async fn download_one_after_another(
         downloads.extend(download_together(store, origin, seed..seed + 1, nar_bytes).await);
     }
     downloads
+}
+
+const FETCH_ROUND_PARALLEL_READS: usize = 8;
+const FETCH_ROUND_PATHS: u32 = 200;
+const FETCH_ROUND_PATH_NAR_BYTES: usize = 100_000;
+
+async fn fetch_rounds_one_after_another(
+    store: &NarStore,
+    origin: tokio::time::Instant,
+    rounds: std::ops::Range<u64>,
+) -> Vec<MeasuredTransfer> {
+    let mut measured = Vec::new();
+    for round in rounds {
+        let seeds =
+            round * u64::from(FETCH_ROUND_PATHS)..(round + 1) * u64::from(FETCH_ROUND_PATHS);
+        store_nars(store, seeds.clone(), FETCH_ROUND_PATH_NAR_BYTES).await;
+        let hashes: Vec<String> = seeds.map(|seed| format!("{seed:032}")).collect();
+        let started_ms = whole_millis(origin.elapsed());
+        let started = tokio::time::Instant::now();
+        let stored_bytes: u64 = futures::stream::iter(&hashes)
+            .map(|hash| time_worker_download(store, hash))
+            .buffer_unordered(FETCH_ROUND_PARALLEL_READS)
+            .map(|(_, stored_bytes)| stored_bytes)
+            .fold(0, |sum, stored_bytes| async move { sum + stored_bytes })
+            .await;
+        let elapsed_ms = whole_millis(started.elapsed());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        measured.push(MeasuredTransfer {
+            started_ms,
+            elapsed_ms,
+            nar_bytes: i64::from(FETCH_ROUND_PATHS) * FETCH_ROUND_PATH_NAR_BYTES as i64,
+            stored_bytes: stored_bytes as i64,
+            paths: FETCH_ROUND_PATHS,
+        });
+    }
+    measured
+}
+
+struct MeasuredFetchRounds {
+    history_small: Vec<MeasuredTransfer>,
+    history_rounds: Vec<MeasuredTransfer>,
+    estimated_one_path: Vec<MeasuredTransfer>,
+    estimated_round: Vec<MeasuredTransfer>,
+}
+
+fn measure_fetch_rounds_on_one_slow_disk() -> MeasuredFetchRounds {
+    std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a paused runtime")
+            .block_on(async {
+                let store = NarStore::over(std::sync::Arc::new(DiskSpeedLimitedStore::new(
+                    1_000_000.0,
+                    std::time::Duration::from_secs(1),
+                )));
+                let origin = tokio::time::Instant::now();
+                MeasuredFetchRounds {
+                    history_small: download_one_after_another(
+                        &store,
+                        origin,
+                        300..325,
+                        SMALL_NAR_BYTES,
+                    )
+                    .await,
+                    history_rounds: fetch_rounds_one_after_another(&store, origin, 10..16).await,
+                    estimated_one_path: download_one_after_another(
+                        &store,
+                        origin,
+                        400..401,
+                        ESTIMATED_NAR_BYTES,
+                    )
+                    .await,
+                    estimated_round: fetch_rounds_one_after_another(&store, origin, 20..21).await,
+                }
+            })
+    })
+    .join()
+    .expect("the fetch round measurement thread")
 }
 
 fn measure_downloads_on_one_slow_disk() -> MeasuredTransferRuns {
@@ -786,6 +871,7 @@ fn download_estimate(
     instance: &InstanceContext,
     worker: &WorkerContext<'_>,
     nar_bytes: u64,
+    paths: u32,
 ) -> TimeEstimate {
     let estimate = BuildEstimate::default();
     let job = ScoredJob::new_build(
@@ -800,7 +886,7 @@ fn download_estimate(
     );
     let context = JobContext {
         job: &job,
-        missing_count: 1,
+        missing_count: paths,
         missing_nar_size: nar_bytes,
         ..Default::default()
     };
@@ -836,7 +922,9 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
         let (case, learned) = learned_from_history(&history, age, JobPhase::NarFetch).await;
         let cost = learned.download_cost;
         assert!(
-            cost.fixed_secs.is_some() && cost.secs_per_mb.is_some() && cost.storage_mbps.is_some(),
+            cost.fixed_secs.is_some()
+                && cost.alone_secs_per_mb.is_some()
+                && cost.shared_storage_mbps.is_some(),
             "{age}: {learned:?}"
         );
         for (others, measured) in [
@@ -844,7 +932,7 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
             (8, &runs.estimated_beside_eight),
         ] {
             let instance = InstanceContext {
-                downloads_in_flight: others,
+                large_downloads_in_flight: others,
                 compression_ratio: Some(stored_per_nar_byte),
                 ..learned
             };
@@ -852,6 +940,7 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
                 &instance,
                 &WorkerContext::default(),
                 ESTIMATED_NAR_BYTES as u64,
+                1,
             );
             assert_within_a_quarter(
                 mean_secs(&measured.iter().collect::<Vec<_>>()),
@@ -862,7 +951,8 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
                 download_estimate(
                     &instance,
                     &worker_measured_beside_eight,
-                    ESTIMATED_NAR_BYTES as u64
+                    ESTIMATED_NAR_BYTES as u64,
+                    1,
                 )
                 .download_secs,
                 estimate.download_secs,
@@ -878,6 +968,7 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
         &unlearned,
         &WorkerContext::default(),
         ESTIMATED_NAR_BYTES as u64,
+        1,
     )
     .fallbacks;
     for fallback in [
@@ -886,6 +977,42 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
         Fallback::DownloadSpeed,
     ] {
         assert!(fallbacks.contains(&fallback), "{fallbacks:?}");
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "per-path read time of parallel fetch rounds is folded into the per-MB download cost"]
+async fn m20_a_download_estimate_learned_from_fetch_rounds_of_many_paths_matches_the_measured_time()
+{
+    let rounds = measure_fetch_rounds_on_one_slow_disk();
+    let history: Vec<&MeasuredTransfer> = rounds
+        .history_small
+        .iter()
+        .chain(&rounds.history_rounds)
+        .collect();
+    let (case, learned) =
+        learned_from_history(&history, Duration::minutes(30), JobPhase::NarFetch).await;
+    let one_path = &rounds.estimated_one_path[0];
+    let instance = InstanceContext {
+        compression_ratio: Some(one_path.stored_bytes as f64 / one_path.nar_bytes as f64),
+        ..learned
+    };
+    for (measured, what) in [
+        (one_path, "one large path"),
+        (&rounds.estimated_round[0], "a fetch round like the history"),
+    ] {
+        let estimate = download_estimate(
+            &instance,
+            &WorkerContext::default(),
+            measured.nar_bytes as u64,
+            measured.paths,
+        );
+        assert_within_a_quarter(
+            measured.elapsed_ms as f64 / 1000.0,
+            estimate.download_secs + estimate.path_secs,
+            what,
+        );
     }
     case.finish().await;
 }

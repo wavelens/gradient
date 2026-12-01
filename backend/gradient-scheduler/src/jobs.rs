@@ -886,6 +886,7 @@ struct ActiveJob {
     aborted_at: Option<Instant>,
     cluster: Option<ClusterAttemptId>,
     build_output_accepted: bool,
+    missing_nar_size: Option<u64>,
 }
 
 impl ActiveJob {
@@ -897,6 +898,7 @@ impl ActiveJob {
             aborted_at: None,
             cluster: None,
             build_output_accepted: false,
+            missing_nar_size: None,
         }
     }
 }
@@ -1534,19 +1536,22 @@ impl JobTracker {
         };
         self.waiting_builds
             .retain(|_, waiting| waiting.job_id != job_id);
-        let outputs_present = score_worker_job_by_missing_inputs(local_store, &job).outputs_present;
+        let missing = score_worker_job_by_missing_inputs(local_store, &job);
 
         let assignment_id = record.assignment_id;
         let assignment = Assignment {
             job: wire_job,
-            ram_need: job.ram_need_with(record.choice, outputs_present),
+            ram_need: job.ram_need_with(record.choice, missing.outputs_present),
             project_id: job.project_id(),
             assignment_record: record,
             pending: job.clone(),
         };
         self.active.insert(
             job_id.to_owned(),
-            ActiveJob::new(worker_id, assignment_id, job),
+            ActiveJob {
+                missing_nar_size: Some(missing.missing_nar_size),
+                ..ActiveJob::new(worker_id, assignment_id, job)
+            },
         );
         Some(assignment)
     }
@@ -1729,6 +1734,10 @@ impl JobTracker {
 
     pub fn active_job(&self, job_id: &str) -> Option<&PendingJob> {
         self.active.get(job_id).map(|a| &a.job)
+    }
+
+    pub fn active_job_missing_nar_size(&self, job_id: &str) -> Option<u64> {
+        self.active.get(job_id).and_then(|a| a.missing_nar_size)
     }
 
     pub fn active_eval_job(&self, job_id: &str) -> Option<&PendingEvalJob> {
@@ -4175,6 +4184,25 @@ mod tests {
             0,
             "active job not bumped"
         );
+    }
+
+    #[test]
+    fn an_assigned_job_keeps_the_nar_bytes_it_has_to_fetch() {
+        let mut tracker = JobTracker::new();
+        let input = |nar_size| PendingJobInputStorePath {
+            store_path_bloom_filter_probe_words: None,
+            nar_size,
+        };
+        tracker.add_pending(
+            "build:1".into(),
+            build_job(ProjectId::now_v7(), vec![input(300), input(500)]),
+        );
+        assert_eq!(tracker.active_job_missing_nar_size("build:1"), None);
+
+        let record = record_for(&tracker, "build:1");
+        tracker.assign_pending("worker", "build:1", record, None, None);
+
+        assert_eq!(tracker.active_job_missing_nar_size("build:1"), Some(800));
     }
 
     #[test]

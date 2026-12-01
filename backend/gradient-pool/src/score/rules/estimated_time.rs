@@ -97,14 +97,31 @@ fn stored_transfer_secs(
 ) -> f64 {
     let StorageTransferCost {
         fixed_secs,
-        secs_per_mb: alone_secs_per_mb,
-        storage_mbps,
+        alone_secs_per_mb,
+        shared_storage_mbps,
+        most_transfers_at_once,
     } = transfer.cost;
+    let smallest_sampled_mb =
+        weights::SMALL_TRANSFER_BYTES as f64 * transfer.stored_per_nar_byte / BYTES_PER_MB;
+    let slowest_sample_sharing_explains =
+        shared_storage_mbps
+            .zip(most_transfers_at_once)
+            .map(|(shared, most)| {
+                fixed_secs.unwrap_or(0.0) / smallest_sampled_mb + most * secs_per_mb(shared)
+            });
+    let link_bound_secs_per_mb = transfer
+        .worker_nar_mbps
+        .map(|nar_mbps| f64::from(nar_mbps) * transfer.stored_per_nar_byte)
+        .filter(|mbps| *mbps > 0.0)
+        .map(secs_per_mb)
+        .zip(slowest_sample_sharing_explains)
+        .filter(|(worker, slowest)| worker > slowest)
+        .map(|(worker, _)| worker);
     if fixed_secs.is_none() || alone_secs_per_mb.is_none() {
         fallbacks.push(direction.cost_fallback);
     }
     let shared_secs_per_mb = known(
-        storage_mbps.filter(|mbps| *mbps > 0.0),
+        shared_storage_mbps.filter(|mbps| *mbps > 0.0),
         direction.storage_speed_fallback,
         fallbacks,
     )
@@ -122,12 +139,10 @@ fn stored_transfer_secs(
             |nar_mbps| secs_per_mb(nar_mbps * transfer.stored_per_nar_byte),
         )
     });
+    let model_secs_per_mb = alone_secs_per_mb
+        .max(transfer.transfers_sharing_storage * shared_secs_per_mb.unwrap_or(alone_secs_per_mb));
     fixed_secs.unwrap_or(0.0)
-        + transfer.stored_mb
-            * alone_secs_per_mb.max(
-                transfer.transfers_sharing_storage
-                    * shared_secs_per_mb.unwrap_or(alone_secs_per_mb),
-            )
+        + transfer.stored_mb * model_secs_per_mb.max(link_bound_secs_per_mb.unwrap_or(0.0))
 }
 
 fn known<T>(value: Option<T>, fallback: Fallback, fallbacks: &mut Vec<Fallback>) -> Option<T> {
@@ -177,7 +192,7 @@ fn download_secs(
     stored_transfer_secs(
         StoredTransfer {
             stored_mb: nar_bytes * stored_per_nar_byte / BYTES_PER_MB,
-            transfers_sharing_storage: f64::from(instance.downloads_in_flight) + 1.0,
+            transfers_sharing_storage: f64::from(instance.large_downloads_in_flight) + 1.0,
             cost: instance.download_cost,
             worker_nar_mbps: worker.and_then(|m| m.download_speed_mbps),
             fleet_nar_mbps: instance.download_speed_mean_mbps,
@@ -340,7 +355,17 @@ fn substitute_secs(
             per_path_secs,
             secs_per_mb,
         }) => f64::from(outputs) * per_path_secs + output_nar_bytes / BYTES_PER_MB * secs_per_mb,
-        None => download_secs(output_nar_bytes, worker, instance, fallbacks),
+        None => {
+            let nar_mbps = speed(
+                worker.and_then(|m| m.download_speed_mbps),
+                instance.download_speed_mean_mbps,
+                Fallback::DownloadSpeed,
+                fallbacks,
+            )
+            .filter(|mbps| *mbps > 0.0)
+            .unwrap_or(weights::STORAGE_READ_FALLBACK_MBPS);
+            output_nar_bytes / BYTES_PER_MB * secs_per_mb(nar_mbps)
+        }
     }
 }
 
@@ -511,17 +536,17 @@ mod tests {
         let inst = InstanceContext {
             compression_ratio: Some(0.5),
             download_cost: StorageTransferCost {
-                storage_mbps: Some(80.0),
+                shared_storage_mbps: Some(80.0),
                 ..learned_transfer_cost()
             },
             ..Default::default()
         };
-        let download = |missing_nar_size, downloads_in_flight| {
+        let download = |missing_nar_size, large_downloads_in_flight| {
             estimate(
                 &ctx(&job, missing_nar_size, false),
                 &WorkerContext::default(),
                 &InstanceContext {
-                    downloads_in_flight,
+                    large_downloads_in_flight,
                     ..inst
                 },
             )
@@ -531,6 +556,35 @@ mod tests {
         assert!((download(GIGABYTE_BYTES, 0) - 50.2).abs() < 1e-9);
         assert!((download(GIGABYTE_BYTES, 7) - 400.2).abs() < 1e-9);
         assert_eq!(download(0, 7), 0.0);
+    }
+
+    #[test]
+    fn prefetches_without_a_large_download_do_not_share_the_storage_read_rate() {
+        let job = build_job(BuildEstimate::default());
+        let inst = InstanceContext {
+            compression_ratio: Some(1.0),
+            download_cost: StorageTransferCost {
+                shared_storage_mbps: Some(800.0),
+                ..learned_transfer_cost()
+            },
+            ..Default::default()
+        };
+        let download = |downloads_in_flight, large_downloads_in_flight| {
+            estimate(
+                &ctx(&job, 2 * GIGABYTE_BYTES, false),
+                &WorkerContext::default(),
+                &InstanceContext {
+                    downloads_in_flight,
+                    large_downloads_in_flight,
+                    ..inst
+                },
+            )
+            .download_secs
+        };
+
+        assert!((download(0, 0) - 20.2).abs() < 1e-9);
+        assert_eq!(download(12, 0), download(0, 0));
+        assert!((download(12, 12) - 260.2).abs() < 1e-9);
     }
 
     fn built(ms: u64) -> BuildEstimate {
@@ -728,13 +782,14 @@ mod tests {
     fn learned_transfer_cost() -> StorageTransferCost {
         StorageTransferCost {
             fixed_secs: Some(0.2),
-            secs_per_mb: Some(0.01),
-            storage_mbps: Some(1_000_000.0),
+            alone_secs_per_mb: Some(0.01),
+            shared_storage_mbps: Some(1_000_000.0),
+            most_transfers_at_once: None,
         }
     }
 
     #[test]
-    fn a_learned_alone_upload_cost_is_the_same_for_every_worker_link_speed() {
+    fn a_worker_link_counts_only_when_storage_sharing_cannot_explain_its_speed() {
         let job = build_job(BuildEstimate {
             output_nar_bytes: Some(GIGABYTE_BYTES),
             output_nar_bytes_known: true,
@@ -742,7 +797,11 @@ mod tests {
         });
         let inst = InstanceContext {
             compression_ratio: Some(0.5),
-            upload_cost: learned_transfer_cost(),
+            upload_cost: StorageTransferCost {
+                shared_storage_mbps: Some(800.0),
+                most_transfers_at_once: Some(8.0),
+                ..learned_transfer_cost()
+            },
             ..Default::default()
         };
         let upload = |mbps: f32| {
@@ -754,10 +813,68 @@ mod tests {
         };
 
         let fast = upload(100_000.0);
-        let slow = upload(80.0);
+        let explained_by_sharing = upload(40.0);
+        let link_bound = upload(20.0);
         assert!((fast.upload_secs - 5.2).abs() < 1e-9, "{fast:?}");
-        assert_eq!(slow.upload_secs, fast.upload_secs);
         assert!(fast.fallbacks.is_empty(), "{fast:?}");
+        assert_eq!(explained_by_sharing.upload_secs, fast.upload_secs);
+        assert!(
+            (link_bound.upload_secs - 400.2).abs() < 1e-9,
+            "{link_bound:?}"
+        );
+    }
+
+    fn remote_and_lan_link_history() -> StorageTransferCost {
+        StorageTransferCost {
+            fixed_secs: Some(0.05),
+            alone_secs_per_mb: Some(0.20495),
+            shared_storage_mbps: Some(8.0 / 0.20495),
+            most_transfers_at_once: Some(1.0),
+        }
+    }
+
+    #[test]
+    fn a_remote_worker_downloads_at_its_link_speed_beside_a_lan_worker() {
+        let job = build_job(BuildEstimate::default());
+        let inst = InstanceContext {
+            compression_ratio: Some(1.0),
+            download_cost: remote_and_lan_link_history(),
+            ..Default::default()
+        };
+        let download = |mbps: f32| {
+            let w = worker(WorkerMetricsView {
+                download_speed_mbps: Some(mbps),
+                ..Default::default()
+            });
+            estimate(&ctx(&job, GIGABYTE_BYTES, false), &w, &inst).download_secs
+        };
+
+        assert!((download(20.0) - 400.05).abs() < 1e-6);
+        assert!((download(800.0) - 205.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_remote_worker_uploads_at_its_link_speed_beside_a_lan_worker() {
+        let job = build_job(BuildEstimate {
+            output_nar_bytes: Some(GIGABYTE_BYTES),
+            output_nar_bytes_known: true,
+            ..built(100_000)
+        });
+        let inst = InstanceContext {
+            compression_ratio: Some(1.0),
+            upload_cost: remote_and_lan_link_history(),
+            ..Default::default()
+        };
+        let upload = |mbps: f32| {
+            let w = worker(WorkerMetricsView {
+                upload_speed_mbps: Some(mbps),
+                ..Default::default()
+            });
+            estimate(&ctx(&job, 0, true), &w, &inst).upload_secs
+        };
+
+        assert!((upload(20.0) - 400.05).abs() < 1e-6);
+        assert!((upload(800.0) - 205.0).abs() < 1e-6);
     }
 
     #[test]
@@ -771,8 +888,9 @@ mod tests {
             compression_ratio: Some(0.5),
             upload_cost: StorageTransferCost {
                 fixed_secs: Some(0.2),
-                secs_per_mb: None,
-                storage_mbps,
+                alone_secs_per_mb: None,
+                shared_storage_mbps: storage_mbps,
+                most_transfers_at_once: None,
             },
             ..Default::default()
         };
@@ -819,7 +937,7 @@ mod tests {
         });
         let inst = InstanceContext {
             upload_cost: StorageTransferCost {
-                storage_mbps: Some(80.0),
+                shared_storage_mbps: Some(80.0),
                 ..learned_transfer_cost()
             },
             ..Default::default()
@@ -958,7 +1076,14 @@ mod tests {
     #[test]
     fn an_unlearned_substitute_cost_falls_back_to_the_download_speed() {
         let job = substituting(GIGABYTE_BYTES);
-        let inst = InstanceContext::default();
+        let inst = InstanceContext {
+            large_downloads_in_flight: 7,
+            download_cost: StorageTransferCost {
+                alone_secs_per_mb: Some(1.0),
+                ..learned_transfer_cost()
+            },
+            ..Default::default()
+        };
         let w = worker(WorkerMetricsView {
             download_speed_mbps: Some(800.0),
             ..Default::default()

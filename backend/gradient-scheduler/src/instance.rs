@@ -155,6 +155,7 @@ struct StorageSharingRow {
     alone_transfers: i64,
     alone_transfer_secs: Option<f64>,
     alone_stored_bytes: Option<f64>,
+    most_transfers_at_once: Option<i64>,
 }
 
 gradient_db::sql! {
@@ -190,7 +191,8 @@ gradient_db::sql! {
                SUM(running_transfers * secs)::float8 AS transfer_secs,
                COUNT(*) FILTER (WHERE alone)::bigint AS alone_transfers,
                SUM(secs) FILTER (WHERE alone)::float8 AS alone_transfer_secs,
-               SUM(bytes) FILTER (WHERE alone)::float8 AS alone_stored_bytes
+               SUM(bytes) FILTER (WHERE alone)::float8 AS alone_stored_bytes,
+               MAX(running_transfers)::bigint AS most_transfers_at_once
         FROM running
     "#,
         params = [Now, Int(12), Int(1048576)];
@@ -230,7 +232,7 @@ impl StorageSharingRow {
         positive_ratio(transfer_secs, self.busy_transfer_secs(fixed_secs)?)
     }
 
-    fn storage_mbps(&self, fixed_secs: f64) -> Option<f64> {
+    fn shared_storage_mbps(&self, fixed_secs: f64) -> Option<f64> {
         let bytes_per_sec =
             positive_ratio(self.stored_bytes?, self.busy_transfer_secs(fixed_secs)?)?;
         Some(bytes_per_sec * 8.0 / 1_000_000.0)
@@ -247,11 +249,16 @@ impl StorageSharingRow {
 
     fn learned(&self, fixed_secs: Option<f64>) -> LearnedTransfers {
         let fixed = fixed_secs.unwrap_or(0.0);
+        let shared_storage_mbps = self.shared_storage_mbps(fixed);
         LearnedTransfers {
             cost: StorageTransferCost {
                 fixed_secs,
-                secs_per_mb: self.alone_secs_per_mb(fixed),
-                storage_mbps: self.storage_mbps(fixed),
+                alone_secs_per_mb: self.alone_secs_per_mb(fixed),
+                shared_storage_mbps,
+                most_transfers_at_once: shared_storage_mbps
+                    .and(self.most_transfers_at_once)
+                    .filter(|most| *most > 0)
+                    .map(|most| most as f64),
             },
             transfers_sharing_storage: self.transfers_sharing_storage(fixed),
         }
@@ -440,7 +447,7 @@ async fn storage_sharing(
     Ok(StorageSharingRow::find_by_statement(STORAGE_SHARING.bind([
         since.into(),
         phase.as_i16().into(),
-        (gradient_wire::messages::SMALL_UPLOAD_BYTES as i64).into(),
+        (gradient_pool::score::weights::SMALL_TRANSFER_BYTES as i64).into(),
     ]))
     .one(db)
     .await?
@@ -493,8 +500,8 @@ async fn learned_transfers(
 impl LearnedTransfers {
     fn learned_storage_values(&self) -> usize {
         [
-            self.cost.secs_per_mb,
-            self.cost.storage_mbps,
+            self.cost.alone_secs_per_mb,
+            self.cost.shared_storage_mbps,
             self.transfers_sharing_storage,
         ]
         .iter()
@@ -1081,11 +1088,16 @@ mod tests {
             alone_transfers: 100,
             alone_transfer_secs: Some(100.0 * 7.0),
             alone_stored_bytes: Some(100e6),
+            most_transfers_at_once: Some(9),
         };
         let fixed_secs = 6.0;
 
         let mixed = &hundred_alone_and_nine_together;
-        assert_eq!(mixed.storage_mbps(fixed_secs), Some(8.0));
+        assert_eq!(
+            mixed.learned(Some(fixed_secs)).cost.most_transfers_at_once,
+            Some(9.0)
+        );
+        assert_eq!(mixed.shared_storage_mbps(fixed_secs), Some(8.0));
         assert_eq!(mixed.transfers_sharing_storage(fixed_secs), Some(5.0));
         assert_eq!(mixed.alone_secs_per_mb(fixed_secs), Some(1.0));
         for gated in [
@@ -1099,8 +1111,13 @@ mod tests {
             },
             StorageSharingRow::default(),
         ] {
-            assert_eq!(gated.storage_mbps(0.0), None, "{gated:?}");
+            assert_eq!(gated.shared_storage_mbps(0.0), None, "{gated:?}");
             assert_eq!(gated.transfers_sharing_storage(0.0), None, "{gated:?}");
+            assert_eq!(
+                gated.learned(Some(0.0)).cost.most_transfers_at_once,
+                None,
+                "{gated:?}"
+            );
         }
         let few_alone = StorageSharingRow {
             alone_transfers: 4,
@@ -1117,11 +1134,12 @@ mod tests {
             alone_transfers: 100,
             alone_transfer_secs: Some(42.0),
             alone_stored_bytes: Some(110e6),
+            most_transfers_at_once: Some(1),
         };
-        assert!(quick_alone_transfers.storage_mbps(0.0).is_some());
+        assert!(quick_alone_transfers.shared_storage_mbps(0.0).is_some());
         for fixed_secs in [0.40, 0.418, 0.42, 1.0] {
             let row = &quick_alone_transfers;
-            assert_eq!(row.storage_mbps(fixed_secs), None, "{fixed_secs}");
+            assert_eq!(row.shared_storage_mbps(fixed_secs), None, "{fixed_secs}");
             assert_eq!(
                 row.transfers_sharing_storage(fixed_secs),
                 None,
@@ -1151,6 +1169,7 @@ mod tests {
             alone_transfers: 10_000,
             alone_transfer_secs: Some(4_200.0),
             alone_stored_bytes: Some(1.1e10),
+            most_transfers_at_once: Some(2),
         };
         let day = learned(five_pairs_at_eight_mb_per_sec);
         let week = learned(plus_ten_thousand_quick_alone_transfers);
@@ -1161,10 +1180,12 @@ mod tests {
 
         let chosen = recent_unless_week_learns_more(day, week);
 
-        assert_eq!(chosen.cost.storage_mbps, Some(64.0));
+        assert_eq!(chosen.cost.shared_storage_mbps, Some(64.0));
         assert_eq!(chosen.transfers_sharing_storage, Some(2.0));
         assert_eq!(
-            recent_unless_week_learns_more(week, day).cost.storage_mbps,
+            recent_unless_week_learns_more(week, day)
+                .cost
+                .shared_storage_mbps,
             Some(64.0)
         );
         assert_eq!(
