@@ -172,6 +172,47 @@ async fn test_drv_file_of_variant_the_project_does_not_trust_is_not_found() {
 }
 
 #[tokio::test]
+async fn test_batch_read_gives_one_result_per_drv_file_in_order_with_none_for_the_untrusted_file() {
+    let text = drv_text("x86_64-linux", 0);
+    let stored = StoredDrv::new(&text, &text).await;
+    let never_uploaded = format!(
+        "/nix/store/{}-hello.drv",
+        store_hash_of(&drv_text("aarch64-linux", 0))
+    );
+
+    let results = load_verified_trusted_derivation_records(
+        &stored.db.connection(),
+        &stored.nar_storage,
+        &StorePathMapper::for_project(Arc::new(IdentityMapping), stored.trusting)
+            .await
+            .expect("the identity mapping resolves"),
+        stored.trusting,
+        &[never_uploaded, stored.drv_path.clone()],
+    )
+    .await
+    .expect("the variant lookup succeeds");
+
+    let found = results
+        .iter()
+        .map(|result| {
+            result.as_ref().map(|record| {
+                record
+                    .as_ref()
+                    .map(|record| record.derivation_file_store_path().to_owned())
+            })
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Ok(None), Ok(Some(path))] if *path == format!("{}-hello.drv", stored.hash)
+        ),
+        "The batch gives no record for the file without a trusted copy and the record for the trusted file, in input order: {found:?}"
+    );
+    stored.db.finish().await;
+}
+
+#[tokio::test]
 async fn test_drv_file_whose_text_does_not_hash_to_its_store_path_is_refused() {
     let stored = StoredDrv::new(&drv_text("x86_64-linux", 0), &drv_text("aarch64-linux", 0)).await;
 

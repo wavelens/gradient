@@ -5,10 +5,8 @@
  */
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use anyhow::Result;
-use futures::{StreamExt as _, TryStreamExt as _};
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
 use gradient_entity::evaluation::EvaluationStatus;
@@ -21,14 +19,12 @@ use gradient_graph::derivation_closure_input_addressed_output_verification::{
 };
 use gradient_graph::read_derivation_from_trusted_nar::{
     DerivationFileStorageReadError, StorePathVerifiedDerivationRecord,
-    load_verified_trusted_derivation_record, map_verified_derivation_records_by_store_path,
+    load_verified_trusted_derivation_records, map_verified_derivation_records_by_store_path,
 };
 use gradient_graph::writer::derivation_save_failure_user_message;
 use gradient_graph::{EvaluationBatchDerivation, RecordBatch};
 use gradient_types::*;
 use gradient_wire::types::DiscoveredDerivation;
-
-const MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS: usize = 16;
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
@@ -237,10 +233,8 @@ impl Scheduler {
                 return Ok(());
             }
         };
-        let verified = futures::stream::iter(derivations)
-            .map(|reported| self.load_trusted_evaluation_batch_derivation(project, reported))
-            .buffered(MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS)
-            .try_collect::<Vec<_>>()
+        let verified = self
+            .load_trusted_evaluation_batch_derivations(project, &mapper, derivations)
             .await;
         let mut derivations = match verified {
             Ok(derivations) => derivations,
@@ -341,49 +335,65 @@ impl Scheduler {
         Ok(())
     }
 
-    async fn load_trusted_evaluation_batch_derivation(
+    async fn load_trusted_evaluation_batch_derivations(
         &self,
         project: ProjectId,
-        reported: DiscoveredDerivation,
-    ) -> Result<EvaluationBatchDerivation, String> {
-        let drv_path = reported.drv_path;
+        mapper: &StorePathMapper,
+        reported: Vec<DiscoveredDerivation>,
+    ) -> Result<Vec<EvaluationBatchDerivation>, String> {
         let not_uploaded_or_mismatching = |path: &str| {
             format!("derivation file {path} was not uploaded or does not match its path")
         };
-        let stored_path = StorePath::parse_stored(&drv_path)
-            .map_err(|_| not_uploaded_or_mismatching(&drv_path))?;
-        let base = stored_path.base();
-        let record = match load_verified_trusted_derivation_record(
+        let stored_paths = reported
+            .iter()
+            .map(|reported| {
+                StorePath::parse_stored(&reported.drv_path)
+                    .map_err(|_| not_uploaded_or_mismatching(&reported.drv_path))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let bases = stored_paths.iter().map(StorePath::base).collect::<Vec<_>>();
+        let records = load_verified_trusted_derivation_records(
             &self.db.worker_db,
             &self.db.storage.nar_storage,
-            Arc::clone(&self.db.store_path_mapping),
+            mapper,
             project,
-            &base,
+            &bases,
         )
         .await
-        {
-            Ok(Some(record)) => record,
-            Ok(None) => return Err(not_uploaded_or_mismatching(&stored_path.full())),
-            Err(error) if error.is::<DerivationFileStorageReadError>() => {
-                warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to read the derivation file from storage");
-                return Err(format!(
-                    "{error}. The server log records the cause. Run the evaluation again."
-                ));
-            }
-            Err(error) => {
-                warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to validate the derivation file");
-                return Err(not_uploaded_or_mismatching(&stored_path.full()));
-            }
-        };
+        .map_err(|error| {
+            warn!(%project, error = format!("{error:#}"), "Failed to look up the trusted copies of the reported derivation files");
+            "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
+        })?;
 
-        Ok(EvaluationBatchDerivation {
-            store_path_verified_derivation_record: record,
-            attr: reported.attr,
-            ifd: reported.ifd,
-            licenses: reported.licenses,
-            exec: reported.exec,
-            closure_checked_hash_modulo: None,
-        })
+        reported
+            .into_iter()
+            .zip(stored_paths.iter().zip(&bases))
+            .zip(records)
+            .map(|((reported, (stored_path, base)), record)| {
+                let record = match record {
+                    Ok(Some(record)) => record,
+                    Ok(None) => return Err(not_uploaded_or_mismatching(&stored_path.full())),
+                    Err(error) if error.is::<DerivationFileStorageReadError>() => {
+                        warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to read the derivation file from storage");
+                        return Err(format!(
+                            "{error}. The server log records the cause. Run the evaluation again."
+                        ));
+                    }
+                    Err(error) => {
+                        warn!(%project, drv_path = %base, error = format!("{error:#}"), "Failed to validate the derivation file");
+                        return Err(not_uploaded_or_mismatching(&stored_path.full()));
+                    }
+                };
+                Ok(EvaluationBatchDerivation {
+                    store_path_verified_derivation_record: record,
+                    attr: reported.attr,
+                    ifd: reported.ifd,
+                    licenses: reported.licenses,
+                    exec: reported.exec,
+                    closure_checked_hash_modulo: None,
+                })
+            })
+            .collect()
     }
 
     async fn record_report_batch_save_failure_and_mark_evaluation_failed(

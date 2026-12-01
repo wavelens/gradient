@@ -180,18 +180,10 @@ fn select_derivation_id_and_chosen_stored_copy_row_for_unnested_derivation_store
 }
 
 fn trusted_variant_sql(hash: &str, trusted: &str) -> String {
-    build_trusted_variants_in_rank_order_sql_subquery(hash, trusted, "1")
-}
-
-fn build_trusted_variants_in_rank_order_sql_subquery(
-    hash: &str,
-    trusted: &str,
-    limit: &str,
-) -> String {
     format!(
         "SELECT {CHOSEN}.* FROM cached_path {CHOSEN} \
          WHERE {CHOSEN}.hash = {hash} AND {trusted} \
-         ORDER BY {rank} LIMIT {limit}",
+         ORDER BY {rank} LIMIT 1",
         rank = variant_rank(CHOSEN, NO_READING_CACHE),
     )
 }
@@ -221,14 +213,20 @@ crate::sql_fn! {
     ),
         params = [CachedPathHashes(64), ProjectId];
 
-    TRUSTED_CONTENT_VARIANTS_FOR_PROJECT_STORE_PATH_HASH_IN_RANK_ORDER_LIMIT_N_QUERY = || {
-        build_trusted_variants_in_rank_order_sql_subquery(
-            "$1",
-            &project_trusts_content_variant_exists_sql(&format!("{CHOSEN}.id"), "$2::uuid"),
-            "$3",
+    TRUSTED_CONTENT_VARIANTS_FOR_PROJECT_PER_STORE_PATH_HASH_IN_RANK_ORDER_LIMIT_N_QUERY = || {
+        format!(
+            "SELECT chosen.* FROM unnest($1::text[]) wanted(hash) \
+             CROSS JOIN LATERAL ( \
+               SELECT {CHOSEN}.*, row_number() OVER (ORDER BY {rank}) AS rank_position \
+               FROM cached_path {CHOSEN} \
+               WHERE {CHOSEN}.hash = wanted.hash AND {trusted} \
+               ORDER BY {rank} LIMIT $3) chosen \
+             ORDER BY chosen.hash, chosen.rank_position",
+            rank = variant_rank(CHOSEN, NO_READING_CACHE),
+            trusted = project_trusts_content_variant_exists_sql(&format!("{CHOSEN}.id"), "$2::uuid"),
         )
     },
-        params = [CachedPathHash, ProjectId, Int(4)];
+        params = [CachedPathHashes(64), ProjectId, Int(4)];
 
     STORED_COPY_BY_STORE_PATH_HASH_USABLE_AS_SHARED_BUILD_BUILD_INPUT_QUERY = || per_wanted_hash(
         &cached_path_subquery_for_store_hash_with_input_closure(
@@ -574,23 +572,30 @@ pub async fn get_trusted_content_variant_for_each_store_path_hash_for_project_sh
     }
 }
 
-pub async fn trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count<
+pub async fn trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash<
     C: ConnectionTrait,
 >(
     db: &C,
     project: ProjectId,
-    hash: &str,
+    hashes: &[String],
     count: i64,
-) -> Result<Vec<MCachedPath>, DbErr> {
-    MCachedPath::find_by_statement(
-        TRUSTED_CONTENT_VARIANTS_FOR_PROJECT_STORE_PATH_HASH_IN_RANK_ORDER_LIMIT_N_QUERY.bind([
-            hash.into(),
+) -> Result<HashMap<String, Vec<MCachedPath>>, DbErr> {
+    let rows = rows_for_hashes(db, hashes, |chunk| {
+        TRUSTED_CONTENT_VARIANTS_FOR_PROJECT_PER_STORE_PATH_HASH_IN_RANK_ORDER_LIMIT_N_QUERY.bind([
+            chunk.into(),
             Value::Uuid(Some(project.into_inner())),
             count.into(),
-        ]),
-    )
-    .all(db)
-    .await
+        ])
+    })
+    .await?;
+    let mut variants_by_hash: HashMap<String, Vec<MCachedPath>> = HashMap::new();
+    for row in rows {
+        variants_by_hash
+            .entry(row.hash.clone())
+            .or_default()
+            .push(row);
+    }
+    Ok(variants_by_hash)
 }
 
 pub async fn list_all_content_variant_rows_for_store_path_hashes<C: ConnectionTrait>(
