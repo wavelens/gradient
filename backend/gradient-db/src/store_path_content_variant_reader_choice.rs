@@ -580,7 +580,10 @@ pub async fn trusted_content_variants_for_project_by_store_path_hash_best_ranked
     hashes: &[String],
     count: i64,
 ) -> Result<HashMap<String, Vec<MCachedPath>>, DbErr> {
-    let rows = rows_for_hashes(db, hashes, |chunk| {
+    let mut distinct_hashes = hashes.to_vec();
+    distinct_hashes.sort_unstable();
+    distinct_hashes.dedup();
+    let rows = rows_for_hashes(db, &distinct_hashes, |chunk| {
         TRUSTED_CONTENT_VARIANTS_FOR_PROJECT_PER_STORE_PATH_HASH_IN_RANK_ORDER_LIMIT_N_QUERY.bind([
             chunk.into(),
             Value::Uuid(Some(project.into_inner())),
@@ -689,6 +692,49 @@ mod tests {
             all,
             vec![FIRST_KEY.to_owned(), SECOND_KEY.to_owned()],
             "Maintenance can recognize both variants of a hash."
+        );
+        readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn trusted_variants_per_hash_hold_only_copies_the_project_trusts_once_per_copy_when_a_hash_is_asked_twice()
+     {
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        let conn = readers.db.connection();
+        let hashes = [SHARED.to_owned(), UNTRUSTED.to_owned(), SHARED.to_owned()];
+
+        let mut keys_by_project = Vec::new();
+        for project in [readers.project_a, readers.project_b] {
+            let variants = trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
+                &conn, project, &hashes, 4,
+            )
+            .await
+            .expect("The selection ran.");
+            let mut keys: Vec<(String, Vec<String>)> = variants
+                .into_iter()
+                .map(|(hash, rows)| {
+                    (
+                        hash,
+                        rows.into_iter()
+                            .map(|row| row.nar_object_storage_key)
+                            .collect(),
+                    )
+                })
+                .collect();
+            keys.sort();
+            keys_by_project.push(
+                keys.into_iter()
+                    .filter(|(hash, _)| hash == SHARED)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            keys_by_project,
+            vec![
+                vec![(SHARED.to_owned(), vec![FIRST_KEY.to_owned()])],
+                vec![(SHARED.to_owned(), vec![SECOND_KEY.to_owned()])],
+            ],
+            "Each project gets its own trusted copy of the shared hash, once."
         );
         readers.db.finish().await;
     }

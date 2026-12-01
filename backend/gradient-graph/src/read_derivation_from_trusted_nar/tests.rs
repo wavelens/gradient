@@ -172,7 +172,8 @@ async fn test_drv_file_of_variant_the_project_does_not_trust_is_not_found() {
 }
 
 #[tokio::test]
-async fn test_batch_read_gives_one_result_per_drv_file_in_order_with_none_for_the_untrusted_file() {
+async fn test_batch_read_gives_results_in_order_for_a_file_named_twice_and_stops_at_the_untrusted_file()
+ {
     let text = drv_text("x86_64-linux", 0);
     let stored = StoredDrv::new(&text, &text).await;
     let never_uploaded = format!(
@@ -187,7 +188,12 @@ async fn test_batch_read_gives_one_result_per_drv_file_in_order_with_none_for_th
             .await
             .expect("the identity mapping resolves"),
         stored.trusting,
-        &[never_uploaded, stored.drv_path.clone()],
+        &[
+            stored.drv_path.clone(),
+            stored.drv_path.clone(),
+            never_uploaded,
+            stored.drv_path.clone(),
+        ],
     )
     .await
     .expect("the variant lookup succeeds");
@@ -205,9 +211,10 @@ async fn test_batch_read_gives_one_result_per_drv_file_in_order_with_none_for_th
     assert!(
         matches!(
             found.as_slice(),
-            [Ok(None), Ok(Some(path))] if *path == format!("{}-hello.drv", stored.hash)
+            [Ok(Some(first)), Ok(Some(second)), Ok(None)]
+                if [first, second].iter().all(|path| **path == format!("{}-hello.drv", stored.hash))
         ),
-        "The batch gives no record for the file without a trusted copy and the record for the trusted file, in input order: {found:?}"
+        "The batch gives the record of the trusted file for both of its mentions and ends at the file without a trusted copy: {found:?}"
     );
     stored.db.finish().await;
 }
