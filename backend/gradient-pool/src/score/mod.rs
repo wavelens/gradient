@@ -16,7 +16,7 @@ pub use crate::estimate::{BuildEstimate, CoreChoice};
 pub use breakdown::ScoreBreakdown;
 pub use context::{
     DerivationRef, EvalContext, InstanceContext, JobKindContext, RamFit, RamNeed, ScoredBuild,
-    ScoredJob, SubstituteCost, UploadCost, Windowed, WorkerMetricsView,
+    ScoredJob, StorageTransferCost, SubstituteCost, Windowed, WorkerMetricsView,
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};
 pub use rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
