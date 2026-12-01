@@ -45,8 +45,10 @@ Two functions handle the round. `plan_probes` build the plan, `probe_round` appl
 2. Drop each shared build without `derivation_output` rows. These unwalked stubs remain unanswered until a later batch walk the stub and send it again.
 3. Skip outputs already stored in our cache (a `cached_path` row of the hash with a `file_hash`) or with an `external_url`.
 4. Group the remaining outputs by the evaluation that name the shared build (`build_job`). The project of that evaluation pick the upstream caches.
-5. `probe_outputs` (`gradient-scheduler/src/eval.rs`) must request the `<hash>.narinfo` for each output and flush `upstream_metric` afterwards.
-6. Send hits as a `GraphMsg::UpstreamHits` message. Then send all shared builds from step 2 in a `GraphMsg::UpstreamProbed` message, hit or miss, unless one of their outputs got [no answer](#no-answer).
+5. `EvaluationUpstreams` (`gradient-scheduler/src/eval.rs`) can load the project, its upstream caches and the store path mapping once per evaluation. Evaluations are asked newest first.
+6. Request the `<hash>.narinfo` for each output in chunks of `PROBE_BATCH` (256) outputs. Write `upstream_metric` once after the last chunk.
+7. Send the hits of each chunk as a `GraphMsg::UpstreamHits` message. Then send a `GraphMsg::UpstreamProbed` message for every shared build with all outputs answered by all its evaluations, hit or miss.
+8. Shared builds with an output that got [no answer](#no-answer) stay out of that message. The first builds of an evaluation can start before the last chunk has an answer.
 
 A shared build with `probed = false` do not count as a real build yet. Nothing below such a shared build can get built or handed out before the answer arrive. A build queued with "no answer yet" cannot be recalled after a worker take the job.
 
@@ -64,7 +66,7 @@ A miss count as final only after every upstream cache answered with `404` or wit
 
 `apply_upstream_hits` in `gradient-graph/src/record.rs` does the following.
 
-- **Persist:** write `external_url`, `nar_hash`, `file_hash`, `file_size`, `references_list` and `deriver` to every `derivation_output` row with the same hash and no cache entry. Also write `nar_size` and `ca` where unset.
+- **Persist:** write `external_url`, `nar_hash`, `file_hash`, `file_size`, `references_list` and `deriver` to every `derivation_output` row with the same hash and no cache entry. Also write `nar_size` and `ca` where unset. All hits of a chunk share one statement.
 - **Runtime dependencies:** record the narinfo `References:` line as runtime dependencies on the referenced producers.
 - **Passthrough:** set `cache_available = true` only if every output of the shared build is available upstream. A terminal-success shared build with this flag can skip its build. A failed one can become a passthrough.
 - **Needs build:** update the mark for touched shared builds and for builds newly available in a cache. Send the newly needed set back to the probe.
