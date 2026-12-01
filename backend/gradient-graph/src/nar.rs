@@ -83,7 +83,11 @@ pub(crate) async fn commit(
         )
         .await?
     };
-    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &producers).await?;
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(
+        txn,
+        &union(&producers, &freshly_present),
+    )
+    .await?;
     let seeded =
         gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
             .await?;
@@ -170,7 +174,11 @@ pub(crate) async fn commit_batch(
             txn, &fresh,
         )
         .await?;
-    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &recounted).await?;
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(
+        txn,
+        &union(&recounted, &freshly_present),
+    )
+    .await?;
     let seeded =
         gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
             .await?;

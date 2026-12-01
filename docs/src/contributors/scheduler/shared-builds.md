@@ -115,7 +115,8 @@ Every other message flush the queue first. A write after a batch or a commit can
 
 The counters stay correct even without serialisation by the graph writer. Multiple writers can operate on shared builds at the same time (`gradient-db/src/graph/shared_build_guard.rs`).
 
-- Advisory keys live in the namespace `SHARED_BUILD_LOCK_NAMESPACE` (643). The key value is `hashtext(derivation id)`. Take all keys, sorted, in one pass before any row lock.
+- Advisory keys live in the namespace `SHARED_BUILD_LOCK_NAMESPACE` (643). The key value is `hashtext(derivation id)`. Take the keys sorted and before any `derivation_build` row lock.
+- A NAR commit needs two passes. The producers' keys come before the `cached_path` rows, the dependency keys before the seed.
 - Take the dependency keys in shared mode for a seed that has `blocking_deps` or `missing_runtime_deps`.
 - Hold the shared build key exclusively for a change to the complete-closure state or to `fetchable`. Place this exclusive hold before the spread reads edges into the shared build.
 - Two transactions of this kind can collide: a seed and a concurrent state change. The second one waits for the first to commit and then reads its rows.

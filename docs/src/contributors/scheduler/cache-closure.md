@@ -36,13 +36,15 @@ Runtime dependencies live in `derivation_dependency` alongside build dependencie
 
 `commit` (`gradient-graph/src/nar.rs`) runs inside the graph writer's transaction for each `CommitNar`. A pooled handle cannot be used here.
 
-1. Upsert the `cached_path` row under `FOR NO KEY UPDATE` and read `was_backed` while holding that lock. No later statement can recover this endpoint.
-2. Overwrite `references` with the line the worker reported, in order. From that line alone, `references_for_hash` can rebuild the narinfo `References:` line and the signature fingerprint byte for byte.
-3. Insert an add-only runtime dependency for each path in `references`, then update `wanted` for the producers. Skip a reference that points to a twin or to a derivation with a direct edge back to the referrer. Real Nix references never form either, and such an edge can block both closures.
-4. `seed_runtime_deps` (`gradient-db/src/graph/runtime_can_start.rs`): recount the producers from scratch. Paths with no earlier NAR become `freshly_present`; re-pushing a backed path only triggers a recount.
-5. Spread the newly complete closures to the shared builds that need them at runtime. `ripple_shared_builds_complete` can count down their missing dependencies level by level in one call of `ripple_missing_runtime_deps`, a SQL function. Then `became_fetchable` sets `fetchable` and moves the `blocking_deps` counter.
-6. Run `ripple_shared_builds_incomplete`, then `lost_fetchability`, on shared builds that a new dependency on a missing path left incomplete.
-7. Write a `cached_path_signature` row per target cache and sign each row with the cache's key. These cases leave the row unsigned. No key is in the cache, `sign_outputs` is off in the subscription, or all producing tasks keep the path private. Mark matching `derivation_output` rows cached.
+1. Take the shared build keys of the builds with the path as an output (`lock_producers_of_hashes`). The keys come before the `cached_path` lock ([Counter Locking](shared-builds.md#counter-locking)).
+2. Upsert the `cached_path` row under `FOR NO KEY UPDATE` and read `was_backed` while holding that lock. No later statement can recover this endpoint.
+3. Overwrite `references` with the line the worker reported, in order. From that line alone, `references_for_hash` can rebuild the narinfo `References:` line and the signature fingerprint byte for byte.
+4. Insert an add-only runtime dependency for each path in `references`, then update `wanted` for the producers. Skip a reference that points to a twin or to a derivation with a direct edge back to the referrer. Real Nix references never form either and such an edge can block both closures.
+5. `lock_seed_shared_builds`: take the keys of the producers, of the `freshly_present` builds and of their dependencies, then the `derivation_build` rows.
+6. `seed_runtime_deps` (`gradient-db/src/graph/runtime_can_start.rs`): recount the producers from scratch. Paths with no earlier NAR become `freshly_present`. A second push of a backed path only triggers a recount.
+7. Spread the newly complete closures to the shared builds that need them at runtime. `ripple_shared_builds_complete` can count down their missing dependencies level by level in one call of `ripple_missing_runtime_deps`, a SQL function. Then `became_fetchable` sets `fetchable` and moves the `blocking_deps` counter.
+8. Run `ripple_shared_builds_incomplete`, then `lost_fetchability`, on shared builds that a new dependency on a missing path left incomplete.
+9. Write a `cached_path_signature` row per target cache and sign each row with the cache's key. These cases leave the row unsigned. No key is in the cache, `sign_outputs` is off in the subscription, or all producing tasks keep the path private. Mark matching `derivation_output` rows cached.
 
 - **Transitions only:** Start the spread only from rows with a state change reported by the seed. Spreading from a state can drive a counter below zero, and a negative counter can never read `= 0` again.
 - **Deadlocks:** the graph writer can retry a transaction that hits `40P01`, `40001` or `25P02` up to `GRAPH_TX_ATTEMPTS` (3) times (`gradient-graph/src/writer.rs`).

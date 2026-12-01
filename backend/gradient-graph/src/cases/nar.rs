@@ -699,9 +699,50 @@ async fn the_cached_path_row_is_read_under_a_row_lock() {
     case.finish().await;
 }
 
+#[derive(Clone, Copy)]
+enum CommitFunction {
+    Single,
+    Batch,
+}
+
+async fn commit_through(
+    function: CommitFunction,
+    scoped: &gradient_db::DbContext,
+    commit: &NarCommit,
+) -> anyhow::Result<crate::messages::NarCommitted> {
+    let keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+        scoped,
+        std::slice::from_ref(commit),
+    )
+    .await;
+    match function {
+        CommitFunction::Single => crate::nar::commit(scoped, commit, &keys).await,
+        CommitFunction::Batch => {
+            crate::nar::commit_batch(scoped, std::slice::from_ref(commit), &keys)
+                .await?
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("the batch reported no commit"))
+        }
+    }
+}
+
 #[tokio::test]
 async fn two_server_instances_committing_different_contents_of_the_same_path_at_once_take_its_runtime_parent_to_zero_missing_runtime_deps_and_not_below()
  {
+    two_server_instances_commit_different_contents_of_the_same_path_at_once(CommitFunction::Single)
+        .await;
+}
+
+#[tokio::test]
+async fn two_server_instances_batch_committing_different_contents_of_the_same_path_at_once_take_its_runtime_parent_to_zero_missing_runtime_deps_and_not_below()
+ {
+    two_server_instances_commit_different_contents_of_the_same_path_at_once(CommitFunction::Batch)
+        .await;
+}
+
+async fn two_server_instances_commit_different_contents_of_the_same_path_at_once(
+    function: CommitFunction,
+) {
     let e1 = EvaluationId::now_v7();
     let seed = shape()
         .evaluation(e1)
@@ -746,12 +787,7 @@ async fn two_server_instances_committing_different_contents_of_the_same_path_at_
             let (commit, first_committed, release_first) =
                 (&commits[0], &first_committed, &release_first);
             async move {
-                let keys = crate::nar::find_object_keys_in_storage_at_batch_start(
-                    &scoped,
-                    std::slice::from_ref(commit),
-                )
-                .await;
-                let committed = crate::nar::commit(&scoped, commit, &keys).await?;
+                let committed = commit_through(function, &scoped, commit).await?;
                 first_committed.notify_one();
                 release_first.notified().await;
                 Ok(committed)
@@ -764,22 +800,20 @@ async fn two_server_instances_committing_different_contents_of_the_same_path_at_
             crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
             |scoped| {
                 let commit = &commits[1];
-                async move {
-                    let keys = crate::nar::find_object_keys_in_storage_at_batch_start(
-                        &scoped,
-                        std::slice::from_ref(commit),
-                    )
-                    .await;
-                    crate::nar::commit(&scoped, commit, &keys).await
-                }
+                async move { commit_through(function, &scoped, commit).await }
             },
         );
         tokio::pin!(second);
-        let waiting = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
-        assert!(
-            waiting.is_err(),
-            "the second instance passed the first: {waiting:?}"
+        let lock_waits = format!(
+            "SELECT wait_event_type FROM pg_stat_activity WHERE datname = '{}' AND wait_event_type = 'Lock'",
+            case.db.name()
         );
+        while case.db.texts(&lock_waits).await.is_empty() {
+            tokio::select! {
+                passed = &mut second => panic!("the second instance passed the first: {passed:?}"),
+                () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
         release_first.notify_one();
         second.await
     };
