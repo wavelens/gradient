@@ -34,7 +34,7 @@ use crate::messages::{NarCommit, NarCommitContent, NarCommitted, StoredContentPr
 
 /// The commit must run inside the graph writer's transaction only.
 /// A pooled handle would release the presence row lock with its statement and race the retires.
-/// The shared build locks are always taken after the `cached_path` lock, never before.
+/// Locks are taken in this order: the producers' shared build keys, then the `cached_path` rows, then the `derivation_build` rows.
 pub(crate) async fn commit(
     ctx: &DbContext,
     c: &NarCommit,
@@ -50,12 +50,12 @@ pub(crate) async fn commit(
         "NarCommit must run inside a transaction: the complete-closure endpoint it decides from and the shared build locks it takes are only held under one",
     )?;
 
+    let producers =
+        gradient_db::graph::reachability::lock_producers_of_hashes(txn, &[sp.hash().to_owned()])
+            .await?;
     let upserted = upsert_cached_path(db, sp.hash(), sp.name(), c, existing_object_keys).await?;
     let (created, was_backed) = (upserted.created, upserted.was_backed);
     let references = upserted.committed_store_path_references();
-
-    let producers =
-        gradient_db::graph::reachability::producers_of_hashes(txn, &[sp.hash().to_owned()]).await?;
 
     let referenced =
         gradient_db::graph::runtime_dependencies::producers_of_tokens(txn, &references).await?;
@@ -83,8 +83,9 @@ pub(crate) async fn commit(
         )
         .await?
     };
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &producers).await?;
     let seeded =
-        gradient_db::graph::runtime_can_start::seed_runtime_deps(txn, &freshly_present, &producers)
+        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
             .await?;
     let owners = if was_backed {
         Vec::new()
@@ -148,6 +149,8 @@ pub(crate) async fn commit_batch(
         anyhow::bail!("a NAR batch commits each path once");
     }
 
+    let recounted =
+        gradient_db::graph::reachability::lock_producers_of_hashes(txn, &hashes).await?;
     let upserted = upsert_cached_paths(db, commits, &paths, existing_object_keys).await?;
     let references: Vec<Vec<String>> = upserted
         .iter()
@@ -167,9 +170,9 @@ pub(crate) async fn commit_batch(
             txn, &fresh,
         )
         .await?;
-    let recounted = gradient_db::graph::reachability::producers_of_hashes(txn, &hashes).await?;
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &recounted).await?;
     let seeded =
-        gradient_db::graph::runtime_can_start::seed_runtime_deps(txn, &freshly_present, &recounted)
+        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
             .await?;
     let owners = gradient_db::graph::reachability::derivations_with_hashes(txn, &fresh).await?;
     advance_shared_builds(ctx, txn, &seeded.complete, &owners).await?;

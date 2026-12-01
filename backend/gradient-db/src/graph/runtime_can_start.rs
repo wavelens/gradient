@@ -6,7 +6,7 @@
 
 //! The seed cannot read the transition off the row it is writing.
 //! The commit making an output present wrote `cached_path` one statement earlier.
-//! `freshly_present` is the caller's endpoint for that transition.
+//! `freshly_present` is the caller's record of that transition, read under the shared build key taken before its write.
 //! A freshly present dependency still counts as missing for a referrer in the same seed, since its own ripple subtracts it.
 //! A re-push of an already backed path must not count as fresh.
 
@@ -16,7 +16,7 @@ use gradient_entity::build::BuildStatus;
 use gradient_types::{CachedPathId, DerivationId, EvaluationId};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, QueryResult, TransactionTrait};
 
-use crate::graph::can_start::{ids, lock_shared_builds};
+use crate::graph::can_start::{SeedLock, ids, lock_shared_builds};
 use crate::graph::predicates::{
     content_variant_trusted_by_all_projects_with_live_job_on_shared_build,
     incomplete_shared_builds_sql, shared_build_complete_predicate, shared_builds_not_present_sql,
@@ -254,11 +254,12 @@ fn derivation_ids(rows: &[QueryResult]) -> Vec<DerivationId> {
 }
 
 pub async fn seed_runtime_deps(
-    txn: &DatabaseTransaction,
+    lock: &SeedLock<'_>,
     freshly_present: &[DerivationId],
-    recounted: &[DerivationId],
 ) -> Result<Seeded, DbErr> {
-    let mut seed: BTreeMap<DerivationId, bool> = recounted.iter().map(|d| (*d, false)).collect();
+    let txn = lock.txn;
+    let mut seed: BTreeMap<DerivationId, bool> =
+        lock.derivations.iter().map(|d| (*d, false)).collect();
     seed.extend(freshly_present.iter().map(|d| (*d, true)));
     if seed.is_empty() {
         return Ok(Seeded::default());
@@ -266,7 +267,6 @@ pub async fn seed_runtime_deps(
 
     let sorted: Vec<DerivationId> = seed.keys().copied().collect();
     let fresh: Vec<bool> = seed.values().copied().collect();
-    let _lock = crate::graph::can_start::lock_seed_shared_builds(txn, &sorted).await?;
     let rows = txn
         .query_all_raw(SEED_MISSING_RUNTIME_DEPS.bind([ids(&sorted), fresh.into()]))
         .await?;
@@ -678,13 +678,19 @@ mod tests {
         let mut versions = Vec::new();
         for _ in 0..2 {
             let txn = connection.begin().await.unwrap();
-            seed_runtime_deps(&txn, &[], &[parent_id]).await.unwrap();
+            let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[parent_id])
+                .await
+                .unwrap();
+            seed_runtime_deps(&lock, &[]).await.unwrap();
             txn.commit().await.unwrap();
             counts.push(db.shared_build(&parent).await.missing_runtime_deps);
             versions.extend(db.texts(&row_version).await);
         }
         let txn = connection.begin().await.unwrap();
-        let fresh = seed_runtime_deps(&txn, &[landed_id], &[]).await.unwrap();
+        let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[landed_id])
+            .await
+            .unwrap();
+        let fresh = seed_runtime_deps(&lock, &[landed_id]).await.unwrap();
         txn.commit().await.unwrap();
         db.finish().await;
 
@@ -734,9 +740,10 @@ mod tests {
             .into_connection();
 
         let txn = db.begin().await.unwrap();
-        let moved = seed_runtime_deps(&txn, &[], &[settled, flipped])
+        let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[settled, flipped])
             .await
             .unwrap();
+        let moved = seed_runtime_deps(&lock, &[]).await.unwrap();
         txn.commit().await.unwrap();
 
         assert_eq!(moved.complete, vec![flipped, parent]);
@@ -772,7 +779,10 @@ mod tests {
             .into_connection();
 
         let txn = db.begin().await.unwrap();
-        let moved = seed_runtime_deps(&txn, &[landed], &[]).await.unwrap();
+        let lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &[landed])
+            .await
+            .unwrap();
+        let moved = seed_runtime_deps(&lock, &[landed]).await.unwrap();
         txn.commit().await.unwrap();
 
         assert_eq!(moved.complete, vec![landed]);

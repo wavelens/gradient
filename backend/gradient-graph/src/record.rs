@@ -281,8 +281,10 @@ fn flip_cache_available_sql() -> String {
          updated_at = (now() AT TIME ZONE 'UTC') \
          WHERE db.derivation = ANY($1::uuid[]) AND NOT db.cache_available \
            AND db.status NOT IN ({terminal_success}) \
-         RETURNING db.derivation, db.unneeded_outputs <> '{{}}' AS partial",
+         RETURNING db.derivation, \
+                   db.unneeded_outputs <> '{{}}' AND NOT {present_before} AS freshly_present",
         terminal_success = gradient_db::sql::status::build_in(&BuildStatus::TERMINAL_SUCCESS),
+        present_before = gradient_db::graph::predicates::present_predicate("old"),
     )
 }
 
@@ -902,8 +904,10 @@ impl BatchWriter<'_> {
         let mut changes = gradient_db::graph::can_start::update_and_settle_need(txn, &wanted_by)
             .await?
             .changes;
+        let seed_lock =
+            gradient_db::graph::can_start::lock_seed_shared_builds(txn, &wanted_by).await?;
         let seeded =
-            gradient_db::graph::runtime_can_start::seed_runtime_deps(txn, &[], &wanted_by).await?;
+            gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &[]).await?;
         if !seeded.incomplete.is_empty() {
             let lock =
                 gradient_db::graph::can_start::lock_shared_builds(txn, &seeded.incomplete).await?;
@@ -1461,7 +1465,7 @@ fn substitutable(
 
 struct Flipped {
     all: Vec<DerivationId>,
-    partly: Vec<DerivationId>,
+    freshly_present: Vec<DerivationId>,
 }
 
 async fn flip_cache_available<C: ConnectionTrait>(
@@ -1471,7 +1475,7 @@ async fn flip_cache_available<C: ConnectionTrait>(
     if substitutable.shared_builds.is_empty() {
         return Ok(Flipped {
             all: Vec::new(),
-            partly: Vec::new(),
+            freshly_present: Vec::new(),
         });
     }
 
@@ -1492,7 +1496,7 @@ async fn flip_cache_available<C: ConnectionTrait>(
 
     let mut flipped = Flipped {
         all: Vec::new(),
-        partly: Vec::new(),
+        freshly_present: Vec::new(),
     };
     for row in &rows {
         let Ok(derivation) = row.try_get::<uuid::Uuid>("", "derivation") else {
@@ -1500,8 +1504,8 @@ async fn flip_cache_available<C: ConnectionTrait>(
         };
         let derivation = DerivationId::new(derivation);
         flipped.all.push(derivation);
-        if row.try_get::<bool>("", "partial").unwrap_or(false) {
-            flipped.partly.push(derivation);
+        if row.try_get::<bool>("", "freshly_present").unwrap_or(false) {
+            flipped.freshly_present.push(derivation);
         }
     }
 
@@ -1641,12 +1645,13 @@ async fn substitute_available(
     let needed = gradient_db::graph::needed_outputs::needed_outputs(db, &partial)
         .await
         .context("find the outputs a wanted parent needs")?;
+    let seed_lock =
+        gradient_db::graph::can_start::lock_seed_shared_builds(txn, shared_builds).await?;
     let flipped = flip_cache_available(db, substitutable(&outputs, available, &needed)).await?;
 
     let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
-        txn,
-        &flipped.partly,
-        shared_builds,
+        &seed_lock,
+        &flipped.freshly_present,
     )
     .await?;
     if !seeded.complete.is_empty() {

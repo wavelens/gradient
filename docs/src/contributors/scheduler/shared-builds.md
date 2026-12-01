@@ -119,6 +119,8 @@ The counters stay correct even without serialisation by the graph writer. Multip
 - Take the dependency keys in shared mode for a seed that has `blocking_deps` or `missing_runtime_deps`.
 - Hold the shared build key exclusively for a change to the complete-closure state or to `fetchable`. Place this exclusive hold before the spread reads edges into the shared build.
 - Two transactions of this kind can collide: a seed and a concurrent state change. The second one waits for the first to commit and then reads its rows.
+- Writers that add stored outputs take the producers' keys before the read of the previous state. A NAR commit must take them before its `cached_path` read. A substitution must take them before `FLIP_CACHE_AVAILABLE`.
+- Only a shared build without a complete closure before that write can pass its new state to the builds that want it. A second server instance with the same store path must wait for the first commit and can then find the path already stored.
 - Shared keys never block each other. A dependency referenced by every `.drv` (`source-stdenv.sh`) therefore causes no queueing.
 - `wanted` is the exception. `update_need` can lock only its roots. The `recount_wanted` step of the consistency check can correct drift. A lost update can leave a shared build in the `Skipped` state until the next check runs.
 

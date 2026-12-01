@@ -65,6 +65,26 @@ pub async fn producers_of_hashes_with_output_not_in_shared_build_unneeded_output
     .await
 }
 
+fn lock_producers_of_hashes_sql() -> String {
+    let (with, filter) = crate::graph::shared_build_guard::producer_filter("$1");
+    format!(
+        "WITH {with} SELECT DISTINCT o.derivation FROM derivation_output o \
+         WHERE o.hash = ANY($1) AND {filter}"
+    )
+}
+
+crate::sql_fn! {
+    LOCK_PRODUCERS_OF_HASHES = lock_producers_of_hashes_sql,
+        params = [CachedPathHashes(64)];
+}
+
+pub async fn lock_producers_of_hashes<C: ConnectionTrait>(
+    db: &C,
+    hashes: &[String],
+) -> Result<Vec<DerivationId>, DbErr> {
+    query_distinct_producer_derivation_ids_for_hashes(db, &LOCK_PRODUCERS_OF_HASHES, hashes).await
+}
+
 async fn query_distinct_producer_derivation_ids_for_hashes<C: ConnectionTrait>(
     db: &C,
     query: &crate::sql::Query,
