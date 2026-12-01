@@ -276,6 +276,84 @@ async fn second_build_output_report_in_same_dispatch_is_ignored_and_first_report
 }
 
 #[tokio::test]
+async fn a_build_metric_row_copies_the_derivation_values_and_follows_the_retry_job_of_its_worker() {
+    let case = SchedulerCase::start_with(
+        shape()
+            .one(EvaluationId::now_v7(), A, A_OUT)
+            .named_output(B_OUT, "dev")
+            .feature("kvm")
+            .feature("big-parallel")
+            .derivation_option(|d| d.prefer_local_build = true),
+        |c| c.build.retry_backoff_secs = 1,
+    )
+    .await;
+    case.connect(W1, w_all().features(&["kvm", "big-parallel"]))
+        .await;
+    let a = case.key(A).await;
+    let copied_values = async || {
+        case.derivation_metrics(A)
+            .await
+            .into_iter()
+            .map(|m| {
+                (
+                    m.required_features,
+                    m.prefer_local_build,
+                    m.output_count,
+                    m.output_hashes,
+                    m.output_nar_bytes,
+                    m.dispatched_job,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |dispatched_job| {
+        vec![(
+            vec!["big-parallel".to_owned(), "kvm".to_owned()],
+            true,
+            2,
+            vec![B_OUT.to_owned(), A_OUT.to_owned()],
+            None,
+            Some(dispatched_job),
+        )]
+    };
+
+    let a1 = claim(&case, W1).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(
+        W1,
+        &a,
+        vec![build_output(A, A_OUT)],
+        false,
+        Some(BuildMetrics {
+            build_time_ms: Some(3000),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        copied_values().await,
+        expected(a1),
+        "after 1: derivation_metric(A)"
+    );
+    case.check("step 1").await;
+
+    case.fail(W1, &a, a1, transient("upload failed")).await;
+    retry_after(&case, 1.2).await;
+    let a2 = take(&case, W1, &a).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(W1, &a, vec![build_output(A, A_OUT)], false, None)
+        .await;
+    assert_eq!(
+        copied_values().await,
+        expected(a2),
+        "after 2: derivation_metric(A)"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn build_output_for_other_projects_build_id_is_ignored() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT).one(e2, B, B_OUT)).await;

@@ -32,7 +32,7 @@ pub async fn build_inputs_of<C: ConnectionTrait>(
 }
 
 crate::sql! {
-    BUILD_METRIC_DERIVATION_TRAITS = r#"
+    BUILD_METRIC_VALUES_COPIED_FROM_DERIVATION = r#"
 SELECT
     coalesce((SELECT array_agg(input.pname ORDER BY input.pname)
               FROM (SELECT DISTINCT coalesce(nullif(d.pname, ''),
@@ -48,15 +48,28 @@ SELECT
     coalesce((SELECT array_agg(o.hash ORDER BY o.name COLLATE "C") FILTER (WHERE o.hash IS NOT NULL)
               FROM derivation_output o WHERE o.derivation = $1),
              '{}') AS output_hashes,
-    (SELECT sum(coalesce(o.nar_size,
-                         (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash)))::bigint
-     FROM derivation_output o WHERE o.derivation = $1) AS output_nar_bytes
+    (SELECT CASE WHEN count(*) = count(sized.nar_size) THEN sum(sized.nar_size)::bigint END
+     FROM derivation_output o
+     CROSS JOIN LATERAL (
+         SELECT coalesce(o.nar_size, (SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = o.hash))
+                    AS nar_size
+     ) sized
+     WHERE o.derivation = $1) AS output_nar_bytes
 "#,
         params = [DerivationId];
+
+    POINT_NEWEST_BUILD_METRIC_ROW_OF_WORKER_AT_RETRY_JOB = r#"
+UPDATE derivation_metric SET dispatched_job = $2
+WHERE id = (SELECT m.id
+            FROM derivation_metric m JOIN dispatched_job j ON j.id = $2 AND j.worker_id = m.worker_id
+            WHERE m.derivation = $1
+            ORDER BY m.created_at DESC LIMIT 1)
+"#,
+        params = [DerivationId, NewUuid];
 }
 
 #[derive(Debug, Default, PartialEq, sea_orm::FromQueryResult)]
-pub struct BuildMetricDerivationTraits {
+pub struct BuildMetricValuesCopiedFromDerivation {
     pub input_pnames: Vec<String>,
     pub required_features: Vec<String>,
     pub output_count: i32,
@@ -64,17 +77,31 @@ pub struct BuildMetricDerivationTraits {
     pub output_nar_bytes: Option<i64>,
 }
 
-pub async fn build_metric_derivation_traits<C: ConnectionTrait>(
+pub async fn build_metric_values_copied_from_derivation<C: ConnectionTrait>(
     db: &C,
     derivation: DerivationId,
-) -> Result<BuildMetricDerivationTraits, DbErr> {
+) -> Result<BuildMetricValuesCopiedFromDerivation, DbErr> {
     use sea_orm::FromQueryResult;
-    Ok(BuildMetricDerivationTraits::find_by_statement(
-        BUILD_METRIC_DERIVATION_TRAITS.bind([sea_orm::Value::Uuid(Some(derivation.into_inner()))]),
+    Ok(BuildMetricValuesCopiedFromDerivation::find_by_statement(
+        BUILD_METRIC_VALUES_COPIED_FROM_DERIVATION
+            .bind([sea_orm::Value::Uuid(Some(derivation.into_inner()))]),
     )
     .one(db)
     .await?
     .unwrap_or_default())
+}
+
+pub async fn point_newest_build_metric_row_of_worker_at_retry_job<C: ConnectionTrait>(
+    db: &C,
+    derivation: DerivationId,
+    retry_job: DispatchedJobId,
+) -> Result<(), DbErr> {
+    db.execute_raw(POINT_NEWEST_BUILD_METRIC_ROW_OF_WORKER_AT_RETRY_JOB.bind([
+        sea_orm::Value::Uuid(Some(derivation.into_inner())),
+        sea_orm::Value::Uuid(Some(retry_job.into_inner())),
+    ]))
+    .await?;
+    Ok(())
 }
 
 crate::sql! {

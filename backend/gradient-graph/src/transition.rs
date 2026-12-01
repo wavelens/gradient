@@ -659,22 +659,37 @@ async fn build_output(
     } else {
         policy::BuildEnd::Built
     };
-    if let Some(metrics) = policy::history_sample(metrics, end) {
-        let build_report_sender_worker =
-            find_worker_project_and_credentials_for_dispatched_job(ctx, Some(dispatched_job))
+    match policy::history_sample(metrics, end) {
+        Some(metrics) => {
+            let build_report_sender_worker =
+                find_worker_project_and_credentials_for_dispatched_job(ctx, Some(dispatched_job))
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(%derivation_build, %dispatched_job, error = %e, "Failed to read the worker and project for the dispatched job. The row for the build metric persisted without a worker, credentials, or project.");
+                        None
+                    });
+            write_derivation_metric_history_row_for_build_attempt(
+                ctx,
+                &shared_build,
+                derivation_id,
+                &metrics,
+                build_report_sender_worker,
+            )
+            .await;
+        }
+        None if end == policy::BuildEnd::Built => {
+            if let Err(e) =
+                gradient_db::derivation_dependencies::point_newest_build_metric_row_of_worker_at_retry_job(
+                    &ctx.worker_db,
+                    derivation_id,
+                    dispatched_job,
+                )
                 .await
-                .unwrap_or_else(|e| {
-                    warn!(%derivation_build, %dispatched_job, error = %e, "Failed to read the worker and project for the dispatched job. The row for the build metric persisted without a worker, credentials, or project.");
-                    None
-                });
-        write_derivation_metric_history_row_for_build_attempt(
-            ctx,
-            &shared_build,
-            derivation_id,
-            &metrics,
-            build_report_sender_worker,
-        )
-        .await;
+            {
+                warn!(%derivation_build, %dispatched_job, error = %e, "Failed to link the build metric row to the retry job. The upload time of this build is missing from the build history.");
+            }
+        }
+        None => {}
     }
 
     info!(%build_id, output_count = outputs.len(), "build outputs recorded");
@@ -1404,7 +1419,7 @@ async fn write_derivation_metric_history_row_for_build_attempt(
         }
     };
 
-    let traits = gradient_db::derivation_dependencies::build_metric_derivation_traits(
+    let copied = gradient_db::derivation_dependencies::build_metric_values_copied_from_derivation(
         &ctx.worker_db,
         derivation_id,
     )
@@ -1426,12 +1441,12 @@ async fn write_derivation_metric_history_row_for_build_attempt(
         concurrent_builds: metrics.concurrent_builds.map(|v| v as i32),
         build_cores: metrics.build_cores.map(|v| v as i32),
         cpu_core_score: metrics.cpu_core_score.map(|v| v as i32),
-        input_pnames: Some(traits.input_pnames),
-        required_features: traits.required_features,
+        input_pnames: Some(copied.input_pnames),
+        required_features: copied.required_features,
         prefer_local_build: derivation.prefer_local_build,
-        output_count: traits.output_count,
-        output_hashes: traits.output_hashes,
-        output_nar_bytes: traits.output_nar_bytes,
+        output_count: copied.output_count,
+        output_hashes: copied.output_hashes,
+        output_nar_bytes: copied.output_nar_bytes,
         dispatched_job: build_report_sender_worker
             .as_ref()
             .map(|sender| sender.dispatched_job),

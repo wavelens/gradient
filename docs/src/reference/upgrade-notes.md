@@ -823,9 +823,11 @@ The checks in [Uploads](#uploads) apply to uploads from all workers.
 - Kills recorded for another project on a worker that this project does not trust do not lower the core count for this project. Kills of other projects never block the free retry.
 - The new nullable columns `worker_registration`, `team_worker`, `project` in table `derivation_metric` come from a migration. No action needed.
 - A migration copies the derivation traits, output hashes, output NAR size and dispatched job into each `derivation_metric` row. The table loses its foreign key to `derivation`.
-- Build history now outlives garbage collection of the derivation. Rows stay until `retentionDays` and the table grows faster.
+- Build history now outlives garbage collection of the derivation. Garbage collection can no longer limit the size of table `derivation_metric`. Rows stay until the `retentionDays` pass can delete them.
+- Instances with `retentionDays = 0` keep every row and the table can grow without limit.
+- The scheduler can load at most the last 90 days of build history into memory, also with a longer `retentionDays` or `retentionDays = 0`.
 - The migration fills existing rows in one pass. Expect seconds to minutes for millions of rows (estimate). No action needed.
-- Instance totals on the dashboard now include builds of derivations deleted by garbage collection.
+- The instance-wide CPU time on the dashboard can include builds of deleted derivations. The CPU time across selected projects still can't include them. Both totals can differ even on an instance with a single project.
 
 ```text
 ran out of memory with 1 core

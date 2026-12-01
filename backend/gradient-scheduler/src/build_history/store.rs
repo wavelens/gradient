@@ -460,7 +460,7 @@ mod tests {
      {
         use gradient_entity::{derivation, derivation_metric, project, user, worker_registration};
         use gradient_fixtures::ids::{project_id, user_id};
-        use gradient_fixtures::{rows, test_date};
+        use gradient_fixtures::rows;
 
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let conn = db.connection();
@@ -500,7 +500,8 @@ mod tests {
                 worker_id: "main-worker".into(),
                 worker_registration: Some(main_project_worker_registration.id),
                 project: Some(project_id()),
-                created_at: test_date(),
+                output_count: 1,
+                created_at: gradient_types::now(),
                 ..Default::default()
             },
         )
@@ -583,6 +584,7 @@ mod tests {
                 worker_id: "main-worker".into(),
                 worker_registration: Some(registration.id),
                 project: Some(project_id()),
+                output_count: 1,
                 created_at: gradient_types::now(),
                 ..Default::default()
             },
