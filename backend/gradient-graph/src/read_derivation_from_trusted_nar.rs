@@ -129,7 +129,7 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
         .flatten()
         .map(|stored| stored.hash().to_owned())
         .collect::<Vec<_>>();
-    let mut variants_by_hash =
+    let variants_by_hash =
         trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
             db,
             project,
@@ -145,7 +145,8 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
             let variants = stored
                 .as_ref()
                 .ok()
-                .and_then(|stored| variants_by_hash.remove(stored.hash()))
+                .and_then(|stored| variants_by_hash.get(stored.hash()))
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             async move {
                 read_and_verify_first_valid_trusted_variant(
@@ -153,16 +154,23 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
                     mapper,
                     &stored?,
                     drv_path,
-                    &variants,
+                    variants,
                 )
                 .await
             }
         })
         .collect::<Vec<_>>();
-    Ok(futures::stream::iter(reads)
-        .buffered(MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS)
-        .collect()
-        .await)
+    let mut reads =
+        futures::stream::iter(reads).buffered(MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS);
+    let mut results_up_to_first_unverified_file = Vec::with_capacity(drv_paths.len());
+    while let Some(result) = reads.next().await {
+        let verified = matches!(result, Ok(Some(_)));
+        results_up_to_first_unverified_file.push(result);
+        if !verified {
+            break;
+        }
+    }
+    Ok(results_up_to_first_unverified_file)
 }
 
 async fn read_and_verify_first_valid_trusted_variant(
