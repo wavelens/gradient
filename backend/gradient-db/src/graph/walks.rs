@@ -249,9 +249,35 @@ pub fn need_walk_dependency_recursive_cte_body_until_after_index_lookup(
     )
 }
 
+pub fn open_closure_below_seed_cte_until(name: &str, seed_select: &str, stop_at: &str) -> String {
+    let seed_name = format!("{name}_seed");
+    let first_step = closure_step(
+        &seed_name,
+        None,
+        stop_at,
+        &builder_predicate("dep", "w"),
+        None,
+    );
+    format!(
+        "WITH RECURSIVE {seed_name}(evaluation, derivation, builder) AS ({seed_select}), {}",
+        open_closure_cte_body_until(name, &first_step, None, stop_at)
+    )
+}
+
 fn closure_cte_body(
     name: &str,
     seed_select: &str,
+    within: Option<&str>,
+    stop_at: &str,
+    builder: &str,
+    render_stop_condition: Option<&dyn Fn(&str) -> String>,
+) -> String {
+    let step = closure_step(name, within, stop_at, builder, render_stop_condition);
+    format!("{name}(evaluation, derivation, builder) AS ({seed_select} UNION {step})")
+}
+
+fn closure_step(
+    source: &str,
     within: Option<&str>,
     stop_at: &str,
     builder: &str,
@@ -270,7 +296,7 @@ fn closure_cte_body(
         ),
     };
     let step = lateral_step(
-        name,
+        source,
         "c.evaluation, s.next, s.builder",
         &format!(
             "SELECT e.dependency AS next, ({builder}) AS builder{step_columns} \
@@ -282,8 +308,7 @@ fn closure_cte_body(
             open = open_predicate("dep"),
         ),
     ) + &step_stop;
-    let step = within_step(step, "t.evaluation, t.next, t.builder", within);
-    format!("{name}(evaluation, derivation, builder) AS ({seed_select} UNION {step})")
+    within_step(step, "t.evaluation, t.next, t.builder", within)
 }
 
 #[cfg(test)]
