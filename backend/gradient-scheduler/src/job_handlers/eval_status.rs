@@ -352,6 +352,7 @@ impl Scheduler {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let bases = stored_paths.iter().map(StorePath::base).collect::<Vec<_>>();
+        let reported_count = reported.len();
         let records = load_verified_trusted_derivation_records(
             &self.db.worker_db,
             &self.db.storage.nar_storage,
@@ -365,7 +366,7 @@ impl Scheduler {
             "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
         })?;
 
-        reported
+        let verified = reported
             .into_iter()
             .zip(stored_paths.iter().zip(&bases))
             .zip(records)
@@ -393,7 +394,15 @@ impl Scheduler {
                     closure_checked_hash_modulo: None,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        if verified.len() < reported_count {
+            warn!(%project, verified = verified.len(), reported = reported_count, "The read of the reported derivation files ended early without a failed file");
+            return Err(
+                "The server didn't read every reported derivation file. Run the evaluation again."
+                    .to_owned(),
+            );
+        }
+        Ok(verified)
     }
 
     async fn record_report_batch_save_failure_and_mark_evaluation_failed(

@@ -403,8 +403,15 @@ mod tests {
 
     #[tokio::test]
     async fn adopt_pending_closures_names_open_builds_and_skips_finished_evaluations() {
-        let [named, unnamed, deeper_named, deeper_unnamed, closed, failed] =
-            ["1", "2", "3", "4", "5", "6"];
+        let [
+            named,
+            unnamed,
+            deeper_named,
+            deeper_unnamed,
+            deepest_unnamed,
+            closed,
+            failed,
+        ] = ["1", "2", "3", "4", "b", "5", "6"];
         let [live_root, live_below, done_root, done_below] = ["7", "8", "9", "a"];
         let (first, second, finished) = (
             EvaluationId::now_v7(),
@@ -431,6 +438,10 @@ mod tests {
             .job()
             .depends_on(&path(deeper_unnamed))
             .derivation(&path(deeper_unnamed))
+            .walked()
+            .probed()
+            .depends_on(&path(deepest_unnamed))
+            .derivation(&path(deepest_unnamed))
             .derivation(&path(closed))
             .output(&closed.repeat(32))
             .build_status(BuildStatus::Completed)
@@ -462,7 +473,15 @@ mod tests {
         let one_evaluation = adopt_pending_closure(&connection, first).await.unwrap();
         let live = adopt_pending_closures(&connection).await.unwrap();
         let again = adopt_pending_closures(&connection).await.unwrap();
-        let expected_one = sorted_pairs(&db, &[(first, unnamed), (first, deeper_unnamed)]).await;
+        let expected_one = sorted_pairs(
+            &db,
+            &[
+                (first, unnamed),
+                (first, deeper_unnamed),
+                (first, deepest_unnamed),
+            ],
+        )
+        .await;
         let expected_live = sorted_pairs(&db, &[(second, live_below)]).await;
         let (one_evaluation, live) = (sorted(one_evaluation), sorted(live));
         db.finish().await;
