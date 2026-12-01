@@ -6,7 +6,7 @@
 
 use crate::graph::{
     predicates::{builder_predicate, open_predicate},
-    walks::{open_closure_cte, open_closure_cte_until},
+    walks::{open_closure_below_seed_cte_until, open_closure_cte, open_closure_cte_until},
 };
 
 use gradient_entity::evaluation::EvaluationStatus;
@@ -79,7 +79,7 @@ const ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL: &str = "E
 static ADOPT_EVAL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{cte} {insert}",
-        cte = open_closure_cte_until(
+        cte = open_closure_below_seed_cte_until(
             "pending",
             &named_open("bj.evaluation = $1"),
             ADOPTION_WALK_STOP_WHEN_EVALUATION_ALREADY_NAMES_DEPENDENCY_SQL,
