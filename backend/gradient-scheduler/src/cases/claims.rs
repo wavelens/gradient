@@ -2356,10 +2356,15 @@ async fn c40_a_restored_idle_slot_needs_free_capacity() {
     case.check("step 1").await;
 
     case.scheduler
-        .cast(crate::actor::SchedulerMsg::RestoreIdleSlot {
-            worker: W1.to_owned(),
-            kind: JobKind::Build,
-        })
+        .call(
+            |reply| crate::actor::SchedulerMsg::ReturnUnclaimedAssignment {
+                worker: W1.to_owned(),
+                job_id: "build-of-another-request".to_owned(),
+                kind: JobKind::Build,
+                reason: crate::actor::UnclaimedReason::ClaimFailed,
+                reply,
+            },
+        )
         .await
         .expect("the scheduler core takes the message");
     assert!(
@@ -2369,6 +2374,36 @@ async fn c40_a_restored_idle_slot_needs_free_capacity() {
             .contains(&(W1.into(), SlotKind::Build)),
         "after 2: idle_slots does not contain (W1, Build)"
     );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn c41_a_resync_admits_untracked_builds_without_waking_the_kick_pass() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let build_kick = case.scheduler.build_kick.clone();
+    case.ctx
+        .memory
+        .startable_set
+        .on_move(move || build_kick.kick());
+    let kicks = || {
+        case.scheduler
+            .build_kick
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let a = case.key(A).await;
+
+    let before = kicks();
+    case.resync_startable_set().await;
+    assert!(case.pending(&a).await, "after 1: pending(build:A)");
+    assert_eq!(kicks(), before, "after 1: kicks");
+    case.check("step 1").await;
+
+    case.resync_startable_set().await;
+    assert!(case.pending(&a).await, "after 2: pending(build:A)");
+    assert_eq!(kicks(), before, "after 2: kicks");
     case.check("step 2").await;
 
     case.finish().await;

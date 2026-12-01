@@ -953,6 +953,14 @@ pub(crate) async fn admit_startable_moves(scheduler: &Scheduler) -> anyhow::Resu
     }
 
     let StartableMoves { entered, left } = scheduler.db.memory.startable_set.take();
+    admit_startable_derivations(scheduler, entered, left).await
+}
+
+async fn admit_startable_derivations(
+    scheduler: &Scheduler,
+    entered: HashSet<DerivationId>,
+    left: HashSet<DerivationId>,
+) -> anyhow::Result<()> {
     if entered.is_empty() && left.is_empty() {
         return Ok(());
     }
@@ -1003,13 +1011,12 @@ pub(crate) async fn admit_untracked_startable_builds(
         .map(|a| crate::jobs::build_job_key(a.id))
         .collect();
     let untracked: HashSet<String> = scheduler.untracked(keys).await.into_iter().collect();
-    scheduler.db.memory.startable_set.enter(
-        shared_builds
-            .iter()
-            .filter(|a| untracked.contains(&crate::jobs::build_job_key(a.id)))
-            .map(|a| a.derivation),
-    );
-    admit_startable_moves(scheduler).await
+    let entered = shared_builds
+        .iter()
+        .filter(|a| untracked.contains(&crate::jobs::build_job_key(a.id)))
+        .map(|a| a.derivation)
+        .collect();
+    admit_startable_derivations(scheduler, entered, HashSet::new()).await
 }
 
 async fn enqueue_startable_shared_builds(

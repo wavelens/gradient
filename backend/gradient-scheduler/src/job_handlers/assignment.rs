@@ -17,7 +17,7 @@ use gradient_types::*;
 use gradient_wire::types::JobKind;
 
 use crate::Scheduler;
-use crate::actor::{AssignOutcome, JobRequestOrigin, SchedulerMsg};
+use crate::actor::{AssignOutcome, JobRequestOrigin, SchedulerMsg, UnclaimedReason};
 use crate::jobs::{Assignment, AssignmentRecord};
 
 const CLAIM_ATTEMPTS: usize = 3;
@@ -71,14 +71,23 @@ impl Scheduler {
                     return Some(a);
                 }
                 Ok(false) => {
-                    self.claim_lost(worker_id, &a).await;
-                    self.restore_idle_slot(worker_id, &kind).await;
+                    self.return_unclaimed_assignment(
+                        worker_id,
+                        &a,
+                        &kind,
+                        UnclaimedReason::ClaimLost,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     warn!(error = format!("{e:#}"), %worker_id, job_id = %a.job_id(), "dispatch record not written; assignment withdrawn");
-                    self.withdraw_unclaimed_assignment(worker_id, a.job_id())
-                        .await;
-                    self.restore_idle_slot(worker_id, &kind).await;
+                    self.return_unclaimed_assignment(
+                        worker_id,
+                        &a,
+                        &kind,
+                        UnclaimedReason::ClaimFailed,
+                    )
+                    .await;
                     return None;
                 }
             }
@@ -88,35 +97,34 @@ impl Scheduler {
         None
     }
 
-    async fn withdraw_unclaimed_assignment(&self, worker_id: &str, job_id: &str) {
-        if gradient_db::scheduling::assignment_record::exec_job_of_key(job_id).is_some() {
-            return self.exec_rejected(worker_id, job_id).await;
-        }
-        let worker = worker_id.to_owned();
-        let job_id = job_id.to_owned();
-        let _ = self
-            .call(|reply| SchedulerMsg::WithdrawUnclaimedAssignment {
+    async fn return_unclaimed_assignment(
+        &self,
+        worker_id: &str,
+        a: &Assignment,
+        kind: &JobKind,
+        reason: UnclaimedReason,
+    ) {
+        let (worker, job_id, kind) = (worker_id.to_owned(), a.job_id().to_owned(), kind.clone());
+        let exec_attempt = self
+            .call(|reply| SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
                 job_id,
+                kind,
+                reason,
                 reply,
             })
-            .await;
-    }
-
-    async fn restore_idle_slot(&self, worker_id: &str, kind: &JobKind) {
-        let _ = self
-            .cast(SchedulerMsg::RestoreIdleSlot {
-                worker: worker_id.to_owned(),
-                kind: kind.clone(),
-            })
-            .await;
-    }
-
-    async fn claim_lost(&self, worker_id: &str, a: &Assignment) {
-        info!(%worker_id, job_id = %a.job_id(), "claim lost; dropped from the tracker");
-        self.drop_assignment(worker_id, a.job_id()).await;
-        if let crate::jobs::PendingJob::Build(b) = &a.pending {
-            self.db.memory.startable_set.enter([b.derivation]);
+            .await
+            .ok()
+            .flatten();
+        match (reason, &a.pending, exec_attempt) {
+            (UnclaimedReason::ClaimLost, crate::jobs::PendingJob::Build(b), _) => {
+                self.db.memory.startable_set.enter([b.derivation]);
+            }
+            (UnclaimedReason::ClaimFailed, _, Some(attempt)) => {
+                self.end_rejected_exec_attempt_as_lost(worker_id, a.job_id(), attempt)
+                    .await;
+            }
+            _ => {}
         }
     }
 
