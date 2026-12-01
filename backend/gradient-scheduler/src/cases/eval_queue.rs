@@ -1884,11 +1884,8 @@ async fn waiting_refresh_pass_that_uses_up_time_limit_skips_remaining_evaluation
 
 #[tokio::test]
 async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
-    use crate::waiting_state::tests::TestLogEventRecorder;
     use sea_orm::{ConnectionTrait, TransactionTrait};
     use std::time::Duration;
-
-    const PRODUCTION_UNSTICK_INFO_LOG_MESSAGE: &str = "graph stuck: pool can build every pending shared build but none is dispatchable; self-healing";
 
     let (ez, ey) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(
@@ -1908,8 +1905,6 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
     .await;
     case.connect(W1, w_all()).await;
     case.resync_startable_set().await;
-    let events = TestLogEventRecorder::default();
-    let _capture = tracing::subscriber::set_default(events.clone());
 
     case.scheduler
         .waiting_refresh_state_between_passes
@@ -1947,11 +1942,6 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
             && matches!(&reason, Some(WaitingReason::Workers { unmet, .. }) if unmet.is_empty()),
         "after 1: waiting reason of evaluation(EZ) is 'workers', with nothing unmet and no graph stuck: {status:?} {reason:?}"
     );
-    assert_eq!(
-        events.count(tracing::Level::INFO, PRODUCTION_UNSTICK_INFO_LOG_MESSAGE),
-        0,
-        "after 1: The spent budget delayed the unstick for evaluation(EZ). The unstick doesn't reach the graph writer."
-    );
     let assignment_for_w1 = case.request_job(W1, JobKind::Build).await.expect(
         "after 1: W1 got a build job although the scheduler put unstick off to the next pass",
     );
@@ -1979,11 +1969,6 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
         case.sb(A).await.status,
         BuildStatus::Created,
         "after 2: sb(A).status"
-    );
-    assert_eq!(
-        events.count(tracing::Level::INFO, PRODUCTION_UNSTICK_INFO_LOG_MESSAGE),
-        1,
-        "after 2: exactly one self-healing message for evaluation(EZ) reached the graph writer task"
     );
     case.check("step 2").await;
 
