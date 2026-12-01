@@ -65,10 +65,10 @@ The saturation check can use live worker load and the predicted peak memory. The
 
 | Part | Estimate |
 |---|---|
-| Download | Missing size at the learned storage read cost, shared with the other downloads over 1 MiB in flight. A worker link too slow for that sharing adds its own, longer time |
+| Download | Missing size at the learned storage read cost, shared with the other downloads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
 | Paths | Missing paths times the per-path time of recent prefetches |
 | Build | Predicted build time at the chosen core count, scaled by the CPU score of the worker, plus 4% per build already running there |
-| Upload | Output size at the learned storage write cost, shared with the other uploads over 1 MiB in flight. A worker link too slow for that sharing adds its own, longer time |
+| Upload | Output size at the learned storage write cost, shared with the other uploads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
 
 - A worker that already has every output only performs the upload.
 - All outputs in an upstream cache remove the build. The download then amounts to a time per output plus a time per megabyte.
