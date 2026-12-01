@@ -49,8 +49,16 @@ impl SchedulerCase {
             .expect("the resync runs");
     }
 
-    pub async fn build_assign_pass(&self, timer_tick: bool, resync: bool) {
-        crate::loops::build_assign_pass(&self.scheduler, timer_tick, resync).await;
+    pub async fn build_kick_pass(&self) {
+        crate::loops::build_kick_pass(&self.scheduler).await;
+        self.scheduler
+            .counts()
+            .await
+            .expect("the scheduler core counts");
+    }
+
+    pub async fn build_timer_pass(&self, resync: bool) {
+        crate::loops::build_timer_pass(&self.scheduler, resync).await;
         self.scheduler
             .counts()
             .await

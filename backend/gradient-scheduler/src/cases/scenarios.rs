@@ -694,7 +694,7 @@ async fn z05_a_core_respawn_mid_run_loses_no_job() {
     case.signals(W1);
     case.check("step 3").await;
 
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     case.assign_queued_evals().await;
     assert!(case.pending(&b).await, "after 4: pending(build:B)");
     assert!(!case.pending(&eval).await, "after 4: pending(eval:E2)");
@@ -905,7 +905,7 @@ async fn z07_a_server_drain_mid_run_pauses_admission_and_the_run_resumes() {
     case.check("step 1").await;
 
     case.drain_server(true).await;
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     let evaluation = case.evaluation(e1).await;
     assert_eq!(
         (evaluation.status, evaluation.waiting_reason),
@@ -937,13 +937,13 @@ async fn z07_a_server_drain_mid_run_pauses_admission_and_the_run_resumes() {
     case.signals(W1);
     case.check("step 3").await;
 
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     assert!(!case.pending(&a).await, "after 4: pending(build:A)");
     assert_eq!(case.signals(W1), vec![], "after 4: signals(W1)");
     case.check("step 4").await;
 
     case.drain_server(false).await;
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     case.refresh_waiting_state().await;
     assert_eq!(
         case.evaluation(e1).await.status,

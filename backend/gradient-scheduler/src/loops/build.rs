@@ -39,14 +39,20 @@ use gradient_wire::types::{
 
 use super::{ASSIGN_BUDGET, ASSIGN_TICK, STARTABLE_RESYNC};
 
-pub(crate) async fn build_assign_pass(scheduler: &Scheduler, timer_tick: bool, resync: bool) {
+pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
+    if let Err(e) = admit_startable_moves(scheduler).await {
+        error!(error = %e, "startable-set admission error");
+    }
+    settle_input_waits(scheduler).await;
+    settle_import_waits(scheduler).await;
+}
+
+pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     // `rescore_count` is an anti-starvation timeout measured in dispatch intervals. Only the timer
     // may advance it, since kicks can fire many times per interval.
-    if timer_tick {
-        let _ = scheduler
-            .call(|reply| SchedulerMsg::BumpRescore { reply })
-            .await;
-    }
+    let _ = scheduler
+        .call(|reply| SchedulerMsg::BumpRescore { reply })
+        .await;
 
     if let Err(e) = admit_startable_moves(scheduler).await {
         error!(error = %e, "startable-set admission error");
@@ -57,20 +63,28 @@ pub(crate) async fn build_assign_pass(scheduler: &Scheduler, timer_tick: bool, r
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
-    if let Err(e) = scheduler.settle_input_waits().await {
-        error!(error = %e, "settling input waits in dispatch loop failed");
-    }
+    settle_input_waits(scheduler).await;
     if let Err(e) = scheduler.refresh_waiting_state().await {
         error!(error = %e, "refresh_waiting_state in dispatch loop failed");
     }
-    if let Err(e) = scheduler.settle_import_waits().await {
-        error!(error = %e, "settling import waits in dispatch loop failed");
-    }
+    settle_import_waits(scheduler).await;
     if let Err(e) = crate::waiting_state::recover_drv_stuck_evals(scheduler).await {
         error!(error = %e, "recover_drv_stuck_evals in dispatch loop failed");
     }
 
     let _ = scheduler.cast(SchedulerMsg::ReOffer).await;
+}
+
+async fn settle_input_waits(scheduler: &Scheduler) {
+    if let Err(e) = scheduler.settle_input_waits().await {
+        error!(error = %e, "settling input waits in dispatch loop failed");
+    }
+}
+
+async fn settle_import_waits(scheduler: &Scheduler) {
+    if let Err(e) = scheduler.settle_import_waits().await {
+        error!(error = %e, "settling import waits in dispatch loop failed");
+    }
 }
 
 async fn reestimate_pending(scheduler: &Scheduler) {
@@ -180,7 +194,11 @@ impl Actor for BuildAssigner {
             &state.ctx.cancel,
             &state.ctx.health,
             Box::pin(async move {
-                build_assign_pass(&scheduler, timer_tick, resync).await;
+                if timer_tick {
+                    build_timer_pass(&scheduler, resync).await;
+                } else {
+                    build_kick_pass(&scheduler).await;
+                }
                 Ok(())
             }),
         )
@@ -199,7 +217,7 @@ impl Actor for BuildAssigner {
     }
 }
 
-pub(super) fn child_spec(scheduler: &Arc<Scheduler>) -> ChildSpec {
+pub(crate) fn child_spec(scheduler: &Arc<Scheduler>) -> ChildSpec {
     let scheduler = Arc::clone(scheduler);
     ChildSpec::Custom {
         stop_last: false,

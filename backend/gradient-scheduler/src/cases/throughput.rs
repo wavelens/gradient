@@ -38,6 +38,16 @@ const BUILDS_PER_EVALUATION: usize = 40;
 const BUILDING_PER_EVALUATION: usize = 5;
 const PASS_REPEATS: usize = 5;
 const CHAIN_LENGTH: usize = 200;
+const BUSY_WORKER: &str = "w2";
+const BUSY_WORKER_SLOTS: u32 = 250;
+const BUSY_EVALUATIONS: usize = 50;
+const BUSY_BUILDS_PER_EVALUATION: usize = 40;
+const WAITING_EVALUATIONS: usize = 20;
+const WAITING_BUILDS_PER_EVALUATION: usize = 40;
+const MISSING_FEATURE: &str = "kvm";
+const HISTORY_SAMPLES: usize = 39_789;
+const HISTORY_GROUPS: usize = 5_090;
+const HISTORY_WINDOW: Duration = Duration::from_secs(89 * 24 * 3600);
 const POLL: Duration = Duration::from_micros(500);
 const TIMED_SPANS: &[&str] = &[
     "request_and_claim_assignment",
@@ -612,14 +622,52 @@ async fn m2_assignment_throughput_while_an_eval_result_is_recorded() {
         .await;
 }
 
-async fn median_of<F: Future>(label: &str, mut step: impl FnMut() -> F) {
+async fn median_of<F: Future>(test: &str, label: &str, mut step: impl FnMut() -> F) {
     let mut samples = Vec::new();
     for _ in 0..PASS_REPEATS {
         let started = Instant::now();
         step().await;
         samples.push(started.elapsed());
     }
-    println!("THROUGHPUT m3 {label}: {}", describe(&samples));
+    println!("THROUGHPUT {test} {label}: {}", describe(&samples));
+}
+
+async fn time_pass_steps(s: &crate::Scheduler, test: &str) {
+    median_of(test, "admit_startable_moves (no moves)", || async {
+        crate::loops::admit_startable_moves(s)
+            .await
+            .expect("admission runs");
+    })
+    .await;
+    median_of(test, "build history refresh", || async {
+        s.scoring
+            .build_history
+            .refresh(&s.db.worker_db)
+            .await
+            .expect("history refresh");
+        let _ = s.scoring.build_history.take_changes();
+    })
+    .await;
+    median_of(test, "settle_input_waits", || async {
+        s.settle_input_waits().await.expect("input waits settle");
+    })
+    .await;
+    median_of(test, "refresh_waiting_state", || async {
+        s.refresh_waiting_state()
+            .await
+            .expect("waiting state refreshes");
+    })
+    .await;
+    median_of(test, "settle_import_waits", || async {
+        s.settle_import_waits().await.expect("import waits settle");
+    })
+    .await;
+    median_of(test, "recover_drv_stuck_evals", || async {
+        crate::waiting_state::recover_drv_stuck_evals(s)
+            .await
+            .expect("recovery runs");
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -653,50 +701,13 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
 
     let scheduler = Arc::clone(&case.scheduler);
     let s = &scheduler;
-    median_of("admit_startable_moves (no moves)", || async {
-        crate::loops::admit_startable_moves(s)
-            .await
-            .expect("admission runs");
+    time_pass_steps(s, "m3").await;
+    median_of("m3", "build_kick_pass (nothing new)", || async {
+        crate::loops::build_kick_pass(s).await;
     })
     .await;
-    median_of(
-        "build history refresh (reestimate_pending part 1)",
-        || async {
-            s.scoring
-                .build_history
-                .refresh(&s.db.worker_db)
-                .await
-                .expect("history refresh");
-            let _ = s.scoring.build_history.take_changes();
-        },
-    )
-    .await;
-    median_of("settle_input_waits", || async {
-        s.settle_input_waits().await.expect("input waits settle");
-    })
-    .await;
-    median_of("refresh_waiting_state", || async {
-        s.refresh_waiting_state()
-            .await
-            .expect("waiting state refreshes");
-    })
-    .await;
-    median_of("settle_import_waits", || async {
-        s.settle_import_waits().await.expect("import waits settle");
-    })
-    .await;
-    median_of("recover_drv_stuck_evals", || async {
-        crate::waiting_state::recover_drv_stuck_evals(s)
-            .await
-            .expect("recovery runs");
-    })
-    .await;
-    median_of("build_assign_pass (kick, nothing new)", || async {
-        crate::loops::build_assign_pass(s, false, false).await;
-    })
-    .await;
-    median_of("build_assign_pass (timer tick with resync)", || async {
-        crate::loops::build_assign_pass(s, true, true).await;
+    median_of("m3", "build_timer_pass (with resync)", || async {
+        crate::loops::build_timer_pass(s, true).await;
     })
     .await;
 
@@ -711,11 +722,11 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
         );
         case.seed(fresh).await;
         let started = Instant::now();
-        crate::loops::build_assign_pass(s, false, false).await;
+        crate::loops::build_kick_pass(s).await;
         with_new.push(started.elapsed());
     }
     println!(
-        "THROUGHPUT m3 build_assign_pass (kick, {BUILDS_PER_EVALUATION} new startable builds): {}",
+        "THROUGHPUT m3 build_kick_pass ({BUILDS_PER_EVALUATION} new startable builds): {}",
         describe(&with_new)
     );
     drop(scheduler);
@@ -723,10 +734,9 @@ async fn m3_dispatch_pass_steps_with_fifty_building_evaluations() {
         .await;
 }
 
-fn chain_of_builds(evaluation: EvaluationId) -> Shape {
+fn chain_of_builds(base: Shape, evaluation: EvaluationId) -> Shape {
     (0..CHAIN_LENGTH).rev().fold(
-        shape()
-            .evaluation(evaluation)
+        base.evaluation(evaluation)
             .evaluation_status(EvaluationStatus::Building),
         |shape, i| {
             let path = package_path('a', i);
@@ -757,10 +767,21 @@ async fn next_assignment(case: &SchedulerCase) -> Assignment {
     }
     let waiting = Instant::now();
     loop {
-        assert!(
-            waiting.elapsed() < Duration::from_secs(30),
-            "the dependent build is not handed out within 30 s"
-        );
+        if waiting.elapsed() >= Duration::from_secs(30) {
+            let decisions: Vec<_> = case
+                .scheduler
+                .recent_decisions()
+                .await
+                .into_iter()
+                .filter(|d| d.worker_id == BUILD_WORKER)
+                .take(3)
+                .map(|d| (d.at, d.winner, d.candidates.len()))
+                .collect();
+            let counts = case.scheduler.counts().await.map(|c| c.pending);
+            panic!(
+                "the dependent build is not handed out within 30 s: pending={counts:?} decisions={decisions:?}"
+            );
+        }
         for signal in case.signals(BUILD_WORKER) {
             if matches!(signal, SessionSignal::JobsAvailableForRequestedKinds { .. })
                 && let Some(assignment) = case
@@ -777,12 +798,9 @@ async fn next_assignment(case: &SchedulerCase) -> Assignment {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "measurement, run explicitly"]
 async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
-    let case = SchedulerCase::start(chain_of_builds(EvaluationId::now_v7())).await;
+    let case = SchedulerCase::start(chain_of_builds(shape(), EvaluationId::now_v7())).await;
     case.connect(BUILD_WORKER, w_all().slots(1)).await;
-    let mut keys = Vec::new();
-    for i in 0..CHAIN_LENGTH {
-        keys.push(case.key(&package_path('a', i)).await);
-    }
+    let keys = chain_keys(&case).await;
 
     let kicked = Arc::new(tokio::sync::Notify::new());
     let stop = Arc::new(AtomicBool::new(false));
@@ -810,19 +828,39 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
                 {
                     continue;
                 }
-                passes
-                    .time(crate::loops::build_assign_pass(&scheduler, false, false))
-                    .await;
+                passes.time(crate::loops::build_kick_pass(&scheduler)).await;
             }
         })
     };
     kicked.notify_one();
 
+    let measured = measure_start(&case).await;
+    let hops = walk_chain(&case, &keys, "m4").await;
+    stop.store(true, Ordering::Relaxed);
+    kicked.notify_one();
+    let _ = dispatcher.await;
+    println!(
+        "THROUGHPUT m4 dispatch passes: {}",
+        describe(&passes.take())
+    );
+    measure_end(&case, measured, "m4", hops).await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+async fn chain_keys(case: &SchedulerCase) -> Vec<String> {
+    let mut keys = Vec::new();
+    for i in 0..CHAIN_LENGTH {
+        keys.push(case.key(&package_path('a', i)).await);
+    }
+    keys
+}
+
+async fn walk_chain(case: &SchedulerCase, keys: &[String], label: &str) -> usize {
     let (mut to_pending, mut to_assigned, mut completing) = (Vec::new(), Vec::new(), Vec::new());
-    let first = next_assignment(&case).await;
+    let first = next_assignment(case).await;
     assert_eq!(first.job_id(), keys[0], "the chain starts at its leaf");
     let uploading = Samples::default();
-    let measured = measure_start(&case).await;
     let chain_started = Instant::now();
     let mut current = first;
     for (built, next_key) in keys[1..].iter().enumerate() {
@@ -839,7 +877,7 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
             case.complete(BUILD_WORKER, &key, current.assignment_id(), Vec::new(), 0)
                 .await;
             completing.push(reported.elapsed());
-            let next = next_assignment(&case).await;
+            let next = next_assignment(case).await;
             assigned.store(true, Ordering::Relaxed);
             (next, reported.elapsed())
         };
@@ -859,34 +897,185 @@ async fn m4_dependency_hop_latency_on_a_chain_of_two_hundred_builds() {
         current = next;
     }
     let chain = chain_started.elapsed();
-    stop.store(true, Ordering::Relaxed);
-    kicked.notify_one();
-    let _ = dispatcher.await;
 
     println!(
-        "THROUGHPUT m4: hops={} chain={:.0}ms per_hop={:.2}ms",
+        "THROUGHPUT {label}: hops={} chain={:.0}ms per_hop={:.2}ms",
         to_assigned.len(),
         ms(chain),
         ms(chain) / to_assigned.len() as f64
     );
     println!(
-        "THROUGHPUT m4 output upload commit (before the hop): {}",
+        "THROUGHPUT {label} output upload commit (before the hop): {}",
         describe(&uploading.take())
     );
-    println!("THROUGHPUT m4 completion call: {}", describe(&completing));
     println!(
-        "THROUGHPUT m4 completion reported -> dependent pending: {}",
+        "THROUGHPUT {label} completion call: {}",
+        describe(&completing)
+    );
+    println!(
+        "THROUGHPUT {label} completion reported -> dependent pending: {}",
         describe(&to_pending)
     );
     println!(
-        "THROUGHPUT m4 completion reported -> dependent assigned: {}",
+        "THROUGHPUT {label} completion reported -> dependent assigned: {}",
         describe(&to_assigned)
     );
+    to_assigned.len()
+}
+
+fn busy_evaluation(index: usize) -> Shape {
+    (0..BUSY_BUILDS_PER_EVALUATION).fold(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .evaluation_status(EvaluationStatus::Building),
+        |shape, b| {
+            let i = index * BUSY_BUILDS_PER_EVALUATION + b;
+            shape
+                .startable(&package_path('q', i), &nix_hash('r', i))
+                .system(ARM)
+                .derivation(&package_path('f', i))
+                .walked()
+                .probed()
+                .drv_cached()
+                .job()
+                .output(&nix_hash('g', i))
+                .system(ARM)
+                .entry_point(&attr_of(&package_path('f', i)))
+                .depends_on(&package_path('q', i))
+        },
+    )
+}
+
+fn evaluations_waiting_for_a_missing_feature() -> Shape {
+    (0..WAITING_EVALUATIONS).fold(shape(), |shape, index| {
+        (0..WAITING_BUILDS_PER_EVALUATION).fold(
+            shape
+                .evaluation(EvaluationId::now_v7())
+                .evaluation_status(EvaluationStatus::Building),
+            |shape, b| {
+                let i = index * WAITING_BUILDS_PER_EVALUATION + b;
+                shape
+                    .startable(&package_path('w', i), &nix_hash('x', i))
+                    .feature(MISSING_FEATURE)
+            },
+        )
+    })
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the measurement seeds production-sized build history in one statement"
+)]
+fn build_history_seed_statement() -> Statement {
+    let spacing_secs =
+        HISTORY_WINDOW.as_secs() / u64::try_from(HISTORY_SAMPLES).expect("the sample count fits");
+    Statement::from_string(
+        DbBackend::Postgres,
+        format!(
+            "WITH d AS (
+                 SELECT id, architecture, row_number() OVER (ORDER BY id) - 1 AS k, count(*) OVER () AS total
+                 FROM derivation WHERE architecture = '{ARM}')
+             INSERT INTO derivation_metric
+                 (id, derivation, pname, architecture, oom_killed, build_time_ms, peak_ram_mb, build_cores, worker_id, created_at)
+             SELECT uuidv7(), d.id, 'group' || (n % {HISTORY_GROUPS}), d.architecture, false,
+                    1000 + 100 * (n % 97), 256, 4, 'worker',
+                    (now() AT TIME ZONE 'UTC') - make_interval(secs => n * {spacing_secs})
+             FROM generate_series(0, {last}) n JOIN d ON d.k = n % d.total",
+            last = HISTORY_SAMPLES - 1,
+        ),
+    )
+}
+
+async fn seed_busy_evaluations_with_build_history(case: &SchedulerCase) {
+    for e in 0..BUSY_EVALUATIONS {
+        case.seed(busy_evaluation(e)).await;
+    }
+    case.seed(evaluations_waiting_for_a_missing_feature()).await;
+    case.db
+        .connection()
+        .execute_raw(build_history_seed_statement())
+        .await
+        .expect("the build history seeds");
+}
+
+async fn time_m5_pass_steps(s: &crate::Scheduler) {
+    let first_load = Instant::now();
+    s.scoring
+        .build_history
+        .refresh(&s.db.worker_db)
+        .await
+        .expect("history loads");
     println!(
-        "THROUGHPUT m4 dispatch passes: {}",
-        describe(&passes.take())
+        "THROUGHPUT m5 step build history first load ({HISTORY_SAMPLES} samples): {:.1}ms",
+        ms(first_load.elapsed())
     );
-    measure_end(&case, measured, "m4", to_assigned.len()).await;
+    time_pass_steps(s, "m5 step").await;
+    median_of("m5 step", "estimate all pending builds", || async {
+        let pending = s
+            .call(|reply| crate::actor::SchedulerMsg::EstimatesToRefresh {
+                changes: crate::build_history::Changes::everything(),
+                reply,
+            })
+            .await
+            .expect("pending builds");
+        let history = Arc::clone(&s.scoring.build_history);
+        let estimates = tokio::task::spawn_blocking(move || history.estimate_all(pending))
+            .await
+            .expect("estimates");
+        let _ = s
+            .cast(crate::actor::SchedulerMsg::LearnEstimates { estimates })
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "measurement, run explicitly"]
+async fn m5_dependency_hop_latency_through_the_dispatch_actor_with_busy_evaluations() {
+    let case = SchedulerCase::start(chain_of_builds(shape(), EvaluationId::now_v7())).await;
+    seed_busy_evaluations_with_build_history(&case).await;
+    case.connect(BUSY_WORKER, w_all().arch(&[ARM]).slots(BUSY_WORKER_SLOTS))
+        .await;
+    case.admit_startable_moves().await;
+    let mut building = 0;
+    while let Some(assignment) = case.request_job(BUSY_WORKER, JobKind::Build).await {
+        case.report_building(BUSY_WORKER, assignment.job_id()).await;
+        building += 1;
+    }
+    let pending = case
+        .scheduler
+        .counts()
+        .await
+        .expect("scheduler counts")
+        .pending;
+    println!(
+        "THROUGHPUT m5 seeded: {} busy + {WAITING_EVALUATIONS} waiting evaluations, {building} builds building, {pending} jobs pending, {HISTORY_SAMPLES} history samples in {HISTORY_GROUPS} groups",
+        BUSY_EVALUATIONS
+    );
+    time_m5_pass_steps(&case.scheduler).await;
+
+    case.connect(BUILD_WORKER, w_all().slots(1)).await;
+    let keys = chain_keys(&case).await;
+    {
+        let build_kick = case.scheduler.build_kick.clone();
+        case.ctx
+            .memory
+            .startable_set
+            .on_move(move || build_kick.kick());
+    }
+    let dispatch_actor_tree = gradient_util::shutdown::Shutdown::new();
+    dispatch_actor_tree
+        .supervise_now(crate::loops::build_dispatch_child_spec(&case.scheduler))
+        .await
+        .expect("the dispatch actor starts");
+    case.scheduler.build_kick.kick();
+
+    let measured = measure_start(&case).await;
+    let hops = walk_chain(&case, &keys, "m5").await;
+    measure_end(&case, measured, "m5", hops).await;
+    dispatch_actor_tree
+        .cancel_and_drain(Duration::from_secs(10))
+        .await;
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
 }

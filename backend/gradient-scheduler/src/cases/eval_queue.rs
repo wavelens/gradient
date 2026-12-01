@@ -482,6 +482,51 @@ async fn q11_a_building_evaluation_without_a_fitting_worker_waits_until_one_fits
 }
 
 #[tokio::test]
+async fn q11b_a_kick_admits_the_build_and_leaves_the_waiting_reason_to_the_timer_pass() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .one(e1, A, A_OUT)
+            .system(ARM)
+            .feature("big-parallel"),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+
+    case.build_kick_pass().await;
+    assert!(
+        case.pending(&case.key(A).await).await,
+        "after 1: pending(build:A)"
+    );
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Building, None),
+        "after 1: evaluation(E1)"
+    );
+    case.signals(W1);
+    case.check("step 1").await;
+
+    case.build_timer_pass(false).await;
+    let unmet = UnmetRequirement {
+        architecture: ARM.into(),
+        required_features: vec!["big-parallel".into()],
+        build_count: 1,
+    };
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::workers(vec![unmet], 1, vec![X86.into()])),
+        ),
+        "after 2: evaluation(E1)"
+    );
+    case.signals(W1);
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q12_a_graph_stuck_evaluation_heals_once_the_drv_is_committed() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(
@@ -1310,7 +1355,7 @@ async fn build_dependency_output_only_in_unread_cache_is_not_signed_or_served() 
 
     case.connect(W1, w_all()).await;
     case.refresh_waiting_state().await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     assert!(
         case.pending(&case.key(A).await).await,
         "after 2: A single assign pass offers build:A. The seed check of SchedulerCase::start must compare against the declared status Queued. Production runs also record build:A as Queued. This value is the target of the check, not a free choice of the fixture."
@@ -1572,7 +1617,7 @@ async fn waiting_refresh_failure_still_refreshes_dispatches_and_aborts_later_eva
     .await
     .expect("the trigger installs");
 
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     assert_eq!(
         case.evaluation(ex).await.status,
         EvaluationStatus::Waiting,
@@ -1642,8 +1687,7 @@ async fn row_lock_wait_timeout_does_not_stop_pass_from_refreshing_and_dispatchin
         .expect("Lock the row for evaluation(EX).");
 
     let started = Instant::now();
-    let pass =
-        tokio::time::timeout(Duration::from_secs(20), case.build_assign_pass(true, true)).await;
+    let pass = tokio::time::timeout(Duration::from_secs(20), case.build_timer_pass(true)).await;
     let elapsed = started.elapsed();
     if pass.is_err() {
         evaluation_ex_row_lock_transaction
@@ -1722,8 +1766,7 @@ async fn test_refresh_locked_counter_delta_timeout_assign_pass_dispatches() {
         .expect("Lock counter delta row for evaluation(EX)");
 
     let started = Instant::now();
-    let pass =
-        tokio::time::timeout(Duration::from_secs(20), case.build_assign_pass(true, true)).await;
+    let pass = tokio::time::timeout(Duration::from_secs(20), case.build_timer_pass(true)).await;
     let elapsed = started.elapsed();
     if pass.is_err() {
         evaluation_ex_counter_delta_row_lock_transaction
@@ -1782,7 +1825,7 @@ async fn waiting_refresh_pool_connections_carry_statement_and_lock_timeouts() {
     }
 
     let case = SchedulerCase::start(shape()).await;
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
 
     assert_eq!(
         limits(&case.scheduler.waiting_refresh_database_pool.worker_db).await,
@@ -1841,8 +1884,7 @@ async fn waiting_refresh_pass_that_uses_up_time_limit_skips_remaining_evaluation
         .expect("Lock the row for evaluation(EX).");
 
     for step in 1..=2 {
-        let pass =
-            tokio::time::timeout(Duration::from_secs(20), case.build_assign_pass(true, true)).await;
+        let pass = tokio::time::timeout(Duration::from_secs(20), case.build_timer_pass(true)).await;
         if pass.is_err() {
             evaluation_ex_row_lock_transaction
                 .rollback()
@@ -1956,7 +1998,7 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
         .waiting_refresh_state_between_passes
         .lock()
         .budget = crate::loops::WAITING_REFRESH_TIME_BUDGET;
-    case.build_assign_pass(true, true).await;
+    case.build_timer_pass(true).await;
     assert_eq!(
         waiting_state(&case, ez).await,
         (

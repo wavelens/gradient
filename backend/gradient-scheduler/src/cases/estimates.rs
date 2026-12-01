@@ -218,7 +218,7 @@ async fn e05_a_build_already_pending_on_another_instance_follows_a_later_kill() 
     kill(&case, W1, &first, Some(64)).await;
     case.check("step 1").await;
 
-    second.build_assign_pass(false, true).await;
+    second.build_timer_pass(true).await;
     let taken = dispatch(&second, W2).await.expect("after 2: W2 takes A");
     assert_eq!(sent_cores(&taken), Some(43), "after 2: cores sent by B");
     second.check("step 2").await;

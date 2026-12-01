@@ -466,7 +466,7 @@ async fn i05_an_abort_drops_the_input_wait() {
     case.check("step 2").await;
 
     case.connect(W2, w_fetch()).await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     assert_eq!(
         fetches_of(&case, &[W1, W2]),
         vec![],
@@ -491,7 +491,7 @@ async fn i06_without_a_fetch_worker_the_evaluation_says_it_waits() {
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     case.refresh_waiting_state().await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     let row = case.evaluation(e1).await;
     assert_eq!(
         (row.status, row.waiting_reason),
@@ -506,7 +506,7 @@ async fn i06_without_a_fetch_worker_the_evaluation_says_it_waits() {
     case.check("step 1").await;
 
     case.connect(W2, w_fetch()).await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     let fetch = single_fetch(&case, &[W1, W2]);
     assert_eq!(fetch.worker, W2, "after 2: the new worker gets the fetch");
     let row = case.evaluation(e1).await;
@@ -664,7 +664,7 @@ async fn i09_an_input_fetch_waits_for_a_free_build_slot() {
 
     case.commit_nar(output_nar(A, A_OUT)).await;
     case.complete(W2, &a, a2, Vec::new(), 5).await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     assert_eq!(
         fetch_signals(&case, W2).len(),
         1,
@@ -802,7 +802,7 @@ async fn i12_an_unplaced_fetch_waits_when_no_other_worker_qualifies() {
     case.check("step 1").await;
 
     case.input_fetched(W2, &first.fetch_id, unplaced()).await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     assert_eq!(
         fetches_of(&case, &[W1, W2]),
         vec![],
@@ -822,7 +822,7 @@ async fn i12_an_unplaced_fetch_waits_when_no_other_worker_qualifies() {
     case.check("step 2").await;
 
     case.connect(W3, w_fetch()).await;
-    case.build_assign_pass(false, false).await;
+    case.build_kick_pass().await;
     assert_eq!(
         single_fetch(&case, &[W1, W2, W3]).worker,
         W3,

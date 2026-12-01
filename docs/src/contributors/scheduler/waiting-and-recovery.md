@@ -33,7 +33,7 @@ flowchart LR
 
 ## Waiting Reasons
 
-The waiting pass `refresh_waiting_state` (`gradient-scheduler/src/waiting_state.rs`) can run at the end of every build assignment pass (5 s tick or kick). It scans all in-flight evaluations. It writes a reason into `evaluation.waiting_reason` only when the JSON changes.
+The waiting pass `refresh_waiting_state` (`gradient-scheduler/src/waiting_state.rs`) can run in the 5 s timer pass of the build dispatch. Kicks skip the waiting pass. Waiting reasons can lag up to 5 s behind. The pass can scan all in-flight evaluations. It can write a reason into `evaluation.waiting_reason` only on a change of the JSON. The first pass after a fleet change can take longer. A worker that connects or leaves can change the reason of every waiting evaluation and that pass writes each changed reason. A kick that arrives during such a pass waits for its end.
 
 | `WaitingReason` | Parked from | Unparked | Owner |
 |---|---|---|---|
@@ -83,7 +83,7 @@ Returned jobs go back to the pending jobs. The server can score such a job again
 | Disconnect | Jobs of a worker gone without reclaim, or not reclaimed within its grace, return to pending jobs and signal workers with free capacity and a live idle slot |
 | Lost claim | The worker keeps its idle slot while it has free capacity. After 3 lost claims in one request, `SchedulerMsg::ReOffer` wakes workers with live idle slots |
 | Failed claim | `SchedulerMsg::WithdrawUnclaimedAssignment` returns the job to pending jobs without a signal. The worker keeps its idle slot while it has free capacity. The next 5 s `ReOffer` wakes workers again, so a failing database cannot bounce the job between idle workers |
-| Assignment pass | `SchedulerMsg::ReOffer` message to wake workers with live idle slots while a job is pending |
+| Timer pass | The 5 s timer pass of the build dispatch sends `SchedulerMsg::ReOffer` to wake workers with live idle slots while a job is pending |
 
 ## Startup Recovery
 
