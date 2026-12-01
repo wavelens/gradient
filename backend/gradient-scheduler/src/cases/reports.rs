@@ -249,7 +249,7 @@ async fn second_build_output_report_in_same_dispatch_is_ignored_and_first_report
             W1.to_owned(),
             super::X86.to_owned(),
             Some(pname),
-            Some(5),
+            None,
         )],
         "after 2: derivation_metric(A)"
     );
@@ -275,8 +275,79 @@ async fn second_build_output_report_in_same_dispatch_is_ignored_and_first_report
     case.finish().await;
 }
 
+fn output_without_size(name: &str, hash: &str) -> BuildOutput {
+    BuildOutput {
+        name: name.into(),
+        nar_size: None,
+        nar_hash: None,
+        ..build_output(A, hash)
+    }
+}
+
+async fn stored_nar_bytes(case: &SchedulerCase, hashes: &[&str]) -> i64 {
+    let mut total = 0;
+    for hash in hashes {
+        total += case
+            .cached_path(hash)
+            .await
+            .expect("the output is stored")
+            .nar_size;
+    }
+    total
+}
+
 #[tokio::test]
-async fn a_build_metric_row_copies_the_derivation_values_and_follows_the_retry_job_of_its_worker() {
+async fn a_completed_build_job_writes_the_output_size_and_upload_time_into_its_metric_row() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    let values_known_after_upload = async || {
+        case.derivation_metrics(A)
+            .await
+            .into_iter()
+            .map(|m| (m.output_nar_bytes, m.upload_ms, m.completed_at.is_some()))
+            .collect::<Vec<_>>()
+    };
+
+    let a1 = claim(&case, W1).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(
+        W1,
+        &a,
+        vec![output_without_size("out", A_OUT)],
+        false,
+        Some(BuildMetrics {
+            build_time_ms: Some(3000),
+            ..Default::default()
+        }),
+    )
+    .await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    assert_eq!(
+        values_known_after_upload().await,
+        vec![(None, None, false)],
+        "after 1: derivation_metric(A) before the job completes"
+    );
+
+    case.complete(W1, &a, a1, vec![span(JobPhase::Compress, 100, 800)], 1_000)
+        .await;
+    assert_eq!(
+        values_known_after_upload().await,
+        vec![(
+            Some(stored_nar_bytes(&case, &[A_OUT]).await),
+            Some(700),
+            true
+        )],
+        "after 2: derivation_metric(A)"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_metric_row_copies_the_derivation_values_and_takes_its_size_from_the_retry_job_of_its_worker()
+ {
     let case = SchedulerCase::start_with(
         shape()
             .one(EvaluationId::now_v7(), A, A_OUT)
@@ -300,21 +371,19 @@ async fn a_build_metric_row_copies_the_derivation_values_and_follows_the_retry_j
                     m.prefer_local_build,
                     m.output_count,
                     m.output_hashes,
-                    m.output_nar_bytes,
                     m.dispatched_job,
+                    m.output_nar_bytes,
+                    m.upload_ms,
+                    m.completed_at.is_some(),
                 )
             })
             .collect::<Vec<_>>()
     };
-    let expected = |dispatched_job| {
-        vec![(
-            vec!["big-parallel".to_owned(), "kvm".to_owned()],
-            true,
-            2,
-            vec![B_OUT.to_owned(), A_OUT.to_owned()],
-            None,
-            Some(dispatched_job),
-        )]
+    let outputs = || {
+        vec![
+            output_without_size("out", A_OUT),
+            output_without_size("dev", B_OUT),
+        ]
     };
 
     let a1 = claim(&case, W1).await;
@@ -322,7 +391,7 @@ async fn a_build_metric_row_copies_the_derivation_values_and_follows_the_retry_j
     case.report_build_output(
         W1,
         &a,
-        vec![build_output(A, A_OUT)],
+        outputs(),
         false,
         Some(BuildMetrics {
             build_time_ms: Some(3000),
@@ -330,25 +399,47 @@ async fn a_build_metric_row_copies_the_derivation_values_and_follows_the_retry_j
         }),
     )
     .await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    let expected = |output_nar_bytes, completed| {
+        vec![(
+            vec!["big-parallel".to_owned(), "kvm".to_owned()],
+            true,
+            2,
+            vec![B_OUT.to_owned(), A_OUT.to_owned()],
+            Some(a1),
+            output_nar_bytes,
+            None,
+            completed,
+        )]
+    };
     assert_eq!(
         copied_values().await,
-        expected(a1),
-        "after 1: derivation_metric(A)"
+        expected(None, false),
+        "after 1: derivation_metric(A) with one of two outputs stored"
     );
     case.check("step 1").await;
 
     case.fail(W1, &a, a1, transient("upload failed")).await;
+    assert_eq!(
+        copied_values().await,
+        expected(None, false),
+        "after 2: derivation_metric(A) after the failed job"
+    );
+
     retry_after(&case, 1.2).await;
     let a2 = take(&case, W1, &a).await;
     case.report_building(W1, &a).await;
-    case.report_build_output(W1, &a, vec![build_output(A, A_OUT)], false, None)
+    case.report_build_output(W1, &a, outputs(), false, None)
+        .await;
+    case.commit_nar(output_nar(A, B_OUT)).await;
+    case.complete(W1, &a, a2, vec![span(JobPhase::Compress, 0, 900)], 1_000)
         .await;
     assert_eq!(
         copied_values().await,
-        expected(a2),
-        "after 2: derivation_metric(A)"
+        expected(Some(stored_nar_bytes(&case, &[A_OUT, B_OUT]).await), true),
+        "after 3: derivation_metric(A) after the retry job completed"
     );
-    case.check("step 2").await;
+    case.check("step 3").await;
 
     case.finish().await;
 }

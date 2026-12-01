@@ -12,7 +12,9 @@ use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use tracing::{debug, warn};
 
-use gradient_entity::dispatched_job::{DispatchedJobOutcome, Entity as EDispatchedJob};
+use gradient_entity::dispatched_job::{
+    DispatchedJobKind, DispatchedJobOutcome, Entity as EDispatchedJob,
+};
 use gradient_entity::dispatched_job_phase::Model as MDispatchedJobPhase;
 use gradient_entity::ids::{DispatchedJobId, DispatchedJobPhaseId};
 use gradient_types::*;
@@ -88,6 +90,22 @@ impl ReportedTimeline {
     }
 }
 
+fn shared_build_of_job_key(job_key: &str) -> Option<DerivationBuildId> {
+    job_key
+        .strip_prefix("build:")?
+        .parse::<uuid::Uuid>()
+        .ok()
+        .map(DerivationBuildId::new)
+}
+
+fn top_level_upload_ms(spans: &[JobPhaseSpan]) -> Option<i64> {
+    spans
+        .iter()
+        .filter(|s| s.phase == JobPhase::Compress && s.parent.is_none())
+        .map(|s| s.end_ms.saturating_sub(s.start_ms) as i64)
+        .reduce(|a, b| a + b)
+}
+
 pub(crate) fn failed_job_outcome(kind: BuildFailureKind) -> DispatchedJobOutcome {
     match kind {
         BuildFailureKind::Canceled | BuildFailureKind::Aborted => DispatchedJobOutcome::Abandoned,
@@ -155,6 +173,11 @@ impl Scheduler {
         };
 
         let evaluation_id = row.evaluation_id;
+        let completed_build = (row.kind == DispatchedJobKind::Build
+            && outcome == DispatchedJobOutcome::Completed)
+            .then(|| shared_build_of_job_key(row.job_id.as_deref()?))
+            .flatten()
+            .map(|shared_build| (shared_build, row.worker_id.clone()));
         let landing = if row.finished_at.is_some() {
             debug!(dispatch = %assignment_id, ?outcome, "dispatched_job row was already closed out; keeping the recorded outcome");
             TimelineLanding::AlreadyClosed
@@ -182,6 +205,21 @@ impl Scheduler {
             .await
         {
             warn!(dispatch = %assignment_id, error = %e, "failed to insert dispatched_job_phase rows");
+        }
+
+        if landing == TimelineLanding::Closed
+            && let Some((shared_build, worker_id)) = completed_build
+            && let Err(e) =
+                gradient_db::derivation_dependencies::fill_build_metric_row_after_upload(
+                    &self.db.worker_db,
+                    shared_build,
+                    &worker_id,
+                    assignment_id,
+                    top_level_upload_ms(&spans),
+                )
+                .await
+        {
+            warn!(dispatch = %assignment_id, error = %e, "failed to write the output size and upload time into the build history row");
         }
 
         let totals = eval_phase_totals(&spans);

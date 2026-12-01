@@ -43,6 +43,8 @@ pub struct Model {
     pub output_hashes: Vec<String>,
     pub output_nar_bytes: Option<i64>,
     pub dispatched_job: Option<DispatchedJobId>,
+    pub upload_ms: Option<i64>,
+    pub completed_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
 }
 

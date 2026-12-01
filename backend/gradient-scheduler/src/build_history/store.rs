@@ -73,7 +73,7 @@ impl SampleStore {
     pub fn add(&mut self, loaded: Vec<LoadedSample>) {
         for row in loaded {
             if let Some(&position) = self.row_positions_by_id.get(&row.id) {
-                self.fill_values_known_after_upload(position, &row.sample);
+                self.replace_changed_sample(position, row.sample);
                 continue;
             }
             self.worker_credentials_of_samples
@@ -96,17 +96,12 @@ impl SampleStore {
         }
     }
 
-    fn fill_values_known_after_upload(&mut self, position: usize, reread: &Sample) {
-        let sample = &mut self.rows[position].sample;
-        let fills_output_size =
-            sample.output_nar_bytes.is_none() && reread.output_nar_bytes.is_some();
-        let fills_upload_time = sample.upload_ms.is_none() && reread.upload_ms.is_some();
-        if !fills_output_size && !fills_upload_time {
+    fn replace_changed_sample(&mut self, position: usize, reread: Sample) {
+        if self.rows[position].sample == reread {
             return;
         }
-        sample.output_nar_bytes = sample.output_nar_bytes.or(reread.output_nar_bytes);
-        sample.upload_ms = sample.upload_ms.or(reread.upload_ms);
-        self.changes.record(&self.rows[position].sample);
+        self.changes.record(&reread);
+        self.rows[position].sample = reread;
         self.samples_changed_since_last_fit = true;
     }
 
@@ -262,24 +257,30 @@ mod tests {
     }
 
     #[test]
-    fn a_row_read_again_after_its_upload_learns_the_output_size_and_upload_time() {
+    fn a_row_read_again_with_new_values_replaces_its_sample() {
         let mut store = SampleStore::default();
         let id = Uuid::now_v7();
         let derivation = DerivationId::now_v7();
-        store.add(vec![row(id, derivation, 64, false)]);
+        let built = row(id, derivation, 64, false);
+        let created_at = built.sample.created_at;
+        store.add(vec![built]);
         store.samples_changed_since_last_fit = false;
         let mut uploaded = row(id, derivation, 64, false);
+        uploaded.sample.created_at = created_at;
         uploaded.sample.output_nar_bytes = Some(4_096);
         uploaded.sample.upload_ms = Some(800.0);
+        let expected = uploaded.sample.clone();
 
         store.add(vec![uploaded]);
 
-        assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
-        assert_eq!(store.samples()[0].upload_ms, Some(800.0));
+        assert_eq!(store.samples(), vec![expected.clone()]);
         assert!(store.samples_changed_since_last_fit);
-        store.add(vec![row(id, derivation, 64, false)]);
-        assert_eq!(store.samples()[0].output_nar_bytes, Some(4_096));
-        assert_eq!(store.samples()[0].upload_ms, Some(800.0));
+        store.samples_changed_since_last_fit = false;
+        let mut unchanged = row(id, derivation, 64, false);
+        unchanged.sample = expected.clone();
+        store.add(vec![unchanged]);
+        assert_eq!(store.samples(), vec![expected]);
+        assert!(!store.samples_changed_since_last_fit);
     }
 
     #[test]

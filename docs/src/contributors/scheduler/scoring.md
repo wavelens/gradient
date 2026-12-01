@@ -91,7 +91,9 @@ A released job drops out of these counts together with its slot.
 - Failed builds can only write a row, after an out-of-memory kill.
 - Each row records `concurrent_builds`, `build_cores`, `cpu_core_score` and the `input_pnames` of the direct build inputs.
 - Each row also keeps a copy of the derivation traits: required system features, `prefer_local_build`, the output count and the output hashes.
-- The row stores the summed output NAR size known at build end and the dispatched job of the attempt.
+- Each row keeps the dispatched job that reported the build.
+- The successful completion of that job can write the summed output NAR size, the upload time and `completed_at` into the row. The size needs a known size for every output, from the build report or from `cached_path`. The upload time is the top-level `Compress` span of the job.
+- A retry job on the same worker can fill the size of the newest row without `completed_at`. The upload time of such a row stays empty. Failed jobs write nothing.
 - Rows stay after garbage collection of their derivation. The `retentionDays` pass and deletion of the project can delete them.
 
 ### Build Estimates
@@ -105,8 +107,9 @@ flowchart LR
   own --> estimate
 ```
 
-- **Samples:** the build dispatch can read the rows added since the last read. Reads take place before an estimate of newly admitted builds and in every 5 s timer pass. Timer passes re-estimate pending builds of changed groups. Rows count once per id, also across instances.
-- **Window:** the scheduler can read rows of the last `retentionDays`, at most 90 days. Rows without copied derivation values stay out. Servers of the previous version can write such rows during a rolling upgrade.
+- **Samples:** the build dispatch can read the rows added or completed since the last read, with 1 minute of overlap for late commits. Reads take place before an estimate of newly admitted builds and in every 5 s timer pass. Timer passes re-estimate pending builds of changed groups. Rows count once per id, also across instances.
+- **Late uploads:** a row read again with new values replaces its sample. An upload that ended long after the build report reaches the estimates at the next read.
+- **Window:** the scheduler can read rows of the last `retentionDays`. Instances with `retentionDays = 0` read the last 90 days. Rows without copied derivation values stay out. Servers of the previous version can write such rows during a rolling upgrade.
 - **Lower bounds:** out-of-memory rows and rows without a build time set a lower bound for RAM only.
 - **Similar builds:** the 10 pnames whose newest build shares the most input pnames, at least 30 %. The weight of each is the square of that overlap. Lower-bound rows stay out.
 - **Build groups:** groups hold the rows with the same attributes known before the build. The attributes are architecture, sorted required system features, `prefer_local_build` and the output count up to 3.
@@ -122,7 +125,7 @@ flowchart LR
 - **Cores:** values move to 16 cores by `log(cores / 16)` times `+0.5` for RAM and `-0.5` for build time.
 - **Own builds:** the last 20 rows of the pname and architecture with at least 30 % input overlap, weighted by that overlap. torch and torch-bin share no inputs and stay apart. Only rows with a worker credential trusted by the project count. The trust lookup reads only the credentials of the loaded samples. Rows written before credentials were recorded take the project of the last job dispatched for their build to their worker and the active credential that new rows of that job would record, filled once by a migration.
 - **Age and outliers:** for build time, output size and upload time, the weight of an own sample also falls with `exp(-age / 14 days)`, with age counted from the newest own sample. The weights are then scaled back to the summed overlap, so age shifts weight only among own samples. From 3 own samples on, each value is clipped to 0.7 around their median in log space.
-- **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and upload time, all in log space. The upload time is the top-level `Compress` span of the dispatched job in the row, for completed jobs only. Retries on the same worker without metrics move the row to the retry job. The output size is the summed NAR size of the row. Rows get a sum only when all outputs had a size at build end. Rows without that sum use the `cached_path` size of each output hash.
+- **Targets:** peak RAM, build time at `REFERENCE_CORE_SCORE` without concurrent builds, output NAR size and upload time, all in log space. The output size and the upload time come from the row alone, as written at the completion of its job.
 - **Refresh:** `BuildHistoryRefit` can rebuild the similar builds and group medians every 300 s on each instance.
 - **Blend:** the estimate is `(W * own + 0.1 * prior) / (W + 0.1)`, with `W` the summed overlap of the own samples, `own` their weighted mean after age weights and clipping and `prior` the build-time prior described above. Own samples keep the core count of their run. Never-measured derivations get the prior alone.
 - **RAM reserve:** `BuildEstimate::ram_mb(cores)` can give the 90th percentile at that core count. Core counts at or above an own out-of-memory kill keep at least 1.1 times its killed peak.

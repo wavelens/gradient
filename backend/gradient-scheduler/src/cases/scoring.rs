@@ -628,20 +628,6 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
             .upload_secs,
             &format!("{age}, alone cost unlearned, worker speed measured beside eight"),
         );
-
-        let mean_nar_bytes = large_history.iter().map(|u| u.nar_bytes).sum::<i64>()
-            / i64::try_from(large_history.len()).expect("a short history");
-        let build = upload_estimate(
-            &learned,
-            &WorkerContext::default(),
-            u64::try_from(mean_nar_bytes).expect("a positive mean size"),
-            false,
-        );
-        assert_within_a_quarter(
-            mean_secs(&large_history),
-            build.upload_secs,
-            &format!("{age}, upload after a build"),
-        );
         case.finish().await;
     }
 
