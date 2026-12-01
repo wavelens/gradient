@@ -20,6 +20,7 @@ use super::shapes::store_path;
 
 const SIGNING_HOST: &str = "http://upstream.test";
 const SILENT_FOR: Duration = Duration::from_secs(3);
+pub(crate) const LATE_BY: Duration = Duration::from_millis(1500);
 const NAR_HASH: &str = "sha256:1bnnhb0pfx49mg15fmk3jx34wj8j24ygqcq7xww9g8qcyaf23rkf";
 
 pub(crate) struct GitRepo {
@@ -172,6 +173,11 @@ impl UpstreamServer {
 
     pub async fn error(&self, hash: &str) {
         self.answer(hash, ResponseTemplate::new(500)).await;
+    }
+
+    pub async fn late_miss(&self, hash: &str) {
+        self.answer(hash, ResponseTemplate::new(404).set_delay(LATE_BY))
+            .await;
     }
 
     pub async fn silent(&self, hash: &str) {

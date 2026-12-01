@@ -27,6 +27,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::debug;
 
+use crate::eval::{EvaluationUpstreams, ProbeAnswer};
+
 const PROBE_BATCH: usize = 256;
 
 const PROBE_SWEEP: Duration = Duration::from_secs(60);
@@ -99,48 +101,65 @@ impl UpstreamProbe {
     async fn probe_round(&self, shared_builds: Vec<DerivationId>) -> Result<()> {
         let mut targets = wanted_uncached(&self.db, &shared_builds).await?;
         targets.extend(unprobed_dependencies(&self.db, &targets).await?);
-        let plan = plan_probes(&self.db, &targets).await?;
-        let mut unanswered_outputs: HashSet<String> = HashSet::new();
-        let mut upstream_found_outputs: HashSet<String> = HashSet::new();
+        let mut plan = plan_probes(&self.db, &targets).await?;
+        plan.rounds
+            .sort_unstable_by_key(|(a, _)| std::cmp::Reverse(a.id));
+        let mut progress = ProbeProgress::new(&plan);
+        self.mark_answered(&mut progress).await?;
         for (evaluation, targets) in &plan.rounds {
+            let mut upstreams =
+                EvaluationUpstreams::load(&self.db, &self.store_path_mapping, evaluation).await;
             let outputs_missing_from_upstream_cache: Vec<StorePath> = targets
                 .iter()
-                .filter(|path| !upstream_found_outputs.contains(path.hash()))
+                .filter(|path| !progress.found_outputs.contains(path.hash()))
                 .cloned()
                 .collect();
             for chunk in outputs_missing_from_upstream_cache.chunks(PROBE_BATCH) {
-                let answer = crate::eval::probe_outputs(
-                    &self.db,
-                    &self.user_supplied_url_http_client,
-                    &self.store_path_mapping,
-                    &self.upstream_query,
-                    evaluation,
-                    chunk.to_vec(),
-                )
-                .await;
+                let answer = match upstreams.as_mut() {
+                    Some(upstreams) => {
+                        upstreams
+                            .probe(
+                                &self.db,
+                                &self.user_supplied_url_http_client,
+                                &self.upstream_query,
+                                chunk.to_vec(),
+                            )
+                            .await
+                    }
+                    None => ProbeAnswer::unanswered_for(chunk),
+                };
                 debug!(
                     hits = answer.hits.len(),
                     unanswered = answer.unanswered.len(),
                     asked = chunk.len(),
                     "upstream probe round"
                 );
-                unanswered_outputs.extend(answer.unanswered);
-                if answer.hits.is_empty() {
-                    continue;
+                progress.record(chunk, &answer);
+                if !answer.hits.is_empty() {
+                    self.graph
+                        .upstream_hits(answer.hits)
+                        .await
+                        .context("apply what the upstream probe found")?;
                 }
-                upstream_found_outputs.extend(answer.hits.keys().cloned());
-                self.graph
-                    .upstream_hits(answer.hits)
-                    .await
-                    .context("apply what the upstream probe found")?;
+                self.mark_answered(&mut progress).await?;
+            }
+            if let Some(upstreams) = upstreams {
+                upstreams.flush_metrics(&self.db).await;
             }
         }
-        unanswered_outputs.retain(|hash| !upstream_found_outputs.contains(hash));
 
+        Ok(())
+    }
+
+    async fn mark_answered(&self, progress: &mut ProbeProgress) -> Result<()> {
+        let answered = progress.take_answered_builds();
+        if answered.is_empty() {
+            return Ok(());
+        }
         self.graph
-            .upstream_probed(plan.answered_except(&unanswered_outputs))
+            .upstream_probed(answered)
             .await
-            .context("record the shared builds this round answered for")
+            .context("record the shared builds the upstream caches answered for")
     }
 }
 
@@ -228,22 +247,72 @@ pub(crate) struct ProbePlan {
     pub owners: HashMap<String, Vec<DerivationId>>,
 }
 
-impl ProbePlan {
-    pub(crate) fn answered_except(
-        &self,
-        unanswered_outputs: &HashSet<String>,
-    ) -> Vec<DerivationId> {
-        let waiting: HashSet<DerivationId> = unanswered_outputs
+struct ProbeProgress {
+    unasked_round_count_by_output: HashMap<String, usize>,
+    unanswered_outputs: HashSet<String>,
+    found_outputs: HashSet<String>,
+    unmarked_outputs_by_build: HashMap<DerivationId, Vec<String>>,
+}
+
+impl ProbeProgress {
+    fn new(plan: &ProbePlan) -> Self {
+        let mut unasked_round_count_by_output: HashMap<String, usize> = HashMap::new();
+        for path in plan.rounds.iter().flat_map(|(_, targets)| targets) {
+            *unasked_round_count_by_output
+                .entry(path.hash().to_owned())
+                .or_default() += 1;
+        }
+        let mut unmarked_outputs_by_build: HashMap<DerivationId, Vec<String>> =
+            plan.asked.iter().map(|d| (*d, Vec::new())).collect();
+        for (hash, owners) in &plan.owners {
+            for owner in owners {
+                if let Some(outputs) = unmarked_outputs_by_build.get_mut(owner) {
+                    outputs.push(hash.clone());
+                }
+            }
+        }
+
+        Self {
+            unasked_round_count_by_output,
+            unanswered_outputs: HashSet::new(),
+            found_outputs: HashSet::new(),
+            unmarked_outputs_by_build,
+        }
+    }
+
+    fn record(&mut self, asked: &[StorePath], answer: &ProbeAnswer) {
+        for path in asked {
+            if let Some(count) = self.unasked_round_count_by_output.get_mut(path.hash()) {
+                *count = count.saturating_sub(1);
+            }
+        }
+        self.found_outputs.extend(answer.hits.keys().cloned());
+        self.unanswered_outputs
+            .extend(answer.unanswered.iter().cloned());
+    }
+
+    fn is_answered(&self, hash: &str) -> bool {
+        self.found_outputs.contains(hash)
+            || (self
+                .unasked_round_count_by_output
+                .get(hash)
+                .is_none_or(|count| *count == 0)
+                && !self.unanswered_outputs.contains(hash))
+    }
+
+    fn take_answered_builds(&mut self) -> Vec<DerivationId> {
+        let mut answered: Vec<DerivationId> = self
+            .unmarked_outputs_by_build
             .iter()
-            .filter_map(|hash| self.owners.get(hash))
-            .flatten()
-            .copied()
+            .filter(|(_, outputs)| outputs.iter().all(|hash| self.is_answered(hash)))
+            .map(|(build, _)| *build)
             .collect();
-        self.asked
-            .iter()
-            .copied()
-            .filter(|d| !waiting.contains(d))
-            .collect()
+        answered.sort_unstable();
+        for build in &answered {
+            self.unmarked_outputs_by_build.remove(build);
+        }
+
+        answered
     }
 }
 
@@ -493,10 +562,17 @@ mod tests {
             ]),
         };
 
+        let mut progress = ProbeProgress::new(&plan);
+        progress.record(
+            &[],
+            &ProbeAnswer {
+                hits: HashMap::new(),
+                unanswered: HashSet::from(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()]),
+            },
+        );
+
         assert_eq!(
-            plan.answered_except(&HashSet::from([
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()
-            ])),
+            progress.take_answered_builds(),
             vec![missed],
             "only a miss every upstream answered is a reason to build"
         );

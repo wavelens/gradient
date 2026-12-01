@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gradient_entity::UnresolvableProjectMapping;
 use gradient_entity::build::BuildStatus;
@@ -18,8 +19,8 @@ use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
 use super::{
-    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, S,
-    SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets, w_build,
+    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, LATE_BY, N,
+    N_OUT, S, SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets, w_build,
 };
 
 const W1: &str = "w1";
@@ -827,4 +828,100 @@ async fn p16_upstream_probe_sweep_returns_walked_unprobed_shared_builds_named_by
     );
     assert!(case.unanswered_need_after(Some(named[1])).await.is_empty());
     case.finish().await;
+}
+
+#[tokio::test]
+async fn p17_a_build_is_queued_once_its_own_rounds_answered_not_after_the_whole_probe_round() {
+    let older = EvaluationId::now_v7();
+    let newer = EvaluationId::now_v7();
+    assert!(older < newer, "evaluation ids grow with time");
+    let (late, prompt) = (UpstreamServer::start().await, UpstreamServer::start().await);
+    late.late_miss(A_OUT).await;
+    late.late_miss(C_OUT).await;
+    prompt.miss(B_OUT).await;
+    prompt.miss(C_OUT).await;
+    let case = SchedulerCase::start(two_projects_sharing(older, newer, &late, &prompt)).await;
+
+    let started = Instant::now();
+    let watch_b = async {
+        loop {
+            if case.sb(B).await.status == BuildStatus::Queued {
+                return (started.elapsed(), case.sb(C).await.probed);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ((), (b_queued_after, c_probed_when_b_queued)) =
+        tokio::join!(case.probe_round(&[A, B, C]), watch_b);
+    assert!(
+        b_queued_after < LATE_BY,
+        "after 1: B is queued before the late upstream answers, took {b_queued_after:?}"
+    );
+    assert!(
+        !c_probed_when_b_queued,
+        "after 1: C waits for the round of the older evaluation"
+    );
+    for path in [A, C] {
+        assert_eq!(
+            build_state(&case.sb(path).await),
+            (true, false, BuildStatus::Queued),
+            "after 2: sb({path}) once every round answered"
+        );
+    }
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p18_an_output_one_round_left_unanswered_keeps_only_its_build_unprobed() {
+    let older = EvaluationId::now_v7();
+    let newer = EvaluationId::now_v7();
+    let (silent, prompt) = (UpstreamServer::start().await, UpstreamServer::start().await);
+    silent.miss(A_OUT).await;
+    silent.silent(C_OUT).await;
+    prompt.miss(B_OUT).await;
+    prompt.miss(C_OUT).await;
+    let case = SchedulerCase::start(two_projects_sharing(older, newer, &silent, &prompt)).await;
+
+    case.probe_round(&[A, B, C]).await;
+    assert_eq!(
+        (
+            build_state(&case.sb(A).await),
+            build_state(&case.sb(B).await),
+            build_state(&case.sb(C).await),
+        ),
+        (
+            (true, false, BuildStatus::Queued),
+            (true, false, BuildStatus::Queued),
+            (false, false, BuildStatus::Created),
+        ),
+        "after 1: sb(A), sb(B), sb(C)"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+fn two_projects_sharing(
+    older: EvaluationId,
+    newer: EvaluationId,
+    older_upstream: &UpstreamServer,
+    newer_upstream: &UpstreamServer,
+) -> Shape {
+    shape()
+        .evaluation(older)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(A, A_OUT)
+        .unprobed(C, C_OUT)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(older_upstream, CacheSubscriptionMode::ReadWrite, true)
+        .evaluation(newer)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(B, B_OUT)
+        .derivation(C)
+        .entry_point(&attr_of(C))
+        .job()
+        .into_cache(CacheId::now_v7())
+        .http_upstream(newer_upstream, CacheSubscriptionMode::ReadWrite, true)
 }
