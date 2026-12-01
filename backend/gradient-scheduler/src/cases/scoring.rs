@@ -603,7 +603,7 @@ async fn m18_an_upload_estimate_learned_from_a_slow_shared_disk_matches_the_meas
         ] {
             let instance = InstanceContext {
                 large_uploads_in_flight: others,
-                ..learned
+                ..learned.clone()
             };
             let estimate = upload_estimate(
                 &instance,
@@ -934,7 +934,7 @@ async fn m19_a_download_estimate_learned_from_a_slow_shared_disk_matches_the_mea
             let instance = InstanceContext {
                 large_downloads_in_flight: others,
                 compression_ratio: Some(stored_per_nar_byte),
-                ..learned
+                ..learned.clone()
             };
             let estimate = download_estimate(
                 &instance,

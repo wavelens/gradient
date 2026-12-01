@@ -43,7 +43,7 @@ pub(crate) struct Observations {
     pub jobs_pending: i64,
     pub jobs_active: i64,
     pub storage_backlog_seconds: Vec<(String, i64)>,
-    pub builds_held_for_storage: i64,
+    pub builds_held_by_transfer_limit: i64,
     pub cache_bytes: i64,
     pub cache_nar_bytes: i64,
     pub cache_packages: i64,
@@ -145,12 +145,12 @@ pub(crate) fn render(obs: &Observations) -> String {
     .expect("register storage backlog");
 
     let held = IntGauge::new(
-        "gradient_builds_held_for_storage",
+        "gradient_builds_held_by_transfer_limit",
         "Builds held by the transfer limit in the latest build assignment.",
     )
     .expect("metric");
 
-    held.set(obs.builds_held_for_storage);
+    held.set(obs.builds_held_by_transfer_limit);
     registry
         .register(Box::new(held))
         .expect("register held builds");
@@ -516,10 +516,10 @@ pub(crate) async fn collect(
     obs.jobs_active = counts.active as i64;
     let backlog = counts.storage_backlog;
     obs.storage_backlog_seconds = vec![
-        ("download".into(), whole_secs(backlog.backlog.download_secs)),
-        ("upload".into(), whole_secs(backlog.backlog.upload_secs)),
+        ("download".into(), whole_secs(backlog.download_secs)),
+        ("upload".into(), whole_secs(backlog.upload_secs)),
     ];
-    obs.builds_held_for_storage = backlog.builds_held_by_transfer_limit as i64;
+    obs.builds_held_by_transfer_limit = backlog.builds_held_by_transfer_limit as i64;
 
     Ok(obs)
 }
@@ -619,7 +619,7 @@ mod tests {
             jobs_pending: 6,
             jobs_active: 2,
             storage_backlog_seconds: vec![("download".into(), 40), ("upload".into(), 90)],
-            builds_held_for_storage: 12,
+            builds_held_by_transfer_limit: 12,
             cache_bytes: 1024,
             cache_nar_bytes: 2048,
             cache_packages: 9,
@@ -657,7 +657,7 @@ mod tests {
             "gradient_jobs_pending 6",
             "gradient_jobs_active 2",
             "gradient_storage_backlog_seconds{direction=\"upload\"} 90",
-            "gradient_builds_held_for_storage 12",
+            "gradient_builds_held_by_transfer_limit 12",
             "gradient_cache_bytes 1024",
             "gradient_cache_nar_bytes 2048",
             "gradient_cache_packages 9",

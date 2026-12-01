@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
 use gradient_pool::score::weights::{SMALL_TRANSFER_BYTES, is_large_transfer};
-use gradient_pool::score::{InstanceContext, ScoringPolicy, StorageBacklog};
+use gradient_pool::score::{ExpectedUpload, InstanceContext, ScoringPolicy, StorageBacklog};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
@@ -458,6 +458,7 @@ pub struct SchedulerCore {
     idle: crate::cluster::IdleSlots,
     reservation: Option<crate::cluster::Reservation>,
     unmeasured_build_ram_mb: u64,
+    storage_backlog_limit_secs: u64,
     signal_idle_workers_after_message: bool,
 }
 
@@ -480,6 +481,13 @@ impl SchedulerCore {
                     requested_job_kinds_with_new_work,
                 },
             );
+        }
+    }
+
+    fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
+        let left = self.pool.enter_stage(worker, job_id, stage);
+        if left == Some(BuildStage::Prefetch) && self.storage_backlog_limit_secs > 0 {
+            self.request_idle_worker_signal();
         }
     }
 
@@ -707,7 +715,7 @@ impl SchedulerCore {
                     .and_then(|job| job.estimate.output_nar_bytes)
             }),
             storage_backlog: self.storage_backlog(instance),
-            ..*instance
+            ..instance.clone()
         }
     }
 
@@ -715,28 +723,50 @@ impl SchedulerCore {
         if instance.storage_backlog_limit_secs == 0 {
             return StorageBacklog::default();
         }
-        let window_end = Instant::now() + Duration::from_secs(instance.storage_backlog_limit_secs);
+        let now = Instant::now();
+        let limit = Duration::from_secs(instance.storage_backlog_limit_secs);
+        let starts_in_secs = |at: Instant| match at.checked_duration_since(now) {
+            Some(ahead) => Some(ahead.as_secs_f64()),
+            None => (now.duration_since(at) <= limit).then_some(0.0),
+        };
         let large_bytes = |bytes: Option<u64>| bytes.filter(|b| *b > SMALL_TRANSFER_BYTES);
-        let (mut download_bytes, mut upload_bytes) = (0_u64, 0_u64);
+        let mut download_bytes = 0_u64;
+        let mut expected_uploads = Vec::new();
         for (job_id, stage) in self.pool.fleet_job_stages() {
             let Some(job) = self.tracker.active_build_job(job_id) else {
                 continue;
             };
             let downloading = matches!(stage, None | Some(BuildStage::Prefetch));
             if downloading && !job.substitute {
-                download_bytes +=
-                    large_bytes(self.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0);
+                download_bytes = download_bytes.saturating_add(
+                    large_bytes(self.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0),
+                );
             }
-            if stage == Some(BuildStage::Upload)
-                || self.tracker.active_job_uploads_before(job_id, window_end)
+            let starts_in = if stage == Some(BuildStage::Upload) {
+                Some(0.0)
+            } else {
+                self.tracker
+                    .active_job_upload_expected_at(job_id)
+                    .and_then(starts_in_secs)
+            };
+            if let (Some(starts_in_secs), Some(nar_bytes)) =
+                (starts_in, large_bytes(job.estimate.output_nar_bytes))
             {
-                upload_bytes += large_bytes(job.estimate.output_nar_bytes).unwrap_or(0);
+                expected_uploads.push(ExpectedUpload {
+                    starts_in_secs,
+                    nar_bytes,
+                });
             }
         }
-        StorageBacklog {
+        expected_uploads.sort_by(|a, b| a.starts_in_secs.total_cmp(&b.starts_in_secs));
+        let mut backlog = StorageBacklog {
             download_secs: instance.download_storage_secs(download_bytes),
-            upload_secs: instance.upload_storage_secs(upload_bytes),
-        }
+            expected_uploads,
+            ..StorageBacklog::default()
+        };
+        backlog.upload_secs = instance
+            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, limit.as_secs_f64()));
+        backlog
     }
 
     fn large_transfers_in(
@@ -840,6 +870,7 @@ impl SchedulerCore {
         let policy = Arc::clone(&self.policy);
         let instance = self.with_live_transfers(instance);
         self.unmeasured_build_ram_mb = instance.unmeasured_build_ram_mb();
+        self.storage_backlog_limit_secs = instance.storage_backlog_limit_secs;
         let exec_peers = self.warm_exec_peers(worker, kind);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -932,6 +963,7 @@ impl SchedulerCore {
         let policy = Arc::clone(&self.policy);
         let instance = self.with_live_transfers(instance);
         self.unmeasured_build_ram_mb = instance.unmeasured_build_ram_mb();
+        self.storage_backlog_limit_secs = instance.storage_backlog_limit_secs;
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
@@ -1140,6 +1172,7 @@ impl Actor for CoreActor {
             idle: Default::default(),
             reservation: None,
             unmeasured_build_ram_mb: 0,
+            storage_backlog_limit_secs: 0,
             signal_idle_workers_after_message: false,
         })
     }
@@ -1311,12 +1344,7 @@ impl Actor for CoreActor {
                 worker,
                 job_id,
                 stage,
-            } => {
-                let left = core.pool.enter_stage(&worker, &job_id, stage);
-                if matches!(left, Some(BuildStage::Prefetch | BuildStage::Upload)) {
-                    core.request_idle_worker_signal();
-                }
-            }
+            } => core.enter_stage(&worker, &job_id, stage),
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);
                 core.request_idle_worker_signal();
@@ -1787,6 +1815,7 @@ mod tests {
             idle: Default::default(),
             reservation: None,
             unmeasured_build_ram_mb: 0,
+            storage_backlog_limit_secs: 0,
             signal_idle_workers_after_message: false,
         };
         let caps = GradientCapabilities {
@@ -1810,10 +1839,125 @@ mod tests {
     }
 
     fn assigned_build(core: &mut SchedulerCore, worker: &str) -> Option<String> {
-        match core.assign(worker, &JobKind::Build, &InstanceContext::default()) {
+        assigned_build_with(core, worker, &InstanceContext::default())
+    }
+
+    fn assigned_build_with(
+        core: &mut SchedulerCore,
+        worker: &str,
+        instance: &InstanceContext,
+    ) -> Option<String> {
+        match core.assign(worker, &JobKind::Build, instance) {
             AssignOutcome::Assigned(a) => Some(a.job_id().to_owned()),
             _ => None,
         }
+    }
+
+    const MB: u64 = 1_000_000;
+
+    fn storage_of(mb_per_sec: f64, limit_secs: u64) -> InstanceContext {
+        let rate = gradient_pool::score::StorageTransferCost {
+            shared_storage_mbps: Some(mb_per_sec * 8.0),
+            ..Default::default()
+        };
+        InstanceContext {
+            wait_secs: gradient_pool::score::Windowed {
+                w1h: Some(1.0),
+                ..Default::default()
+            },
+            storage_backlog_limit_secs: limit_secs,
+            compression_ratio: Some(1.0),
+            upload_cost: rate,
+            download_cost: rate,
+            ..Default::default()
+        }
+    }
+
+    fn pending_upload(
+        core: &mut SchedulerCore,
+        output_nar_bytes: u64,
+        build_ms: Option<u64>,
+        waited_secs: i64,
+    ) {
+        pending_build(core, 1_000, |job| {
+            job.estimate.output_nar_bytes = Some(output_nar_bytes);
+            job.estimate.build_time =
+                gradient_pool::score::BuildEstimate::fixed(None, build_ms, 1).build_time;
+            job.ready_at -= chrono::Duration::seconds(waited_secs);
+        });
+    }
+
+    fn assign_all(core: &mut SchedulerCore, instance: &InstanceContext) -> Vec<String> {
+        std::iter::from_fn(|| assigned_build_with(core, "w1", instance)).collect()
+    }
+
+    #[test]
+    fn held_builds_stay_held_although_their_wait_bonus_is_full() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(1.0, 120);
+        for _ in 0..20 {
+            pending_upload(&mut core, 50 * MB, None, 600);
+        }
+
+        assert_eq!(assign_all(&mut core, &instance).len(), 2);
+        assert_eq!(
+            core.tracker
+                .latest_storage_backlog()
+                .builds_held_by_transfer_limit,
+            18
+        );
+    }
+
+    #[test]
+    fn long_builds_start_only_as_many_as_fit_around_their_upload() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(100.0, 120);
+        for _ in 0..200 {
+            pending_upload(&mut core, 500 * MB, Some(600_000), 600);
+        }
+
+        let started = assign_all(&mut core, &instance);
+        assert_eq!(
+            started.len(),
+            24,
+            "5 s of upload each fit 24 times into 120 s"
+        );
+
+        core.enter_stage("w1", &started[0], BuildStage::Upload);
+        assert_eq!(
+            assign_all(&mut core, &instance).len(),
+            1,
+            "an upload that starts now leaves the window around a later upload"
+        );
+    }
+
+    #[test]
+    fn an_overdue_upload_stops_counting_after_the_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(1.0, 1);
+        pending_upload(&mut core, 50 * MB, None, 0);
+        pending_upload(&mut core, 50 * MB, None, 0);
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
+
+        std::thread::sleep(Duration::from_millis(1_100));
+
+        assert_eq!(assign_all(&mut core, &instance).len(), 1);
+    }
+
+    #[test]
+    fn without_a_limit_every_build_starts_and_leaving_a_download_wakes_nobody() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = storage_of(1.0, 0);
+        for _ in 0..4 {
+            pending_upload(&mut core, 500 * MB, None, 0);
+        }
+        let started = assign_all(&mut core, &instance);
+        assert_eq!(started.len(), 4);
+
+        core.signal_idle_workers_after_message = false;
+        core.enter_stage("w1", &started[0], BuildStage::Prefetch);
+        core.enter_stage("w1", &started[0], BuildStage::Build);
+        assert!(!core.signal_idle_workers_after_message);
     }
 
     #[test]

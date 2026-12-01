@@ -995,7 +995,7 @@
     "flag": "scheduler-storage-backlog-secs",
     "env": "GRADIENT_SCHEDULER_STORAGE_BACKLOG_SECS",
     "type": "u64",
-    "description": "Seconds of storage transfer work that may be due before the scheduler holds a build with a\ntransfer over 1 MiB. Due work is the downloads running now plus the uploads of builds that\nupload or finish building within this window, timed at the learned rate of the server's\nstorage. 0 turns the hold off.",
+    "description": "Seconds of storage transfer work that may be due before the scheduler holds back a build\nwith a transfer over 1 MiB. Downloads count from now. Uploads count within this many seconds\nof the build's own expected upload. Times use the learned rate of the server's storage. A\nbuild without an output size estimate adds nothing to the due uploads. A running transfer\ncounts with its full size until it ends. A build that waited ten times this value is no\nlonger held. 0 turns the hold off.",
     "default": "120",
     "values": []
   },

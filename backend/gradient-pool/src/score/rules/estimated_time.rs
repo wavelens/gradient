@@ -547,7 +547,7 @@ mod tests {
                 &WorkerContext::default(),
                 &InstanceContext {
                     large_downloads_in_flight,
-                    ..inst
+                    ..inst.clone()
                 },
             )
             .download_secs
@@ -576,7 +576,7 @@ mod tests {
                 &InstanceContext {
                     downloads_in_flight,
                     large_downloads_in_flight,
-                    ..inst
+                    ..inst.clone()
                 },
             )
             .download_secs
@@ -944,7 +944,7 @@ mod tests {
         };
         let beside = |large_uploads_in_flight| InstanceContext {
             large_uploads_in_flight,
-            ..inst
+            ..inst.clone()
         };
 
         assert!((estimate_for(&job, true, beside(0)) - 100.2).abs() < 1e-9);

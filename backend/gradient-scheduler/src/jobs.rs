@@ -992,7 +992,8 @@ pub struct JobTracker {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct StorageBacklogSnapshot {
-    pub backlog: gradient_pool::score::StorageBacklog,
+    pub download_secs: f64,
+    pub upload_secs: f64,
     pub builds_held_by_transfer_limit: usize,
 }
 
@@ -1154,14 +1155,18 @@ impl JobTracker {
         if builds {
             self.choose_waiting_build(worker_id, &scored, instance);
             self.latest_storage_backlog = StorageBacklogSnapshot {
-                backlog: instance.storage_backlog,
+                download_secs: instance.storage_backlog.download_secs,
+                upload_secs: instance.storage_backlog.upload_secs,
                 builds_held_by_transfer_limit: scored
                     .iter()
                     .filter(|(_, sc)| {
-                        sc.rule_score_breakdown
-                            .rules
-                            .get("TransferLimitRule")
-                            .is_some_and(|points| *points < 0.0)
+                        let breakdown = &sc.rule_score_breakdown;
+                        let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
+                        breakdown.vetoes.iter().any(|veto| veto == rule)
+                            || breakdown
+                                .rules
+                                .get(rule)
+                                .is_some_and(|points| *points < 0.0)
                     })
                     .count(),
             };
@@ -1202,7 +1207,7 @@ impl JobTracker {
             .as_ref()
             .map(gradient_pool::score::rules::transfer_limit::secs_until_upload)
             .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
-            .map(|secs| Instant::now() + secs);
+            .and_then(|secs| Instant::now().checked_add(secs));
 
         let assignment = self.assign_pending(worker_id, &job_id, record, caps, local_store)?;
         if let Some(active) = self.active.get_mut(&job_id) {
@@ -1585,7 +1590,11 @@ impl JobTracker {
         self.active.insert(
             job_id.to_owned(),
             ActiveJob {
-                missing_nar_size: Some(missing.missing_nar_size),
+                missing_nar_size: Some(if missing.outputs_present {
+                    0
+                } else {
+                    missing.missing_nar_size
+                }),
                 ..ActiveJob::new(worker_id, assignment_id, job)
             },
         );
@@ -1776,11 +1785,8 @@ impl JobTracker {
         self.active.get(job_id).and_then(|a| a.missing_nar_size)
     }
 
-    pub fn active_job_uploads_before(&self, job_id: &str, deadline: Instant) -> bool {
-        self.active
-            .get(job_id)
-            .and_then(|a| a.upload_expected_at)
-            .is_some_and(|at| at <= deadline)
+    pub fn active_job_upload_expected_at(&self, job_id: &str) -> Option<Instant> {
+        self.active.get(job_id).and_then(|a| a.upload_expected_at)
     }
 
     pub fn active_eval_job(&self, job_id: &str) -> Option<&PendingEvalJob> {

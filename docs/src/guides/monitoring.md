@@ -70,6 +70,8 @@ services.gradient.metrics.otlp = {
 | `gradient_cache_nar_requests_total`, `gradient_cache_nar_bytes_sent_total` | yes | | Cache traffic |
 | `gradient_http_requests_total`, `gradient_http_request_duration_seconds` | yes | | HTTP traffic |
 | `gradient_upload_*` | yes | | Upload admission: in flight, queue depth, grants, wait time |
+| `gradient_storage_backlog_seconds{direction}` | yes | | Seconds of due storage transfers per direction, `download` or `upload`, in the latest build assignment. See [Storage Backlog](../reference/scheduler-policies.md#storage-backlog) |
+| `gradient_builds_held_by_transfer_limit` | yes | | Builds that `TransferLimitRule` held in the latest build assignment, by full transfer slots or by the storage backlog |
 | `gradient_info`, `gradient_uptime_seconds` | yes | | Version and uptime |
 
 ## Alerts

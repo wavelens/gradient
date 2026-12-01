@@ -32,7 +32,7 @@ Workers take the job with the highest total score. Only jobs with a total of at 
 | `WaitTimeRule` | Bonus, up to 4000 | Raise the score of jobs that wait long, to prevent starvation. The wait count start at the moment all dependencies finish |
 | `QosRule` | Bonus, 5000, 1000 and 1000 | Put prioritized jobs above all others. Jobs of a build request ([`gradient build`](../guides/build-before-push.md) or [SSH](../guides/build-over-ssh.md)) receive another 1000. Builds of an imported derivation and their unfinished dependencies also receive 1000 while evaluations wait on the import |
 | `ReserveFetchWorkersRule` | Penalty, up to 300 | Keep workers with `network` free for flake fetches while capacity run short |
-| `TransferLimitRule` | Penalty, 4000 | Hold large transfers while all transfer slots sit full, see [Transfer Limits](#transfer-limits) |
+| `TransferLimitRule` | Penalty, 4000, and veto | Hold large transfers while all transfer slots sit full, veto them while the storage backlog would pass its limit, see [Transfer Limits](#transfer-limits) |
 
 The **Prioritize** entry in the task or evaluation menu set the `QosRule` flag on a build and its dependencies, or on a whole evaluation. A failed or aborted build or evaluation clear the flag. Only superusers can prioritize.
 
@@ -87,7 +87,7 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 
 ## Transfer Limits
 
-`TransferLimitRule` can hold a build below 0 in two cases. All server slots stay busy, or the storage backlog would grow past [`scheduler.storageBacklogSecs`](configuration.md#scheduler).
+`TransferLimitRule` can hold back a build in two cases. All server slots stay busy, or the storage backlog would grow past [`scheduler.storageBacklogSecs`](configuration.md#scheduler).
 
 | Slots | Full at | Held build |
 |---|---|---|
@@ -95,24 +95,28 @@ The cap of 3600 lie below the 4000 of `WaitTimeRule`, so a long-waiting job can 
 | Uploads | Builds in upload reach [`upload.concurrency`](configuration.md#upload) | Expected output above 1 MiB |
 
 - A build with local inputs or a small output can still take a free worker slot.
-- The hold of 4000 match the cap of `WaitTimeRule`. Once the wait bonus make up for the hold, the build reach 0.
+- Full slots give a penalty of 4000, the cap of `WaitTimeRule`. Once the wait bonus make up for the penalty, the build reach 0.
 
 ### Storage Backlog
 
-| Due transfer | Builds |
-|---|---|
-| Download | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
-| Upload | Expected output over 1 MiB of builds in upload and of builds expected to finish building inside the window |
+| Due transfer | Window | Builds |
+|---|---|---|
+| Download | From now on | Missing NAR bytes over 1 MiB of builds before or in prefetch. Substitutions download from upstream caches and stay out |
+| Upload | Within the limit before or after the expected upload of the waiting build | Expected output over 1 MiB of builds in upload and of builds with an expected upload in the window |
 
-- Storage backlog: the seconds the server storage needs for all due transfers, at the learned rate of all transfers together. Stored bytes are NAR bytes times the learned compression ratio.
-- A build with a transfer over 1 MiB must wait while the backlog plus its own transfer would pass the limit.
-- The own upload of a build adds to the sum only for a build expected to finish inside the window.
+- Storage backlog: the seconds the server storage would need for the due transfers of one direction, at the learned rate of all transfers together. Stored bytes are NAR bytes times the learned compression ratio.
+- Builds with a transfer over 1 MiB get a veto while the backlog of one direction plus their own transfer would pass the limit. A veto can't be outweighed by the wait bonus.
+- The expected upload of a build is the assignment time plus the estimated download and build time. A long build is therefore judged against the uploads due at its own end.
+- Prioritized builds, build requests and builds of imported derivations get the same veto.
+- The veto can end after a wait of 10 times the limit, counted from the moment the build could start. The slot penalty can still apply after that.
 - An empty backlog can never hold a build. One large build can always start.
-- A direction without a learned rate adds no seconds. A fresh instance has no limit.
+- A direction without a learned rate can add no seconds and never hold a build. A fresh instance has no limit.
 - `0` switches the backlog hold off. The default is 120 seconds.
-- A build leaving prefetch or upload can wake the held builds. The retry every 5 seconds and the wait bonus release them too.
-- Limit: a running transfer stays in the backlog with its full size until the end. The scheduler has no progress of a transfer.
-- Metrics: `gradient_storage_backlog_seconds` per direction and `gradient_builds_held_for_storage`, the builds that the transfer limit held in the latest build assignment.
+- A build leaving prefetch can wake the held builds. Finished builds do the same. The retry every 5 seconds can pick up builds with a cleared window.
+- Limit: uploads past their expected time stay due until the expected time plus the limit. Builds in upload stay due until the end.
+- Limit: running transfers stay in the backlog with their full size until the end. The scheduler has no progress of a transfer.
+- Limit: builds without an output size estimate add nothing to the due uploads.
+- Metrics: `gradient_storage_backlog_seconds` per direction, with uploads due within the limit from now and `gradient_builds_held_by_transfer_limit`, see [Monitor Gradient](../guides/monitoring.md#metrics).
 
 ## Custom Policies
 
