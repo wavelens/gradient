@@ -5,7 +5,7 @@
  */
 
 use futures::StreamExt as _;
-use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count;
+use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
 use gradient_storage::nar_extract::nar_reader_from_stream;
 use gradient_storage::{NarSource, NarStore};
@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt as _;
 
 pub const MAX_DRV_FILE_BYTES_READ_INTO_MEMORY: u64 = 64 * 1024 * 1024;
 pub const MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE: i64 = 4;
+const MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS: usize = 16;
 
 /// Only the reader in this module can construct this record. Every derivation record that the graph writer can save must come from a stored derivation file with text identical to the store path.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,28 +93,88 @@ pub async fn load_verified_trusted_derivation_record<C: ConnectionTrait>(
     project: ProjectId,
     drv_path: &str,
 ) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
-    let stored = StorePath::parse_stored(drv_path)?;
-    anyhow::ensure!(
-        stored.is_derivation(),
-        "{drv_path} is not a derivation file"
-    );
+    let mapper = StorePathMapper::for_project(mapping, project).await?;
+    load_verified_trusted_derivation_records(
+        db,
+        nar_storage,
+        &mapper,
+        project,
+        &[drv_path.to_owned()],
+    )
+    .await?
+    .pop()
+    .expect("one result per derivation file path")
+}
 
-    let variants =
-        trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count(
+pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
+    db: &C,
+    nar_storage: &NarStore,
+    mapper: &StorePathMapper,
+    project: ProjectId,
+    drv_paths: &[String],
+) -> anyhow::Result<Vec<anyhow::Result<Option<StorePathVerifiedDerivationRecord>>>> {
+    let derivation_store_paths = drv_paths
+        .iter()
+        .map(|drv_path| {
+            let stored = StorePath::parse_stored(drv_path)?;
+            anyhow::ensure!(
+                stored.is_derivation(),
+                "{drv_path} is not a derivation file"
+            );
+            Ok(stored)
+        })
+        .collect::<Vec<_>>();
+    let hashes = derivation_store_paths
+        .iter()
+        .flatten()
+        .map(|stored| stored.hash().to_owned())
+        .collect::<Vec<_>>();
+    let mut variants_by_hash =
+        trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
             db,
             project,
-            stored.hash(),
+            &hashes,
             MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
         )
         .await?;
-    if variants.is_empty() {
-        return Ok(None);
-    }
 
-    let mapper = StorePathMapper::for_project(mapping, project).await?;
+    let reads = drv_paths
+        .iter()
+        .zip(derivation_store_paths)
+        .map(|(drv_path, stored)| {
+            let variants = stored
+                .as_ref()
+                .ok()
+                .and_then(|stored| variants_by_hash.remove(stored.hash()))
+                .unwrap_or_default();
+            async move {
+                read_and_verify_first_valid_trusted_variant(
+                    nar_storage,
+                    mapper,
+                    &stored?,
+                    drv_path,
+                    &variants,
+                )
+                .await
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(futures::stream::iter(reads)
+        .buffered(MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS)
+        .collect()
+        .await)
+}
+
+async fn read_and_verify_first_valid_trusted_variant(
+    nar_storage: &NarStore,
+    mapper: &StorePathMapper,
+    stored: &StorePath,
+    drv_path: &str,
+    variants: &[MCachedPath],
+) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
     let mut storage_read_failure = None;
     let mut refusal = None;
-    for variant in &variants {
+    for variant in variants {
         let nar = match read_trusted_derivation_nar_retrying_storage_errors(
             nar_storage,
             drv_path,
@@ -131,7 +192,7 @@ pub async fn load_verified_trusted_derivation_record<C: ConnectionTrait>(
                 continue;
             }
         };
-        match verify_derivation_nar_against_store_path(&mapper, &stored, drv_path, &nar) {
+        match verify_derivation_nar_against_store_path(mapper, stored, drv_path, &nar) {
             Ok(record) => return Ok(Some(record)),
             Err(error) => {
                 tracing::warn!(

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gradient_db::caches::capacity::FreeBytesForUploads;
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
-use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count;
+use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_storage::admission::{AdmissionSession, Admitted, ObjectKey};
 use gradient_storage::eval_cache_segment::{
     CheckedEvalCacheFingerprint, SEGMENT_MAX_BYTES, eval_cache_segment_key,
@@ -291,10 +291,10 @@ impl InboundContext<'_> {
             return false;
         };
         let trusted =
-            trusted_content_variants_by_store_path_hash_for_project_best_ranked_first_up_to_count(
+            trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
                 &self.handles.db.worker_db,
                 queued.project,
-                stored.hash(),
+                &[stored.hash().to_owned()],
                 1,
             )
             .await
