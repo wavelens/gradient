@@ -45,8 +45,8 @@ Two functions handle the round. `plan_probes` build the plan, `probe_round` appl
 2. Drop each shared build without `derivation_output` rows. These unwalked stubs remain unanswered until a later batch walk the stub and send it again.
 3. Skip outputs already stored in our cache (a `cached_path` row of the hash with a `file_hash`) or with an `external_url`.
 4. Group the remaining outputs by the evaluation that name the shared build (`build_job`). The project of that evaluation pick the upstream caches.
-5. `EvaluationUpstreams` (`gradient-scheduler/src/eval.rs`) can load the project, its upstream caches and the store path mapping once per evaluation. Evaluations are asked newest first.
-6. Request the `<hash>.narinfo` for each output in chunks of `PROBE_BATCH` (256) outputs. Write `upstream_metric` once after the last chunk.
+5. `EvaluationUpstreams` (`gradient-scheduler/src/eval.rs`) can load the project and the store path mapping once per evaluation. Evaluations are asked newest first.
+6. Request the `<hash>.narinfo` for each output in chunks of `PROBE_BATCH` (256) outputs. Each chunk can read the upstream caches again and write `upstream_metric`.
 7. Send the hits of each chunk as a `GraphMsg::UpstreamHits` message. Then send a `GraphMsg::UpstreamProbed` message for every shared build with all outputs answered by all its evaluations, hit or miss.
 8. Shared builds with an output that got [no answer](#no-answer) stay out of that message. The first builds of an evaluation can start before the last chunk has an answer.
 

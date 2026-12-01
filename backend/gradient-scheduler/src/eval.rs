@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gradient_db::WorkerDb;
-use gradient_db::caches::upstream::{UpstreamAccum, UpstreamEndpoint};
+use gradient_db::caches::upstream::UpstreamAccum;
 use gradient_db::status::EvaluationWarning;
 use gradient_graph::UpstreamHit;
 use gradient_types::*;
@@ -34,54 +34,16 @@ impl ProbeAnswer {
 
 pub(crate) struct EvaluationUpstreams {
     evaluation: EvaluationId,
-    endpoints: Vec<UpstreamEndpoint>,
+    project: ProjectId,
     mapper: Option<StorePathMapper>,
-    url_by_upstream_id: HashMap<CacheUpstreamId, String>,
-    metrics_by_url: HashMap<String, UpstreamAccum>,
 }
 
 impl EvaluationUpstreams {
-    pub(crate) async fn load(
-        db: &WorkerDb,
-        mapping: &Arc<dyn StorePathMapping>,
-        evaluation: &MEvaluation,
-    ) -> Option<Self> {
-        let project_id = crate::loops::project_id_for_eval(db, evaluation).await?;
-        let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
-            db,
-            project_id,
-            UPSTREAM_WINDOW_MINUTES,
-        )
-        .await
-        {
-            Ok(endpoints) => endpoints,
-            Err(e) => {
-                warn!(error = %e, evaluation = %evaluation.id, "upstream probe: could not read the upstream caches; asking again later");
-                return None;
-            }
-        };
-        let mapper = if endpoints.is_empty() {
-            None
-        } else {
-            match StorePathMapper::for_project(Arc::clone(mapping), project_id).await {
-                Ok(mapper) => Some(mapper),
-                Err(e) => {
-                    warn!(error = %e, evaluation = %evaluation.id, "upstream probe: the project's store paths cannot be mapped; asking again later");
-                    return None;
-                }
-            }
-        };
-        let url_by_upstream_id = endpoints
-            .iter()
-            .map(|e| (e.id, e.url.to_string()))
-            .collect();
-
+    pub(crate) async fn load(db: &WorkerDb, evaluation: &MEvaluation) -> Option<Self> {
         Some(Self {
             evaluation: evaluation.id,
-            endpoints,
-            mapper,
-            url_by_upstream_id,
-            metrics_by_url: HashMap::new(),
+            project: crate::loops::project_id_for_eval(db, evaluation).await?,
+            mapper: None,
         })
     }
 
@@ -90,40 +52,77 @@ impl EvaluationUpstreams {
     pub(crate) async fn probe(
         &mut self,
         db: &WorkerDb,
+        mapping: &Arc<dyn StorePathMapping>,
         http: &gradient_util::http::HttpClientForUserSuppliedUrls,
         upstream_query: &Arc<Semaphore>,
         to_probe: Vec<StorePath>,
     ) -> ProbeAnswer {
-        let Some(mapper) = self.mapper.clone() else {
-            return ProbeAnswer::default();
-        };
         if to_probe.is_empty() {
             return ProbeAnswer::default();
         }
 
+        let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
+            db,
+            self.project,
+            UPSTREAM_WINDOW_MINUTES,
+        )
+        .await
+        {
+            Ok(endpoints) => endpoints,
+            Err(e) => {
+                warn!(error = %e, evaluation = %self.evaluation, "upstream probe: could not read the upstream caches; asking again later");
+                return ProbeAnswer::unanswered_for(&to_probe);
+            }
+        };
+        if endpoints.is_empty() {
+            return ProbeAnswer::default();
+        }
+
+        let mapper = match self.mapper.clone() {
+            Some(mapper) => mapper,
+            None => match StorePathMapper::for_project(Arc::clone(mapping), self.project).await {
+                Ok(mapper) => self.mapper.insert(mapper).clone(),
+                Err(e) => {
+                    warn!(error = %e, evaluation = %self.evaluation, "upstream probe: the project's store paths cannot be mapped; asking again later");
+                    return ProbeAnswer::unanswered_for(&to_probe);
+                }
+            },
+        };
+        let url_by_upstream_id: HashMap<CacheUpstreamId, String> = endpoints
+            .iter()
+            .map(|e| (e.id, e.url.to_string()))
+            .collect();
+
         let batch = gradient_core::upstream::probe_batch(
             http,
-            self.endpoints.clone(),
+            endpoints,
             Arc::clone(upstream_query),
             mapper,
             to_probe,
         )
         .await;
-        warn_unanswered(
-            db,
-            self.evaluation,
-            &batch.unanswered,
-            &self.url_by_upstream_id,
-        )
-        .await;
+        warn_unanswered(db, self.evaluation, &batch.unanswered, &url_by_upstream_id).await;
 
         // The same URL under different upstream ids is folding into one metric series (#417).
+        let mut metrics_by_url: HashMap<String, UpstreamAccum> = HashMap::new();
         for (id, accum) in &batch.stats {
-            if let Some(url) = self.url_by_upstream_id.get(id) {
-                self.metrics_by_url
-                    .entry(url.clone())
-                    .or_default()
-                    .merge(accum);
+            if let Some(url) = url_by_upstream_id.get(id) {
+                metrics_by_url.entry(url.clone()).or_default().merge(accum);
+            }
+        }
+        if !metrics_by_url.is_empty() {
+            let bucket = {
+                use chrono::Timelike as _;
+                let now = gradient_types::now();
+                now.with_second(0)
+                    .and_then(|t: chrono::NaiveDateTime| t.with_nanosecond(0))
+                    .unwrap_or(now)
+            };
+            if let Err(e) =
+                gradient_db::caches::upstream::upsert_upstream_metrics(db, bucket, &metrics_by_url)
+                    .await
+            {
+                warn!(error = %e, "failed to flush upstream metrics");
             }
         }
 
@@ -153,25 +152,6 @@ impl EvaluationUpstreams {
         }
 
         answer
-    }
-
-    pub(crate) async fn flush_metrics(self, db: &WorkerDb) {
-        if self.metrics_by_url.is_empty() {
-            return;
-        }
-        let bucket = {
-            use chrono::Timelike as _;
-            let now = gradient_types::now();
-            now.with_second(0)
-                .and_then(|t: chrono::NaiveDateTime| t.with_nanosecond(0))
-                .unwrap_or(now)
-        };
-        if let Err(e) =
-            gradient_db::caches::upstream::upsert_upstream_metrics(db, bucket, &self.metrics_by_url)
-                .await
-        {
-            warn!(error = %e, "failed to flush upstream metrics");
-        }
     }
 }
 
