@@ -146,38 +146,119 @@ fn assignment_windows_sql() -> String {
 }
 
 #[derive(Debug, Default, FromQueryResult)]
-struct StorageRow {
+struct StorageReadRow {
     read_mbps: Option<f64>,
-    write_mbps: Option<f64>,
 }
 
 gradient_db::sql! {
-    STORAGE_PEAK_THROUGHPUT = r#"
+    STORAGE_READ_PEAK_THROUGHPUT = r#"
         WITH span AS (
-          SELECT p.phase,
-                 d.finished_at - make_interval(secs => (d.worker_elapsed_ms - p.start_ms) / 1000.0) AS started,
+          SELECT d.finished_at - make_interval(secs => (d.worker_elapsed_ms - p.start_ms) / 1000.0) AS started,
                  d.finished_at - make_interval(secs => (d.worker_elapsed_ms - p.end_ms) / 1000.0) AS ended,
                  p.bytes * 8.0 / (1000.0 * (p.end_ms - p.start_ms)) AS mbps
           FROM dispatched_job_phase p
           JOIN dispatched_job d ON d.id = p.dispatched_job
-          WHERE p.phase IN ($2, $3) AND p.created_at >= $1
+          WHERE p.phase = $2 AND p.created_at >= $1
             AND p.bytes >= 1048576 AND p.end_ms - p.start_ms >= 1000
             AND d.finished_at IS NOT NULL AND d.worker_elapsed_ms IS NOT NULL
         ),
         change AS (
-          SELECT phase, started AS at, mbps AS delta FROM span
+          SELECT started AS at, mbps AS delta FROM span
           UNION ALL
-          SELECT phase, ended, -mbps FROM span
+          SELECT ended, -mbps FROM span
         ),
         running AS (
-          SELECT phase, SUM(delta) OVER (PARTITION BY phase ORDER BY at, delta ROWS UNBOUNDED PRECEDING) AS mbps
+          SELECT SUM(delta) OVER (ORDER BY at, delta ROWS UNBOUNDED PRECEDING) AS mbps
           FROM change
         )
-        SELECT (MAX(mbps) FILTER (WHERE phase = $2))::float8 AS read_mbps,
-               (MAX(mbps) FILTER (WHERE phase = $3))::float8 AS write_mbps
+        SELECT MAX(mbps)::float8 AS read_mbps FROM running
+    "#,
+        params = [Now, Int(16)];
+}
+
+#[derive(Debug, Default, FromQueryResult)]
+struct StorageWriteSharingRow {
+    large_uploads: i64,
+    stored_bytes: Option<f64>,
+    busy_secs: Option<f64>,
+    upload_secs: Option<f64>,
+    upload_secs_times_uploads: Option<f64>,
+    alone_uploads: i64,
+    alone_secs_per_mb: Option<f64>,
+}
+
+gradient_db::sql! {
+    STORAGE_WRITE_SHARING = r#"
+        WITH span AS (
+          SELECT p.dispatched_job, p.seq, p.bytes,
+                 d.finished_at - make_interval(secs => (d.worker_elapsed_ms - p.start_ms) / 1000.0) AS started,
+                 d.finished_at - make_interval(secs => (d.worker_elapsed_ms - p.end_ms) / 1000.0) AS ended
+          FROM dispatched_job_phase p
+          JOIN dispatched_job d ON d.id = p.dispatched_job
+          WHERE p.phase = $2 AND p.created_at >= $1 AND p.bytes > $3 AND p.end_ms > p.start_ms
+            AND d.finished_at IS NOT NULL AND d.worker_elapsed_ms IS NOT NULL
+        ),
+        change AS (
+          SELECT dispatched_job, seq, bytes, started AS at, 1 AS delta FROM span
+          UNION ALL
+          SELECT dispatched_job, seq, 0, ended, -1 FROM span
+        ),
+        running AS (
+          SELECT dispatched_job, seq, bytes, delta,
+                 SUM(delta) OVER w AS uploads,
+                 EXTRACT(EPOCH FROM LEAD(at) OVER w - at)::float8 AS secs,
+                 LEAD(dispatched_job) OVER w AS next_job,
+                 LEAD(seq) OVER w AS next_seq
+          FROM change
+          WINDOW w AS (ORDER BY at, delta, dispatched_job, seq ROWS UNBOUNDED PRECEDING)
+        )
+        SELECT COUNT(*) FILTER (WHERE delta = 1)::bigint AS large_uploads,
+               SUM(bytes)::float8 AS stored_bytes,
+               SUM(secs) FILTER (WHERE uploads > 0)::float8 AS busy_secs,
+               SUM(uploads * secs)::float8 AS upload_secs,
+               SUM(uploads * uploads * secs)::float8 AS upload_secs_times_uploads,
+               COUNT(*) FILTER (
+                 WHERE delta = 1 AND uploads = 1 AND next_job = dispatched_job AND next_seq = seq
+               )::bigint AS alone_uploads,
+               (percentile_cont(0.5) WITHIN GROUP (ORDER BY secs * 1000000.0 / bytes) FILTER (
+                 WHERE delta = 1 AND uploads = 1 AND next_job = dispatched_job AND next_seq = seq
+               ))::float8 AS alone_secs_per_mb
         FROM running
     "#,
-        params = [Now, Int(16), Int(12)];
+        params = [Now, Int(12), Int(1048576)];
+}
+
+const STORAGE_WRITE_MIN_UPLOADS: i64 = 5;
+
+fn positive(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+impl StorageWriteSharingRow {
+    fn storage_write_mbps(&self) -> Option<f64> {
+        if self.large_uploads < STORAGE_WRITE_MIN_UPLOADS {
+            return None;
+        }
+        positive(self.stored_bytes)
+            .zip(positive(self.busy_secs))
+            .and_then(|(bytes, secs)| positive(Some(bytes * 8.0 / 1_000_000.0 / secs)))
+    }
+
+    fn uploads_sharing_storage(&self) -> Option<f64> {
+        if self.large_uploads < STORAGE_WRITE_MIN_UPLOADS {
+            return None;
+        }
+        positive(self.upload_secs_times_uploads)
+            .zip(positive(self.upload_secs))
+            .map(|(weighted, secs)| (weighted / secs).max(1.0))
+    }
+
+    fn alone_secs_per_mb(&self) -> Option<f64> {
+        if self.alone_uploads < STORAGE_WRITE_MIN_UPLOADS {
+            return None;
+        }
+        positive(self.alone_secs_per_mb)
+    }
 }
 
 #[derive(Debug, Default, FromQueryResult)]
@@ -202,6 +283,7 @@ gradient_db::sql! {
 }
 
 const STORAGE_WINDOW_HOURS: i64 = 1;
+const UPLOAD_HISTORY_WINDOW_HOURS: i64 = 24;
 
 #[derive(Debug, Default, FromQueryResult)]
 struct PathFitRow {
@@ -280,35 +362,117 @@ const FIXED_COST_MAX_BYTES: i64 = 1_000_000;
 const UPLOAD_SLOPE_MIN_BYTES: i64 = 50_000_000;
 const SUBSTITUTE_SLOPE_MIN_BYTES: i64 = 10_000_000;
 
-fn transfer_cost(row: &TransferCostFitRow) -> Option<(f64, f64)> {
-    if row.small_spans < TRANSFER_COST_MIN_SPANS || row.large_spans < TRANSFER_COST_MIN_SPANS {
+fn fixed_transfer_secs(row: &TransferCostFitRow) -> Option<f64> {
+    if row.small_spans < TRANSFER_COST_MIN_SPANS {
         return None;
     }
-
-    let fixed_secs = row.fixed_secs.filter(|s| s.is_finite())?.max(0.0);
-    let secs_per_mb = row.secs_per_mb.filter(|s| s.is_finite() && *s > 0.0)?;
-    Some((fixed_secs, secs_per_mb))
+    Some(row.fixed_secs.filter(|s| s.is_finite())?.max(0.0))
 }
 
-async fn learned_transfer_cost(
+fn transfer_cost(row: &TransferCostFitRow) -> Option<(f64, f64)> {
+    if row.large_spans < TRANSFER_COST_MIN_SPANS {
+        return None;
+    }
+    Some((fixed_transfer_secs(row)?, positive(row.secs_per_mb)?))
+}
+
+async fn transfer_cost_fit(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
     phase: gradient_wire::types::JobPhase,
     per_path: bool,
     slope_min_bytes: i64,
-) -> Result<Option<(f64, f64)>, DbErr> {
+) -> Result<TransferCostFitRow, DbErr> {
     let since = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
-    let row = TransferCostFitRow::find_by_statement(TRANSFER_COST_FIT.bind([
+    Ok(
+        TransferCostFitRow::find_by_statement(TRANSFER_COST_FIT.bind([
+            since.into(),
+            phase.as_i16().into(),
+            per_path.into(),
+            FIXED_COST_MAX_BYTES.into(),
+            slope_min_bytes.into(),
+        ]))
+        .one(db)
+        .await?
+        .unwrap_or_default(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LearnedUploads {
+    pub cost: gradient_pool::score::UploadCost,
+    pub storage_write_mbps: Option<f64>,
+    pub uploads_sharing_storage: Option<f64>,
+    pub compression_ratio: Option<f64>,
+}
+
+async fn storage_write_sharing(
+    db: &impl ConnectionTrait,
+    since: chrono::NaiveDateTime,
+) -> Result<StorageWriteSharingRow, DbErr> {
+    use gradient_wire::types::JobPhase;
+
+    Ok(
+        StorageWriteSharingRow::find_by_statement(STORAGE_WRITE_SHARING.bind([
+            since.into(),
+            JobPhase::NarPush.as_i16().into(),
+            (gradient_wire::messages::SMALL_UPLOAD_BYTES as i64).into(),
+        ]))
+        .one(db)
+        .await?
+        .unwrap_or_default(),
+    )
+}
+
+async fn stored_to_nar_ratio(
+    db: &impl ConnectionTrait,
+    since: chrono::NaiveDateTime,
+) -> Result<Option<f64>, DbErr> {
+    use gradient_wire::types::JobPhase;
+
+    Ok(CompressionRow::find_by_statement(STORED_TO_NAR_RATIO.bind([
         since.into(),
-        phase.as_i16().into(),
-        per_path.into(),
-        FIXED_COST_MAX_BYTES.into(),
-        slope_min_bytes.into(),
+        JobPhase::NarPush.as_i16().into(),
+        JobPhase::Compress.as_i16().into(),
     ]))
     .one(db)
-    .await?;
+    .await?
+    .and_then(|row| positive(row.ratio)))
+}
 
-    Ok(row.as_ref().and_then(transfer_cost))
+async fn learned_uploads(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+) -> Result<LearnedUploads, DbErr> {
+    use gradient_wire::types::JobPhase;
+
+    let day = now - chrono::Duration::hours(UPLOAD_HISTORY_WINDOW_HOURS);
+    let week = now - chrono::Duration::days(TRANSFER_COST_WINDOW_DAYS);
+    let recent = storage_write_sharing(db, day).await?;
+    let older = if recent.storage_write_mbps().is_some() && recent.alone_secs_per_mb().is_some() {
+        None
+    } else {
+        Some(storage_write_sharing(db, week).await?)
+    };
+    let learned = |value: fn(&StorageWriteSharingRow) -> Option<f64>| {
+        value(&recent).or_else(|| older.as_ref().and_then(value))
+    };
+    let compression_ratio = match stored_to_nar_ratio(db, day).await? {
+        Some(ratio) => Some(ratio),
+        None => stored_to_nar_ratio(db, week).await?,
+    };
+    let fixed =
+        transfer_cost_fit(db, now, JobPhase::Compress, false, UPLOAD_SLOPE_MIN_BYTES).await?;
+
+    Ok(LearnedUploads {
+        cost: gradient_pool::score::UploadCost {
+            fixed_secs: fixed_transfer_secs(&fixed),
+            secs_per_mb: learned(StorageWriteSharingRow::alone_secs_per_mb),
+        },
+        storage_write_mbps: learned(StorageWriteSharingRow::storage_write_mbps),
+        uploads_sharing_storage: learned(StorageWriteSharingRow::uploads_sharing_storage),
+        compression_ratio,
+    })
 }
 
 fn det3(m: [[f64; 3]; 3]) -> f64 {
@@ -386,7 +550,7 @@ impl<T> CachedQuery<T> {
 pub struct LongWindowFits {
     pub per_path_secs: CachedQuery<Option<f64>>,
     pub substitute_cost: CachedQuery<Option<gradient_pool::score::SubstituteCost>>,
-    pub upload_cost: CachedQuery<Option<gradient_pool::score::UploadCost>>,
+    pub uploads: CachedQuery<LearnedUploads>,
     eval_ram: CachedQuery<Vec<EvalHistoryRow>>,
     eval_durations: CachedQuery<Vec<EvalDurationRow>>,
 }
@@ -413,7 +577,7 @@ impl LongWindowFits {
         use gradient_wire::types::JobPhase;
 
         if self.substitute_cost.is_stale(now, reuse_period) {
-            let fit = learned_transfer_cost(
+            let fit = transfer_cost_fit(
                 db,
                 now,
                 JobPhase::SubstituteFetch,
@@ -421,30 +585,20 @@ impl LongWindowFits {
                 SUBSTITUTE_SLOPE_MIN_BYTES,
             )
             .await
-            .map(|fit| {
-                fit.map(
-                    |(per_path_secs, secs_per_mb)| gradient_pool::score::SubstituteCost {
+            .map(|row| {
+                transfer_cost(&row).map(|(per_path_secs, secs_per_mb)| {
+                    gradient_pool::score::SubstituteCost {
                         per_path_secs,
                         secs_per_mb,
-                    },
-                )
+                    }
+                })
             });
             self.substitute_cost
                 .store_or_keep(now, fit, "substitute cost fit");
         }
-        if self.upload_cost.is_stale(now, reuse_period) {
-            let fit =
-                learned_transfer_cost(db, now, JobPhase::Compress, false, UPLOAD_SLOPE_MIN_BYTES)
-                    .await
-                    .map(|fit| {
-                        fit.map(
-                            |(fixed_secs, secs_per_mb)| gradient_pool::score::UploadCost {
-                                fixed_secs,
-                                secs_per_mb,
-                            },
-                        )
-                    });
-            self.upload_cost.store_or_keep(now, fit, "upload cost fit");
+        if self.uploads.is_stale(now, reuse_period) {
+            let learned = learned_uploads(db, now).await;
+            self.uploads.store_or_keep(now, learned, "upload history");
         }
         if self.per_path_secs.is_stale(now, reuse_period) {
             let fit = learned_per_path_secs(db, now).await;
@@ -481,40 +635,22 @@ impl LongWindowFits {
     }
 }
 
-async fn storage_throughput(
+async fn storage_read_peak_mbps(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
-) -> (StorageRow, Option<f64>) {
-    use gradient_wire::types::JobPhase;
-
+) -> Option<f64> {
     let since = now - chrono::Duration::hours(STORAGE_WINDOW_HOURS);
-    let peak = StorageRow::find_by_statement(STORAGE_PEAK_THROUGHPUT.bind([
+    StorageReadRow::find_by_statement(STORAGE_READ_PEAK_THROUGHPUT.bind([
         since.into(),
-        JobPhase::NarFetch.as_i16().into(),
-        JobPhase::NarPush.as_i16().into(),
+        gradient_wire::types::JobPhase::NarFetch.as_i16().into(),
     ]))
     .one(db)
     .await
     .unwrap_or_else(|e| {
-        error!(error = %e, "instance metrics: storage throughput query failed");
+        error!(error = %e, "instance metrics: storage read throughput query failed");
         None
     })
-    .unwrap_or_default();
-
-    let ratio = CompressionRow::find_by_statement(STORED_TO_NAR_RATIO.bind([
-        since.into(),
-        JobPhase::NarPush.as_i16().into(),
-        JobPhase::Compress.as_i16().into(),
-    ]))
-    .one(db)
-    .await
-    .unwrap_or_else(|e| {
-        error!(error = %e, "instance metrics: compression ratio query failed");
-        None
-    })
-    .and_then(|row| row.ratio);
-
-    (peak, ratio)
+    .and_then(|row| row.read_mbps)
 }
 
 pub async fn compute_instance_context(
@@ -558,7 +694,8 @@ pub async fn compute_instance_context(
             }
         };
 
-    let (storage, compression_ratio) = storage_throughput(db, now).await;
+    let storage_read_mbps = storage_read_peak_mbps(db, now).await;
+    let uploads = fits.uploads.value;
 
     gradient_pool::score::InstanceContext {
         wait_secs: windowed(
@@ -609,12 +746,13 @@ pub async fn compute_instance_context(
         cpu_core_score_mean: counts.cpu_core_score_mean,
         upload_speed_mean_mbps: counts.upload_speed_mean_mbps,
         download_speed_mean_mbps: counts.download_speed_mean_mbps,
-        storage_read_mbps: storage.read_mbps,
-        storage_write_mbps: storage.write_mbps,
-        compression_ratio,
+        storage_read_mbps,
+        storage_write_mbps: uploads.storage_write_mbps,
+        uploads_sharing_storage: uploads.uploads_sharing_storage,
+        compression_ratio: uploads.compression_ratio,
         per_path_secs: fits.per_path_secs.value,
         substitute_cost: fits.substitute_cost.value,
-        upload_cost: fits.upload_cost.value,
+        upload_cost: uploads.cost,
         download_slots: counts.download_slots,
         upload_slots: counts.upload_slots,
         ..Default::default()

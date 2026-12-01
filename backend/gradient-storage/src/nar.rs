@@ -140,9 +140,9 @@ impl NarStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl NarStore {
-    pub(crate) fn over(inner: Arc<dyn ObjectStore>) -> Self {
+    pub fn over(inner: Arc<dyn ObjectStore>) -> Self {
         Self {
             inner,
             prefix: String::new(),
