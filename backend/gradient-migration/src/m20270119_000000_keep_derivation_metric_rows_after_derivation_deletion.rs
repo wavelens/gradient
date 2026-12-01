@@ -30,9 +30,14 @@ SET required_features = coalesce(
         (SELECT array_agg(o.hash ORDER BY o.name COLLATE "C") FILTER (WHERE o.hash IS NOT NULL)
          FROM public.derivation_output o WHERE o.derivation = m.derivation), '{}'),
     output_nar_bytes = (
-        SELECT sum(coalesce(o.nar_size,
-                            (SELECT max(c.nar_size) FROM public.cached_path c WHERE c.hash = o.hash)))::bigint
-        FROM public.derivation_output o WHERE o.derivation = m.derivation),
+        SELECT CASE WHEN count(*) = count(sized.nar_size) THEN sum(sized.nar_size)::bigint END
+        FROM public.derivation_output o
+        CROSS JOIN LATERAL (
+            SELECT coalesce(o.nar_size,
+                            (SELECT max(c.nar_size) FROM public.cached_path c WHERE c.hash = o.hash))
+                       AS nar_size
+        ) sized
+        WHERE o.derivation = m.derivation),
     dispatched_job = (
         SELECT j.id
         FROM public.derivation_build b

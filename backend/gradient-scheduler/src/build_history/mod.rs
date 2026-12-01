@@ -14,12 +14,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use arc_swap::ArcSwap;
 use gradient_db::metrics::projects_trusting_worker_credentials::load_project_ids_trusting_worker_credentials;
 use gradient_pool::estimate::{BuildEstimate, GroupKey, Model, Sample};
+use gradient_types::cli::DEFAULT_RETENTION_DAYS;
 use gradient_types::ids::{DerivationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr};
 use tracing::warn;
 
 pub use store::Changes;
 use store::SampleStore;
+
+fn build_history_window_days(retention_days: u32) -> u32 {
+    match retention_days {
+        0 => DEFAULT_RETENTION_DAYS,
+        days => days.min(DEFAULT_RETENTION_DAYS),
+    }
+}
 
 #[derive(Default)]
 pub struct BuildHistory {
@@ -43,14 +51,14 @@ impl BuildHistory {
         }
     }
 
-    fn oldest_retained_sample_creation_time(&self) -> Option<chrono::NaiveDateTime> {
-        (self.retention_days > 0)
-            .then(|| gradient_types::now() - chrono::Duration::days(i64::from(self.retention_days)))
+    fn oldest_sample_creation_time(&self) -> chrono::NaiveDateTime {
+        gradient_types::now()
+            - chrono::Duration::days(i64::from(build_history_window_days(self.retention_days)))
     }
 
     pub async fn refresh(&self, db: &impl ConnectionTrait) -> Result<(), DbErr> {
         let newest = self.store().newest;
-        let oldest = self.oldest_retained_sample_creation_time();
+        let oldest = self.oldest_sample_creation_time();
         let loaded = load::load_since(db, newest, oldest).await?;
         let worker_credentials = {
             let mut store = self.store();
@@ -69,9 +77,7 @@ impl BuildHistory {
     pub async fn refit(&self) {
         let samples = {
             let mut store = self.store();
-            if let Some(oldest) = self.oldest_retained_sample_creation_time() {
-                store.prune_before(oldest);
-            }
+            store.prune_before(self.oldest_sample_creation_time());
             if self.fitted.load(Ordering::Acquire) && !store.samples_changed_since_last_fit {
                 return;
             }
@@ -192,5 +198,18 @@ impl BuildHistory {
                 (id, estimate)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_history_window_is_the_retention_capped_at_the_default_and_the_default_without_retention()
+    {
+        assert_eq!(build_history_window_days(30), 30);
+        assert_eq!(build_history_window_days(365), DEFAULT_RETENTION_DAYS);
+        assert_eq!(build_history_window_days(0), DEFAULT_RETENTION_DAYS);
     }
 }

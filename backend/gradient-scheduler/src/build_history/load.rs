@@ -25,11 +25,12 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.output_nar_bytes,
                 (SELECT sum((SELECT max(c.nar_size) FROM cached_path c WHERE c.hash = output.hash))::bigint
                  FROM unnest(m.output_hashes) AS output(hash))) AS output_nar_bytes,
-       (SELECT sum(p.end_ms - p.start_ms)::bigint FROM dispatched_job_phase p
-        WHERE p.dispatched_job = m.dispatched_job AND p.phase = $2 AND p.parent_seq IS NULL)
+       (SELECT sum(p.end_ms - p.start_ms)::bigint
+        FROM dispatched_job j JOIN dispatched_job_phase p ON p.dispatched_job = j.id
+        WHERE j.id = m.dispatched_job AND j.outcome = 0 AND p.phase = $2 AND p.parent_seq IS NULL)
            AS upload_ms
 FROM derivation_metric m
-WHERE m.created_at >= $1
+WHERE m.created_at >= $1 AND m.output_count > 0
 ORDER BY m.created_at
 "#,
         params = [Now, Int(11)];
@@ -62,9 +63,9 @@ struct SampleRow {
 pub(crate) async fn load_since(
     db: &impl ConnectionTrait,
     newest: Option<NaiveDateTime>,
-    oldest_retained_sample_creation_time: Option<NaiveDateTime>,
+    oldest_sample_creation_time: NaiveDateTime,
 ) -> Result<Vec<LoadedSample>, DbErr> {
-    let since = read_since(newest, oldest_retained_sample_creation_time);
+    let since = read_since(newest, oldest_sample_creation_time);
     let rows = SampleRow::find_by_statement(BUILD_SAMPLES_SINCE.bind([
         since.into(),
         gradient_wire::types::JobPhase::Compress.as_i16().into(),
@@ -77,12 +78,9 @@ pub(crate) async fn load_since(
 
 pub(super) fn read_since(
     newest: Option<NaiveDateTime>,
-    oldest_retained_sample_creation_time: Option<NaiveDateTime>,
+    oldest_sample_creation_time: NaiveDateTime,
 ) -> NaiveDateTime {
-    newest
-        .map(|t| t - REFRESH_OVERLAP)
-        .or(oldest_retained_sample_creation_time)
-        .unwrap_or(chrono::DateTime::UNIX_EPOCH.naive_utc())
+    newest.map_or(oldest_sample_creation_time, |t| t - REFRESH_OVERLAP)
 }
 
 impl SampleRow {
@@ -136,23 +134,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_read_starts_inside_the_range_of_a_postgres_timestamp() {
-        assert_eq!(
-            read_since(None, None),
-            chrono::DateTime::UNIX_EPOCH.naive_utc()
-        );
-        let newest = gradient_types::now();
-        assert_eq!(read_since(Some(newest), None), newest - REFRESH_OVERLAP);
-    }
-
-    #[test]
-    fn the_first_read_starts_at_the_retention_window() {
+    fn the_first_read_starts_at_the_history_window() {
         let newest = gradient_types::now();
         let kept_since = newest - chrono::Duration::days(30);
 
-        assert_eq!(read_since(None, Some(kept_since)), kept_since);
+        assert_eq!(read_since(None, kept_since), kept_since);
         assert_eq!(
-            read_since(Some(newest), Some(kept_since)),
+            read_since(Some(newest), kept_since),
             newest - REFRESH_OVERLAP
         );
     }
@@ -225,15 +213,16 @@ mod tests {
             .await
             .expect("the feature link is written");
         }
-        for (name, hash, own_nar_size, stored_nar_size) in [
-            ("out", "hash-out", Some(10), None),
-            ("dev", "hash-dev", None, Some(25)),
+        for (derivation, name, hash, own_nar_size, stored_nar_size) in [
+            (local, "out", "hash-out", Some(10), None),
+            (local, "dev", "hash-dev", None, Some(25)),
+            (plain, "out", "hash-plain", None, None),
         ] {
             gradient_db::rows::insert::<derivation_output::Entity, _>(
                 &conn,
                 derivation_output::Model {
                     name: name.into(),
-                    ..rows::derivation_output(local, hash, own_nar_size)
+                    ..rows::derivation_output(derivation, hash, own_nar_size)
                 },
             )
             .await
@@ -403,7 +392,15 @@ mod tests {
                     Some(35),
                     Some(1_500.0)
                 ),
-                (plain, DerivationTraits::default(), None, None),
+                (
+                    plain,
+                    DerivationTraits {
+                        outputs: 1,
+                        ..DerivationTraits::default()
+                    },
+                    None,
+                    None
+                ),
             ]
         );
 
@@ -414,6 +411,34 @@ mod tests {
         let after_deletion =
             samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()])).await;
         assert_eq!(after_deletion, loaded);
+
+        conn.execute_unprepared(&format!(
+            "UPDATE derivation_metric SET dispatched_job = \
+             (SELECT id FROM dispatched_job WHERE outcome <> 0) WHERE derivation = '{}'",
+            local.into_inner()
+        ))
+        .await
+        .expect("the row of the local derivation names the job that failed during the upload");
+        gradient_db::rows::insert::<derivation_metric::Entity, _>(
+            &conn,
+            derivation_metric::Model {
+                id: DerivationMetricId::now_v7(),
+                derivation: plain,
+                architecture: "x86_64-linux".into(),
+                worker_id: "measured-worker".into(),
+                created_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a row of an older server without copied derivation values is written");
+        let upload_times: Vec<_> =
+            samples_by_derivation(BUILD_SAMPLES_SINCE.bind([since.into(), compress.into()]))
+                .await
+                .into_iter()
+                .map(|s| (s.derivation, s.upload_ms))
+                .collect();
+        assert_eq!(upload_times, vec![(local, None), (plain, None)]);
         db.finish().await;
     }
 
