@@ -9,7 +9,8 @@
 //! wait on each other, so no build of them could ever become fetchable.
 
 use gradient_types::ids::DerivationId;
-use sea_orm::{ConnectionTrait, DbErr, Value};
+use sea_orm::{ConnectionTrait, DbErr};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::graph::can_start::ids;
@@ -26,16 +27,23 @@ fn no_edge_back(referrer: &str, producer: &str) -> String {
 static INSERT_RUNTIME_DEPENDENCIES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
+WITH allowed AS (
+    SELECT DISTINCT d.derivation, d.dependency
+    FROM unnest($1::uuid[], $2::uuid[]) AS d(derivation, dependency)
+    WHERE d.dependency <> d.derivation
+      AND NOT EXISTS (SELECT 1 FROM derivation_output own
+                      JOIN derivation_output twin ON twin.hash = own.hash
+                      WHERE own.derivation = d.derivation AND twin.derivation = d.dependency)
+      AND {no_cycle}
+)
 INSERT INTO derivation_dependency (derivation, dependency, kind)
-SELECT $1, d.dependency, 1 FROM unnest($2::uuid[]) AS d(dependency)
-WHERE d.dependency <> $1
-  AND NOT EXISTS (SELECT 1 FROM derivation_output own
-                  JOIN derivation_output twin ON twin.hash = own.hash
-                  WHERE own.derivation = $1 AND twin.derivation = d.dependency)
-  AND {no_cycle}
+SELECT a.derivation, a.dependency, 1 FROM allowed a
+WHERE NOT (a.derivation > a.dependency
+           AND EXISTS (SELECT 1 FROM allowed b
+                       WHERE b.derivation = a.dependency AND b.dependency = a.derivation))
 ON CONFLICT (derivation, dependency) DO UPDATE SET kind = 2 WHERE derivation_dependency.kind = 0
 "#,
-        no_cycle = no_edge_back("$1", "d.dependency"),
+        no_cycle = no_edge_back("d.derivation", "d.dependency"),
     )
 });
 
@@ -83,9 +91,15 @@ RETURNING derivation
     )
 });
 
+crate::sql! {
+    PRODUCERS_BY_HASH =
+        "SELECT o.hash, o.derivation FROM derivation_output o WHERE o.hash = ANY($1::text[])",
+        params = [CachedPathHashes(64)];
+}
+
 crate::sql_lazy! {
     INSERT_RUNTIME_DEPENDENCIES = || INSERT_RUNTIME_DEPENDENCIES_SQL.as_str(),
-        params = [DerivationId, DerivationIds(64)];
+        params = [DerivationIds(64), DerivationIds(64)];
 
     ADOPT_REFERENCED_OUTPUTS = || ADOPT_REFERENCED_OUTPUTS_SQL.as_str(),
         params = [DerivationIds(64)],
@@ -106,19 +120,73 @@ pub async fn producers_of_tokens<C: ConnectionTrait>(
     crate::graph::reachability::producers_of_hashes(db, &hashes).await
 }
 
-pub async fn insert_runtime_dependencies<C: ConnectionTrait>(
+pub async fn insert_runtime_dependencies_from_references<C: ConnectionTrait>(
     db: &C,
-    parent: DerivationId,
-    producers: &[DerivationId],
+    references_by_referrer: &[(DerivationId, Vec<String>)],
 ) -> Result<u64, DbErr> {
-    if producers.is_empty() {
+    let mut hashes: Vec<String> = references_by_referrer
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().filter_map(|t| hash_of_token(t)))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
         return Ok(0);
     }
 
+    let mut producers_by_hash: HashMap<String, Vec<DerivationId>> = HashMap::new();
+    for row in db
+        .query_all_raw(PRODUCERS_BY_HASH.bind([hashes.into()]))
+        .await?
+    {
+        let hash: String = row.try_get("", "hash")?;
+        let producer: uuid::Uuid = row.try_get("", "derivation")?;
+        producers_by_hash
+            .entry(hash)
+            .or_default()
+            .push(DerivationId::new(producer));
+    }
+    let pairs: Vec<(DerivationId, DerivationId)> = references_by_referrer
+        .iter()
+        .flat_map(|(referrer, tokens)| {
+            tokens
+                .iter()
+                .filter_map(|t| hash_of_token(t))
+                .filter_map(|hash| producers_by_hash.get(&hash))
+                .flatten()
+                .map(|producer| (*referrer, *producer))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    insert_referrer_and_producer_pairs(db, &pairs).await
+}
+
+pub async fn insert_runtime_dependencies<C: ConnectionTrait>(
+    db: &C,
+    referrers: &[DerivationId],
+    producers: &[DerivationId],
+) -> Result<u64, DbErr> {
+    let pairs: Vec<(DerivationId, DerivationId)> = referrers
+        .iter()
+        .flat_map(|referrer| producers.iter().map(move |producer| (*referrer, *producer)))
+        .collect();
+
+    insert_referrer_and_producer_pairs(db, &pairs).await
+}
+
+async fn insert_referrer_and_producer_pairs<C: ConnectionTrait>(
+    db: &C,
+    referrer_and_producer_pairs: &[(DerivationId, DerivationId)],
+) -> Result<u64, DbErr> {
+    if referrer_and_producer_pairs.is_empty() {
+        return Ok(0);
+    }
+    let (referrers, producers): (Vec<DerivationId>, Vec<DerivationId>) =
+        referrer_and_producer_pairs.iter().copied().unzip();
+
     Ok(db
-        .execute_raw(
-            INSERT_RUNTIME_DEPENDENCIES.bind([Value::from(parent.into_inner()), ids(producers)]),
-        )
+        .execute_raw(INSERT_RUNTIME_DEPENDENCIES.bind([ids(&referrers), ids(&producers)]))
         .await?
         .rows_affected())
 }
@@ -148,6 +216,7 @@ pub async fn adopt_referenced_outputs<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use gradient_fixtures::mock::{empty_db, mock_db};
+    use sea_orm::Value;
 
     fn drv_path(key: &str) -> String {
         format!("/nix/store/{}-runtime.drv", key.repeat(32))
@@ -181,7 +250,7 @@ mod tests {
             ids.push(db.id_of(&drv_path(key)).await);
         }
 
-        let written = insert_runtime_dependencies(&db.connection(), ids[0], &ids)
+        let written = insert_runtime_dependencies(&db.connection(), &ids[..1], &ids)
             .await
             .unwrap();
         let mut edges = Vec::new();
@@ -205,6 +274,51 @@ mod tests {
                 Some(EdgeKind::Both)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn references_of_several_referrers_link_their_producers_and_keep_one_edge_of_a_mutual_pair()
+     {
+        let [first, second, producer] = ["6", "7", "8"];
+        let hash = |key: &str| key.repeat(32);
+        let token = |key: &str| format!("/nix/store/{}-runtime", hash(key));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(gradient_types::EvaluationId::now_v7())
+            .derivation(&drv_path(first))
+            .output(&hash(first))
+            .derivation(&drv_path(second))
+            .output(&hash(second))
+            .derivation(&drv_path(producer))
+            .output(&hash(producer))
+            .into_database()
+            .await;
+        let (first_id, second_id) = (
+            db.id_of(&drv_path(first)).await,
+            db.id_of(&drv_path(second)).await,
+        );
+
+        let written = insert_runtime_dependencies_from_references(
+            &db.connection(),
+            &[
+                (
+                    first_id,
+                    vec![token(second), token(producer), "not-a-path".to_owned()],
+                ),
+                (second_id, vec![token(first), token(second)]),
+            ],
+        )
+        .await
+        .unwrap();
+        let first_to_producer = db.edge(&drv_path(first), &drv_path(producer)).await;
+        let mutual = [
+            db.edge(&drv_path(first), &drv_path(second)).await,
+            db.edge(&drv_path(second), &drv_path(first)).await,
+        ];
+        db.finish().await;
+
+        assert_eq!(written, 2);
+        assert!(first_to_producer.is_some());
+        assert_eq!(mutual.iter().filter(|edge| edge.is_some()).count(), 1);
     }
 
     #[tokio::test]
