@@ -158,7 +158,7 @@ The `evaluation` table holds five counter columns. They cover the shared builds 
 ## Naming and Adoption
 
 - Always name every walked derivation plus the direct inputs in a batch. Stop descending at `walked AND unwalked_inputs = 0`. Only the evaluation that walked a cut-off subtree names its interior.
-- Deleting that evaluation cascades those names away. `reachability::adopt_pending_closures` walks the open closure one step below every `build_job` of a live evaluation and stops at derivations the evaluation already names. It inserts the missing `(evaluation, derivation)` rows with `ON CONFLICT DO NOTHING`.
+- Deleting that evaluation cascades those names away. `reachability::adopt_pending_closures` can start one step below every `build_job` of a live evaluation. The walk can cover the whole open closure from there, down to derivations the evaluation already names. It inserts the missing `(evaluation, derivation)` rows with `ON CONFLICT DO NOTHING`.
 - Name a build with `reachability::adopt_below_named` at the moment it gains the needs-build mark. Every live evaluation naming a wanted open parent then names the build and the open closure below it. A build below a cut-off subtree can therefore queue during the evaluation.
 - Further callers: the per-task GC, the [repair pass](repair-pass.md) and the consistency check. The GC can call through `settle_after_delete`, but only when a cascaded name belonged to an open shared build. The repair pass can call `adopt_pending_closure` for one evaluation. The consistency check can scan unfinished shared builds in windows of 20,000. The consistency check can also name each build with no `build_job` row under an unfinished parent that running evaluations already name.
 
