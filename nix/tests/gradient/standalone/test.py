@@ -27,3 +27,26 @@ assert_imported_derivation_built(machine, BASE, token, eval_id)
 machine.succeed("systemctl restart gradient-standalone-secrets.service")
 assert machine.succeed("cat /var/lib/gradient-standalone/admin-password").strip() == password, \
     "secrets must not be regenerated once they exist"
+
+
+def assert_postgresql_19_reads_marker_row_from_unclean_postgresql_18_data_directory():
+    old = f"runuser -u postgres -- {POSTGRESQL_18_PACKAGE_PATH}/bin"
+    socket = "-c listen_addresses= -c unix_socket_directories=/var/lib/postgresql"
+    machine.succeed("systemctl stop gradient-server.service postgresql.service")
+    machine.succeed(
+        "rm -rf /var/lib/postgresql/19 "
+        f"&& {old}/initdb -D /var/lib/postgresql/18 -U postgres "
+        f"&& {old}/pg_ctl -D /var/lib/postgresql/18 -w -o '{socket}' start "
+        f"&& {old}/psql -h /var/lib/postgresql -c 'CREATE TABLE marker_row AS SELECT 18 AS written_by' "
+        f"&& {old}/pg_ctl -D /var/lib/postgresql/18 -m immediate stop"
+    )
+    machine.succeed("systemctl start postgresql.target gradient-server.service")
+    psql = "runuser -u postgres -- psql -At -c"
+    assert machine.succeed(f"{psql} 'SELECT written_by FROM marker_row'").strip() == "18"
+    assert machine.succeed(f"{psql} 'SHOW server_version'").startswith("19.")
+    analyzed = "SELECT last_analyze IS NOT NULL FROM pg_stat_user_tables WHERE relname = $$marker_row$$"
+    assert machine.succeed(f"{psql} '{analyzed}'").strip() == "t"
+    assert_serving(machine, BASE)
+
+
+assert_postgresql_19_reads_marker_row_from_unclean_postgresql_18_data_directory()

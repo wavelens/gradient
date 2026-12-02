@@ -96,7 +96,7 @@ Set up a cache, a project and a task by following [First Project](first-project.
     docker rm -f gradient
     ```
 
-    Start the container again with the command from step 1. All data stays in the `gradient` volume.
+    Start the container again with the command from step 1. All data stays in the `gradient` volume. The first startup of a new PostgreSQL major version can run `pg_upgrade` to convert the database. The old data directory can stay under `/var/lib/postgresql/` in the volume. Manual deletion can remove it.
 
 === "Nix"
 

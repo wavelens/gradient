@@ -27,6 +27,6 @@ in {
 
     interactive.nodes.machine = import ../../modules/debug-host.nix;
 
-    testScript = builtins.readFile ./checks.py + builtins.readFile ./test.py;
+    testScript = "POSTGRESQL_18_PACKAGE_PATH = \"${pkgs.postgresql_18}\"\n" + builtins.readFile ./checks.py + builtins.readFile ./test.py;
   };
 }
