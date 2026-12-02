@@ -5,8 +5,10 @@
  */
 
 use sea_orm::{
-    DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult, Statement, Transaction,
+    DatabaseBackend, DatabaseConnection, EntityTrait, IdenStatic, Iterable, MockDatabase,
+    MockExecResult, ModelTrait, Statement, Transaction, Value,
 };
+use std::collections::BTreeMap;
 
 #[expect(
     clippy::disallowed_methods,
@@ -18,6 +20,17 @@ pub fn mock_db() -> MockDatabase {
 
 pub fn empty_db() -> DatabaseConnection {
     mock_db().into_connection()
+}
+
+pub fn model_to_row_with_was_inserted<M: ModelTrait>(
+    row: M,
+    was_inserted: bool,
+) -> BTreeMap<String, Value> {
+    let mut values: BTreeMap<String, Value> = <M::Entity as EntityTrait>::Column::iter()
+        .map(|column| (column.as_str().to_owned(), row.get(column)))
+        .collect();
+    values.insert("was_inserted".to_owned(), was_inserted.into());
+    values
 }
 
 pub fn exec_ok() -> MockExecResult {

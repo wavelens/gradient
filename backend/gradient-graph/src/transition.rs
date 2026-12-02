@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use gradient_db::{
     DbContext,
+    get_or_insert::{StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict},
     graph::can_start::unpromote_ungated,
     scheduling::build_attempt::{
         abort_running_attempts, finish_latest_attempt, worker_loss_streaks,
@@ -25,7 +26,7 @@ use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
 use gradient_wire::BuildOutputMetadata;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, BuildProduct};
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
     QueryFilter,
@@ -1603,17 +1604,6 @@ async fn find_or_create_build_job(
     evaluation: EvaluationId,
     shared_build: &MDerivationBuild,
 ) -> Option<BuildJobId> {
-    let existing = EBuildJob::find()
-        .filter(CBuildJob::Evaluation.eq(evaluation))
-        .filter(CBuildJob::Derivation.eq(shared_build.derivation))
-        .one(&ctx.worker_db)
-        .await;
-    match existing {
-        Ok(Some(j)) => return Some(j.id),
-        Ok(None) => {}
-        Err(e) => warn!(error = %e, "build_job lookup failed"),
-    }
-
     let row = MBuildJob {
         id: BuildJobId::now_v7(),
         evaluation,
@@ -1623,31 +1613,26 @@ async fn find_or_create_build_job(
         ..Default::default()
     }
     .into_active_model();
-    match EBuildJob::insert(row)
-        .on_conflict(
-            OnConflict::columns([CBuildJob::Evaluation, CBuildJob::Derivation])
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(&ctx.worker_db)
-        .await
+    match insert_row_or_return_stored_row_on_conflict(
+        &ctx.worker_db,
+        row,
+        [CBuildJob::Evaluation, CBuildJob::Derivation],
+    )
+    .await
     {
-        Ok(0) => {}
-        Ok(_) => {
-            ctx.request_signature_sweep_to_check_parent_build_derivations([shared_build.derivation])
+        Ok(StoredRowWithInsertStatus {
+            stored_row,
+            was_inserted,
+        }) => {
+            if was_inserted {
+                ctx.request_signature_sweep_to_check_parent_build_derivations([
+                    shared_build.derivation
+                ]);
+            }
+            Some(stored_row.id)
         }
-        Err(e) => warn!(error = %e, "build_job upsert failed"),
-    }
-
-    match EBuildJob::find()
-        .filter(CBuildJob::Evaluation.eq(evaluation))
-        .filter(CBuildJob::Derivation.eq(shared_build.derivation))
-        .one(&ctx.worker_db)
-        .await
-    {
-        Ok(j) => j.map(|j| j.id),
         Err(e) => {
-            warn!(error = %e, "build_job re-select failed");
+            warn!(error = %e, "build_job upsert failed");
             None
         }
     }

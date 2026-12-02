@@ -6,7 +6,7 @@
 
 use gradient_entity::{ids::*, task};
 use gradient_fixtures::ids::{project_id, task_id, user_id};
-use gradient_fixtures::mock::mock_db;
+use gradient_fixtures::mock::{mock_db, model_to_row_with_was_inserted};
 use gradient_fixtures::rows::{live_session, project, project_member, user, write_role};
 use gradient_fixtures::test_date;
 use gradient_test_support::web::{make_test_server, make_token};
@@ -67,7 +67,7 @@ fn mock_database_for_successful_build_request_with_commit_and_evaluation_ids(
 ) -> MockDatabase {
     base_db(session_id)
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([vec![reserved_task()]])
+        .append_query_results([vec![model_to_row_with_was_inserted(reserved_task(), true)]])
         .append_query_results([vec![gradient_entity::commit::Model {
             id: commit,
             message: format!("Build request {REPO}@{REV}"),

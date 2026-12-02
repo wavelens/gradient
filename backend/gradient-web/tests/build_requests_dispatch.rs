@@ -7,6 +7,7 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use gradient_entity::ids::*;
+use gradient_fixtures::mock::model_to_row_with_was_inserted;
 use gradient_fixtures::rows::{
     build_request_commit, build_request_task, project_member, queued_evaluation, upload_session,
     write_role,
@@ -119,12 +120,10 @@ async fn happy_path_creates_task_commit_and_evaluation() {
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::task::Model>::new()])
-        .append_query_results([vec![task_model.clone()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
+        .append_query_results([vec![model_to_row_with_was_inserted(
+            task_model.clone(),
+            true,
+        )]])
         .append_query_results([vec![commit_model.clone()]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
@@ -213,8 +212,10 @@ async fn happy_path_reuses_existing_build_request_task() {
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([vec![task_model.clone()]])
+        .append_query_results([vec![model_to_row_with_was_inserted(
+            task_model.clone(),
+            false,
+        )]])
         .append_query_results([vec![commit_model.clone()]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
@@ -297,8 +298,10 @@ async fn dispatched_parent(
         .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
         .append_query_results([vec![write_role()]])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([vec![build_request_task(task_id)]])
+        .append_query_results([vec![model_to_row_with_was_inserted(
+            build_request_task(task_id),
+            true,
+        )]])
         .append_query_results([vec![commit_model.clone()]]);
     let db = match parent_exec_job_allows_project_credentials_and_privileged_actions {
         Some(allowed) => {

@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::get_or_insert::{
+    StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict,
+};
 use gradient_types::*;
 use gradient_wire::types::{GitServerSshHostKey, GitSshHostKeyObservation};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -106,21 +109,16 @@ async fn save_learned_key<C: ConnectionTrait>(
     project: ProjectId,
     key: &GitServerSshHostKey,
 ) -> Result<(), DbErr> {
-    let inserted =
-        EProjectSshHostKey::insert(new_row(project, &key.host, key.port, &key.public_key))
-            .on_conflict(OnConflict::columns(host_columns()).do_nothing().to_owned())
-            .exec_without_returning(db)
-            .await?;
-    if inserted > 0 {
-        return Ok(());
-    }
-    let saved = EProjectSshHostKey::find()
-        .filter(CProjectSshHostKey::Project.eq(project))
-        .filter(CProjectSshHostKey::Host.eq(key.host.to_lowercase()))
-        .filter(CProjectSshHostKey::Port.eq(i32::from(key.port)))
-        .one(db)
-        .await?;
-    if saved.is_some_and(|row| row.public_key != key.public_key) {
+    let StoredRowWithInsertStatus {
+        stored_row,
+        was_inserted,
+    } = insert_row_or_return_stored_row_on_conflict(
+        db,
+        new_row(project, &key.host, key.port, &key.public_key),
+        host_columns(),
+    )
+    .await?;
+    if !was_inserted && stored_row.public_key != key.public_key {
         mark_changed(db, project, &key.host, key.port).await?;
     }
     Ok(())
@@ -168,7 +166,9 @@ fn host_columns() -> [CProjectSshHostKey; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::shape::shape;
     use gradient_wire::types::{GitServerSshHostKey, GitSshHostKeyObservation};
     use sea_orm::MockExecResult;
 
@@ -209,109 +209,96 @@ mod tests {
             .collect()
     }
 
+    async fn create_test_database_with_project() -> (TestDatabase, ProjectId) {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let project = db.project_of(evaluation).await;
+        (db, project)
+    }
+
     #[tokio::test]
     async fn a_learned_key_is_inserted_without_overwriting_a_saved_one() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection();
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
         apply_project_ssh_host_key_observations(
-            &db,
+            &conn,
+            project,
+            &[learned("git.elektrat.de", SAVED_KEY)],
+        )
+        .await
+        .expect("apply");
+        apply_project_ssh_host_key_observations(
+            &conn,
             project,
             &[learned("git.elektrat.de", NEW_KEY)],
         )
         .await
         .expect("apply");
 
-        let sql = all_sql(db);
-        assert_eq!(sql.len(), 1, "{sql:?}");
-        assert!(
-            sql[0]
-                .0
-                .contains(r#"ON CONFLICT ("project", "host", "port") DO NOTHING"#),
-            "{sql:?}"
-        );
+        let rows = list(&conn, project).await.expect("list");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].public_key, SAVED_KEY);
+        db.finish().await;
     }
 
     #[tokio::test]
     async fn a_learned_key_conflicting_with_a_saved_one_marks_the_host_changed() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_exec_results([
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                },
-                MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                },
-            ])
-            .append_query_results([vec![saved_row(project)]])
-            .into_connection();
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+
         apply_project_ssh_host_key_observations(
-            &db,
+            &conn,
             project,
             &[learned("git.elektrat.de", NEW_KEY)],
         )
         .await
         .expect("apply");
 
-        let sql = all_sql(db);
-        let update = sql.last().expect("statements");
-        assert!(update.0.starts_with("UPDATE"), "{sql:?}");
-        assert!(update.0.contains(r#""changed_at""#), "{sql:?}");
+        let rows = list(&conn, project).await.expect("list");
+        assert_eq!(rows[0].public_key, SAVED_KEY);
+        assert!(rows[0].changed_at.is_some(), "{rows:?}");
+        db.finish().await;
     }
 
     #[tokio::test]
     async fn a_learned_key_equal_to_the_saved_one_changes_nothing() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 0,
-            }])
-            .append_query_results([vec![saved_row(project)]])
-            .into_connection();
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let saved = upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+
         apply_project_ssh_host_key_observations(
-            &db,
+            &conn,
             project,
             &[learned("git.elektrat.de", SAVED_KEY)],
         )
         .await
         .expect("apply");
 
-        assert!(
-            all_sql(db)
-                .iter()
-                .all(|(sql, _)| !sql.starts_with("UPDATE")),
-            "an equal key must not flag the host"
-        );
+        assert_eq!(list(&conn, project).await.expect("list"), vec![saved]);
+        db.finish().await;
     }
 
     #[tokio::test]
     async fn hosts_are_saved_lowercase() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection();
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
         apply_project_ssh_host_key_observations(
-            &db,
+            &conn,
             project,
             &[learned("Git.Elektrat.DE", NEW_KEY)],
         )
         .await
         .expect("apply");
 
-        let values = &all_sql(db)[0].1;
-        assert!(values.contains("git.elektrat.de"), "{values}");
-        assert!(!values.contains("Git.Elektrat.DE"), "{values}");
+        let rows = list(&conn, project).await.expect("list");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].host, "git.elektrat.de");
+        db.finish().await;
     }
 
     #[tokio::test]
