@@ -3672,10 +3672,12 @@ paths:
       - builds
       summary: Download the build's SBOM
       description: |-
-        CycloneDX 1.6 JSON of the runtime closure of the build's outputs. Licenses come
-        from `meta.license` and are known for entry points only. Paths missing from the
-        cache are listed without hashes or dependencies and the document is then
-        marked `incomplete`.
+        The endpoint can return CycloneDX 1.6 JSON for the build outputs and all store paths
+        needed to build them. Paths outside the runtime closure of the outputs carry scope
+        `excluded`. Licenses come from `meta.license`. They're known only for entry points.
+        Derivations without a known output path appear under their `.drv` path. Gradient can
+        mark the document with `incomplete` when a runtime path is absent from the cache or
+        Gradient did not record the derivation inputs.
       operationId: getBuildSbom
       parameters:
       - name: build

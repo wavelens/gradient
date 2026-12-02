@@ -16,11 +16,15 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use gradient_core::ServerState;
 use gradient_db::graph::runtime_closure::runtime_closure_reachable;
-use gradient_db::graph::sbom::{build_outputs, derivation_names, with_referenced_paths};
+use gradient_db::graph::sbom::{
+    add_extra_cached_paths_with_references, build_outputs, derivation_names,
+    load_derivation_dependencies, with_referenced_paths,
+};
 use gradient_db::lookup::by_id;
 use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use self::document::{SbomInput, component_hashes, cyclonedx, with_original_hashes};
@@ -36,7 +40,7 @@ use crate::lookup::require;
     operation_id = "getBuildSbom",
     tag = "builds",
     summary = "Download the build's SBOM",
-    description = "CycloneDX 1.6 JSON of the runtime closure of the build's outputs. Licenses come\nfrom `meta.license` and are known for entry points only. Paths missing from the\ncache are listed without hashes or dependencies and the document is then\nmarked `incomplete`.",
+    description = "The endpoint can return CycloneDX 1.6 JSON for the build outputs and all store paths\nneeded to build them. Paths outside the runtime closure of the outputs carry scope\n`excluded`. Licenses come from `meta.license`. They're known only for entry points.\nDerivations without a known output path appear under their `.drv` path. Gradient can\nmark the document with `incomplete` when a runtime path is absent from the cache or\nGradient did not record the derivation inputs.",
     params(("build" = BuildJobId, Path)),
     responses((status = OK, description = "CycloneDX SBOM", body = Binary, content_type = "application/vnd.cyclonedx+json"), WebError)
 )]
@@ -66,9 +70,23 @@ pub async fn get_build_sbom(
     let roots = build_outputs(&state.web_db, evaluation.id, job.derivation).await?;
     let seeds: Vec<String> = roots.iter().map(|root| root.hash.clone()).collect();
     let reader = StorePathContentVariantReader::Project(ctx.project.id);
-    let reached = runtime_closure_reachable(&state.web_db, reader.clone(), &seeds).await?;
-    let reached = with_referenced_paths(&state.web_db, reader, reached).await?;
-    let names = derivation_names(&state.web_db, &component_hashes(&roots, &reached)).await?;
+    let runtime = runtime_closure_reachable(&state.web_db, reader.clone(), &seeds).await?;
+    let runtime = with_referenced_paths(&state.web_db, reader.clone(), runtime).await?;
+    let runtime_path_hashes = component_hashes(&roots, &runtime).into_iter().collect();
+    let graph = load_derivation_dependencies(&state.web_db, job.derivation).await?;
+    let reached = add_extra_cached_paths_with_references(
+        &state.web_db,
+        reader,
+        runtime,
+        &graph.output_hashes(),
+    )
+    .await?;
+    let named_by_graph: HashSet<String> = graph.output_hashes().into_iter().collect();
+    let unnamed: Vec<String> = component_hashes(&roots, &reached)
+        .into_iter()
+        .filter(|hash| !named_by_graph.contains(hash))
+        .collect();
+    let names = derivation_names(&state.web_db, &unnamed).await?;
 
     let input = SbomInput {
         subject: name.clone(),
@@ -78,6 +96,8 @@ pub async fn get_build_sbom(
         roots,
         reached,
         names,
+        runtime_path_hashes,
+        graph,
     };
     let mapper = state.project_mapper(ctx.project.id).await?;
     let body = serde_json::to_vec_pretty(&cyclonedx(&with_original_hashes(input, &mapper)))

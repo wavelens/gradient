@@ -213,7 +213,7 @@ gradient account switch work
 | `gradient builds abort <ID>` | - | Abort the builds in created, queued, or running state for the evaluation in progress |
 | `gradient builds prioritize <ID>` | - | Assign builds and their unresolved dependencies before other work. Superuser only. |
 | `gradient builds closure <ID>` | `--runtime-closure` | Show the dependency closure of a build and the size of each store path. `--runtime-closure` shows the paths that the output references at runtime instead. |
-| `gradient builds sbom <ID>` | `--output-file <PATH>` | Save the CycloneDX SBOM for the runtime closure of the build. Default file: the name from the server in the current directory. |
+| `gradient builds sbom <ID>` | `--output-file <PATH>` | Save the CycloneDX SBOM of the build, with its runtime and build-time dependencies. Default file: the name from the server in the current directory. |
 | `gradient builds follow <ID>` | - | Print live status and progress events for a build. With `--json`, each event is one line of JSON. |
 | `gradient evaluation retry <EVALUATION>` | - | Start a new evaluation of the same commit. If the previous evaluation did not finish listing its entry points, evaluate from the start. Otherwise keep the entry points and rebuild only the failed builds. Print the UUID of the new evaluation. |
 | `gradient evaluation abort <EVALUATION>` | - | Abort a running evaluation |
