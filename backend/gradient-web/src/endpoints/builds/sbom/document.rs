@@ -6,7 +6,9 @@
 
 use chrono::NaiveDateTime;
 use gradient_db::graph::runtime_closure::parse_reference_hash;
-use gradient_db::graph::sbom::{DerivationName, RootOutput};
+use gradient_db::graph::sbom::{
+    ClosureDerivation, DerivationName, ReachableDerivationGraph, RootOutput,
+};
 use gradient_entity::entry_point::License;
 use gradient_types::ids::BuildJobId;
 use gradient_types::{MCachedPath, StorePathMapper};
@@ -26,12 +28,19 @@ pub struct SbomInput {
     pub roots: Vec<RootOutput>,
     pub reached: HashMap<String, MCachedPath>,
     pub names: HashMap<String, DerivationName>,
+    pub runtime_path_hashes: BTreeSet<String>,
+    pub graph: ReachableDerivationGraph,
 }
 
+#[derive(Default)]
 struct Component<'a> {
     hash: String,
     package: String,
     cached: Option<&'a MCachedPath>,
+    name: Option<DerivationName>,
+    at_runtime: bool,
+    inputs_recorded: bool,
+    inputs: BTreeSet<String>,
     attributes: BTreeSet<String>,
     licenses: Vec<License>,
 }
@@ -40,13 +49,17 @@ impl Component<'_> {
     fn bom_ref(&self) -> String {
         format!("{}-{}", self.hash, self.package)
     }
+
+    fn is_known(&self) -> bool {
+        self.cached.is_some() || (self.inputs_recorded && !self.at_runtime)
+    }
 }
 
 pub fn cyclonedx(input: &SbomInput) -> Value {
     let components = components(input);
     let uncached: Vec<String> = components
         .values()
-        .filter(|c| c.cached.is_none())
+        .filter(|c| !c.is_known())
         .map(Component::bom_ref)
         .collect();
 
@@ -58,7 +71,7 @@ pub fn cyclonedx(input: &SbomInput) -> Value {
         "metadata": metadata(input, uncached.is_empty()),
         "components": components
             .values()
-            .map(|c| component_json(c, input.names.get(&c.hash)))
+            .map(component_json)
             .collect::<Vec<_>>(),
         "dependencies": dependencies(input, &components),
         "compositions": [composition(uncached)],
@@ -99,6 +112,16 @@ pub fn with_original_hashes(mut input: SbomInput, mapper: &StorePathMapper) -> S
         .into_iter()
         .map(|(hash, name)| (original(hash), name))
         .collect();
+    input.runtime_path_hashes = std::mem::take(&mut input.runtime_path_hashes)
+        .into_iter()
+        .map(original)
+        .collect();
+    for derivation in input.graph.derivations.values_mut() {
+        derivation.hash = original(std::mem::take(&mut derivation.hash));
+        for output in derivation.outputs.values_mut() {
+            output.hash = original(std::mem::take(&mut output.hash));
+        }
+    }
     input
 }
 
@@ -113,6 +136,16 @@ fn components(input: &SbomInput) -> BTreeMap<String, Component<'_>> {
     for root in &input.roots {
         add(&mut components, &root.hash, &root.package, None);
     }
+    for derivation in input.graph.derivations.values() {
+        add_derivation_paths(&mut components, derivation, None);
+    }
+    add_build_inputs(&mut components, &input.graph);
+    for component in components.values_mut() {
+        component.at_runtime = input.runtime_path_hashes.contains(&component.hash);
+        if component.name.is_none() {
+            component.name = input.names.get(&component.hash).cloned();
+        }
+    }
 
     for root in &input.roots {
         let component = components.get_mut(&root.hash).expect("added above");
@@ -126,21 +159,76 @@ fn components(input: &SbomInput) -> BTreeMap<String, Component<'_>> {
     components
 }
 
-fn add<'a>(
-    components: &mut BTreeMap<String, Component<'a>>,
+fn add<'a, 'm>(
+    components: &'m mut BTreeMap<String, Component<'a>>,
     hash: &str,
     package: &str,
     cached: Option<&'a MCachedPath>,
-) {
+) -> &'m mut Component<'a> {
     components
         .entry(hash.to_owned())
         .or_insert_with(|| Component {
             hash: hash.to_owned(),
             package: package.to_owned(),
             cached,
-            attributes: BTreeSet::new(),
-            licenses: Vec::new(),
+            ..Component::default()
+        })
+}
+
+fn derivation_paths(
+    derivation: &ClosureDerivation,
+    wanted: Option<&[String]>,
+) -> Vec<(String, String)> {
+    let names: Vec<&String> = match wanted {
+        Some(wanted) => wanted.iter().collect(),
+        None => derivation.outputs.keys().collect(),
+    };
+    let mut paths: Vec<(String, String)> = names
+        .iter()
+        .filter_map(|name| derivation.outputs.get(*name))
+        .map(|output| (output.hash.clone(), output.package.clone()))
+        .collect();
+    if paths.is_empty() || paths.len() < names.len() {
+        paths.push((derivation.hash.clone(), format!("{}.drv", derivation.name)));
+    }
+    paths
+}
+
+fn add_derivation_paths(
+    components: &mut BTreeMap<String, Component<'_>>,
+    derivation: &ClosureDerivation,
+    wanted: Option<&[String]>,
+) -> Vec<String> {
+    let paths = derivation_paths(derivation, wanted);
+    for (hash, package) in &paths {
+        let component = add(components, hash, package, None);
+        component.inputs_recorded |= derivation.walked;
+        component.name.get_or_insert_with(|| DerivationName {
+            name: derivation.name.clone(),
+            pname: derivation.pname.clone(),
         });
+    }
+    paths.into_iter().map(|(hash, _)| hash).collect()
+}
+
+fn add_build_inputs(
+    components: &mut BTreeMap<String, Component<'_>>,
+    graph: &ReachableDerivationGraph,
+) {
+    for edge in &graph.dependencies {
+        let (Some(derivation), Some(dependency)) = (
+            graph.derivations.get(&edge.derivation),
+            graph.derivations.get(&edge.dependency),
+        ) else {
+            continue;
+        };
+        let inputs = add_derivation_paths(components, dependency, edge.outputs.as_deref());
+        for (hash, _) in derivation_paths(derivation, None) {
+            if let Some(component) = components.get_mut(&hash) {
+                component.inputs.extend(inputs.iter().cloned());
+            }
+        }
+    }
 }
 
 fn references(path: &MCachedPath) -> Vec<(String, String)> {
@@ -179,7 +267,8 @@ fn metadata(input: &SbomInput, complete: bool) -> Value {
     })
 }
 
-fn component_json(component: &Component<'_>, name: Option<&DerivationName>) -> Value {
+fn component_json(component: &Component<'_>) -> Value {
+    let name = component.name.as_ref();
     let pname = name.and_then(|n| n.pname.clone());
     let version = name.zip(pname.as_deref()).and_then(|(n, pname)| {
         n.name
@@ -198,6 +287,11 @@ fn component_json(component: &Component<'_>, name: Option<&DerivationName>) -> V
     if let Some(version) = &version {
         value["version"] = json!(version);
     }
+    value["scope"] = json!(if component.at_runtime {
+        "required"
+    } else {
+        "excluded"
+    });
     if let Some(pname) = &pname {
         value["purl"] = json!(match &version {
             Some(version) => format!("pkg:nix/{pname}@{version}"),
@@ -256,13 +350,22 @@ fn dependencies(input: &SbomInput, components: &BTreeMap<String, Component<'_>>)
         .collect();
 
     let mut dependencies = vec![json!({ "ref": ROOT_REF, "dependsOn": roots })];
-    dependencies.extend(components.values().filter_map(|component| {
-        let depends_on: BTreeSet<String> = references(component.cached?)
-            .iter()
-            .filter_map(|(hash, _)| bom_ref(hash))
-            .collect();
-        Some(json!({ "ref": component.bom_ref(), "dependsOn": depends_on }))
-    }));
+    dependencies.extend(
+        components
+            .values()
+            .filter(|c| c.is_known())
+            .map(|component| {
+                let runtime = component.cached.map(references).unwrap_or_default();
+                let depends_on: BTreeSet<String> = runtime
+                    .into_iter()
+                    .map(|(hash, _)| hash)
+                    .chain(component.inputs.iter().cloned())
+                    .filter(|hash| *hash != component.hash)
+                    .filter_map(|hash| bom_ref(&hash))
+                    .collect();
+                json!({ "ref": component.bom_ref(), "dependsOn": depends_on })
+            }),
+    );
     dependencies
 }
 
@@ -277,14 +380,19 @@ fn composition(uncached: Vec<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_db::graph::sbom::{DerivationDependency, OutputPath};
     use gradient_entity::entry_point::Licenses;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
     use gradient_types::CacheId;
+    use gradient_types::ids::DerivationId;
     use std::sync::Arc;
 
     const HELLO: &str = EXAMPLE_STORED_HASH;
     const GLIBC: &str = "1123456789abcdfghijklmnpqrsvwxyz";
     const ZLIB: &str = "2123456789abcdfghijklmnpqrsvwxyz";
+    const GCC: &str = "3123456789abcdfghijklmnpqrsvwxyz";
+    const HELLO_DRV: &str = "4123456789abcdfghijklmnpqrsvwxyz";
+    const GCC_DRV: &str = "5123456789abcdfghijklmnpqrsvwxyz";
 
     fn cached(hash: &str, package: &str, references: &[String]) -> MCachedPath {
         MCachedPath {
@@ -317,18 +425,72 @@ mod tests {
     }
 
     fn input(reached: Vec<MCachedPath>) -> SbomInput {
+        let roots = vec![hello_output()];
+        let reached: HashMap<String, MCachedPath> =
+            reached.into_iter().map(|p| (p.hash.clone(), p)).collect();
         SbomInput {
             subject: "hello-2.12.1".into(),
             serial: BuildJobId::now_v7(),
             commit: Some("abc".into()),
             created_at: gradient_types::now(),
-            roots: vec![hello_output()],
-            reached: reached.into_iter().map(|p| (p.hash.clone(), p)).collect(),
+            runtime_path_hashes: component_hashes(&roots, &reached).into_iter().collect(),
+            roots,
+            reached,
             names: HashMap::from([
                 (HELLO.to_owned(), named("hello-2.12.1", "hello")),
                 (GLIBC.to_owned(), named("glibc-2.40", "glibc")),
             ]),
+            graph: ReachableDerivationGraph::default(),
         }
+    }
+
+    fn derivation(hash: &str, name: &str, walked: bool, out: Option<&str>) -> ClosureDerivation {
+        ClosureDerivation {
+            hash: hash.into(),
+            name: name.into(),
+            pname: name.split('-').next().map(str::to_owned),
+            walked,
+            outputs: out
+                .map(|out| {
+                    (
+                        "out".to_owned(),
+                        OutputPath {
+                            hash: out.into(),
+                            package: name.into(),
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn hello_built_with(compiler: ClosureDerivation) -> SbomInput {
+        hello_from_cache_built_with(vec![cached(HELLO, "hello-2.12.1", &[])], compiler)
+    }
+
+    fn hello_from_cache_built_with(
+        reached: Vec<MCachedPath>,
+        compiler: ClosureDerivation,
+    ) -> SbomInput {
+        let hello = DerivationId::now_v7();
+        let gcc = DerivationId::now_v7();
+        let mut input = input(reached);
+        input.graph = ReachableDerivationGraph {
+            derivations: HashMap::from([
+                (
+                    hello,
+                    derivation(HELLO_DRV, "hello-2.12.1", true, Some(HELLO)),
+                ),
+                (gcc, compiler),
+            ]),
+            dependencies: vec![DerivationDependency {
+                derivation: hello,
+                dependency: gcc,
+                outputs: Some(vec!["out".into()]),
+            }],
+        };
+        input
     }
 
     fn hello_with_zlib() -> SbomInput {
@@ -457,6 +619,84 @@ mod tests {
 
         assert_eq!(hello["licenses"][0]["license"]["id"], "GPL-3.0-or-later");
         assert_eq!(doc["compositions"][0]["aggregate"], "incomplete");
+    }
+
+    #[test]
+    fn a_build_input_is_an_excluded_dependency_of_the_output() {
+        let doc = cyclonedx(&hello_built_with(derivation(
+            GCC_DRV,
+            "gcc-14.2.0",
+            true,
+            Some(GCC),
+        )));
+        let gcc_ref = format!("{GCC}-gcc-14.2.0");
+        let gcc = component(&doc, &gcc_ref);
+
+        assert_eq!(gcc["scope"], "excluded");
+        assert_eq!(gcc["purl"], "pkg:nix/gcc@14.2.0");
+        assert!(gcc.get("hashes").is_none(), "{gcc}");
+        assert_eq!(
+            component(&doc, &format!("{HELLO}-hello-2.12.1"))["scope"],
+            "required"
+        );
+        assert_eq!(
+            depends_on(&doc, &format!("{HELLO}-hello-2.12.1")),
+            json!([gcc_ref])
+        );
+        assert_eq!(doc["compositions"][0]["aggregate"], "complete");
+    }
+
+    #[test]
+    fn a_skipped_derivation_is_listed_by_its_drv_path_and_marks_the_document_incomplete() {
+        let doc = cyclonedx(&hello_built_with(derivation(
+            GCC_DRV,
+            "gcc-14.2.0",
+            false,
+            None,
+        )));
+        let drv_ref = format!("{GCC_DRV}-gcc-14.2.0.drv");
+
+        assert_eq!(component(&doc, &drv_ref)["scope"], "excluded");
+        assert!(dependency(&doc, &drv_ref).is_none(), "{doc}");
+        assert_eq!(
+            depends_on(&doc, &format!("{HELLO}-hello-2.12.1")),
+            json!([drv_ref])
+        );
+        assert_eq!(doc["compositions"][0]["aggregate"], "incomplete");
+        assert_eq!(doc["compositions"][0]["dependencies"], json!([drv_ref]));
+    }
+
+    #[test]
+    fn a_recorded_but_uncached_runtime_path_marks_the_document_incomplete() {
+        let doc = cyclonedx(&hello_from_cache_built_with(
+            vec![],
+            derivation(GCC_DRV, "gcc-14.2.0", true, Some(GCC)),
+        ));
+        let hello_ref = format!("{HELLO}-hello-2.12.1");
+
+        assert_eq!(doc["compositions"][0]["aggregate"], "incomplete");
+        assert_eq!(doc["compositions"][0]["dependencies"], json!([hello_ref]));
+    }
+
+    #[test]
+    fn a_wanted_output_without_a_path_falls_back_to_the_drv() {
+        let mut compiler = derivation(GCC_DRV, "gcc-14.2.0", true, Some(GCC));
+        compiler.outputs.insert(
+            "lib".into(),
+            OutputPath {
+                hash: GCC.into(),
+                package: "gcc-14.2.0".into(),
+            },
+        );
+        compiler.outputs.remove("out");
+        let doc = cyclonedx(&hello_built_with(compiler));
+        let drv_ref = format!("{GCC_DRV}-gcc-14.2.0.drv");
+
+        assert_eq!(
+            depends_on(&doc, &format!("{HELLO}-hello-2.12.1")),
+            json!([drv_ref])
+        );
+        assert_eq!(component(&doc, &drv_ref)["scope"], "excluded");
     }
 
     #[test]

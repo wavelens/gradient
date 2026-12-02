@@ -5,10 +5,11 @@
  */
 
 use gradient_entity::entry_point::Licenses;
-use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, FromQueryResult, TransactionTrait};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::runtime_closure::parse_reference_hash;
+use crate::graph::walks::{ClosureDirection, begin_walk, dependency_closure_cte};
 use crate::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
@@ -36,6 +37,98 @@ struct NamedOutput {
     pname: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClosureDerivation {
+    pub hash: String,
+    pub name: String,
+    pub pname: Option<String>,
+    pub walked: bool,
+    pub outputs: BTreeMap<String, OutputPath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPath {
+    pub hash: String,
+    pub package: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivationDependency {
+    pub derivation: DerivationId,
+    pub dependency: DerivationId,
+    pub outputs: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReachableDerivationGraph {
+    pub derivations: HashMap<DerivationId, ClosureDerivation>,
+    pub dependencies: Vec<DerivationDependency>,
+}
+
+impl ReachableDerivationGraph {
+    pub fn output_hashes(&self) -> Vec<String> {
+        self.derivations
+            .values()
+            .flat_map(|d| d.outputs.values().map(|o| o.hash.clone()))
+            .collect()
+    }
+}
+
+#[derive(FromQueryResult)]
+struct ClosureOutputRow {
+    derivation: uuid::Uuid,
+    drv_hash: String,
+    drv_name: String,
+    pname: Option<String>,
+    walked: bool,
+    output: Option<String>,
+    hash: Option<String>,
+    package: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct DependencyRow {
+    derivation: uuid::Uuid,
+    dependency: uuid::Uuid,
+    dependency_outputs: Option<Vec<String>>,
+}
+
+fn build_closure_cte() -> String {
+    dependency_closure_cte("closure", "SELECT $1::uuid", ClosureDirection::Dependencies)
+}
+
+fn build_closure_outputs_sql() -> String {
+    format!(
+        "{} SELECT d.id AS derivation, d.hash AS drv_hash, d.name AS drv_name, d.pname, d.walked, \
+         o.name AS output, o.hash, o.package FROM closure c \
+         CROSS JOIN LATERAL (SELECT d.id, d.hash, d.name, d.pname, d.walked FROM derivation d \
+                             WHERE d.id = c.derivation OFFSET 0) d \
+         LEFT JOIN LATERAL (SELECT o.name, o.hash, o.package FROM derivation_output o \
+                            WHERE o.derivation = c.derivation OFFSET 0) o ON true",
+        build_closure_cte()
+    )
+}
+
+fn build_closure_dependencies_sql() -> String {
+    format!(
+        "{} SELECT s.derivation, s.dependency, s.dependency_outputs FROM closure c, \
+         LATERAL (SELECT e.derivation, e.dependency, e.dependency_outputs \
+                  FROM derivation_dependency e WHERE e.derivation = c.derivation OFFSET 0) s",
+        build_closure_cte()
+    )
+}
+
+crate::sql_fn! {
+    BUILD_CLOSURE_OUTPUTS = build_closure_outputs_sql,
+        params = [DerivationId],
+        tier = Walk,
+        flags = [Walk];
+    BUILD_CLOSURE_DEPENDENCIES = build_closure_dependencies_sql,
+        params = [DerivationId],
+        tier = Walk,
+        flags = [Walk];
+}
+
 crate::sql! {
     BUILD_OUTPUTS = "SELECT o.hash, o.package, ep.eval AS attr, \
         COALESCE(ep.licenses, '[]'::jsonb) AS licenses \
@@ -60,6 +153,83 @@ pub async fn build_outputs<C: ConnectionTrait>(
     ]))
     .all(db)
     .await
+}
+
+pub async fn load_derivation_dependencies<C>(
+    db: &C,
+    root: DerivationId,
+) -> Result<ReachableDerivationGraph, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let walk = begin_walk(db, &BUILD_CLOSURE_OUTPUTS).await?;
+    let outputs =
+        ClosureOutputRow::find_by_statement(BUILD_CLOSURE_OUTPUTS.bind([root.into_inner().into()]))
+            .all(&walk)
+            .await?;
+    let dependencies = DependencyRow::find_by_statement(
+        BUILD_CLOSURE_DEPENDENCIES.bind([root.into_inner().into()]),
+    )
+    .all(&walk)
+    .await?;
+    walk.commit().await?;
+
+    Ok(ReachableDerivationGraph {
+        derivations: closure_derivations(outputs),
+        dependencies: dependencies
+            .into_iter()
+            .map(|row| DerivationDependency {
+                derivation: DerivationId::new(row.derivation),
+                dependency: DerivationId::new(row.dependency),
+                outputs: row.dependency_outputs,
+            })
+            .collect(),
+    })
+}
+
+fn closure_derivations(rows: Vec<ClosureOutputRow>) -> HashMap<DerivationId, ClosureDerivation> {
+    let mut derivations: HashMap<DerivationId, ClosureDerivation> = HashMap::new();
+    for row in rows {
+        let derivation = derivations
+            .entry(DerivationId::new(row.derivation))
+            .or_insert_with(|| ClosureDerivation {
+                hash: row.drv_hash,
+                name: row.drv_name,
+                pname: row.pname,
+                walked: row.walked,
+                outputs: BTreeMap::new(),
+            });
+        if let (Some(output), Some(hash), Some(package)) = (row.output, row.hash, row.package) {
+            derivation
+                .outputs
+                .insert(output, OutputPath { hash, package });
+        }
+    }
+    derivations
+}
+
+pub async fn add_extra_cached_paths_with_references<C: ConnectionTrait>(
+    db: &C,
+    reader: StorePathContentVariantReader,
+    mut reached: HashMap<String, MCachedPath>,
+    hashes: &[String],
+) -> Result<HashMap<String, MCachedPath>, DbErr> {
+    let extra: Vec<String> = hashes
+        .iter()
+        .filter(|hash| !reached.contains_key(*hash))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    reached.extend(
+        get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+            db,
+            reader.clone(),
+            &extra,
+        )
+        .await?,
+    );
+    with_referenced_paths(db, reader, reached).await
 }
 
 pub async fn with_referenced_paths<C: ConnectionTrait>(
@@ -145,8 +315,77 @@ mod tests {
     use super::*;
     use gradient_entity::entry_point::License;
     use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::shape::shape;
     use sea_orm::Value;
     use std::collections::BTreeMap;
+
+    const APP: &str = "c123456789abcdfghijklmnpqrsvwxyz-app-1.0.drv";
+    const GCC: &str = "d123456789abcdfghijklmnpqrsvwxyz-gcc-14.2.0.drv";
+    const SOURCE: &str = "f123456789abcdfghijklmnpqrsvwxyz-source.tar.gz.drv";
+    const UNRELATED: &str = "g123456789abcdfghijklmnpqrsvwxyz-unrelated.drv";
+    const APP_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+    const GCC_OUT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+    const GCC_MAN: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+
+    #[tokio::test]
+    async fn the_build_graph_holds_every_reachable_derivation_with_its_outputs_and_edges() {
+        let db = shape()
+            .derivation(APP)
+            .walked()
+            .output(APP_OUT)
+            .depends_on_outputs(GCC, &["out"])
+            .derivation(GCC)
+            .walked()
+            .output(GCC_OUT)
+            .named_output(GCC_MAN, "man")
+            .depends_on(SOURCE)
+            .derivation(UNRELATED)
+            .walked()
+            .into_database()
+            .await;
+        let (app, gcc, source) = (
+            db.derivation(APP).await.id,
+            db.derivation(GCC).await.id,
+            db.derivation(SOURCE).await.id,
+        );
+
+        let graph = load_derivation_dependencies(&db.connection(), app)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            graph.derivations.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([app, gcc, source])
+        );
+        assert_eq!(
+            graph.derivations[&gcc]
+                .outputs
+                .iter()
+                .map(|(name, path)| (name.as_str(), path.hash.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("man", GCC_MAN), ("out", GCC_OUT)]
+        );
+        assert!(!graph.derivations[&source].walked);
+        assert!(graph.derivations[&source].outputs.is_empty());
+        let mut dependencies = graph.dependencies.clone();
+        dependencies.sort_by_key(|d| d.derivation != app);
+        assert_eq!(
+            dependencies,
+            vec![
+                DerivationDependency {
+                    derivation: app,
+                    dependency: gcc,
+                    outputs: Some(vec!["out".into()]),
+                },
+                DerivationDependency {
+                    derivation: gcc,
+                    dependency: source,
+                    outputs: None,
+                },
+            ]
+        );
+        db.finish().await;
+    }
 
     #[tokio::test]
     async fn build_outputs_decode_the_stored_licenses() {

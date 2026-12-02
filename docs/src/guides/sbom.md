@@ -37,18 +37,28 @@ All packages in build outputs appear in a software bill of materials (SBOM). Gra
 | Field | Content |
 |---|---|
 | `metadata.component` | The derivation name of the build, with the evaluated commit as version |
-| `components` | Every store path in the runtime closure of the build outputs |
+| `components` | Every store path the build outputs need at runtime, plus every store path needed to build them (compilers, sources, build tools) |
+| `scope` | `required` for paths in the runtime closure of the outputs, `excluded` for paths needed only at build time |
 | `name`, `version`, `purl` | Package name and version from the derivation, e.g. `pkg:nix/hello@2.12.3` |
 | `hashes` | The SHA-256 NAR hash |
 | `licenses` | The `meta.license` of an entry point, as an SPDX id where Nix knows one |
 | `properties` | `nix:store_path`, `nix:nar_size` and the `nix:attribute` of an entry point |
-| `dependencies` | Runtime references between the store paths |
+| `dependencies` | Runtime references between the store paths and the build inputs of each derivation |
 
-- Compilers don't land in the file. Neither do other build-time dependencies.
 - Only entry points get a `meta.license` from Gradient. Dependencies show up with no license.
 
 !!! note "Incomplete SBOM"
-    Gradient knows the references of a path only after the path reached the cache. A path missing from the cache appears without hashes and dependencies. The `compositions` entry then says `incomplete` and the property `gradient:complete` is `false`.
+    Two sources provide dependencies for Gradient.
+
+    - The inputs of each derivation that an evaluation recorded.
+    - The references of each path in the cache.
+
+    Derivations with an unknown output path appear under their `.drv` path. Two cases add the `incomplete` mark to the document.
+
+    - A runtime closure path can be missing from the cache. Paths of this kind appear without a hash and without dependencies.
+    - Gradient did not record the inputs of a derivation. Derivations of this kind appear without dependencies.
+
+    The `compositions` entry then says `incomplete` and the property `gradient:complete` is `false`.
 
 ## Verify Deployment
 
