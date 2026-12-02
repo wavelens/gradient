@@ -137,10 +137,10 @@ The workspace root is `gradient-server`. All backend crates live under `backend/
 
 ## Database
 
-- PostgreSQL 18 or newer serves as the sole database. Migrations live in `backend/gradient-migration/src/` and the server applies them at startup ([Migrations](migrations.md)).
+- PostgreSQL 19 or newer serves as the sole database. Migrations live in `backend/gradient-migration/src/` and the server applies them at startup ([Migrations](migrations.md)).
 - A graph transaction can make up to 5 attempts after a deadlock, a serialization failure, or a lock wait timeout. The `Gc`, `Demote`, and `Requeue` transactions each get two attempts within 30 seconds. The steps of the consistency check each get exactly one attempt. Background loops outside the graph writer get no retry. Each loop can repeat the work on the next tick.
 - Counter seeds and state changes stay consistent through advisory locks in namespace `643` (`gradient_db::graph::shared_build_guard`) plus hash-ordered row locks ([Shared Builds](scheduler/shared-builds.md)).
-- A `max_locks_per_transaction` value of at least 256 is required. The server logs an error below that threshold.
+- A `max_locks_per_transaction` value of at least 512 is required. The server logs an error below that threshold.
 - Timestamps use `NaiveDateTime` in UTC. The `NULL_TIME` value (`1970-01-01 00:00:00`) can stand for "never".
 - `backend/clippy.toml` forbids `reqwest::Client::new` and raw `Statement` construction. All statements go through `gradient_db::sql!` for the plan check.
 

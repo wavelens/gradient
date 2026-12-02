@@ -13,7 +13,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 |---|---|---|
 | Backend unit | `#[cfg(test)] mod tests` next to the code | Pure logic with no I/O |
 | Backend integration | `backend/gradient-*/tests/*.rs` | Real router and handlers on top of a mocked database |
-| Shape tests | `backend/gradient-graph/src/cases/`, `backend/gradient-scheduler/src/cases/` | Graph writer and scheduler on a real Postgres 18 database ([Shape Tests](#shape-tests)) |
+| Shape tests | `backend/gradient-graph/src/cases/`, `backend/gradient-scheduler/src/cases/` | Graph writer and scheduler on a real Postgres 19 database ([Shape Tests](#shape-tests)) |
 | Property tests | `proptest` next to the code it covers, `backend/gradient-scheduler/src/cases/scheduler_action_sequence_property_tests.rs` | Codec, attribute patterns, permission masks, polling jitter and random action sequences on the scheduler with its invariant checks |
 | Test support | `backend/gradient-fixtures/`, `backend/gradient-test-support/` | Test database, shape builder, fakes and fixtures for all suites ([Test Support](#test-support)) |
 | CLI | `cli/tests/*.rs` | The `gradient` binary against a stubbed HTTP server |
@@ -34,7 +34,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 | Command | Checks |
 |---|---|
 | `nix flake check` | All checks listed below |
-| `nix build .#checks.x86_64-linux.unittest` | Backend tests (nextest, followed by doc tests) against a disposable Postgres 18 |
+| `nix build .#checks.x86_64-linux.unittest` | Backend tests (nextest, followed by doc tests) against a disposable Postgres 19 |
 | `nix build .#checks.x86_64-linux.cli-unittest` | CLI tests |
 | `nix build .#checks.x86_64-linux.gradient-<name>` | A single VM test |
 | `nix build .#checks.x86_64-linux.gradient-openapi-response-check` | Schemathesis run against the API, about 13 minutes at the server rate limit of 5 requests per second |
@@ -52,7 +52,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 
 ## Shape Tests
 
-Tests cover the graph writer and the scheduler against a real Postgres 18 database. Each test declares its rows as a shape. The real graph writer and scheduler then work on those rows, and assertions on every table follow each step.
+Tests cover the graph writer and the scheduler against a real Postgres 19 database. Each test declares its rows as a shape. The real graph writer and scheduler then work on those rows, and assertions on every table follow each step.
 
 ```mermaid
 flowchart LR
@@ -74,7 +74,7 @@ flowchart LR
 | Failure | Failing tests leave the database behind for inspection and print the name |
 | Readers | `rows::<E>()`, `find::<E>(id)`, `shared_build(path)`, `attempts(path)`, `output_of(path, name)` and more |
 
-The `unittest` check can bring up Postgres 18 through `postgresqlTestHook`, with `fsync = off` and 500 connections.
+The `unittest` check can bring up Postgres 19 through `postgresqlTestHook`, with `fsync = off` and 500 connections.
 
 ### Shape Builder
 

@@ -27,7 +27,7 @@ use crate::shape::build_job_key;
 const TEMPLATE: &str = "gradient_template";
 const TEMPLATE_DRAFT: &str = "gradient_template_draft";
 const TEMPLATE_LOCK: i64 = 7_203_114;
-const NO_SERVER: &str = "tests need a Postgres 18 behind PGHOST, PGUSER and PGDATABASE";
+const NO_SERVER: &str = "tests need a Postgres 19 behind PGHOST, PGUSER and PGDATABASE";
 
 pub struct TestDatabase {
     name: String,

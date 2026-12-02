@@ -30,7 +30,7 @@ Gradient uses the **AGPL-3.0-only** license. Contributions fall under the same l
     cd backend && cargo run
     ```
 
-    1.  Start an interactive NixOS test driver. `run_tests()` boots a VM with a packaged server, PostgreSQL 18 forwarded to a host port, a user `test` with password `password`, and a project. Run `cargo run` in `backend/` to work against that database.
+    1.  Start an interactive NixOS test driver. `run_tests()` boots a VM with a packaged server, PostgreSQL 19 forwarded to a host port, a user `test` with password `password`, and a project. Run `cargo run` in `backend/` to work against that database.
 
 === "Frontend"
 

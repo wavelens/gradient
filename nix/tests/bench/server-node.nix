@@ -113,7 +113,7 @@ in
     };
 
     postgresql = {
-      package = pkgs.postgresql_18;
+      package = pkgs.postgresql_19;
       enableTCPIP = true;
       authentication = ''
         host all all 127.0.0.1/32 trust

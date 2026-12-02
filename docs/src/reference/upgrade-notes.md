@@ -9,6 +9,15 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ## 2.2
 
+### PostgreSQL 19
+
+- PostgreSQL 19 or later is the minimum for Gradient. The server cannot start on PostgreSQL 18.
+- NixOS hosts that use `postgres.enable` fail to evaluate until `services.postgresql.package` is `pkgs.postgresql_19`.
+- NixOS installations keep one data directory per major version. The result of a package switch alone is an empty database. Stop `gradient-server.service` first. Convert the old data directory with `pg_upgrade`. See [Upgrading PostgreSQL](https://nixos.org/manual/nixos/stable/#module-services-postgres-upgrading) in the NixOS manual.
+- The lock capacity per `max_locks_per_transaction` unit is half in PostgreSQL 19. The module default is `2048`, up from `1024`. Use at least `512` for an external database, twice the previous `256`.
+- The module default for `autovacuum_max_parallel_workers` is `2`. See [Postgres Sizing](configuration.md#postgres-sizing).
+- Standalone containers and VMs convert PostgreSQL 18 data at first start. The old data is in `/var/lib/postgresql/18`. Delete that directory once the instance is up.
+
 ### Exec App Start
 
 - The exec app option `autostart` is gone. Apps that still set `autostart` fail at evaluation.

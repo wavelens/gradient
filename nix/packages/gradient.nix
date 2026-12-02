@@ -17,7 +17,7 @@
 , openssl
 , pkg-config
 , pkgs
-, postgresql_18
+, postgresql_19
 , postgresqlTestHook
 , protobuf
 , sqlite
@@ -164,7 +164,7 @@ craneLib.buildPackage (commonArgs // rec {
       cargoNextestExtraArgs = "--no-fail-fast --retries 2";
       doInstallCargoArtifacts = false;
 
-      nativeCheckInputs = [ cacert e2fsprogs git postgresql_18 postgresqlTestHook ];
+      nativeCheckInputs = [ cacert e2fsprogs git postgresql_19 postgresqlTestHook ];
       postgresqlTestUserOptions = "LOGIN CREATEDB";
       postgresqlExtraSettings = ''
         fsync = off

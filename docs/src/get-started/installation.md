@@ -10,7 +10,7 @@ This guide covers a production setup: managed secrets, a database of choice, and
 **Requirements:**
 
 - A NixOS host managed by a flake with the Gradient module included ([Quick Start, step 1](quick-start.md#1-flake-input))
-- PostgreSQL 18 or newer. Older versions prevent the server from starting.
+- PostgreSQL 19 or newer. Older versions prevent the server from starting.
 
 ## 1. Public Binary Cache
 
@@ -82,10 +82,10 @@ The server loads these files as systemd credentials. Leave ownership with root.
 
     ```nix
     services.gradient.postgres.enable = true;
-    services.postgresql.package = pkgs.postgresql_18;
+    services.postgresql.package = pkgs.postgresql_19;
     ```
 
-    This option runs PostgreSQL 18 on the same machine. A `gradient` role and a matching database get created automatically.
+    This option runs PostgreSQL 19 on the same machine. A `gradient` role and a matching database get created automatically.
 
 === "External"
 

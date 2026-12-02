@@ -149,7 +149,7 @@ in
     };
 
     postgresql = {
-      package = pkgs.postgresql_18;
+      package = pkgs.postgresql_19;
       enableTCPIP = true;
       authentication = ''
         host all all 0.0.0.0/0 trust

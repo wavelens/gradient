@@ -142,7 +142,7 @@
         gradient-evalbench-inspector
         openssl
         sqlite
-        postgresql_18
+        postgresql_19
         zstd
       ];
 
