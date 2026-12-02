@@ -402,6 +402,13 @@ impl WorkerPool {
         }
     }
 
+    pub fn available_build_slots(&self, worker_id: &str) -> u32 {
+        match self.workers.get(worker_id) {
+            Some(WorkerSlot::Active(w)) => w.available_build_slots(),
+            Some(WorkerSlot::Draining(_)) | None => 0,
+        }
+    }
+
     pub fn has_idle_eval_only_worker(&self) -> bool {
         self.workers.values().any(|slot| match slot {
             WorkerSlot::Active(w) => {
