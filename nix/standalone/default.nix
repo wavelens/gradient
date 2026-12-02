@@ -8,7 +8,7 @@
   stateDir = "/var/lib/gradient-standalone";
   url = "http://localhost:8080";
 in {
-  imports = [ ../modules/gradient.nix ];
+  imports = [ ../modules/gradient.nix ./postgresql-data-directory-upgrade.nix ];
 
   networking.hostName = "gradient";
   system.stateVersion = "26.05";
