@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use crate::jobs::{
     AssignDecision, Assignment, AwaitingReclaim, BoardActiveJob, CandidateDetail, HeldReclaim,
-    JobTracker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
+    JobTracker, OtherIdleWorker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
     RefusedAndRevokedReattachedJobs, visible_to, worker_capability_flags_allow_job,
 };
 use gradient_db::maintenance::recovery::KeptAssignment;
@@ -499,6 +499,8 @@ impl SchedulerCore {
     fn return_rejected_job_to_pending(&mut self, worker: &str, job_id: &str) {
         self.release_job(worker, job_id);
         if self.tracker.is_active_job_on_worker(worker, job_id) {
+            self.tracker
+                .record_rejection(worker, job_id, Instant::now());
             self.return_to_pending(&[job_id.to_owned()]);
             info!(%worker, %job_id, "job rejected; re-queued");
         } else {
@@ -801,14 +803,14 @@ impl SchedulerCore {
 
     fn collect_connected_non_draining_worker_access_and_capabilities(
         &self,
-    ) -> Vec<(ProjectAccess, WorkerCaps)> {
+    ) -> Vec<(String, ProjectAccess, WorkerCaps)> {
         self.pool
             .all_workers()
             .into_iter()
             .filter(|w| !w.draining)
             .filter_map(|w| {
                 let (authorized, caps) = self.auth_and_caps(&w.id);
-                caps.map(|caps| (authorized, caps))
+                caps.map(|caps| (w.id, authorized, caps))
             })
             .collect()
     }
@@ -875,6 +877,22 @@ impl SchedulerCore {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
+        let other_idle_workers_with_access: Vec<_> = self
+            .other_idle_build_worker_ids(worker, kind)
+            .into_iter()
+            .map(|other| (self.auth_and_caps(&other), other))
+            .collect();
+        let pool = &self.pool;
+        let other_idle_workers: Vec<_> = other_idle_workers_with_access
+            .into_iter()
+            .map(|((authorized, caps), other)| OtherIdleWorker {
+                local_store: pool.worker_local_store_bloom_filter(&other),
+                available_build_slots: pool.available_build_slots(&other),
+                worker_id: other,
+                authorized,
+                caps,
+            })
+            .collect();
         match self.tracker.take_best_of_kind(
             worker,
             &authorized,
@@ -884,6 +902,7 @@ impl SchedulerCore {
             &*policy,
             &instance,
             &exec_peers,
+            &other_idle_workers,
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
@@ -905,6 +924,26 @@ impl SchedulerCore {
             }
             None => AssignOutcome::Nothing,
         }
+    }
+
+    fn other_idle_build_worker_ids(&self, worker: &str, kind: &JobKind) -> Vec<String> {
+        use crate::cluster::SlotKind;
+
+        if !matches!(kind, JobKind::Build) {
+            return Vec::new();
+        }
+        self.idle
+            .live(Instant::now())
+            .filter(|(other, slot)| *other != worker && *slot == SlotKind::Build)
+            .filter(|(other, slot)| {
+                self.pool.available_build_slots(other) > 0
+                    && !self
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|r| r.holds(other, *slot))
+            })
+            .map(|(other, _)| other.to_owned())
+            .collect()
     }
 
     fn record_worker_waiting_for_job_kind_when_capabilities_accept(

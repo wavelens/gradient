@@ -24,6 +24,8 @@ Unknown policy names fall back to `resource-aware`.
 
 Workers take the job with the highest total score. Only jobs with a total of at least 0 qualify, and no rule can veto them. A vetoed or negative job waits for a better fit. Workers idle for a round when no job qualifies. Penalties and vetoes are the only way to hold a job back.
 
+The scheduler can assign the build to the idle worker with the highest score for that build. The scheduler does not assign the build to the worker that requested it first. A worker can skip that build when another idle worker is available with another free build slot and a higher score for that build.
+
 ## Rules in Both Policies
 
 | Rule | Kind | Effect |
@@ -31,6 +33,7 @@ Workers take the job with the highest total score. Only jobs with a total of at 
 | `EstimatedTimeRule` | Bonus, up to 3600 | Favor jobs that this worker can likely finish soonest, see [Estimated Time](#estimated-time) |
 | `WaitTimeRule` | Bonus, up to 4000 | Raise the score of jobs that wait long, to prevent starvation. The wait count start at the moment all dependencies finish |
 | `QosRule` | Bonus, 5000, 1000 and 1000 | Put prioritized jobs above all others. Jobs of a build request ([`gradient build`](../guides/build-before-push.md) or [SSH](../guides/build-over-ssh.md)) receive another 1000. Builds of an imported derivation and their unfinished dependencies also receive 1000 while evaluations wait on the import |
+| `RecentRejectionRule` | Veto | The worker that rejected a build or evaluation doesn't receive it again for 30 minutes. The hold applies only when another connected worker that hasn't rejected the job can run that job |
 | `ReserveFetchWorkersRule` | Penalty, up to 300 | Keep workers with `network` free for flake fetches while capacity run short |
 | `TransferLimitRule` | Penalty, 4000, and veto | Hold large transfers while all transfer slots sit full, veto them while the storage backlog would pass its limit, see [Transfer Limits](#transfer-limits) |
 

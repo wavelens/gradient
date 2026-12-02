@@ -8,8 +8,8 @@ use crate::estimate::CoreChoice;
 use crate::score::context::InstanceContext;
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::{
-    EstimatedTimeRule, FairShareRule, QosRule, ReserveFetchWorkersRule, ResourceSaturationRule,
-    TransferLimitRule, WaitTimeRule,
+    EstimatedTimeRule, FairShareRule, QosRule, RecentRejectionRule, ReserveFetchWorkersRule,
+    ResourceSaturationRule, TransferLimitRule, WaitTimeRule,
 };
 
 pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
@@ -131,6 +131,7 @@ fn simple_table() -> Vec<RuleSpec> {
         spec(true, Box::new(ReserveFetchWorkersRule::default())),
         spec(true, Box::new(TransferLimitRule::default())),
         spec(true, Box::new(QosRule::default())),
+        spec(true, Box::new(RecentRejectionRule)),
     ]
 }
 
@@ -428,7 +429,7 @@ mod tests {
             (breakdown.total - total).abs() < 1e-9,
             "total must match score()"
         );
-        assert_eq!(breakdown.rules.len(), 5, "The simple policy has 5 rules.");
+        assert_eq!(breakdown.rules.len(), 6, "The simple policy has 6 rules.");
         assert!(breakdown.rules.contains_key("EstimatedTimeRule"));
         assert!(breakdown.rules.contains_key("QosRule"));
         assert!(breakdown.rules.contains_key("WaitTimeRule"));
@@ -477,7 +478,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&breakdown).unwrap(),
-            r#"{"rules":{"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333}"#
+            r#"{"rules":{"EstimatedTimeRule":3599.633333333333,"QosRule":0.0,"RecentRejectionRule":0.0,"ReserveFetchWorkersRule":0.0,"TransferLimitRule":0.0,"WaitTimeRule":600.0},"total":4199.633333333333}"#
         );
     }
 
@@ -572,6 +573,7 @@ mod tests {
         let expected = [
             "EstimatedTimeRule",
             "QosRule",
+            "RecentRejectionRule",
             "ReserveFetchWorkersRule",
             "ResourceSaturationRule",
             "TransferLimitRule",

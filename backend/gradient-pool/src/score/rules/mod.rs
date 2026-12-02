@@ -8,6 +8,7 @@ pub mod builtin;
 pub mod estimated_time;
 pub mod fair_share;
 pub mod qos;
+pub mod recent_rejection;
 pub mod resource;
 pub mod transfer_limit;
 
@@ -15,5 +16,6 @@ pub use builtin::{ReserveFetchWorkersRule, WaitTimeRule};
 pub use estimated_time::EstimatedTimeRule;
 pub use fair_share::FairShareRule;
 pub use qos::QosRule;
+pub use recent_rejection::RecentRejectionRule;
 pub use resource::ResourceSaturationRule;
 pub use transfer_limit::TransferLimitRule;

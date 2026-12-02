@@ -37,7 +37,7 @@ flowchart LR
 | Context | Fields | Filled by |
 |---|---|---|
 | `JobContext` | `ScoredJob` (kind, architecture, `prefer_local_build`, `is_fixed_output`, `pname`, closure size, history), `missing_count`, `missing_nar_size`, `outputs_present`, `substitute_outputs`, `dependency_count`, `queued_at`, `ready_at`, `project_work_share`, `prioritized`, `build_request`, `ifd`, `rescore_count`, `now` | `JobTracker::score_candidates` in `gradient-scheduler/src/jobs.rs` |
-| `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics` | `worker_context_of` from the worker's `WorkerCaps` |
+| `WorkerContext` | `architectures`, `system_features`, `fetches_flakes`, `metrics`, `rejected_job_ids` | `worker_context_of` from the worker's `WorkerCaps`, `rejected_job_ids` from `JobTracker::rejected_job_ids` |
 | `WorkerMetricsView` | `cpu_count`, `cpu_core_score`, `ram_total_mb`, `ram_free_mb`, `cpu_usage_pct`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `running_builds`, `ram_reserved_mb`, `ram_reserved_unused_mb`, `ram_reserved_for_waiting_build_mb` | `WorkerCapabilities` (static), the 10 s `WorkerMetrics` heartbeat, the build stages, the assigned jobs and the waiting build (live) |
 | `InstanceContext` | 13 `Windowed` averages, `active_builds`, `pending_builds`, `total_workers`, `idle_workers`, `cpu_core_score_mean`, `upload_speed_mean_mbps`, `download_speed_mean_mbps`, `uploads_sharing_storage`, `compression_ratio`, `per_path_secs`, `substitute_cost`, `upload_cost`, `download_cost`, `download_slots`, `upload_slots`, `downloads_in_flight`, `large_downloads_in_flight`, `uploads_in_flight`, `large_uploads_in_flight`, `storage_backlog_limit_secs`, `storage_backlog` | `instance_metrics_pass`, see below. The four in-flight counts and `storage_backlog` come from the build stages at assignment time |
 
@@ -235,7 +235,8 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 
 - The scheduler can sort the scored candidate list by the value of `total`. Ties resolve to the smaller job ID. Find the cap of the candidate list with [Assignment](../proto/capabilities-and-dispatch.md#assignment).
 - The scheduler will assign the first candidate passing `wins` as its check. A passing candidate is unvetoed, with `total >= ASSIGN_FLOOR` (0.0). A vetoed higher candidate will stay pending. The worker will idle this round without a passing candidate.
-- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule` is the only rule that can issue a veto.
+- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule`, `TransferLimitRule` and `RecentRejectionRule` can cast vetoes.
+- The scheduler can score each eligible candidate build for the requesting worker, from best to worst, against every other worker with an active idle build slot and free build capacity (`OtherIdleWorker`, `SchedulerCore::other_idle_build_worker_ids`). A higher score from a different worker can let the requesting worker skip that candidate. Each other worker can take at most one skipped build per free build slot. The first candidate with no better worker is the winner. The requesting worker can keep that candidate on a tie. Builds reserved for the requesting worker during a wait for free RAM never receive a skip.
 - Every decision, rejected candidates included, will go into a 200-entry ring for the [Job Board](../../ui/job-board.md#job-inspection).
 
 ## Worker Speed Signals

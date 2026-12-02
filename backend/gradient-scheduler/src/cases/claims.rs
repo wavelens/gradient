@@ -2460,3 +2460,29 @@ async fn c41_a_resync_admits_untracked_builds_without_waking_the_kick_pass() {
 
     case.finish().await;
 }
+
+#[tokio::test]
+async fn c43_a_rejected_build_is_not_offered_back_to_the_rejecting_worker() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    case.connect(W2, w_all()).await;
+    let a = case.key(A).await;
+
+    case.admit_startable_moves().await;
+    case.request_job(W1, JobKind::Build)
+        .await
+        .expect("after 1: W1 gets build:A");
+    case.reject(W1, &a).await;
+    case.check("step 1").await;
+
+    let again = case.request_job(W1, JobKind::Build).await;
+    assert_eq!(taken(again.as_ref()), None, "after 2: W1 gets nothing");
+    assert!(case.pending(&a).await, "after 2: pending(build:A)");
+    case.check("step 2").await;
+
+    let other = case.request_job(W2, JobKind::Build).await;
+    assert_eq!(taken(other.as_ref()), Some(a), "after 3: W2 gets build:A");
+    case.check("step 3").await;
+
+    case.finish().await;
+}

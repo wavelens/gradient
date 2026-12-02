@@ -1633,6 +1633,38 @@ fn windowed(w5m: f64, w1h: f64, w24h: f64) -> Windowed {
     }
 }
 
+#[tokio::test]
+async fn m21_a_ready_build_goes_to_the_idle_worker_that_scores_it_higher_not_the_first_to_ask() {
+    let seed = shape()
+        .one(EvaluationId::now_v7(), A, A_OUT)
+        .add_missing_cached_build_input(A, D, D_OUT);
+    let case = SchedulerCase::start(seed).await;
+    case.connect(W1, w_all()).await;
+    case.connect(W2, w_all()).await;
+    case.install_worker_local_store_bloom_filter(W1, &[]).await;
+    case.install_worker_local_store_bloom_filter(W2, &[D_OUT])
+        .await;
+    case.idle(W2, JobKind::Build).await;
+    let a = case.key(A).await;
+
+    case.admit_startable_moves().await;
+    let first = case.request_job(W1, JobKind::Build).await;
+    assert!(first.is_none(), "after 1: W1 leaves build:A to W2");
+    case.check("step 1").await;
+
+    let taken = case
+        .fulfill_job_request_for_live_idle_slot(W2, JobKind::Build)
+        .await;
+    assert_eq!(
+        taken.as_ref().map(|j| j.job_id().to_owned()),
+        Some(a),
+        "after 2: W2 takes build:A"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
 fn breakdown(stored: &serde_json::Value) -> ScoreBreakdown {
     serde_json::from_value(stored.clone()).expect("a score breakdown")
 }

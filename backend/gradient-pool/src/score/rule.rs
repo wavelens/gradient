@@ -123,6 +123,7 @@ pub struct WorkerContext<'a> {
     pub fetches_flakes: bool,
     pub metrics: Option<WorkerMetricsView>,
     pub exec: Option<&'a gradient_wire::types::ExecInventory>,
+    pub rejected_job_ids: Option<&'a std::collections::HashSet<String>>,
 }
 
 pub trait ScoreRule: Send + Sync + std::fmt::Debug {

@@ -79,7 +79,7 @@ Returned jobs go back to the pending jobs. The server can score such a job again
 | Event | Mechanism |
 |---|---|
 | Enqueue | `SchedulerMsg::Enqueue` can add the job to pending jobs and signal workers with live idle slots. Cached follow-ups that reuse `eval:{id}` take the same path |
-| Reject | `SchedulerMsg::Rejected` returns the job to pending jobs. Like every return to pending jobs, it signals workers with free capacity and a live idle slot |
+| Reject | `SchedulerMsg::Rejected` can return a job to the pending jobs. `JobTracker::record_rejection` can keep a build or evaluation away from the worker that rejected it for 30 minutes, while another capable worker has not rejected it. Reject can also signal workers with free capacity and a live idle slot |
 | Disconnect | Jobs of a worker gone without reclaim, or not reclaimed within its grace, return to pending jobs and signal workers with free capacity and a live idle slot |
 | Lost claim | `SchedulerMsg::ReturnUnclaimedAssignment` drops the job from the tracker without a signal. The worker keeps its idle slot while it has free capacity. After 3 lost claims in one request, `SchedulerMsg::ReOffer` wakes workers with live idle slots |
 | Failed claim | `SchedulerMsg::ReturnUnclaimedAssignment` returns the job to pending jobs without a signal. The worker keeps its idle slot while it has free capacity. The next 5 s `ReOffer` wakes workers again, so a failing database cannot bounce the job between idle workers |

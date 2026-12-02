@@ -272,7 +272,11 @@ impl TypedWorker<Active> {
     }
 
     pub fn has_build_capacity(&self) -> bool {
-        self.build_jobs() < self.max_concurrent_builds
+        self.available_build_slots() > 0
+    }
+
+    pub fn available_build_slots(&self) -> u32 {
+        self.max_concurrent_builds.saturating_sub(self.build_jobs())
     }
 
     pub fn into_draining(self) -> TypedWorker<Draining> {

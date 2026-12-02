@@ -13,7 +13,8 @@ use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{BuildEstimate, InstanceContext, WorkerMetricsView, policy_for};
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
-    JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob, PendingJob, build_job_key,
+    JobTracker, MAX_SCORED_JOBS_PER_REQUEST, OtherIdleWorker, PendingBuildJob, PendingJob,
+    build_job_key,
 };
 use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
 use gradient_types::ids::{DerivationBuildId, DerivationId, EvaluationId, ProjectId};
@@ -275,6 +276,7 @@ fn run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth
                 &*policy,
                 &instance,
                 &[],
+                &[],
             );
             assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
         }
@@ -436,8 +438,19 @@ fn measure_one_request_per_worker(
     let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
         .allocation_count
         .load(Ordering::Relaxed);
+    let other_idle_workers: Vec<OtherIdleWorker<'_>> = worker_ids
+        .iter()
+        .zip(&filters)
+        .map(|(worker_id, filter)| OtherIdleWorker {
+            worker_id: worker_id.clone(),
+            authorized: ProjectAccess::AllProjects,
+            caps: Some(caps.clone()),
+            local_store: scenario.workers_send_bloom_filters.then_some(filter),
+            available_build_slots: 1,
+        })
+        .collect();
     let started = Instant::now();
-    for (worker_id, filter) in worker_ids.iter().zip(&filters) {
+    for (index, (worker_id, filter)) in worker_ids.iter().zip(&filters).enumerate() {
         let assignment = tracker.take_best_of_kind(
             worker_id,
             &ProjectAccess::AllProjects,
@@ -447,6 +460,7 @@ fn measure_one_request_per_worker(
             &*policy,
             &instance,
             &[],
+            &other_idle_workers[index + 1..],
         );
         assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
     }

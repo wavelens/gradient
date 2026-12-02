@@ -631,6 +631,7 @@ fn worker_context_of(caps: Option<&WorkerCaps>) -> WorkerContext<'_> {
             fetches_flakes: c.capabilities.network,
             metrics: c.metrics,
             exec: c.exec.as_ref(),
+            rejected_job_ids: None,
         },
         None => WorkerContext::default(),
     }
@@ -877,6 +878,17 @@ const DECISION_RING_CAP: usize = 200;
 const CANDIDATES_PER_DECISION: usize = 64;
 pub const MAX_SCORED_JOBS_PER_REQUEST: usize = 512;
 const MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST: usize = 4 * MAX_SCORED_JOBS_PER_REQUEST;
+const REJECTION_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
+
+/// An idle worker can skip a build that another idle worker with a free build slot can score
+/// higher. Each build can go to the worker with the highest score, not the first worker to ask.
+pub struct OtherIdleWorker<'a> {
+    pub worker_id: String,
+    pub authorized: ProjectAccess,
+    pub caps: Option<WorkerCaps>,
+    pub local_store: Option<&'a WorkerStorePathBloomFilter>,
+    pub available_build_slots: u32,
+}
 
 #[derive(Debug)]
 struct ActiveJob {
@@ -986,8 +998,9 @@ pub struct JobTracker {
     waiting_builds: HashMap<String, WaitingBuild>,
     awaiting_reclaim: HashMap<String, AwaitingReclaim>,
     connected_non_draining_workers_with_project_access_and_capabilities:
-        Vec<(ProjectAccess, WorkerCaps)>,
+        Vec<(String, ProjectAccess, WorkerCaps)>,
     latest_storage_backlog: StorageBacklogSnapshot,
+    rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1008,7 +1021,7 @@ impl JobTracker {
 
     pub fn replace_connected_workers(
         &mut self,
-        new_connected_non_draining_workers: Vec<(ProjectAccess, WorkerCaps)>,
+        new_connected_non_draining_workers: Vec<(String, ProjectAccess, WorkerCaps)>,
     ) {
         self.connected_non_draining_workers_with_project_access_and_capabilities =
             new_connected_non_draining_workers;
@@ -1020,8 +1033,8 @@ impl JobTracker {
     ) -> Option<u64> {
         self.connected_non_draining_workers_with_project_access_and_capabilities
             .iter()
-            .filter(|(access, caps)| visible_to(job, access, Some(caps)))
-            .filter_map(|(_, caps)| caps.metrics.map(|m| m.ram_total_mb))
+            .filter(|(_, access, caps)| visible_to(job, access, Some(caps)))
+            .filter_map(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
             .filter(|&mb| mb > 0)
             .max()
     }
@@ -1108,9 +1121,14 @@ impl JobTracker {
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
         exec_peers: &[ExecPeer],
+        other_idle_workers: &[OtherIdleWorker<'_>],
     ) -> Option<Assignment> {
         let builds = matches!(kind, JobKind::Build);
-        let alone = worker_context_of(caps);
+        let rejected = self.rejected_job_ids(worker_id, Instant::now());
+        let alone = WorkerContext {
+            rejected_job_ids: Some(&rejected),
+            ..worker_context_of(caps)
+        };
         let waiting = builds
             .then(|| {
                 self.recheck_waiting_build(
@@ -1147,10 +1165,13 @@ impl JobTracker {
         }
         sort_scored_candidates_by_total_score_then_job_id(&mut scored);
         let winner_id = waiting_wins.or_else(|| {
-            scored
-                .iter()
-                .find(|(_, sc)| wins(sc))
-                .map(|(id, _)| id.clone())
+            self.first_build_no_better_idle_worker(
+                worker_id,
+                &scored,
+                other_idle_workers,
+                policy,
+                instance,
+            )
         });
         if builds {
             self.choose_waiting_build(worker_id, &scored, instance);
@@ -1309,6 +1330,134 @@ impl JobTracker {
 
     pub fn forget_waiting_build(&mut self, worker_id: &str) {
         self.waiting_builds.remove(worker_id);
+    }
+
+    pub fn record_rejection(&mut self, worker_id: &str, job_id: &str, now: Instant) {
+        let held = |at: &Instant| now.duration_since(*at) < REJECTION_HOLD_DURATION;
+        self.rejected_job_times_by_worker.retain(|_, jobs| {
+            jobs.retain(|_, at| held(at));
+            !jobs.is_empty()
+        });
+        self.rejected_job_times_by_worker
+            .entry(worker_id.to_owned())
+            .or_default()
+            .insert(job_id.to_owned(), now);
+    }
+
+    fn worker_rejected_job(&self, worker_id: &str, job_id: &str, now: Instant) -> bool {
+        self.rejected_job_times_by_worker
+            .get(worker_id)
+            .and_then(|jobs| jobs.get(job_id))
+            .is_some_and(|at| now.duration_since(*at) < REJECTION_HOLD_DURATION)
+    }
+
+    fn rejected_job_ids(&self, worker_id: &str, now: Instant) -> HashSet<String> {
+        self.rejected_job_times_by_worker
+            .get(worker_id)
+            .into_iter()
+            .flatten()
+            .filter(|(job_id, _)| self.worker_rejected_job(worker_id, job_id, now))
+            .filter(|(job_id, _)| {
+                self.pending
+                    .get(job_id.as_str())
+                    .is_some_and(|job| self.has_other_capable_worker(worker_id, job_id, job, now))
+            })
+            .map(|(job_id, _)| job_id.clone())
+            .collect()
+    }
+
+    fn has_other_capable_worker(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        job: &PendingJob,
+        now: Instant,
+    ) -> bool {
+        self.connected_non_draining_workers_with_project_access_and_capabilities
+            .iter()
+            .any(|(other, access, caps)| {
+                other != worker_id
+                    && visible_to(job, access, Some(caps))
+                    && !self.worker_rejected_job(other, job_id, now)
+            })
+    }
+
+    fn first_build_no_better_idle_worker(
+        &self,
+        worker_id: &str,
+        scored: &[(String, ScoredCandidate)],
+        other_idle_workers: &[OtherIdleWorker<'_>],
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> Option<String> {
+        let mut passing = scored.iter().filter(|(_, sc)| wins(sc));
+        if other_idle_workers.is_empty() {
+            return passing.next().map(|(id, _)| id.clone());
+        }
+        let now = Instant::now();
+        let rejected: Vec<HashSet<String>> = other_idle_workers
+            .iter()
+            .map(|other| self.rejected_job_ids(&other.worker_id, now))
+            .collect();
+        let contexts: Vec<WorkerContext<'_>> = other_idle_workers
+            .iter()
+            .zip(&rejected)
+            .map(|(other, rejected)| {
+                let alone = WorkerContext {
+                    rejected_job_ids: Some(rejected),
+                    ..worker_context_of(other.caps.as_ref())
+                };
+                self.beside_waiting_build(&other.worker_id, alone)
+            })
+            .collect();
+        let mut free_slots: Vec<u32> = other_idle_workers
+            .iter()
+            .map(|other| other.available_build_slots)
+            .collect();
+        let shares = self.project_work_shares(policy, instance);
+
+        for (job_id, own) in passing {
+            let Some(job) = self.pending.get(job_id) else {
+                continue;
+            };
+            let better = other_idle_workers
+                .iter()
+                .zip(&contexts)
+                .enumerate()
+                .filter(|(i, (other, _))| {
+                    free_slots[*i] > 0 && visible_to(job, &other.authorized, other.caps.as_ref())
+                })
+                .map(|(i, (other, ctx))| {
+                    let score = score_worker_job_by_missing_inputs(other.local_store, job);
+                    let sc = self.score_job(
+                        job_id,
+                        job,
+                        &score,
+                        &shares,
+                        policy,
+                        instance,
+                        ctx,
+                        &[],
+                        own.scored_at,
+                    );
+                    (i, sc)
+                })
+                .filter(|(_, sc)| wins(sc) && sc.total > own.total)
+                .max_by(|(_, a), (_, b)| a.total.total_cmp(&b.total));
+            let Some((i, sc)) = better else {
+                return Some(job_id.clone());
+            };
+            free_slots[i] -= 1;
+            tracing::debug!(
+                worker = worker_id,
+                job = %job_id,
+                other = %other_idle_workers[i].worker_id,
+                own = own.total,
+                better = sc.total,
+                "build left to an idle worker with a higher score"
+            );
+        }
+        None
     }
 
     #[allow(
@@ -2285,6 +2434,7 @@ mod tests {
             &*policy,
             &instance,
             peers,
+            &[],
         )
     }
 
@@ -2875,14 +3025,15 @@ mod tests {
         let not_granted = build_worker(512_000, 512_000, 0);
         let busy = build_worker(128_540, 60_000, 40_000);
         tracker.replace_connected_workers(vec![
-            (ProjectAccess::AllProjects, unmeasured),
-            (ProjectAccess::AllProjects, zero),
-            (ProjectAccess::AllProjects, other_architecture),
+            ("w1".into(), ProjectAccess::AllProjects, unmeasured),
+            ("w2".into(), ProjectAccess::AllProjects, zero),
+            ("w3".into(), ProjectAccess::AllProjects, other_architecture),
             (
+                "w4".into(),
                 ProjectAccess::OnlyListedProjects(HashSet::new()),
                 not_granted,
             ),
-            (ProjectAccess::AllProjects, busy),
+            ("w5".into(), ProjectAccess::AllProjects, busy),
         ]);
 
         assert_eq!(
@@ -3216,7 +3367,8 @@ mod tests {
                     &JobKind::Flake,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_none(),
             "worker without network and secrets must not receive a fetch flake job"
@@ -3244,7 +3396,8 @@ mod tests {
                     &JobKind::Flake,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_some(),
             "worker with network, secrets and eval must receive the bundled flake job"
@@ -3278,7 +3431,8 @@ mod tests {
                     &JobKind::Flake,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_some(),
             "cached eval job must run on an eval-capable worker without network"
@@ -3314,7 +3468,8 @@ mod tests {
                     &JobKind::Flake,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_none(),
             "worker without eval must not receive a bundled eval job"
@@ -3341,6 +3496,7 @@ mod tests {
             &JobKind::Build,
             &*p,
             &inst,
+            &[],
             &[],
         );
         assert!(assignment.is_none());
@@ -3384,6 +3540,7 @@ mod tests {
                     &*p,
                     &inst,
                     &[],
+                    &[],
                 )
                 .map(|a| a.job_id().to_owned())
         };
@@ -3418,7 +3575,8 @@ mod tests {
                     &JobKind::Build,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_none()
         );
@@ -3432,7 +3590,8 @@ mod tests {
                     &JobKind::Build,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_some()
         );
@@ -3456,7 +3615,8 @@ mod tests {
                     &JobKind::Build,
                     &p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_none()
         );
@@ -3484,7 +3644,8 @@ mod tests {
                     &JobKind::Build,
                     &p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_some()
         );
@@ -3509,6 +3670,7 @@ mod tests {
             &JobKind::Build,
             &p,
             &inst,
+            &[],
             &[],
         );
 
@@ -3588,6 +3750,7 @@ mod tests {
             &*p,
             &inst,
             &[],
+            &[],
         );
         assert_eq!(
             assignment.map(|a| a.job_id().to_owned()).as_deref(),
@@ -3634,6 +3797,7 @@ mod tests {
                     &*policy,
                     &instance,
                     &[],
+                    &[],
                 )
                 .expect("a build is assigned");
             let record = &assignment.assignment_record;
@@ -3679,6 +3843,7 @@ mod tests {
                     &JobKind::Build,
                     &*p,
                     &inst,
+                    &[],
                     &[],
                 )
                 .expect("a build is assigned")
@@ -3790,6 +3955,7 @@ mod tests {
                 &p,
                 &inst,
                 &[],
+                &[],
             )
             .map(|a| a.job_id().to_owned())
     }
@@ -3875,6 +4041,7 @@ mod tests {
                         &*policy,
                         &inst,
                         &[],
+                        &[],
                     )
                     .map(|a| a.job_id().to_owned())
             };
@@ -3933,6 +4100,7 @@ mod tests {
             &p,
             &inst,
             &[],
+            &[],
         );
 
         assert_eq!(
@@ -3963,6 +4131,7 @@ mod tests {
             &*p,
             &inst,
             &[],
+            &[],
         );
         assert!(assignment.is_some());
         assert_eq!(tracker.pending_count(), 0);
@@ -3989,6 +4158,7 @@ mod tests {
             &*gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple),
             &gradient_pool::score::InstanceContext::default(),
             &[],
+            &[],
         );
         tracker.take_best_of_kind(
             "w1",
@@ -3998,6 +4168,7 @@ mod tests {
             &JobKind::Flake,
             &*gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple),
             &gradient_pool::score::InstanceContext::default(),
+            &[],
             &[],
         );
         assert_eq!(tracker.active_count(), 2);
@@ -4039,6 +4210,7 @@ mod tests {
             &*p,
             &inst,
             &[],
+            &[],
         );
         assert!(assignment.is_some());
         assert_eq!(assignment.unwrap().job_id(), "j2");
@@ -4060,6 +4232,7 @@ mod tests {
             &JobKind::Flake,
             &*gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple),
             &gradient_pool::score::InstanceContext::default(),
+            &[],
             &[],
         );
         assert!(tracker.contains_job("j1"));
@@ -4088,6 +4261,7 @@ mod tests {
             &JobKind::Flake,
             &*gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple),
             &gradient_pool::score::InstanceContext::default(),
+            &[],
             &[],
         );
         assert!(tracker.contains_job("j1"));
@@ -4317,7 +4491,8 @@ mod tests {
                     &JobKind::Flake,
                     &*p,
                     &inst,
-                    &[]
+                    &[],
+                    &[],
                 )
                 .is_none()
         );
@@ -4503,6 +4678,7 @@ mod tests {
             &*p,
             &inst,
             &[],
+            &[],
         );
         tracker.activate_members(
             attempt,
@@ -4629,6 +4805,7 @@ mod tests {
                 &*p,
                 &inst,
                 &[],
+                &[],
             )
             .expect("w1 claims eval:x")
             .assignment_id();
@@ -4680,5 +4857,169 @@ mod tests {
         tracker.clear_build_output_accepted_for_worker_job("w1", "build:a", dispatch);
         assert_eq!(accepted(&mut tracker), Some(dispatch));
         assert_eq!(accepted(&mut tracker), None);
+    }
+
+    const INPUT_HASHES: [&str; 3] = [
+        "0123456789abcdfghijklmnpqrsvwxyz",
+        "zyxwvsrqpnmlkjihgfdcba9876543210",
+        "abcdfghijklmnpqrsvwxyz0123456789",
+    ];
+
+    fn build_with_large_inputs() -> PendingJob {
+        let inputs = INPUT_HASHES
+            .iter()
+            .map(|hash| PendingJobInputStorePath {
+                store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
+                    hash,
+                ),
+                nar_size: 4 << 30,
+            })
+            .collect();
+        build_job(ProjectId::now_v7(), inputs)
+    }
+
+    fn take_build(
+        tracker: &mut JobTracker,
+        worker: &str,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        other_idle_workers: &[OtherIdleWorker<'_>],
+    ) -> Option<String> {
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple);
+        tracker
+            .take_best_of_kind(
+                worker,
+                &ProjectAccess::AllProjects,
+                None,
+                local_store,
+                &JobKind::Build,
+                &*policy,
+                &gradient_pool::score::InstanceContext::default(),
+                &[],
+                other_idle_workers,
+            )
+            .map(|a| a.job_id().to_owned())
+    }
+
+    fn other_idle_worker<'a>(
+        worker_id: &str,
+        local_store: Option<&'a WorkerStorePathBloomFilter>,
+        available_build_slots: u32,
+    ) -> OtherIdleWorker<'a> {
+        OtherIdleWorker {
+            worker_id: worker_id.to_owned(),
+            authorized: ProjectAccess::AllProjects,
+            caps: None,
+            local_store,
+            available_build_slots,
+        }
+    }
+
+    #[test]
+    fn a_build_waits_for_the_idle_worker_that_scores_it_higher() {
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:a".into(), build_with_large_inputs());
+        let holds_inputs = WorkerStorePathBloomFilter::from_store_path_hash_parts(&INPUT_HASHES);
+
+        let first = take_build(
+            &mut tracker,
+            "w1",
+            None,
+            &[other_idle_worker("w2", Some(&holds_inputs), 1)],
+        );
+        assert_eq!(first, None);
+
+        let second = take_build(
+            &mut tracker,
+            "w2",
+            Some(&holds_inputs),
+            &[other_idle_worker("w1", None, 1)],
+        );
+        assert_eq!(second.as_deref(), Some("build:a"));
+    }
+
+    #[test]
+    fn a_worker_takes_the_builds_the_better_worker_has_no_slot_for() {
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:a".into(), build_with_large_inputs());
+        tracker.add_pending("build:b".into(), build_with_large_inputs());
+        let holds_inputs = WorkerStorePathBloomFilter::from_store_path_hash_parts(&INPUT_HASHES);
+        let better = [other_idle_worker("w2", Some(&holds_inputs), 1)];
+
+        let first = take_build(&mut tracker, "w1", None, &better);
+        assert!(first.is_some());
+        assert_eq!(take_build(&mut tracker, "w1", None, &better), None);
+    }
+
+    fn connect_build_workers(tracker: &mut JobTracker, worker_ids: &[&str]) {
+        tracker.replace_connected_workers(
+            worker_ids
+                .iter()
+                .map(|id| {
+                    (
+                        (*id).to_owned(),
+                        ProjectAccess::AllProjects,
+                        build_caps(&["x86_64-linux"], &[]),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn a_rejected_build_stays_with_its_only_capable_worker() {
+        let mut tracker = JobTracker::new();
+        connect_build_workers(&mut tracker, &["w1"]);
+        tracker.add_pending("build:a".into(), build_with_large_inputs());
+        take_build(&mut tracker, "w1", None, &[]);
+        tracker.record_rejection("w1", "build:a", Instant::now());
+        tracker.release_to_pending("build:a");
+
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn a_build_rejected_by_every_capable_worker_is_offered_again() {
+        let mut tracker = JobTracker::new();
+        connect_build_workers(&mut tracker, &["w1", "w2"]);
+        tracker.add_pending("build:a".into(), build_with_large_inputs());
+        for worker in ["w1", "w2"] {
+            take_build(&mut tracker, worker, None, &[]);
+            tracker.record_rejection(worker, "build:a", Instant::now());
+            tracker.release_to_pending("build:a");
+        }
+
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn a_rejected_build_goes_to_another_worker_until_the_rejection_expires() {
+        let mut tracker = JobTracker::new();
+        connect_build_workers(&mut tracker, &["w1", "w2"]);
+        tracker.add_pending("build:a".into(), build_with_large_inputs());
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            Some("build:a")
+        );
+
+        let rejected_at = Instant::now();
+        tracker.record_rejection("w1", "build:a", rejected_at);
+        tracker.release_to_pending("build:a");
+
+        assert_eq!(take_build(&mut tracker, "w1", None, &[]), None);
+        assert_eq!(
+            take_build(&mut tracker, "w2", None, &[]).as_deref(),
+            Some("build:a")
+        );
+        assert!(
+            tracker
+                .rejected_job_ids("w1", rejected_at + REJECTION_HOLD_DURATION)
+                .is_empty()
+        );
     }
 }
