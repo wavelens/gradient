@@ -103,8 +103,9 @@ The endpoint `GET /builds/{build}/graph` lives in `gradient-web/src/endpoints/bu
 
 ## SQL/PGQ
 
-Gradient does not use the PostgreSQL 19 `GRAPH_TABLE` feature. Its first release can only match fixed-length patterns, while every walk in Gradient has unbounded depth.
+PostgreSQL 19 has no SQL/PGQ. `GRAPH_TABLE` and `CREATE PROPERTY GRAPH` were dropped before the final release.
 
-- `derivation` and `derivation_dependency` already have the vertex and edge table shape that `CREATE PROPERTY GRAPH` needs.
-- A migration would affect `graph/walks.rs` and the hand-written walks above.
-- Revisit once quantified path patterns land.
+- The removed feature matched fixed-length patterns only. Gradient walk queries have no depth limit.
+- `derivation` and `derivation_dependency` already have the shapes of the vertex table and the edge table that `CREATE PROPERTY GRAPH` depends on.
+- A switch can affect `graph/walks.rs` and the handwritten walk queries above.
+- Revisit this item once a PostgreSQL release can support quantified path patterns.
