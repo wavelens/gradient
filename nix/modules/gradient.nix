@@ -592,6 +592,9 @@ in {
 
   config = lib.mkIf cfg.enable {
     assertions = [{
+      assertion = cfg.postgres.enable -> lib.versionAtLeast config.services.postgresql.package.version "19";
+      message = "Gradient needs PostgreSQL 19 or newer, but services.postgresql.package is version ${config.services.postgresql.package.version}. Convert the data directory with pg_upgrade, then set services.postgresql.package = pkgs.postgresql_19. The Upgrade Notes of Gradient 2.2 list the steps.";
+    } {
       assertion = cfg.localWorker -> cfg.worker.enable;
       message = "services.gradient.localWorker provisions credentials for a worker on this host and requires services.gradient.worker.enable.";
     } {
@@ -887,7 +890,8 @@ in {
         settings = {
           max_connections = lib.mkDefault 200;
           random_page_cost = lib.mkDefault 1.1;
-          max_locks_per_transaction = lib.mkDefault 1024;
+          max_locks_per_transaction = lib.mkDefault 2048;
+          autovacuum_max_parallel_workers = lib.mkDefault 2;
           wal_compression = lib.mkDefault "zstd";
           wal_buffers = lib.mkDefault "64MB";
           checkpoint_timeout = lib.mkDefault "15min";

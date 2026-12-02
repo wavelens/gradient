@@ -9,7 +9,7 @@ Details in `docs/src/contributors/tests.md`.
 
 ## Running
 
-- Backend tests: `nix build .#checks.x86_64-linux.unittest`, nextest on a throwaway Postgres 18.
+- Backend tests: `nix build .#checks.x86_64-linux.unittest`, nextest on a throwaway Postgres 19.
 - Local `cargo test` and `cargo nextest` over the whole workspace exceed the memory of a typical workstation.
 - Local checks before a commit: `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check`.
 
@@ -21,7 +21,7 @@ Details in `docs/src/contributors/tests.md`.
 
 ## Shape Tests
 
-The graph writer and the scheduler have tests on a real Postgres 18 database.
+The graph writer and the scheduler have tests on a real Postgres 19 database.
 
 | Part | Location | Purpose |
 |---|---|---|

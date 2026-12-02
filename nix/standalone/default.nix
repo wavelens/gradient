@@ -39,7 +39,7 @@ in {
       };
     };
 
-    postgresql.package = pkgs.postgresql_18;
+    postgresql.package = pkgs.postgresql_19;
   };
   nix.settings.sandbox = true;
 

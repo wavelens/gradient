@@ -66,12 +66,12 @@ fn make_connect_options(
     Ok(opt)
 }
 
-const MIN_SERVER_VERSION_NUM: i32 = 180_000;
+const MIN_SERVER_VERSION_NUM: i32 = 190_000;
 
 fn require_supported_pg_version(server_version_num: i32) -> Result<()> {
     if server_version_num < MIN_SERVER_VERSION_NUM {
         anyhow::bail!(
-            "Gradient requires PostgreSQL 18 or newer (uuidv7); connected server is {}.{}",
+            "Gradient can start only on PostgreSQL 19 or later (INSERT ... ON CONFLICT DO SELECT), but the connected server is {}.{}.",
             server_version_num / 10_000,
             server_version_num % 10_000,
         );
@@ -80,7 +80,7 @@ fn require_supported_pg_version(server_version_num: i32) -> Result<()> {
     Ok(())
 }
 
-const MIN_MAX_LOCKS_PER_TRANSACTION: i32 = 256;
+const MIN_MAX_LOCKS_PER_TRANSACTION: i32 = 512;
 
 fn lock_table_warning(max_locks_per_transaction: i32) -> Option<String> {
     (max_locks_per_transaction < MIN_MAX_LOCKS_PER_TRANSACTION).then(|| {
@@ -88,7 +88,7 @@ fn lock_table_warning(max_locks_per_transaction: i32) -> Option<String> {
             "PostgreSQL runs with max_locks_per_transaction = {max_locks_per_transaction}; \
              graph writes hold one advisory lock per shared build and dependency they count, and a \
              record batch can exhaust the lock table (\"out of shared memory\"). Set it to at \
-             least {MIN_MAX_LOCKS_PER_TRANSACTION} (the NixOS module sets 1024)."
+             least {MIN_MAX_LOCKS_PER_TRANSACTION} (the NixOS module sets 2048)."
         )
     })
 }
@@ -341,23 +341,23 @@ mod pg_version_tests {
     use super::require_supported_pg_version;
 
     #[test]
-    fn rejects_postgres_below_18() {
-        let err = require_supported_pg_version(170_004)
+    fn rejects_postgres_below_19() {
+        let err = require_supported_pg_version(180_007)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("PostgreSQL 18"), "{err}");
-        assert!(err.contains("17.4"), "{err}");
+        assert!(err.contains("PostgreSQL 19"), "{err}");
+        assert!(err.contains("18.7"), "{err}");
     }
 
     #[test]
     fn rejects_one_below_the_minimum() {
-        assert!(require_supported_pg_version(179_999).is_err());
+        assert!(require_supported_pg_version(189_999).is_err());
     }
 
     #[test]
-    fn accepts_postgres_18_and_newer() {
-        assert!(require_supported_pg_version(180_000).is_ok());
-        assert!(require_supported_pg_version(190_002).is_ok());
+    fn accepts_postgres_19_and_newer() {
+        assert!(require_supported_pg_version(190_000).is_ok());
+        assert!(require_supported_pg_version(200_002).is_ok());
     }
 }
 
@@ -369,8 +369,9 @@ mod lock_table_tests {
     fn a_lock_table_below_the_floor_names_the_setting_and_the_fix() {
         let w = lock_table_warning(64).expect("64 is below the floor");
         assert!(w.contains("max_locks_per_transaction = 64"), "{w}");
-        assert!(w.contains("256"), "{w}");
-        assert!(lock_table_warning(256).is_none());
-        assert!(lock_table_warning(1024).is_none());
+        assert!(w.contains("512"), "{w}");
+        assert!(lock_table_warning(511).is_some());
+        assert!(lock_table_warning(512).is_none());
+        assert!(lock_table_warning(2048).is_none());
     }
 }

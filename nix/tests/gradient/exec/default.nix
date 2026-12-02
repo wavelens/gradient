@@ -219,6 +219,7 @@ in {
         };
 
         services = {
+          postgresql.package = pkgs.postgresql_19;
           gradient = {
             enable = true;
             reverseProxy.nginx.enable = true;

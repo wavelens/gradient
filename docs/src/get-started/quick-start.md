@@ -64,14 +64,14 @@ Add this to `configuration.nix`:
     worker.enable = true; # (3)!
   };
 
-  services.postgresql.package = pkgs.postgresql_18; # (4)!
+  services.postgresql.package = pkgs.postgresql_19; # (4)!
 }
 ```
 
 1.  An nginx virtual host from the module, answering on this domain. Only set it to false if you know what you are doing.
 2.  A local PostgreSQL database for Gradient.
 3.  A worker on the same host with automatic self-registration at startup. Admins grant this worker to each project. See [First Project](first-project.md). Only superusers can create projects with this worker enabled.
-4.  Gradient needs PostgreSQL 18 or newer. The NixOS default may be older.
+4.  Gradient needs PostgreSQL 19 or newer. The NixOS default may be older.
 
 ## Verify Deployment
 

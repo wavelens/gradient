@@ -177,7 +177,7 @@ in {
 
     postgresql = {
       enable = true;
-      package = pkgs.postgresql_18;
+      package = pkgs.postgresql_19;
       enableJIT = true;
       enableTCPIP = true;
       ensureDatabases = [ "gradient" ];
