@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::get_or_insert::insert_row_or_return_stored_row_on_conflict;
 use gradient_types::*;
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
 };
@@ -24,31 +25,17 @@ pub async fn add_pending_approval_for_pull_request_commit_and_remove_older_pendi
         .exec(db)
         .await?;
 
-    let (task, pr_number, commit_hash) = (
-        approval.task,
-        approval.pr_number,
-        approval.commit_hash.clone(),
-    );
-    EForkPullRequestApproval::insert(approval.into_active_model())
-        .on_conflict(
-            OnConflict::columns([
-                CForkPullRequestApproval::Task,
-                CForkPullRequestApproval::PrNumber,
-                CForkPullRequestApproval::CommitHash,
-            ])
-            .do_nothing()
-            .to_owned(),
-        )
-        .exec_without_returning(db)
-        .await?;
-
-    EForkPullRequestApproval::find()
-        .filter(CForkPullRequestApproval::Task.eq(task))
-        .filter(CForkPullRequestApproval::PrNumber.eq(pr_number))
-        .filter(CForkPullRequestApproval::CommitHash.eq(commit_hash))
-        .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound("fork_pull_request_approval".to_owned()))
+    Ok(insert_row_or_return_stored_row_on_conflict(
+        db,
+        approval.into_active_model(),
+        [
+            CForkPullRequestApproval::Task,
+            CForkPullRequestApproval::PrNumber,
+            CForkPullRequestApproval::CommitHash,
+        ],
+    )
+    .await?
+    .stored_row)
 }
 
 pub async fn is_commit_approved_by_maintainer_for_task<C: ConnectionTrait>(

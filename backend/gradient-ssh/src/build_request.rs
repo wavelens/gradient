@@ -398,7 +398,7 @@ mod tests {
     use super::*;
     use crate::session::SshHandles;
     use gradient_derivation::{Derivation, DerivationOutput, discovered_derivation, parse_drv};
-    use gradient_fixtures::mock::{empty_db, mock_db};
+    use gradient_fixtures::mock::{empty_db, mock_db, model_to_row_with_was_inserted};
     use gradient_graph::derivation_closure_input_addressed_output_verification::check_input_addressed_output_paths;
     use gradient_test_support::state::TestState;
     use gradient_wire::types::DiscoveredDerivation;
@@ -986,7 +986,7 @@ mod tests {
         let task = build_request_task();
         let running = ssh_evaluation(&task);
         let db = mock_db()
-            .append_query_results([vec![task.clone()]])
+            .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
             .append_query_results([vec![running.clone()]])
             .into_connection();
         let session = session(db).await;
@@ -1022,7 +1022,7 @@ mod tests {
         let task = build_request_task();
         let created = ssh_evaluation(&task);
         let db = mock_db()
-            .append_query_results([vec![task.clone()]])
+            .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
             .append_query_results([Vec::<MEvaluation>::new()])
             .append_query_results([vec![commit()]])
             .append_query_results([vec![created.clone()]])
@@ -1052,7 +1052,7 @@ mod tests {
             let task = build_request_task();
             let created = ssh_evaluation(&task);
             let db = mock_db()
-                .append_query_results([vec![task.clone()]])
+                .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
                 .append_query_results([Vec::<MEvaluation>::new()])
                 .append_query_results([vec![commit()]])
                 .append_query_results([vec![created.clone()]])

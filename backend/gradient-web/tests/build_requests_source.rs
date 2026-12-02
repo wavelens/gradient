@@ -7,7 +7,7 @@
 use axum::http::StatusCode;
 use axum_test::multipart::{MultipartForm, Part};
 use gradient_entity::ids::*;
-use gradient_fixtures::mock::mock_db;
+use gradient_fixtures::mock::{mock_db, model_to_row_with_was_inserted};
 use gradient_fixtures::rows::{
     build_request_commit, build_request_task, project_member, queued_evaluation, write_role,
 };
@@ -39,12 +39,10 @@ async fn source_upload_creates_queued_eval() {
 
     let db = with_project_access(with_auth(mock_db(), session_id))
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::task::Model>::new()])
-        .append_query_results([vec![task_model.clone()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
+        .append_query_results([vec![model_to_row_with_was_inserted(
+            task_model.clone(),
+            true,
+        )]])
         .append_query_results([vec![commit_model.clone()]])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
