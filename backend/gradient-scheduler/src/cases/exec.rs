@@ -1161,6 +1161,28 @@ async fn a_queued_continuation_is_dispatched_as_an_eval_job_of_its_evaluation() 
 }
 
 #[tokio::test]
+async fn a_queued_continuation_is_dispatched_while_its_evaluation_is_waiting() {
+    let e1 = EvaluationId::now_v7();
+    let case = with_queued_continuation(e1).await;
+    case.db
+        .execute(&format!(
+            "UPDATE evaluation SET status = {}, waiting_reason = '{}'::jsonb",
+            i32::from(EvaluationStatus::Waiting),
+            WaitingReason::graph_stuck(1).to_json(),
+        ))
+        .await;
+
+    case.connect(W1, w_all()).await;
+    case.assign_queued_evals().await;
+
+    assert!(
+        case.request_job(W1, JobKind::Flake).await.is_some(),
+        "after 1: the waiting evaluation's continuation is dispatched"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_finished_continuation_job_ends_the_continuation_not_the_stream() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_continuation(e1).await;

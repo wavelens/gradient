@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gradient_db::scheduling::assignment_record::ClaimGate;
+use gradient_db::scheduling::assignment_record::{ClaimGate, exec_job_of_continuation_key};
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::store_path_mapping::StorePathMapper;
@@ -476,6 +476,11 @@ impl From<&AssignmentRecord> for ClaimGate {
             (None, Some(exec)) => ClaimGate::Exec {
                 exec_job: exec.exec_job,
             },
+            (None, None) if exec_job_of_continuation_key(&rec.job_id).is_some() => {
+                ClaimGate::Continue {
+                    evaluation: rec.evaluation_id,
+                }
+            }
             (None, None) => ClaimGate::Eval {
                 evaluation: rec.evaluation_id,
             },

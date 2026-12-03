@@ -398,6 +398,47 @@ async fn q09_a_queued_evaluation_without_an_eval_worker_waits_until_one_connects
 }
 
 #[tokio::test]
+async fn q25_parked_eval_job_is_not_given_to_a_connecting_worker_until_requeued() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let key = eval_key(e1);
+
+    case.assign_queued_evals().await;
+    assert!(case.pending(&key).await, "after 1: pending(eval:E1)");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::eval_workers(EvalCapability::Eval, 0)),
+        ),
+        "after 1: evaluation(E1)"
+    );
+    case.check("step 1").await;
+
+    case.connect(W1, w_all()).await;
+    assert!(
+        case.request_job(W1, JobKind::Flake).await.is_none(),
+        "after 2: W1 gets no job of the waiting E1"
+    );
+    assert_eq!(case.assignments(&key).await, vec![], "after 2: dj == []");
+    case.check("step 2").await;
+
+    case.refresh_waiting_state().await;
+    case.assign_queued_evals().await;
+    assert_eq!(
+        case.request_job(W1, JobKind::Flake)
+            .await
+            .map(|a| a.job_id().to_owned()),
+        Some(key),
+        "after 3: W1 gets the eval job of the queued E1"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q10_a_fetching_evaluation_without_a_network_worker_waits_on_network() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(
