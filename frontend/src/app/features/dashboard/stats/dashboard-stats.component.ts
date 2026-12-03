@@ -39,12 +39,12 @@ export class DashboardStatsComponent implements OnInit {
   cards = computed(() => {
     const s = this.stats();
     return [
-      ...(s?.cpu_time_ms == null
+      ...(s && s.cpu_time_ms == null
         ? []
         : [
             {
               label: 'CPU time',
-              value: formatCpuTime(s.cpu_time_ms),
+              value: s?.cpu_time_ms == null ? null : formatCpuTime(s.cpu_time_ms),
               valueExplanation: 'CPU time for builds in viewable projects. Only build records that remain on the server feed the total (90 days by default).',
             },
           ]),

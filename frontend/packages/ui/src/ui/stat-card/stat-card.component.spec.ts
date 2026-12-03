@@ -40,6 +40,11 @@ describe('gr-stat-card', () => {
     expect(root.querySelector('.material-symbols-outlined')?.textContent).toContain('inbox');
   });
 
+  it('sizes the value font by its character count so a long value fits without an ellipsis', async () => {
+    const value = (await render({ value: '128 / 128', label: 'Worker slots' })).querySelector<HTMLElement>('.stat-value')!;
+    expect(value.style.getPropertyValue('--stat-value-char-count')).toBe('9');
+  });
+
   it('marks the card compact on request', async () => {
     expect((await render({ value: 1, label: 'A' })).querySelector('.stat-card.compact')).toBeNull();
     expect((await render({ value: 1, label: 'A', compact: true })).querySelector('.stat-card.compact')).not.toBeNull();

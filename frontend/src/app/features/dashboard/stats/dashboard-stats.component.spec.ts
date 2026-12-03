@@ -52,8 +52,8 @@ describe('DashboardStatsComponent', () => {
 
   it('lays out every labelled card with a placeholder value until the stats arrive', () => {
     const root = render(() => NEVER).root;
-    expect(Object.keys(cards(root))).toEqual(['Builds', 'Total cached', 'Worker slots', 'Queue wait']);
-    expect(root.querySelectorAll('.stat-value gr-skeleton').length).toBe(4);
+    expect(Object.keys(cards(root))).toEqual(['CPU time', 'Builds', 'Total cached', 'Worker slots', 'Queue wait']);
+    expect(root.querySelectorAll('.stat-value gr-skeleton').length).toBe(5);
   });
 
   it('leaves a failed load to the page banner and shows the cards after a new load', () => {

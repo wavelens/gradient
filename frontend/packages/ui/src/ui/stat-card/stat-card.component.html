@@ -11,7 +11,7 @@
     </div>
   }
   <div class="stat-content">
-    <div class="stat-value">
+    <div class="stat-value" [style.--stat-value-char-count]="valueCharacterCount()">
       @if (value() === null) {
         <gr-skeleton width="5ch" height="1lh" />
       } @else {
