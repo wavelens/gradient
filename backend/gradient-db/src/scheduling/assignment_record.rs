@@ -78,6 +78,9 @@ pub enum ClaimGate {
     Eval {
         evaluation: EvaluationId,
     },
+    Continue {
+        evaluation: EvaluationId,
+    },
     Exec {
         exec_job: ExecJobId,
     },
@@ -109,16 +112,10 @@ impl ClaimGate {
                 }
                 build
             }
-            ClaimGate::Eval { evaluation } => Query::select()
-                .expr(Expr::val(1))
-                .from(gradient_entity::evaluation::Entity)
-                .and_where(CEvaluation::Id.eq(evaluation))
-                .and_where(CEvaluation::Status.is_not_in([
-                    EvaluationStatus::Completed,
-                    EvaluationStatus::Failed,
-                    EvaluationStatus::Aborted,
-                ]))
+            ClaimGate::Eval { evaluation } => select_nonterminal_evaluation_by_id(evaluation)
+                .and_where(CEvaluation::Status.ne(EvaluationStatus::Waiting))
                 .to_owned(),
+            ClaimGate::Continue { evaluation } => select_nonterminal_evaluation_by_id(evaluation),
             ClaimGate::Exec { exec_job } => Query::select()
                 .expr(Expr::val(1))
                 .from(gradient_entity::exec_job::Entity)
@@ -129,6 +126,15 @@ impl ClaimGate {
 
         Expr::exists(subject)
     }
+}
+
+fn select_nonterminal_evaluation_by_id(evaluation: EvaluationId) -> SelectStatement {
+    Query::select()
+        .expr(Expr::val(1))
+        .from(gradient_entity::evaluation::Entity)
+        .and_where(CEvaluation::Id.eq(evaluation))
+        .and_where(CEvaluation::Status.is_not_in(EvaluationStatus::TERMINAL))
+        .to_owned()
 }
 
 fn select_needed_outputs_missing_from_substitute_job_output_names(
