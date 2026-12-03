@@ -36,13 +36,14 @@ flowchart LR
 | Team | Team settings, tab **Git host connections** (team admins) | Task in a team project with a repository grant |
 | Instance | **Administration -> Git host connections** (instance admins) | Tasks with a grant for their own repository |
 
-- Both switches sit under **Advanced** in the connection dialog. **Reports status** is on by default for connections with an access token.
+- Both switches sit under **Advanced** in the connection dialog. **Reports status** is available only with an access token and is on by default with one.
+- Pull requests need **Reports status** on the connection. A task can skip commit status with **Report commit status** off on the **Repository** page.
 - A new project connection can link project tasks on the same host that still have no connection.
 - Team connections and instance connections need a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for each project and repository. Team admins can grant team connections. Superusers can grant instance connections.
 - Edits that change the host type or the scheme, host, or port of the base URL delete the stored access token and webhook secret. Tokens or secrets entered in the same edit remain.
 - Enter the access token again after that edit. Install the webhook again or set a new secret.
 - A connection with **Receives events** on gets a new webhook secret if such an edit does not contain a secret. Gradient shows the new secret once. The webhook on the Git host needs the new secret.
-- Connections with **Reports status** on reject such edits without a new access token.
+- API requests for such edits fail without a new access token on connections with **Reports status** on. Such edits from the connection dialog save with **Reports status** off.
 - Events for all tasks that use the connection reach the webhook URL `/api/v1/hooks/<connection-id>`. Gradient can match events to tasks by the `owner/repo` part of the repository URL.
 - Calls to GitLab use the account of the token. Statuses and comments appear under that account name.
 - The writer check and reactions to comments use the task's connection to its Git host.

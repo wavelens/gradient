@@ -8,6 +8,7 @@ import type { GitHostConnectionResponse } from '@core/models';
 import {
   GitHostConnectionFormContext,
   createGitHostConnectionRequest,
+  effectiveReportsStatus,
   emptyGitHostConnectionForm,
   gitHostBaseUrl,
   gitHostConnectionFormErrors,
@@ -66,10 +67,35 @@ describe('form to connect to a git host', () => {
     });
   });
 
-  it('needs a token when status reporting is enabled and denies connections that lack capabilities', () => {
+  it('keeps the token optional, reports status only with a token and denies connections that lack capabilities', () => {
     const form = { ...emptyGitHostConnectionForm({ base_url: 'https://git.example.com' }), reports_status: true };
-    expect(gitHostConnectionFormErrors(form, creating)).toEqual({ access_token: 'Enter an access token to report status.' });
-    expect(gitHostConnectionFormErrors({ ...form, reports_status: false, receives_events: false }, creating).capabilities).toBeDefined();
+    expect(gitHostConnectionFormErrors(form, creating)).toEqual({});
+    expect(effectiveReportsStatus(form, creating)).toBe(false);
+    expect(effectiveReportsStatus({ ...form, access_token: 'tok' }, creating)).toBe(true);
+    expect(gitHostConnectionFormErrors({ ...form, receives_events: false }, creating).capabilities).toBeDefined();
+  });
+
+  it('reports status by default once an edit adds a token to a connection that had none', () => {
+    const eventsOnly = { ...existing, has_access_token: false, reports_status: false };
+    const context = { editing: eventsOnly, existingNames: ['git-example'] };
+    const form = { ...gitHostConnectionFormFromResponse(eventsOnly), access_token: 'tok' };
+    expect(patchGitHostConnectionRequest(form, eventsOnly, context)).toEqual({ access_token: 'tok', reports_status: true });
+  });
+
+  it('asks for a token when a connection without one would have no capability', () => {
+    const form = { ...emptyGitHostConnectionForm({ base_url: 'https://git.example.com' }), receives_events: false };
+    expect(gitHostConnectionFormErrors(form, creating).capabilities).toBe('Turn on receiving events, or enter an access token to report status.');
+    expect(gitHostConnectionFormErrors({ ...form, access_token: 'tok', reports_status: false }, creating).capabilities).toBe(
+      'Turn on receiving events or reporting status.',
+    );
+  });
+
+  it('stops reporting status when an edit deletes the stored token', () => {
+    const context = { editing: existing, existingNames: ['git-example'] };
+    const moved = { ...gitHostConnectionFormFromResponse(existing), base_url: 'https://other.example.com' };
+    expect(effectiveReportsStatus(gitHostConnectionFormFromResponse(existing), context)).toBe(true);
+    expect(effectiveReportsStatus(moved, context)).toBe(false);
+    expect(patchGitHostConnectionRequest(moved, existing, context).reports_status).toBe(false);
   });
 
   it('creates with the derived name and reports status exactly when the request has an access token', () => {

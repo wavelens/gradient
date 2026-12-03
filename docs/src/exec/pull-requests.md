@@ -10,7 +10,7 @@ Pull requests from the changes of an exec job, opened from inside the program or
 **Requirements:**
 
 - An exec app, see [Declare an Exec App](apps.md)
-- Git host connection with an access token. See [Connect GitHub](../guides/github.md), [Connect Gitea or Forgejo](../guides/gitea.md), or [Connect GitLab](../guides/gitlab.md) for details.
+- Git host connection with an access token and **Reports status** on. See [Connect GitHub](../guides/github.md), [Connect Gitea or Forgejo](../guides/gitea.md), or [Connect GitLab](../guides/gitlab.md) for details.
 
 ## 1. Call Gradient from the Job { #job-token }
 

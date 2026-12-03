@@ -27,7 +27,7 @@ export interface GitHostConnectionFormContext {
 }
 
 export type GitHostConnectionFormErrors = Partial<
-  Record<'base_url' | 'access_token' | 'name' | 'capabilities' | 'secret' | 'allowed_ips', string>
+  Record<'base_url' | 'name' | 'capabilities' | 'secret' | 'allowed_ips', string>
 >;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
@@ -55,7 +55,7 @@ export function gitHostConnectionFormFromResponse(connection: GitHostConnectionR
     name: connection.name,
     display_name: connection.display_name === connection.name ? '' : connection.display_name,
     receives_events: connection.receives_events,
-    reports_status: connection.reports_status,
+    reports_status: connection.has_access_token ? connection.reports_status : null,
     secret: '',
     allowed_ips: connection.allowed_ips.join('\n'),
   };
@@ -106,16 +106,19 @@ export function storedAccessTokenRemainsAfterSave(form: GitHostConnectionFormVal
   return !!context.editing?.has_access_token && !savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret(form, context);
 }
 
+export function accessTokenPresentAfterSave(form: GitHostConnectionFormValue, context: GitHostConnectionFormContext): boolean {
+  return !!form.access_token.trim() || storedAccessTokenRemainsAfterSave(form, context);
+}
+
 export function effectiveReportsStatus(form: GitHostConnectionFormValue, context: GitHostConnectionFormContext): boolean {
-  return form.reports_status ?? (!!form.access_token.trim() || !!context.editing?.has_access_token);
+  return accessTokenPresentAfterSave(form, context) && (form.reports_status ?? true);
 }
 
 export function hasNonDefaultAdvancedSettings(form: GitHostConnectionFormValue, context: GitHostConnectionFormContext): boolean {
-  const defaultReportsStatus = !!form.access_token.trim() || !!context.editing?.has_access_token;
   return (
     !!form.display_name.trim() ||
     !form.receives_events ||
-    (form.reports_status !== null && form.reports_status !== defaultReportsStatus) ||
+    (accessTokenPresentAfterSave(form, context) && form.reports_status === false) ||
     !!form.secret.trim() ||
     !!form.allowed_ips.trim()
   );
@@ -130,11 +133,6 @@ export function gitHostConnectionFormErrors(form: GitHostConnectionFormValue, co
     if (urlError) errors.base_url = urlError;
   }
 
-  const reportsStatus = effectiveReportsStatus(form, context);
-  if (reportsStatus && !form.access_token.trim() && !storedAccessTokenRemainsAfterSave(form, context)) {
-    errors.access_token = 'Enter an access token to report status.';
-  }
-
   const name = effectiveConnectionName(form, context).trim();
   if (!name) errors.name = 'Enter a name.';
   else if (!NAME_PATTERN.test(name)) errors.name = "Only lowercase letters, numbers and dashes are valid. A dash can't be first or last.";
@@ -142,7 +140,11 @@ export function gitHostConnectionFormErrors(form: GitHostConnectionFormValue, co
     errors.name = "This owner can't have two connections with the same name.";
   }
 
-  if (!form.receives_events && !reportsStatus) errors.capabilities = 'Turn on receiving events or reporting status.';
+  if (!form.receives_events && !effectiveReportsStatus(form, context)) {
+    errors.capabilities = accessTokenPresentAfterSave(form, context)
+      ? 'Turn on receiving events or reporting status.'
+      : 'Turn on receiving events, or enter an access token to report status.';
+  }
 
   const editing = context.editing;
   if (editing && form.receives_events && !editing.has_secret && !form.secret.trim()) {

@@ -8,7 +8,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { ActionFormComponent } from './action-form.component';
 import { ConfigService } from '@core/services/config.service';
-import { ActionResponse, CreateActionRequest } from '@core/models';
+import { ActionResponse, CreateActionRequest, GitHostConnectionSummary } from '@core/models';
 
 function createFixture(smtpEnabled: boolean): ComponentFixture<ActionFormComponent> {
   TestBed.configureTestingModule({
@@ -17,7 +17,7 @@ function createFixture(smtpEnabled: boolean): ComponentFixture<ActionFormCompone
   });
   const fixture = TestBed.createComponent(ActionFormComponent);
   fixture.componentRef.setInput('open', true);
-  fixture.componentRef.setInput('gitHostConnectionsThatCanReportCommitStatus', []);
+  fixture.componentRef.setInput('projectGitHostConnections', []);
   return fixture;
 }
 
@@ -117,6 +117,59 @@ describe('ActionFormComponent', () => {
     const hint = document.body.querySelector('[data-testid="flake-override-hint"]');
     expect(hint?.textContent).toContain('Force update using the URL declared in flake.nix');
     expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/task/web/flake-inputs');
+  });
+
+  it('lists only connections that report status and names the hidden ones with a link to their settings', () => {
+    const connection = (id: string, reports_status: boolean, owner: GitHostConnectionSummary['owner'] = { type: 'project', name: 'acme' }): GitHostConnectionSummary => ({
+      id,
+      owner,
+      name: id,
+      display_name: `Forge ${id}`,
+      git_host_type: 'forgejo',
+      receives_events: true,
+      reports_status,
+      can_manage: true,
+      access_token_refreshes_automatically: false,
+      refused_signature_count: 0,
+      task_count: 0,
+    });
+    const fixture = createFixture(true);
+    fixture.componentRef.setInput('project', 'acme');
+    fixture.componentRef.setInput('projectGitHostConnections', [
+      connection('a', true),
+      connection('b', false),
+      connection('c', false),
+      connection('d', false, { type: 'instance' }),
+    ]);
+    fixture.detectChanges();
+    fixture.componentInstance.onTypeChange('open_pr');
+    fixture.detectChanges();
+    expect(fixture.componentInstance.gitHostConnectionDropdownOptions()).toEqual([{ label: 'Forge a', value: 'a' }]);
+    const hint = document.body.querySelector('[data-testid="pr-hidden-git-host-connections"]');
+    expect(hint?.textContent?.replace(/\s+/g, ' ')).toContain('Reports status is off: Forge b, Forge c.');
+    expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
+    expect(document.body.querySelector('[data-testid="pr-hidden-shared-git-host-connections"]')?.textContent).toContain('Forge d');
+    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).toBeNull();
+  });
+
+  it('claims no missing connection while the connections are not loaded', () => {
+    const fixture = createFixture(true);
+    fixture.componentRef.setInput('projectGitHostConnections', null);
+    fixture.detectChanges();
+    fixture.componentInstance.onTypeChange('open_pr');
+    fixture.detectChanges();
+    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).toBeNull();
+  });
+
+  it('says the project has no connection to a Git host when it has none', () => {
+    const fixture = createFixture(true);
+    fixture.componentRef.setInput('project', 'acme');
+    fixture.detectChanges();
+    fixture.componentInstance.onTypeChange('open_pr');
+    fixture.detectChanges();
+    const hint = document.body.querySelector('[data-testid="pr-no-git-host-connection"]');
+    expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
+    expect(document.body.querySelector('[data-testid="pr-hidden-git-host-connections"]')).toBeNull();
   });
 
   it('starts empty on the next open after a create', () => {

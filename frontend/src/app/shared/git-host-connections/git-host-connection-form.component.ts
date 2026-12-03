@@ -12,6 +12,7 @@ import { SELF_HOSTED_GIT_HOSTS, knownGitHostType, repositoryHost } from '@shared
 import {
   GitHostConnectionFormContext,
   GitHostConnectionFormValue,
+  accessTokenPresentAfterSave,
   effectiveConnectionName,
   effectiveReportsStatus,
   gitHostBaseUrl,
@@ -39,14 +40,14 @@ import { GitHostOAuthSignInComponent } from './git-host-oauth-sign-in.component'
       <input grInput id="connection-base-url" [ngModel]="value().base_url" (ngModelChange)="patch({ base_url: $event })"
         (paste)="takeHostFromPastedUrl($event)" (blur)="normalizeHostUrl()" placeholder="https://git.example.com" />
     </gr-form-field>
-    <gr-form-field label="Access token" for="connection-access-token" [required]="tokenRequired() || savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret()"
-      [invalid]="!!shownErrors().access_token" [error]="shownErrors().access_token ?? ''"
-      [warning]="savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret() ? 'Changes to the host type or host address delete the stored token on save. Re-enter the token.' : null">
+    <gr-form-field label="Access token" for="connection-access-token"
+      [warning]="savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret() ? 'Changes to the host type or host address delete the stored token on save. Re-enter the token to keep reporting status and opening pull requests.' : null">
       <input grInput id="connection-access-token" type="password" autocomplete="off" [ngModel]="value().access_token"
         (ngModelChange)="patch({ access_token: $event })" [placeholder]="storedAccessTokenRemainsAfterSave() ? 'Unchanged' : ''" />
       @if (context().editing?.access_token_refreshes_automatically && storedAccessTokenRemainsAfterSave()) {
         <gr-badge data-testid="token-refreshes-badge">Automatic renewal</gr-badge>
       }
+      <span slot="hint">Optional. Set a token so Gradient can report commit statuses and create pull requests.</span>
     </gr-form-field>
     <gr-form-field label="Name" for="connection-name" required [invalid]="!!shownErrors().name" [error]="shownErrors().name ?? ''">
       <input grInput id="connection-name" [ngModel]="name()" (ngModelChange)="patch({ name: $event })" />
@@ -67,7 +68,8 @@ import { GitHostOAuthSignInComponent } from './git-host-oauth-sign-in.component'
         </gr-form-field>
         <gr-form-field>
           <gr-checkbox inputId="connection-reports-status" label="Reports status" [ngModel]="reportsStatus()"
-            (ngModelChange)="patch({ reports_status: $event })" />
+            [disabled]="!accessTokenPresentAfterSave()" (ngModelChange)="patch({ reports_status: $event })" />
+          <span slot="hint">Post commit statuses and open pull requests, such as updates to flake.lock. Access token required. Each task can turn off its own commit statuses with Report commit status on its Repository page.</span>
         </gr-form-field>
         @if (value().receives_events) {
           <gr-form-field label="Webhook secret" for="connection-secret" [invalid]="!!shownErrors().secret" [error]="shownErrors().secret ?? ''">
@@ -112,7 +114,7 @@ export class GitHostConnectionFormComponent {
   savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret = computed(() =>
     savingEditWithoutNewAccessTokenDeletesStoredAccessTokenRefreshTokenAndWebhookSecret(this.value(), this.context()),
   );
-  tokenRequired = computed(() => this.reportsStatus() && !this.storedAccessTokenRemainsAfterSave());
+  accessTokenPresentAfterSave = computed(() => accessTokenPresentAfterSave(this.value(), this.context()));
   errors = computed(() => gitHostConnectionFormErrors(this.value(), this.context()));
   shownErrors = computed(() => (this.showErrors() ? this.errors() : {}));
   hasErrors = computed(() => Object.keys(this.errors()).length > 0);

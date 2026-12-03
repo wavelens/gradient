@@ -104,7 +104,7 @@ export class ActionFormComponent implements OnChanges {
 
   mode = input<FormMode>('create');
   existing = input<ActionResponse | null>(null);
-  gitHostConnectionsThatCanReportCommitStatus = input<GitHostConnectionSummary[]>([]);
+  projectGitHostConnections = input<GitHostConnectionSummary[] | null>(null);
   tasks = input<TaskOption[]>([]);
   open = input<boolean>(false);
   error = input<string | null>(null);
@@ -191,7 +191,19 @@ export class ActionFormComponent implements OnChanges {
   readonly taskOptions = computed(() => this.tasks().map((t) => entityToPickerOption(t, t.id)));
 
   readonly gitHostConnectionDropdownOptions = computed(() =>
-    this.gitHostConnectionsThatCanReportCommitStatus().map((connection) => ({ label: connection.display_name, value: connection.id })),
+    (this.projectGitHostConnections() ?? [])
+      .filter((connection) => connection.reports_status)
+      .map((connection) => ({ label: connection.display_name, value: connection.id })),
+  );
+
+  private readonly connectionsWithReportsOff = computed(() =>
+    (this.projectGitHostConnections() ?? []).filter((connection) => !connection.reports_status),
+  );
+  readonly projectGitConnectionsWithReportsOff = computed(() =>
+    this.connectionsWithReportsOff().filter((connection) => connection.owner.type === 'project'),
+  );
+  readonly teamOrInstanceConnectionsWithReportsOff = computed(() =>
+    this.connectionsWithReportsOff().filter((connection) => connection.owner.type !== 'project'),
   );
 
   readonly defaultBranchPattern = computed(() => DEFAULT_BRANCH_PATTERN[this.prGenerator()]);
