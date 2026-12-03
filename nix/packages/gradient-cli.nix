@@ -108,7 +108,7 @@ in
 craneLib.buildPackage (commonArgs // rec {
   inherit cargoArtifacts;
   pname = "gradient-cli";
-  version = "2.1.0";
+  version = "2.1.1";
   separateDebugInfo = true;
 
   doCheck = false;

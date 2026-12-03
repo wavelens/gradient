@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-api-types"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "clap",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-cache"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-ci"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2690,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-daemon"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-db"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2810,7 +2810,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-derivation"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "gradient-wire",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-derive"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-effects"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "gradient-ci",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-entity"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "futures",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-eval"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-fixtures"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "gradient-db",
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-git-host"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-graph"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2966,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-guest-agent"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-migration"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "sea-orm-migration",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-notify"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-pool"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "gradient-api-types",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-proto"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3078,7 +3078,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-redact"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-report"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-scheduler"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-secret"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "libc",
  "subtle",
@@ -3163,7 +3163,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-server"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-sops"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "age",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-sources"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-ssh"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-state"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-storage"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-test-support"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-types"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-util"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-vm"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "gradient-wire",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-web"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3584,11 +3584,11 @@ dependencies = [
 
 [[package]]
 name = "gradient-wildcard"
-version = "2.1.0"
+version = "2.1.1"
 
 [[package]]
 name = "gradient-wire"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-worker"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3685,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "gradient-worker-client"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6077,9 +6077,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"

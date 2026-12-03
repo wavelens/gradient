@@ -30,7 +30,7 @@ assert lib.assertMsg (read == written) ''
 
 python3Packages.buildPythonApplication {
   pname = "gradient-report-inspector";
-  version = "2.1.0";
+  version = "2.1.1";
   pyproject = true;
   src = ./.;
 

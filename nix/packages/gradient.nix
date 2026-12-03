@@ -129,7 +129,7 @@ in
 craneLib.buildPackage (commonArgs // rec {
   inherit cargoArtifacts;
   pname = "gradient";
-  version = "2.1.0";
+  version = "2.1.1";
   separateDebugInfo = true;
 
   # `separateDebugInfo` is exporting `NIX_RUSTFLAGS=-g -C strip=none` for the whole derivation.
