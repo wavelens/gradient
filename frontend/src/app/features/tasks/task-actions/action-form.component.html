@@ -163,6 +163,31 @@
         optionValue="value"
       />
     </gr-form-field>
+    @if (projectGitHostConnections()?.length === 0) {
+      <p class="gr-form-aside" data-testid="pr-no-git-host-connection">
+        This project has no connection to a Git host.
+        <a [routerLink]="links.projectPage(project(), 'git-host-connections')">Add a connection</a>
+      </p>
+    }
+    @if (projectGitConnectionsWithReportsOff().length > 0) {
+      <p class="gr-form-aside" data-testid="pr-hidden-git-host-connections">
+        These connections don't appear here because Reports status is off:
+        @for (connection of projectGitConnectionsWithReportsOff(); track connection.id) {
+          <strong>{{ connection.display_name }}</strong>{{ $last ? '.' : ', ' }}
+        }
+        Turn it on in the <a [routerLink]="links.projectPage(project(), 'git-host-connections')">Git host connections</a> for this project.
+        It needs an access token.
+      </p>
+    }
+    @if (teamOrInstanceConnectionsWithReportsOff().length > 0) {
+      <p class="gr-form-aside" data-testid="pr-hidden-shared-git-host-connections">
+        Reports status is off for these connections of a team or the instance:
+        @for (connection of teamOrInstanceConnectionsWithReportsOff(); track connection.id) {
+          <strong>{{ connection.display_name }}</strong>{{ $last ? '.' : ', ' }}
+        }
+        Their team admins or instance admins can turn it on.
+      </p>
+    }
     <gr-form-field label="Generator" for="pr-generator">
       <gr-label-help slot="label" doc="guides/flake-updates/#2-add-the-open-pr-action" title="Update flake inputs" />
       <gr-select

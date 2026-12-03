@@ -109,7 +109,7 @@ export class TaskActionsComponent implements OnInit {
   breadcrumb = computed(() => this.crumbs.taskSettings(this.projectName, this.taskName));
 
   actions = signal<ActionResponse[]>([]);
-  gitHostConnectionsThatCanReportCommitStatus = signal<GitHostConnectionSummary[]>([]);
+  projectGitHostConnections = signal<GitHostConnectionSummary[] | null>(null);
   mailTeams = signal<string[]>([]);
   projectTasks = signal<{ id: string; name: string; display_name: string }[]>([]);
 
@@ -136,7 +136,7 @@ export class TaskActionsComponent implements OnInit {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.taskName = this.route.snapshot.paramMap.get('task') || '';
     this.loadActions();
-    this.loadGitHostConnectionsThatCanReportCommitStatus();
+    this.loadProjectGitHostConnections();
     this.loadProjectTasks();
     this.teamsService.projectGrants(this.projectName).subscribe({
       next: (grants) => this.mailTeams.set(grants.filter((g) => g.users && !g.pending).map((g) => g.team)),
@@ -163,11 +163,11 @@ export class TaskActionsComponent implements OnInit {
     });
   }
 
-  private loadGitHostConnectionsThatCanReportCommitStatus(): void {
+  private loadProjectGitHostConnections(): void {
     if (!this.viewerIsProjectMember()) return;
     this.gitHostConnections.list({ type: 'project', name: this.projectName }).subscribe({
-      next: (list) => this.gitHostConnectionsThatCanReportCommitStatus.set(list.filter((connection) => connection.reports_status)),
-      error: () => this.gitHostConnectionsThatCanReportCommitStatus.set([]),
+      next: (list) => this.projectGitHostConnections.set(list),
+      error: () => this.projectGitHostConnections.set(null),
     });
   }
 

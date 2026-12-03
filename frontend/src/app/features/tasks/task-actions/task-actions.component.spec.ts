@@ -119,7 +119,7 @@ describe('TaskActionsComponent', () => {
     expect(editor.textContent).toContain('New Action');
   });
 
-  it('offers the pull request action only the git host connections that can report commit status', () => {
+  it('passes every git host connection of the project to the action form', () => {
     const connection = (id: string, reports_status: boolean): GitHostConnectionSummary => ({
       id,
       owner: { type: 'project', name: 'acme' },
@@ -136,7 +136,7 @@ describe('TaskActionsComponent', () => {
     const connections = [connection('reporting', true), connection('events-only', false)];
     const fixture = setup({ managed: false, canEdit: false, canTrigger: false }, [action], {}, connections);
     expect(listGitHostConnections).toHaveBeenCalledWith({ type: 'project', name: 'acme' });
-    expect(fixture.componentInstance.gitHostConnectionsThatCanReportCommitStatus().map((c) => c.id)).toEqual(['reporting']);
+    expect(fixture.componentInstance.projectGitHostConnections()!.map((c) => c.id)).toEqual(['reporting', 'events-only']);
   });
 
   it('hides New Action / Edit / Delete / Test buttons under read-only', () => {
