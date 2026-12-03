@@ -7,8 +7,10 @@
 @use '../../styles/variables' as *;
 
 $stat-label-explanation-button-side-length: $spacing-lg;
-$stat-card-value-font-size-shrinking-with-card-width: min($font-size-xxl, 19cqi);
-$compact-stat-card-value-font-size: min($font-size-xl, 19cqi);
+$space-mono-character-width-in-em: 0.62;
+$stat-value-width-fitting-font-size: calc(100cqi / (max(var(--stat-value-char-count, 0), 8) * $space-mono-character-width-in-em));
+$stat-card-value-font-size-shrinking-with-card-width: min($font-size-xxl, $stat-value-width-fitting-font-size);
+$compact-stat-card-value-font-size: min($font-size-xl, $stat-value-width-fitting-font-size);
 
 :host {
   display: block;
@@ -46,7 +48,6 @@ $compact-stat-card-value-font-size: min($font-size-xl, 19cqi);
   container-type: inline-size;
 }
 
-// The value and its unit stay on one line. The text can shrink to match the width of a narrow card.
 .stat-value {
   font-family: $font-family-mono;
   font-variant-numeric: tabular-nums;

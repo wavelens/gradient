@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, booleanAttribute, input, ChangeDetectionStrategy } from '@angular/core';
+import { Component, booleanAttribute, computed, input, ChangeDetectionStrategy } from '@angular/core';
 import { IconComponent } from '../icon/icon.component';
 import { SkeletonComponent } from '../skeleton/skeleton.component';
 import { TooltipDirective } from '../tooltip/tooltip.directive';
@@ -26,6 +26,7 @@ export class StatCardComponent {
   label = input.required<string>();
   valueExplanation = input<string>();
   compact = input(false, { transform: booleanAttribute });
+  protected readonly valueCharacterCount = computed(() => String(this.value() ?? '').length);
 
   protected readonly valueExplanationDescriptionId = `gr-stat-card-value-explanation-${valueExplanationSpanSeq++}`;
 }
