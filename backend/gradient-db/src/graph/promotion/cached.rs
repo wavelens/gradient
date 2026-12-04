@@ -47,6 +47,40 @@ crate::sql_fn! {
         status_write = StatusWrite::build(BuildStatus::SUBSTITUTE_CREATED);
 }
 
+pub async fn substitute_cache_available_shared_builds<C: ConnectionTrait>(
+    db: &C,
+    derivations: &[DerivationId],
+) -> Result<Vec<TransitionChange>, DbErr> {
+    let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
+    let rows = db
+        .query_all_raw(SUBSTITUTE_CACHE_AVAILABLE_SHARED_BUILDS.bind([ids.into()]))
+        .await?;
+
+    Ok(returned_transitions(rows))
+}
+
+fn substitute_cache_available_shared_builds_sql() -> String {
+    format!(
+        r#"
+        UPDATE derivation_build AS db
+        SET status = {substituted}, substituted = true,
+            updated_at = (now() AT TIME ZONE 'UTC')
+        WHERE db.derivation = ANY($1::uuid[]) AND db.status IN ({unstarted})
+          AND db.cache_available AND {present}
+        RETURNING db.derivation, old.status AS from_status, db.status AS to_status
+        "#,
+        substituted = crate::sql::status::to(BuildStatus::SUBSTITUTE_SHARED),
+        unstarted = crate::sql::status::from(BuildStatus::SUBSTITUTE_SHARED),
+        present = crate::graph::predicates::present_predicate("db"),
+    )
+}
+
+crate::sql_fn! {
+    SUBSTITUTE_CACHE_AVAILABLE_SHARED_BUILDS = substitute_cache_available_shared_builds_sql,
+        params = [DerivationIds(64)],
+        status_write = StatusWrite::build(BuildStatus::SUBSTITUTE_SHARED);
+}
+
 pub async fn repair_cached_shared_builds_for_eval<C>(
     db: &C,
     evaluation: gradient_types::EvaluationId,

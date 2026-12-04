@@ -226,7 +226,7 @@ pub(crate) fn unbacked_trusted_outputs_select() -> String {
 "#,
         terminal_success = crate::sql::status::build_in(&BuildStatus::TERMINAL_SUCCESS),
         unavailable =
-            crate::graph::predicates::sql_condition_for_derivation_output_without_cached_path("o"),
+            crate::graph::predicates::sql_condition_for_output_without_cache_or_upstream_hold("o"),
     )
 }
 

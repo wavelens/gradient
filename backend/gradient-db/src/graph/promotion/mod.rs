@@ -10,7 +10,10 @@ mod requeue;
 mod startable;
 mod transitions;
 
-pub use cached::{repair_cached_shared_builds_for_eval, substitute_created_shared_builds};
+pub use cached::{
+    repair_cached_shared_builds_for_eval, substitute_cache_available_shared_builds,
+    substitute_created_shared_builds,
+};
 pub use failure::{cascade_dependency_failed, repair_dependency_failed};
 pub use requeue::{
     requeue_failed_closure, requeue_failed_import_closure, requeue_failed_shared_builds,

@@ -40,13 +40,28 @@ pub const UPGRADE_FLOOR: UpgradeFloor = UpgradeFloor {
     ],
 };
 
-/// The SQL of a function created by the baseline. Tests compare it with the Rust side.
+const BASELINE_MIGRATION_SQL: &str = include_str!("m20270113_000000_baseline.sql");
+
+/// The function SQL is the text that the latest migration left after it created or replaced the function. Tests compare it to SQL built in Rust.
 pub fn function_sql(name: &str) -> &'static str {
-    let sql = include_str!("m20270113_000000_baseline.sql");
-    let marker = format!("CREATE FUNCTION public.{name}(");
-    let start = sql.find(&marker).expect("the function in the baseline");
+    [
+        m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo::RIPPLE_MISSING_RUNTIME_DEPS_SQL,
+        BASELINE_MIGRATION_SQL,
+    ]
+    .into_iter()
+    .find_map(|sql| find_function_statement(sql, name))
+    .expect("the function in a migration")
+}
+
+fn find_function_statement(sql: &'static str, name: &str) -> Option<&'static str> {
+    let start = [
+        format!("CREATE OR REPLACE FUNCTION public.{name}("),
+        format!("CREATE FUNCTION public.{name}("),
+    ]
+    .iter()
+    .find_map(|marker| sql.find(marker.as_str()))?;
     let end = start + sql[start..].find("$$;").expect("the function end") + 3;
-    &sql[start..end]
+    Some(&sql[start..end])
 }
 
 pub fn index_sql(name: &str) -> String {
