@@ -186,6 +186,9 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ChildSpec::pass(crate::worker_command_apply::WorkerCommandApply {
             scheduler: Arc::clone(scheduler),
         }),
+        ChildSpec::pass(crate::fleet_state::WorkerConnectionStateWrite {
+            scheduler: Arc::clone(scheduler),
+        }),
     ];
 
     match background::liveness_period(&scheduler.db.config) {

@@ -37,7 +37,7 @@ async fn sum_visible_connected_worker_build_slots(
     scope: &MetricsScope,
 ) -> VisibleWorkerBuildSlotCounts {
     scheduler
-        .board_workers()
+        .all_connected_workers()
         .await
         .unwrap_or_default()
         .into_iter()

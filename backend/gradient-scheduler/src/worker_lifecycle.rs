@@ -594,7 +594,7 @@ impl Scheduler {
     }
 
     pub async fn refresh_waiting_state(&self) -> Result<()> {
-        let workers = self.board_workers().await?;
+        let workers = self.all_connected_workers().await?;
         let draining = self.draining.is_draining().await;
         let unbuildables = WaitingRefresh {
             db: &self.waiting_refresh_database_pool,

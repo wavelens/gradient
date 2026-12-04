@@ -10,10 +10,10 @@ use gradient_entity::worker_connection::{
     Column as CWorkerConnection, ConnectionCloseReason, Entity as EWorkerConnection,
     Model as MWorkerConnection,
 };
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Value};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, JsonValue,
+    PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
 pub async fn replace_worker_connection<C>(
@@ -102,4 +102,42 @@ pub async fn other_server_has_worker_connection<C: ConnectionTrait>(
         .count(db)
         .await?
         > 0)
+}
+
+pub async fn write_live_state_to_worker_row<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    server_instance: ServerInstanceId,
+    live_state: JsonValue,
+) -> Result<u64, DbErr> {
+    Ok(EWorkerConnection::update_many()
+        .col_expr(
+            CWorkerConnection::LiveState,
+            Expr::value(live_state.clone()),
+        )
+        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(CWorkerConnection::ServerInstance.eq(server_instance))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(Expr::cust_with_values(
+            r#""live_state" IS DISTINCT FROM CAST($1 AS jsonb)"#,
+            [Value::from(live_state)],
+        ))
+        .exec(db)
+        .await?
+        .rows_affected)
+}
+
+pub async fn load_other_instance_connection_states<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<JsonValue>, DbErr> {
+    EWorkerConnection::find()
+        .select_only()
+        .column(CWorkerConnection::LiveState)
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.ne(server_instance))
+        .filter(CWorkerConnection::LiveState.is_not_null())
+        .into_tuple::<JsonValue>()
+        .all(db)
+        .await
 }

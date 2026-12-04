@@ -106,7 +106,7 @@ pub async fn get_team_workers(
 ) -> WebResult<Json<BaseResponse<Vec<TeamWorkerEntry>>>> {
     let failures = (user.superuser || role == Some(TeamRole::Admin))
         .then_some(&*scheduler.connection_failures);
-    let live_workers = live_workers(scheduler.workers_info().await);
+    let live_workers = live_workers(scheduler.all_connected_workers().await.unwrap_or_default());
     let rows = gradient_db::teams::workers::workers_of(&db.web_db, team.id).await?;
 
     let mut entries = Vec::with_capacity(rows.len());

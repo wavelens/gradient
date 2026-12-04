@@ -291,7 +291,7 @@ pub async fn get_project_workers(
     let registrations =
         gradient_db::worker_registrations::of_project(&db.web_db, project.id).await?;
 
-    let live_workers = live_workers(scheduler.workers_info().await);
+    let live_workers = live_workers(scheduler.all_connected_workers().await.unwrap_or_default());
 
     let live_for = |worker_id: &str| {
         live_workers
@@ -423,10 +423,12 @@ pub async fn post_project_worker_test(
 ) -> WebResult<Json<BaseResponse<WorkerTestResponse>>> {
     let worker_id: String = params.param("worker_id")?;
 
-    let connected = scheduler.is_worker_connected(&worker_id).await;
+    let connected = scheduler.is_worker_connected_anywhere(&worker_id).await?;
     let authorized_for_project = scheduler
-        .worker_authorized_for_project(&worker_id, project.id)
-        .await;
+        .all_connected_workers()
+        .await?
+        .iter()
+        .any(|worker| worker.id == worker_id && worker.project_access.contains(&project.id));
     let (ok, message) = worker_test_result(connected, authorized_for_project);
 
     Ok(ok_json(WorkerTestResponse {
