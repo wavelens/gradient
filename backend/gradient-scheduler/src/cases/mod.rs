@@ -303,7 +303,11 @@ impl SchedulerCase {
         rows.assert_invariants(after, &self.held_for_reclaim().await);
         lock(&self.observed).advance(&rows, after);
         let connected = lock(&self.connected_workers).clone();
-        rows.s7_no_open_row_before_start(&connected, self.started_at.naive_utc(), after);
+        rows.s7_open_dispatches_record_worker_connection(
+            &connected,
+            self.started_at.naive_utc(),
+            after,
+        );
     }
 
     async fn held_for_reclaim(&self) -> HashSet<String> {

@@ -700,7 +700,7 @@ async fn a08_a_running_job_nobody_aborted_is_not_reaped_even_with_a_zero_grace()
         case.attempts(A).await,
         case.sb(A).await,
     );
-    case.abandoned_dispatch_sweep().await;
+    case.run_closed_worker_job_pass().await;
     let after = (
         case.assignments(&a).await,
         case.attempts(A).await,

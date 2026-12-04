@@ -23,8 +23,8 @@ mod eval;
 mod exec;
 
 use background::{
-    AbandonedDispatchSweep, BuildHistoryRefit, EvalCompletionWatchdog, GraphConsistency,
-    GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
+    BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
+    GraphConsistency, GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
     NeededOutputRequeue, StrandedBuildSweep, TransientRetryRequeue, UnreclaimedJobSweep,
     WorkerLiveness, WorkerSample,
 };
@@ -33,8 +33,8 @@ use exec::ExecDispatch;
 
 #[cfg(test)]
 pub(crate) use background::{
-    abandoned_assignment_pass, eval_completion_watchdog_pass, liveness_period, stranded_build_pass,
-    worker_liveness_pass, worker_sample_pass,
+    closed_worker_job_pass, dead_instance_pass, eval_completion_watchdog_pass, liveness_period,
+    stranded_build_pass, worker_liveness_pass, worker_sample_pass,
 };
 pub(crate) use build::BuildKick;
 pub(crate) use build::pending_build_jobs;
@@ -132,7 +132,10 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ChildSpec::pass(StrandedBuildSweep {
             scheduler: Arc::clone(scheduler),
         }),
-        ChildSpec::pass(AbandonedDispatchSweep {
+        ChildSpec::pass(DeadInstanceTermination {
+            scheduler: Arc::clone(scheduler),
+        }),
+        ChildSpec::pass(ClosedWorkerJobRequeuer {
             scheduler: Arc::clone(scheduler),
         }),
         ChildSpec::pass(UnreclaimedJobSweep {

@@ -263,9 +263,8 @@ pub async fn connect_cache_db(cli: &Cli) -> Result<DatabaseConnection> {
     .context("connect cache database pool")
 }
 
-/// Restart recovery must not run here.
-/// It once aborted the evaluations before `recover_interrupted_work` started.
-/// Their shared builds then stayed `Created` or `Queued` forever.
+/// Do not run restart recovery here. An earlier version aborted evaluation before the dead-instance
+/// pass could start. Shared builds stayed `Created` or `Queued` forever as a result.
 async fn update_db(db: &DatabaseConnection) -> Result<(), DbErr> {
     seed_builtin_role(db, BASE_ROLE_ADMIN_ID, "Admin", admin_mask()).await?;
     seed_builtin_role(db, BASE_ROLE_WRITE_ID, "Write", write_mask()).await?;

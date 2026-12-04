@@ -86,20 +86,24 @@ impl Rows {
         self.s27_a_single_undelivered_firing_per_key(after);
     }
 
-    pub(super) fn s7_no_open_row_before_start(
+    pub(super) fn s7_open_dispatches_record_worker_connection(
         &self,
         connected: &HashSet<String>,
         started_at: NaiveDateTime,
         after: &str,
     ) {
-        let older: Vec<_> = self
+        let unstamped: Vec<_> = self
             .open_assignments()
-            .filter(|row| connected.contains(&row.worker_id) && row.dispatched_at < started_at)
+            .filter(|row| {
+                connected.contains(&row.worker_id)
+                    && row.dispatched_at >= started_at
+                    && row.worker_connection.is_none()
+            })
             .map(|row| (&row.worker_id, row.id, row.dispatched_at))
             .collect();
         assert!(
-            older.is_empty(),
-            "S7 after {after}: open rows of connected workers dispatched before the start {started_at}: {older:?}"
+            unstamped.is_empty(),
+            "S7 after {after}: open rows of connected workers without a worker connection: {unstamped:?}"
         );
     }
 
@@ -183,9 +187,17 @@ impl Rows {
             .map(|c| c.worker_id.as_str())
             .filter(|worker| !connected.contains(worker))
             .collect();
+        let now = gradient_types::now();
+        let holding: HashSet<_> = self
+            .connections
+            .iter()
+            .filter(|c| c.jobs_held_until.is_some_and(|until| until > now))
+            .map(|c| c.id)
+            .collect();
         let open: Vec<_> = self
             .open_assignments()
             .filter(|row| gone.contains(row.worker_id.as_str()))
+            .filter(|row| !row.worker_connection.is_some_and(|c| holding.contains(&c)))
             .filter(|row| {
                 !row.job_id
                     .as_ref()

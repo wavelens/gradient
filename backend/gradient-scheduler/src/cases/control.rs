@@ -118,10 +118,45 @@ impl SchedulerCase {
             .expect("the sampling pass runs");
     }
 
-    pub async fn abandoned_dispatch_sweep(&self) {
-        crate::loops::abandoned_assignment_pass(&self.scheduler)
+    pub async fn run_closed_worker_job_pass(&self) {
+        crate::loops::closed_worker_job_pass(&self.scheduler)
             .await
-            .expect("the abandoned-dispatch sweep runs");
+            .expect("the closed worker job pass runs");
+    }
+
+    pub async fn run_dead_instance_pass(&self) {
+        crate::loops::dead_instance_pass(&self.scheduler)
+            .await
+            .expect("the dead instance pass runs");
+    }
+
+    pub async fn write_stopped_instance_unlocked(&self) {
+        gradient_entity::server_instance::Model {
+            id: self.scheduler.db.server_instance_id,
+            lock_number: i32::MAX,
+            started_at: self.started_at.naive_utc(),
+            host_name: "stopped".into(),
+            version: "test".into(),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&self.scheduler.db.worker_db)
+        .await
+        .expect("the server instance row is written");
+    }
+
+    pub async fn expire_job_holds(&self) {
+        gradient_entity::worker_connection::Entity::update_many()
+            .col_expr(
+                gradient_entity::worker_connection::Column::JobsHeldUntil,
+                sea_orm::sea_query::Expr::value(
+                    gradient_types::now() - chrono::Duration::seconds(1),
+                ),
+            )
+            .filter(gradient_entity::worker_connection::Column::JobsHeldUntil.is_not_null())
+            .exec(&self.scheduler.db.worker_db)
+            .await
+            .expect("the job holds expire");
     }
 
     pub async fn stranded_build_sweep(&self) {
@@ -209,15 +244,28 @@ impl SchedulerCase {
         }
     }
 
-    pub async fn startup_recovery(&self) -> gradient_db::maintenance::recovery::RecoveryReport {
+    pub async fn startup_recovery(&self) {
         let db = &self.scheduler.db.worker_db;
-        let report = gradient_db::maintenance::recovery::recover_interrupted_work(db)
-            .await
-            .expect("the startup recovery runs");
+        self.scheduler.worker_connection_ids.lock().clear();
+        let ended = gradient_db::maintenance::recovery::close_instance_connections_and_attempts(
+            db,
+            self.scheduler.db.server_instance_id,
+            Duration::from_secs(self.scheduler.db.config.proto.assignment_reclaim_grace_secs),
+        )
+        .await
+        .expect("the work of the previous server instance closes");
+        crate::build::requeue_closed_keys(
+            &self.scheduler.db,
+            &self.scheduler.graph,
+            &ended.clusters.job_keys_to_requeue,
+            &Default::default(),
+            gradient_graph::OrphanCause::ClusterAttemptEnded,
+        )
+        .await;
+        self.run_dead_instance_pass().await;
         gradient_db::evaluations::draining::resume_drained_evals(db)
             .await
             .expect("the draining evaluations return");
-        report
     }
 
     pub async fn plan_clusters(&self) {

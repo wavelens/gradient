@@ -1138,7 +1138,7 @@ async fn c16_a_resync_skips_a_build_with_an_open_row_until_the_sweep_frees_it() 
     assert_eq!(case.signals(W1), vec![], "after 1: signals(W1)");
     case.check("step 1").await;
 
-    case.abandoned_dispatch_sweep().await;
+    case.run_closed_worker_job_pass().await;
     let rows = case.assignments(&a).await;
     let [row] = rows.as_slice() else {
         panic!("after 2: dj(build:A) has a single row, got {rows:?}");
@@ -1770,9 +1770,8 @@ async fn c26_a_builtin_fixed_output_derivation_is_a_download_job_for_any_archite
 
     case.finish().await;
 }
-
 #[tokio::test]
-async fn c27_connecting_closes_only_rows_dispatched_before_the_scheduler_started() {
+async fn c27_connecting_closes_all_open_worker_dispatches() {
     let case = SchedulerCase::start(
         shape()
             .one(EvaluationId::now_v7(), A, A_OUT)
@@ -1789,26 +1788,21 @@ async fn c27_connecting_closes_only_rows_dispatched_before_the_scheduler_started
     let (a, b) = (case.key(A).await, case.key(B).await);
 
     case.connect(W1, w_all()).await;
-    let rows_a = case.assignments(&a).await;
-    let [row_a] = rows_a.as_slice() else {
-        panic!("after 1: dj(build:A) has a single row, got {rows_a:?}");
-    };
-    assert_eq!(
-        row_a.outcome,
-        Some(DispatchedJobOutcome::Abandoned),
-        "after 1: dj(build:A).outcome"
-    );
-    assert!(
-        row_a.finished_at.is_some_and(is_recent),
-        "after 1: dj(build:A).finished_at ~now"
-    );
-    let outcomes_b: Vec<_> = case
-        .assignments(&b)
-        .await
-        .into_iter()
-        .map(|r| r.outcome)
-        .collect();
-    assert_eq!(outcomes_b, vec![None], "after 1: dj(build:B)");
+    for (key, path) in [(&a, "A"), (&b, "B")] {
+        let rows = case.assignments(key).await;
+        let [row] = rows.as_slice() else {
+            panic!("after 1: dj(build:{path}) has a single row, got {rows:?}");
+        };
+        assert_eq!(
+            row.outcome,
+            Some(DispatchedJobOutcome::Abandoned),
+            "after 1: dj(build:{path}).outcome"
+        );
+        assert!(
+            row.finished_at.is_some_and(is_recent),
+            "after 1: dj(build:{path}).finished_at ~now"
+        );
+    }
     let connections = case.connections(W1).await;
     let [connection] = connections.as_slice() else {
         panic!("after 1: worker_connection(W1) has a single row, got {connections:?}");
@@ -1827,14 +1821,13 @@ async fn c27_connecting_closes_only_rows_dispatched_before_the_scheduler_started
         "after 1: sb(A).status and sb(B).status"
     );
     assert_eq!(case.signals(W1), vec![], "after 1: signals(W1)");
-    assert_eq!(case.signals(W2), vec![], "after 1: signals(W2)");
     case.check("step 1").await;
 
     case.finish().await;
 }
 
 #[tokio::test]
-async fn c28_a_registration_on_a_second_instance_leaves_rows_of_the_first_claim_open() {
+async fn c28_registering_on_second_instance_closes_rows_on_first_and_requeues_build() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let second = case.second_instance().await;
     case.connect(W1, w_all()).await;
@@ -1849,26 +1842,7 @@ async fn c28_a_registration_on_a_second_instance_leaves_rows_of_the_first_claim_
     case.check("step 1").await;
     second.check("step 1").await;
 
-    let open_before = case.open_assignment(&a).await;
     second.connect(W1, w_all()).await;
-    assert_eq!(
-        case.open_assignment(&a).await,
-        open_before,
-        "after 2: open(build:A) unchanged"
-    );
-    let open_connections = case
-        .connections(W1)
-        .await
-        .into_iter()
-        .filter(|c| c.disconnected_at.is_none())
-        .count();
-    assert_eq!(open_connections, 2, "after 2: open worker_connection(W1)");
-    case.check("step 2").await;
-    second.check("step 2").await;
-
-    case.report_building(W1, &a).await;
-    case.commit_nar(output_nar(A, A_OUT)).await;
-    case.complete(W1, &a, a1, Vec::new(), 5).await;
     let rows: Vec<_> = case
         .assignments(&a)
         .await
@@ -1877,16 +1851,27 @@ async fn c28_a_registration_on_a_second_instance_leaves_rows_of_the_first_claim_
         .collect();
     assert_eq!(
         rows,
-        vec![(a1, Some(DispatchedJobOutcome::Completed))],
-        "after 3: dj(build:A)"
+        vec![(a1, Some(DispatchedJobOutcome::Abandoned))],
+        "after 2: dj(build:A)"
+    );
+    let open_connections: Vec<_> = case
+        .connections(W1)
+        .await
+        .into_iter()
+        .filter(|c| c.disconnected_at.is_none())
+        .map(|c| c.server_instance)
+        .collect();
+    assert_eq!(
+        open_connections,
+        vec![Some(second.scheduler.db.server_instance_id)],
+        "after 2: open worker_connection(W1)"
     );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Completed,
-        "after 3: sb(A).status"
+        BuildStatus::Queued,
+        "after 2: sb(A).status"
     );
-    case.check("step 3").await;
-    second.check("step 3").await;
+    second.check("step 2").await;
 
     second.finish().await;
     case.finish().await;
