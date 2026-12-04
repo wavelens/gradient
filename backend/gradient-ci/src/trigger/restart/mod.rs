@@ -83,15 +83,16 @@ where
     }
     .into_active_model();
 
-    let new_eval = aevaluation.insert(db).await?;
-    link_to_previous(db, &new_eval).await?;
-    copy_channel_pins(db, prev_eval.id, new_eval_id).await?;
+    let txn = db.begin().await?;
+    let new_eval = aevaluation.insert(&txn).await?;
+    link_to_previous(&txn, &new_eval).await?;
+    copy_channel_pins(&txn, prev_eval.id, new_eval_id).await?;
 
-    snapshot_flake_input_overrides(db, task.id, new_eval.id).await?;
+    snapshot_flake_input_overrides(&txn, task.id, new_eval.id).await?;
 
     if !retry_must_walk_again {
         entry_points::copy_entry_points(
-            db,
+            &txn,
             &entry_points_from_previous_evaluation,
             new_eval_id,
             now,
@@ -99,15 +100,16 @@ where
         .await?;
     }
     if has_exec_entry_points(&entry_points_from_previous_evaluation) {
-        gradient_db::exec_jobs::create::for_evaluation(db, new_eval_id).await?;
+        gradient_db::exec_jobs::create::for_evaluation(&txn, new_eval_id).await?;
     }
     if initial_status == EvaluationStatus::Building {
-        gradient_db::graph::reachability::inherit_names(db, prev_eval.id, new_eval_id).await?;
+        gradient_db::graph::reachability::inherit_names(&txn, prev_eval.id, new_eval_id).await?;
     }
 
     let mut atask: ATask = task.clone().into();
     atask.last_evaluation = Set(Some(new_eval_id));
-    atask.update(db).await?;
+    atask.update(&txn).await?;
+    txn.commit().await?;
 
     Ok(new_eval)
 }

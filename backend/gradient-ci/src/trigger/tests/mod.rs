@@ -454,6 +454,7 @@ async fn input_update_creates_eval_for_tracked_input() {
         .append_query_results([vec![open_pr_action(task.id)]])
         .append_query_results([vec![tracked_override(task.id, "nixpkgs", None)]])
         .append_query_results([Vec::<evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::project::Model>::new()])
         .append_query_results([Vec::<evaluation::Model>::new()])
         .append_query_results([vec![gradient_entity::commit::Model {
             id: commit_id,
@@ -497,6 +498,184 @@ async fn input_update_is_not_configured_when_the_newest_branch_evaluation_genera
             .all(|s| !s.sql.starts_with(r#"INSERT INTO "evaluation""#)),
         "no input-update evaluation is created"
     );
+}
+
+async fn task_with_open_pr_action_and_tracked_input(
+    shape: gradient_fixtures::shape::Shape,
+    evaluation: EvaluationId,
+    enable_nix_channels: bool,
+) -> (gradient_fixtures::database::TestDatabase, MTask) {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+    let db = shape.into_database().await;
+    let conn = db.connection();
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(evaluation).await)
+        .await
+        .expect("the task");
+    MTaskAction {
+        created_by: gradient_fixtures::rows::user().id,
+        ..open_pr_action(task.id)
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("the open-PR action");
+    tracked_override(task.id, "nixpkgs", None)
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("the tracked input");
+    db.execute(&format!(
+        "UPDATE project SET enable_nix_channels = {enable_nix_channels} WHERE id = '{}'",
+        task.project
+    ))
+    .await;
+    (db, task)
+}
+
+fn newest_main_evaluation_with_fetched_flake(
+    evaluation: EvaluationId,
+    commit_hash: &[u8],
+) -> gradient_fixtures::shape::Shape {
+    gradient_fixtures::shape::shape()
+        .evaluation(evaluation)
+        .evaluation_status(EvaluationStatus::Completed)
+        .branch(&gradient_types::branch_key::branch("main"))
+        .commit_hash(commit_hash)
+        .evaluation_option(|e| e.flake_source = Some("/nix/store/source".into()))
+}
+
+async fn fire_input_update(
+    db: &gradient_fixtures::database::TestDatabase,
+    task: &MTask,
+    head: &[u8],
+) -> InputUpdateOutcome {
+    maybe_trigger_input_update(
+        &db.connection(),
+        task,
+        &gradient_types::branch_key::branch("main"),
+        head.to_vec(),
+        None,
+    )
+    .await
+    .expect("the input-update check runs")
+}
+
+#[tokio::test]
+async fn input_update_waits_for_a_branch_evaluation_in_a_nix_channel_project() {
+    let failed_input_update = EvaluationId::now_v7();
+    let shape = gradient_fixtures::shape::shape()
+        .evaluation(failed_input_update)
+        .evaluation_status(EvaluationStatus::Failed)
+        .evaluation_kind(evaluation::EvaluationKind::InputUpdate)
+        .branch(gradient_types::branch_key::NO_BRANCH);
+    let (db, task) =
+        task_with_open_pr_action_and_tracked_input(shape, failed_input_update, true).await;
+
+    assert_eq!(
+        fire_input_update(&db, &task, &[1; 20]).await,
+        InputUpdateOutcome::NotConfigured
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn input_update_waits_when_the_newest_branch_evaluation_is_of_an_older_commit() {
+    let newest = EvaluationId::now_v7();
+    let (db, task) = task_with_open_pr_action_and_tracked_input(
+        newest_main_evaluation_with_fetched_flake(newest, &[1; 20]),
+        newest,
+        true,
+    )
+    .await;
+
+    assert_eq!(
+        fire_input_update(&db, &task, &[2; 20]).await,
+        InputUpdateOutcome::NotConfigured
+    );
+    assert!(matches!(
+        fire_input_update(&db, &task, &[1; 20]).await,
+        InputUpdateOutcome::Started(_)
+    ));
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn input_update_ignores_older_branch_evaluations_without_nix_channels() {
+    let newest = EvaluationId::now_v7();
+    let (db, task) = task_with_open_pr_action_and_tracked_input(
+        newest_main_evaluation_with_fetched_flake(newest, &[1; 20]),
+        newest,
+        false,
+    )
+    .await;
+
+    assert!(matches!(
+        fire_input_update(&db, &task, &[2; 20]).await,
+        InputUpdateOutcome::Started(_)
+    ));
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn a_retry_whose_channel_pin_copy_fails_leaves_no_retry_behind() {
+    use gradient_fixtures::shape::shape;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+    let previous = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(previous)
+        .evaluation_status(EvaluationStatus::Failed)
+        .evaluation_option(|e| e.flake_generated = true)
+        .into_database()
+        .await;
+    let conn = db.connection();
+    MEvaluationChannelPin {
+        evaluation: previous,
+        name: "nixpkgs".into(),
+        url: "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz".into(),
+        locked_url: "https://releases.nixos.org/nixos/unstable/nixexprs.tar.xz".into(),
+        nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        last_modified: 1_700_000_000,
+    }
+    .into_active_model()
+    .insert(&conn)
+    .await
+    .expect("the pin of the previous evaluation");
+    db.execute(
+        "CREATE FUNCTION refuse_channel_pin() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'channel pin refused'; END $$; \
+         CREATE TRIGGER refuse_channel_pin BEFORE INSERT ON evaluation_channel_pin \
+         FOR EACH ROW EXECUTE FUNCTION refuse_channel_pin();",
+    )
+    .await;
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(previous).await)
+        .await
+        .expect("the task");
+    let previous_evaluation = db
+        .find::<evaluation::Entity>(previous)
+        .await
+        .expect("the previous evaluation");
+
+    let retry = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &previous_evaluation,
+        gradient_fixtures::rows::user().id,
+    )
+    .await;
+
+    assert!(retry.is_err(), "{retry:?}");
+    let evaluations: Vec<EvaluationId> = db
+        .rows::<evaluation::Entity>()
+        .await
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(evaluations, [previous]);
+    db.finish().await;
 }
 
 #[test]
