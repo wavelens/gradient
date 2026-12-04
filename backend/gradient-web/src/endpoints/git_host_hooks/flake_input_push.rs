@@ -105,7 +105,7 @@ async fn start_input_update(
         .unwrap_or_default();
     outcome.tasks_scanned += 1;
 
-    let Some(base_commit) = task_head(ci, trig, task).await else {
+    let Some(head) = task_head(ci, trig, task).await else {
         push_skipped(
             outcome,
             task,
@@ -115,7 +115,14 @@ async fn start_input_update(
         return;
     };
 
-    let started = maybe_trigger_input_update(&ci.db.web_db, task, base_commit, Some(trig.id)).await;
+    let started = maybe_trigger_input_update(
+        &ci.db.web_db,
+        task,
+        &head.branch,
+        head.commit,
+        Some(trig.id),
+    )
+    .await;
     touch_trigger_last_fired(&ci.db.web_db, trig).await;
     match started {
         Ok(InputUpdateOutcome::Started(evaluations)) => {
@@ -150,10 +157,14 @@ async fn start_input_update(
     }
 }
 
-async fn task_head(ci: &CiContext, trig: &ept::Model, task: &MTask) -> Option<Vec<u8>> {
+async fn task_head(
+    ci: &CiContext,
+    trig: &ept::Model,
+    task: &MTask,
+) -> Option<gradient_sources::BranchHead> {
     let branch = parse_trigger_config(trig).and_then(|cfg| cfg.trigger_branch().map(str::to_owned));
     match gradient_sources::remote_branch_head(&ci.db, task, branch.as_deref()).await {
-        Ok(head) => Some(head.commit),
+        Ok(head) => Some(head),
         Err(e) => {
             warn!(error = %e, task_id = %task.id, "Resolve the HEAD of the task repository for the push of a flake input.");
             None

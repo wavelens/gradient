@@ -83,6 +83,10 @@ pub enum EvaluationFailure<'a> {
     ReportedByWorker(&'a str),
     #[error("{0}")]
     GraphInsert(&'a str),
+    #[error(
+        "The generated flake.nix has no attributes that match the wildcard. Packages from default.nix sit under legacyPackages.<system>, for example legacyPackages.x86_64-linux.*. The shell from shell.nix is devShells.<system>.default."
+    )]
+    WildcardMatchedNoAttribute,
 }
 
 impl EvaluationFailure<'_> {
@@ -91,6 +95,7 @@ impl EvaluationFailure<'_> {
             Self::OrphanedOnEveryDispatch { .. } => "scheduler",
             Self::ReportedByWorker(_) => "worker",
             Self::GraphInsert(_) => "db-insert",
+            Self::WildcardMatchedNoAttribute => "nix-eval",
         }
     }
 }

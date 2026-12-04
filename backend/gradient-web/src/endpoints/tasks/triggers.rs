@@ -576,6 +576,7 @@ pub(super) async fn fire(
     let input_update = gradient_ci::trigger::maybe_trigger_input_update(
         &db.web_db,
         task,
+        &branch,
         head.hash.clone(),
         trigger_id,
     )

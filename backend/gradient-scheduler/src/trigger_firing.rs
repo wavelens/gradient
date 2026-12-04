@@ -220,6 +220,7 @@ async fn apply_resolved_head(
     let input_update = maybe_trigger_input_update(
         &scheduler.db.worker_db,
         task,
+        &head.branch,
         head.commit.clone(),
         Some(trig.id),
     )

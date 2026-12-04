@@ -89,22 +89,6 @@ pub(crate) async fn submit_build_request(
 
     let project = selected_project(out);
 
-    params.target = params.target.take().map(|raw| {
-        let system = params
-            .system
-            .clone()
-            .unwrap_or_else(attr_spec::default_nix_system);
-        let category = match params.run {
-            Some(_) => "apps",
-            None => "packages",
-        };
-        let normalized = normalize_target(&raw, &system, category);
-        if !quiet && normalized != raw {
-            out.progress(format!("Building '{}' (from '{}')", normalized, raw));
-        }
-        normalized
-    });
-
     let cwd = std::env::current_dir().unwrap_or_else(|e| {
         out.err(
             ExitKind::Api,
@@ -118,6 +102,29 @@ pub(crate) async fn submit_build_request(
 
     let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_else(|| {
         out.err(ExitKind::Api, "Bare repositories are not supported.");
+    });
+
+    if params.run.is_some() && !attr_spec::has_flake_nix(&workdir) {
+        out.err(
+            ExitKind::Usage,
+            "This repository has no flake.nix, so it has no apps to run. Run gradient build to build legacyPackages.<system>.<name> from default.nix.",
+        );
+    }
+
+    params.target = params.target.take().map(|raw| {
+        let system = params
+            .system
+            .clone()
+            .unwrap_or_else(attr_spec::default_nix_system);
+        let category = match params.run {
+            Some(_) => "apps",
+            None => attr_spec::flake_output_category(&workdir),
+        };
+        let normalized = normalize_target(&raw, &system, category);
+        if !quiet && normalized != raw {
+            out.progress(format!("Building '{}' (from '{}')", normalized, raw));
+        }
+        normalized
     });
 
     let index = repo.index().unwrap_or_else(|e| {

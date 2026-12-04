@@ -58,6 +58,22 @@ pub async fn handle_download(
 
     let selection = if let Some(spec) = &flake_ref {
         let attrs = attr_spec::parse(spec).unwrap_or_else(|e| out.err(ExitKind::Usage, e));
+        let flake_root = std::env::current_dir().ok().map(|cwd| {
+            git2::Repository::discover(&cwd)
+                .ok()
+                .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+                .unwrap_or(cwd)
+        });
+        let attrs = match flake_root {
+            Some(dir) if !attr_spec::has_flake_nix(&dir) => {
+                let system = attr_spec::default_nix_system();
+                attrs
+                    .iter()
+                    .map(|attr| attr_spec::qualify_attr(attr, &system, "legacyPackages"))
+                    .collect()
+            }
+            _ => attrs,
+        };
         select_by_attrs(&flat, &attrs).unwrap_or_else(|e| out.err(ExitKind::Api, e))
     } else if let Some(spec) = &products {
         parse_selection_spec(spec, flat.len()).unwrap_or_else(|e| out.err(ExitKind::Usage, e))

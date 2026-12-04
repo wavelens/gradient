@@ -6,7 +6,7 @@
 
 use super::TriggerError;
 use super::flake_snapshot::snapshot_flake_input_overrides;
-use super::new_evaluation::link_to_previous;
+use super::new_evaluation::{copy_channel_pins, link_to_previous};
 use crate::abort::{AbortKind, abort_evaluation};
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, stamp_superseded_by_on_aborted_evaluations,
@@ -57,12 +57,15 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
         only_evaluate: stuck.only_evaluate,
         allows_project_credentials_and_privileged_actions: stuck
             .allows_project_credentials_and_privileged_actions,
+        flake_generated: stuck.flake_generated,
+        commit_was_branch_head: stuck.commit_was_branch_head,
         ..Default::default()
     }
     .into_active_model();
 
     let new_eval = aevaluation.insert(db).await?;
     link_to_previous(db, &new_eval).await?;
+    copy_channel_pins(db, stuck.id, new_eval_id).await?;
     stamp_superseded_by_on_aborted_evaluations(db, &[stuck.id], new_eval.id).await?;
 
     snapshot_flake_input_overrides(db, task.id, new_eval.id).await?;

@@ -164,7 +164,6 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let repository_path = fetched.repository().path().to_string_lossy().into_owned();
             let flake_root = flake_root(Path::new(&commit), job.flake_dir.as_deref())?;
             let (lock_commit, flake_dir) = (commit.clone(), job.flake_dir.clone());
-            let detect_nix_files = job.nix_channels.is_some();
             let (fetched, lock_bytes, existing) = tokio::task::spawn_blocking(move || {
                 let lock_bytes = super::source::read_regular_flake_lock_blob_from_commit_tree(
                     &fetched,
@@ -172,16 +171,9 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
                     flake_dir.as_deref(),
                     MAX_FLAKE_LOCK_FILE_SIZE_BYTES,
                 );
-                let existing = detect_nix_files
-                    .then(|| {
-                        fetched.fetched_commit_tree().and_then(|tree| {
-                            super::source::find_flake_files_in_commit_tree(
-                                &tree,
-                                flake_dir.as_deref(),
-                            )
-                        })
-                    })
-                    .transpose();
+                let existing = fetched.fetched_commit_tree().and_then(|tree| {
+                    super::source::find_flake_files_in_commit_tree(&tree, flake_dir.as_deref())
+                });
                 (fetched, lock_bytes, existing)
             })
             .await
@@ -222,16 +214,9 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
         ValidatedFlakeSource::Cached { store_path } => {
             debug!(%store_path, "using the cached build source");
             let flake_root = flake_root(Path::new(store_path), job.flake_dir.as_deref())?;
-            let existing = match job.nix_channels {
-                Some(_) => Some(
-                    find_existing_flake_files_in_local_store_path(
-                        store_path,
-                        job.flake_dir.as_deref(),
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
+            let existing =
+                find_existing_flake_files_in_local_store_path(store_path, job.flake_dir.as_deref())
+                    .await?;
             let generated = lock_channels_and_generate_flake(job, existing, &*updater).await?;
             match generated {
                 Some((pins, added)) => {
@@ -340,12 +325,24 @@ async fn find_existing_flake_files_in_local_store_path(
     })
 }
 
+fn require_flake_nix_for_nix_channels(job: &FlakeJob, existing: &ExistingNixFiles) -> Result<()> {
+    if job.nix_channels.is_some() || existing.has_flake_nix {
+        return Ok(());
+    }
+    let flake_nix = Path::new(job.flake_dir.as_deref().unwrap_or("")).join("flake.nix");
+    anyhow::bail!(
+        "{flake_nix} does not exist. To evaluate default.nix or shell.nix without a flake.nix, turn on the project setting \"Nix channels\".",
+        flake_nix = flake_nix.display()
+    )
+}
+
 async fn lock_channels_and_generate_flake(
     job: &FlakeJob,
-    existing: Option<ExistingNixFiles>,
+    existing: ExistingNixFiles,
     updater: &dyn JobReporter,
 ) -> Result<Option<(Vec<NixChannelInputPinned>, Vec<AddedFile>)>> {
-    let (Some(channels), Some(existing)) = (&job.nix_channels, existing) else {
+    require_flake_nix_for_nix_channels(job, &existing)?;
+    let Some(channels) = &job.nix_channels else {
         return Ok(None);
     };
     if !gradient_sources::legacy_flake::applies(
@@ -355,6 +352,11 @@ async fn lock_channels_and_generate_flake(
         existing.has_shell,
     ) {
         return Ok(None);
+    }
+    if job.input_update.is_some() {
+        anyhow::bail!(
+            "This repository has no flake.lock. Pull requests that update flake.lock need a flake.nix."
+        );
     }
     let pinned = lock_channels(channels, &InputSource::new(updater)).await?;
     let dir = Path::new(job.flake_dir.as_deref().unwrap_or(""));
@@ -2089,21 +2091,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_default_nix_without_channels() {
+    async fn default_nix_without_channels_fails_naming_the_project_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sha = committed_repo(&repo_dir, &[("sub/default.nix", "{}")]);
+        let job = FlakeJob {
+            flake_dir: Some("sub".into()),
+            ..repository_job(&repo_dir, sha)
+        };
+
+        let Err(err) = fetch(&job, &FakeWorkerStore::new()).await else {
+            panic!("a repository without flake.nix needs the project setting")
+        };
+
+        let message = format!("{err:#}");
+        assert!(
+            message.starts_with("sub/flake.nix does not exist."),
+            "{message}"
+        );
+        assert!(message.contains("\"Nix channels\""), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_input_update_of_a_repository_without_flake_nix_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_dir = tmp.path().join("repo");
         let sha = committed_repo(&repo_dir, &[("default.nix", "{}")]);
-        let job = repository_job(&repo_dir, sha.clone());
+        let job = FlakeJob {
+            nix_channels: Some(vec![pinned_channel_input()]),
+            input_update: Some(gradient_wire::messages::InputUpdateSpec {
+                generator: "flake-lock".into(),
+                inputs: vec!["nixpkgs".into()],
+                discover_only: false,
+            }),
+            ..repository_job(&repo_dir, sha)
+        };
 
-        let outcome = fetch(&job, &FakeWorkerStore::new()).await.unwrap();
+        let Err(err) = fetch(&job, &FakeWorkerStore::new()).await else {
+            panic!("a generated flake has no flake.lock to update")
+        };
 
-        assert!(!outcome.generated_flake_files);
-        assert!(outcome.resolved_channel_pins.is_empty());
-        let nar =
-            super::super::source::nar_of_commit(repo_dir.to_str().unwrap(), &sha, &[]).unwrap();
-        assert_eq!(
-            outcome.source_path,
-            gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)
+        assert!(
+            format!("{err:#}").contains("Pull requests that update flake.lock need a flake.nix"),
+            "{err:#}"
         );
     }
 
@@ -2120,13 +2150,15 @@ mod tests {
             .await
             .unwrap();
         let present = FakeWorkerStore::new().with_present_path(source.path().display().to_string());
-        let unchanged = fetch(&cached_job(source.path()), &present).await.unwrap();
+        let without_channels = fetch(&cached_job(source.path()), &present).await;
 
         assert!(outcome.generated_flake_files);
         assert_eq!(outcome.resolved_channel_pins.len(), 1);
         assert!(outcome.source_path.starts_with("/nix/store/"));
         assert_ne!(outcome.source_path, source.path().display().to_string());
-        assert!(!unchanged.generated_flake_files);
-        assert_eq!(unchanged.source_path, source.path().display().to_string());
+        let Err(err) = without_channels else {
+            panic!("a stored source without flake.nix needs the project setting")
+        };
+        assert!(format!("{err:#}").contains("Nix channels"), "{err:#}");
     }
 }

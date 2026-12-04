@@ -53,6 +53,32 @@ pub(super) async fn link_to_previous<C: ConnectionTrait>(
     Ok(())
 }
 
+pub(super) async fn copy_channel_pins<C: ConnectionTrait>(
+    db: &C,
+    from: EvaluationId,
+    to: EvaluationId,
+) -> Result<(), DbErr> {
+    let pins: Vec<AEvaluationChannelPin> = EEvaluationChannelPin::find()
+        .filter(CEvaluationChannelPin::Evaluation.eq(from))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|pin| {
+            MEvaluationChannelPin {
+                evaluation: to,
+                ..pin
+            }
+            .into_active_model()
+        })
+        .collect();
+    if pins.is_empty() {
+        return Ok(());
+    }
+
+    EEvaluationChannelPin::insert_many(pins).exec(db).await?;
+    Ok(())
+}
+
 pub(super) fn fork_repository_url_if_same_host_and_port(
     task: &MTask,
     fork: Option<RepositoryUrl>,

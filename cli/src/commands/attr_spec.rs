@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::path::Path;
+
 pub const OUTPUT_CATEGORIES: &[&str] = &[
     "packages",
     "legacyPackages",
@@ -40,6 +42,18 @@ pub fn qualify_attr(attr: &str, system: &str, category: &str) -> String {
         format!("{excl}{body}")
     } else {
         format!("{excl}{category}.{system}.{body}")
+    }
+}
+
+pub fn has_flake_nix(dir: &Path) -> bool {
+    dir.join("flake.nix").is_file()
+}
+
+pub fn flake_output_category(dir: &Path) -> &'static str {
+    if has_flake_nix(dir) {
+        "packages"
+    } else {
+        "legacyPackages"
     }
 }
 
@@ -148,6 +162,20 @@ mod tests {
         assert_eq!(
             qualify_attr("!uxc", "x86_64-linux", "packages"),
             "!packages.x86_64-linux.uxc"
+        );
+    }
+
+    #[test]
+    fn bare_attr_to_package_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            qualify_attr("hello", "x86_64-linux", flake_output_category(dir.path())),
+            "legacyPackages.x86_64-linux.hello"
+        );
+        std::fs::write(dir.path().join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        assert_eq!(
+            qualify_attr("hello", "x86_64-linux", flake_output_category(dir.path())),
+            "packages.x86_64-linux.hello"
         );
     }
 }

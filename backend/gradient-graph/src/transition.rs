@@ -387,6 +387,16 @@ async fn eval_stream_completed(ctx: &DbContext, evaluation_id: EvaluationId) -> 
             EvaluationStatus::EvaluatingFlake | EvaluationStatus::EvaluatingDerivation
         )
     {
+        if generated_flake_matched_nothing(ctx, &eval).await? {
+            update_evaluation_status_with_error(
+                ctx,
+                eval,
+                EvaluationStatus::Failed,
+                &EvaluationFailure::WildcardMatchedNoAttribute,
+            )
+            .await?;
+            return Ok(());
+        }
         if eval.only_evaluate {
             gradient_db::status::settle_without_builds(ctx, eval).await?;
             return Ok(());
@@ -398,6 +408,25 @@ async fn eval_stream_completed(ctx: &DbContext, evaluation_id: EvaluationId) -> 
     gradient_db::exec_jobs::create::for_evaluation(&ctx.worker_db, evaluation_id).await?;
     gradient_db::status::check_evaluation_done(ctx, evaluation_id).await?;
     Ok(())
+}
+
+async fn generated_flake_matched_nothing(ctx: &DbContext, eval: &MEvaluation) -> Result<bool> {
+    if !eval.flake_generated {
+        return Ok(false);
+    }
+    let has_entry_point = EEntryPoint::find()
+        .filter(CEntryPoint::Evaluation.eq(eval.id))
+        .one(&ctx.worker_db)
+        .await?
+        .is_some();
+    if has_entry_point {
+        return Ok(false);
+    }
+    Ok(
+        gradient_db::evaluations::failed_attributes::failed_attributes(&ctx.worker_db, eval.id)
+            .await?
+            .is_empty(),
+    )
 }
 
 async fn eval_failed(
