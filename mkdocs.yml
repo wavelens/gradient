@@ -82,6 +82,7 @@ nav:
       - Manage Gradient with Nix: guides/manage-with-nix.md
       - Connect an AI Assistant: guides/mcp.md
       - Monitor Gradient: guides/monitoring.md
+      - Back Up and Restore: guides/back-up-and-restore.md
       - Tune Evaluation Speed: guides/tune-evaluations.md
       - Set Up Clusters: guides/clusters.md
       - Run Multi-Node Evaluations: guides/multi-node-evaluations.md
