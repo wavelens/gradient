@@ -741,16 +741,27 @@ fn first_verified_narinfo(
 ) -> Option<VerifiedPath> {
     let hash = original.hash().to_string();
     let store_path = original.full();
-    endpoints.iter().find_map(|ep| {
-        let body = stored.get(&(ep.id, hash.clone()))?.as_deref()?;
-        let path = verified_narinfo(ep, &hash, &store_path, body)
-            .and_then(|cp| inbound_cached_path(mapper, cp).ok())?;
-        Some(VerifiedPath {
-            verified_by: ep.id,
-            path,
-            narinfo: body.to_owned(),
-        })
-    })
+    for ep in endpoints {
+        let Some(answer) = stored.get(&(ep.id, hash.clone())) else {
+            if ep.never_copy_to_cache {
+                return None;
+            }
+            continue;
+        };
+        let Some(body) = answer.as_deref() else {
+            continue;
+        };
+        if let Some(path) = verified_narinfo(ep, &hash, &store_path, body)
+            .and_then(|cp| inbound_cached_path(mapper, cp).ok())
+        {
+            return Some(VerifiedPath {
+                verified_by: ep.id,
+                path,
+                narinfo: body.to_owned(),
+            });
+        }
+    }
+    None
 }
 
 pub fn verified_narinfo(
@@ -1775,6 +1786,33 @@ mod tests {
             .map(|row| (row.upstream, row.narinfo.is_some()))
             .collect();
         assert_eq!(stored, [(never_copy.id, true)]);
+        normal_server.verify().await;
+        never_copy_server.verify().await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn never_copy_hit_wins_over_stored_hit() {
+        let (response, key) = signed_narinfo_response();
+        let (normal_server, normal) = mock_upstream_with_response(response.clone(), 2).await;
+        let (never_copy_server, never_copy) = mock_upstream_with_response(response, 1).await;
+        let normal = UpstreamEndpoint {
+            public_key: Some(key.clone()),
+            ..normal
+        };
+        let never_copy = UpstreamEndpoint {
+            public_key: Some(key),
+            never_copy_to_cache: true,
+            ..never_copy
+        };
+        let db =
+            create_test_db_with_upstream_caches(&[(normal.id, false), (never_copy.id, true)]).await;
+        let batch = probe_batch_cached_for_path(&db, vec![normal.clone()]).await;
+        assert_eq!(batch.found[SIGNED_HASH].verified_by, normal.id);
+
+        let batch = probe_batch_cached_for_path(&db, vec![normal, never_copy.clone()]).await;
+
+        assert_eq!(batch.found[SIGNED_HASH].verified_by, never_copy.id);
         normal_server.verify().await;
         never_copy_server.verify().await;
         db.finish().await;
