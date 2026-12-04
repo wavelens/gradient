@@ -252,7 +252,7 @@ Each worker registration has the following options.
 | `reporter_pull_request` | Task connection with `receives_events` | `branches`, `actions` (default `opened`, `synchronize`, `reopened`), `require_approval` (default `true`: pull requests from non-writers wait for a maintainer's approval), `include_paths` and `exclude_paths` (default `[ ]`: path patterns that limit triggers to commits that change specific files. See [Path Filters](../concepts/triggers.md#path-filters) for details) |
 | `time` | - | `cron` is in UTC. Two forms exist. One form is 5 fields for `min hour dom mon dow` (seconds are `0`). The other form is 6 fields for `sec min hour dom mon dow`. An example is `"0 2 * * *"`. `branch` (default: remote HEAD). |
 | `post_request` | - | `branch` (default: the remote HEAD), `include_paths` and `exclude_paths` (default `[ ]`: path patterns that limit triggers to commits that change specific files. See [Path Filters](../concepts/triggers.md#path-filters) for details). Send a POST request to `/api/v1/hooks/trigger/<id>` with the trigger secret to fire the trigger. Read the secret from `secret_file`. |
-| `nix_channel_polling` | Project with `enable_nix_channels` | ``interval_secs`` (minimum 10, default 3600) and ``branch`` (default: remote HEAD). Check all Nix channels of the project. Evaluate the unchanged head of ``branch`` for a channel with a newer tarball. |
+| `nix_channel_polling` | Project with `enable_nix_channels` | `interval_secs` (minimum 10, default 3600) and `branch` (default: remote HEAD). Check all Nix channels of the project. Evaluate the unchanged head of `branch` for a channel with a newer tarball. |
 
 Trigger rules, cron syntax and pull request commands are in [Triggers](../concepts/triggers.md).
 

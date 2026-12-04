@@ -28,6 +28,8 @@ flowchart LR
 | Failed | The evaluation or at least one build failed |
 | Aborted | Stopped by hand, replaced by a newer evaluation, or stopped because no connected worker can build a required system. The card names the reason: who aborted it, or a link to the evaluation that replaced it |
 
+Repositories without a `flake.nix` in projects that use Nix channels receive a generated `flake.nix` during Fetching. Pinned channel versions appear on the evaluation page. Retries reuse those pinned versions. Refer to [Build a Repository Without flake.nix](../guides/nix-channels.md).
+
 Evaluations skip every dependency subtree that an earlier evaluation recorded. Click **Run** on the task page and check **Walk all inputs** to walk the full closure again. The result is a new evaluation.
 
 Task option **Only Evaluate** (`only_evaluate`, off by default) can end each evaluation right after Evaluating. Such evaluations build nothing and start no exec jobs.
@@ -73,6 +75,7 @@ The server can only mark a build as Completed, when stored copies of every neede
 - **Retry** on a failed or aborted build can put that build back in the queue, along with the dependent builds that failed through it. Build retry can only work while an evaluation is in progress.
 - Finished evaluations never change. Their status, duration and logs stay as they are. **Retry failed builds** on a finished evaluation, or **Failed builds only** in the **Run** dialog, can start a new evaluation of the same commit with kind Retry. That new evaluation can reuse completed builds and put failed builds back in the queue. The words "Retry of" on its card refer to the previous evaluation.
 - **Run again** in the evaluation menu can start a new evaluation of the same commit as a manual run by the user who clicked.
+- Retries of an evaluation with a generated `flake.nix` use the channel pins that evaluation recorded.
 - The task list, the Task API (`last_evaluation`, `last_evaluation_status`), and the dashboard show the current evaluation for a task. That evaluation is the newest run of the newest commit. Retries of that commit replace this evaluation. Pull request runs and **Run again** of older commits do not replace this evaluation.
 - Each try to build a derivation is an attempt with its own log. Log pages have an attempt selector. Links to log lines point to that attempt. `GET /builds/{build}/attempts` can list attempts and `?attempt=N` on the log endpoint can read one of them. The CLI can receive `gradient builds log --attempt N`.
 - Both kinds of retry query [upstream caches](caches.md#upstream-types) again. The worker can then substitute the builds from that query.

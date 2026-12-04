@@ -26,6 +26,7 @@ flowchart LR
 - **Teams**: A granted [team](teams.md) bring its users with a role, its workers, or both.
 - **Cache Subscriptions**: Build outputs of a project go to every subscribed cache.
 - **Git Host Connections**: Connections to GitHub, Gitea / Forgejo, or GitLab receive events and report commit status. A project can use its own connections freely. Connections of the owner team and the instance require [repository grant](#repository-grants).
+- **Nix Channels**: Projects with **Enable Nix channels** list channels such as `nixpkgs` to search `<nixpkgs>`. Repositories without `flake.nix` build through a generated flake. See [Build a Repository Without flake.nix](../guides/nix-channels.md).
 
 ## Task
 
@@ -33,6 +34,7 @@ flowchart LR
 |---|---|
 | Repository URL | Location of the flake, see [Repository URL](#repository-url) |
 | Evaluation Wildcard | Which flake outputs to build, see [wildcards](../reference/wildcards.md) |
+| Kind | Build only (default) or Build and publish channel. Channel tasks publish the latest fully successful commit on the channel branch as a Nix channel. See [Publish and Read Nix Channels](../guides/publish-read-channels.md) |
 | [Triggers](triggers.md) | Start condition and branch of an evaluation: push, pull request, polling (every 300 s by default) or a cron schedule |
 | Git Host Connection | A connection to a Git host for task events. This connection can report commit status when **Report commit status** is on. Team connections and instance connections need a [repository grant](#repository-grants). See [Connect GitHub](../guides/github.md#4-choose-the-connection-on-the-task). |
 | Actions | Follow-up steps: email, web request, Matrix or Slack message, flake update pull request |
@@ -150,3 +152,4 @@ Evaluations of a branch that still wait for workers or a cache never block a new
 
 - [First Project](../get-started/first-project.md): set up a project with a task
 - [Overview](overview.md): the full flow from evaluation and build to worker and cache
+- [Publish and Read Nix Channels](../guides/publish-read-channels.md): channel tasks
