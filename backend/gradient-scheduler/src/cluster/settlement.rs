@@ -23,10 +23,20 @@ pub struct Failure {
 
 #[derive(Debug, Clone)]
 pub enum MemberReport {
-    Completed { job: PendingJob },
-    Failed { job: PendingJob, failure: Failure },
-    Lost { job: PendingJob },
-    Aborted { job: Option<PendingJob> },
+    Completed {
+        job: PendingJob,
+    },
+    Failed {
+        job: PendingJob,
+        failure: Failure,
+    },
+    Lost {
+        job: PendingJob,
+        assignment_id: DispatchedJobId,
+    },
+    Aborted {
+        job: Option<PendingJob>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +48,7 @@ pub enum MemberOutcome {
 }
 
 impl MemberReport {
-    pub fn from_failure(job: PendingJob, failure: Failure) -> Self {
+    pub fn from_failure(job: PendingJob, assignment_id: DispatchedJobId, failure: Failure) -> Self {
         let lost = match &job {
             PendingJob::Exec(exec) => {
                 attempt_end_reason(failure.kind, exec.image_path.is_some())
@@ -49,7 +59,7 @@ impl MemberReport {
             }
         };
         if lost {
-            Self::Lost { job }
+            Self::Lost { job, assignment_id }
         } else {
             Self::Failed { job, failure }
         }
@@ -57,7 +67,9 @@ impl MemberReport {
 
     pub fn job(&self) -> Option<&PendingJob> {
         match self {
-            Self::Completed { job } | Self::Failed { job, .. } | Self::Lost { job } => Some(job),
+            Self::Completed { job } | Self::Failed { job, .. } | Self::Lost { job, .. } => {
+                Some(job)
+            }
             Self::Aborted { job } => job.as_ref(),
         }
     }
@@ -246,7 +258,7 @@ pub fn dispose(resolution: Resolution, report: MemberReport) -> Disposition {
         return match report {
             MemberReport::Completed { job }
             | MemberReport::Failed { job, .. }
-            | MemberReport::Lost { job }
+            | MemberReport::Lost { job, .. }
             | MemberReport::Aborted { job: Some(job) } => Disposition::Requeue(job),
             MemberReport::Aborted { job: None } => Disposition::Nothing,
         };
@@ -255,14 +267,14 @@ pub fn dispose(resolution: Resolution, report: MemberReport) -> Disposition {
     match (resolution.fate, report) {
         (_, MemberReport::Aborted { job: None }) => Disposition::Nothing,
         (Fate::Complete, MemberReport::Completed { job }) => Disposition::Complete(job),
-        (Fate::Complete, MemberReport::Failed { job, .. } | MemberReport::Lost { job })
+        (Fate::Complete, MemberReport::Failed { job, .. } | MemberReport::Lost { job, .. })
         | (Fate::Complete, MemberReport::Aborted { job: Some(job) }) => Disposition::Fail(
             job,
             aborted("its cluster completed through the primary member"),
         ),
         (_, MemberReport::Completed { job }) => Disposition::Complete(job),
         (_, MemberReport::Failed { job, failure }) => Disposition::Fail(job, terminal(failure)),
-        (_, MemberReport::Lost { job }) => Disposition::Fail(
+        (_, MemberReport::Lost { job, .. }) => Disposition::Fail(
             job,
             Failure {
                 error: "worker lost while running a cluster member; retry budget spent".into(),
@@ -437,6 +449,7 @@ mod tests {
                 false,
                 Some(MemberReport::Lost {
                     job: exec_member_job(),
+                    assignment_id: DispatchedJobId::now_v7(),
                 }),
             ),
             member("b", false, Some(failed(BuildFailureKind::Permanent))),
@@ -475,6 +488,7 @@ mod tests {
     fn a_guest_boot_failure_of_a_exec_node_is_a_loss() {
         let report = MemberReport::from_failure(
             exec_member_job(),
+            DispatchedJobId::now_v7(),
             Failure {
                 error: "no agent".into(),
                 kind: BuildFailureKind::GuestBoot,
@@ -566,6 +580,7 @@ mod tests {
     fn a_canceled_member_retries_its_cluster_like_a_lost_one() {
         let canceled = MemberReport::from_failure(
             job(),
+            DispatchedJobId::now_v7(),
             Failure {
                 error: "the worker stopped before the job finished".into(),
                 kind: BuildFailureKind::Canceled,
@@ -580,7 +595,10 @@ mod tests {
 
     #[test]
     fn the_primary_lost_after_planning_does_not_retry_the_attempt() {
-        let lost = MemberReport::Lost { job: job() };
+        let lost = MemberReport::Lost {
+            job: job(),
+            assignment_id: DispatchedJobId::now_v7(),
+        };
         let members = [member("p", true, Some(lost)), member("c", false, None)];
 
         assert_eq!(verdict(&members, true), None);
@@ -588,7 +606,10 @@ mod tests {
 
     #[test]
     fn the_primary_lost_before_planning_retries_the_attempt() {
-        let lost = MemberReport::Lost { job: job() };
+        let lost = MemberReport::Lost {
+            job: job(),
+            assignment_id: DispatchedJobId::now_v7(),
+        };
         let members = [member("p", true, Some(lost)), member("c", false, None)];
 
         assert_eq!(verdict(&members, false), Some(Fate::Retry));
@@ -596,7 +617,10 @@ mod tests {
 
     #[test]
     fn a_planned_split_completes_with_any_member_and_retries_only_when_all_are_lost() {
-        let lost = || MemberReport::Lost { job: job() };
+        let lost = || MemberReport::Lost {
+            job: job(),
+            assignment_id: DispatchedJobId::now_v7(),
+        };
         let finished = [
             member("p", true, Some(lost())),
             member("c", false, Some(completed())),
@@ -718,7 +742,10 @@ mod tests {
         .await;
 
         assert!(matches!(
-            book.record("a", MemberReport::Lost { job: job() }, false).await,
+            book.record("a", MemberReport::Lost {
+            job: job(),
+            assignment_id: DispatchedJobId::now_v7(),
+        }, false).await,
             Recorded::Preparing { worker, .. } if worker == "w-a"
         ));
     }

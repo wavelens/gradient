@@ -302,7 +302,7 @@ impl Scheduler {
                 reply,
             })
             .await?;
-        let Some(job) = released.job else {
+        let (Some(job), Some(dispatched_job)) = (released.job, released.dispatched_job) else {
             warn!(%job_id, "job_failed for unknown job");
             return Ok(());
         };
@@ -313,7 +313,10 @@ impl Scheduler {
         };
         if self.cluster.book.attempt_of(job_id).await.is_some() {
             return self
-                .on_cluster_member_closed(job_id, MemberReport::from_failure(job, failure))
+                .on_cluster_member_closed(
+                    job_id,
+                    MemberReport::from_failure(job, dispatched_job, failure),
+                )
                 .await;
         }
 
@@ -323,16 +326,13 @@ impl Scheduler {
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
             .await?;
-        let dispatch_that_reported_failure =
-            released
-                .dispatched_job
-                .map(|dispatched_job| FailedBuildDispatchReport {
-                    dispatched_job,
-                    substitute: build.substitute,
-                    build_context: build.build_context(),
-                    metrics,
-                });
-        self.settle_failed(job, &failure, dispatch_that_reported_failure)
+        let dispatch_that_reported_failure = FailedBuildDispatchReport {
+            dispatched_job,
+            substitute: build.substitute,
+            build_context: build.build_context(),
+            metrics,
+        };
+        self.settle_failed(job, &failure, Some(dispatch_that_reported_failure))
             .await
     }
 

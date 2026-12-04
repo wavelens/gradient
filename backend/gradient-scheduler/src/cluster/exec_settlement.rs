@@ -62,7 +62,7 @@ pub fn node_ends(
             failure_reason(&job, failure.kind),
             Some(failure.error),
         ),
-        MemberReport::Lost { job } => {
+        MemberReport::Lost { job, .. } => {
             node_end(&job, AttemptEndReason::Lost, Some(WORKER_LOST.into()))
         }
         MemberReport::Aborted { job: Some(job) } => {

@@ -6,6 +6,6 @@
 
 mod lifecycle;
 
+pub(crate) use lifecycle::close_dispatch_rows_and_requeue_jobs;
 pub(crate) use lifecycle::requeue_closed_keys;
 pub(crate) use lifecycle::requeue_cluster_members;
-pub use lifecycle::requeue_orphaned_jobs;

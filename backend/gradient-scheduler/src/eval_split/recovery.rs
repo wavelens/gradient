@@ -186,6 +186,7 @@ mod tests {
 
         let lost = MemberReport::Lost {
             job: PendingJob::Eval(eval_job(ProjectId::now_v7())),
+            assignment_id: DispatchedJobId::now_v7(),
         };
         scheduler
             .on_cluster_member_closed(&companion, lost)
