@@ -29,7 +29,7 @@ mod exec;
 use background::{
     BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
     GraphConsistency, GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
-    NeededOutputRequeue, StrandedBuildSweep, TransientRetryRequeue, UnreclaimedJobSweep,
+    NeededOutputRequeue, OrphanedDispatchRequeue, TransientRetryRequeue, UnreclaimedJobSweep,
     WorkerLiveness, WorkerSample,
 };
 use eval::EvalDispatch;
@@ -38,7 +38,7 @@ use exec::ExecDispatch;
 #[cfg(test)]
 pub(crate) use background::{
     closed_worker_job_pass, dead_instance_pass, eval_completion_watchdog_pass, liveness_period,
-    stranded_build_pass, worker_liveness_pass, worker_sample_pass,
+    orphaned_dispatch_pass, worker_liveness_pass, worker_sample_pass,
 };
 pub(crate) use build::pending_build_jobs;
 pub(crate) use build::{BuildKick, reload_builds_on_remote_events};
@@ -159,8 +159,8 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ),
         once_per_period(
             scheduler,
-            FleetPass::StrandedBuildSweep,
-            StrandedBuildSweep {
+            FleetPass::OrphanedDispatchRequeue,
+            OrphanedDispatchRequeue {
                 scheduler: Arc::clone(scheduler),
             },
         ),

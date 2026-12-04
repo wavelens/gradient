@@ -459,17 +459,18 @@ pub(crate) async fn closed_worker_job_pass(scheduler: &Scheduler) -> anyhow::Res
 pub(super) enum EvalRepair {
     Complete,
     Fail,
+    RequeueAbandonedDispatch,
 }
 
 fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)> {
     lost.iter()
-        .filter_map(|l| {
+        .map(|l| {
             let repair = match l.outcome {
                 DispatchedJobOutcome::Completed => EvalRepair::Complete,
                 DispatchedJobOutcome::Failed => EvalRepair::Fail,
-                DispatchedJobOutcome::Abandoned => return None,
+                DispatchedJobOutcome::Abandoned => EvalRepair::RequeueAbandonedDispatch,
             };
-            Some((l.evaluation, repair))
+            (l.evaluation, repair)
         })
         .collect()
 }
@@ -527,6 +528,17 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
                 })
                 .await
                 .map(|_| ()),
+            EvalRepair::RequeueAbandonedDispatch => {
+                crate::build::requeue_closed_keys(
+                    &scheduler.db,
+                    &scheduler.graph,
+                    &[crate::jobs::eval_job_key(evaluation, 0)],
+                    &Default::default(),
+                    gradient_graph::OrphanCause::WorkerLost,
+                )
+                .await;
+                Ok(())
+            }
         };
 
         match repaired_one {
@@ -543,12 +555,12 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
     Ok(())
 }
 
-pub(crate) struct StrandedBuildSweep {
+pub(crate) struct OrphanedDispatchRequeue {
     pub(crate) scheduler: Arc<Scheduler>,
 }
 
-impl Pass for StrandedBuildSweep {
-    const NAME: &'static str = "stranded-build-sweep";
+impl Pass for OrphanedDispatchRequeue {
+    const NAME: &'static str = "orphaned-dispatch-requeue";
     const BUDGET: Duration = super::CONSISTENCY_BUDGET;
 
     fn period(&self) -> Duration {
@@ -556,36 +568,48 @@ impl Pass for StrandedBuildSweep {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        stranded_build_pass(&self.scheduler)
+        orphaned_dispatch_pass(&self.scheduler)
             .await
             .map_err(Into::into)
     }
 }
 
-pub(crate) async fn stranded_build_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
-    let stranded = gradient_db::scheduling::build_watchdog::stranded_building_shared_builds(
-        &scheduler.db.worker_db,
+pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let db = &scheduler.db.worker_db;
+    let shared_builds = gradient_db::scheduling::build_watchdog::stranded_building_shared_builds(
+        db,
         LOST_COMPLETION_GRACE_SECS,
     )
     .await?;
-    if stranded.is_empty() {
-        debug!("stranded build sweep clean");
+    let exec_jobs = gradient_db::exec_jobs::attempts::find_jobs_with_stale_open_attempts(
+        db,
+        LOST_COMPLETION_GRACE_SECS,
+    )
+    .await?;
+    if shared_builds.is_empty() && exec_jobs.is_empty() {
+        debug!("orphaned dispatch requeue clean");
         return Ok(());
     }
 
     warn!(
-        shared_builds = stranded.len(),
+        shared_builds = shared_builds.len(),
+        exec_jobs = exec_jobs.len(),
         grace_secs = LOST_COMPLETION_GRACE_SECS,
-        "shared builds stranded in Building behind an abandoned dispatch - re-queuing"
+        "jobs left running behind an abandoned dispatch - re-queuing"
     );
-    scheduler
-        .graph
-        .transition(Transition::OrphanedBuilds {
-            shared_builds: stranded,
-            cause: gradient_graph::OrphanCause::WorkerLost,
-            observed_peak_ram_mb: Default::default(),
-        })
-        .await?;
+    let keys: Vec<String> = shared_builds
+        .into_iter()
+        .map(crate::jobs::build_job_key)
+        .chain(exec_jobs.into_iter().map(crate::exec_job::exec_job_key))
+        .collect();
+    crate::build::requeue_closed_keys(
+        &scheduler.db,
+        &scheduler.graph,
+        &keys,
+        &Default::default(),
+        gradient_graph::OrphanCause::WorkerLost,
+    )
+    .await;
     scheduler.build_kick.kick();
     Ok(())
 }
@@ -602,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_repairs_map_each_outcome_to_the_lost_transition_and_skip_abandoned_rows() {
+    fn eval_repairs_map_each_outcome_to_the_lost_transition_and_requeue_abandoned_rows() {
         let rows = vec![
             lost(DispatchedJobOutcome::Completed),
             lost(DispatchedJobOutcome::Failed),
@@ -614,6 +638,7 @@ mod tests {
             vec![
                 (rows[0].evaluation, EvalRepair::Complete),
                 (rows[1].evaluation, EvalRepair::Fail),
+                (rows[2].evaluation, EvalRepair::RequeueAbandonedDispatch),
             ]
         );
     }

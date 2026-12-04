@@ -55,7 +55,7 @@ root
 ├── worker-liveness, graph-consistency,
 │   graph-stuck-reheal                   absent when disabled
 ├── eval-completion-watchdog,
-│   stranded-build-sweep,
+│   orphaned-dispatch-requeue,
 │   abandoned-dispatch-sweep             every 60 s
 ├── cache-maintenance, sign-sweep,
 │   signature-backfill, debug-index,

@@ -1584,7 +1584,7 @@ async fn m16_ram_above_only_worker_capacity_is_taken_by_that_worker() {
     case.admit_startable_moves().await;
     case.sample_workers().await;
 
-    case.stranded_build_sweep().await;
+    case.run_orphaned_dispatch_pass().await;
     case.run_closed_worker_job_pass().await;
     case.eval_completion_watchdog().await;
 

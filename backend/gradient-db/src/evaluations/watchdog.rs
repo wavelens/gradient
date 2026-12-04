@@ -15,9 +15,10 @@ pub struct LostCompletion {
     pub outcome: DispatchedJobOutcome,
 }
 
-/// The grace is measured on `evaluation.updated_at`, which every status write is refreshing.
-/// It must stay above the graph writer's RPC timeout.
-/// A transition still in flight would look lost otherwise.
+/// Two times matter for the grace. One is `evaluation.updated_at`, which status writes update.
+/// The other is the close time of the latest row of eval dispatch. Keep the grace above the RPC
+/// timeout of the graph writer. Otherwise a transition in flight or a requeued transition can look
+/// lost.
 fn lost_eval_completions_sql(grace_secs: i64) -> String {
     format!(
         "SELECT ev.id AS evaluation, dj.outcome AS outcome \
@@ -28,7 +29,7 @@ fn lost_eval_completions_sql(grace_secs: i64) -> String {
            ORDER BY dispatched_at DESC LIMIT 1 \
          ) dj ON TRUE \
          WHERE ev.status IN ({evaluating}) \
-           AND dj.finished_at IS NOT NULL \
+           AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
            AND dj.outcome IS NOT NULL \
            AND ev.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
         eval_kind = i16::from(DispatchedJobKind::Eval),

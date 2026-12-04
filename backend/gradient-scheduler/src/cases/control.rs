@@ -162,10 +162,10 @@ impl SchedulerCase {
             .expect("the job holds expire");
     }
 
-    pub async fn stranded_build_sweep(&self) {
-        crate::loops::stranded_build_pass(&self.scheduler)
+    pub async fn run_orphaned_dispatch_pass(&self) {
+        crate::loops::orphaned_dispatch_pass(&self.scheduler)
             .await
-            .expect("the stranded-build sweep runs");
+            .expect("the orphaned dispatch pass runs");
     }
 
     pub async fn eval_completion_watchdog(&self) {

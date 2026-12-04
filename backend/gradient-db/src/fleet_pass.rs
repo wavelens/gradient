@@ -37,7 +37,7 @@ const WAKE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub enum FleetPass {
     DeadInstanceTermination = 1,
     ClosedWorkerJobRequeuer = 2,
-    StrandedBuildSweep = 3,
+    OrphanedDispatchRequeue = 3,
     EvalCompletionWatchdog = 4,
     GraphConsistency = 5,
     GraphStuckReheal = 6,
@@ -134,7 +134,9 @@ impl PassLockGuard {
 impl Drop for PassLockGuard {
     fn drop(&mut self) {
         if !self.released {
-            let _ = self.commands.send(PassLockCommand::Release(self.pass, None));
+            let _ = self
+                .commands
+                .send(PassLockCommand::Release(self.pass, None));
         }
     }
 }
