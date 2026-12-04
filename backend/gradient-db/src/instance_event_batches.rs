@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gradient_types::ServerInstanceId;
-use gradient_types::events::access_recheck::AccessRecheckRequest;
+use gradient_types::events::access_recheck::MissedEventsNotice;
 use gradient_types::events::{Envelope, Event, EventBus, EventRx};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,9 @@ pub fn start_event_replication(ctx: &DbContext) {
         .postgres_notify
         .subscribe(NotifyChannel::InstanceEventBatch);
     let events = ctx.events.subscribe();
+    ctx.memory
+        .startable_set
+        .set_move_event_bus(ctx.events.clone());
     ctx.shutdown
         .spawn(write_local_events_to_postgres(ctx.clone(), events));
     ctx.shutdown.spawn(relay_instance_events(ctx.clone(), wake));
@@ -163,7 +166,7 @@ async fn relay_instance_events(ctx: DbContext, wake: Arc<Notify>) {
         match read {
             Ok(batch_skipped) => {
                 if batch_skipped || read_failed {
-                    ctx.events.publish(AccessRecheckRequest {});
+                    ctx.events.publish(MissedEventsNotice {});
                 }
                 read_failed = false;
             }

@@ -5,7 +5,7 @@
  */
 
 use super::{firehose, names};
-use crate::ids::{CachedPathId, EvaluationId, TaskId};
+use crate::ids::{CachedPathId, DerivationId, EvaluationId, TaskId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,3 +56,10 @@ pub struct Collected {
     pub retired_paths: usize,
 }
 firehose!(Collected, names::GRAPH_COLLECTED);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StartableSetChanged {
+    pub entered: Vec<DerivationId>,
+    pub left: Vec<DerivationId>,
+}
+firehose!(StartableSetChanged, "graph.ready_set_changed");
