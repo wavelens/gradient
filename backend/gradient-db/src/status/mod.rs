@@ -5,6 +5,7 @@
  */
 
 mod abort;
+pub mod build_log_upload;
 mod derivation_build_status;
 mod effects;
 mod eval_finalize;

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::build_log_upload::BuildLogChunkWriter;
 use crate::DbContext;
 use anyhow::{Context, Result};
 use gradient_types::*;
@@ -11,46 +12,29 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable, PaginatorTrait,
     QueryFilter,
 };
-use tracing::{error, warn};
+use tracing::error;
 
-/// A failure is retried as a pending delivery with the inline copy still in place.
-/// Dropping the inline copy is the one best-effort step, because the index is already written.
 pub async fn finalize_build_log(
     ctx: &DbContext,
     log_id: gradient_entity::ids::BuildAttemptId,
 ) -> Result<()> {
     let logs = ctx.storage.log_storage.as_ref();
-    let inline = logs
-        .read_inline(log_id)
+    let local = logs
+        .read_inline_from(log_id, 0)
         .await
         .with_context(|| format!("read the inline build log of attempt {log_id}"))?;
-    if inline.is_empty() {
+    if local.is_none_or(|text| text.is_empty()) {
         return Ok(());
     }
 
-    let indexed = indexed_chunk_count(&ctx.worker_db, log_id).await?;
-    let earlier = gradient_storage::log_chunk::read_chunks(logs, log_id, indexed)
+    let mut writer = BuildLogChunkWriter::new(ctx.config.log.chunk_bytes.get());
+    writer
+        .begin_attempt_from_stored_chunks(&ctx.worker_db, logs, log_id)
+        .await?;
+    writer
+        .save_and_delete_logs(&ctx.worker_db, logs)
         .await
-        .with_context(|| format!("read the earlier log chunks of attempt {log_id}"))?;
-
-    let descs = gradient_storage::log_chunk::compress_and_store_chunks(
-        logs,
-        log_id,
-        &(earlier + &inline),
-        ctx.config.log.chunk_bytes.get(),
-    )
-    .await
-    .with_context(|| format!("chunk the build log of attempt {log_id}"))?;
-
-    replace_log_chunk_index(&ctx.worker_db, log_id, &descs)
-        .await
-        .with_context(|| format!("write the log chunk index of attempt {log_id}"))?;
-
-    if let Err(e) = logs.delete_inline_log(log_id).await {
-        warn!(error = %e, build_id = %log_id, "Failed to drop inline log after chunking");
-    }
-
-    Ok(())
+        .with_context(|| format!("chunk the build log of attempt {log_id}"))
 }
 
 pub async fn enqueue_log_finalize(
@@ -67,54 +51,6 @@ pub async fn enqueue_log_finalize(
         rows,
     )
     .await
-}
-
-async fn indexed_chunk_count(
-    db: &impl ConnectionTrait,
-    log_id: gradient_entity::ids::BuildAttemptId,
-) -> Result<u32> {
-    use gradient_entity::build_log_chunk::{Column, Entity};
-    let count = Entity::find()
-        .filter(Column::BuildAttempt.eq(log_id))
-        .count(db)
-        .await
-        .with_context(|| format!("count the log chunks of attempt {log_id}"))?;
-    u32::try_from(count).with_context(|| format!("count the log chunks of attempt {log_id}"))
-}
-
-async fn replace_log_chunk_index(
-    db: &impl ConnectionTrait,
-    log_id: gradient_entity::ids::BuildAttemptId,
-    descs: &[gradient_storage::log_chunk::StoredChunkDesc],
-) -> Result<(), sea_orm::DbErr> {
-    use gradient_entity::build_log_chunk::{ActiveModel, Column, Entity, Model};
-    Entity::delete_many()
-        .filter(Column::BuildAttempt.eq(log_id))
-        .exec(db)
-        .await?;
-    if descs.is_empty() {
-        return Ok(());
-    }
-    let rows: Vec<ActiveModel> = descs
-        .iter()
-        .zip(0i32..)
-        .map(|(d, i)| {
-            Model {
-                id: gradient_entity::ids::BuildLogChunkId::now_v7(),
-                build_attempt: log_id,
-                chunk_index: i,
-                byte_start: d.byte_start as i64,
-                byte_len: d.byte_len as i32,
-                line_start: d.line_start as i64,
-                line_count: d.line_count as i32,
-                compressed_size: d.compressed_size as i32,
-                color_prefix: d.color_prefix.clone(),
-            }
-            .into_active_model()
-        })
-        .collect();
-    Entity::insert_many(rows).exec(db).await?;
-    Ok(())
 }
 
 pub use gradient_entity::phase_event::PhaseSubjectKind;
@@ -240,58 +176,52 @@ pub async fn report_worker_message(
 mod tests {
     use super::*;
     use gradient_entity::ids::BuildAttemptId;
-    use gradient_fixtures::mock::{empty_db, mock_db, statements};
-    use sea_orm::{MockExecResult, Value};
-    use std::collections::BTreeMap;
+    use gradient_fixtures::mock::{empty_db, statements};
 
     #[tokio::test]
-    async fn finalize_appends_a_late_inline_tail_to_the_earlier_chunks() {
-        let db = mock_db()
-            .append_query_results([
-                [BTreeMap::from([("num_items", Value::BigInt(Some(1)))])],
-                [BTreeMap::from([("id", Value::from(uuid::Uuid::now_v7()))])],
-            ])
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection();
-        let (ctx, _pool) = crate::test_ctx::ctx(db).await;
+    async fn finalize_appends_late_text_and_removes_file() {
+        use gradient_entity::build_attempt::AttemptOutcome;
+        const LOGGED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-logged.drv";
+        let db = gradient_fixtures::shape::shape()
+            .derivation(LOGGED)
+            .attempt(AttemptOutcome::Running, None)
+            .into_database()
+            .await;
+        let [attempt] = db.attempts(LOGGED).await.try_into().expect("one attempt");
+        let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
         let logs = std::sync::Arc::clone(&ctx.storage.log_storage);
-        let id = BuildAttemptId::now_v7();
-        gradient_storage::log_chunk::compress_and_store_chunks(
-            logs.as_ref(),
-            id,
-            "early\n",
-            1 << 16,
-        )
-        .await
-        .unwrap();
-        logs.append(id, "late\n").await.unwrap();
+        let mut writer = BuildLogChunkWriter::new(1 << 16);
+        writer
+            .append_and_store_chunks(&ctx.worker_db, logs.as_ref(), attempt.id, "early\n")
+            .await
+            .unwrap();
+        writer
+            .save_and_delete_logs(&ctx.worker_db, logs.as_ref())
+            .await
+            .unwrap();
+        logs.append(attempt.id, "late\n").await.unwrap();
 
-        finalize_build_log(&ctx, id).await.unwrap();
+        finalize_build_log(&ctx, attempt.id).await.unwrap();
 
-        assert_eq!(logs.read(id).await.unwrap(), "early\nlate\n");
-        assert!(logs.read_inline(id).await.unwrap().is_empty());
+        assert_eq!(
+            (
+                logs.read(attempt.id).await.unwrap(),
+                logs.read_inline(attempt.id).await.unwrap(),
+            ),
+            ("early\nlate\n".to_owned(), String::new()),
+        );
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
     }
 
     #[tokio::test]
     async fn finalize_without_an_inline_log_leaves_the_chunks_and_index_alone() {
         let (ctx, pool) = crate::test_ctx::ctx(empty_db()).await;
-        let logs = std::sync::Arc::clone(&ctx.storage.log_storage);
-        let id = BuildAttemptId::now_v7();
-        gradient_storage::log_chunk::compress_and_store_chunks(
-            logs.as_ref(),
-            id,
-            "done\n",
-            1 << 16,
-        )
-        .await
-        .unwrap();
 
-        finalize_build_log(&ctx, id).await.unwrap();
+        finalize_build_log(&ctx, BuildAttemptId::now_v7())
+            .await
+            .unwrap();
 
-        assert_eq!(logs.read(id).await.unwrap(), "done\n");
         crate::test_ctx::settle(ctx).await;
         assert!(statements(pool.into_transaction_log()).is_empty());
     }

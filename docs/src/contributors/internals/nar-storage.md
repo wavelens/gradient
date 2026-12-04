@@ -61,11 +61,12 @@ Build logs share the NAR backend with other artifacts (`gradient-storage/src/log
 
 ```text
 logs/<last 2 chars>/<attempt>.log                  # live log
-logs/<last 2 chars>/<attempt>/chunk_<n>.zst        # finalized
+logs/<last 2 chars>/<attempt>/chunk_<n>.zst        # sealed
 ```
 
 - **Live:** appended to `${baseDir}/logs/...` while the attempt is active, also with S3 (S3 has no append).
-- **Finalized:** The `finalize_build_log` function will append the live file as zstd chunks after any earlier chunks. The function will index the chunks in `build_log_chunk` and drop the live file. The chunks go only to `<prefix>logs/...` with S3.
+- **Sealed:** Server instances write full lines as zstd chunks once `log.chunkBytes` collect, after 10 seconds, and at each job completion during a build. Each sealed chunk can get `build_log_chunk` rows before the object write. A reader on any instance can read sealed chunks and the local unsealed tail. A second instance can write the same chunk index and fail on the unique index. That instance doesn't overwrite the object.
+- **Finalized:** the `finalize_build_log` function can seal the rest of the live file and delete the file. Finalization on an instance with no live file: no action. The flush at job completion can seal the rest for an instance with a session.
 - **Finalize Triggers:** The shared build turning terminal. A new attempt replacing the latest one (abort, lost worker, retry). An upstream log arriving after the build (log substitution). Every trigger will queue a `LogFinalize` pending delivery (`pending_delivery` row) for the attempt.
 - **Missing Chunks:** A `[log chunk unavailable]` line per indexed line for a chunk with a missing object. A single such line in its place after a re-finalize.
 - **Reclaimed:** Logs together with the derivation for the orphan-derivation GC. Logs without a `build_attempt` row for the [deep GC](#deep-gc) log pass.
