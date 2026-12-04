@@ -422,7 +422,7 @@ fn parse_tarball_pin_json(url: &str, response: &str) -> Result<NixChannelPin> {
     let value: serde_json::Value = serde_json::from_str(response)?;
     let attrs = &value["attrs"];
     Ok(NixChannelPin {
-        locked_url: url.to_owned(),
+        locked_url: attrs["url"].as_str().unwrap_or(url).to_owned(),
         nar_hash: attrs["narHash"].as_str().context("narHash")?.to_owned(),
         last_modified: attrs["lastModified"].as_i64().context("lastModified")?,
     })
@@ -2005,6 +2005,24 @@ mod tests {
                 last_modified: 1_700_000_000,
             }),
         }
+    }
+
+    #[test]
+    fn a_tarball_pin_locks_the_url_the_fetch_answer_reports() {
+        let immutable = "https://releases.example.com/nixos-1/nixexprs.tar.xz";
+        let answer = format!(
+            r#"{{"storePath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source","attrs":{{"type":"tarball","url":"{immutable}","narHash":"{}","lastModified":1700000000}}}}"#,
+            nar_hash('A')
+        );
+
+        assert_eq!(
+            parse_tarball_pin_json(CHANNEL_URL, &answer).unwrap(),
+            NixChannelPin {
+                locked_url: immutable.into(),
+                nar_hash: nar_hash('A'),
+                last_modified: 1_700_000_000,
+            }
+        );
     }
 
     #[tokio::test]

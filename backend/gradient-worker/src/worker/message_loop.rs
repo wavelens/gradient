@@ -504,6 +504,7 @@ impl MessageLoopState {
                 ssh_key,
                 ssh_host_keys,
                 https_git_credentials,
+                needs_pure_eval_off,
             } => {
                 self.on_fetch_input(InputFetchJob {
                     fetch_id,
@@ -512,6 +513,7 @@ impl MessageLoopState {
                     ssh_key,
                     ssh_host_keys,
                     https_git_credentials,
+                    needs_pure_eval_off,
                 });
             }
             ServerMessage::OpenGuestChannel {
@@ -1363,6 +1365,7 @@ mod tests {
         async fn download(
             &self,
             _request: String,
+            _eval_mode: gradient_eval::nix_eval::EvalMode,
             _git_subprocess_environment: Vec<(String, String)>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
         ) -> Result<String> {
@@ -1377,6 +1380,7 @@ mod tests {
         async fn download(
             &self,
             _request: String,
+            _eval_mode: gradient_eval::nix_eval::EvalMode,
             _git_subprocess_environment: Vec<(String, String)>,
             _sink: Arc<dyn gradient_eval::pool::DownloadSink>,
         ) -> Result<String> {
@@ -1436,6 +1440,7 @@ mod tests {
                 ssh_key: None,
                 ssh_host_keys: Vec::new(),
                 https_git_credentials: Vec::new(),
+                needs_pure_eval_off: false,
             })
             .await
             .unwrap();
@@ -1495,6 +1500,7 @@ mod tests {
             ssh_key: None,
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            needs_pure_eval_off: false,
         })
         .await
         .unwrap();
@@ -1650,6 +1656,7 @@ mod tests {
                 ssh_key: None,
                 ssh_host_keys: Vec::new(),
                 https_git_credentials: Vec::new(),
+                needs_pure_eval_off: false,
             })
             .await
             .unwrap();

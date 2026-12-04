@@ -41,8 +41,11 @@ pub struct InputFetchJob {
     pub ssh_key: Option<SecretString>,
     pub ssh_host_keys: Vec<GitServerSshHostKey>,
     pub https_git_credentials: Vec<HttpsGitCredential>,
+    pub needs_pure_eval_off: bool,
 }
 
+const CHANNEL_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const FLAKE_LOCK_QUERY_PARAM_NAMES: &[&str] = &["narHash", "rev", "revCount", "lastModified"];
 const NIX_FETCH_SSH_PRIVATE_KEY_FILE_NAME: &str = "key";
 const FETCH_SSH_TEMPORARY_KNOWN_HOSTS_FILE_NAME: &str = "known_hosts";
 const NIX_FETCH_SSH_LOG_FILE_NAME: &str = "ssh.log";
@@ -58,6 +61,7 @@ pub(crate) trait InputDownloader: Send + Sync {
     async fn download(
         &self,
         request: String,
+        eval_mode: EvalMode,
         git_subprocess_environment: Vec<(String, String)>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String>;
@@ -82,15 +86,10 @@ impl InputDownloader for SubprocessDownloader {
     async fn download(
         &self,
         request: String,
+        eval_mode: EvalMode,
         git_subprocess_environment: Vec<(String, String)>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String> {
-        let eval_mode = match AllowedFetchRequest::parse(&request) {
-            Ok(allowed) if allowed.is_tarball_fetch_tree_without_nar_hash() => {
-                EvalMode::FetchUnlockedTarball
-            }
-            _ => EvalMode::PureEvalOn,
-        };
         let mut worker = EvalWorker::spawn_for_fetch(&self.0, eval_mode).await?;
         let allowed_fetch_uri_prefixes = ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES
             .iter()
@@ -288,12 +287,23 @@ async fn fetch_and_push(
         .as_ref()
         .map(|credentials| credentials.environment.clone())
         .unwrap_or_default();
+    let canonical = request.get_canonical_fetch_request_json();
+    let (fetch_request, eval_mode) =
+        match job.needs_pure_eval_off && request.is_tarball_fetch_tree_without_nar_hash() {
+            true => {
+                let immutable = match request.url_to_fetch() {
+                    Some(url) => fetch_immutable_url(url).await,
+                    None => None,
+                };
+                let fetch_request = immutable
+                    .and_then(|url| fetch_request_with_url(&canonical, &url))
+                    .unwrap_or(canonical);
+                (fetch_request, EvalMode::FetchUnlockedTarball)
+            }
+            false => (canonical, EvalMode::PureEvalOn),
+        };
     let (transfers, totals) = Transfers::new();
-    let download = downloader.download(
-        request.get_canonical_fetch_request_json(),
-        environment,
-        transfers,
-    );
+    let download = downloader.download(fetch_request, eval_mode, environment, transfers);
     let downloaded = tokio::select! {
         downloaded = download => downloaded,
         never = report_progress(totals, report) => match never {},
@@ -319,6 +329,62 @@ async fn fetch_and_push(
         .await
         .with_context(|| format!("push {store_path} to the cache"))?;
     Ok(response)
+}
+
+async fn fetch_immutable_url(url: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CHANNEL_HEAD_TIMEOUT)
+        .build()
+        .ok()?;
+    let response = match client.head(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            warn!(%url, error = %error.without_url(), "The worker failed to retrieve the immutable URL for the tarball of the Nix channel. The worker can fetch the channel URL and lock that URL.");
+            return None;
+        }
+    };
+    let target = response
+        .headers()
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(find_immutable_link_url)?;
+    let mut immutable = url::Url::parse(url).ok()?.join(&target).ok()?;
+    let kept: Vec<(String, String)> = immutable
+        .query_pairs()
+        .filter(|(name, _)| !FLAKE_LOCK_QUERY_PARAM_NAMES.contains(&name.as_ref()))
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    immutable.set_query(None);
+    if !kept.is_empty() {
+        immutable.query_pairs_mut().extend_pairs(kept);
+    }
+    Some(immutable.into())
+}
+
+fn find_immutable_link_url(header: &str) -> Option<String> {
+    header.split(',').find_map(|link| {
+        let (target, params) = link.trim().strip_prefix('<')?.split_once('>')?;
+        params
+            .split(';')
+            .filter_map(|param| param.trim().strip_prefix("rel="))
+            .any(|rel| {
+                rel.trim_matches('"')
+                    .split_whitespace()
+                    .any(|r| r == "immutable")
+            })
+            .then(|| target.to_owned())
+    })
+}
+
+fn fetch_request_with_url(canonical: &str, url: &str) -> Option<String> {
+    let mut request: serde_json::Value = serde_json::from_str(canonical).ok()?;
+    request["args"]["url"] = url.into();
+    let rewritten = AllowedFetchRequest::parse(&request.to_string()).ok()?;
+    rewritten
+        .is_tarball_fetch_tree_without_nar_hash()
+        .then(|| rewritten.get_canonical_fetch_request_json())
 }
 
 fn checked_store_path(request: &AllowedFetchRequest, response: &str) -> Result<String> {
@@ -613,6 +679,7 @@ mod tests {
         seen: Mutex<Vec<FakeInputDownloaderDownloadRecord>>,
         download_error_message: Option<String>,
         download_call_count: std::sync::atomic::AtomicUsize,
+        requests: Mutex<Vec<(String, EvalMode)>>,
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -650,12 +717,14 @@ mod tests {
     impl InputDownloader for FakeDownloader {
         async fn download(
             &self,
-            _request: String,
+            request: String,
+            eval_mode: EvalMode,
             environment: Vec<(String, String)>,
             sink: Arc<dyn DownloadSink>,
         ) -> Result<String> {
             self.download_call_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.requests.lock().push((request, eval_mode));
             if let Some(message) = &self.download_error_message {
                 anyhow::bail!("{message}");
             }
@@ -750,7 +819,115 @@ mod tests {
                 },
             ],
             https_git_credentials: Vec::new(),
+            needs_pure_eval_off: false,
         }
+    }
+
+    const CHANNEL_TARBALL_PATH: &str = "/nixos-24.11/nixexprs.tar.xz";
+
+    fn tarball_fetch_tree_request(url: &str) -> String {
+        let raw = format!(r#"{{"builtin":"fetchTree","args":{{"type":"tarball","url":"{url}"}}}}"#);
+        AllowedFetchRequest::parse(&raw)
+            .expect("an allowed tarball request")
+            .get_canonical_fetch_request_json()
+    }
+
+    async fn start_immutable_link_server() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path(CHANNEL_TARBALL_PATH))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header(
+                        "link",
+                        "<https://releases.example.org/nixos/24.11/nixos-24.11.1.abc/nixexprs.tar.xz?rev=abc&lastModified=1>; rel=\"immutable\"",
+                    )
+                    .insert_header(
+                        "location",
+                        "https://releases.example.org/nixos/24.11/nixos-24.11.1.abc/nixexprs.tar.xz",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[test]
+    fn immutable_link_url_is_found_among_other_links() {
+        assert_eq!(
+            find_immutable_link_url(
+                r#"<https://a.example/x>; rel="preload", <https://b.example/y?rev=1>; rel="immutable""#
+            ),
+            Some("https://b.example/y?rev=1".to_owned())
+        );
+        assert_eq!(
+            find_immutable_link_url(r#"<https://a.example/x>; rel="preload""#),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_immutable_url_drops_the_query_parameters_nix_keeps_in_flake_lock() {
+        let server = start_immutable_link_server().await;
+
+        assert_eq!(
+            fetch_immutable_url(&format!("{}{CHANNEL_TARBALL_PATH}", server.uri())).await,
+            Some(
+                "https://releases.example.org/nixos/24.11/nixos-24.11.1.abc/nixexprs.tar.xz".into()
+            )
+        );
+        assert_eq!(
+            fetch_immutable_url(&format!("{}/other.tar.gz", server.uri())).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approved_unpinned_tarball_fetches_the_immutable_url_with_pure_eval_off() {
+        let server = start_immutable_link_server().await;
+        let channel = format!("{}{CHANNEL_TARBALL_PATH}", server.uri());
+        let downloader = FakeDownloader::answering(FETCHED);
+        let approved = InputFetchJob {
+            request: tarball_fetch_tree_request(&channel),
+            needs_pure_eval_off: true,
+            ..job(None)
+        };
+
+        let outcome = fetch_input(approved, &downloader, &RecordedReport::default(), "ssh").await;
+
+        assert!(
+            matches!(outcome, InputOutcome::Fetched { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *downloader.requests.lock(),
+            vec![(
+                tarball_fetch_tree_request(
+                    "https://releases.example.org/nixos/24.11/nixos-24.11.1.abc/nixexprs.tar.xz"
+                ),
+                EvalMode::FetchUnlockedTarball
+            )]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unpinned_tarball_without_server_approval_keeps_pure_eval_on() {
+        let request = tarball_fetch_tree_request("https://example.invalid/x.tar.gz");
+        let downloader = FakeDownloader::answering(FETCHED);
+        let unapproved = InputFetchJob {
+            request: request.clone(),
+            ..job(None)
+        };
+
+        fetch_input(unapproved, &downloader, &RecordedReport::default(), "ssh").await;
+
+        assert_eq!(
+            *downloader.requests.lock(),
+            vec![(request, EvalMode::PureEvalOn)]
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -65,6 +65,7 @@ pub enum SessionSignal {
         project: ProjectId,
         request: String,
         needs_secrets: bool,
+        needs_pure_eval_off: bool,
     },
     PreWarmVms {
         count: u32,
