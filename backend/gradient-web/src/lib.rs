@@ -783,23 +783,14 @@ pub async fn serve_web(
         .cancel_and_drain(gradient_util::supervision::GRACEFUL_SERVER_SHUTDOWN_TIME_BUDGET)
         .await;
 
-    let ended = server_instance
-        .release_lock_and_end_instance(
-            &state.worker_db,
-            Duration::from_secs(state.config.proto.assignment_reclaim_grace_secs),
-        )
+    server_instance
+        .release_lock_and_close_connection()
         .await
         .map_err(std::io::Error::other)?;
-    if let Some(ended) = ended {
-        tracing::info!(
-            server_instance = %server_instance.id(),
-            connections_closed = ended.connections_closed,
-            cluster_attempts_closed = ended.clusters.attempts_closed,
-            pending_deliveries_made_due = ended.pending_deliveries_made_due,
-            evaluation_holds_released = ended.evaluation_holds_released,
-            "ended server instance"
-        );
-    }
+    tracing::info!(
+        server_instance = %server_instance.id(),
+        "released liveness lock. another server instance or the next startup can stop this instance and requeue its jobs"
+    );
 
     serve_result
 }

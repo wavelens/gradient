@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use gradient_db::WorkerDb;
 use gradient_db::evaluations::watchdog::LostCompletion;
+use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_graph::{ConsistencyCheckDemotionFailed, Graph, RequeueScope, Transition};
 
@@ -359,6 +360,7 @@ pub(crate) async fn worker_sample_pass(scheduler: &Scheduler) -> anyhow::Result<
 
 pub(crate) struct DeadInstanceTermination {
     pub(crate) scheduler: Arc<Scheduler>,
+    pub(crate) free_since: FreeLockSince,
 }
 
 impl Pass for DeadInstanceTermination {
@@ -371,17 +373,18 @@ impl Pass for DeadInstanceTermination {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        dead_instance_pass(&self.scheduler)
+        dead_instance_pass(&self.scheduler, &self.free_since)
             .await
             .map_err(Into::into)
     }
 }
 
-pub(crate) async fn dead_instance_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+pub(crate) async fn dead_instance_pass(
+    scheduler: &Scheduler,
+    free_since: &FreeLockSince,
+) -> anyhow::Result<()> {
     let grace = Duration::from_secs(scheduler.db.config.proto.assignment_reclaim_grace_secs);
-    let ended =
-        gradient_db::maintenance::recovery::end_dead_instances(&scheduler.db.worker_db, grace)
-            .await?;
+    let ended = end_dead_instances(&scheduler.db.worker_db, grace, free_since).await?;
     for process in ended {
         warn!(
             server_instance = ?process.server_instance,

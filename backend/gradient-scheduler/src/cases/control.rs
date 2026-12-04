@@ -125,9 +125,12 @@ impl SchedulerCase {
     }
 
     pub async fn run_dead_instance_pass(&self) {
-        crate::loops::dead_instance_pass(&self.scheduler)
-            .await
-            .expect("the dead instance pass runs");
+        crate::loops::dead_instance_pass(
+            &self.scheduler,
+            &gradient_db::maintenance::recovery::FreeLockSince::new(std::time::Duration::ZERO),
+        )
+        .await
+        .expect("the dead instance pass runs");
     }
 
     pub async fn write_stopped_instance_unlocked(&self) {
