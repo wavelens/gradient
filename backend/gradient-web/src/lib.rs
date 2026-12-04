@@ -667,6 +667,7 @@ async fn start_background_services(
     sessions: &Arc<gradient_proto::SessionsHandle>,
 ) -> std::io::Result<()> {
     scheduler.start();
+    gradient_db::instance_event_batches::start_event_replication(&state.db());
     let mut services = vec![
         ChildSpec::pass(OncePerPeriodPass::new(
             FleetPass::Retention,

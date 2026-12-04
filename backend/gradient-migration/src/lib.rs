@@ -32,6 +32,7 @@ mod m20270130_000000_deduplicate_open_worker_connection_and_add_unique_index_con
 mod m20270131_000000_create_fleet_pass_run;
 mod m20270201_000000_add_pending_delivery_claimed_by_and_notify_trigger;
 mod m20270202_000000_create_fleet_settings;
+mod m20270203_000000_create_instance_event_batch;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -135,6 +136,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270131_000000_create_fleet_pass_run::Migration),
             Box::new(m20270201_000000_add_pending_delivery_claimed_by_and_notify_trigger::Migration),
             Box::new(m20270202_000000_create_fleet_settings::Migration),
+            Box::new(m20270203_000000_create_instance_event_batch::Migration),
         ]
     }
 }

@@ -50,6 +50,7 @@ pub mod git_host_connection_repository_grants;
 pub mod git_host_connections;
 pub mod graph;
 pub mod incoming_deliveries;
+pub mod instance_event_batches;
 pub mod invitations;
 pub mod lookup;
 pub mod maintenance;

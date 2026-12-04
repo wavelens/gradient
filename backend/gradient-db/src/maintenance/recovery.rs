@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
 use crate::deliveries::pending::release_dead_instance_claims;
+use crate::instance_event_batches::delete_event_batches_for_instance;
 use crate::scheduling::cluster::{ClusterRecovery, close_ended_server_attempts};
 use crate::server_instance::liveness_advisory_lock_is_held;
 use crate::worker_connection::close_open_connections;
@@ -105,11 +106,12 @@ where
         return Ok(None);
     }
 
-    // Cleanup for an ended server instance runs here, in the `ended_at` write transaction. Later
-    // steps add evaluation holds and its row in the event feed.
+    // Put cleanup for finished server instances here, inside the transaction that writes
+    // `ended_at`. A later step can add evaluation holds.
     let mut ended =
         close_instance_connections_and_attempts(&txn, server_instance, reclaim_grace).await?;
     ended.pending_deliveries_made_due = release_dead_instance_claims(&txn, server_instance).await?;
+    delete_event_batches_for_instance(&txn, server_instance).await?;
     txn.commit().await?;
 
     Ok(Some(ended))
@@ -379,5 +381,48 @@ mod tests {
         assert_eq!(ended_ids, [dead]);
         assert!(released.expect("the release runs").is_some());
         assert!(live_ended.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_ended_instance_loses_its_event_batches_and_other_instances_keep_theirs() {
+        use crate::instance_event_batches::tests::{
+            insert_empty_event_batch, read_distinct_instance_ids,
+        };
+
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let dead = crate::rows::insert::<EServerInstance, _>(
+            &conn,
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_002,
+                started_at: gradient_types::now(),
+                ended_at: None,
+                host_name: "host".into(),
+                version: "test".into(),
+                storage_identity: "local:dead".into(),
+                secrets_fingerprint: "fingerprint".into(),
+            },
+        )
+        .await
+        .expect("the dead instance is written")
+        .id;
+        let other = ServerInstanceId::now_v7();
+        for number in 1..=2 {
+            insert_empty_event_batch(&conn, dead, number).await;
+        }
+        insert_empty_event_batch(&conn, other, 1).await;
+
+        let ended = end_dead_instances(&conn, GRACE)
+            .await
+            .expect("the pass runs");
+        let remaining = read_distinct_instance_ids(&conn).await;
+        db.finish().await;
+
+        assert_eq!(
+            ended.iter().map(|e| e.server_instance).collect::<Vec<_>>(),
+            [Some(dead)]
+        );
+        assert_eq!(remaining, [other]);
     }
 }
