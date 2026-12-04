@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
+const SOURCE_UPLOAD_PARTIAL_DIR: &str = "source-upload-partial";
+
 pub(crate) struct StagingFileSweep {
     pub(crate) config: Arc<RuntimeConfig>,
     pub(crate) period: Duration,
@@ -34,6 +36,14 @@ impl Pass for StagingFileSweep {
                 .await
                 .with_context(|| format!("sweep staging files under {}", root.display()))?;
             debug!(removed, root = %root.display(), "staging file sweep complete");
+        }
+        let legacy = server.base_dir.join(SOURCE_UPLOAD_PARTIAL_DIR);
+        if let Err(e) = tokio::fs::remove_dir_all(&legacy).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(anyhow::Error::from(e)
+                .context(format!("delete the unused directory {}", legacy.display()))
+                .into());
         }
         Ok(())
     }
@@ -69,6 +79,10 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
             .unwrap();
 
+        let legacy = state.config.server.base_dir.join(SOURCE_UPLOAD_PARTIAL_DIR);
+        std::fs::create_dir_all(legacy.join("cache")).unwrap();
+        std::fs::write(legacy.join("cache/upload.partial"), b"bytes").unwrap();
+
         StagingFileSweep {
             config: Arc::clone(&state.config),
             period: Duration::from_secs(60),
@@ -80,9 +94,10 @@ mod tests {
         assert_eq!(
             (
                 staging.staged_len("cache/oneshot").await,
-                fresh.staged_len("worker/nar").await
+                fresh.staged_len("worker/nar").await,
+                legacy.exists(),
             ),
-            (0, 5)
+            (0, 5, false)
         );
     }
 }
