@@ -7,7 +7,7 @@
 use crate::build_wait::{BuildOutcome, wait};
 use crate::session::Session;
 use gradient_db::Hold;
-use gradient_db::build_request_task::ensure_build_request_task;
+use gradient_db::build_request_task::{acquire_task_lock, ensure_build_request_task};
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
@@ -25,16 +25,14 @@ use gradient_types::*;
 use gradient_wire::types::DerivationOutput;
 use harmonia_protocol::log::LogMessage;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Select,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, Select, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const BUILD_LOG_MESSAGE_BUFFER_SIZE_PER_SSH_CLIENT: usize = 4096;
 const RECORD_BATCH_SIZE: usize = 50;
-
-static EVALUATION_LOOKUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const JOINABLE: [EvaluationStatus; 3] = [
     EvaluationStatus::EvaluatingDerivation,
@@ -189,7 +187,6 @@ async fn add_to_user_evaluation(
 }
 
 async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Result<Target> {
-    let _lookup = EVALUATION_LOOKUP.lock().await;
     let handles = &session.handles;
     let task = ensure_build_request_task(
         &handles.db.web_db,
@@ -199,22 +196,32 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
     )
     .await?;
 
+    let tx = handles.db.web_db.inner().begin().await?;
+    acquire_task_lock(
+        &tx,
+        task.id,
+        session.user.id,
+        session.allows_project_credentials_and_privileged_actions,
+    )
+    .await?;
     let running = running_evaluation(
         task.id,
         session.user.id,
         session.allows_project_credentials_and_privileged_actions,
     )
-    .one(&handles.db.web_db)
+    .one(&tx)
     .await?;
     let evaluation = match running {
         Some(running) => running.id,
-        None => create_evaluation(session, task.id, drv_paths).await?,
+        None => create_evaluation(session, &tx, task.id, drv_paths).await?,
     };
+    let hold = handles.db.hold_evaluation(evaluation).await?;
+    tx.commit().await?;
 
     Ok(Target {
         task: task.id,
         evaluation,
-        hold: handles.db.hold_evaluation(evaluation).await?,
+        hold,
     })
 }
 
@@ -237,13 +244,11 @@ fn running_evaluation(
 
 async fn create_evaluation(
     session: &Session,
+    tx: &DatabaseTransaction,
     task: TaskId,
     drv_paths: &[String],
 ) -> anyhow::Result<EvaluationId> {
-    let handles = &session.handles;
-
     let names: Vec<String> = drv_paths.iter().map(|p| drv_name(p)).collect();
-    let tx = handles.db.web_db.inner().begin().await?;
     let commit = MCommit {
         id: CommitId::now_v7(),
         message: format!("SSH build of {}", names.join(" ")),
@@ -253,7 +258,7 @@ async fn create_evaluation(
         ..Default::default()
     }
     .into_active_model()
-    .insert(&tx)
+    .insert(tx)
     .await?;
 
     let created = now();
@@ -276,9 +281,8 @@ async fn create_evaluation(
         ..Default::default()
     }
     .into_active_model()
-    .insert(&tx)
+    .insert(tx)
     .await?;
-    tx.commit().await?;
 
     Ok(evaluation.id)
 }
@@ -999,6 +1003,7 @@ mod tests {
         let running = ssh_evaluation(&task);
         let db = mock_db()
             .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
+            .append_exec_results([gradient_fixtures::mock::exec_ok()])
             .append_query_results([vec![running.clone()]])
             .into_connection();
         let session = session(db).await;
@@ -1033,6 +1038,7 @@ mod tests {
         let created = ssh_evaluation(&task);
         let db = mock_db()
             .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
+            .append_exec_results([gradient_fixtures::mock::exec_ok()])
             .append_query_results([Vec::<MEvaluation>::new()])
             .append_query_results([vec![commit()]])
             .append_query_results([vec![created.clone()]])
@@ -1062,6 +1068,7 @@ mod tests {
             let created = ssh_evaluation(&task);
             let db = mock_db()
                 .append_query_results([vec![model_to_row_with_was_inserted(task.clone(), false)]])
+                .append_exec_results([gradient_fixtures::mock::exec_ok()])
                 .append_query_results([Vec::<MEvaluation>::new()])
                 .append_query_results([vec![commit()]])
                 .append_query_results([vec![created.clone()]])
@@ -1220,6 +1227,51 @@ mod tests {
         expected.sort();
         found.sort();
         assert_eq!(found, expected);
+        test_db.finish().await;
+    }
+
+    async fn session_on_real_db(test_db: &gradient_fixtures::database::TestDatabase) -> Session {
+        let db = test_db.connection();
+        let user = test_db.rows::<gradient_types::EUser>().await.remove(0);
+        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
+        Session::open(
+            SshHandles::for_tests(&TestState::new().web_db(db.clone()).worker_db(db).build()),
+            user,
+            project,
+            0,
+            vec![],
+            true,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_on_two_instances_create_one_ssh_evaluation() {
+        use sea_orm::{EntityTrait, PaginatorTrait};
+
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let first = session_on_real_db(&test_db).await;
+        let second = session_on_real_db(&test_db).await;
+
+        let (first_paths, second_paths) = ([path("a")], [path("b")]);
+        let (a, b) = tokio::join!(
+            evaluation_for(&first, &first_paths),
+            evaluation_for(&second, &second_paths),
+        );
+        let (a, b) = (a.expect("first"), b.expect("second"));
+
+        assert_eq!(a.evaluation, b.evaluation);
+        let ssh_evaluations = EEvaluation::find()
+            .filter(CEvaluation::Kind.eq(EvaluationKind::Ssh))
+            .count(&test_db.connection())
+            .await
+            .expect("count");
+        assert_eq!(ssh_evaluations, 1);
+        drop((a, b));
         test_db.finish().await;
     }
 

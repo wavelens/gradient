@@ -4,9 +4,33 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::advisory_locks::SSH_EVALUATION_LOCK_CLASS;
 use crate::get_or_insert::insert_row_or_return_stored_row_on_conflict;
 use gradient_types::*;
-use sea_orm::{ConnectionTrait, DbErr, IntoActiveModel};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, IntoActiveModel};
+
+crate::sql_fn! {
+    ACQUIRE_TASK_LOCK = || format!(
+        "SELECT pg_advisory_xact_lock({SSH_EVALUATION_LOCK_CLASS}, \
+         hashtext($1::uuid::text || ':' || $2::uuid::text || ':' || $3::bool::text))"
+    ),
+        params = [TaskId, UserId, Bool(true)];
+}
+
+pub async fn acquire_task_lock(
+    tx: &DatabaseTransaction,
+    task: TaskId,
+    user: UserId,
+    allows_project_credentials_and_privileged_actions: bool,
+) -> Result<(), DbErr> {
+    tx.execute_raw(ACQUIRE_TASK_LOCK.bind([
+        task.into(),
+        user.into(),
+        allows_project_credentials_and_privileged_actions.into(),
+    ]))
+    .await?;
+    Ok(())
+}
 
 pub const BUILD_REQUEST_TASK_NAME: &str = "build-request";
 
