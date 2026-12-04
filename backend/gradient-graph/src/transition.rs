@@ -985,13 +985,14 @@ async fn build_failed(
         return Ok(());
     }
     if let Some(attempt_id) = running_attempt
-        && let Err(e) = ctx
-            .storage
-            .log_storage
-            .append(attempt_id, &policy::failure_log_entry(log_banner))
-            .await
+        && let Err(e) = gradient_db::status::logging::append_to_log_chunks(
+            ctx,
+            attempt_id,
+            &policy::failure_log_entry(log_banner),
+        )
+        .await
     {
-        warn!(%derivation_build, error = %e, "failed to append worker error to build log");
+        warn!(%derivation_build, error = format!("{e:#}"), "failed to append worker error to build log");
     }
 
     let derivation_id = shared_build.derivation;
@@ -1220,13 +1221,14 @@ async fn fail_build_lost_with_every_worker(
             .await
             .ok()
             .flatten()
-        && let Err(e) = ctx
-            .storage
-            .log_storage
-            .append(attempt_id, &policy::failure_log_entry(&error))
-            .await
+        && let Err(e) = gradient_db::status::logging::append_to_log_chunks(
+            ctx,
+            attempt_id,
+            &policy::failure_log_entry(&error),
+        )
+        .await
     {
-        warn!(%derivation_build, error = %e, "failed to append the worker loss to the build log");
+        warn!(%derivation_build, error = format!("{e:#}"), "failed to append the worker loss to the build log");
     }
 
     if let Err(e) = finish_latest_attempt(

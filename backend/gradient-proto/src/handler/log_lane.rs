@@ -4,13 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use gradient_db::WorkerDb;
 use gradient_db::status::build_log_upload::BuildLogChunkWriter;
+use gradient_db::{DbContext, WorkerDb};
 use gradient_storage::LogStorage;
-use gradient_types::ids::{DerivationBuildId, ExecJobAttemptId};
+use gradient_types::ids::{BuildAttemptId, DerivationBuildId, ExecJobAttemptId};
 use gradient_util::shutdown::Shutdown;
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
@@ -23,15 +24,23 @@ pub(super) enum LogTarget {
     ExecAttempt(ExecJobAttemptId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LogsToFinish {
+    FinishTargetLog(LogTarget),
+    SessionLogsFinished,
+}
+
 enum Entry {
     Chunk { target: LogTarget, data: Vec<u8> },
-    Flush(oneshot::Sender<()>),
+    Finish(Option<LogTarget>, oneshot::Sender<()>),
     After(oneshot::Receiver<()>),
 }
 
 pub(super) struct LogLane {
     tx: mpsc::Sender<Entry>,
 }
+
+type AttemptByBuild = Arc<gradient_util::sync::Mutex<HashMap<DerivationBuildId, BuildAttemptId>>>;
 
 impl LogLane {
     #[cfg(test)]
@@ -40,18 +49,18 @@ impl LogLane {
         F: Fn(LogTarget, Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
     {
-        Self::spawn_with_flush(shutdown, append, |_| async {})
+        Self::spawn_with_finish(shutdown, append, |_| async {})
     }
 
-    pub(super) fn spawn_with_flush<F, Fut, G, GFut>(
+    pub(super) fn spawn_with_finish<F, Fut, G, GFut>(
         shutdown: &Shutdown,
         append: F,
-        flush: G,
+        finish: G,
     ) -> Self
     where
         F: Fn(LogTarget, Vec<u8>) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send,
-        G: Fn(bool) -> GFut + Send + 'static,
+        G: Fn(LogsToFinish) -> GFut + Send + 'static,
         GFut: Future<Output = ()> + Send,
     {
         let (tx, mut rx) = mpsc::channel(LOG_QUEUE);
@@ -59,8 +68,10 @@ impl LogLane {
             while let Some(entry) = rx.recv().await {
                 match entry {
                     Entry::Chunk { target, data } => append(target, data).await,
-                    Entry::Flush(done) => {
-                        flush(false).await;
+                    Entry::Finish(target, done) => {
+                        if let Some(target) = target {
+                            finish(LogsToFinish::FinishTargetLog(target)).await;
+                        }
                         let _ = done.send(());
                     }
                     Entry::After(applied) => {
@@ -68,31 +79,38 @@ impl LogLane {
                     }
                 }
             }
-            flush(true).await;
+            finish(LogsToFinish::SessionLogsFinished).await;
         });
         Self { tx }
     }
 
-    pub(super) fn to_storage(
-        shutdown: &Shutdown,
-        db: WorkerDb,
-        log_storage: Arc<dyn LogStorage>,
-        chunk_bytes: usize,
-    ) -> Self {
-        let writer = Arc::new(tokio::sync::Mutex::new(BuildLogChunkWriter::new(
-            chunk_bytes,
-        )));
+    pub(super) fn to_storage(ctx: &DbContext) -> Self {
+        let writer = Arc::new(BuildLogChunkWriter::new(
+            ctx.config.log.chunk_bytes.get(),
+            ctx.memory.build_log_write_states.clone(),
+        ));
+        let attempt_by_build = AttemptByBuild::default();
+        let (db, log_storage) = (ctx.worker_db.clone(), Arc::clone(&ctx.storage.log_storage));
         let append = {
-            let (db, log_storage, writer) =
-                (db.clone(), Arc::clone(&log_storage), Arc::clone(&writer));
+            let (db, log_storage, writer, attempt_by_build) = (
+                db.clone(),
+                Arc::clone(&log_storage),
+                Arc::clone(&writer),
+                Arc::clone(&attempt_by_build),
+            );
             move |target, data: Vec<u8>| {
-                let (db, log_storage, writer) =
-                    (db.clone(), Arc::clone(&log_storage), Arc::clone(&writer));
+                let (db, log_storage, writer, attempt_by_build) = (
+                    db.clone(),
+                    Arc::clone(&log_storage),
+                    Arc::clone(&writer),
+                    Arc::clone(&attempt_by_build),
+                );
                 async move {
                     append_to_storage(
                         &db,
                         log_storage.as_ref(),
-                        &mut *writer.lock().await,
+                        &writer,
+                        &attempt_by_build,
                         target,
                         &data,
                     )
@@ -100,20 +118,23 @@ impl LogLane {
                 }
             }
         };
-        Self::spawn_with_flush(shutdown, append, move |closing| {
+        Self::spawn_with_finish(&ctx.shutdown, append, move |logs| {
             let (db, log_storage, writer) =
                 (db.clone(), Arc::clone(&log_storage), Arc::clone(&writer));
+            let attempts: Vec<BuildAttemptId> = match logs {
+                LogsToFinish::FinishTargetLog(LogTarget::Build(build)) => {
+                    attempt_by_build.lock().remove(&build).into_iter().collect()
+                }
+                LogsToFinish::FinishTargetLog(LogTarget::ExecAttempt(_)) => Vec::new(),
+                LogsToFinish::SessionLogsFinished => attempt_by_build
+                    .lock()
+                    .drain()
+                    .map(|(_, attempt)| attempt)
+                    .collect(),
+            };
             async move {
-                let mut writer = writer.lock().await;
-                let stored = if closing {
-                    writer.save_and_delete_logs(&db, log_storage.as_ref()).await
-                } else {
-                    writer
-                        .store_remaining_log_bytes(&db, log_storage.as_ref())
-                        .await
-                };
-                if let Err(e) = stored {
-                    debug!(error = format!("{e:#}"), "build log chunk store failed");
+                for attempt in attempts {
+                    finish_attempt_log(&db, log_storage.as_ref(), &writer, attempt).await;
                 }
             }
         })
@@ -128,17 +149,29 @@ impl LogLane {
     }
 
     /// A job's last lines must land before its completion is closing the log.
-    pub(super) async fn flushed(&self) -> oneshot::Receiver<()> {
-        let (done, flushed) = oneshot::channel();
-        let _ = self.tx.send(Entry::Flush(done)).await;
-        flushed
+    pub(super) async fn finished(&self, target: Option<LogTarget>) -> oneshot::Receiver<()> {
+        let (done, finished) = oneshot::channel();
+        let _ = self.tx.send(Entry::Finish(target, done)).await;
+        finished
+    }
+}
+
+async fn finish_attempt_log(
+    db: &WorkerDb,
+    log_storage: &dyn LogStorage,
+    writer: &BuildLogChunkWriter,
+    attempt: BuildAttemptId,
+) {
+    if let Err(e) = writer.finish_attempt_log(db, log_storage, attempt).await {
+        debug!(%attempt, error = format!("{e:#}"), "build log chunk store failed");
     }
 }
 
 async fn append_to_storage(
     db: &WorkerDb,
     log_storage: &dyn LogStorage,
-    writer: &mut BuildLogChunkWriter,
+    writer: &BuildLogChunkWriter,
+    attempt_by_build: &AttemptByBuild,
     target: LogTarget,
     data: &[u8],
 ) {
@@ -155,6 +188,10 @@ async fn append_to_storage(
                 .unwrap_or(None)
             {
                 Some(attempt) => {
+                    let replaced = attempt_by_build.lock().insert(build, attempt);
+                    if let Some(replaced) = replaced.filter(|replaced| *replaced != attempt) {
+                        finish_attempt_log(db, log_storage, writer, replaced).await;
+                    }
                     writer
                         .append_and_store_chunks(db, log_storage, attempt, &text)
                         .await
@@ -195,9 +232,42 @@ mod tests {
 
         lane.append(build, b"one".to_vec()).await;
         lane.append(build, b"two".to_vec()).await;
-        let _ = lane.flushed().await.await;
+        let _ = lane.finished(None).await.await;
 
         assert_eq!(*written.lock(), vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn a_job_end_finishes_only_its_log_and_the_session_end_finishes_the_rest() {
+        let shutdown = Shutdown::new();
+        let finished = Arc::new(gradient_util::sync::Mutex::new(Vec::new()));
+        let lane = LogLane::spawn_with_finish(&shutdown, |_, _| async {}, {
+            let finished = Arc::clone(&finished);
+            move |logs| {
+                let finished = Arc::clone(&finished);
+                async move { finished.lock().push(logs) }
+            }
+        });
+        let build = LogTarget::Build(DerivationBuildId::now_v7());
+
+        let _ = lane.finished(Some(build)).await.await;
+        let _ = lane.finished(None).await.await;
+        drop(lane);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while finished.lock().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *finished.lock(),
+            vec![
+                LogsToFinish::FinishTargetLog(build),
+                LogsToFinish::SessionLogsFinished
+            ]
+        );
     }
 
     #[tokio::test]
@@ -215,7 +285,7 @@ mod tests {
 
         lane.append(LogTarget::ExecAttempt(attempt), b"hi".to_vec())
             .await;
-        let _ = lane.flushed().await.await;
+        let _ = lane.finished(None).await.await;
 
         assert_eq!(
             *written.lock(),
@@ -240,7 +310,7 @@ mod tests {
         lane.append(build, b"before".to_vec()).await;
         lane.after(applied).await;
         lane.append(build, b"after".to_vec()).await;
-        let flushed = lane.flushed().await;
+        let flushed = lane.finished(None).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(*written.lock(), vec![b"before".to_vec()]);
 

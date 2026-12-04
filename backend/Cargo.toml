@@ -285,14 +285,14 @@ required-features = ["api-spec"]
 
 [features]
 api-spec = []
-sql-gate = ["dep:anyhow", "dep:gradient-db", "dep:gradient-ci", "dep:gradient-graph", "dep:gradient-report", "dep:sea-orm", "dep:serde_json", "dep:uuid"]
+sql-gate = ["dep:anyhow", "dep:gradient-ci", "dep:gradient-graph", "dep:gradient-report", "dep:sea-orm", "dep:serde_json", "dep:uuid"]
 
 [dependencies]
 gradient-cache     = { workspace = true }
 gradient-effects   = { workspace = true }
 clap               = { workspace = true }
 anyhow             = { workspace = true, optional = true }
-gradient-db        = { workspace = true, optional = true }
+gradient-db        = { workspace = true }
 gradient-ci        = { workspace = true, optional = true }
 gradient-graph     = { workspace = true, optional = true }
 gradient-report    = { workspace = true, optional = true }

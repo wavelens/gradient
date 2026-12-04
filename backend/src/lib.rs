@@ -12,7 +12,7 @@ use gradient_web::otlp::{
     OtlpTracerProviderShutdownOnDrop, build_otlp_http_span_export_layer_and_guard,
 };
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 fn log_overrides(log: &LogArgs) -> [(&'static str, Option<&str>); 7] {
     [
@@ -103,6 +103,15 @@ pub async fn run(
     gradient_util::http_validation::read_network_interface_addresses_and_log_error_on_failure();
 
     let listener = gradient_web::bind_http_server_tcp_listener(&state).await?;
+    let db = state.db();
+    state.shutdown.spawn(async move {
+        if let Err(e) = gradient_db::status::logging::store_and_delete_leftover_logs(&db).await {
+            warn!(
+                error = format!("{e:#}"),
+                "storing the leftover local build logs failed"
+            );
+        }
+    });
     state
         .shutdown
         .supervise_now(state.graph.child_spec(state.db()))

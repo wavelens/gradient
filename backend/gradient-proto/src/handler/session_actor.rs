@@ -195,12 +195,7 @@ impl Actor for SessionActor {
             },
         );
 
-        let logs = LogLane::to_storage(
-            &handles.db.shutdown,
-            handles.db.worker_db.clone(),
-            Arc::clone(&handles.db.storage.log_storage),
-            handles.db.config.log.chunk_bytes.get(),
-        );
+        let logs = LogLane::to_storage(&handles.db);
 
         Ok(SessionState {
             peer_id,

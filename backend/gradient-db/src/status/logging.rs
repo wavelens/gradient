@@ -7,34 +7,64 @@
 use super::build_log_upload::BuildLogChunkWriter;
 use crate::DbContext;
 use anyhow::{Context, Result};
+use gradient_entity::ids::BuildAttemptId;
 use gradient_types::*;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, Iterable, PaginatorTrait,
-    QueryFilter,
+    QueryFilter, QuerySelect,
 };
-use tracing::error;
+use tracing::{error, warn};
 
-pub async fn finalize_build_log(
-    ctx: &DbContext,
-    log_id: gradient_entity::ids::BuildAttemptId,
-) -> Result<()> {
-    let logs = ctx.storage.log_storage.as_ref();
-    let local = logs
-        .read_inline_from(log_id, 0)
-        .await
-        .with_context(|| format!("read the inline build log of attempt {log_id}"))?;
-    if local.is_none_or(|text| text.is_empty()) {
-        return Ok(());
-    }
+fn build_log_writer(ctx: &DbContext) -> BuildLogChunkWriter {
+    BuildLogChunkWriter::new(
+        ctx.config.log.chunk_bytes.get(),
+        ctx.memory.build_log_write_states.clone(),
+    )
+}
 
-    let mut writer = BuildLogChunkWriter::new(ctx.config.log.chunk_bytes.get());
-    writer
-        .begin_attempt_from_stored_chunks(&ctx.worker_db, logs, log_id)
-        .await?;
-    writer
-        .save_and_delete_logs(&ctx.worker_db, logs)
+pub async fn finalize_build_log(ctx: &DbContext, log_id: BuildAttemptId) -> Result<()> {
+    build_log_writer(ctx)
+        .finish_attempt_log(&ctx.worker_db, ctx.storage.log_storage.as_ref(), log_id)
         .await
         .with_context(|| format!("chunk the build log of attempt {log_id}"))
+}
+
+pub async fn append_to_log_chunks(
+    ctx: &DbContext,
+    log_id: BuildAttemptId,
+    text: &str,
+) -> Result<()> {
+    build_log_writer(ctx)
+        .append_to_log_chunks(
+            &ctx.worker_db,
+            ctx.storage.log_storage.as_ref(),
+            log_id,
+            text,
+        )
+        .await
+        .with_context(|| format!("append to the build log of attempt {log_id}"))
+}
+
+pub async fn store_and_delete_leftover_logs(ctx: &DbContext) -> Result<()> {
+    let local = ctx.storage.log_storage.list_local_attempt_ids().await?;
+    let mut build_attempts = Vec::with_capacity(local.len());
+    for ids in local.chunks(1000) {
+        build_attempts.extend(
+            gradient_entity::build_attempt::Entity::find()
+                .select_only()
+                .column(gradient_entity::build_attempt::Column::Id)
+                .filter(gradient_entity::build_attempt::Column::Id.is_in(ids.iter().copied()))
+                .into_tuple::<BuildAttemptId>()
+                .all(&ctx.worker_db)
+                .await?,
+        );
+    }
+    for attempt in build_attempts {
+        if let Err(error) = finalize_build_log(ctx, attempt).await {
+            warn!(%attempt, error = format!("{error:#}"), "storing a leftover local build log failed");
+        }
+    }
+    Ok(())
 }
 
 pub async fn enqueue_log_finalize(
@@ -175,40 +205,68 @@ pub async fn report_worker_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_entity::ids::BuildAttemptId;
     use gradient_fixtures::mock::{empty_db, statements};
 
-    #[tokio::test]
-    async fn finalize_appends_late_text_and_removes_file() {
+    const LOGGED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-logged.drv";
+
+    async fn running_attempt() -> (gradient_fixtures::database::TestDatabase, BuildAttemptId) {
         use gradient_entity::build_attempt::AttemptOutcome;
-        const LOGGED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-logged.drv";
         let db = gradient_fixtures::shape::shape()
             .derivation(LOGGED)
             .attempt(AttemptOutcome::Running, None)
             .into_database()
             .await;
         let [attempt] = db.attempts(LOGGED).await.try_into().expect("one attempt");
+        (db, attempt.id)
+    }
+
+    #[tokio::test]
+    async fn late_text_after_finalize_is_appended_to_the_chunks() {
+        let (db, attempt) = running_attempt().await;
         let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
         let logs = std::sync::Arc::clone(&ctx.storage.log_storage);
-        let mut writer = BuildLogChunkWriter::new(1 << 16);
-        writer
-            .append_and_store_chunks(&ctx.worker_db, logs.as_ref(), attempt.id, "early\n")
+        build_log_writer(&ctx)
+            .append_and_store_chunks(&ctx.worker_db, logs.as_ref(), attempt, "early\n")
             .await
             .unwrap();
-        writer
-            .save_and_delete_logs(&ctx.worker_db, logs.as_ref())
-            .await
-            .unwrap();
-        logs.append(attempt.id, "late\n").await.unwrap();
+        finalize_build_log(&ctx, attempt).await.unwrap();
 
-        finalize_build_log(&ctx, attempt.id).await.unwrap();
+        append_to_log_chunks(&ctx, attempt, "late\n").await.unwrap();
 
         assert_eq!(
             (
-                logs.read(attempt.id).await.unwrap(),
-                logs.read_inline(attempt.id).await.unwrap(),
+                logs.read(attempt).await.unwrap(),
+                logs.read_inline(attempt).await.unwrap(),
+                ctx.memory.build_log_write_states.len(),
             ),
-            ("early\nlate\n".to_owned(), String::new()),
+            ("early\nlate\n".to_owned(), String::new(), 0),
+        );
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn startup_stores_leftover_build_logs_and_keeps_other_logs() {
+        let (db, attempt) = running_attempt().await;
+        let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
+        let logs = std::sync::Arc::clone(&ctx.storage.log_storage);
+        let exec_log = BuildAttemptId::now_v7();
+        logs.append(attempt, "left over\n").await.unwrap();
+        logs.append(exec_log, "exec output\n").await.unwrap();
+
+        store_and_delete_leftover_logs(&ctx).await.unwrap();
+
+        assert_eq!(
+            (
+                logs.read(attempt).await.unwrap(),
+                logs.read_inline(attempt).await.unwrap(),
+                logs.read_inline(exec_log).await.unwrap(),
+            ),
+            (
+                "left over\n".to_owned(),
+                String::new(),
+                "exec output\n".to_owned(),
+            ),
         );
         crate::test_ctx::settle(ctx).await;
         db.finish().await;
