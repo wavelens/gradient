@@ -666,7 +666,10 @@ mod tests {
                 },
                 gradient_pool::ProjectAccess::no_project_access(),
                 std::sync::Arc::new(port),
-                false,
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: false,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
             )
             .await
             .expect("the worker registers");

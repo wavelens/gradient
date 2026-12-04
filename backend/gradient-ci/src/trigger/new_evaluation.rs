@@ -97,6 +97,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
     source_comment: Option<serde_json::Value>,
     started_by: Option<gradient_types::ids::UserId>,
     walk_mode: WalkMode,
+    commit_was_branch_head: bool,
     code_trust: &EvaluationCodeTrust,
 ) -> Result<MEvaluation, TriggerError> {
     if !concurrent {
@@ -152,6 +153,7 @@ pub async fn trigger_evaluation<C: ConnectionTrait>(
         started_by,
         walk_mode,
         only_evaluate: task.only_evaluate,
+        commit_was_branch_head,
         ..Default::default()
     }
     .into_active_model();

@@ -18,15 +18,19 @@ use gradient_types::fetch_source_allowlist_and_request_validation::{
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::{FlakeJob, FlakeSource};
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter, WorkerStore};
-use gradient_wire::types::{EvalProgress, InputFetch, InputFetchState};
+use gradient_wire::types::{
+    EvalProgress, InputFetch, InputFetchState, NixChannelInput, NixChannelInputPinned,
+    NixChannelPin,
+};
 use tracing::{debug, info, warn};
 
 use super::AbortSignal;
 use super::capped_regular_file_below_trusted_root_reader::{
     SizeCappedNoFollowReadError, open_regular_file_below_root_and_read_at_most_max_bytes,
 };
-use super::dependencies::InputSource;
+use super::dependencies::{InputSource, NoProgress};
 use super::progress_report::ChangeReporter;
+use super::source::{AddedFile, ExistingNixFiles};
 use crate::error::WorkerError;
 use crate::proto::credentials::JobCredentials;
 
@@ -34,6 +38,8 @@ pub struct FetchOutcome {
     pub source_path: String,
     pub input_paths: Vec<String>,
     pub progress: Option<EvalProgress>,
+    pub generated_flake_files: bool,
+    pub resolved_channel_pins: Vec<NixChannelInputPinned>,
 }
 
 #[derive(Debug)]
@@ -126,7 +132,7 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
 
     updater.report_fetching().await?;
 
-    let (source_path, flake_root, lock, _checkout) = match source {
+    let (source_path, flake_root, lock, _checkout, generated_flake_pins) = match source {
         ValidatedFlakeSource::Repository { url, commit } => {
             debug!(
                 url = url.git_connection_url_for_log_without_username_password_and_query(),
@@ -158,41 +164,92 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
             let repository_path = fetched.repository().path().to_string_lossy().into_owned();
             let flake_root = flake_root(Path::new(&commit), job.flake_dir.as_deref())?;
             let (lock_commit, flake_dir) = (commit.clone(), job.flake_dir.clone());
-            let (fetched, lock_bytes) = tokio::task::spawn_blocking(move || {
+            let detect_nix_files = job.nix_channels.is_some();
+            let (fetched, lock_bytes, existing) = tokio::task::spawn_blocking(move || {
                 let lock_bytes = super::source::read_regular_flake_lock_blob_from_commit_tree(
                     &fetched,
                     &lock_commit,
                     flake_dir.as_deref(),
                     MAX_FLAKE_LOCK_FILE_SIZE_BYTES,
                 );
-                (fetched, lock_bytes)
+                let existing = detect_nix_files
+                    .then(|| {
+                        fetched.fetched_commit_tree().and_then(|tree| {
+                            super::source::find_flake_files_in_commit_tree(
+                                &tree,
+                                flake_dir.as_deref(),
+                            )
+                        })
+                    })
+                    .transpose();
+                (fetched, lock_bytes, existing)
             })
             .await
             .context("`flake.lock` read task panicked")?;
             let lock_bytes = lock_bytes?;
-            let mut lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
 
-            if let Some(spec) = &job.input_update
-                && let Some(updated) =
-                    run_input_update(spec, lock.as_ref(), git_credentials, updater, &mut abort)
+            let generated = lock_channels_and_generate_flake(job, existing?, &*updater).await?;
+            let (lock, added, generated_flake_pins) = match generated {
+                Some((pins, added)) => (validate_flake_lock(&added, job)?, added, Some(pins)),
+                None => {
+                    let mut lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
+                    if let Some(spec) = &job.input_update
+                        && let Some(updated) = run_input_update(
+                            spec,
+                            lock.as_ref(),
+                            git_credentials,
+                            updater,
+                            &mut abort,
+                        )
                         .await?
-            {
-                lock = parse_and_validate_optional_flake_lock(Some(updated), job)?;
-            }
+                    {
+                        lock = parse_and_validate_optional_flake_lock(Some(updated), job)?;
+                    }
+                    (lock, Vec::new(), None)
+                }
+            };
 
-            let source_path = super::source::add_git_tree(store, &repository_path, &commit).await?;
-            (source_path, flake_root, lock, Some(fetched))
+            let source_path =
+                super::source::add_git_tree(store, &repository_path, &commit, added).await?;
+            (
+                source_path,
+                flake_root,
+                lock,
+                Some(fetched),
+                generated_flake_pins,
+            )
         }
         ValidatedFlakeSource::Cached { store_path } => {
             debug!(%store_path, "using the cached build source");
             let flake_root = flake_root(Path::new(store_path), job.flake_dir.as_deref())?;
-            let lock_bytes = read_optional_flake_lock_file_from_local_store_path(
-                store_path,
-                job.flake_dir.as_deref(),
-            )
-            .await?;
-            let lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
-            (store_path.to_owned(), flake_root, lock, None)
+            let existing = match job.nix_channels {
+                Some(_) => Some(
+                    find_existing_flake_files_in_local_store_path(
+                        store_path,
+                        job.flake_dir.as_deref(),
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
+            let generated = lock_channels_and_generate_flake(job, existing, &*updater).await?;
+            match generated {
+                Some((pins, added)) => {
+                    let lock = validate_flake_lock(&added, job)?;
+                    let source_path =
+                        super::source::add_directory_to_store(store, store_path, added).await?;
+                    (source_path, flake_root, lock, None, Some(pins))
+                }
+                None => {
+                    let lock_bytes = read_optional_flake_lock_file_from_local_store_path(
+                        store_path,
+                        job.flake_dir.as_deref(),
+                    )
+                    .await?;
+                    let lock = parse_and_validate_optional_flake_lock(lock_bytes, job)?;
+                    (store_path.to_owned(), flake_root, lock, None, None)
+                }
+            }
         }
     };
 
@@ -256,7 +313,127 @@ async fn clone_job_repository_and_update_inputs_with_git_credentials(
         source_path,
         input_paths,
         progress: fetched.progress,
+        generated_flake_files: generated_flake_pins.is_some(),
+        resolved_channel_pins: generated_flake_pins.unwrap_or_default(),
     })
+}
+
+async fn find_existing_flake_files_in_local_store_path(
+    store_path: &str,
+    flake_dir: Option<&str>,
+) -> Result<ExistingNixFiles> {
+    let dir = Path::new(store_path).join(flake_dir.unwrap_or(""));
+    let exists = |name: &str| {
+        let path = dir.join(name);
+        async move {
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+            }
+        }
+    };
+    Ok(ExistingNixFiles {
+        has_flake_nix: exists("flake.nix").await?,
+        has_default: exists("default.nix").await?,
+        has_shell: exists("shell.nix").await?,
+    })
+}
+
+async fn lock_channels_and_generate_flake(
+    job: &FlakeJob,
+    existing: Option<ExistingNixFiles>,
+    updater: &dyn JobReporter,
+) -> Result<Option<(Vec<NixChannelInputPinned>, Vec<AddedFile>)>> {
+    let (Some(channels), Some(existing)) = (&job.nix_channels, existing) else {
+        return Ok(None);
+    };
+    if !gradient_sources::legacy_flake::applies(
+        true,
+        existing.has_flake_nix,
+        existing.has_default,
+        existing.has_shell,
+    ) {
+        return Ok(None);
+    }
+    let pinned = lock_channels(channels, &InputSource::new(updater)).await?;
+    let dir = Path::new(job.flake_dir.as_deref().unwrap_or(""));
+    let flake_nix = gradient_sources::legacy_flake::generate_flake_nix(
+        &pinned,
+        existing.has_default,
+        existing.has_shell,
+    );
+    let added = vec![
+        AddedFile {
+            path: dir.join("flake.nix"),
+            contents: flake_nix.into_bytes(),
+        },
+        AddedFile {
+            path: dir.join("flake.lock"),
+            contents: gradient_sources::legacy_flake::generate_flake_lock(&pinned).into_bytes(),
+        },
+    ];
+    Ok(Some((pinned, added)))
+}
+
+async fn lock_channels(
+    channels: &[NixChannelInput],
+    source: &InputSource<'_>,
+) -> Result<Vec<NixChannelInputPinned>> {
+    futures::future::try_join_all(channels.iter().map(|channel| async move {
+        let pin = match &channel.pin {
+            Some(pin) => pin.clone(),
+            None => {
+                let request = serde_json::json!({
+                    "builtin": "fetchTree",
+                    "args": { "type": "tarball", "url": channel.url },
+                })
+                .to_string();
+                let response =
+                    source
+                        .fetch(request, Arc::new(NoProgress))
+                        .await
+                        .map_err(|message| {
+                            anyhow::anyhow!(
+                                "Failed to fetch Nix channel {} ({}): {}",
+                                channel.name,
+                                channel.url,
+                                message.trim()
+                            )
+                        })?;
+                parse_tarball_pin_json(&channel.url, &response).with_context(|| {
+                    format!(
+                        "The fetch answer for Nix channel {} has no narHash or lastModified",
+                        channel.name
+                    )
+                })?
+            }
+        };
+        Ok(NixChannelInputPinned {
+            name: channel.name.clone(),
+            url: channel.url.clone(),
+            pin,
+        })
+    }))
+    .await
+}
+
+fn parse_tarball_pin_json(url: &str, response: &str) -> Result<NixChannelPin> {
+    let value: serde_json::Value = serde_json::from_str(response)?;
+    let attrs = &value["attrs"];
+    Ok(NixChannelPin {
+        locked_url: url.to_owned(),
+        nar_hash: attrs["narHash"].as_str().context("narHash")?.to_owned(),
+        last_modified: attrs["lastModified"].as_i64().context("lastModified")?,
+    })
+}
+
+fn validate_flake_lock(added: &[AddedFile], job: &FlakeJob) -> Result<Option<ValidatedFlakeLock>> {
+    let lock = added
+        .iter()
+        .find(|file| file.path.file_name() == Some("flake.lock".as_ref()))
+        .map(|file| file.contents.clone());
+    parse_and_validate_optional_flake_lock(lock, job)
 }
 
 #[derive(Debug, Clone)]
@@ -1814,5 +1991,124 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    const CHANNEL_URL: &str = "https://channels.example.com/nixos-unstable/nixexprs.tar.xz";
+
+    fn pinned_channel_input() -> NixChannelInput {
+        NixChannelInput {
+            name: "nixpkgs".into(),
+            url: CHANNEL_URL.into(),
+            pin: Some(NixChannelPin {
+                locked_url: CHANNEL_URL.into(),
+                nar_hash: nar_hash('A'),
+                last_modified: 1_700_000_000,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_nix_with_project_channels_generates_flake_and_reports_pins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sha = committed_repo(
+            &repo_dir,
+            &[("sub/default.nix", "{}"), ("sub/flake.lock", "{}")],
+        );
+        let job = FlakeJob {
+            flake_dir: Some("sub".into()),
+            nix_channels: Some(vec![pinned_channel_input()]),
+            ..repository_job(&repo_dir, sha.clone())
+        };
+
+        let outcome = fetch(&job, &FakeWorkerStore::new()).await.unwrap();
+
+        let pinned = vec![NixChannelInputPinned {
+            name: "nixpkgs".into(),
+            url: CHANNEL_URL.into(),
+            pin: pinned_channel_input().pin.unwrap(),
+        }];
+        assert!(outcome.generated_flake_files);
+        assert_eq!(outcome.resolved_channel_pins, pinned);
+        let generated = [
+            AddedFile {
+                path: "sub/flake.nix".into(),
+                contents: gradient_sources::legacy_flake::generate_flake_nix(&pinned, true, false)
+                    .into_bytes(),
+            },
+            AddedFile {
+                path: "sub/flake.lock".into(),
+                contents: gradient_sources::legacy_flake::generate_flake_lock(&pinned).into_bytes(),
+            },
+        ];
+        let nar = super::super::source::nar_of_commit(repo_dir.to_str().unwrap(), &sha, &generated)
+            .unwrap();
+        assert_eq!(
+            outcome.source_path,
+            gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)
+        );
+    }
+
+    #[tokio::test]
+    async fn fetches_repo_with_flake_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sha = committed_repo(&repo_dir, &[("flake.nix", "{}"), ("default.nix", "{}")]);
+        let plain = repository_job(&repo_dir, sha);
+        let with_channels = FlakeJob {
+            nix_channels: Some(vec![pinned_channel_input()]),
+            ..plain.clone()
+        };
+
+        let outcome = fetch(&with_channels, &FakeWorkerStore::new())
+            .await
+            .unwrap();
+
+        assert!(!outcome.generated_flake_files);
+        assert!(outcome.resolved_channel_pins.is_empty());
+        let unchanged = fetch(&plain, &FakeWorkerStore::new()).await.unwrap();
+        assert_eq!(outcome.source_path, unchanged.source_path);
+    }
+
+    #[tokio::test]
+    async fn fetch_default_nix_without_channels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let sha = committed_repo(&repo_dir, &[("default.nix", "{}")]);
+        let job = repository_job(&repo_dir, sha.clone());
+
+        let outcome = fetch(&job, &FakeWorkerStore::new()).await.unwrap();
+
+        assert!(!outcome.generated_flake_files);
+        assert!(outcome.resolved_channel_pins.is_empty());
+        let nar =
+            super::super::source::nar_of_commit(repo_dir.to_str().unwrap(), &sha, &[]).unwrap();
+        assert_eq!(
+            outcome.source_path,
+            gradient_test_support::fakes::worker_store::fake_nar_path("source", &nar)
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_nix_source_gets_flake_files() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("shell.nix"), "{}").unwrap();
+        let with_channels = FlakeJob {
+            nix_channels: Some(vec![pinned_channel_input()]),
+            ..cached_job(source.path())
+        };
+
+        let outcome = fetch(&with_channels, &FakeWorkerStore::new())
+            .await
+            .unwrap();
+        let present = FakeWorkerStore::new().with_present_path(source.path().display().to_string());
+        let unchanged = fetch(&cached_job(source.path()), &present).await.unwrap();
+
+        assert!(outcome.generated_flake_files);
+        assert_eq!(outcome.resolved_channel_pins.len(), 1);
+        assert!(outcome.source_path.starts_with("/nix/store/"));
+        assert_ne!(outcome.source_path, source.path().display().to_string());
+        assert!(!unchanged.generated_flake_files);
+        assert_eq!(unchanged.source_path, source.path().display().to_string());
     }
 }

@@ -15,6 +15,7 @@ pub struct InputRequest {
     pub needs_secrets: bool,
     pub https_git_host: Option<String>,
     pub content_hash_store_path: Option<String>,
+    pub needs_pure_eval_off: bool,
 }
 
 impl InputRequest {
@@ -47,6 +48,7 @@ impl InputRequest {
                 .url_to_fetch()
                 .is_some_and(check_repository_url_is_ssh),
             https_git_host,
+            needs_pure_eval_off: request.is_tarball_fetch_tree_without_nar_hash(),
             content_hash_store_path,
             canonical_input_request_json,
         })

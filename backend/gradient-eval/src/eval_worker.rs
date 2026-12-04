@@ -16,7 +16,7 @@ use crate::ipc::{
     EVAL_IPC_VERSION, EvalRequest, EvalResponse, FlakeEvalTarget, ResolvedItem, decode_request,
     read_frame,
 };
-use crate::nix_eval::{FetchHook, NixEvaluator, RealiseHook, StatsReader};
+use crate::nix_eval::{EvalMode, FetchHook, NixEvaluator, RealiseHook, StatsReader};
 use crate::stats::{AttrCost, StatsDelta};
 
 pub(crate) struct ParentPipe<R, W> {
@@ -96,9 +96,13 @@ pub fn run_eval_worker(
     let mut stdout = std::io::stdout();
     stdout.write_all(&[EVAL_IPC_VERSION])?;
     stdout.flush()?;
-    let mut fetch_through_parent = [0u8; 1];
-    std::io::stdin().read_exact(&mut fetch_through_parent)?;
-    let fetch_through_parent = fetch_through_parent[0] == 1;
+    let mut setup = [0u8; 2];
+    std::io::stdin().read_exact(&mut setup)?;
+    let fetch_through_parent = setup[0] == 1;
+    let eval_mode = match setup[1] {
+        1 => EvalMode::FetchUnlockedTarball,
+        _ => EvalMode::PureEvalOn,
+    };
 
     let pipe = Arc::new(ParentPipe::new(
         std::io::stdin(),
@@ -106,6 +110,7 @@ pub fn run_eval_worker(
     ));
     let fetch_hook = fetch_through_parent.then(|| fetch_through(Arc::clone(&pipe)));
     let evaluator = match NixEvaluator::new(
+        eval_mode,
         Some(realise_through(Arc::clone(&pipe))),
         fetch_hook,
         nix_computed_flake_lock_check,

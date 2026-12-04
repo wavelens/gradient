@@ -255,6 +255,15 @@ impl AllowedFetchRequest {
         Some(StoreDir::default().display(&path).to_string())
     }
 
+    pub fn is_tarball_fetch_tree_without_nar_hash(&self) -> bool {
+        matches!(
+            &self.arguments,
+            FetchRequestArguments::Tree(attributes)
+                if attributes.0.get("type").and_then(Value::as_str) == Some("tarball")
+                    && !attributes.0.contains_key("narHash")
+        )
+    }
+
     pub fn url_to_fetch(&self) -> Option<&str> {
         match &self.arguments {
             FetchRequestArguments::Tree(attributes) => attributes.url_to_fetch(),

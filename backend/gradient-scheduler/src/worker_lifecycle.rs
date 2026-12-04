@@ -34,6 +34,12 @@ use gradient_entity::ids::DispatchedJobId;
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionFacts {
+    pub reclaims_jobs: bool,
+    pub protocol_version: u16,
+}
+
 pub(crate) async fn record_worker_sample(
     db: &impl sea_orm::ConnectionTrait,
     info: &gradient_pool::WorkerInfo,
@@ -107,7 +113,7 @@ impl Scheduler {
         capabilities: GradientCapabilities,
         project_access: ProjectAccess,
         session: Arc<dyn SessionPort>,
-        reclaims_jobs: bool,
+        connection: ConnectionFacts,
     ) -> Result<Registered> {
         let caps_json = serde_json::to_value(&capabilities).unwrap_or(serde_json::Value::Null);
         let projects = match &project_access {
@@ -121,7 +127,8 @@ impl Scheduler {
             project_access,
             session,
             active: Vec::new(),
-            reclaims_jobs,
+            reclaims_jobs: connection.reclaims_jobs,
+            protocol_version: connection.protocol_version,
             held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
             is_new_worker_connection: true,
         };
@@ -137,7 +144,7 @@ impl Scheduler {
             self.mark_worker_draining(worker_id).await;
             port.signal(SessionSignal::Draining);
         }
-        if !reclaims_jobs {
+        if !connection.reclaims_jobs {
             self.close_unclaimed_assignments(worker_id).await;
         }
         self.requeue_held(std::mem::take(&mut registered.unreclaimed))
@@ -178,7 +185,7 @@ impl Scheduler {
         project_access: ProjectAccess,
         session: Arc<dyn SessionPort>,
         active: Vec<crate::jobs::Reattached>,
-        reclaims_jobs: bool,
+        connection: ConnectionFacts,
     ) -> Result<Registered> {
         let reports = self.workers.reports(worker_id);
         let authorization =
@@ -195,7 +202,8 @@ impl Scheduler {
             project_access: authorization.project_access,
             session,
             active,
-            reclaims_jobs,
+            reclaims_jobs: connection.reclaims_jobs,
+            protocol_version: connection.protocol_version,
             held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
             is_new_worker_connection: false,
         };

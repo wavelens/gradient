@@ -88,6 +88,7 @@ pub(crate) async fn queue_evaluation<C: ConnectionTrait>(
         None,
         None,
         WalkMode::default(),
+        true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await

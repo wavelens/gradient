@@ -355,6 +355,7 @@ pub(super) mod tests {
                 trace_dir: None,
                 metrics: true,
                 fetch_through_parent: false,
+                eval_mode: crate::nix_eval::EvalMode::PureEvalOn,
             },
             Arc::default(),
         )

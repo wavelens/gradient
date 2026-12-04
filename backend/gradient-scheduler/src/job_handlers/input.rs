@@ -108,6 +108,7 @@ impl Scheduler {
             project: job.project_id,
             project_git_credentials,
             content_hash_store_path: parsed.content_hash_store_path,
+            needs_pure_eval_off: parsed.needs_pure_eval_off,
             waiter,
         });
         self.dispatch_input_fetches().await;
@@ -492,6 +493,8 @@ fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
     !worker.draining
         && !fetch.excluded.contains(&worker.id)
         && worker.project_access.contains(&fetch.project)
+        && (!fetch.needs_pure_eval_off
+            || worker.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE)
         && WorkerCaps {
             capabilities: worker.capabilities.clone(),
             ..WorkerCaps::default()

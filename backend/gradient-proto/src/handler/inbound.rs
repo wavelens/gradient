@@ -2870,14 +2870,27 @@ mod running_jobs_tests {
                 job_project.clone(),
                 Arc::clone(&port),
                 vec![Reattached::single(key.clone(), a1, job)],
-                true,
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
             )
             .await
             .expect("the worker registers");
         session.scheduler.unregister_worker("w1").await;
         session
             .scheduler
-            .reattach_worker("w1", builds, job_project, port, vec![], true)
+            .reattach_worker(
+                "w1",
+                builds,
+                job_project,
+                port,
+                vec![],
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
+            )
             .await
             .expect("the reconnecting worker registers");
         let written = Arc::new(gradient_util::sync::Mutex::new(Vec::new()));
@@ -2998,7 +3011,10 @@ mod exec_report_tests {
                 ProjectAccess::OnlyListedProjects(HashSet::from([pending.project_id()])),
                 Arc::new(port),
                 vec![Reattached::single(key.clone(), a1, pending.clone())],
-                true,
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
             )
             .await
             .expect("the worker registers");
@@ -3093,7 +3109,10 @@ mod eval_shard_request_tests {
                     DispatchedJobId::now_v7(),
                     pending,
                 )],
-                true,
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
             )
             .await
             .expect("the worker registers");

@@ -369,7 +369,11 @@ impl JobExecutor {
 
         let fetched = self.fetch_flake(&job, updater, credentials, &abort).await?;
         updater
-            .report_fetch_result(Some(fetched.source_path.clone()))
+            .report_fetch_result(
+                Some(fetched.source_path.clone()),
+                fetched.generated_flake_files,
+                fetched.resolved_channel_pins.clone(),
+            )
             .await?;
         let push = push_inputs(
             updater.concurrent(),
@@ -414,7 +418,11 @@ impl JobExecutor {
 
         let fetched = self.fetch_flake(job, updater, credentials, abort).await?;
         updater
-            .report_fetch_result(Some(fetched.source_path.clone()))
+            .report_fetch_result(
+                Some(fetched.source_path.clone()),
+                fetched.generated_flake_files,
+                fetched.resolved_channel_pins.clone(),
+            )
             .await?;
         {
             let _g = updater.phase(JobPhase::EvalFlake);

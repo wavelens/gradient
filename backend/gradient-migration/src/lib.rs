@@ -23,6 +23,7 @@ mod m20270121_000000_move_open_pr_git_host_connection_to_task;
 mod m20270122_000000_add_evaluation_base_repository_and_commit_hash;
 mod m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo;
 mod m20270124_000000_add_project_nix_channels;
+mod m20270125_000000_add_evaluation_flake_commit_and_channel_pin;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -115,6 +116,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270122_000000_add_evaluation_base_repository_and_commit_hash::Migration),
             Box::new(m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo::Migration),
             Box::new(m20270124_000000_add_project_nix_channels::Migration),
+            Box::new(m20270125_000000_add_evaluation_flake_commit_and_channel_pin::Migration),
         ]
     }
 }

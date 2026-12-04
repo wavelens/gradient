@@ -153,7 +153,7 @@ impl EvalDependencies for EvalDependencySource<'_> {
     }
 }
 
-struct NoProgress;
+pub(super) struct NoProgress;
 
 impl InputProgressSink for NoProgress {
     fn transfer(&self, _bytes_done: u64, _bytes_total: Option<u64>) {}

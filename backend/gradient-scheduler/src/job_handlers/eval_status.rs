@@ -24,7 +24,7 @@ use gradient_graph::read_derivation_from_trusted_nar::{
 use gradient_graph::writer::derivation_save_failure_user_message;
 use gradient_graph::{EvaluationBatchDerivation, RecordBatch};
 use gradient_types::*;
-use gradient_wire::types::DiscoveredDerivation;
+use gradient_wire::types::{DiscoveredDerivation, NixChannelInput, NixChannelInputPinned};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
@@ -67,14 +67,20 @@ impl Scheduler {
         }
     }
 
-    pub async fn persist_fetch_result(&self, job_id: &str, flake_source: Option<String>) {
-        use sea_orm::ActiveModelTrait;
-        use sea_orm::Set;
+    pub async fn persist_fetch_result(
+        &self,
+        job_id: &str,
+        flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<NixChannelInputPinned>,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
 
         let Some(PendingJob::Eval(PendingEvalJob {
             evaluation_id,
             task_id,
             continuation: None,
+            job,
             ..
         })) = self.active_job(job_id).await
         else {
@@ -90,10 +96,34 @@ impl Scheduler {
         let am = gradient_entity::evaluation::ActiveModel {
             id: Set(evaluation_id),
             flake_source: Set(Some(path)),
+            flake_generated: Set(flake_generated),
             ..Default::default()
         };
         if let Err(e) = am.update(&self.db.worker_db).await {
             warn!(error = %e, %evaluation_id, "failed to persist flake_source");
+        }
+
+        let pins: Vec<AEvaluationChannelPin> = nix_channel_pins
+            .into_iter()
+            .filter(|pinned| {
+                flake_generated
+                    && worker_pin_matches_job_channel(job.nix_channels.as_deref(), pinned)
+            })
+            .map(|pinned| AEvaluationChannelPin {
+                evaluation: Set(evaluation_id),
+                name: Set(pinned.name),
+                url: Set(pinned.url),
+                locked_url: Set(pinned.pin.locked_url),
+                nar_hash: Set(pinned.pin.nar_hash),
+                last_modified: Set(pinned.pin.last_modified),
+            })
+            .collect();
+        if let Err(e) = EEvaluationChannelPin::insert_many(pins)
+            .on_conflict_do_nothing()
+            .exec(&self.db.worker_db)
+            .await
+        {
+            warn!(error = %e, %evaluation_id, "failed to persist nix channel pins");
         }
     }
 
@@ -525,5 +555,59 @@ impl DrvSource for ReportedInputDerivationFileAndHashModuloSource<'_> {
         anyhow::anyhow!(
             "{input} is an input derivation of {dependent}. The evaluation worker has not reported the `.drv` file for {input}. The database does not hold a verified hash modulo for {input}. Two causes are possible.\n\nEvaluation workers older than the server report dependent derivations first. Upgrade the evaluation worker together with the server.\n\nThe cleanup of old unreferenced derivation rows deleted the row for {input} during this evaluation. Run the evaluation again."
         )
+    }
+}
+
+fn worker_pin_matches_job_channel(
+    channels: Option<&[NixChannelInput]>,
+    pinned: &NixChannelInputPinned,
+) -> bool {
+    channels.into_iter().flatten().any(|channel| {
+        channel.name == pinned.name
+            && channel.url == pinned.url
+            && channel.pin.as_ref().is_none_or(|pin| *pin == pinned.pin)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gradient_wire::types::NixChannelPin;
+
+    #[test]
+    fn worker_pin_requires_matching_job_channel() {
+        let pin = |nar_hash: &str| NixChannelPin {
+            locked_url: "https://example.com/nixexprs.tar.xz".into(),
+            nar_hash: nar_hash.into(),
+            last_modified: 1,
+        };
+        let pinned = NixChannelInputPinned {
+            name: "nixpkgs".into(),
+            url: "https://example.com/nixexprs.tar.xz".into(),
+            pin: pin("sha256-a"),
+        };
+        let channel = |name: &str, pin: Option<NixChannelPin>| NixChannelInput {
+            name: name.into(),
+            url: pinned.url.clone(),
+            pin,
+        };
+
+        assert!(worker_pin_matches_job_channel(
+            Some(&[channel("nixpkgs", None)]),
+            &pinned
+        ));
+        assert!(worker_pin_matches_job_channel(
+            Some(&[channel("nixpkgs", Some(pin("sha256-a")))]),
+            &pinned
+        ));
+        assert!(!worker_pin_matches_job_channel(
+            Some(&[channel("nixpkgs", Some(pin("sha256-b")))]),
+            &pinned
+        ));
+        assert!(!worker_pin_matches_job_channel(
+            Some(&[channel("home-manager", None)]),
+            &pinned
+        ));
+        assert!(!worker_pin_matches_job_channel(None, &pinned));
     }
 }

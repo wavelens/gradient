@@ -53,6 +53,61 @@ async fn trigger_records_the_requested_walk_mode() {
         None,
         None,
         WalkMode::Full,
+        true,
+        &EvaluationCodeTrust::CodeWithProjectCredentials,
+    )
+    .await
+    .unwrap();
+
+    let log = raw_statements(db.into_transaction_log());
+    assert_eq!(
+        find_evaluation_insert_value_for_column(&log, "walk_mode"),
+        sea_orm::Value::Int(Some(i32::from(WalkMode::Full)))
+    );
+    assert_eq!(
+        find_evaluation_insert_value_for_column(&log, "commit_was_branch_head"),
+        sea_orm::Value::Bool(Some(true))
+    );
+}
+
+#[tokio::test]
+async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() {
+    let task = make_task();
+    let db = with_eval_worker(with_writable_cache(
+        mock_db().append_query_results([Vec::<evaluation::Model>::new()]),
+    ))
+    .append_query_results([vec![gradient_entity::commit::Model {
+        id: CommitId::now_v7(),
+        hash: vec![0u8; 20],
+        ..Default::default()
+    }]])
+    .append_query_results([vec![make_eval(
+        EvaluationId::now_v7(),
+        EvaluationStatus::Queued,
+    )]])
+    .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
+    .append_query_results([vec![task.clone()]])
+    .append_exec_results([MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }])
+    .into_connection();
+
+    trigger_evaluation(
+        &db,
+        &task,
+        vec![0u8; 20],
+        None,
+        None,
+        None,
+        false,
+        String::new(),
+        None,
+        None,
+        None,
+        None,
+        WalkMode::Pruned,
+        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await
@@ -61,9 +116,9 @@ async fn trigger_records_the_requested_walk_mode() {
     assert_eq!(
         find_evaluation_insert_value_for_column(
             &raw_statements(db.into_transaction_log()),
-            "walk_mode"
+            "commit_was_branch_head"
         ),
-        sea_orm::Value::Int(Some(i32::from(WalkMode::Full)))
+        sea_orm::Value::Bool(Some(false))
     );
 }
 
@@ -129,6 +184,7 @@ async fn trigger_drops_dangling_last_evaluation_pointer() {
         None,
         None,
         WalkMode::Pruned,
+        true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;
@@ -158,6 +214,7 @@ async fn trigger_already_in_progress() {
         None,
         None,
         WalkMode::Pruned,
+        true,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;

@@ -1219,6 +1219,7 @@ pub(crate) mod tests {
             max_concurrent_builds: 1,
             assigned_job_count: 0,
             assigned_build_count: 0,
+            protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
             draining: false,
             project_access: authorized_peers.map_or(
                 ProjectAccess::AllProjects,

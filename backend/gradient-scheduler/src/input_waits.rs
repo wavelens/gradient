@@ -32,6 +32,7 @@ pub struct UnassignedFetch {
     pub project: ProjectId,
     pub request: String,
     pub needs_secrets: bool,
+    pub needs_pure_eval_off: bool,
     pub excluded: HashSet<String>,
 }
 
@@ -48,6 +49,7 @@ struct InputWait {
     project: ProjectId,
     project_git_credentials: InputFetchProjectGitCredentials,
     content_hash_store_path: Option<String>,
+    needs_pure_eval_off: bool,
     waiters: Vec<InputWaiter>,
     fetch: Option<AssignedFetch>,
     excluded: HashSet<String>,
@@ -62,6 +64,7 @@ pub struct NewInputWait {
     pub project: ProjectId,
     pub project_git_credentials: InputFetchProjectGitCredentials,
     pub content_hash_store_path: Option<String>,
+    pub needs_pure_eval_off: bool,
     pub waiter: InputWaiter,
 }
 
@@ -83,6 +86,7 @@ impl InputWaits {
                 project: new.project,
                 project_git_credentials: new.project_git_credentials,
                 content_hash_store_path: new.content_hash_store_path,
+                needs_pure_eval_off: new.needs_pure_eval_off,
                 waiters: Vec::new(),
                 fetch: None,
                 excluded: HashSet::new(),
@@ -105,6 +109,7 @@ impl InputWaits {
                 request: wait.request.clone(),
                 needs_secrets: wait.project_git_credentials
                     == InputFetchProjectGitCredentials::FetchWithProjectCredentials,
+                needs_pure_eval_off: wait.needs_pure_eval_off,
                 excluded: wait.excluded.clone(),
             })
             .collect();

@@ -154,7 +154,10 @@ impl SchedulerCase {
                 profile.caps.clone(),
                 project_access.clone(),
                 port,
-                reclaims_jobs,
+                crate::ConnectionFacts {
+                    reclaims_jobs,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
             )
             .await
             .expect("the worker registers");
@@ -559,7 +562,7 @@ impl SchedulerCase {
             return;
         }
         self.scheduler
-            .persist_fetch_result(key, Some(path.to_owned()))
+            .persist_fetch_result(key, Some(path.to_owned()), false, Vec::new())
             .await;
     }
 
@@ -773,7 +776,17 @@ impl SchedulerCase {
         };
         let registered = self
             .scheduler
-            .reattach_worker(worker, caps, project_access, port, active, false)
+            .reattach_worker(
+                worker,
+                caps,
+                project_access,
+                port,
+                active,
+                crate::ConnectionFacts {
+                    reclaims_jobs: false,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
+            )
             .await
             .expect("the worker reattaches");
         if let Some(session) = lock(&self.sessions).get_mut(worker) {

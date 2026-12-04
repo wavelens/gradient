@@ -57,6 +57,7 @@ pub struct WorkerCaps {
     pub endpoint: Option<String>,
     pub exec: Option<ExecInventory>,
     pub allowed_jobs: crate::AllowedJobs,
+    pub protocol_version: u16,
 }
 
 impl WorkerCaps {

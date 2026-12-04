@@ -2187,7 +2187,10 @@ async fn w40_second_connection_for_live_worker_id_is_refused_and_first_session_k
             w_all().caps,
             gradient_pool::ProjectAccess::AllProjects,
             std::sync::Arc::new(port),
-            true,
+            crate::ConnectionFacts {
+                reclaims_jobs: true,
+                protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+            },
         )
         .await;
     assert!(
