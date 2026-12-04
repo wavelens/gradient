@@ -84,6 +84,7 @@ impl EventOwner {
 pub trait EventKind: Serialize {
     const NAME: &'static str;
     const DURABLE: bool;
+    const SENT_TO_OTHER_INSTANCES: bool = true;
     const NAMES: &'static [&'static str] = &[Self::NAME];
 
     fn name(&self) -> Cow<'static, str> {
@@ -132,6 +133,13 @@ macro_rules! firehose {
             const DURABLE: bool = false;
         }
     };
+    ($ty:ident, $name:expr, sent_to_other_instances = false) => {
+        impl $crate::events::EventKind for $ty {
+            const NAME: &'static str = $name;
+            const DURABLE: bool = false;
+            const SENT_TO_OTHER_INSTANCES: bool = false;
+        }
+    };
 }
 pub(crate) use firehose;
 
@@ -149,6 +157,10 @@ macro_rules! events {
 
             pub fn durable(&self) -> bool {
                 match self { $(Event::$variant(_) => <$ty as EventKind>::DURABLE),* }
+            }
+
+            pub fn sent_to_other_instances(&self) -> bool {
+                match self { $(Event::$variant(_) => <$ty as EventKind>::SENT_TO_OTHER_INSTANCES),* }
             }
 
             pub fn owner(&self) -> EventOwner {
@@ -226,6 +238,7 @@ events! {
     Audit(audit::Audited),
     WebhookPing(webhook::Ping),
     VmStateChanged(vm::StateChanged),
+    AccessRecheckRequest(access_recheck::AccessRecheckRequest),
 }
 
 #[cfg(test)]
@@ -270,6 +283,79 @@ mod tests {
         assert_eq!(changed.content()["status_name"], "queued");
         assert_eq!(evaluation.content()["status_name"], "building");
         assert_eq!(exec_job.content()["status_name"], "running");
+    }
+
+    #[test]
+    fn only_proto_traffic_and_per_path_or_per_instance_events_stay_on_this_instance() {
+        let cache = CacheId::now_v7();
+        let local: Vec<Event> = vec![
+            proto::Message {
+                direction: proto::Direction::Client,
+                worker_id: "w".into(),
+                message: "NarPush".into(),
+                job_id: None,
+                len: None,
+            }
+            .into(),
+            cache::NarinfoServed {
+                cache,
+                hash: "h".into(),
+                hit: true,
+            }
+            .into(),
+            cache::NarFetched {
+                cache,
+                hash: "h".into(),
+                size: 1,
+            }
+            .into(),
+            cache::NarSigned {
+                cache,
+                hash: "h".into(),
+            }
+            .into(),
+            graph::NarCommitted {
+                cached_path: Default::default(),
+                created: true,
+            }
+            .into(),
+            worker::QueueDepth {
+                workers: 1,
+                pending: 0,
+                active: 0,
+            }
+            .into(),
+            access_recheck::AccessRecheckRequest {}.into(),
+        ];
+        let shared: Vec<Event> = vec![
+            build::Reported::default().into(),
+            cache::Changed {}.into(),
+            audit::Audited {
+                action: audit::Action::ApiKeyRevoke,
+                user: Some(crate::ids::UserId::now_v7()),
+                owner: EventOwner::project(ProjectId::now_v7()),
+                metadata: Some(serde_json::json!({ "name": "key" })),
+            }
+            .into(),
+            build::Progress {
+                derivation_build: Default::default(),
+                progress: build::BuildProgress {
+                    phase: build::BuildProgressPhase::Upload,
+                    bytes_done: 1,
+                    bytes_total: Some(2),
+                    paths_done: 0,
+                    paths_total: None,
+                },
+            }
+            .into(),
+        ];
+
+        assert!(local.iter().all(|event| !event.sent_to_other_instances()));
+        assert!(shared.iter().all(Event::sent_to_other_instances));
+        for event in shared {
+            let stored = serde_json::to_value(&event).unwrap();
+            assert_eq!(serde_json::from_value::<Event>(stored).unwrap(), event);
+        }
     }
 
     #[test]

@@ -18,7 +18,11 @@ pub struct NarFetched {
     pub hash: String,
     pub size: u64,
 }
-firehose!(NarFetched, names::CACHE_NAR_FETCHED);
+firehose!(
+    NarFetched,
+    names::CACHE_NAR_FETCHED,
+    sent_to_other_instances = false
+);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NarinfoServed {
@@ -26,7 +30,11 @@ pub struct NarinfoServed {
     pub hash: String,
     pub hit: bool,
 }
-firehose!(NarinfoServed, "cache.narinfo.served");
+firehose!(
+    NarinfoServed,
+    "cache.narinfo.served",
+    sent_to_other_instances = false
+);
 
 /// Only a freshly uploaded NAR is announcing its signing. Backfill signing is announcing nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,4 +42,8 @@ pub struct NarSigned {
     pub cache: CacheId,
     pub hash: String,
 }
-firehose!(NarSigned, names::CACHE_NAR_SIGNED);
+firehose!(
+    NarSigned,
+    names::CACHE_NAR_SIGNED,
+    sent_to_other_instances = false
+);

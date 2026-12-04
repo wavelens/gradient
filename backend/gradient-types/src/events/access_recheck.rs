@@ -5,9 +5,10 @@
  */
 
 use super::audit::Action;
-use super::{Event, EventRx};
+use super::{Event, EventKind, EventRx};
 use crate::constants::OPEN_CONNECTION_ACCESS_RECHECK_INTERVAL;
 use crate::ids::UserId;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::{Instant, interval_at};
 
@@ -45,10 +46,21 @@ const AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS: &[Action] = &[
     Action::TeamGrantRemove,
 ];
 
-/// Access checks happen every 60 seconds and right after an audit event that can change the access
-/// of the caller. No-access results end the wait at the first result. Events for shared resources
-/// such as projects and caches recheck every caller. Events for a user account recheck only callers
-/// signed in as that user. Those events never recheck a caller without an account (None).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessRecheckRequest {}
+
+impl EventKind for AccessRecheckRequest {
+    const NAME: &'static str = "access.recheck_requested";
+    const DURABLE: bool = false;
+    const SENT_TO_OTHER_INSTANCES: bool = false;
+}
+
+/// Access checks run every 60 seconds. They also run right after audit events that can change
+/// caller access. The first no-access result can stop the wait. Events about shared resources such
+/// as projects and caches trigger a recheck of all callers. Events about a user account trigger a
+/// recheck of only the callers signed in as that user. These events never recheck a caller with no
+/// account (`None`). Servers send a recheck request after a possible miss of events from other
+/// server instances. All callers get a recheck from that request.
 pub async fn wait_until_access_check_fails<AccessCheck>(
     mut audit_events: EventRx,
     caller: Option<UserId>,
@@ -82,8 +94,10 @@ pub async fn wait_until_access_check_fails<AccessCheck>(
 }
 
 fn audit_event_can_change_stream_access(event: &Event, caller: Option<UserId>) -> bool {
-    let Event::Audit(audited) = event else {
-        return false;
+    let audited = match event {
+        Event::Audit(audited) => audited,
+        Event::AccessRecheckRequest(_) => return true,
+        _ => return false,
     };
     if AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS.contains(&audited.action) {
         return true;
@@ -148,6 +162,16 @@ mod tests {
             action: Action::ProjectUpdate,
             ..api_key_revoked_by(UserId::now_v7())
         });
+        assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_recheck_request_rechecks_a_caller_without_user_account() {
+        let bus = EventBus::default();
+        let wait = wait_until_access_check_fails(bus.subscribe(), None, || async { false });
+        tokio::pin!(wait);
+
+        bus.publish(AccessRecheckRequest {});
         assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
     }
 }

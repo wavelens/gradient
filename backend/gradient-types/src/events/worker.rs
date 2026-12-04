@@ -40,4 +40,8 @@ pub struct QueueDepth {
     pub pending: usize,
     pub active: usize,
 }
-firehose!(QueueDepth, names::WORKER_QUEUE_DEPTH);
+firehose!(
+    QueueDepth,
+    names::WORKER_QUEUE_DEPTH,
+    sent_to_other_instances = false
+);

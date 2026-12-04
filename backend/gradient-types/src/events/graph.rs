@@ -23,7 +23,11 @@ pub struct NarCommitted {
     pub cached_path: CachedPathId,
     pub created: bool,
 }
-firehose!(NarCommitted, names::GRAPH_NAR_COMMITTED);
+firehose!(
+    NarCommitted,
+    names::GRAPH_NAR_COMMITTED,
+    sent_to_other_instances = false
+);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transitioned {

@@ -28,6 +28,7 @@ pub struct Message {
 impl EventKind for Message {
     const NAME: &'static str = "proto.*";
     const DURABLE: bool = false;
+    const SENT_TO_OTHER_INSTANCES: bool = false;
     const NAMES: &'static [&'static str] = &["proto.client.*", "proto.server.*"];
 
     fn name(&self) -> Cow<'static, str> {
