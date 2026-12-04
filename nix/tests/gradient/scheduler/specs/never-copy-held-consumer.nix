@@ -5,7 +5,7 @@
  */
 
 let
-  base = import ./upstream-never-copy.nix;
+  base = import ./never-copy-extra-entry-answer-reuse.nix;
 in
 base // {
   derivations = base.derivations // {
@@ -14,5 +14,5 @@ base // {
       outputs.out.references = [ "lib.out" ];
     };
   };
-  entryPoints = [ "app" "tool" ];
+  entryPoints = base.entryPoints ++ [ "tool" ];
 }
