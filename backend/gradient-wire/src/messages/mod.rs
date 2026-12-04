@@ -16,8 +16,9 @@ pub use crate::types::{
     EvalSubtreeCost, FinishedShard, FlakeInputOverride, FlakeInputSourceWire, FlakeJob,
     FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey, GitSshHostKeyObservation,
     GradientCapabilities, GuestChannelKind, HttpsGitCredential, InputFetch, InputFetchState,
-    InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan, JobUpdateKind, QueryMode, Realisation,
-    RequiredPath, RunningAssignment, VmStateKind, WorkerReportAssignment,
+    InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan, JobUpdateKind, NixChannelInput,
+    NixChannelInputPinned, NixChannelPin, QueryMode, Realisation, RequiredPath, RunningAssignment,
+    VmStateKind, WorkerReportAssignment,
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,

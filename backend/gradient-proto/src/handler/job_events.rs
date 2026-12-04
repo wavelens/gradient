@@ -411,7 +411,7 @@ impl SchedulerJobEvents {
                     .handle_eval_status_update(&job_id, EvaluationStatus::Fetching)
                     .await;
             }
-            JobUpdateKind::FetchResult { flake_source } => {
+            JobUpdateKind::FetchResult { flake_source, .. } => {
                 debug!(%peer_id, %job_id, ?flake_source, "FetchResult");
                 scheduler.persist_fetch_result(&job_id, flake_source).await;
             }

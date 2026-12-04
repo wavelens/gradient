@@ -23,6 +23,7 @@ use gradient_types::permissions::{
 };
 use gradient_types::triggers::TriggerConfig;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
+use gradient_util::nix_literal::nix_string;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use std::collections::HashMap;
 
@@ -807,23 +808,6 @@ fn nix_key(key: &str) -> String {
     }
 }
 
-fn nix_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '$' => out.push_str("\\$"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,14 +989,6 @@ mod tests {
         assert!(v["caches"]["main"]["signing_key_file"].is_null());
         assert!(v["workers"]["w1"]["token_file"].is_null());
         assert_eq!(v["users"]["alice"]["username"], "alice");
-    }
-
-    #[test]
-    fn nix_string_escapes_specials() {
-        assert_eq!(nix_string("a\"b"), "\"a\\\"b\"");
-        assert_eq!(nix_string("a\\b"), "\"a\\\\b\"");
-        assert_eq!(nix_string("a${b}"), "\"a\\${b}\"");
-        assert_eq!(nix_string("line\n"), "\"line\\n\"");
     }
 
     #[test]

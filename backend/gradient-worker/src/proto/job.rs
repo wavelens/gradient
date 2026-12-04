@@ -602,8 +602,12 @@ impl JobUpdater {
     }
 
     pub async fn report_fetch_result(&self, flake_source: Option<String>) -> Result<()> {
-        self.send_update(JobUpdateKind::FetchResult { flake_source })
-            .await
+        self.send_update(JobUpdateKind::FetchResult {
+            flake_source,
+            flake_generated: false,
+            nix_channel_pins: Vec::new(),
+        })
+        .await
     }
 
     pub async fn report_evaluating_flake(&self) -> Result<()> {
@@ -799,8 +803,12 @@ impl JobReporter for JobUpdater {
     }
 
     async fn report_fetch_result(&mut self, flake_source: Option<String>) -> Result<()> {
-        self.send_update(JobUpdateKind::FetchResult { flake_source })
-            .await
+        self.send_update(JobUpdateKind::FetchResult {
+            flake_source,
+            flake_generated: false,
+            nix_channel_pins: Vec::new(),
+        })
+        .await
     }
 
     async fn report_input_update(

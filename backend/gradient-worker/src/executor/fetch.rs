@@ -836,6 +836,7 @@ mod tests {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         }
     }
 
@@ -878,6 +879,7 @@ mod tests {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         };
         let credentials = crate::proto::credentials::JobCredentials::default();
         let mut reporter = RecordingJobReporter::new();

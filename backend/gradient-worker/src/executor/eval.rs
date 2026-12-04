@@ -1449,6 +1449,7 @@ mod tests {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         }
     }
 
