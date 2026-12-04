@@ -37,6 +37,7 @@ pub(super) async fn apply_state_to_database(
     tracing::info!("Applying state to database");
 
     let transaction = db.begin().await?;
+    gradient_db::state_file_lock::acquire_apply_lock(&transaction).await?;
     let app = StateApplicator {
         db: &transaction,
         crypt_secret_file,

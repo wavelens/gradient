@@ -75,6 +75,7 @@ pub mod server_instance;
 pub mod sessions;
 pub mod sql;
 pub mod ssh_keys;
+pub mod state_file_lock;
 pub mod status;
 pub mod store_path_content_variant_reader_choice;
 pub mod store_path_content_variant_trust;
