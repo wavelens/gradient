@@ -14,6 +14,7 @@ use gradient_util::supervision::{ChildCtx, ChildSpec, Pass};
 use tracing::info;
 
 use super::Scheduler;
+use crate::draining::DrainingFlagReload;
 use crate::job_handlers::ClusterDispatch;
 use crate::probe::UpstreamProbe;
 use crate::trigger_firing::TriggerDispatch;
@@ -177,6 +178,10 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ),
         ChildSpec::pass(UnreclaimedJobSweep {
             scheduler: Arc::clone(scheduler),
+        }),
+        ChildSpec::pass(DrainingFlagReload {
+            draining: scheduler.draining.clone(),
+            db: scheduler.db.clone(),
         }),
     ];
 

@@ -70,6 +70,7 @@ pub mod evaluation_metric;
 pub mod feature;
 pub mod flake_output_node;
 pub mod fleet_pass_run;
+pub mod fleet_settings;
 pub mod fork_pull_request_approval;
 pub mod git_host_connection;
 pub mod git_host_connection_repository_grant;

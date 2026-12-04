@@ -126,18 +126,13 @@ paths:
     post:
       tags:
       - admin
-      summary: Toggle instance draining
+      summary: Toggle fleet draining
       description: |-
-        Enables or disables draining for the instance. While draining, the
-        scheduler stops dispatching queued evaluations and builds, and every
-        in-flight evaluation waits (`Waiting`, reason `draining`) so the
-        server can be stopped safely. When draining ends, evaluations with a
-        finished walk go back to `Building` and the others to `Queued`.
+        Enable or disable draining for all server instances that share a database. Instances don't distribute queued evaluations, builds, or exec jobs while draining. All evaluations in progress wait (`Waiting`, reason `draining`). Server shutdown is safe during draining. Evaluations that completed the walk return to `Building` at the end of draining. Other evaluations return to `Queued`.
 
-        Draining is in-memory only, so it always clears on the next server
-        startup, and the waiting evaluations return automatically.
+        Server instances keep the draining state in the database. Server restarts don't clear the draining state. A superuser can turn draining off.
 
-        Requires `superuser`.
+        `superuser` is mandatory.
       operationId: setDraining
       requestBody:
         content:

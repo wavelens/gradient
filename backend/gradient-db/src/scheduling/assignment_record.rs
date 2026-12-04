@@ -14,6 +14,7 @@ use gradient_entity::dispatched_job::{
 };
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
+use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
     DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, WorkerConnectionId,
 };
@@ -203,6 +204,16 @@ pub(crate) fn claim_statement(
     let mut gated = Query::select()
         .exprs(values)
         .and_where(gate.holds())
+        .and_where(
+            Expr::exists(
+                Query::select()
+                    .expr(Expr::val(1))
+                    .from(EFleetSettings)
+                    .and_where(Expr::col(CFleetSettings::Draining))
+                    .to_owned(),
+            )
+            .not(),
+        )
         .to_owned();
     if let Some(connection) = connection {
         gated.and_where(Expr::exists(
@@ -719,6 +730,26 @@ mod tests {
         assert_eq!(lost_evals, [false; 3]);
         assert!(!lost_exec);
         assert_eq!(stored, 2);
+    }
+
+    #[tokio::test]
+    async fn claims_lose_while_the_fleet_drains() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let conn = db.connection();
+
+        crate::evaluations::draining::set_draining(&conn, true, None)
+            .await
+            .expect("the drain is stored");
+        let while_draining = claim_eval(&db, evaluation).await;
+        crate::evaluations::draining::set_draining(&conn, false, None)
+            .await
+            .expect("the drain ends");
+        let after_draining = claim_eval(&db, evaluation).await;
+        db.finish().await;
+
+        assert!(!while_draining);
+        assert!(after_draining);
     }
 
     #[tokio::test]

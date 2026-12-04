@@ -231,17 +231,10 @@ impl SchedulerCase {
     }
 
     pub async fn drain_server(&self, on: bool) {
+        gradient_db::evaluations::draining::set_draining(&self.scheduler.db.worker_db, on, None)
+            .await
+            .expect("the draining state is stored");
         self.scheduler.draining.set(on).await;
-        let db = &self.scheduler.db.worker_db;
-        if on {
-            gradient_db::evaluations::draining::wait_active_evals_for_draining(db)
-                .await
-                .expect("the active evaluations wait for the drain");
-        } else {
-            gradient_db::evaluations::draining::resume_drained_evals(db)
-                .await
-                .expect("the draining evaluations return");
-        }
     }
 
     pub async fn startup_recovery(&self) {
@@ -263,9 +256,11 @@ impl SchedulerCase {
         )
         .await;
         self.run_dead_instance_pass().await;
-        gradient_db::evaluations::draining::resume_drained_evals(db)
+        self.scheduler
+            .draining
+            .reload_from_postgres(db)
             .await
-            .expect("the draining evaluations return");
+            .expect("the draining state loads");
     }
 
     pub async fn plan_clusters(&self) {
