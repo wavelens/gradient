@@ -19,6 +19,8 @@ let
     cross-worker = ./specs/cross-worker.nix;
     already-present = ./specs/already-present.nix;
     upstream-cached = ./specs/upstream-cached.nix;
+    upstream-never-copy = ./specs/upstream-never-copy.nix;
+    never-copy-held-consumer = ./specs/never-copy-held-consumer.nix;
     download = ./specs/download.nix;
     twins = ./specs/twins.nix;
     hang = ./specs/hang.nix;

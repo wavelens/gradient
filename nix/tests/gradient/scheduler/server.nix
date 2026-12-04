@@ -11,7 +11,8 @@
 let
   specNames = lib.unique (map (s: s.name) specs);
   multiNodeSpecs = map (s: s.name) (lib.filter (s: s.multiNodeEvaluation or false) specs);
-  upstream = storeSpec.toUpstreamCache specs;
+  upstream = storeSpec.toUpstreamCache (lib.filter (s: !(s.neverCopyToCache or false)) specs);
+  neverCopyBinaryCache = storeSpec.toUpstreamCache (lib.filter (s: s.neverCopyToCache or false) specs);
   downloads = storeSpec.toDownloads specs;
 in
 {
@@ -118,12 +119,21 @@ in
           projects = [ "project" ];
           public = true;
           created_by = "admin";
-          upstream_caches = [{
-            type = "external";
-            display_name = "spec-upstream";
-            url = "http://server/upstream";
-            public_key = storeSpec.upstreamPublicKey;
-          }];
+          upstream_caches = [
+            {
+              type = "external";
+              display_name = "spec-upstream";
+              url = "http://server/upstream";
+              public_key = storeSpec.upstreamPublicKey;
+            }
+            {
+              type = "external";
+              display_name = "spec-never-copy-upstream";
+              url = "http://server/never-copy-upstream";
+              public_key = storeSpec.upstreamPublicKey;
+              never_copy_to_cache = true;
+            }
+          ];
         };
 
         workers = lib.mapAttrs (name: id: {
@@ -143,6 +153,13 @@ in
         "/upstream/" = {
           alias = "${upstream}/";
           extraConfig = "autoindex off;";
+        };
+        "/never-copy-upstream/" = {
+          alias = "/var/lib/never-copy-upstream/";
+          extraConfig = ''
+            autoindex off;
+            access_log /var/log/nginx/never-copy-upstream.log;
+          '';
         };
         "/downloads/".alias = "${downloads}/";
       };
@@ -164,5 +181,8 @@ in
     };
   };
 
-  systemd.tmpfiles.rules = [ "d /var/lib/git 0755 git git" ];
+  systemd.tmpfiles.rules = [
+    "d /var/lib/git 0755 git git"
+    "C /var/lib/never-copy-upstream - - - - ${neverCopyBinaryCache}"
+  ];
 }
