@@ -305,106 +305,104 @@ impl<'a> StateApplicator<'a> {
         cache_name: &str,
         upstream_caches: &[StateUpstream],
     ) -> Result<(), DynError> {
-        let never_copy_upstreams = ECacheUpstream::find()
+        let mut unmatched_upstream_rows = ECacheUpstream::find()
             .filter(CCacheUpstream::Cache.eq(cache_id))
-            .filter(CCacheUpstream::NeverCopyToCache.eq(true))
             .all(self.db)
             .await?;
-        for upstream in never_copy_upstreams {
-            gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(
+        let cache_lookup: HashMap<String, CacheId> = if upstream_caches.is_empty() {
+            HashMap::new()
+        } else {
+            ECache::find()
+                .all(self.db)
+                .await?
+                .into_iter()
+                .map(|c| (c.name, c.id))
+                .collect()
+        };
+
+        for (index, upstream) in upstream_caches.iter().enumerate() {
+            let (declared, credential) = self.build_upstream_row_with_credential(
+                cache_id,
+                cache_name,
+                index,
+                upstream,
+                &cache_lookup,
+            )?;
+            let encrypt =
+                |credential: Option<(cache_upstream::UpstreamCredentialScheme, String)>| {
+                    credential
+                        .map(|(scheme, plain)| {
+                            let what = format!(
+                                "upstream cache {index} of cache '{cache_name}' credentials"
+                            );
+                            Ok::<_, DynError>((scheme, self.encrypt_to_b64(&plain, &what)?))
+                        })
+                        .transpose()
+                        .map(Option::unzip)
+                };
+            let matched = unmatched_upstream_rows.iter().position(|row| {
+                row.kind == declared.kind
+                    && row.url == declared.url
+                    && row.upstream_cache == declared.upstream_cache
+            });
+            let Some(stored) = matched.map(|i| unmatched_upstream_rows.swap_remove(i)) else {
+                let (credential_scheme, encrypted_credential) = encrypt(credential)?;
+                MCacheUpstream {
+                    id: CacheUpstreamId::now_v7(),
+                    credential_scheme,
+                    encrypted_credential,
+                    ..declared
+                }
+                .into_active_model()
+                .insert(self.db)
+                .await?;
+                continue;
+            };
+
+            let credential_changed = !upstream_credential_matches_state(
+                self.crypt_secret_file,
+                &stored,
+                credential.as_ref(),
+            );
+            let (credential_scheme, encrypted_credential) = if credential_changed {
+                encrypt(credential)?
+            } else {
+                (
+                    stored.credential_scheme,
+                    stored.encrypted_credential.clone(),
+                )
+            };
+            let updated = MCacheUpstream {
+                id: stored.id,
+                remote_cache_name: stored.remote_cache_name.clone(),
+                never_copy_to_cache: stored.never_copy_to_cache,
+                credential_scheme,
+                encrypted_credential,
+                ..declared
+            };
+            if updated == stored {
+                continue;
+            }
+            gradient_db::caches::upstream::invalidate_upstream_narinfo(
                 self.db,
-                upstream.id,
+                &stored,
+                Some(&updated),
+                credential_changed,
+            )
+            .await?;
+            gradient_db::rows::update::<ECacheUpstream, _>(
+                self.db,
+                updated.into_active_model().reset_all(),
             )
             .await?;
         }
-        ECacheUpstream::delete_many()
-            .filter(CCacheUpstream::Cache.eq(cache_id))
-            .exec(self.db)
+
+        for stale in unmatched_upstream_rows {
+            gradient_db::caches::upstream::invalidate_upstream_narinfo(
+                self.db, &stale, None, false,
+            )
             .await?;
-
-        if upstream_caches.is_empty() {
-            return Ok(());
-        }
-
-        let cache_lookup: HashMap<String, CacheId> = ECache::find()
-            .all(self.db)
-            .await?
-            .into_iter()
-            .map(|c| (c.name, c.id))
-            .collect();
-
-        for (index, upstream) in upstream_caches.iter().enumerate() {
-            let record = match upstream {
-                StateUpstream::Internal {
-                    cache_name: upstream_cache_name,
-                    display_name,
-                    mode,
-                    active,
-                } => {
-                    let upstream_id = *cache_lookup.get(upstream_cache_name).ok_or_else(|| {
-                        format!(
-                            "Cache '{}' not found for upstream of cache '{}'",
-                            upstream_cache_name, cache_name
-                        )
-                    })?;
-                    let name = display_name
-                        .clone()
-                        .unwrap_or_else(|| upstream_cache_name.clone());
-                    MCacheUpstream {
-                        id: CacheUpstreamId::now_v7(),
-                        cache: cache_id,
-                        display_name: name,
-                        mode: mode.clone(),
-                        kind: cache_upstream::CacheUpstreamKind::Internal,
-                        upstream_cache: Some(upstream_id),
-                        active: *active,
-                        ..Default::default()
-                    }
-                    .into_active_model()
-                }
-                StateUpstream::External {
-                    display_name,
-                    url,
-                    public_key,
-                    http1_only,
-                    active,
-                    basic_auth_user,
-                    basic_auth_password_file,
-                    bearer_token_file,
-                } => {
-                    let url = url.parse::<ValidatedHttpBaseUrl>().map_err(|error| {
-                        format!(
-                            "Invalid URL for upstream cache '{display_name}' in cache '{cache_name}': {error}"
-                        )
-                    })?;
-                    let credential = self.read_upstream_cache_credential(
-                        cache_name,
-                        index,
-                        &url,
-                        basic_auth_user.as_deref(),
-                        basic_auth_password_file.is_some(),
-                        bearer_token_file.is_some(),
-                    )?;
-                    let (credential_scheme, encrypted_credential) = credential.unzip();
-                    MCacheUpstream {
-                        id: CacheUpstreamId::now_v7(),
-                        cache: cache_id,
-                        display_name: display_name.clone(),
-                        mode: CacheSubscriptionMode::ReadOnly,
-                        kind: cache_upstream::CacheUpstreamKind::Http,
-                        url: Some(url.to_string()),
-                        public_key: Some(public_key.clone()),
-                        encrypted_credential,
-                        credential_scheme,
-                        http1_only: *http1_only,
-                        active: *active,
-                        ..Default::default()
-                    }
-                    .into_active_model()
-                }
-            };
-
-            record.insert(self.db).await?;
+            gradient_db::rows::delete::<ECacheUpstream, _>(self.db, stale).await?;
         }
 
         tracing::debug!(
@@ -413,6 +411,86 @@ impl<'a> StateApplicator<'a> {
             "Applied upstream caches to cache"
         );
         Ok(())
+    }
+
+    fn build_upstream_row_with_credential(
+        &self,
+        cache_id: CacheId,
+        cache_name: &str,
+        index: usize,
+        upstream: &StateUpstream,
+        cache_lookup: &HashMap<String, CacheId>,
+    ) -> Result<
+        (
+            MCacheUpstream,
+            Option<(cache_upstream::UpstreamCredentialScheme, String)>,
+        ),
+        DynError,
+    > {
+        match upstream {
+            StateUpstream::Internal {
+                cache_name: upstream_cache_name,
+                display_name,
+                mode,
+                active,
+            } => {
+                let upstream_id = *cache_lookup.get(upstream_cache_name).ok_or_else(|| {
+                    format!(
+                        "Cache '{}' not found for upstream of cache '{}'",
+                        upstream_cache_name, cache_name
+                    )
+                })?;
+                let name = display_name
+                    .clone()
+                    .unwrap_or_else(|| upstream_cache_name.clone());
+                let row = MCacheUpstream {
+                    cache: cache_id,
+                    display_name: name,
+                    mode: mode.clone(),
+                    kind: cache_upstream::CacheUpstreamKind::Internal,
+                    upstream_cache: Some(upstream_id),
+                    active: *active,
+                    ..Default::default()
+                };
+                Ok((row, None))
+            }
+            StateUpstream::External {
+                display_name,
+                url,
+                public_key,
+                http1_only,
+                active,
+                basic_auth_user,
+                basic_auth_password_file,
+                bearer_token_file,
+            } => {
+                let url = url.parse::<ValidatedHttpBaseUrl>().map_err(|error| {
+                    format!(
+                        "Invalid URL for upstream cache '{display_name}' in cache '{cache_name}': {error}"
+                    )
+                })?;
+                let credential = self.read_upstream_cache_credential(
+                    cache_name,
+                    index,
+                    &url,
+                    basic_auth_user.as_deref(),
+                    basic_auth_password_file.is_some(),
+                    bearer_token_file.is_some(),
+                )?;
+                let row = MCacheUpstream {
+                    cache: cache_id,
+                    display_name: display_name.clone(),
+                    mode: CacheSubscriptionMode::ReadOnly,
+                    kind: cache_upstream::CacheUpstreamKind::Http,
+                    url: Some(url.to_string()),
+                    public_key: Some(public_key.clone()),
+                    http1_only: *http1_only,
+                    active: *active,
+                    ..Default::default()
+                };
+                Ok((row, credential))
+            }
+        }
     }
 
     fn read_upstream_cache_credential(
@@ -478,8 +556,7 @@ impl<'a> StateApplicator<'a> {
                 .into());
             }
         };
-        let encrypted = self.encrypt_to_b64(&payload, &format!("{upstream} credentials"))?;
-        Ok(Some((scheme, encrypted)))
+        Ok(Some((scheme, payload)))
     }
 
     pub(crate) async fn apply_cache_roles_and_members(
@@ -641,6 +718,26 @@ impl<'a> StateApplicator<'a> {
         }
 
         Ok(())
+    }
+}
+
+fn upstream_credential_matches_state(
+    crypt_secret_file: &str,
+    stored: &MCacheUpstream,
+    declared: Option<&(cache_upstream::UpstreamCredentialScheme, String)>,
+) -> bool {
+    match (
+        &stored.credential_scheme,
+        &stored.encrypted_credential,
+        declared,
+    ) {
+        (None, None, None) => true,
+        (Some(scheme), Some(encrypted), Some((declared_scheme, plain))) => {
+            scheme == declared_scheme
+                && gradient_sources::decrypt_secret(crypt_secret_file, encrypted)
+                    .is_ok_and(|stored| stored.expose() == plain)
+        }
+        _ => false,
     }
 }
 
@@ -855,8 +952,7 @@ mod tests {
         db.finish().await;
     }
 
-    #[tokio::test]
-    async fn removing_never_copy_cache_queues_derivations_for_recheck() {
+    async fn test_db_with_hold() -> (TestDatabase, cache::Model, CacheUpstreamId) {
         let db = TestDatabase::create().await;
         let connection = db.connection();
         rows::user()
@@ -872,7 +968,7 @@ mod tests {
         let upstream = CacheUpstreamId::now_v7();
         cache_upstream::Model {
             never_copy_to_cache: true,
-            ..rows::external_upstream(upstream, cache.id, "https://cache.example", "cache:key")
+            ..rows::external_upstream(upstream, cache.id, "https://cache.example", "private:key")
         }
         .into_active_model()
         .insert(&connection)
@@ -893,9 +989,21 @@ mod tests {
         .insert(&connection)
         .await
         .unwrap();
-        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
-            .await;
+        gradient_db::caches::upstream_narinfo::store_upstream_narinfo_answers(
+            &connection,
+            &[gradient_db::caches::upstream_narinfo::StoredNarinfoAnswer {
+                upstream,
+                store_hash: "a".repeat(32),
+                narinfo: None,
+            }],
+        )
+        .await
+        .unwrap();
+        (db, cache, upstream)
+    }
 
+    async fn apply_upstream(db: &TestDatabase, cache: &cache::Model, upstreams: &[StateUpstream]) {
+        let connection = db.connection();
         let transaction = sea_orm::TransactionTrait::begin(&connection).await.unwrap();
         let app = StateApplicator {
             db: &transaction,
@@ -904,19 +1012,76 @@ mod tests {
             email_enabled: false,
             user_url_destination_allowlist: &Default::default(),
         };
-        app.apply_upstream_caches(cache.id, &cache.name, &[])
+        app.apply_upstream_caches(cache.id, &cache.name, upstreams)
             .await
             .unwrap();
         transaction.commit().await.unwrap();
+    }
 
-        assert_eq!(
-            db.texts(
-                "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck"
-            )
-            .await,
-            [held.to_string()]
-        );
+    async fn read_upstream_cache_test_records(
+        db: &TestDatabase,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (
+            db.texts("SELECT id::text FROM cache_upstream ORDER BY id")
+                .await,
+            db.texts("SELECT external_url FROM derivation_output WHERE external_url IS NOT NULL")
+                .await,
+            db.texts("SELECT store_hash FROM upstream_narinfo").await,
+        )
+    }
+
+    #[tokio::test]
+    async fn applying_same_upstream_caches_twice_keeps_ids_urls_narinfo() {
+        let (db, cache, upstream) = test_db_with_hold().await;
+        let declared = [external_upstream("https://cache.example", None, None, None)];
+
+        apply_upstream(&db, &cache, &declared).await;
+        apply_upstream(&db, &cache, &declared).await;
+
+        let kept = read_upstream_cache_test_records(&db).await;
         db.finish().await;
+        assert_eq!(
+            kept,
+            (
+                vec![upstream.to_string()],
+                vec!["https://cache.example/nar/a4a4.nar".to_owned()],
+                vec!["a".repeat(32)],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_never_copy_upstream_url_releases_outputs() {
+        let (db, cache, upstream) = test_db_with_hold().await;
+
+        apply_upstream(
+            &db,
+            &cache,
+            &[external_upstream("https://moved.example", None, None, None)],
+        )
+        .await;
+
+        let (ids, external_urls, answers) = read_upstream_cache_test_records(&db).await;
+        let verified = db
+            .texts("SELECT hash FROM derivation_output WHERE verified_by_upstream IS NOT NULL")
+            .await;
+        db.finish().await;
+        assert_eq!(ids.len(), 1);
+        assert_ne!(ids, vec![upstream.to_string()]);
+        assert!(external_urls.is_empty());
+        assert!(verified.is_empty());
+        assert!(answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_remove_never_copy_upstream_clears_nar_urls_and_narinfo() {
+        let (db, cache, _) = test_db_with_hold().await;
+
+        apply_upstream(&db, &cache, &[]).await;
+
+        let released = read_upstream_cache_test_records(&db).await;
+        db.finish().await;
+        assert_eq!(released, (vec![], vec![], vec![]));
     }
 
     const TEST_UPSTREAM_CREDENTIALS_ENCRYPTION_KEY_SECRET: &str =

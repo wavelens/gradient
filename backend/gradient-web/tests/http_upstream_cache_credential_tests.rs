@@ -791,7 +791,8 @@ async fn adding_upstream_cache_beyond_per_cache_limit_is_refused_with_403_and_no
 }
 
 async fn add_upstream_cache_with_held_derivation(setup: &Setup) -> (CacheUpstreamId, DerivationId) {
-    use gradient_entity::{derivation, derivation_output};
+    use gradient_entity::build::BuildStatus;
+    use gradient_entity::{derivation, derivation_build, derivation_output};
     use sea_orm::ActiveValue::Set;
 
     setup
@@ -832,25 +833,36 @@ async fn add_upstream_cache_with_held_derivation(setup: &Setup) -> (CacheUpstrea
     )
     .await
     .expect("test step succeeds");
-    setup
-        .db
-        .execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
-        .await;
+    gradient_db::rows::insert::<derivation_build::Entity, _>(
+        &setup.connection,
+        derivation_build::Model {
+            id: DerivationBuildId::now_v7(),
+            derivation: derivation_id,
+            status: BuildStatus::Substituted,
+            cache_available: true,
+            substituted: true,
+            fetchable: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("test step succeeds");
 
     (upstream, derivation_id)
 }
 
-async fn queued_runtime_dep_rechecks(setup: &Setup) -> Vec<String> {
+async fn derivation_build_is_fetchable(setup: &Setup, derivation: DerivationId) -> bool {
     setup
         .db
-        .texts(
-            "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck ORDER BY 1",
-        )
+        .texts(&format!(
+            "SELECT fetchable::text FROM derivation_build WHERE derivation = '{derivation}'"
+        ))
         .await
+        == ["true"]
 }
 
 #[tokio::test]
-async fn deactivating_the_upstream_queues_a_recheck() {
+async fn never_copy_upstream_rename_and_deactivate() {
     let setup = Setup::new().await;
     let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
 
@@ -858,22 +870,19 @@ async fn deactivating_the_upstream_queues_a_recheck() {
         .patch(&upstream.to_string(), json!({"display_name": "renamed"}))
         .await
         .assert_status_ok();
-    let after_rename = queued_runtime_dep_rechecks(&setup).await;
+    let after_rename = derivation_build_is_fetchable(&setup, held).await;
     setup
         .patch(&upstream.to_string(), json!({"active": false}))
         .await
         .assert_status_ok();
-    let after_deactivation = queued_runtime_dep_rechecks(&setup).await;
+    let after_deactivation = derivation_build_is_fetchable(&setup, held).await;
     setup.db.finish().await;
 
-    assert_eq!(
-        (after_rename, after_deactivation),
-        (Vec::<String>::new(), vec![held.to_string()])
-    );
+    assert_eq!((after_rename, after_deactivation), (true, false));
 }
 
 #[tokio::test]
-async fn deleting_the_upstream_queues_a_recheck() {
+async fn delete_never_copy_cache_makes_build_unfetchable() {
     let setup = Setup::new().await;
     let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
 
@@ -883,14 +892,14 @@ async fn deleting_the_upstream_queues_a_recheck() {
         .add_header("authorization", &setup.auth)
         .await
         .assert_status_ok();
-    let queued = queued_runtime_dep_rechecks(&setup).await;
+    let fetchable = derivation_build_is_fetchable(&setup, held).await;
     setup.db.finish().await;
 
-    assert_eq!(queued, vec![held.to_string()]);
+    assert!(!fetchable);
 }
 
 #[tokio::test]
-async fn changing_the_url_of_a_never_copy_upstream_queues_a_recheck() {
+async fn patch_url_of_never_copy_cache_makes_build_unfetchable() {
     let setup = Setup::new().await;
     let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
 
@@ -901,8 +910,8 @@ async fn changing_the_url_of_a_never_copy_upstream_queues_a_recheck() {
         )
         .await
         .assert_status_ok();
-    let queued = queued_runtime_dep_rechecks(&setup).await;
+    let fetchable = derivation_build_is_fetchable(&setup, held).await;
     setup.db.finish().await;
 
-    assert_eq!(queued, vec![held.to_string()]);
+    assert!(!fetchable);
 }

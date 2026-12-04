@@ -167,19 +167,7 @@ pub async fn demote_cached_output(
     let producers: Vec<DerivationId> = demoted.iter().map(|o| o.derivation).collect();
 
     let txn = db.begin().await?;
-    crate::graph::runtime_can_start::lock_cached_paths(&txn, &hashes).await?;
-    crate::graph::walk_completeness::mark_derivations_not_walked_for_store_path_hashes(
-        &txn,
-        &graph_hashes,
-    )
-    .await?;
-    let _shared_builds = crate::graph::can_start::lock_shared_builds(&txn, &producers).await?;
-    if !producers.is_empty() {
-        let ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
-        txn.execute_raw(CLEAR_CACHE_AVAILABLE_TRUST.bind([ids.into()]))
-            .await?;
-    }
-
+    clear_producer_cache_available(&txn, &hashes, &graph_hashes, &producers).await?;
     let retire = crate::graph::runtime_can_start::read_output_completeness(&txn, content).await?;
     for o in demoted {
         demoted_output(o).update(&txn).await?;
@@ -189,16 +177,7 @@ pub async fn demote_cached_output(
         &graph_hashes,
     )
     .await?;
-    let mut retired = match retire {
-        Some(retire) => retire.retire_outputs(&txn).await?,
-        None => crate::graph::runtime_can_start::Retired::default(),
-    };
-    retired
-        .transitions
-        .extend(crate::graph::needed_outputs::forget_unneeded_outputs(&txn, &producers).await?);
-    retired
-        .transitions
-        .extend(crate::graph::can_start::unpromote_ungated(&txn, &producers).await?);
+    let mut retired = retire_outputs_and_unqueue_producers(&txn, retire, &producers).await?;
     txn.commit().await?;
 
     let settled = crate::graph::can_start::update_and_settle_need(db, &producers).await?;
@@ -212,34 +191,146 @@ pub async fn demote_cached_output(
     })
 }
 
+async fn clear_producer_cache_available(
+    txn: &sea_orm::DatabaseTransaction,
+    hashes: &[String],
+    graph_hashes: &[String],
+    producers: &[DerivationId],
+) -> Result<(), sea_orm::DbErr> {
+    crate::graph::runtime_can_start::lock_cached_paths(txn, hashes).await?;
+    crate::graph::walk_completeness::mark_derivations_not_walked_for_store_path_hashes(
+        txn,
+        graph_hashes,
+    )
+    .await?;
+    let _shared_builds = crate::graph::can_start::lock_shared_builds(txn, producers).await?;
+    if !producers.is_empty() {
+        let ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
+        txn.execute_raw(CLEAR_CACHE_AVAILABLE_TRUST.bind([ids.into()]))
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn retire_outputs_and_unqueue_producers(
+    txn: &sea_orm::DatabaseTransaction,
+    retire: Option<crate::graph::runtime_can_start::RetireOutputs>,
+    producers: &[DerivationId],
+) -> Result<crate::graph::runtime_can_start::Retired, sea_orm::DbErr> {
+    let mut retired = match retire {
+        Some(retire) => retire.retire_outputs(txn).await?,
+        None => crate::graph::runtime_can_start::Retired::default(),
+    };
+    retired
+        .transitions
+        .extend(crate::graph::needed_outputs::forget_unneeded_outputs(txn, producers).await?);
+    retired
+        .transitions
+        .extend(crate::graph::can_start::unpromote_ungated(txn, producers).await?);
+
+    Ok(retired)
+}
+
 crate::sql! {
-    END_UPSTREAM_HOLD_SQL = "WITH ended AS ( \
-             UPDATE derivation_output SET external_url = NULL, verified_by_upstream = NULL \
-             WHERE verified_by_upstream = $1 AND hash = ANY($2::text[]) \
-             RETURNING derivation), \
-         forgotten AS ( \
-             DELETE FROM upstream_narinfo WHERE upstream = $1 AND store_hash = ANY($2::text[])) \
-         INSERT INTO derivation_build_pending_missing_runtime_deps_recheck (derivation) \
-         SELECT DISTINCT derivation FROM ended",
+    UPSTREAM_VERIFIED_OUTPUTS = "SELECT DISTINCT o.hash, o.derivation, \
+             EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = o.hash) AS stored \
+         FROM derivation_output o \
+         WHERE o.verified_by_upstream = $1 AND o.external_url IS NOT NULL AND o.hash IS NOT NULL",
+        params = [NewUuid];
+
+    END_UPSTREAM_HOLD_SQL = "UPDATE derivation_output SET external_url = NULL, verified_by_upstream = NULL \
+         WHERE verified_by_upstream = $1 AND hash = ANY($2::text[])",
         params = [NewUuid, CachedPathHashes(64)];
 }
 
-pub async fn end_upstream_hold<C: ConnectionTrait>(
-    db: &C,
+struct UpstreamOutput {
+    hash: String,
+    derivation: DerivationId,
+    stored: bool,
+}
+
+pub async fn end_cache_hold(
+    txn: &sea_orm::DatabaseTransaction,
     upstream: gradient_types::CacheUpstreamId,
-    store_hashes: &[String],
-) -> Result<u64, sea_orm::DbErr> {
-    if store_hashes.is_empty() {
-        return Ok(0);
+    store_hashes: Option<&[String]>,
+) -> Result<Vec<crate::status::TransitionChange>, sea_orm::DbErr> {
+    let mut held = txn
+        .query_all_raw(UPSTREAM_VERIFIED_OUTPUTS.bind([upstream.into_inner().into()]))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(UpstreamOutput {
+                hash: row.try_get("", "hash")?,
+                derivation: row.try_get("", "derivation")?,
+                stored: row.try_get("", "stored")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
+    if let Some(hashes) = store_hashes {
+        held.retain(|o| hashes.contains(&o.hash));
     }
 
-    Ok(db
-        .execute_raw(
-            END_UPSTREAM_HOLD_SQL
-                .bind([upstream.into_inner().into(), store_hashes.to_vec().into()]),
-        )
+    match store_hashes {
+        Some(hashes) => {
+            crate::caches::upstream_narinfo::forget_narinfo_answers_for_upstream_and_store_hashes(
+                txn, upstream, hashes,
+            )
+            .await?
+        }
+        None => {
+            crate::caches::upstream_narinfo::forget_upstream_narinfo_answers(txn, upstream).await?
+        }
+    }
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut hashes: Vec<String> = held.iter().map(|o| o.hash.clone()).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let mut graph_hashes: Vec<String> = held
+        .iter()
+        .filter(|o| !o.stored)
+        .map(|o| o.hash.clone())
+        .collect();
+    graph_hashes.sort_unstable();
+    graph_hashes.dedup();
+    let mut producers: Vec<DerivationId> = held.iter().map(|o| o.derivation).collect();
+    producers.sort_unstable();
+    producers.dedup();
+
+    clear_producer_cache_available(txn, &hashes, &graph_hashes, &producers).await?;
+    let retire = crate::graph::runtime_can_start::read_output_completeness_without_cached_paths(
+        txn,
+        &graph_hashes,
+    )
+    .await?;
+    txn.execute_raw(END_UPSTREAM_HOLD_SQL.bind([upstream.into_inner().into(), hashes.into()]))
+        .await?;
+    let mut transitions = retire_outputs_and_unqueue_producers(txn, Some(retire), &producers)
         .await?
-        .rows_affected())
+        .transitions;
+    transitions.extend(
+        crate::graph::can_start::update_and_settle_need(txn, &producers)
+            .await?
+            .changes,
+    );
+
+    Ok(transitions)
+}
+
+pub async fn end_upstream_hold(
+    ctx: &crate::DbContext,
+    upstream: gradient_types::CacheUpstreamId,
+    store_hashes: Option<&[String]>,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::TransactionTrait;
+
+    let txn = ctx.worker_db.begin().await?;
+    let transitions = end_cache_hold(&txn, upstream, store_hashes).await?;
+    txn.commit().await?;
+    crate::status::emit_transition_effects(ctx, &transitions).await
 }
 
 /// The parents keep their cached outputs. Their next walk names the orphan producer below
@@ -334,12 +425,10 @@ fn successful_build_attempt_outcome_numbers_sql_list() -> String {
 /// expand each shared path once. A second walk can follow reference edges back to the starting
 /// outputs, but only for paths with no stored copy and no pending build.
 ///
-/// Outputs held by an active never-copy upstream count as stored. Their references belong to the
-/// upstream, so the walk can stop at that output and treat it as a leaf. The sweep can demote the
-/// build once the hold ends. The build can go through substitution from the upstream again if that
-/// path still exists upstream. Otherwise the build can run again and upload the output. Two
-/// attempts still cap the demotion. A build with two successful attempts, the latest within 24
-/// hours, doesn't get demoted again.
+/// Outputs from an active never-copy upstream count as stored during a hold. Those references
+/// belong to the upstream. Traversal can stop at such outputs and treat them as leaves. Calls to
+/// `end_cache_hold` end a hold and reset the build at once. The sweep can skip demotion for that
+/// build.
 fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sql() -> String {
     use gradient_entity::evaluation::EvaluationStatus;
 
@@ -1486,6 +1575,7 @@ mod tests {
                 CacheSubscriptionMode::ReadOnly,
                 true,
             )
+            .never_copy_to_cache()
             .derivation(&held_build())
             .output(UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH)
             .build_status(BuildStatus::Substituted)
@@ -1510,21 +1600,7 @@ mod tests {
             .job()
             .into_database()
             .await;
-        db.execute(&format!(
-            "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{upstream}'"
-        ))
-        .await;
-
         (db, upstream)
-    }
-
-    async fn list_pending_runtime_dep_recheck_ids(
-        db: &gradient_fixtures::database::TestDatabase,
-    ) -> Vec<String> {
-        db.texts(
-            "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck ORDER BY 1",
-        )
-        .await
     }
 
     #[tokio::test]
@@ -1547,70 +1623,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turning_never_copy_off_lets_the_sweep_demote_the_substituted_build() {
+    async fn ending_hold_makes_build_and_dependent_unfetchable() {
         let (db, upstream) = seed_held_output_demotion().await;
         let tmp = tempfile::tempdir().unwrap();
         let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
         crate::graph::consistency::graph_consistency_report(&ctx)
             .await
             .unwrap();
-        let fetchable_before = db.shared_build(&runtime_dependent()).await.fetchable;
-        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
-            .await;
+        let before = (
+            db.shared_build(&held_build()).await.fetchable,
+            db.shared_build(&runtime_dependent()).await.fetchable,
+        );
 
-        let queued = crate::caches::upstream::insert_runtime_dep_recheck_for_upstream(
-            &db.connection(),
-            upstream,
-        )
-        .await
-        .unwrap();
-        db.execute(&format!(
-            "UPDATE cache_upstream SET never_copy_to_cache = false WHERE id = '{upstream}'"
-        ))
-        .await;
-        let queue = list_pending_runtime_dep_recheck_ids(&db).await;
-        crate::graph::consistency::graph_consistency_report(&ctx)
+        end_upstream_hold(&ctx, upstream, None).await.unwrap();
+
+        let held = db.shared_build(&held_build()).await;
+        let dependent = db.shared_build(&runtime_dependent()).await;
+        let parent_blocking_deps = db.shared_build(&parent()).await.blocking_deps;
+        let external_urls = db
+            .texts("SELECT hash FROM derivation_output WHERE external_url IS NOT NULL")
+            .await;
+        let report = crate::graph::consistency::graph_consistency_report(&ctx)
             .await
             .unwrap();
-        let fetchable_after_recheck = db.shared_build(&runtime_dependent()).await.fetchable;
-
-        let demoted = demote_completed_builds_missing_needed_stored_output_copies(
-            &ctx,
-            MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS,
-        )
-        .await
-        .unwrap();
-        let held = db.shared_build(&held_build()).await;
-        let parent_blocking_deps = db.shared_build(&parent()).await.blocking_deps;
-
-        db.execute(&format!(
-            "UPDATE derivation_build SET status = {substituted} WHERE id = '{id}'; \
-             UPDATE build_attempt SET build_finished_at = now() AT TIME ZONE 'UTC' \
-             WHERE derivation_build = '{id}'",
-            substituted = crate::sql::status::build_in(&[BuildStatus::Substituted]),
-            id = held.id,
-        ))
-        .await;
-        let demoted_again = demote_completed_builds_missing_needed_stored_output_copies(
-            &ctx,
-            MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS,
-        )
-        .await
-        .unwrap();
-
         drop(ctx);
-        let held_id = db.id_of(&held_build()).await;
         db.finish().await;
+        assert_eq!(before, (true, true));
         assert_eq!(
-            (queued, queue, fetchable_before, fetchable_after_recheck),
-            (1, vec![held_id.to_string()], true, false)
+            (
+                held.fetchable,
+                dependent.fetchable,
+                dependent.missing_runtime_deps
+            ),
+            (false, false, 1)
         );
-        assert_eq!(demoted, vec![held_id]);
         assert!(!BuildStatus::TERMINAL_SUCCESS.contains(&held.status));
         assert!(parent_blocking_deps > 0);
-        assert!(
-            demoted_again.is_empty(),
-            "two successful attempts within 24 hours stop a second demotion"
+        assert!(external_urls.is_empty());
+        assert_eq!(
+            (
+                report.counter_drift,
+                report.runtime_drift,
+                report.need_drift
+            ),
+            (0, 0, 0)
         );
     }
 
@@ -1694,13 +1750,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ending_an_upstream_hold_clears_the_output_forgets_its_answers_and_queues_a_recheck() {
+    async fn ending_upstream_hold_for_store_hashes_clears_only_their_outputs_and_narinfo_answers() {
         use crate::caches::upstream_narinfo::{
             StoredNarinfoAnswer, store_upstream_narinfo_answers,
         };
         use gradient_entity::derivation_output::{Column as CDO, Entity as EDO};
 
         let (db, upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
         let other_answer = "4".repeat(32);
         db.execute(&format!(
             "UPDATE derivation_output SET external_url = 'https://never-copy.example/nar/x.nar', \
@@ -1724,13 +1782,11 @@ mod tests {
         )
         .await
         .unwrap();
-        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
-            .await;
 
-        let queued = end_upstream_hold(
-            &db.connection(),
+        end_upstream_hold(
+            &ctx,
             upstream,
-            &[UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned()],
+            Some(&[UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned()]),
         )
         .await
         .unwrap();
@@ -1752,10 +1808,8 @@ mod tests {
             .into_iter()
             .collect();
         let answers = db.texts("SELECT store_hash FROM upstream_narinfo").await;
-        let queue = list_pending_runtime_dep_recheck_ids(&db).await;
-        let held_id = db.id_of(&held_build()).await;
+        drop(ctx);
         db.finish().await;
-        assert_eq!(queued, 1);
         assert_eq!(
             holds,
             vec![
@@ -1772,6 +1826,5 @@ mod tests {
             ]
         );
         assert_eq!(answers, vec![other_answer]);
-        assert_eq!(queue, vec![held_id.to_string()]);
     }
 }

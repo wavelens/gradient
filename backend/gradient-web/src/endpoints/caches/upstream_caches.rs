@@ -43,7 +43,7 @@ use gradient_util::upstream_cache_credential::{
     validate_basic_auth_and_make_upstream_cache_credential,
 };
 use sea_orm::ActiveValue::Set;
-use sea_orm::{IntoActiveModel, TransactionTrait};
+use sea_orm::{IntoActiveModel, TransactionTrait, TryIntoModel};
 use std::sync::Arc;
 
 fn validate_upstream_credential_request_and_return_scheme_and_plain_text_to_encrypt(
@@ -472,12 +472,9 @@ pub async fn patch_cache_upstream(
     }
 
     let stored_url = record.url.clone().unwrap_or_default();
-    let stored_public_key = record.public_key.clone();
     let has_stored_credential = record.encrypted_credential.is_some();
-    let never_copy_to_cache = record.never_copy_to_cache;
-    let stored_active = record.active;
-    let mut row = record.into_active_model();
-    let mut should_clear_stored_nar_download_urls = false;
+    let mut row = record.clone().into_active_model();
+    let mut credential_changed = false;
 
     if let Some(name) = body.display_name {
         row.display_name = Set(name);
@@ -515,15 +512,7 @@ pub async fn patch_cache_upstream(
         {
             return Err(CacheRefusal::StoredCredentialWouldBeSentToNewUpstreamCacheHost.into());
         }
-        let url_changed = new_url
-            .as_ref()
-            .is_some_and(|url| url.as_str() != stored_url);
-        let public_key_differs = body
-            .public_key
-            .as_deref()
-            .is_some_and(|key| Some(key) != stored_public_key.as_deref());
-        should_clear_stored_nar_download_urls =
-            url_changed || public_key_differs || credential_change.is_some();
+        credential_changed = credential_change.is_some();
         if let Some(url) = new_url {
             check_upstream_cache_destination_allowed_and_host_has_usable_address(
                 &url,
@@ -554,23 +543,18 @@ pub async fn patch_cache_upstream(
         row.mode = Set(mode);
     }
 
-    let output_presence_changed = never_copy_to_cache
-        && (body.active.is_some_and(|active| active != stored_active)
-            || should_clear_stored_nar_download_urls);
-
+    let updated = row.clone().try_into_model()?;
     let tx = db.web_db.inner().begin().await?;
-    if output_presence_changed {
-        gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(&tx, upstream_id)
-            .await?;
-    }
+    let transitions = gradient_db::caches::upstream::invalidate_upstream_narinfo(
+        &tx,
+        &record,
+        Some(&updated),
+        credential_changed,
+    )
+    .await?;
     gradient_db::rows::update::<ECacheUpstream, _>(&tx, row).await?;
-    if should_clear_stored_nar_download_urls {
-        gradient_db::caches::upstream::clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_upstream(&tx, upstream_id)
-            .await?;
-        gradient_db::caches::upstream_narinfo::forget_upstream_narinfo_answers(&tx, upstream_id)
-            .await?;
-    }
     tx.commit().await?;
+    gradient_db::status::emit_transition_effects(&db, &transitions).await?;
 
     Ok(ok_json("Upstream updated".to_string()))
 }
@@ -643,12 +627,12 @@ pub async fn delete_cache_upstream(
     let record = load_upstream(&db.web_db, cache.id, upstream_id).await?;
 
     let tx = db.web_db.inner().begin().await?;
-    if record.never_copy_to_cache {
-        gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(&tx, upstream_id)
+    let transitions =
+        gradient_db::caches::upstream::invalidate_upstream_narinfo(&tx, &record, None, false)
             .await?;
-    }
     gradient_db::rows::delete::<ECacheUpstream, _>(&tx, record).await?;
     tx.commit().await?;
+    gradient_db::status::emit_transition_effects(&db, &transitions).await?;
 
     Ok(ok_json("Upstream removed".to_string()))
 }
