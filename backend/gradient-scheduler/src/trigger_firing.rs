@@ -12,7 +12,7 @@ use chrono::{NaiveDateTime, Utc};
 use gradient_types::TaskTriggerId;
 use gradient_types::triggers::next_poll_time_with_jitter;
 
-const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) fn polling_due(
     trigger_id: TaskTriggerId,
@@ -61,6 +61,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 use super::Scheduler;
+use crate::nix_channel_polling_trigger_firing::poll_channels_and_start_evaluation;
 
 pub(crate) struct TriggerDispatch {
     pub(crate) db: DbContext,
@@ -135,11 +136,30 @@ async fn active_triggers(db: &WorkerDb) -> Result<Vec<ept::Model>, sea_orm::DbEr
         .filter(
             Condition::any()
                 .add(ept::Column::TriggerType.eq(i16::from(TriggerType::Polling)))
-                .add(ept::Column::TriggerType.eq(i16::from(TriggerType::Time))),
+                .add(ept::Column::TriggerType.eq(i16::from(TriggerType::Time)))
+                .add(
+                    Condition::all()
+                        .add(ept::Column::TriggerType.eq(i16::from(TriggerType::NixChannelPolling)))
+                        .add(ept::Column::Task.in_subquery(tasks_of_projects_with_nix_channels())),
+                ),
         )
         .order_by_asc(ept::Column::LastFiredAt)
         .all(db)
         .await
+}
+
+fn tasks_of_projects_with_nix_channels() -> sea_orm::sea_query::SelectStatement {
+    use gradient_entity::{project, task};
+    use sea_orm::sea_query::ExprTrait;
+    sea_orm::sea_query::Query::select()
+        .column((task::Entity, CTask::Id))
+        .from(task::Entity)
+        .inner_join(
+            project::Entity,
+            Expr::col((project::Entity, CProject::Id)).equals((task::Entity, CTask::Project)),
+        )
+        .and_where(Expr::col((project::Entity, CProject::EnableNixChannels)).eq(true))
+        .to_owned()
 }
 
 async fn tasks_of(
@@ -168,7 +188,8 @@ fn parse_config(trig: &ept::Model) -> Option<TriggerConfig> {
 
 fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
     let due = match parse_config(trig)? {
-        TriggerConfig::Polling { interval_secs, .. } => {
+        TriggerConfig::Polling { interval_secs, .. }
+        | TriggerConfig::NixChannelPolling { interval_secs, .. } => {
             polling_due(trig.id, trig.last_fired_at, interval_secs, now)
         }
         TriggerConfig::Time { cron, .. } => {
@@ -217,6 +238,14 @@ async fn apply_resolved_head(
         head,
         newest_evaluation_commit_hash,
     } = task_update_check_result;
+    if matches!(cfg, TriggerConfig::NixChannelPolling { .. }) {
+        if outcome == BranchCheckOutcome::AdminForcedEvaluationDue {
+            apply_to_task(scheduler, trig, task, cfg, head).await;
+        } else {
+            poll_channels_and_start_evaluation(scheduler, trig, task, cfg, head).await;
+        }
+        return;
+    }
     let input_update = maybe_trigger_input_update(
         &scheduler.db.worker_db,
         task,
@@ -234,7 +263,7 @@ async fn apply_resolved_head(
     }
 
     if outcome == BranchCheckOutcome::RemoteBranchHeadIsNewestEvaluation
-        && !matches!(cfg, TriggerConfig::Time { .. })
+        && !cfg.trigger_type().starts_evaluation_on_evaluated_head()
     {
         return;
     }
@@ -330,13 +359,13 @@ impl PathFilterSkippedComparisonsByTriggerId {
     }
 }
 
-async fn apply_to_task(
+pub(crate) async fn apply_to_task(
     scheduler: &Scheduler,
     trig: &ept::Model,
     task: &MTask,
     cfg: &TriggerConfig,
     head: BranchHead,
-) {
+) -> bool {
     let metadata = commit_metadata(&scheduler.db, task, &head.commit).await;
     let missing_metadata = metadata.is_none();
     let (msg, author) = metadata.unwrap_or_default();
@@ -382,12 +411,15 @@ async fn apply_to_task(
             }
             info!(task = %task.name, trigger_id = %trig.id, evaluation_id = %evaluation.id, "trigger created evaluation");
             scheduler.db.record_evaluation_created(&evaluation).await;
+            true
         }
         Ok(other) => {
             debug!(task = %task.name, trigger_id = %trig.id, ?other, "trigger applied without creating eval");
+            false
         }
         Err(e) => {
             error!(error = %e, trigger_id = %trig.id, "trigger application failed");
+            false
         }
     }
 }
@@ -581,6 +613,14 @@ mod tests {
         assert!(
             values.contains(&type_param(TriggerType::Time)),
             "{values:?}"
+        );
+        assert!(
+            values.contains(&type_param(TriggerType::NixChannelPolling)),
+            "{values:?}"
+        );
+        assert!(
+            statements[0].sql.contains("\"enable_nix_channels\""),
+            "{statements:?}"
         );
         assert!(
             !values.contains(&type_param(TriggerType::PostRequest)),

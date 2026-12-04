@@ -9,7 +9,7 @@ import { serverTime } from '@shared/text';
 
 export function getNextPollTime(trigger: Pick<TriggerOut, 'type' | 'active' | 'created_at' | 'last_fired_at' | 'config'>): number | null {
   const intervalSecs = (trigger.config as { interval_secs?: number } | null)?.interval_secs;
-  if (!trigger.active || trigger.type !== 'polling' || !intervalSecs) return null;
+  if (!trigger.active || (trigger.type !== 'polling' && trigger.type !== 'nix_channel_polling') || !intervalSecs) return null;
   const since = serverTime(trigger.last_fired_at ?? trigger.created_at).getTime();
   return Number.isNaN(since) ? null : since + intervalSecs * 1000;
 }

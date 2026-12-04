@@ -28,10 +28,11 @@ import { AccessState } from '@core/models/access.model';
 import type { TaskDetailsResponse } from '@core/models';
 import { ConfirmService, type ConfirmRequest } from '@shared/confirm';
 
-function activatedRouteStub(access: AccessState, query: Record<string, string> = {}, task: Partial<TaskDetailsResponse> = {}): ActivatedRoute {
+function activatedRouteStub(access: AccessState, query: Record<string, string> = {}, task: Partial<TaskDetailsResponse> = {}, enableNixChannels = false): ActivatedRoute {
+  const data = { projectAccess: { project: { enable_nix_channels: enableNixChannels } } };
   return {
-    snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'demo' }), queryParamMap: convertToParamMap(query) },
-    data: of({}),
+    snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'demo' }), queryParamMap: convertToParamMap(query), data },
+    data: of(data),
     parent: { data: of(taskAccessData(access, task)) },
   } as unknown as ActivatedRoute;
 }
@@ -62,6 +63,7 @@ function setup(
   update: (...args: any[]) => unknown = () => of({}),
   query: Record<string, string> = {},
   task: Partial<TaskDetailsResponse> = {},
+  enableNixChannels = false,
 ): ComponentFixture<TaskTriggersComponent> {
   list.mockReset().mockReturnValue(of(triggers));
   getSuggestedPushAndPullRequestTriggerConfigs.mockReset().mockReturnValue(of(suggested));
@@ -71,7 +73,7 @@ function setup(
       provideRouter([]),
       provideHttpClient(),
       provideHttpClientTesting(),
-      { provide: ActivatedRoute, useValue: activatedRouteStub(access, query, task) },
+      { provide: ActivatedRoute, useValue: activatedRouteStub(access, query, task, enableNixChannels) },
       { provide: TriggersService, useValue: { list, update, getSuggestedPushAndPullRequestTriggerConfigs } },
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       { provide: TasksService, useValue: { getTaskInfo: () => of({ display_name: 'Demo Task' }), getRepository: () => of(taskRepositoryResponseRequiringGitHostConnection) } },
@@ -106,6 +108,27 @@ describe('TaskTriggersComponent - access gating', () => {
     fixture.detectChanges();
     expect(fixture.componentInstance.typeOptions.map((o) => o.value)).toEqual(['polling', 'reporter_push', 'reporter_pull_request', 'time', 'post_request']);
     expect(document.querySelector('#trig-type')).not.toBeNull();
+  });
+
+  it('offers the Nix channel trigger only when the project has Nix channels and starts it at an hourly interval', () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [trigger], undefined, {}, {}, true);
+    const comp = fixture.componentInstance;
+    expect(comp.typeOptions.map((o) => o.value)).toContain('nix_channel_polling');
+    comp.startCreate('nix_channel_polling');
+    expect(comp.form.interval_secs).toBe(3600);
+    comp.selectType('polling');
+    expect(comp.form.interval_secs).toBe(300);
+  });
+
+  it('summarises a Nix channel trigger by its interval and branch', () => {
+    const nixChannelTrigger = {
+      ...trigger,
+      id: 't3',
+      type: 'nix_channel_polling' as const,
+      config: { type: 'nix_channel_polling', interval_secs: 3600, branch: 'main' },
+    };
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [nixChannelTrigger]);
+    expect(fixture.componentInstance.configSummary(nixChannelTrigger as any)).toBe('every 1h, branch main');
   });
 
   it('summarises a push trigger by its filters', () => {

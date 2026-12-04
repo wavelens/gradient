@@ -681,8 +681,8 @@
     patterns = types.listOf types.str;
   in types.submodule {
     options = {
-      interval_secs = makeNullableOption types.ints.positive "Seconds between two polls of the polling trigger. The minimum is 10. Use 300 for a null value.";
-      branch = makeNullableOption types.str "The branch that `polling`, `time`, or `post_request` triggers evaluate. The remote HEAD is the source for `null`.";
+      interval_secs = makeNullableOption types.ints.positive "Seconds between two checks for the `polling` or `nix_channel_polling` trigger. The minimum value is 10. Use 300 for `polling` and 3600 for `nix_channel_polling` when the value is null.";
+      branch = makeNullableOption types.str "The branch that `polling`, `time`, `post_request`, or `nix_channel_polling` triggers evaluate. The remote HEAD is the source for `null`.";
       cron = makeNullableOption types.str "Cron schedule for the `time` trigger in UTC (5 fields (`min hour dom mon dow`) or 6 fields (`sec min hour dom mon dow`)).";
       branches = makeNullableOption patterns "Branch patterns for `reporter_push` or `reporter_pull_request` triggers (for example, `[ \"main\" \"release/*\" ]`). An empty list or `null` matches all branches.";
       tags = makeNullableOption patterns "Tag patterns for the reporter_push trigger. An empty list or null can match every tag.";
@@ -698,7 +698,7 @@
   triggerType = types.submodule ({ ... }: {
     options = {
       type = mkOption {
-        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "time" "post_request" ];
+        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "time" "post_request" "nix_channel_polling" ];
         description = ''
           Trigger kind, determining the expected `config` and the firing behavior of the trigger.
         '';
@@ -726,7 +726,8 @@
           - `time` can receive `{ cron = "0 2 * * *"; branch = "main"; }` in UTC. There are 5
             fields in `cron` (`min hour dom mon dow`, seconds are `0`) or 6 fields
             (`sec min hour dom mon dow`). The default for `branch` is remote HEAD.
-          - `post_request` takes `{ branch = "main"; }`. A POST request to `/api/v1/hooks/trigger/<id>` with the trigger secret fires the trigger, and `branch` defaults to the remote HEAD.
+          - `post_request` takes `{ branch = "main"; }`. A POST request to `/api/v1/hooks/trigger/<id>` with the trigger secret fires the trigger and `branch` defaults to the remote HEAD.
+          - The value of ``nix_channel_polling`` is ``{ interval_secs = 3600; branch = "main"; }``. This setting can check all Nix channels of the project. A channel with a newer tarball can trigger evaluation of the unchanged head of ``branch``. ``enable_nix_channels`` is a requirement for the project.
 
           Empty `branches`, `tags` and `actions` lists match everything.
 

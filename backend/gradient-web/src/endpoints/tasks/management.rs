@@ -252,7 +252,7 @@ pub async fn put(
         }],
         Some(configs) => configs
             .into_iter()
-            .map(validate_trigger_config_and_return_config_to_store)
+            .map(|config| validate_trigger_config_and_return_config_to_store(&project, config))
             .collect::<WebResult<Vec<_>>>()?,
     };
 

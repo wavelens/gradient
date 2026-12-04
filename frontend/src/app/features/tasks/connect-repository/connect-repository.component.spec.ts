@@ -106,10 +106,16 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it('builds an empty trigger list when every choice is off', () => {
-    expect(buildTaskCreationTriggersFromWizardChoices({ branch: '', polling: false, cron: ' ', suggestions: [{ config: pushSuggestion, selected: false }] })).toEqual([]);
-    expect(buildTaskCreationTriggersFromWizardChoices({ branch: '', polling: true, cron: '', suggestions: [{ config: pullRequestSuggestion, selected: true }] })).toEqual([
+    expect(buildTaskCreationTriggersFromWizardChoices({ branch: '', polling: false, nix_channel_polling: false, cron: ' ', suggestions: [{ config: pushSuggestion, selected: false }] })).toEqual([]);
+    expect(buildTaskCreationTriggersFromWizardChoices({ branch: '', polling: true, nix_channel_polling: false, cron: '', suggestions: [{ config: pullRequestSuggestion, selected: true }] })).toEqual([
       { type: 'polling', interval_secs: 300, branch: null },
       pullRequestSuggestion,
+    ]);
+  });
+
+  it('adds an hourly Nix channel trigger for the chosen branch', () => {
+    expect(buildTaskCreationTriggersFromWizardChoices({ branch: 'main', polling: false, nix_channel_polling: true, cron: '', suggestions: [] })).toEqual([
+      { type: 'nix_channel_polling', interval_secs: 3600, branch: 'main' },
     ]);
   });
 

@@ -30,9 +30,9 @@ use gradient_entity::{
     derivation_dependency, derivation_feature, derivation_input_source, derivation_metric,
     derivation_output, dispatched_job, dispatched_job_phase, entry_point, eval_cache_store,
     eval_split, evaluation, evaluation_flake_input_override, evaluation_input_update,
-    evaluation_metric, feature, project, project_cache, store_path_content_producer, task,
-    task_action, task_flake_input_override, task_trigger, team, team_project, team_worker, user,
-    worker_registration,
+    evaluation_metric, feature, project, project_cache, project_nix_channel,
+    store_path_content_producer, task, task_action, task_flake_input_override, task_trigger, team,
+    team_project, team_worker, user, worker_registration,
 };
 use sea_orm::DatabaseConnection;
 use uuid::Uuid;
@@ -85,6 +85,7 @@ pub struct Shape {
     pub(super) team_rows: Vec<team::Model>,
     pub(super) team_worker_rows: Vec<team_worker::Model>,
     pub(super) team_project_rows: Vec<team_project::Model>,
+    pub(super) project_nix_channel_rows: Vec<project_nix_channel::Model>,
     task_of: Vec<usize>,
     evaluation: Option<usize>,
     derivation: Option<usize>,

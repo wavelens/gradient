@@ -6,7 +6,6 @@
 
 use super::ApplyInput;
 use gradient_db::lookup::by_id;
-use gradient_types::triggers::TriggerType;
 use gradient_types::*;
 use sea_orm::ConnectionTrait;
 
@@ -16,7 +15,7 @@ pub(super) async fn skip_for_same_commit<C: ConnectionTrait>(
     in_flight: Option<&MEvaluation>,
     newest: Option<&MEvaluation>,
 ) -> Result<bool, sea_orm::DbErr> {
-    let dedup_applies = !input.manual && input.trigger_type != TriggerType::Time;
+    let dedup_applies = !input.manual && !input.trigger_type.starts_evaluation_on_evaluated_head();
     if !dedup_applies {
         return Ok(false);
     }

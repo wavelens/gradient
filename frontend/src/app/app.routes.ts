@@ -162,6 +162,7 @@ export const routes: Routes = [
             path: 'triggers',
             title: 'Task Triggers',
             canActivate: [authGuard],
+            resolve: { projectAccess: projectAccessResolver },
             loadComponent: () =>
               import('./features/tasks/task-triggers/task-triggers.component').then(
                 (m) => m.TaskTriggersComponent,

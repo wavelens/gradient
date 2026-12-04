@@ -13,6 +13,7 @@ export function getCiTriggerTypeLabel(type: TriggerType): string {
     case 'reporter_pull_request': return 'Pull request';
     case 'time': return 'Schedule (cron)';
     case 'post_request': return 'POST request';
+    case 'nix_channel_polling': return 'Nix channel';
   }
 }
 

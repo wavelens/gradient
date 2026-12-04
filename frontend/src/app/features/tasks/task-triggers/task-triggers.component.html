@@ -220,7 +220,8 @@
     <gr-label-help slot="label" doc="concepts/triggers/" title="Trigger types" />
     <gr-select
       inputId="trig-type"
-      [(ngModel)]="form.type"
+      [ngModel]="form.type"
+      (ngModelChange)="selectType($event)"
       [options]="typeOptions"
       optionLabel="label"
       optionValue="value"
@@ -228,7 +229,7 @@
     />
   </gr-form-field>
 
-  @if (form.type === 'polling' || form.type === 'time' || form.type === 'post_request') {
+  @if (form.type === 'polling' || form.type === 'time' || form.type === 'post_request' || form.type === 'nix_channel_polling') {
     <gr-form-field label="Branch" for="trig-branch" hint="Leave empty to track the repo's default branch (HEAD).">
       <input
         grInput
@@ -240,8 +241,9 @@
     </gr-form-field>
   }
 
-  @if (form.type === 'polling') {
-    <gr-form-field label="Interval (seconds)" for="trig-interval" required hint="Minimum 10 seconds. Example: 300 = every 5 minutes."
+  @if (form.type === 'polling' || form.type === 'nix_channel_polling') {
+    <gr-form-field label="Interval (seconds)" for="trig-interval" required
+      [hint]="form.type === 'nix_channel_polling' ? 'Minimum 10 seconds. Example: 3600 = every hour. All checks send a request to every Nix channel of the project for the latest tarball.' : 'Minimum 10 seconds. Example: 300 = every 5 minutes.'"
       [invalid]="(submitAttempted() || intervalModel.dirty) && !!intervalError" [error]="intervalError ?? ''">
       <input
         grInput
@@ -313,7 +315,7 @@
     </gr-form-field>
   }
 
-  @if (form.type !== 'time') {
+  @if (form.type !== 'time' && form.type !== 'nix_channel_polling') {
     <gr-form-field label="Include Paths" for="trig-include-paths">
       <gr-label-help slot="label" doc="concepts/triggers/#path-filters" title="Triggers fire only for commits that change files that match. Triggers fire anyway when Gradient cannot list the changed files." />
       <span slot="hint">Comma-separated path patterns relative to the repository root. The <code>*</code> wildcard can match <code>/</code> too. Leave blank to match every changed file.</span>

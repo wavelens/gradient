@@ -9,6 +9,7 @@ use super::refusal::TaskRefusal;
 use crate::api_spec::{ProjectPath, TaskPath};
 use crate::audit::Audit;
 use crate::endpoints::git_host_connections::check_task_repository_url_can_use_git_host_connection;
+use crate::endpoints::projects::refusal::ProjectRefusal;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
 use crate::extractors::Query;
@@ -202,11 +203,16 @@ pub async fn list(
     responses((status = OK, description = "Trigger created", body = TriggerOut), WebError)
 )]
 pub async fn create(
-    TaskScope { task: proj, db, .. }: TaskScope<RequiresUnmanaged<can::ManageTriggers>>,
+    TaskScope {
+        project,
+        task: proj,
+        db,
+        ..
+    }: TaskScope<RequiresUnmanaged<can::ManageTriggers>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreateTriggerRequest>,
 ) -> WebResult<Json<BaseResponse<TriggerOut>>> {
-    let config = validate_trigger_config_and_return_config_to_store(body.config)?;
+    let config = validate_trigger_config_and_return_config_to_store(&project, body.config)?;
     let mut trigger = build_task_trigger_row_from_config_and_flags(
         proj.id,
         &config,
@@ -237,8 +243,12 @@ pub async fn create(
 }
 
 pub(crate) fn validate_trigger_config_and_return_config_to_store(
+    project: &MProject,
     config: TriggerConfig,
 ) -> WebResult<TriggerConfig> {
+    if config.trigger_type() == TriggerType::NixChannelPolling && !project.enable_nix_channels {
+        return Err(ProjectRefusal::NixChannelsDisabled.into());
+    }
     config
         .validate_path_filter_pattern_limits()
         .and_then(|()| config.validate_and_convert_cron_to_six_fields())
@@ -306,6 +316,7 @@ pub async fn read(
 )]
 pub async fn update(
     TaskScope {
+        project,
         task: proj,
         db,
         params,
@@ -321,7 +332,9 @@ pub async fn update(
         .or_not_found(Resource::Trigger)?;
 
     let config = match body.config {
-        Some(cfg) => Some(validate_trigger_config_and_return_config_to_store(cfg)?),
+        Some(cfg) => Some(validate_trigger_config_and_return_config_to_store(
+            &project, cfg,
+        )?),
         None => None,
     };
 

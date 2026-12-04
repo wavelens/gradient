@@ -57,6 +57,7 @@ import {
 export const RESERVED_TASK_NAMES = ['build-request'];
 const DEFAULT_WILDCARD = 'packages.x86_64-linux.**';
 const DEFAULT_POLLING_INTERVAL_SECS = 300;
+const DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS = 3600;
 
 const STEPS: { id: ConnectRepositoryWizardStep; label: string }[] = [
   { id: 'repository', label: 'Repository' },
@@ -73,12 +74,14 @@ interface SuggestedTriggerChoice {
 export function buildTaskCreationTriggersFromWizardChoices(choices: {
   branch: string;
   polling: boolean;
+  nix_channel_polling: boolean;
   cron: string;
   suggestions: SuggestedTriggerChoice[];
 }): TriggerConfig[] {
   const branch = choices.branch.trim() || null;
   const triggers: TriggerConfig[] = [];
   if (choices.polling) triggers.push({ type: 'polling', interval_secs: DEFAULT_POLLING_INTERVAL_SECS, branch });
+  if (choices.nix_channel_polling) triggers.push({ type: 'nix_channel_polling', interval_secs: DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS, branch });
   for (const { config, selected } of choices.suggestions) {
     if (!selected || (config.type !== 'reporter_push' && config.type !== 'reporter_pull_request')) continue;
     triggers.push(branch ? { ...config, branches: [branch] } : config);
@@ -149,7 +152,7 @@ export class ConnectRepositoryComponent implements OnInit {
     (name) => this.tasks.checkTaskNameAvailable(this.projectName, name),
     RESERVED_TASK_NAMES,
   );
-  form = { repository: '', display_name: '', name: '', wildcard: DEFAULT_WILDCARD, branch: '', polling: true, cron: '', exec_enabled: false };
+  form = { repository: '', display_name: '', name: '', wildcard: DEFAULT_WILDCARD, branch: '', polling: true, nix_channel_polling: false, cron: '', exec_enabled: false };
   private autofilledDisplayName = '';
   attempted = signal(false);
   creating = signal(false);
@@ -221,7 +224,7 @@ export class ConnectRepositoryComponent implements OnInit {
     if (!saved) return;
     removeSavedConnectRepositoryWizardInput();
     if (saved.project !== this.projectName || !this.access().canEdit) return;
-    this.form = { ...saved.form };
+    this.form = { ...saved.form, nix_channel_polling: saved.form.nix_channel_polling ?? false };
     this.autofilledDisplayName = repositoryName(saved.form.repository) === saved.form.display_name ? saved.form.display_name : '';
     const savedStepIndex = STEPS.findIndex((s) => s.id === saved.step);
     if (savedStepIndex >= 1) this.loadConnections(saved.selectedConnectionId);

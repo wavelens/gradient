@@ -476,6 +476,49 @@ async fn create_task_trigger_over_http_with_65_path_filter_patterns_returns_bad_
 }
 
 #[tokio::test]
+async fn a_nix_channel_trigger_is_refused_until_the_project_enables_nix_channels() {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let conn = s.db.connection();
+    gradient_db::rows::insert::<task::Entity, _>(&conn, rows::task())
+        .await
+        .unwrap();
+    let create = || {
+        s.server
+            .post("/api/v1/tasks/test-project/test-task/triggers")
+            .add_header("authorization", &s.auth)
+            .json(&json!({
+                "config": { "type": "nix_channel_polling", "interval_secs": 3600, "branch": "main" }
+            }))
+    };
+
+    create()
+        .await
+        .assert_status(axum::http::StatusCode::CONFLICT);
+    assert!(
+        gradient_db::triggers::of_task(&conn, task_id())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut project = rows::project().into_active_model();
+    project.enable_nix_channels = Set(true);
+    project.update(&conn).await.unwrap();
+    create().await.assert_status_success();
+    assert_eq!(
+        gradient_db::triggers::of_task(&conn, task_id())
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.trigger_type)
+            .collect::<Vec<_>>(),
+        vec![TriggerType::NixChannelPolling]
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn the_repository_check_refuses_invalid_urls_and_view_members() {
     let admin = seeded(BASE_ROLE_ADMIN_ID).await;
     admin

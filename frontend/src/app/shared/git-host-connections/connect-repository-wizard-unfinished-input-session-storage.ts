@@ -20,6 +20,7 @@ export interface SavedConnectRepositoryWizardInput {
     wildcard: string;
     branch: string;
     polling: boolean;
+    nix_channel_polling?: boolean;
     cron: string;
     exec_enabled: boolean;
   };

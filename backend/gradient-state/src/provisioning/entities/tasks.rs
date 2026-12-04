@@ -670,10 +670,17 @@ const DEFAULT_POLLING_TRIGGER_INTERVAL_SECS: u32 = 300;
 
 pub(crate) fn build_trigger_config(t: &StateTrigger) -> Result<TriggerConfig, TriggerConfigError> {
     let mut config = t.config.as_object().cloned().unwrap_or_default();
-    if t.trigger_type == TriggerType::Polling {
+    let default_interval_secs = match t.trigger_type {
+        TriggerType::Polling => Some(DEFAULT_POLLING_TRIGGER_INTERVAL_SECS),
+        TriggerType::NixChannelPolling => {
+            Some(gradient_types::triggers::DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS)
+        }
+        _ => None,
+    };
+    if let Some(interval_secs) = default_interval_secs {
         config
             .entry("interval_secs")
-            .or_insert(DEFAULT_POLLING_TRIGGER_INTERVAL_SECS.into());
+            .or_insert(interval_secs.into());
     }
     let config = TriggerConfig::parse_row(t.trigger_type, &serde_json::Value::Object(config))?;
     config.validate_path_filter_pattern_limits()?;

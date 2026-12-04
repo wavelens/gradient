@@ -9,7 +9,7 @@ pub mod nix_channels;
 pub mod project_git_https_credentials;
 pub mod project_git_ssh_host_keys;
 pub mod readiness;
-mod refusal;
+pub(crate) mod refusal;
 pub mod secrets;
 pub mod settings;
 pub mod ssh;

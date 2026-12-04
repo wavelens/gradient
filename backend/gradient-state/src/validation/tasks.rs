@@ -119,6 +119,30 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
 
         validate_task_triggers(task, &mut pinned_trigger_uuids_across_tasks, errors);
         validate_task_git_host_connection_reference(lookup, task, errors);
+        validate_nix_channel_triggers(lookup, task, errors);
+    }
+}
+
+fn validate_nix_channel_triggers(
+    lookup: &EntityLookup,
+    task: &StateTask,
+    errors: &mut ErrorCollector,
+) {
+    let nix_channels_enabled = lookup
+        .config
+        .projects
+        .get(&task.project)
+        .is_some_and(|project| project.enable_nix_channels);
+    if nix_channels_enabled {
+        return;
+    }
+    for (index, trigger) in task.triggers.iter().flatten().enumerate() {
+        if trigger.trigger_type == TriggerType::NixChannelPolling {
+            errors.push(
+                format!("tasks.{}.triggers.{index}.type", task.name),
+                "A nix_channel_polling trigger needs enable_nix_channels on the project.",
+            );
+        }
     }
 }
 
@@ -380,6 +404,49 @@ mod validate_task_triggers_tests {
             "{}",
             errors[0].message
         );
+    }
+
+    #[test]
+    fn nix_channel_polling_trigger_needs_the_project_setting() {
+        let state = |enable_nix_channels: bool| -> crate::config::StateConfiguration {
+            serde_json::from_value(serde_json::json!({
+                "projects": { "acme": {
+                    "name": "acme",
+                    "display_name": "Acme",
+                    "private_key_file": "/run/secrets/key",
+                    "public": false,
+                    "created_by": "alice",
+                    "enable_nix_channels": enable_nix_channels,
+                } },
+            }))
+            .unwrap()
+        };
+        let task: StateTask = serde_json::from_value(serde_json::json!({
+            "name": "web",
+            "project": "acme",
+            "display_name": "Web",
+            "repository": "https://example.com/acme/web.git",
+            "created_by": "alice",
+            "triggers": [
+                { "type": "polling" },
+                { "type": "nix_channel_polling", "config": { "interval_secs": 600 } },
+            ],
+        }))
+        .unwrap();
+
+        let fields_for = |enable_nix_channels: bool| {
+            let config = state(enable_nix_channels);
+            let mut errors = ErrorCollector::new();
+            validate_nix_channel_triggers(&EntityLookup::new(&config), &task, &mut errors);
+            errors
+                .into_errors()
+                .into_iter()
+                .map(|e| e.field)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(fields_for(false), ["tasks.web.triggers.1.type"]);
+        assert!(fields_for(true).is_empty());
     }
 
     #[test]
