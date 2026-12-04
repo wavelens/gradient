@@ -89,6 +89,10 @@
     </div>
   </div>
 
+  @if (proj.kind === 'build_and_publish_channel') {
+    <app-task-channel-panel class="pad task-info" [project]="projectName" [task]="proj" />
+  }
+
   @if (requestedEvaluationNotFound()) {
     <gr-message-banner class="pad" type="warning">Evaluation not found. Showing the latest evaluation.</gr-message-banner>
   }

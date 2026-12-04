@@ -26,6 +26,7 @@ import {
   MessageBannerComponent,
   PageLayoutComponent,
   RowComponent,
+  SelectButtonComponent,
   SelectComponent,
   SettingsSectionComponent,
   SubmitDirective,
@@ -36,8 +37,10 @@ import { NameFieldsComponent, RenameUrlNameComponent, fieldChecks, injectRevealF
 import { wildcardError } from '../wildcard-error';
 import { RESERVED_TASK_NAMES } from '../connect-repository/connect-repository.component';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
-import { TaskResponse, ConcurrencyPolicy, PatchTaskRequest } from '@core/models';
+import { TaskResponse, ConcurrencyPolicy, PatchTaskRequest, TaskKind } from '@core/models';
 import { injectTaskAccess } from '@core/resolvers/inject-access';
+import { injectProject } from '@core/resolvers/project-access.resolver';
+import { taskKindOptions } from '../task-kind-options';
 import { links } from '@shared/routing';
 import { TaskSettingsNavigationComponent } from '../task-settings-navigation/task-settings-navigation.component';
 
@@ -54,6 +57,8 @@ interface TaskForm {
   only_evaluate: boolean;
   restrict_evaluation_fetches: boolean;
   extra_allowed_uri_prefixes: string;
+  kind: TaskKind;
+  channel_branch: string;
 }
 
 @Component({
@@ -68,6 +73,7 @@ interface TaskForm {
     ButtonComponent,
     InputDirective,
     SelectComponent,
+    SelectButtonComponent,
     CheckboxComponent,
     LoadStateComponent,
     WritableDirective,
@@ -104,6 +110,8 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
   private saveArea = viewChild<ElementRef<HTMLElement>>('saveArea');
 
   access = injectTaskAccess();
+  private project = injectProject();
+  protected readonly taskKindOptions = taskKindOptions;
 
   loading = signal(true);
   loadError = signal<unknown>(null);
@@ -128,6 +136,9 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     RESERVED_TASK_NAMES,
   );
   hasCreateTaskPermission = computed(() => this.task()?.permissions.includes('createTask') ?? false);
+  showsTaskKindChoice = computed(
+    () => (this.project()?.enable_nix_channels ?? false) || this.task()?.kind === 'build_and_publish_channel',
+  );
 
   projectName = '';
   taskName = '';
@@ -147,6 +158,8 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
     only_evaluate: false,
     restrict_evaluation_fetches: false,
     extra_allowed_uri_prefixes: '',
+    kind: 'build_only',
+    channel_branch: '',
   };
   private savedForm: TaskForm = { ...this.formData };
   readonly unsaved = unsavedChanges(() => this.formData, 'Task Settings');
@@ -173,8 +186,14 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
       : null;
   }
 
+  get channelBranchError(): string | null {
+    return this.formData.kind === 'build_and_publish_channel' && !this.formData.channel_branch.trim()
+      ? 'Enter the branch for the channel.'
+      : null;
+  }
+
   get saveBlockedReason(): string | null {
-    return this.displayNameError || this.wildcardError || this.keepEvaluationsError || this.extraAllowedUriPrefixesError
+    return this.displayNameError || this.wildcardError || this.keepEvaluationsError || this.extraAllowedUriPrefixesError || this.channelBranchError
       ? 'Fix the marked fields to save.'
       : null;
   }
@@ -233,6 +252,8 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
           only_evaluate: task.only_evaluate,
           restrict_evaluation_fetches: task.restrict_evaluation_fetches,
           extra_allowed_uri_prefixes: task.extra_allowed_uri_prefixes.join('\n'),
+          kind: task.kind,
+          channel_branch: task.channel_branch ?? '',
         };
         this.savedForm = { ...this.formData };
         this.unsaved.mark();
@@ -252,10 +273,14 @@ export class TaskSettingsComponent implements OnInit, CanComponentDeactivate {
       return;
     }
     const saved = this.savedForm;
-    const { extra_allowed_uri_prefixes, ...fields } = this.formData;
+    const { extra_allowed_uri_prefixes, kind, channel_branch, ...fields } = this.formData;
     const patch: PatchTaskRequest = Object.fromEntries(
       Object.entries(fields).filter(([key, value]) => saved[key as keyof TaskForm] !== value),
     );
+    if (kind !== saved.kind || channel_branch !== saved.channel_branch) {
+      patch.kind = kind;
+      patch.channel_branch = kind === 'build_and_publish_channel' ? channel_branch.trim() : null;
+    }
     if (extra_allowed_uri_prefixes !== saved.extra_allowed_uri_prefixes) {
       patch.extra_allowed_uri_prefixes = splitLines(extra_allowed_uri_prefixes);
     }

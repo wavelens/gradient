@@ -15,7 +15,7 @@ import { TaskSettingsComponent } from './task-settings.component';
 import { TasksService } from '@core/services/tasks.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { AccessState } from '@core/models/access.model';
-import type { Permission } from '@core/models';
+import type { Permission, TaskKind } from '@core/models';
 import { ConfigService } from '@core/services/config.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ApiError } from '@core/services/api.service';
@@ -52,13 +52,16 @@ function taskFor(c: AccessCase) {
     can_trigger: c.canTrigger ?? c.canEdit,
     permissions: (c.canEdit ? ['editTask', 'createTask'] : []) as Permission[],
     branches: [null, 'main'],
+    kind: 'build_only' as TaskKind,
+    channel_branch: null as string | null,
   };
 }
 
-function activatedRouteStub(c: AccessCase): ActivatedRoute {
+function activatedRouteStub(c: AccessCase, enableNixChannels = false): ActivatedRoute {
+  const data = { projectAccess: { project: { name: 'acme', enable_nix_channels: enableNixChannels } } };
   return {
-    snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'demo' }) },
-    data: of({}),
+    snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'demo' }), data },
+    data: of(data),
     parent: { data: of(taskAccessData(asAccess(c), taskFor(c))) },
   } as unknown as ActivatedRoute;
 }
@@ -75,6 +78,8 @@ function setup(
   checkRepository: (...args: unknown[]) => Observable<string> = () => of('abc1234def5678'),
   updateTask: (...args: unknown[]) => Observable<string> = () => of('ok'),
   execEnabled = false,
+  enableNixChannels = false,
+  task: ReturnType<typeof taskFor> = taskFor(c),
 ): ComponentFixture<TaskSettingsComponent> {
   TestBed.configureTestingModule({
     imports: [TaskSettingsComponent],
@@ -82,10 +87,10 @@ function setup(
       provideRouter([]),
       provideHttpClient(),
       provideHttpClientTesting(),
-      { provide: ActivatedRoute, useValue: activatedRouteStub(c) },
+      { provide: ActivatedRoute, useValue: activatedRouteStub(c, enableNixChannels) },
       {
         provide: TasksService,
-        useValue: { getTaskInfo: () => of(taskFor(c)), checkRepository, updateTask },
+        useValue: { getTaskInfo: () => of(task), checkRepository, updateTask },
       },
       {
         provide: ProjectsService,
@@ -101,6 +106,35 @@ function setup(
   fixture.detectChanges();
   return fixture;
 }
+
+describe('TaskSettingsComponent - task kind', () => {
+  const editor = { managed: false, canEdit: true };
+
+  it('shows no kind choice for a build task while the project has Nix channels off', () => {
+    const fixture = setup(editor);
+    expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="task-kind"]')).toBeNull();
+  });
+
+  it('keeps the kind choice for a channel task after the project turned Nix channels off', async () => {
+    const fixture = setup(editor, undefined, undefined, false, false, { ...taskFor(editor), kind: 'build_and_publish_channel', channel_branch: 'main' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="task-kind"] [aria-checked="true"]')?.textContent?.trim()).toBe('Build and publish channel');
+    expect(root.querySelector<HTMLInputElement>('#task-channel-branch')?.value).toBe('main');
+  });
+
+  it('sends kind and channel branch together when the task becomes a channel task', () => {
+    const updateTask = vi.fn(() => of('ok'));
+    const fixture = setup(editor, undefined, updateTask, false, true);
+    const comp = fixture.componentInstance;
+    comp.formData.kind = 'build_and_publish_channel';
+    expect(comp.saveBlockedReason).not.toBeNull();
+    comp.formData.channel_branch = ' main ';
+    comp.saveSettings();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { kind: 'build_and_publish_channel', channel_branch: 'main' });
+  });
+});
 
 describe('TaskSettingsComponent - access gating', () => {
   it('hides Save Changes when access is read-only', () => {

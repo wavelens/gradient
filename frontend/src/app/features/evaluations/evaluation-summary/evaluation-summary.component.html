@@ -38,6 +38,25 @@
         <gr-waiting-notice slot="banner" banner [reason]="ev.waiting_reason" [project]="project" [access]="waitingAccess()" [pendingJobLink]="pendingJobLink()" />
       }
 
+      @if (ev.flake_generated) {
+        <gr-message-banner type="info" icon="description" data-testid="generated-flake">
+          <strong>Evaluated through a generated flake.nix</strong>
+          <p class="generated-flake-text">The repository does not include a flake.nix. Gradient generated a flake.nix to read these Nix channel versions.</p>
+          @if (ev.pinned_channel_versions?.length) {
+            <ul class="channel-pins">
+              @for (pin of ev.pinned_channel_versions; track pin.name) {
+                <li>
+                  <span class="mono">&lt;{{ pin.name }}&gt;</span>
+                  <span class="mono" [title]="pin.url">{{ pin.locked_url }}</span>
+                  <span class="mono">{{ pin.nar_hash }}</span>
+                  <span>{{ pin.last_modified * 1000 | date: 'yyyy-MM-dd HH:mm' }}</span>
+                </li>
+              }
+            </ul>
+          }
+        </gr-message-banner>
+      }
+
       @if (countTiles().length) {
         <gr-card-grid min="150px">
           @for (tile of countTiles(); track tile.label) {

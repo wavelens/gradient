@@ -49,6 +49,24 @@
 
 .fixed { color: var(--gr-status-success-text); }
 
+.generated-flake-text { margin: $spacing-xs 0; }
+
+.channel-pins {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-xs;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: $font-size-sm;
+
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: $spacing-xs $spacing-md;
+    overflow-wrap: anywhere;
+  }
+}
 h2 {
   margin-top: $space-section;
   font-size: $font-size-lg;

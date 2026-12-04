@@ -29,6 +29,7 @@ import { ProjectsService } from '@core/services/projects.service';
 import { EMPTY, catchError, merge, tap } from 'rxjs';
 import { CurrentTimeSignal, formatDuration, relativeTime, serverTime } from '@shared/text';
 import { TaskCardComponent } from '../task-card/task-card.component';
+import { ProjectChannelTable } from '../project-channel-table/project-channel-table.component';
 
 @Component({
   selector: 'app-project-detail',
@@ -45,6 +46,7 @@ import { TaskCardComponent } from '../task-card/task-card.component';
     StarButtonComponent,
     ProjectReadinessCardComponent,
     TaskCardComponent,
+    ProjectChannelTable,
   ],
   templateUrl: './project-detail.component.html',
   styleUrl: './project-detail.component.scss',

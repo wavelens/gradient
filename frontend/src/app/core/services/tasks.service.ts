@@ -26,6 +26,7 @@ import {
   TaskCommitStatusPostAttempt,
   RepositoryAccessCheckRequest,
   DuplicateTaskRequest,
+  TaskChannelResponse,
 } from '@core/models';
 
 @Injectable({ providedIn: 'root' })
@@ -109,6 +110,10 @@ export class TasksService {
   checkRepository(project: string, task: string, repository: string): Observable<string> {
     const body: CheckRepositoryRequest = { repository };
     return this.api.post<string>(`tasks/${project}/${task}/check-repository`, body);
+  }
+
+  getTaskChannel(project: string, task: string): Observable<TaskChannelResponse> {
+    return this.api.get<TaskChannelResponse>(`tasks/${project}/${task}/channel`);
   }
 
   getRepository(project: string, task: string): Observable<TaskRepositoryResponse> {

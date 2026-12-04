@@ -5,6 +5,7 @@
  */
 
 import { repositoryWebUrl } from '@shared/evaluation';
+import type { TaskKind } from '@core/models';
 
 export type ConnectRepositoryWizardStep = 'repository' | 'git-host' | 'access' | 'triggers';
 
@@ -21,6 +22,8 @@ export interface SavedConnectRepositoryWizardInput {
     branch: string;
     polling: boolean;
     nix_channel_polling?: boolean;
+    kind?: TaskKind;
+    channel_branch?: string;
     cron: string;
     exec_enabled: boolean;
   };

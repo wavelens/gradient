@@ -264,4 +264,30 @@ describe('EvaluationSummaryComponent', () => {
     fixture.detectChanges();
     expect(sections(fixture)).toContain('Fixed 1');
   });
+
+  it('shows no generated flake.nix banner for a flake repository', () => {
+    const fixture = setup(SUMMARY);
+    expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="generated-flake"]')).toBeNull();
+  });
+
+  it('names the pinned channel versions of an evaluation through a generated flake.nix', () => {
+    const fixture = setup(SUMMARY, {
+      ...EVALUATION,
+      flake_generated: true,
+      pinned_channel_versions: [{
+        name: 'nixpkgs',
+        url: 'https://nixos.org/channels/nixos-unstable/nixexprs.tar.xz',
+        locked_url: 'https://releases.nixos.org/nixos/unstable/nixos-26.11pre1/nixexprs.tar.xz',
+        nar_hash: 'sha256-abc=',
+        last_modified: 1796385600,
+      }],
+    });
+    const banner = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="generated-flake"]');
+    const bannerText = (banner?.textContent ?? '').replace(/\s+/g, ' ');
+    expect(bannerText).toContain('Evaluated through a generated flake.nix');
+    expect(bannerText).toContain('<nixpkgs>');
+    expect(bannerText).toContain('nixos-26.11pre1/nixexprs.tar.xz');
+    expect(bannerText).toContain('sha256-abc=');
+    expect(banner?.querySelectorAll('.channel-pins li').length).toBe(1);
+  });
 });

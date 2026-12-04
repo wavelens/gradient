@@ -1,0 +1,81 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+@use '@gradient/ui/styles/variables' as *;
+
+:host {
+  display: block;
+}
+
+.channel-panel {
+  display: flex;
+  flex-direction: column;
+  gap: $space-pair;
+  border: 1px solid var(--gr-border);
+  border-radius: $border-radius-md;
+  padding: $spacing-md;
+}
+
+.channel-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: $space-pair $spacing-md;
+  margin: 0;
+  font-size: $font-size-sm;
+
+  dt {
+    color: var(--gr-text-secondary);
+  }
+
+  dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $space-pair;
+    margin: 0;
+    min-width: 0;
+  }
+}
+
+.channel-subscribe {
+  .channel-facts & {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  gr-copy-field {
+    width: 100%;
+  }
+}
+
+.channel-history {
+  display: flex;
+  flex-wrap: wrap;
+  gap: $space-pair $spacing-md;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+
+  li {
+    display: inline-flex;
+    gap: $spacing-xs;
+  }
+}
+
+.held-back {
+  color: var(--gr-status-danger-text);
+  font-weight: 600;
+}
+
+@media (max-width: $breakpoint-sm) {
+  .channel-facts {
+    grid-template-columns: minmax(0, 1fr);
+
+    dd {
+      margin-bottom: $spacing-sm;
+    }
+  }
+}
