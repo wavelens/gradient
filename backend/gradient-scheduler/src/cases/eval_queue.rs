@@ -368,7 +368,9 @@ async fn a_waiting_evaluation_is_queued_again_when_an_eval_worker_connects_to_an
     assert_eq!(waiting_state(&case, e1).await.0, EvaluationStatus::Waiting);
 
     let second = case.second_instance().await;
-    second.connect(W2, w_all()).await;
+    second
+        .connect_for_projects(W2, w_all(), &[case.db.project_of(e1).await])
+        .await;
     second
         .scheduler
         .publish_changed_worker_states()
