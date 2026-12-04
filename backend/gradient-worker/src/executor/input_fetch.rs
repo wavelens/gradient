@@ -28,7 +28,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::proto::job::JobUpdater;
 use gradient_worker_client::connection::ProtoWriter;
@@ -344,12 +344,16 @@ async fn fetch_immutable_url(url: &str) -> Option<String> {
             return None;
         }
     };
-    let target = response
+    let Some(target) = response
         .headers()
         .get_all(reqwest::header::LINK)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .find_map(find_immutable_link_url)?;
+        .find_map(find_immutable_link_url)
+    else {
+        debug!(%url, status = %response.status(), "no Link header with rel=\"immutable\" on the channel tarball, locking the channel URL itself");
+        return None;
+    };
     let mut immutable = url::Url::parse(url).ok()?.join(&target).ok()?;
     let kept: Vec<(String, String)> = immutable
         .query_pairs()
