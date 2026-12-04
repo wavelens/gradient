@@ -305,6 +305,7 @@ async fn fetch_from_upstream(
     }
 
     let found = gradient_core::upstream::find_first_signed_upstream_narinfo(
+        db,
         http,
         &upstream_caches,
         path_hash,

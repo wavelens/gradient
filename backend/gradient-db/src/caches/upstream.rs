@@ -44,6 +44,7 @@ pub struct UpstreamEndpoint {
     pub url: ValidatedHttpBaseUrl,
     pub public_key: Option<String>,
     pub http1_only: bool,
+    pub never_copy_to_cache: bool,
     pub avg_latency_ms: Option<f64>,
     pub hit_rate: Option<f64>,
 }
@@ -151,18 +152,29 @@ pub async fn gradient_proto_upstream_caches_for_project<C: ConnectionTrait>(
 const SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE: &str = "cu.kind = 2 AND cu.mode <> 2 AND cu.active \
      AND cu.url IS NOT NULL AND cu.encrypted_credential IS NULL";
 
-fn upstream_endpoints_sql(window_minutes: i64) -> String {
+fn upstream_select_sql(window_minutes: i64, join: &str, filter: &str) -> String {
     format!(
         "SELECT cu.id AS id, cu.url AS url, cu.public_key AS public_key, cu.http1_only AS http1_only, \
+                cu.never_copy_to_cache AS never_copy_to_cache, \
                 SUM(um.latency_ms_sum) / NULLIF(SUM(um.request_count), 0) AS avg_latency_ms, \
                 SUM(um.narinfo_hits)::float8 \
                   / NULLIF(SUM(um.narinfo_hits + um.narinfo_misses), 0) AS hit_rate \
          FROM cache_upstream cu \
-         JOIN project_cache oc ON oc.cache = cu.cache \
+         {join} \
          LEFT JOIN upstream_metric um ON um.upstream_url = cu.url \
               AND um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '{window_minutes} minutes' \
-         WHERE oc.project = $1 AND oc.mode <> 2 AND {SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE} \
-         GROUP BY cu.id, cu.url, cu.public_key, cu.http1_only",
+         WHERE {filter} \
+         GROUP BY cu.id, cu.url, cu.public_key, cu.http1_only, cu.never_copy_to_cache",
+    )
+}
+
+fn upstream_endpoints_sql(window_minutes: i64) -> String {
+    upstream_select_sql(
+        window_minutes,
+        "JOIN project_cache oc ON oc.cache = cu.cache",
+        &format!(
+            "oc.project = $1 AND oc.mode <> 2 AND {SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE}"
+        ),
     )
 }
 
@@ -220,24 +232,47 @@ pub async fn upstream_endpoints_for_project<C: ConnectionTrait>(
         ))
         .await?;
 
-    let endpoints = rows
-        .into_iter()
-        .filter_map(|r| {
-            let id: uuid::Uuid = r.try_get("", "id").ok()?;
-            let id = CacheUpstreamId::new(id);
-            let url: String = r.try_get("", "url").ok()?;
-            Some(UpstreamEndpoint {
-                url: parse_stored_upstream_cache_url(id, &url)?,
-                id,
-                public_key: r.try_get("", "public_key").ok().flatten(),
-                http1_only: r.try_get("", "http1_only").unwrap_or(false),
-                avg_latency_ms: r.try_get("", "avg_latency_ms").ok(),
-                hit_rate: r.try_get("", "hit_rate").ok(),
-            })
-        })
-        .collect();
+    Ok(rows.iter().filter_map(endpoint_from_row).collect())
+}
 
-    Ok(endpoints)
+crate::sql_fn! {
+    UPSTREAM_ENDPOINTS_BY_IDS = || upstream_select_sql(
+        60,
+        "",
+        "cu.id = ANY($1) AND cu.active AND cu.encrypted_credential IS NULL",
+    ),
+        params = [NewUuids(8)];
+}
+
+pub async fn upstream_endpoints_by_ids<C: ConnectionTrait>(
+    db: &C,
+    ids: &[CacheUpstreamId],
+) -> Result<Vec<UpstreamEndpoint>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|id| id.into_inner()).collect();
+    Ok(db
+        .query_all_raw(UPSTREAM_ENDPOINTS_BY_IDS.bind([ids.into()]))
+        .await?
+        .iter()
+        .filter_map(endpoint_from_row)
+        .collect())
+}
+
+fn endpoint_from_row(r: &sea_orm::QueryResult) -> Option<UpstreamEndpoint> {
+    let id = CacheUpstreamId::new(r.try_get("", "id").ok()?);
+    let url: String = r.try_get("", "url").ok()?;
+    Some(UpstreamEndpoint {
+        url: parse_stored_upstream_cache_url(id, &url)?,
+        id,
+        public_key: r.try_get("", "public_key").ok().flatten(),
+        http1_only: r.try_get("", "http1_only").unwrap_or(false),
+        never_copy_to_cache: r.try_get("", "never_copy_to_cache").unwrap_or(false),
+        avg_latency_ms: r.try_get("", "avg_latency_ms").ok(),
+        hit_rate: r.try_get("", "hit_rate").ok(),
+    })
 }
 
 crate::sql! {
@@ -505,6 +540,66 @@ mod tests {
 
         let ids: Vec<CacheUpstreamId> = endpoints.iter().map(|e| e.id).collect();
         assert_eq!(ids, [open.id]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn list_active_upstreams_by_ids() {
+        use gradient_entity::cache_upstream::UpstreamCredentialScheme;
+        use gradient_fixtures::rows;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let connection = db.connection();
+        crate::rows::insert::<gradient_entity::user::Entity, _>(&connection, rows::user())
+            .await
+            .expect("insert user");
+        crate::rows::insert::<gradient_entity::cache::Entity, _>(&connection, rows::cache())
+            .await
+            .expect("insert cache");
+        let upstream = |url: &str| {
+            rows::external_upstream(
+                CacheUpstreamId::now_v7(),
+                rows::cache().id,
+                url,
+                "upstream.example-1:key",
+            )
+        };
+        let never_copy = MCacheUpstream {
+            never_copy_to_cache: true,
+            ..upstream("https://never-copy.example")
+        };
+        let inactive = MCacheUpstream {
+            active: false,
+            ..upstream("https://inactive.example")
+        };
+        let credentialed = MCacheUpstream {
+            encrypted_credential: Some("c2VjcmV0LWNpcGhlcnRleHQ=".into()),
+            credential_scheme: Some(UpstreamCredentialScheme::Basic),
+            ..upstream("https://private.example")
+        };
+        for row in [&never_copy, &inactive, &credentialed] {
+            crate::rows::insert::<ECacheUpstream, _>(&connection, row.clone())
+                .await
+                .expect("insert upstream cache");
+        }
+
+        let endpoints =
+            upstream_endpoints_by_ids(&connection, &[never_copy.id, inactive.id, credentialed.id])
+                .await
+                .expect("list upstream endpoints");
+
+        let listed: Vec<_> = endpoints
+            .iter()
+            .map(|e| (e.id, e.never_copy_to_cache, e.url.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(
+                never_copy.id,
+                true,
+                "https://never-copy.example".parse().unwrap()
+            )]
+        );
         db.finish().await;
     }
 
