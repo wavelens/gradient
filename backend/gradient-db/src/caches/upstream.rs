@@ -21,7 +21,7 @@ use sea_orm::{
     TransactionTrait,
 };
 
-use gradient_types::ids::{CacheId, CacheUpstreamId, EvaluationId, ProjectId};
+use gradient_types::ids::{CacheId, CacheUpstreamId, DerivationId, EvaluationId, ProjectId};
 use gradient_util::http_base_url::{
     ValidatedHttpBaseUrl,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
@@ -280,6 +280,122 @@ fn endpoint_from_row(r: &sea_orm::QueryResult) -> Option<UpstreamEndpoint> {
         avg_latency_ms: r.try_get("", "avg_latency_ms").ok(),
         hit_rate: r.try_get("", "hit_rate").ok(),
     })
+}
+
+crate::sql! {
+    HELD_OUTPUTS_BY_STORE_HASH_SQL = "SELECT DISTINCT o.hash AS hash, o.verified_by_upstream AS upstream \
+         FROM derivation_output o \
+         JOIN cache_upstream cu ON cu.id = o.verified_by_upstream \
+         WHERE o.hash = ANY($1) AND o.external_url IS NOT NULL \
+           AND cu.never_copy_to_cache AND cu.active",
+        params = [CachedPathHashes(64)];
+
+    WRITE_NEVER_COPY_OUTPUTS_SQL = "WITH hit AS (\
+             SELECT h.hash, h.upstream, h.url \
+             FROM unnest($1::text[], $2::uuid[], $3::text[]) AS h(hash, upstream, url) \
+             JOIN cache_upstream cu ON cu.id = h.upstream \
+             WHERE cu.never_copy_to_cache AND cu.active), \
+         written AS (\
+             UPDATE derivation_output o SET external_url = hit.url, verified_by_upstream = hit.upstream \
+             FROM hit \
+             WHERE o.hash = hit.hash AND o.derivation = ANY($4::uuid[]) \
+               AND NOT EXISTS (SELECT 1 FROM cache_upstream cur \
+                               WHERE cur.id = o.verified_by_upstream \
+                                 AND cur.never_copy_to_cache AND cur.active) \
+             RETURNING o.hash) \
+         SELECT hash FROM written \
+         UNION \
+         SELECT o.hash FROM derivation_output o \
+         JOIN hit ON hit.hash = o.hash \
+         JOIN cache_upstream cur ON cur.id = o.verified_by_upstream \
+         WHERE o.external_url IS NOT NULL AND cur.never_copy_to_cache AND cur.active",
+        params = [
+            CachedPathHashes(64),
+            NewUuids(64),
+            Texts("https://cache.example/nar/x.nar", 64),
+            DerivationIds(64)
+        ];
+}
+
+pub async fn held_outputs_for_store_hashes<C: ConnectionTrait>(
+    db: &C,
+    hashes: &[String],
+) -> Result<Vec<(String, CacheUpstreamId)>, DbErr> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    db.query_all_raw(HELD_OUTPUTS_BY_STORE_HASH_SQL.bind([hashes.to_vec().into()]))
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get("", "hash")?,
+                CacheUpstreamId::new(r.try_get("", "upstream")?),
+            ))
+        })
+        .collect()
+}
+
+/// Store hashes with no row for a derivation output stay out of the result.
+/// Workers still upload those paths.
+pub async fn write_never_copy_outputs(
+    ctx: &crate::DbContext,
+    hits: &[(String, CacheUpstreamId, String)],
+) -> Result<Vec<String>, DbErr> {
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hashes: Vec<String> = hits.iter().map(|(hash, _, _)| hash.clone()).collect();
+    let upstreams: Vec<uuid::Uuid> = hits.iter().map(|(_, id, _)| id.into_inner()).collect();
+    let urls: Vec<String> = hits.iter().map(|(_, _, url)| url.clone()).collect();
+
+    let txn = ctx.worker_db.begin().await?;
+    let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, &hashes).await?;
+    producers.sort_unstable();
+    producers.dedup();
+    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &producers).await?;
+    let complete_before: std::collections::HashSet<DerivationId> =
+        crate::graph::runtime_can_start::complete_locked_builds(&seed_lock)
+            .await?
+            .into_iter()
+            .collect();
+    let incomplete_build_ids: Vec<DerivationId> = producers
+        .iter()
+        .copied()
+        .filter(|d| !complete_before.contains(d))
+        .collect();
+
+    let producer_ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
+    let held = txn
+        .query_all_raw(WRITE_NEVER_COPY_OUTPUTS_SQL.bind([
+            hashes.into(),
+            upstreams.into(),
+            urls.into(),
+            producer_ids.into(),
+        ]))
+        .await?
+        .iter()
+        .map(|r| r.try_get::<String>("", "hash"))
+        .collect::<Result<Vec<_>, DbErr>>()?;
+
+    let seeded =
+        crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &incomplete_build_ids)
+            .await?;
+    let mut changes = Vec::new();
+    let mut marked = Vec::new();
+    if !seeded.complete.is_empty() {
+        let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.complete).await?;
+        let fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
+        changes = fetchable.changes;
+        marked = fetchable.marked;
+    }
+    txn.commit().await?;
+
+    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(marked);
+    crate::status::emit_transition_effects(ctx, &changes).await?;
+    Ok(held)
 }
 
 crate::sql! {

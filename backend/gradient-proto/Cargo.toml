@@ -64,3 +64,4 @@ gradient-fixtures = { workspace = true }
 gradient-graph = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 tracing-subscriber = { workspace = true }
+wiremock     = { workspace = true }

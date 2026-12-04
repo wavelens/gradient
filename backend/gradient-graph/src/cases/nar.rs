@@ -858,3 +858,85 @@ async fn a_commit_stores_the_content_address_of_its_path() {
     case.zero_drift("the commit").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn a_locally_built_output_held_upstream_completes() {
+    use gradient_entity::cache_upstream::CacheUpstreamKind;
+    use gradient_entity::ids::{CacheId, CacheUpstreamId};
+    use gradient_entity::project_cache::CacheSubscriptionMode;
+
+    let (e1, never_copy) = (EvaluationId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(X)
+            .walked()
+            .entry_point("pkg.x")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(X_OUT)
+            .depends_on(A)
+            .derivation(A)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(Completed)
+            .runtime_depends_on(B)
+            .derivation(B)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(Building)
+            .attempt(AttemptOutcome::Running, None)
+            .cached_output(A)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                never_copy,
+                "https://never-copy.example",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .never_copy_to_cache(),
+    )
+    .await;
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.missing_runtime_deps, a.fetchable),
+        (1, false),
+        "before: sb(A)"
+    );
+
+    let held = gradient_db::caches::upstream::write_never_copy_outputs(
+        &case.ctx,
+        &[(
+            B_OUT.to_owned(),
+            never_copy,
+            "https://never-copy.example/nar/b.nar".to_owned(),
+        )],
+    )
+    .await
+    .expect("the hold is written");
+
+    assert_eq!(held, vec![B_OUT.to_owned()], "after 1: held hashes");
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.missing_runtime_deps, a.fetchable),
+        (0, true),
+        "after 1: the runtime dependent sb(A) sees the held output"
+    );
+    case.zero_drift("step 1").await;
+
+    case.build_completed(B).await;
+
+    let b = case.sb(B).await;
+    assert_eq!((b.status, b.fetchable), (Completed, true), "after 2: sb(B)");
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
