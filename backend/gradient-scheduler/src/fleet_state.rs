@@ -84,7 +84,15 @@ impl Scheduler {
         {
             Ok(states) => states
                 .into_iter()
-                .filter_map(|state| serde_json::from_value::<WorkerLoadAndJobs>(state).ok())
+                .filter_map(
+                    |state| match serde_json::from_value::<WorkerLoadAndJobs>(state) {
+                        Ok(state) => Some(state),
+                        Err(e) => {
+                            warn!(error = %e, "Skipped a worker state of another server instance that this server version can't read.");
+                            None
+                        }
+                    },
+                )
                 .filter(|state| !local.contains(state.worker.id.as_str()))
                 .collect(),
             Err(e) => {
@@ -101,13 +109,17 @@ impl Scheduler {
         Ok(workers)
     }
 
-    pub async fn active_jobs_all_instances(&self) -> Vec<BoardActiveJob> {
-        let local = self.board_workers().await.unwrap_or_default();
+    pub async fn all_instances_workers_and_active_jobs(
+        &self,
+    ) -> anyhow::Result<(Vec<WorkerInfo>, Vec<BoardActiveJob>)> {
+        let mut workers = self.board_workers().await?;
         let mut jobs = self.board_active_jobs().await;
-        for state in self.other_instance_worker_states(&local).await {
+        let others = self.other_instance_worker_states(&workers).await;
+        for state in others {
             jobs.extend(state.active_jobs);
+            workers.push(state.worker);
         }
-        jobs
+        Ok((workers, jobs))
     }
 
     pub async fn metrics_snapshot(&self) -> anyhow::Result<(usize, usize, usize)> {

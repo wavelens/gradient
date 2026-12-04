@@ -2685,7 +2685,11 @@ async fn fleet_views_count_the_workers_and_running_jobs_of_both_instances() {
         vec![W2.to_owned()],
         "the first instance has not written its worker state yet"
     );
-    let jobs = case.scheduler.active_jobs_all_instances().await;
+    let (_, jobs) = case
+        .scheduler
+        .all_instances_workers_and_active_jobs()
+        .await
+        .expect("fleet");
     assert!(
         matches!(jobs.as_slice(), [job] if job.worker_id == W2),
         "{jobs:?}"

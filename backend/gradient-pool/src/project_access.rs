@@ -49,7 +49,7 @@ impl Serialize for ProjectAccess {
 impl<'de> Deserialize<'de> for ProjectAccess {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(Option::<HashSet<ProjectId>>::deserialize(deserializer)?
-            .map_or(Self::AllProjects, Self::OnlyListedProjects))
+            .map_or_else(Self::no_project_access, Self::OnlyListedProjects))
     }
 }
 
@@ -100,9 +100,16 @@ mod tests {
     }
 
     #[test]
+    fn a_null_project_access_reads_back_as_no_project() {
+        assert_eq!(
+            serde_json::from_value::<ProjectAccess>(serde_json::Value::Null).unwrap(),
+            ProjectAccess::no_project_access()
+        );
+    }
+
+    #[test]
     fn project_access_reads_back_what_it_wrote() {
         for access in [
-            ProjectAccess::AllProjects,
             ProjectAccess::no_project_access(),
             ProjectAccess::OnlyListedProjects(HashSet::from([ProjectId::now_v7()])),
         ] {

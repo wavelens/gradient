@@ -16,7 +16,7 @@ use sea_orm::sqlx::postgres::{PgListener, PgPoolOptions};
 use sea_orm::sqlx::{AssertSqlSafe, PgPool, raw_sql};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 use tokio::sync::Notify;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::server_instance::LOCK_CONNECTION_TCP_TIMEOUT_SQL;
 
@@ -119,13 +119,13 @@ impl Listener {
                 }
                 Ok(Ok(None)) => {
                     warn!(
-                        "The connection for Postgres notifications dropped and reconnected. Wake all subscribers, because messages can go missing."
+                        "The connection for Postgres notifications dropped. The listener can reconnect on the next read. Wake all subscribers, because messages can get lost."
                     );
                     self.wake_all();
                     true
                 }
                 Ok(Err(e)) => {
-                    warn!(error = %e, "The connection for Postgres notifications failed. The server opened a new connection and started all subscribers.");
+                    warn!(error = %e, "The connection for Postgres notifications failed. Opening a new connection.");
                     false
                 }
                 Err(_) => probe(&mut listener).await,
@@ -144,6 +144,9 @@ impl Listener {
             match open(source).await {
                 Ok(listener) => {
                     self.wake_all();
+                    info!(
+                        "Opened a new connection for Postgres notifications and woke all subscribers."
+                    );
                     return Some(listener);
                 }
                 Err(e) => warn!(
