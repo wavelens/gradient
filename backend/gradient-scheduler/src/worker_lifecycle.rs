@@ -466,7 +466,8 @@ impl Scheduler {
                 self.requeue_disconnected_worker_orphaned_jobs_and_settle_lost_cluster_members(
                     worker_id, gone,
                 )
-                .await
+                .await;
+                self.requeue_unreclaimed(Instant::now()).await;
             }
             Err(e) => {
                 warn!(error = %e, %worker_id, "The scheduler core did not respond to the unregister call. Worker jobs don't return to the queue at this point. A recovery sweep can pick them up later.");
@@ -487,14 +488,21 @@ impl Scheduler {
         worker_id: &str,
         gone: crate::jobs::Disconnected,
     ) {
-        build::close_dispatch_rows_and_requeue_jobs(
-            &self.db,
-            &self.graph,
-            &gone.requeued,
-            &gone.observed_peak_ram_mb,
-            gradient_graph::OrphanCause::WorkerLost,
-        )
-        .await;
+        match abandon_jobs_on_closed_connections(&self.db.worker_db, &gone.requeued).await {
+            Ok(closed) => {
+                build::requeue_closed_keys(
+                    &self.db,
+                    &self.graph,
+                    &closed,
+                    &gone.observed_peak_ram_mb,
+                    gradient_graph::OrphanCause::WorkerLost,
+                )
+                .await
+            }
+            Err(e) => {
+                warn!(error = %e, %worker_id, "Could not close the job rows for the disconnected worker. A sweep for lost jobs can close them later and requeue them.");
+            }
+        }
         for lost in gone.cluster_members {
             let report = crate::cluster::MemberReport::Lost {
                 job: lost.job,

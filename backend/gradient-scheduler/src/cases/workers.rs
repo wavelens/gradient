@@ -2434,6 +2434,45 @@ async fn w50_stopped_instance_build_requeued_after_hold() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn w51_a_late_disconnect_without_grace_keeps_the_row_another_instance_took_over() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_all()).await;
+    let (a, a1) = building_on_w1(&case).await;
+
+    second.connect_reclaiming(W1, w_all()).await;
+    let reclaimed = second.reclaim(W1, &[a1]).await;
+    assert_eq!(
+        reattached_keys(&reclaimed),
+        vec![(a.clone(), a1)],
+        "after 2: the second instance reattaches build:A"
+    );
+    drain_signals(&second, &[W1]);
+    second.check("step 2").await;
+
+    case.disconnect(W1).await;
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, None)],
+        "after 3: dj(build:A) stays open on the second instance"
+    );
+    assert_eq!(
+        running(&case.attempts(A).await),
+        vec![Some(a1)],
+        "after 3: att(A) still Running"
+    );
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Building,
+        "after 3: sb(A).status"
+    );
+    second.check("step 3").await;
+
+    second.finish().await;
+    case.finish().await;
+}
+
 async fn building_on_w1(case: &SchedulerCase) -> (String, DispatchedJobId) {
     let a = case.key(A).await;
     case.admit_startable_moves().await;

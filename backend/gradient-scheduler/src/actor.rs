@@ -672,16 +672,19 @@ impl SchedulerCore {
         self.idle.forget_worker(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
-        let gone = if reclaims_jobs && !grace.is_zero() {
-            self.tracker.hold_for_reclaim(
-                worker,
-                Instant::now() + grace,
-                &observed_peak_ram_mb,
-                held_attempts,
-            )
+        let hold = if reclaims_jobs { grace } else { Duration::ZERO };
+        let no_attempts = HashSet::new();
+        let held_attempts = if hold.is_zero() {
+            &no_attempts
         } else {
-            self.tracker.worker_disconnected(worker)
+            held_attempts
         };
+        let gone = self.tracker.hold_for_reclaim(
+            worker,
+            Instant::now() + hold,
+            &observed_peak_ram_mb,
+            held_attempts,
+        );
         self.return_to_pending(&gone.requeued_keys);
         let total = orphaned.len() + gone.requeued.len() + gone.cluster_members.len();
         if total > 0 {
@@ -2150,6 +2153,8 @@ mod tests {
             .observe_build_ram("w1", Some(vec![(build.clone(), 70_000)]));
 
         let gone = core.unregister("w1", Duration::ZERO, &HashSet::new());
+        let unreclaimed = core.tracker.take_unreclaimed(Instant::now());
+        core.return_unreclaimed(&unreclaimed);
 
         assert_eq!(gone.observed_peak_ram_mb.get(&build), Some(&70_000));
         let requeued = core.tracker.pending_job(&build).expect("requeued");
