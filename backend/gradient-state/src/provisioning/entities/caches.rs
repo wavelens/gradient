@@ -14,6 +14,7 @@ use super::super::{
 use crate::config::*;
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose};
+use gradient_db::status::TransitionChange;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::*;
 use gradient_types::consts::{
@@ -33,7 +34,8 @@ impl<'a> StateApplicator<'a> {
         &self,
         state_caches: &HashMap<String, StateCache>,
         team_ids: &HashMap<String, TeamId>,
-    ) -> Result<(), DynError> {
+    ) -> Result<Vec<TransitionChange>, DynError> {
+        let mut transitions = Vec::new();
         let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_map = self.project_lookup().await?;
         let mut applied = Vec::with_capacity(state_caches.len());
@@ -155,8 +157,14 @@ impl<'a> StateApplicator<'a> {
         }
 
         for (cache_id, created_by_id, state_cache) in applied {
-            self.apply_upstream_caches(cache_id, &state_cache.name, &state_cache.upstream_caches)
-                .await?;
+            transitions.extend(
+                self.apply_upstream_caches(
+                    cache_id,
+                    &state_cache.name,
+                    &state_cache.upstream_caches,
+                )
+                .await?,
+            );
 
             self.apply_cache_subscriptions(cache_id, state_cache, &project_map)
                 .await?;
@@ -191,7 +199,7 @@ impl<'a> StateApplicator<'a> {
                 })?;
         }
 
-        Ok(())
+        Ok(transitions)
     }
 
     async fn apply_cache_subscriptions(
@@ -304,7 +312,8 @@ impl<'a> StateApplicator<'a> {
         cache_id: CacheId,
         cache_name: &str,
         upstream_caches: &[StateUpstream],
-    ) -> Result<(), DynError> {
+    ) -> Result<Vec<TransitionChange>, DynError> {
+        let mut transitions = Vec::new();
         let mut unmatched_upstream_rows = ECacheUpstream::find()
             .filter(CCacheUpstream::Cache.eq(cache_id))
             .all(self.db)
@@ -382,13 +391,15 @@ impl<'a> StateApplicator<'a> {
             if updated == stored {
                 continue;
             }
-            gradient_db::caches::upstream::invalidate_upstream_narinfo(
-                self.db,
-                &stored,
-                Some(&updated),
-                credential_changed,
-            )
-            .await?;
+            transitions.extend(
+                gradient_db::caches::upstream::invalidate_upstream_narinfo(
+                    self.db,
+                    &stored,
+                    Some(&updated),
+                    credential_changed,
+                )
+                .await?,
+            );
             gradient_db::rows::update::<ECacheUpstream, _>(
                 self.db,
                 updated.into_active_model().reset_all(),
@@ -397,10 +408,12 @@ impl<'a> StateApplicator<'a> {
         }
 
         for stale in unmatched_upstream_rows {
-            gradient_db::caches::upstream::invalidate_upstream_narinfo(
-                self.db, &stale, None, false,
-            )
-            .await?;
+            transitions.extend(
+                gradient_db::caches::upstream::invalidate_upstream_narinfo(
+                    self.db, &stale, None, false,
+                )
+                .await?,
+            );
             gradient_db::rows::delete::<ECacheUpstream, _>(self.db, stale).await?;
         }
 
@@ -409,7 +422,7 @@ impl<'a> StateApplicator<'a> {
             cache = %cache_name,
             "Applied upstream caches to cache"
         );
-        Ok(())
+        Ok(transitions)
     }
 
     fn build_upstream_row_with_credential(
@@ -1168,6 +1181,59 @@ mod tests {
         assert_eq!(released, (vec![], vec![], vec![]));
     }
 
+    #[tokio::test]
+    async fn test_remove_never_copy_upstream_returns_substituted_build_status() {
+        use gradient_entity::build::BuildStatus;
+        use gradient_entity::cache_upstream::CacheUpstreamKind;
+        use gradient_fixtures::shape::shape;
+
+        let (cache, upstream) = (CacheId::now_v7(), CacheUpstreamId::now_v7());
+        let held_build = format!("{}-held.drv", "h".repeat(32));
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_cache(cache)
+            .upstream(
+                upstream,
+                "https://never-copy.example",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .never_copy_to_cache()
+            .derivation(&held_build)
+            .output(&"6".repeat(32))
+            .build_status(BuildStatus::Substituted)
+            .cache_available()
+            .verified_by(upstream)
+            .into_database()
+            .await;
+        let held = db.shared_build(&held_build).await.derivation;
+        let connection = db.connection();
+        let transaction = sea_orm::TransactionTrait::begin(&connection).await.unwrap();
+        let app = StateApplicator {
+            db: &transaction,
+            crypt_secret_file: "",
+            credentials_dir: Path::new(""),
+            email_enabled: false,
+            user_url_destination_allowlist: &Default::default(),
+        };
+
+        let transitions = app
+            .apply_upstream_caches(cache, "cache", &[])
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        db.finish().await;
+        assert!(
+            transitions
+                .iter()
+                .any(|t| t.derivation == held && t.from == BuildStatus::Substituted),
+            "{transitions:?}"
+        );
+    }
+
     const TEST_UPSTREAM_CREDENTIALS_ENCRYPTION_KEY_SECRET: &str =
         "0123456789abcdef0123456789abcdef";
 
@@ -1234,7 +1300,8 @@ mod tests {
         };
         let result = app
             .apply_upstream_caches(cache.id, &cache.name, upstreams)
-            .await;
+            .await
+            .map(drop);
         if result.is_ok() {
             transaction.commit().await.unwrap();
         }

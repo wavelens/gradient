@@ -72,6 +72,7 @@ impl TemporaryCredentialsDirectoryAndCryptSecretWithStateApply {
             &gradient_util::http_validation::UserUrlDestinationAllowlist::default(),
         )
         .await
+        .map(drop)
     }
 }
 
