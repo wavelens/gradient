@@ -22,6 +22,13 @@ pub fn empty_db() -> DatabaseConnection {
     mock_db().into_connection()
 }
 
+pub fn worker_registration_db() -> DatabaseConnection {
+    mock_db()
+        .append_exec_results([exec_ok()])
+        .append_query_results([vec![gradient_entity::worker_connection::Model::default()]])
+        .into_connection()
+}
+
 pub fn model_to_row_with_was_inserted<M: ModelTrait>(
     row: M,
     was_inserted: bool,

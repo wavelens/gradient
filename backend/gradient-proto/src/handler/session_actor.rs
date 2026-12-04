@@ -886,7 +886,7 @@ pub(in crate::handler) mod tests {
     use super::*;
     use bytes::Bytes;
     use futures::{SinkExt, StreamExt};
-    use gradient_fixtures::mock::empty_db;
+    use gradient_fixtures::mock::{empty_db, worker_registration_db};
     use gradient_test_support::prelude::*;
     use gradient_wire::PROTO_VERSIONS;
     use gradient_wire::codec::{from_bytes, to_bytes};
@@ -1114,7 +1114,7 @@ pub(in crate::handler) mod tests {
     #[tokio::test]
     async fn an_abort_cluster_signal_reaches_the_worker() {
         let (socket, mut client) = connected_pair().await;
-        let state = test_state(empty_db());
+        let state = test_state(worker_registration_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.unwrap();
         let (actor, _join) = Actor::spawn(
@@ -1163,7 +1163,7 @@ pub(in crate::handler) mod tests {
     #[tokio::test]
     async fn pre_warm_vms_reaches_the_worker() {
         let (socket, mut client) = connected_pair().await;
-        let state = test_state(empty_db());
+        let state = test_state(worker_registration_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.unwrap();
         let (actor, _join) = Actor::spawn(
@@ -1212,7 +1212,7 @@ pub(in crate::handler) mod tests {
     #[tokio::test]
     async fn stopping_the_sessions_closes_every_socket_without_a_draining_frame() {
         let (socket, mut client) = connected_pair().await;
-        let state = test_state(empty_db());
+        let state = test_state(worker_registration_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.unwrap();
         let (sessions, sessions_join) = Actor::spawn(
@@ -1318,7 +1318,7 @@ pub(in crate::handler) mod tests {
     #[tokio::test]
     async fn stopping_worker_session_actor_ends_tracked_tasks_without_server_shutdown() {
         let (socket, _client) = connected_pair().await;
-        let state = test_state(empty_db());
+        let state = test_state(worker_registration_db());
         let second_server_state = test_state(empty_db());
         let scheduler = Arc::new(Scheduler::new(Arc::clone(&state)));
         scheduler.spawn_core(None).await.unwrap();

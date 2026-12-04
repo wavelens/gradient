@@ -727,7 +727,9 @@ mod tests {
                 db.append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
             }))
             .db;
-        let state = gradient_test_support::state::TestState::new().build();
+        let state = gradient_test_support::state::test_state(
+            gradient_fixtures::mock::worker_registration_db(),
+        );
         let (session, mut sent, _admitted) = TestSession::new(&state).await;
         let _signals = register_worker_with_secrets(&session.scheduler).await;
 
@@ -780,7 +782,9 @@ mod tests {
             |db| db,
         ))
         .db;
-        let state = gradient_test_support::state::TestState::new().build();
+        let state = gradient_test_support::state::test_state(
+            gradient_fixtures::mock::worker_registration_db(),
+        );
         let (session, mut sent, _admitted) = TestSession::new(&state).await;
         let _signals = register_worker_with_secrets(&session.scheduler).await;
 
@@ -856,10 +860,11 @@ mod tests {
     async fn send_job_with_credentials_checks_project_credentials_flag_before_sending_credential_frame()
      {
         use super::super::inbound::fixture::TestSession;
-        use gradient_test_support::state::TestState;
 
         let assignment_for = |allows: bool| exec_assignment(allows, &["wandb-token"]);
-        let state = TestState::new().build();
+        let state = gradient_test_support::state::test_state(
+            gradient_fixtures::mock::worker_registration_db(),
+        );
         let (session, mut sent, _admitted) = TestSession::new(&state).await;
         let send = async |assignment: Assignment| {
             send_job(

@@ -2849,11 +2849,23 @@ mod running_jobs_tests {
 
     #[tokio::test]
     async fn running_jobs_reattach_the_job_to_the_session() {
-        let state = test_state(empty_db());
-        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
         let shared_build = DerivationBuildId::now_v7();
         let key = format!("build:{shared_build}");
         let a1 = DispatchedJobId::now_v7();
+        let open = MDispatchedJob {
+            id: a1,
+            worker_id: "w1".into(),
+            job_id: Some(key.clone()),
+            ..Default::default()
+        };
+        let state = test_state(
+            mock_db()
+                .append_exec_results([gradient_fixtures::mock::exec_ok()])
+                .append_query_results([vec![gradient_entity::worker_connection::Model::default()]])
+                .append_query_results([vec![open]])
+                .into_connection(),
+        );
+        let (mut session, _sent, _admitted) = TestSession::new(&state).await;
         let job = pending_build(shared_build);
         let job_project = ProjectAccess::OnlyListedProjects(HashSet::from([job.project_id()]));
         let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
@@ -2880,12 +2892,11 @@ mod running_jobs_tests {
         session.scheduler.unregister_worker("w1").await;
         session
             .scheduler
-            .reattach_worker(
+            .register_worker(
                 "w1",
                 builds,
                 job_project,
                 port,
-                vec![],
                 gradient_scheduler::ConnectionFacts {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),

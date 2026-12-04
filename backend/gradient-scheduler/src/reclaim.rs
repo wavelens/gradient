@@ -9,11 +9,9 @@ use std::time::{Duration, Instant};
 
 use gradient_db::exec_jobs::dispatch::started as started_exec_jobs;
 use gradient_db::lookup::by_ids;
-use gradient_db::maintenance::recovery::KeptAssignment;
 use gradient_db::scheduling::assignment_record::{
     abandon_open_assignments, assignment_rows, eval_of_key, exec_job_of_key,
-    open_single_assignments_of_disconnected_workers, open_single_assignments_of_worker,
-    shared_build_of_key,
+    move_open_jobs_to_connection, shared_build_of_key,
 };
 use gradient_db::scheduling::cluster::{
     KeptAttemptMember, list_open_multi_node_members, resolve_cluster_attempt,
@@ -24,7 +22,7 @@ use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_graph::OrphanCause;
 use gradient_types::*;
 use gradient_wire::types::ClusterPeer;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
@@ -54,181 +52,27 @@ struct SettledRows {
 }
 
 impl Scheduler {
-    pub async fn expect_reclaims(
-        &self,
-        kept: Vec<KeptAssignment>,
-        kept_attempt_members: Vec<KeptAttemptMember>,
-    ) {
-        let deadline = self.reclaim_deadline();
-        let mut held: Vec<(String, AwaitingReclaim)> = kept
-            .into_iter()
-            .map(|k| awaiting_job(k.job_key, k.worker_id, k.assignment_id, deadline))
-            .collect();
-        held.extend(
-            self.restore_open_attempts(kept_attempt_members, deadline)
-                .await,
-        );
-        self.expected_reclaims.lock().extend(held);
-    }
-
-    pub(crate) async fn held_for_new_core(&self) -> Vec<(String, AwaitingReclaim)> {
-        let mut kept = std::mem::take(&mut *self.expected_reclaims.lock());
-        let respawn = self.core.borrow().is_some();
-        if !respawn {
-            return kept;
-        }
-        let deadline = self.reclaim_deadline();
-        kept.extend(self.reclaim_undecided_attempts(deadline).await);
-        let rows = match open_single_assignments_of_disconnected_workers(&self.db.worker_db).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(error = %e, "reading the held rows for the new scheduler core failed");
-                return kept;
-            }
-        };
-        let known: HashSet<DispatchedJobId> = kept.iter().map(|(_, k)| k.assignment_id).collect();
-        kept.extend(
-            rows.into_iter()
-                .filter(|(id, _, _)| !known.contains(id))
-                .map(|(assignment_id, job_key, worker_id)| {
-                    awaiting_job(job_key, worker_id, assignment_id, deadline)
-                }),
-        );
-        kept
-    }
-
-    fn reclaim_deadline(&self) -> Instant {
-        Instant::now() + Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs)
-    }
-
-    async fn restore_open_attempts(
-        &self,
-        rows: Vec<KeptAttemptMember>,
-        deadline: Instant,
-    ) -> Vec<(String, AwaitingReclaim)> {
-        let attempts = group_members_by_attempt(rows);
-        let loaded = match self.load_open_attempt_jobs(&attempts).await {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                warn!(error = %e, "loading the running multi-node jobs failed");
-                for (attempt, members) in &attempts {
-                    self.close_unrecoverable_multinode_attempt(*attempt, members)
-                        .await;
-                }
-                return Vec::new();
-            }
-        };
-        let mut held = Vec::new();
-        for (attempt, members, jobs) in loaded {
-            self.cluster
-                .book
-                .open(attempt, rebuild_attempt_state(&members, &jobs))
-                .await;
-            held.extend(held_members(attempt, members, jobs, deadline));
-        }
-        held
-    }
-
-    async fn reclaim_undecided_attempts(
-        &self,
-        deadline: Instant,
-    ) -> Vec<(String, AwaitingReclaim)> {
-        let undecided = self.cluster.book.unsettled_multi_node_attempts().await;
-        if undecided.is_empty() {
-            return Vec::new();
-        }
-        let rows = match list_open_multi_node_members(&self.db.worker_db).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(error = %e, "reading the running multi-node jobs failed");
-                return Vec::new();
-            }
-        };
-        let attempts = group_members_by_attempt(
-            rows.into_iter()
-                .filter(|row| undecided.contains(&row.attempt))
-                .collect(),
-        );
-        match self.load_open_attempt_jobs(&attempts).await {
-            Ok(loaded) => loaded
-                .into_iter()
-                .flat_map(|(attempt, members, jobs)| held_members(attempt, members, jobs, deadline))
-                .collect(),
-            Err(e) => {
-                warn!(error = %e, "loading the running multi-node jobs failed");
-                Vec::new()
-            }
-        }
-    }
-
-    async fn load_open_attempt_jobs(
-        &self,
-        attempts: &HashMap<ClusterAttemptId, Vec<KeptAttemptMember>>,
-    ) -> anyhow::Result<Vec<(ClusterAttemptId, Vec<KeptAttemptMember>, Vec<PendingJob>)>> {
-        let exec_ids: Vec<ExecJobId> = attempts
-            .values()
-            .flatten()
-            .filter_map(|row| exec_job_of_key(&row.job_id))
-            .collect();
-        let mut jobs = self.pending_jobs_of_exec_jobs(&exec_ids).await?;
-        let mut loaded = Vec::new();
-        for (attempt, members) in attempts {
-            let member_jobs: Option<Vec<PendingJob>> =
-                members.iter().map(|m| jobs.remove(&m.job_id)).collect();
-            match member_jobs {
-                Some(member_jobs) => loaded.push((*attempt, members.clone(), member_jobs)),
-                None => {
-                    self.close_unrecoverable_multinode_attempt(*attempt, members)
-                        .await
-                }
-            }
-        }
-        Ok(loaded)
-    }
-
-    async fn close_unrecoverable_multinode_attempt(
-        &self,
-        attempt: ClusterAttemptId,
-        members: &[KeptAttemptMember],
-    ) {
-        warn!(%attempt, "re-queuing a running multi-node job whose members the scheduler cannot load");
-        let Some(cluster) = members.first().map(|m| m.cluster_job) else {
-            return;
-        };
-        if let Err(e) = resolve_cluster_attempt(
-            &self.db.worker_db,
-            cluster,
-            attempt,
-            ClusterAttemptOutcome::Aborted,
-            gradient_db::scheduling::cluster::Requeue::OutsideBudget,
-            ClusterJobStatus::Failed,
-        )
-        .await
-        {
-            warn!(error = %e, %attempt, "closing the multi-node attempt failed");
-        }
-        for exec_job in members.iter().filter_map(|m| exec_job_of_key(&m.job_id)) {
-            lose_open_attempt(&self.db, &self.graph, exec_job).await;
-        }
-    }
-
     pub async fn reclaim_assignments(
         &self,
         worker_id: &str,
         listed: Vec<DispatchedJobId>,
     ) -> Reclaimed {
-        let listed = without_repeats(listed);
+        let connection = self.worker_connection_ids.lock().get(worker_id).copied();
+        let (listed, mut unknown) = self
+            .move_dispatch_rows(worker_id, without_repeats(listed), connection)
+            .await;
         let mut held = self.reclaim_held(worker_id, &listed).await;
         self.requeue_revoked(worker_id, &std::mem::take(&mut held.revoked))
             .await;
         let rows = match assignment_rows(&self.db.worker_db, &held.unresolved).await {
             Ok(rows) => rows,
-            Err(e) => return self.keep_holding(worker_id, held, e.into()).await,
+            Err(e) => return self.keep_holding(worker_id, held, unknown, e.into()).await,
         };
-        let (rows, mut unknown) = classify_listed(worker_id, &held.unresolved, rows);
+        let (rows, unresolved_unknown) = classify_listed(worker_id, &held.unresolved, rows);
+        unknown.extend(unresolved_unknown);
         let row_jobs = match self.pending_jobs_of_rows(&rows).await {
             Ok(row_jobs) => row_jobs,
-            Err(e) => return self.keep_holding(worker_id, held, e).await,
+            Err(e) => return self.keep_holding(worker_id, held, unknown, e).await,
         };
         let settled = settle_rows(rows, row_jobs);
         unknown.extend(self.abandon_finished(settled.finished).await);
@@ -250,7 +94,10 @@ impl Scheduler {
                 .map(|job| (job.assignment_id, Some(job.job_id))),
         );
         self.requeue_unlisted(worker_id, &listed).await;
-        self.requeue_untracked_rows(worker_id, &listed).await;
+        if let Some(connection) = connection {
+            self.requeue_unreported_dispatches(worker_id, &listed, connection)
+                .await;
+        }
 
         let mut reattached = held.reattached;
         reattached.extend(settled.restored.into_iter().filter(|job| {
@@ -285,6 +132,7 @@ impl Scheduler {
         &self,
         worker_id: &str,
         held: HeldReclaim,
+        unknown: Vec<(DispatchedJobId, Option<String>)>,
         error: anyhow::Error,
     ) -> Reclaimed {
         warn!(error = %error, %worker_id, "reclaim left the listed rows to the reclaim grace");
@@ -292,8 +140,45 @@ impl Scheduler {
             .await;
         Reclaimed {
             reattached: held.reattached,
-            unknown: Vec::new(),
+            unknown,
         }
+    }
+
+    async fn move_dispatch_rows(
+        &self,
+        worker_id: &str,
+        listed: Vec<DispatchedJobId>,
+        connection: Option<WorkerConnectionId>,
+    ) -> (Vec<DispatchedJobId>, Vec<(DispatchedJobId, Option<String>)>) {
+        let moved = match connection {
+            Some(connection) => {
+                move_open_jobs_to_connection(&self.db.worker_db, worker_id, &listed, connection)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(error = %e, %worker_id, "Failed to move the reclaimed dispatch rows to the worker's new connection. The worker stops these jobs.");
+                        Vec::new()
+                    })
+            }
+            None => Vec::new(),
+        };
+        let moved: HashSet<DispatchedJobId> = moved.into_iter().collect();
+        let (moved, unmoved): (Vec<_>, Vec<_>) =
+            listed.into_iter().partition(|id| moved.contains(id));
+        if unmoved.is_empty() {
+            return (moved, Vec::new());
+        }
+        let mut keys: HashMap<DispatchedJobId, Option<String>> =
+            assignment_rows(&self.db.worker_db, &unmoved)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| (row.id, row.job_id))
+                .collect();
+        let unknown = unmoved
+            .into_iter()
+            .map(|id| (id, keys.remove(&id).flatten()))
+            .collect();
+        (moved, unknown)
     }
 
     async fn pending_jobs_of_rows(&self, rows: &[MDispatchedJob]) -> anyhow::Result<RowJobs> {
@@ -380,13 +265,27 @@ impl Scheduler {
         &self,
         rows: Vec<MDispatchedJob>,
     ) -> Vec<(DispatchedJobId, Option<String>)> {
-        let keys: Vec<String> = rows.iter().filter_map(|r| r.job_id.clone()).collect();
-        if !keys.is_empty() {
-            warn!(
-                jobs = keys.len(),
-                "re-queuing reclaimed jobs the scheduler cannot assemble"
-            );
-            self.requeue_keys(&keys).await;
+        let ids: Vec<DispatchedJobId> = rows.iter().map(|r| r.id).collect();
+        match abandon_open_assignments(&self.db.worker_db, &ids).await {
+            Ok(keys) if !keys.is_empty() => {
+                warn!(
+                    jobs = keys.len(),
+                    "re-queuing reclaimed jobs the scheduler cannot assemble"
+                );
+                crate::build::requeue_closed_keys(
+                    &self.db,
+                    &self.graph,
+                    &keys,
+                    &HashMap::new(),
+                    OrphanCause::WorkerLost,
+                )
+                .await;
+                self.build_kick.kick();
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "closing the rows of reclaimed jobs the scheduler cannot assemble failed")
+            }
         }
         rows.into_iter().map(|r| (r.id, r.job_id)).collect()
     }
@@ -440,41 +339,6 @@ impl Scheduler {
             .await
             .unwrap_or_default();
         self.requeue_held(unlisted).await;
-    }
-
-    async fn requeue_untracked_rows(&self, worker_id: &str, listed: &[DispatchedJobId]) {
-        let rows = match open_single_assignments_of_worker(&self.db.worker_db, worker_id).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(error = %e, %worker_id, "reading the worker's open rows failed");
-                return;
-            }
-        };
-        let keys: Vec<String> = rows
-            .into_iter()
-            .filter(|(id, _)| !listed.contains(id))
-            .map(|(_, key)| key)
-            .collect();
-        if keys.is_empty() {
-            return;
-        }
-        let untracked = self.untracked(keys).await;
-        if !untracked.is_empty() {
-            info!(%worker_id, jobs = untracked.len(), "re-queuing open rows the worker no longer runs");
-            self.requeue_keys(&untracked).await;
-        }
-    }
-
-    async fn requeue_keys(&self, keys: &[String]) {
-        crate::build::requeue_orphaned_keys(
-            &self.db,
-            &self.graph,
-            keys,
-            &HashMap::new(),
-            OrphanCause::WorkerLost,
-        )
-        .await;
-        self.build_kick.kick();
     }
 }
 

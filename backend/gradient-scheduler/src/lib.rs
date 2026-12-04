@@ -48,9 +48,9 @@ mod worker_memory;
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_entity::ids::WorkerConnectionId;
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
@@ -82,7 +82,6 @@ pub struct Scheduler {
     pub(crate) waiting_refresh_state_between_passes:
         Arc<gradient_util::sync::Mutex<waiting_state::WaitingRefreshStateBetweenPasses>>,
     pub graph: Arc<Graph>,
-    pub started_at: DateTime<Utc>,
     pub(crate) upstream_query: Arc<Semaphore>,
     pub(crate) job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
     core: Arc<tokio::sync::watch::Sender<Option<ActorRef<SchedulerMsg>>>>,
@@ -100,7 +99,8 @@ pub struct Scheduler {
     pub(crate) unplaceable_exec_jobs: unplaceable_exec_jobs::UnplaceableExecJobs,
     pub(crate) last_path_filter_skipped_comparison_by_trigger_id:
         trigger_firing::PathFilterSkippedComparisonsByTriggerId,
-    expected_reclaims: Arc<gradient_util::sync::Mutex<Vec<(String, crate::jobs::AwaitingReclaim)>>>,
+    pub(crate) worker_connection_ids:
+        Arc<gradient_util::sync::Mutex<std::collections::HashMap<String, WorkerConnectionId>>>,
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
 }
@@ -120,7 +120,6 @@ impl Scheduler {
             waiting_refresh_state_between_passes: Arc::default(),
             db,
             graph: Arc::clone(&state.graph),
-            started_at: state.started_at,
             upstream_query: Arc::clone(&state.memory.upstream_query),
             job_policy: Arc::clone(&state.extensions.worker_job_policy),
             core: Arc::new(tokio::sync::watch::channel(None).0),
@@ -138,7 +137,7 @@ impl Scheduler {
             unplaceable_exec_jobs: Default::default(),
             last_path_filter_skipped_comparison_by_trigger_id: Default::default(),
             guest_channels: GuestChannels::new(),
-            expected_reclaims: Arc::default(),
+            worker_connection_ids: Arc::default(),
             allowed_uri_prefixes: state.config.eval.allowed_uri_prefixes.clone().into(),
         }
     }
@@ -150,7 +149,6 @@ impl Scheduler {
         let args = CoreArgs {
             policy: Arc::clone(&self.scoring.policy),
             job_policy: Arc::clone(&self.job_policy),
-            kept: self.held_for_new_core().await,
         };
         let (actor, _) = match parent {
             Some(parent) => Actor::spawn_linked(None, CoreActor, args, parent).await?,
