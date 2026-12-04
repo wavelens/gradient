@@ -20,7 +20,7 @@ use gradient_test_support::web::bearer;
 use gradient_types::consts::{BASE_ROLE_ADMIN_ID, BASE_ROLE_VIEW_ID};
 use gradient_types::ids::*;
 use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
-use gradient_types::{GitHostType, RoleId};
+use gradient_types::{GitHostType, RoleId, TaskKind};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -586,5 +586,106 @@ async fn the_task_names_the_branches_of_its_active_triggers_and_its_next_poll() 
     let details = details.json::<Value>();
     assert_eq!(details["message"]["branches"], json!([null, "release"]));
     assert!(details["message"]["next_polling_trigger_check_at"].is_string());
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn creating_a_channel_task_without_channel_branch_is_refused() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let mut body = new_task(None);
+    body["kind"] = json!("build_and_publish_channel");
+    body["channel_branch"] = json!("  ");
+
+    let res = s
+        .server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&body)
+        .await;
+
+    res.assert_status_bad_request();
+    assert!(s.db.rows::<task::Entity>().await.is_empty());
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_channel_task_reports_its_branch_until_patched_back_to_build_only() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let mut body = new_task(None);
+    body["kind"] = json!("build_and_publish_channel");
+    body["channel_branch"] = json!(" stable ");
+    s.server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&body)
+        .await
+        .assert_status_ok();
+
+    let task = s
+        .server
+        .get("/api/v1/tasks/test-project/app")
+        .add_header("authorization", &s.auth)
+        .await
+        .json::<Value>();
+    let details = s
+        .server
+        .get("/api/v1/tasks/test-project/app/details")
+        .add_header("authorization", &s.auth)
+        .await
+        .json::<Value>();
+    s.server
+        .patch("/api/v1/tasks/test-project/app")
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "kind": "build_only" }))
+        .await
+        .assert_status_ok();
+    let switching_back_without_branch = s
+        .server
+        .patch("/api/v1/tasks/test-project/app")
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "kind": "build_and_publish_channel" }))
+        .await;
+
+    assert_eq!(task["message"]["kind"], "build_and_publish_channel");
+    assert_eq!(task["message"]["channel_branch"], "stable");
+    assert_eq!(details["message"]["kind"], "build_and_publish_channel");
+    assert_eq!(details["message"]["channel_branch"], "stable");
+    switching_back_without_branch.assert_status_bad_request();
+    let stored = s.db.rows::<task::Entity>().await.remove(0);
+    assert_eq!(stored.kind, TaskKind::BuildOnly);
+    assert_eq!(stored.channel_branch, None);
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn duplicating_a_channel_task_publishes_the_requested_branch() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    gradient_db::rows::insert::<task::Entity, _>(
+        &s.db.connection(),
+        task::Model {
+            kind: TaskKind::BuildAndPublishChannel,
+            channel_branch: Some("main".into()),
+            ..rows::task()
+        },
+    )
+    .await
+    .unwrap();
+
+    let res = s
+        .server
+        .post("/api/v1/tasks/test-project/test-task/duplicate")
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "name": "stable", "display_name": "Stable", "branch": "release-25.11" }))
+        .await;
+
+    res.assert_status_ok();
+    let copy_id: TaskId = res.json::<Value>()["message"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let copy = s.db.find::<task::Entity>(copy_id).await.unwrap();
+    assert_eq!(copy.kind, TaskKind::BuildAndPublishChannel);
+    assert_eq!(copy.channel_branch.as_deref(), Some("release-25.11"));
     s.db.finish().await;
 }

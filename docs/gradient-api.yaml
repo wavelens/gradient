@@ -10786,7 +10786,7 @@ paths:
       tags:
       - tasks
       summary: Create task
-      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status.
+      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.
       operationId: createTask
       parameters:
       - name: project
@@ -10932,7 +10932,7 @@ paths:
       tags:
       - tasks
       summary: Update task
-      description: Update one or more fields of a task. Changes to `repository`, `wildcard`, `only_evaluate`, `exec_enabled`, `multi_node_evaluation`, `restrict_evaluation_fetches` or `extra_allowed_uri_prefixes` trigger a re-evaluation of the latest commit. Other fields take effect at the next evaluation.
+      description: Update one or more fields of a task. Changes to `repository`, `wildcard`, `only_evaluate`, `exec_enabled`, `multi_node_evaluation`, `restrict_evaluation_fetches` or `extra_allowed_uri_prefixes` trigger a re-evaluation of the latest commit. Other fields take effect at the next evaluation. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.
       operationId: patchTask
       parameters:
       - name: project
@@ -22319,6 +22319,14 @@ components:
           type:
           - boolean
           - 'null'
+        kind:
+          oneOf:
+          - $ref: '#/components/schemas/TaskKind'
+          - type: 'null'
+        channel_branch:
+          type:
+          - string
+          - 'null'
     MakeTeamRequest:
       type: object
       required:
@@ -23378,6 +23386,14 @@ components:
           - 'null'
           items:
             type: string
+        kind:
+          oneOf:
+          - $ref: '#/components/schemas/TaskKind'
+          - type: 'null'
+        channel_branch:
+          type:
+          - string
+          - 'null'
     PatchTeamRequest:
       type: object
       properties:
@@ -25228,6 +25244,8 @@ components:
       - can_trigger
       - permissions
       - managed
+      - kind
+      - channel_branch
       properties:
         id:
           $ref: '#/components/schemas/TaskId'
@@ -25285,6 +25303,12 @@ components:
             $ref: '#/components/schemas/Permission'
         managed:
           type: boolean
+        kind:
+          $ref: '#/components/schemas/TaskKind'
+        channel_branch:
+          type:
+          - string
+          - 'null'
     TaskEvaluationNotStartedReason:
       type: string
       enum:
@@ -25454,6 +25478,11 @@ components:
     TaskId:
       type: string
       format: uuid
+    TaskKind:
+      type: string
+      enum:
+      - build_only
+      - build_and_publish_channel
     TaskMetricPoint:
       type: object
       required:
@@ -25603,6 +25632,8 @@ components:
       - can_edit
       - can_trigger
       - permissions
+      - kind
+      - channel_branch
       properties:
         id:
           $ref: '#/components/schemas/TaskId'
@@ -25685,6 +25716,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Permission'
+        kind:
+          $ref: '#/components/schemas/TaskKind'
+        channel_branch:
+          type:
+          - string
+          - 'null'
     TaskRow:
       type: object
       required:

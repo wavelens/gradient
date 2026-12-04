@@ -10,12 +10,13 @@
 use crate::ids::TaskTriggerId;
 use chrono::NaiveDateTime;
 
+pub use gradient_api_types::MissingChannelBranchError;
 pub use gradient_api_types::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS,
     MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT, MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT,
     TriggerConfig, TriggerConfigError,
 };
-pub use gradient_entity::task::ConcurrencyPolicy;
+pub use gradient_entity::task::{ConcurrencyPolicy, TaskKind};
 pub use gradient_entity::task_trigger::TriggerType;
 
 const POLLING_JITTER_PCT: u32 = 10;

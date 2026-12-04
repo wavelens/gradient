@@ -1945,6 +1945,8 @@ export interface MakeTaskRequest {
   triggers?: TriggerConfig[] | null;
   git_host_connection?: GitHostConnectionId | null;
   report_status?: boolean | null;
+  kind?: TaskKind | null;
+  channel_branch?: string | null;
 }
 
 export interface MakeTeamRequest {
@@ -2304,6 +2306,8 @@ export interface PatchTaskRequest {
   only_evaluate?: boolean | null;
   restrict_evaluation_fetches?: boolean | null;
   extra_allowed_uri_prefixes?: string[] | null;
+  kind?: TaskKind | null;
+  channel_branch?: string | null;
 }
 
 export interface PatchTeamRequest {
@@ -2991,6 +2995,8 @@ export interface TaskDetailsResponse {
   can_trigger: boolean;
   permissions: Permission[];
   managed: boolean;
+  kind: TaskKind;
+  channel_branch: string | null;
 }
 
 export type TaskEvaluationNotStartedReason = "same_commit" | "filter" | "no_changed_file_matches_path_filter" | "tag_not_found" | "concurrency" | "commit_message" | "error" | "input_update_running" | "input_update_not_configured" | "fork_pull_request_commit_waits_for_maintainer_approval";
@@ -3042,6 +3048,8 @@ export type TaskGitHostChainStepAction = {
 export type TaskGitHostChainStepState = "ok" | "attention" | "failing" | "off";
 
 export type TaskId = string;
+
+export type TaskKind = "build_only" | "build_and_publish_channel";
 
 export interface TaskMetricPoint {
   evaluation_id: EvaluationId;
@@ -3113,6 +3121,8 @@ export interface TaskResponse {
   can_edit: boolean;
   can_trigger: boolean;
   permissions: Permission[];
+  kind: TaskKind;
+  channel_branch: string | null;
 }
 
 export interface TaskRow {

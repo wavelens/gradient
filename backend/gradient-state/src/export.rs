@@ -501,6 +501,8 @@ fn export_task(
         actions: Vec::new(),
         git_host_connection: None,
         report_status: task.report_status,
+        kind: task.kind,
+        channel_branch: task.channel_branch.clone(),
     }
 }
 

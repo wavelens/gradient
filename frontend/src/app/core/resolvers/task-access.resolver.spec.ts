@@ -48,6 +48,8 @@ describe('taskAccessResolver', () => {
     can_edit: true,
     permissions: ['editTask', 'triggerEvaluation'],
     can_trigger: true,
+    kind: 'build_only',
+    channel_branch: null,
     managed: false,
   };
 

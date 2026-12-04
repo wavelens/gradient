@@ -104,6 +104,8 @@ mod tests {
         assert_eq!(task.project, project);
         assert_eq!(task.name, BUILD_REQUEST_TASK_NAME);
         assert_eq!(task.keep_evaluations, 5);
+        assert_eq!(task.kind, TaskKind::BuildOnly);
+        assert_eq!(task.channel_branch, None);
         db.finish().await;
     }
 

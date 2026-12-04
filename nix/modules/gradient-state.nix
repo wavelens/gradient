@@ -564,6 +564,22 @@
         '';
       };
 
+      kind = mkOption {
+        type = types.enum [ "build_only" "build_and_publish_channel" ];
+        default = "build_only";
+        description = ''
+          What the task does during evaluation. `build_only` does evaluation and build. `build_and_publish_channel` can also publish commits from `channel_branch` as Nix channels. This kind doesn't depend on `enable_nix_channels` of the project.
+        '';
+      };
+
+      channel_branch = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          The branch where tasks of type `build_and_publish_channel` publish evaluated commits as a Nix channel. Required for that type. `null` is the stored value for `build_only` tasks. The value set there has no effect.
+        '';
+      };
+
       created_by = mkOption {
         type = types.str;
         description = "User name of the task's creator.";

@@ -81,6 +81,10 @@ impl<'a> StateApplicator<'a> {
                 state_task, project, connection,
             )?);
             let connection_id = connection.map(|connection| connection.id);
+            let channel_branch = state_task
+                .kind
+                .channel_branch_to_store(state_task.channel_branch.as_deref())
+                .map_err(|e| format!("Task '{}': {}", state_task.name, e))?;
 
             let declared_id = parse_optional_uuid_string_as_typed_id::<TaskId>(
                 "Task",
@@ -144,6 +148,8 @@ impl<'a> StateApplicator<'a> {
                     Set(state_task.extra_allowed_uri_prefixes.clone());
                 proj.git_host_connection = Set(connection_id);
                 proj.report_status = Set(state_task.report_status);
+                proj.kind = Set(state_task.kind);
+                proj.channel_branch = Set(channel_branch);
                 proj.managed = Set(true);
                 proj.update(self.db).await?;
                 tracing::info!(name = %state_task.name, "Updated managed task");
@@ -175,6 +181,8 @@ impl<'a> StateApplicator<'a> {
                     extra_allowed_uri_prefixes: state_task.extra_allowed_uri_prefixes.clone(),
                     git_host_connection: connection_id,
                     report_status: state_task.report_status,
+                    kind: state_task.kind,
+                    channel_branch,
                     ..Default::default()
                 }
                 .into_active_model();

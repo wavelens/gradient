@@ -120,6 +120,16 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         validate_task_triggers(task, &mut pinned_trigger_uuids_across_tasks, errors);
         validate_task_git_host_connection_reference(lookup, task, errors);
         validate_nix_channel_triggers(lookup, task, errors);
+        validate_build_and_publish_channel_branch(task, errors);
+    }
+}
+
+fn validate_build_and_publish_channel_branch(task: &StateTask, errors: &mut ErrorCollector) {
+    if let Err(e) = task
+        .kind
+        .channel_branch_to_store(task.channel_branch.as_deref())
+    {
+        errors.push(format!("tasks.{}.channel_branch", task.name), e.to_string());
     }
 }
 

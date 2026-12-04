@@ -22,8 +22,24 @@ use clap_complete::engine::ArgValueCompleter;
 use connector::Client;
 use connector::api::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS, DuplicateTaskRequest,
-    EvaluationStatus, MakeTaskRequest, PatchTaskRequest, TaskDisplayName, TaskName, TriggerConfig,
+    EvaluationStatus, MakeTaskRequest, PatchTaskRequest, TaskDisplayName, TaskKind, TaskName,
+    TriggerConfig,
 };
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskKindChoice {
+    Build,
+    Channel,
+}
+
+impl From<TaskKindChoice> for TaskKind {
+    fn from(choice: TaskKindChoice) -> Self {
+        match choice {
+            TaskKindChoice::Build => TaskKind::BuildOnly,
+            TaskKindChoice::Channel => TaskKind::BuildAndPublishChannel,
+        }
+    }
+}
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -64,6 +80,12 @@ pub enum Commands {
         /// Post commit status for task evaluations: true or false. Default: on if the connection can report status.
         #[arg(long)]
         report_status: Option<bool>,
+        /// Task kind: `build` for build only. `channel` for publishing commits of `--channel-branch` as a Nix channel. Default: build
+        #[arg(long, value_enum)]
+        kind: Option<TaskKindChoice>,
+        /// The branch of evaluated commits that a task of type `channel` publishes. Required together with `--kind channel`.
+        #[arg(long, value_name = "BRANCH")]
+        channel_branch: Option<String>,
         #[command(flatten)]
         task_create_trigger_flags: TaskCreateTriggerFlags,
     },
@@ -101,6 +123,12 @@ pub enum Commands {
         /// New flake attribute wildcard
         #[arg(short = 'w', long)]
         wildcard: Option<String>,
+        /// Tasks of the new kind `build` only build. Tasks of the new kind `channel` also publish commits of `--channel-branch` as a Nix channel. Switches to `build` delete the channel branch.
+        #[arg(long, value_enum)]
+        kind: Option<TaskKindChoice>,
+        /// New branch for the evaluated commit that a task of type `channel` can publish.
+        #[arg(long, value_name = "BRANCH")]
+        channel_branch: Option<String>,
     },
     /// Delete the selected task
     #[command(add = McpToolMayRunCommand)]
@@ -565,6 +593,9 @@ pub async fn handle(cmd: Commands, out: Output) {
             out.human(format!("Description: {}", details.description));
             out.human(format!("Repository: {}", details.repository));
             out.human(format!("Wildcard: {}", details.wildcard));
+            if let Some(channel_branch) = &details.channel_branch {
+                out.human(format!("Channel branch: {channel_branch}"));
+            }
             out.human("");
 
             if details.last_evaluations.is_empty() {
@@ -648,6 +679,8 @@ pub async fn handle(cmd: Commands, out: Output) {
             wildcard,
             git_host_connection,
             report_status,
+            kind,
+            channel_branch,
             task_create_trigger_flags,
         } => {
             let project = selected_project(out);
@@ -708,6 +741,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                         triggers,
                         git_host_connection,
                         report_status,
+                        kind: kind.map(TaskKind::from),
+                        channel_branch,
                     },
                 )
                 .await
@@ -759,6 +794,8 @@ pub async fn handle(cmd: Commands, out: Output) {
             description,
             repository,
             wildcard,
+            kind,
+            channel_branch,
         } => {
             let (project, task) = selected_task(out);
 
@@ -795,6 +832,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                         description: Some(input.get("Description")),
                         repository: Some(input.get("Repository")),
                         wildcard: Some(input.get("Wildcard")),
+                        kind: kind.map(TaskKind::from),
+                        channel_branch,
                         ..Default::default()
                     },
                 )
