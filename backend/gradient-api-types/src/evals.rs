@@ -178,15 +178,6 @@ impl EvaluationStatus {
         ],
         to: Self::Waiting,
     };
-
-    pub const REQUEUE_INTERRUPTED: Transition<Self> = Transition {
-        from: &[
-            Self::Fetching,
-            Self::EvaluatingFlake,
-            Self::EvaluatingDerivation,
-        ],
-        to: Self::Queued,
-    };
 }
 
 #[repr(i32)]
