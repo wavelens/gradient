@@ -43,18 +43,11 @@ impl<'a> StateApplicator<'a> {
                 .map_err(|error| {
                     format!("Project '{}' Nix channel '{name}': {error}", project.name)
                 })?;
-            gradient_db::project_nix_channels::upsert(
-                self.db,
-                project_id,
-                name,
-                url.as_str(),
-                true,
-            )
-            .await?;
+            gradient_db::project_nix_channels::upsert(self.db, project_id, name, url, true).await?;
         }
 
         let removed =
-            gradient_db::project_nix_channels::delete_managed_except(self.db, project_id, &names)
+            gradient_db::project_nix_channels::delete_except_names(self.db, project_id, &names)
                 .await?;
         if removed > 0 {
             tracing::info!(project = %project.name, removed, "Removed Nix channels of the project no longer in state");

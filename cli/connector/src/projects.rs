@@ -439,7 +439,7 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn list_nix_channels(
+    pub async fn list_project_nix_channels(
         &self,
         project: &str,
     ) -> Result<Vec<ProjectNixChannelSummary>, ConnectorError> {
@@ -454,7 +454,7 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn add_nix_channel(
+    pub async fn add_project_nix_channel(
         &self,
         project: &str,
         body: AddNixChannelRequest,
@@ -471,7 +471,7 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn update_project_nix_channel(
+    pub async fn update_project_nix_channel_url(
         &self,
         project: &str,
         name: &str,
@@ -493,7 +493,7 @@ impl ProjectsApi<'_> {
         http::decode(req.send().await?).await
     }
 
-    pub async fn delete_nix_channel(
+    pub async fn delete_project_nix_channel(
         &self,
         project: &str,
         name: &str,

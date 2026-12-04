@@ -764,7 +764,7 @@ pub async fn handle(cmd: Commands, out: Output) {
 
             let saved = match cmd {
                 ProjectChannelCommands::List => {
-                    match projects.list_nix_channels(&project).await {
+                    match projects.list_project_nix_channels(&project).await {
                         Ok(channels) => {
                             out.ok(&channels);
                             if channels.is_empty() {
@@ -780,12 +780,12 @@ pub async fn handle(cmd: Commands, out: Output) {
                 }
                 ProjectChannelCommands::Add { name, url } => {
                     projects
-                        .add_nix_channel(&project, AddNixChannelRequest { name, url })
+                        .add_project_nix_channel(&project, AddNixChannelRequest { name, url })
                         .await
                 }
                 ProjectChannelCommands::Update { name, url } => {
                     projects
-                        .update_project_nix_channel(
+                        .update_project_nix_channel_url(
                             &project,
                             &name,
                             PatchProjectNixChannelRequest { url },
@@ -793,7 +793,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         .await
                 }
                 ProjectChannelCommands::Remove { name } => {
-                    match projects.delete_nix_channel(&project, &name).await {
+                    match projects.delete_project_nix_channel(&project, &name).await {
                         Ok(_) => {
                             out.ok(&serde_json::json!({"deleted": true, "name": name}));
                             out.human("Removed the Nix channel.");

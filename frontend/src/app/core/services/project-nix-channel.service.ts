@@ -27,7 +27,7 @@ export class ProjectNixChannelService {
     return this.api.patch<ProjectNixChannelSummary>(`projects/${project}/nix-channels/${name}`, body);
   }
 
-  remove(project: string, name: string): Observable<void> {
-    return this.api.delete<void>(`projects/${project}/nix-channels/${name}`);
+  remove(project: string, name: string): Observable<boolean> {
+    return this.api.delete<boolean>(`projects/${project}/nix-channels/${name}`);
   }
 }

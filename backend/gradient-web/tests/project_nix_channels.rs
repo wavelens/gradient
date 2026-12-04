@@ -162,7 +162,7 @@ async fn turning_the_setting_on_allows_add_change_and_delete_with_audit_entries(
         .server
         .post(URL)
         .add_header("authorization", s.auth.clone())
-        .json(&json!({ "name": "nixpkgs", "url": "https://channels.nixos.org/nixos-unstable" }))
+        .json(&json!({ "name": "nixpkgs", "url": " https://example.com " }))
         .await;
     added.assert_status_ok();
     let added: Value = added.json();
@@ -193,9 +193,10 @@ async fn turning_the_setting_on_allows_add_change_and_delete_with_audit_entries(
         .await
         .json();
     assert_eq!(project["message"]["enable_nix_channels"], true);
+    assert_eq!(added["message"]["url"], "https://example.com");
     assert_eq!(
         added["message"]["tarball_url"],
-        "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz"
+        "https://example.com/nixexprs.tar.xz"
     );
     assert_eq!(added["message"]["created_by"], rows::user().username);
     assert_eq!(
@@ -211,9 +212,9 @@ async fn turning_the_setting_on_allows_add_change_and_delete_with_audit_entries(
     assert_eq!(
         audit_events(&s).await,
         [
-            Action::ChannelAdded.name(),
-            Action::ChannelUrlChanged.name(),
-            Action::ChannelDeleted.name()
+            Action::ProjectNixChannelCreated.name(),
+            Action::ProjectNixChannelUpdate.name(),
+            Action::ProjectNixChannelDelete.name()
         ]
     );
     s.db.finish().await;

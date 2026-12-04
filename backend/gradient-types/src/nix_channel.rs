@@ -52,11 +52,12 @@ pub fn validate_nix_channel_name(name: &str) -> Result<(), InvalidLookupName> {
     Ok(())
 }
 
-pub fn validate_nix_channel_url(
-    url: &str,
+pub fn validate_nix_channel_url<'u>(
+    url: &'u str,
     allowlist: &UserUrlDestinationAllowlist,
-) -> Result<Url, ChannelUrlError> {
-    let parsed = Url::parse(url.trim())?;
+) -> Result<&'u str, ChannelUrlError> {
+    let url = url.trim();
+    let parsed = Url::parse(url)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ChannelUrlError::Scheme(parsed.scheme().to_owned()));
     }
@@ -64,7 +65,7 @@ pub fn validate_nix_channel_url(
         return Err(ChannelUrlError::Credentials);
     }
     allowlist.check_destination_url_is_allowed(&parsed)?;
-    Ok(parsed)
+    Ok(url)
 }
 
 pub fn nix_channel_tarball_url(url: &str) -> String {
@@ -111,10 +112,10 @@ mod tests {
     #[test]
     fn channel_urls_need_http_or_https_without_credentials_and_an_allowed_host() {
         let public_only = UserUrlDestinationAllowlist::default();
-        let accepted =
-            validate_nix_channel_url("https://channels.nixos.org/nixos-unstable", &public_only)
-                .unwrap();
-        assert_eq!(accepted.host_str(), Some("channels.nixos.org"));
+        assert_eq!(
+            validate_nix_channel_url(" https://example.com ", &public_only).unwrap(),
+            "https://example.com"
+        );
         assert!(validate_nix_channel_url("http://example.com/c", &public_only).is_ok());
 
         let refused = |url: &str| validate_nix_channel_url(url, &public_only).unwrap_err();
