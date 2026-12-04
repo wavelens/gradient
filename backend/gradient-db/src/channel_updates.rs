@@ -12,7 +12,7 @@ use gradient_storage::channel_tarball::write_tarball_from_nar;
 use gradient_storage::channel_tarball_key;
 use gradient_storage::nar_extract::nar_reader_from_stream;
 use gradient_types::*;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{LockType, OnConflict};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel,
     QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -203,7 +203,7 @@ where
 {
     let txn = db.begin().await?;
     ETask::find_by_id(approved.task.id)
-        .lock_exclusive()
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?;
     let Some(fresh) =
@@ -297,8 +297,14 @@ pub async fn publish_channel_update(
         written.has_default_nix,
     )
     .await;
-    if !matches!(inserted, Ok(true)) {
-        storage.delete_channel_tarball(&key).await?;
+    if !matches!(inserted, Ok(true))
+        && let Err(error) = storage.delete_channel_tarball(&key).await
+    {
+        tracing::warn!(
+            error = %error,
+            %key,
+            "failed to delete the channel tarball after the channel_update insert failed, so later runs of deep garbage collection remove it."
+        );
     }
     inserted?;
     Ok(())
@@ -337,10 +343,12 @@ mod tests {
     use futures::StreamExt as _;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::shape;
+    use sea_orm::ActiveModelTrait as _;
     use std::io::Read as _;
 
     const HEAD_COMMIT: &[u8] = &[0xa1; 20];
     const OLDER_COMMIT: &[u8] = &[0x0b; 20];
+    const NON_HEAD_COMMIT: &[u8] = &[0xc3; 20];
     const REPOSITORY: &str = "https://example.org/channel/repo";
     const SOURCE_HASH: &str = "7777777777777777777777777777777z";
 
@@ -852,6 +860,44 @@ mod tests {
 
         assert!(db.rows::<EChannelUpdate>().await.is_empty());
         assert_eq!(stored_tarballs(&storage, task), 0);
+        crate::test_ctx::settle(ctx).await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_manual_run_of_an_explicit_commit_is_never_the_newest_head() {
+        let (db, ctx, storage, task, head) = make_task_evaluation_db().await;
+        db.execute(&format!(
+            "UPDATE evaluation SET status = 5 WHERE id = '{head}'"
+        ))
+        .await;
+        let manual = insert_completed_retry(&db, head, Some(NON_HEAD_COMMIT)).await;
+        let mut row = EEvaluation::find_by_id(manual)
+            .one(&db.connection())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        row.kind = sea_orm::Set(EvaluationKind::Normal);
+        row.previous = sea_orm::Set(None);
+        row.commit_was_branch_head = sea_orm::Set(false);
+        row.update(&db.connection()).await.unwrap();
+
+        let newest = latest_normal_evaluation(&db.connection(), task, "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(newest.commit_hash, HEAD_COMMIT);
+        publish_channel_update(&ctx, task, manual).await.unwrap();
+        assert!(db.rows::<EChannelUpdate>().await.is_empty());
+        assert_eq!(stored_tarballs(&storage, task), 0);
+
+        publish_channel_update(&ctx, task, head).await.unwrap();
+        let updates = db.rows::<EChannelUpdate>().await;
+        assert_eq!(
+            updates.iter().map(|u| u.evaluation).collect::<Vec<_>>(),
+            [Some(head)]
+        );
         crate::test_ctx::settle(ctx).await;
         db.finish().await;
     }
