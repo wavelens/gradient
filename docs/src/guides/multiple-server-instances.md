@@ -28,8 +28,15 @@ services.gradient = {
 1.  One line such as `postgresql://gradient:<password>@db.example.com/gradient`. Generate the password with `openssl rand -base64 32`.
 
 - Connect directly or through PgBouncer in session mode. Avoid PgBouncer in transaction mode. Session locks don't survive transaction mode.
-- Server instances open up to 61 connections with the default settings. 56 belong to the three pools of [`database.*`](../reference/configuration.md#postgres-sizing). The remaining 2 belong to refresh of waiting evaluations.
-- Three additional connections hold locks and listen for changes. One for the liveness lock, one for the lock on shared maintenance passes and one for `NOTIFY` messages.
+- Every server instance can open up to 61 database connections with the default settings.
+
+| Purpose | Connections |
+|---|---|
+| The three pools of [`database.*`](../reference/configuration.md#postgres-sizing) | 56 |
+| Refresh of waiting evaluations | 2 |
+| Liveness lock, lock on shared maintenance passes and the listener for `NOTIFY` messages | 3 |
+| Total per server instance | 61 |
+
 - Set `max_connections` to at least the number of server instances × 61, plus headroom for autovacuum and `psql`.
 
 ## 2. Same Storage and Secrets
