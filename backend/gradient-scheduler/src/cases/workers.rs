@@ -2741,6 +2741,53 @@ async fn a_stop_request_reaches_a_job_on_a_worker_of_another_instance() {
 }
 
 #[tokio::test]
+async fn a_stop_request_renewed_while_it_is_applied_stays_for_the_next_pass() {
+    use gradient_db::cross_instance_worker_commands::{
+        clear_abort_request_if_time_matches, list_open_abort_requests_for_local_dispatches,
+    };
+
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W2, JobKind::Build)
+        .await
+        .expect("W2 gets build:A");
+    let open = case.open_assignment(&a).await.expect("open(build:A)");
+
+    case.scheduler
+        .stop_job(open.id, a.clone())
+        .await
+        .expect("the stop is requested");
+    let listed = list_open_abort_requests_for_local_dispatches(
+        &second.ctx.worker_db,
+        second.ctx.server_instance_id,
+    )
+    .await
+    .expect("the requests are read");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    case.scheduler
+        .stop_job(open.id, a.clone())
+        .await
+        .expect("the stop is requested again");
+    for (dispatch, _, requested_at) in &listed {
+        clear_abort_request_if_time_matches(&second.ctx.worker_db, *dispatch, *requested_at)
+            .await
+            .expect("the applied request is cleared");
+    }
+    let renewed = case.open_assignment(&a).await.expect("still open");
+
+    assert_eq!(listed.len(), 1);
+    assert!(renewed.abort_requested_at.is_some());
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn w43_a_worker_that_found_no_job_gets_a_later_build_without_asking_again_while_a_full_and_a_draining_worker_get_nothing()
  {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
