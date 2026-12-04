@@ -91,7 +91,7 @@ The load balancer must meet these requirements.
 
 - Stop every server instance of the previous release first. Then start the new release on all hosts.
 - The start order of the new release is free. Only one server instance can migrate the schema at a time. The others wait and start after the migration.
-- A new server instance can check the workers that remain on the server from the previous release. The instance can wait one sample window for recent metric samples of those workers. A newer sample within that window can stop startup with an error.
+- A new server instance can check the workers that remain on the server from the previous release. The instance can wait up to 4 times `metrics.workerSampleIntervalSecs` (60 seconds at the default) for recent metric samples of those workers. A newer sample within that time can stop startup with an error.
 
 ## Failure of a Server Instance
 
