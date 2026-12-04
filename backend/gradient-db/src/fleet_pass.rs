@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Periodic passes handle state that all server instances share on one Postgres. Pass runs acquire
-//! a session advisory lock for that pass. Pass runs execute only when the previous start on any
-//! instance is older than the pass period. Wakes ignore the period. The lock is on a dedicated
-//! connection owned by the task because pooled connections leave the session lock behind after a
-//! timeout on the pass.
+//! Periodic passes handle state that all server instances share on one Postgres. Pass runs take an
+//! advisory lock on their session for that pass. A pass run can only start when the previous start
+//! on any instance is older than the pass period. Wake requests ignore the period. They retry taking
+//! the lock with another instance as the owner of the lock, instead of dropping the wake. Pass runs
+//! place the lock on a dedicated connection of the task, because pooled connections leave the
+//! session lock behind after a pass timeout.
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
@@ -28,6 +29,8 @@ use crate::server_instance::LOCK_CONNECTION_TCP_TIMEOUT_SQL;
 use crate::{DbContext, WorkerDb};
 
 const PASS_LOCK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const WAKE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[repr(i16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,7 +93,7 @@ crate::sql! {
 
 enum PassLockCommand {
     Lock(FleetPass, oneshot::Sender<Result<bool>>),
-    Release(FleetPass),
+    Release(FleetPass, Option<oneshot::Sender<()>>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,7 +105,7 @@ impl std::fmt::Debug for PassLockCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Lock(pass, _) => f.debug_tuple("Lock").field(pass).finish(),
-            Self::Release(pass) => f.debug_tuple("Release").field(pass).finish(),
+            Self::Release(pass, _) => f.debug_tuple("Release").field(pass).finish(),
         }
     }
 }
@@ -111,11 +114,28 @@ impl std::fmt::Debug for PassLockCommand {
 pub struct PassLockGuard {
     pass: FleetPass,
     commands: mpsc::UnboundedSender<PassLockCommand>,
+    released: bool,
+}
+
+impl PassLockGuard {
+    pub async fn release_and_wait(mut self) {
+        self.released = true;
+        let (ack, released) = oneshot::channel();
+        if self
+            .commands
+            .send(PassLockCommand::Release(self.pass, Some(ack)))
+            .is_ok()
+        {
+            let _ = released.await;
+        }
+    }
 }
 
 impl Drop for PassLockGuard {
     fn drop(&mut self) {
-        let _ = self.commands.send(PassLockCommand::Release(self.pass));
+        if !self.released {
+            let _ = self.commands.send(PassLockCommand::Release(self.pass, None));
+        }
     }
 }
 
@@ -145,7 +165,11 @@ impl SessionLockTask {
         let locked = locked
             .await
             .map_err(|_| anyhow!("The task holding pass locks stopped."))??;
-        Ok(locked.then_some(PassLockGuard { pass, commands }))
+        Ok(locked.then_some(PassLockGuard {
+            pass,
+            commands,
+            released: false,
+        }))
     }
 }
 
@@ -183,9 +207,12 @@ async fn serve_pass_requests(
                     release(&pool, &mut connection, &mut held, pass).await;
                 }
             }
-            PassLockCommand::Release(pass) => {
+            PassLockCommand::Release(pass, ack) => {
                 if held.remove(&pass) {
                     release(&pool, &mut connection, &mut held, pass).await;
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
         }
@@ -310,20 +337,45 @@ impl<P: Pass> Pass for OncePerPeriodPass<P> {
     }
 
     async fn run_with_reason(&self, reason: PassRunReason) -> Result<(), PassError> {
-        let db = &self.db.worker_db;
-        let Some(pool) = db.postgres_pool() else {
+        let Some(pool) = self.db.worker_db.postgres_pool() else {
             return self.pass.run_with_reason(reason).await;
         };
-        let Some(_lock) = self
-            .db
-            .memory
-            .session_lock_task
-            .try_lock(pool, &self.db.shutdown, self.fleet_pass)
-            .await?
-        else {
+        let Some(lock) = self.acquire_pass_lock(pool, reason).await? else {
             debug!(pass = P::NAME, "another server instance runs this pass");
             return Ok(());
         };
+        let ran = self.run_pass_if_due(reason).await;
+        lock.release_and_wait().await;
+        ran
+    }
+}
+
+impl<P: Pass> OncePerPeriodPass<P> {
+    async fn acquire_pass_lock(
+        &self,
+        pool: &PgPool,
+        reason: PassRunReason,
+    ) -> Result<Option<PassLockGuard>> {
+        let gives_up_at = tokio::time::Instant::now() + P::BUDGET / 2;
+        loop {
+            let lock = self
+                .db
+                .memory
+                .session_lock_task
+                .try_lock(pool, &self.db.shutdown, self.fleet_pass)
+                .await?;
+            if lock.is_some()
+                || reason != PassRunReason::Wake
+                || tokio::time::Instant::now() >= gives_up_at
+            {
+                return Ok(lock);
+            }
+            tokio::time::sleep(WAKE_LOCK_RETRY_DELAY).await;
+        }
+    }
+
+    async fn run_pass_if_due(&self, reason: PassRunReason) -> Result<(), PassError> {
+        let db = &self.db.worker_db;
         let server_instance = self.db.server_instance_id;
         if !start_run_if_due(db, self.fleet_pass, server_instance, reason, self.period()).await? {
             debug!(
@@ -410,6 +462,42 @@ mod tests {
         assert_eq!(run.server_instance, Some(second.server_instance_id));
         assert!(run.last_finished_at.is_some());
 
+        crate::test_ctx::settle(first).await;
+        crate::test_ctx::settle(second).await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_waits_for_the_pass_lock_another_instance_holds() {
+        let db = shape().into_database().await;
+        let (first, _) = crate::test_ctx::ctx(db.connection()).await;
+        let (second, _) = crate::test_ctx::ctx(db.connection()).await;
+        let pool = first.worker_db.postgres_pool().expect("a Postgres pool");
+        let held = first
+            .memory
+            .session_lock_task
+            .try_lock(pool, &first.shutdown, FleetPass::CacheUsageRecount)
+            .await
+            .unwrap()
+            .expect("the pass lock is free");
+        let inner = CountingPass::default();
+        let on_second =
+            OncePerPeriodPass::new(FleetPass::CacheUsageRecount, second.clone(), inner.clone());
+
+        let mut woken = tokio::task::JoinSet::new();
+        woken.spawn(async move { on_second.run_with_reason(PassRunReason::Wake).await });
+        tokio::time::sleep(3 * WAKE_LOCK_RETRY_DELAY).await;
+        let runs_while_held = inner.runs.load(Ordering::SeqCst);
+        held.release_and_wait().await;
+        woken
+            .join_next()
+            .await
+            .expect("the wake task")
+            .expect("the wake task ends")
+            .expect("the wake runs");
+
+        assert_eq!(runs_while_held, 0);
+        assert_eq!(inner.runs.load(Ordering::SeqCst), 1);
         crate::test_ctx::settle(first).await;
         crate::test_ctx::settle(second).await;
         db.finish().await;
