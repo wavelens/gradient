@@ -18,6 +18,7 @@ pub mod cache_subscription_requests;
 pub mod cached_paths;
 pub mod caches;
 pub mod channel_trigger_versions;
+pub mod channel_updates;
 pub mod chunked;
 pub mod cli_device_authorizations;
 pub mod commits;

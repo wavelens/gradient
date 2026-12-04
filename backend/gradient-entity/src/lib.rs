@@ -40,6 +40,7 @@ pub mod cache_user;
 pub mod cached_path;
 pub mod cached_path_signature;
 pub mod channel_trigger_version;
+pub mod channel_update;
 pub mod cli_device_authorization;
 pub mod commit;
 pub mod debug_info;

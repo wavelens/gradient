@@ -161,6 +161,51 @@ pub async fn finished_evaluations_of_task_created_before<C: ConnectionTrait>(
         .collect())
 }
 
+pub const KEPT_TARBALL_UPDATES_PER_TASK: usize = 20;
+
+pub async fn list_channel_update_tarballs_beyond_newest_20<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<(ChannelUpdateId, String)>> {
+    let updates = EChannelUpdate::find()
+        .filter(CChannelUpdate::Tarball.is_not_null())
+        .order_by_asc(CChannelUpdate::Task)
+        .order_by_desc(CChannelUpdate::AdvancedAt)
+        .order_by_desc(CChannelUpdate::Id)
+        .all(db)
+        .await
+        .context("query the channel updates that still have a tarball")?;
+    Ok(updates
+        .chunk_by(|a, b| a.task == b.task)
+        .flat_map(|of_task| of_task.iter().skip(KEPT_TARBALL_UPDATES_PER_TASK))
+        .filter_map(|update| Some((update.id, update.tarball.clone()?)))
+        .collect())
+}
+
+pub async fn clear_tarballs<C: ConnectionTrait>(db: &C, updates: &[ChannelUpdateId]) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    EChannelUpdate::update_many()
+        .col_expr(
+            CChannelUpdate::Tarball,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(CChannelUpdate::Id.is_in(updates.iter().copied()))
+        .exec(db)
+        .await
+        .context("clear the tarball of old channel updates")?;
+    Ok(())
+}
+
+pub async fn cleanup_old_channel_tarballs(ctx: &DbContext) -> Result<()> {
+    let beyond = list_channel_update_tarballs_beyond_newest_20(&ctx.worker_db).await?;
+    for (_, key) in &beyond {
+        ctx.storage.nar_storage.delete_channel_tarball(key).await?;
+    }
+    let updates: Vec<ChannelUpdateId> = beyond.into_iter().map(|(id, _)| id).collect();
+    clear_tarballs(&ctx.worker_db, &updates).await
+}
+
 pub async fn after_evaluation_delete(ctx: &DbContext, deleted: &[MEvaluation]) -> Result<()> {
     if deleted.is_empty() {
         return Ok(());

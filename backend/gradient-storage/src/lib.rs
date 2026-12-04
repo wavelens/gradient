@@ -5,6 +5,7 @@
  */
 
 pub mod admission;
+pub mod channel_tarball;
 pub mod context;
 pub mod debug_info;
 pub mod digest;

@@ -2792,6 +2792,7 @@ dependencies = [
  "gradient-types",
  "gradient-util",
  "gradient-wire",
+ "harmonia-file-nar",
  "inventory",
  "proptest",
  "sea-orm",
@@ -2800,12 +2801,15 @@ dependencies = [
  "serde_json",
  "sqlx",
  "sqlx-core",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "utoipa",
  "uuid",
+ "xz2",
+ "zstd",
 ]
 
 [[package]]
@@ -3365,6 +3369,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wiremock",
+ "xz2",
  "zstd",
 ]
 

@@ -46,6 +46,8 @@ pub enum PendingDeliveryKind {
     TaskEventCommitStatusPost = 8,
     #[sea_orm(num_value = 9)]
     CommitStatusCheckDelivery = 9,
+    #[sea_orm(num_value = 10)]
+    ChannelAdvance = 10,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
