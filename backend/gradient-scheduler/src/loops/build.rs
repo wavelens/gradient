@@ -7,7 +7,7 @@
 use gradient_db::lookup::by_ids;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::assign_mode::decide_build_spec_kind;
@@ -18,8 +18,11 @@ use gradient_graph::{Graph, Transition};
 use gradient_types::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
+use gradient_types::events::{Event, EventRx};
+use gradient_util::shutdown::Shutdown;
 use gradient_util::supervision::{ChildCtx, ChildSpec, run_pass};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
+use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, warn};
 
 use crate::Scheduler;
@@ -128,6 +131,7 @@ pub(crate) enum BuildMsg {
 pub(crate) struct BuildKick {
     pub(crate) assigner: Arc<arc_swap::ArcSwapOption<ActorRef<BuildMsg>>>,
     pub(crate) generation: Arc<AtomicU64>,
+    pub(crate) builds_changed: Arc<AtomicBool>,
 }
 
 impl BuildKick {
@@ -135,6 +139,42 @@ impl BuildKick {
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(actor) = self.assigner.load_full() {
             let _ = actor.send_message(BuildMsg::Kick);
+        }
+    }
+
+    pub(crate) fn request_startable_reload(&self) {
+        self.builds_changed.store(true, Ordering::Relaxed);
+    }
+}
+
+fn changes_startable_builds(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::GraphRecorded(_)
+            | Event::GraphTransitioned(_)
+            | Event::GraphRequeued(_)
+            | Event::GraphDemoted(_)
+            | Event::GraphCollected(_)
+            | Event::BuildStatusChanged(_)
+    )
+}
+
+pub(crate) async fn reload_builds_on_remote_events(
+    mut events: EventRx,
+    build_kick: BuildKick,
+    shutdown: Shutdown,
+) {
+    loop {
+        let received = tokio::select! {
+            () = shutdown.cancelled() => return,
+            received = events.recv() => received,
+        };
+        match received {
+            Ok(envelope)
+                if envelope.publisher_instance_id.is_none()
+                    || !changes_startable_builds(&envelope.event) => {}
+            Ok(_) | Err(RecvError::Lagged(_)) => build_kick.request_startable_reload(),
+            Err(RecvError::Closed) => return,
         }
     }
 }
@@ -184,9 +224,14 @@ impl Actor for BuildAssigner {
         }
 
         let resync = timer_tick
-            && state
+            && (state
                 .resynced_at
-                .is_none_or(|at| at.elapsed() >= STARTABLE_RESYNC);
+                .is_none_or(|at| at.elapsed() >= STARTABLE_RESYNC)
+                | state
+                    .scheduler
+                    .build_kick
+                    .builds_changed
+                    .swap(false, Ordering::Relaxed));
         let scheduler = Arc::clone(&state.scheduler);
         let alive = run_pass(
             "build-dispatch",
@@ -1214,5 +1259,74 @@ mod priority_tests {
             lifted_by_live_eval(&jobs_by_shared_build, &evaluations, |ev| ev.prioritized),
             HashSet::from([shared])
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_event_tests {
+    use super::*;
+    use gradient_types::events::{Envelope, EventBus, cache};
+    use std::time::Duration;
+
+    fn default_build_status_change_event() -> Event {
+        Event::BuildStatusChanged(gradient_types::events::build::StatusChanged {
+            build_id: Default::default(),
+            derivation_build: Default::default(),
+            evaluation_id: Default::default(),
+            status: 0,
+        })
+    }
+
+    async fn publish_event_and_take_reload_request(
+        bus: &EventBus,
+        build_kick: &BuildKick,
+        event: Envelope,
+    ) -> bool {
+        bus.publish_envelope(Arc::new(event));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        build_kick.builds_changed.swap(false, Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn only_graph_changes_from_another_instance_request_a_startable_reload() {
+        let bus = EventBus::default();
+        let build_kick = BuildKick::default();
+        let shutdown = Shutdown::new();
+        shutdown.spawn(reload_builds_on_remote_events(
+            bus.subscribe(),
+            build_kick.clone(),
+            shutdown.clone(),
+        ));
+        let remote = Some(ServerInstanceId::now_v7());
+
+        let local_change = publish_event_and_take_reload_request(
+            &bus,
+            &build_kick,
+            Envelope::now(default_build_status_change_event()),
+        )
+        .await;
+        let remote_cache_change = publish_event_and_take_reload_request(
+            &bus,
+            &build_kick,
+            Envelope {
+                publisher_instance_id: remote,
+                ..Envelope::now(cache::Changed {}.into())
+            },
+        )
+        .await;
+        let remote_change = publish_event_and_take_reload_request(
+            &bus,
+            &build_kick,
+            Envelope {
+                publisher_instance_id: remote,
+                ..Envelope::now(default_build_status_change_event())
+            },
+        )
+        .await;
+        shutdown.cancel();
+
+        assert!(!local_change);
+        assert!(!remote_cache_change);
+        assert!(remote_change);
     }
 }

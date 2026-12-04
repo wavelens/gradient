@@ -38,8 +38,8 @@ pub(crate) use background::{
     closed_worker_job_pass, dead_instance_pass, eval_completion_watchdog_pass, liveness_period,
     stranded_build_pass, worker_liveness_pass, worker_sample_pass,
 };
-pub(crate) use build::BuildKick;
 pub(crate) use build::pending_build_jobs;
+pub(crate) use build::{BuildKick, reload_builds_on_remote_events};
 #[cfg(test)]
 pub(crate) use build::{
     admit_startable_moves, admit_untracked_startable_builds, build_kick_pass, build_timer_pass,

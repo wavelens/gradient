@@ -302,6 +302,7 @@ pub(crate) mod tests {
 
     const EVENT_BUS_READ_ONLY_SUBSCRIBER_FILES: &[&str] = &[
         "gradient-db/src/instance_event_batches.rs",
+        "gradient-scheduler/src/lib.rs",
         "gradient-ssh/src/server.rs",
         "gradient-types/src/events/bus.rs",
         "gradient-web/src/authorization/websocket_credential_recheck.rs",
