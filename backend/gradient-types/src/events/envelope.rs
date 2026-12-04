@@ -5,6 +5,7 @@
  */
 
 use super::Event;
+use crate::ids::ServerInstanceId;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 pub struct Envelope {
     pub at: DateTime<Utc>,
     pub event: Event,
+    pub publisher_instance_id: Option<ServerInstanceId>,
 }
 
 impl Envelope {
@@ -19,6 +21,7 @@ impl Envelope {
         Self {
             at: Utc::now(),
             event,
+            publisher_instance_id: None,
         }
     }
 
@@ -58,6 +61,7 @@ mod tests {
         let env = Envelope {
             at,
             event: cache::Changed {}.into(),
+            publisher_instance_id: None,
         };
         assert_eq!(
             env.to_line(),

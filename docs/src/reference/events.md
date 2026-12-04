@@ -99,4 +99,6 @@ def verify(secret: str, body: bytes, header: str) -> bool:
 websocat -H "Authorization: Bearer $TOKEN" "wss://gradient.example.com/api/v1/metrics/events?events=build.*,proto.client.*"
 ```
 
+Server instances on one database forward their events to each other through Postgres. Events `proto.*`, `cache.nar.*`, `cache.narinfo.served`, `graph.nar_committed` and `worker.queue_depth` stay on the instance that sent them.
+
 A lagging subscriber will receive `{"event":"stream.lagged","content":{"skipped":N}}` and continue from the newest event.
