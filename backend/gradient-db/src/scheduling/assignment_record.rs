@@ -15,7 +15,10 @@ use gradient_entity::dispatched_job::{
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::ids::{
-    ClusterAttemptId, DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId,
+    DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, WorkerConnectionId,
+};
+use gradient_entity::worker_connection::{
+    Column as CWorkerConnection, Entity as EWorkerConnection,
 };
 use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
 use sea_orm::sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement, Value};
@@ -67,6 +70,25 @@ pub fn no_open_assignment_predicate(job_key_sql: &str) -> String {
         "NOT EXISTS (SELECT 1 FROM dispatched_job dj WHERE dj.job_id = {job_key_sql} \
          AND dj.finished_at IS NULL)"
     )
+}
+
+pub fn job_is_live_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM worker_connection wc \
+     WHERE wc.id = \"dispatched_job\".\"worker_connection\" \
+     AND (wc.disconnected_at IS NULL OR wc.jobs_held_until > (now() AT TIME ZONE 'UTC')))"
+}
+
+fn connection_is_open_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM worker_connection wc \
+     WHERE wc.id = \"dispatched_job\".\"worker_connection\" AND wc.disconnected_at IS NULL)"
+}
+
+fn worker_reconnected_sql() -> &'static str {
+    "EXISTS (SELECT 1 FROM worker_connection sent \
+     JOIN worker_connection other ON other.worker_id = sent.worker_id \
+     AND other.disconnected_at IS NULL \
+     AND other.server_instance IS DISTINCT FROM sent.server_instance \
+     WHERE sent.id = \"dispatched_job\".\"worker_connection\")"
 }
 
 #[derive(Debug, Clone)]
@@ -172,15 +194,26 @@ pub(crate) fn claim_statement(
     row: MDispatchedJob,
     gate: ClaimGate,
 ) -> Result<InsertStatement, DbErr> {
+    let connection = row.worker_connection;
     let row = row.into_active_model();
     let (columns, values): (Vec<CDispatchedJob>, Vec<Expr>) = CDispatchedJob::iter()
         .filter_map(|c| row.get(c).into_value().map(|v| (c, Expr::val(v))))
         .unzip();
 
-    let gated = Query::select()
+    let mut gated = Query::select()
         .exprs(values)
         .and_where(gate.holds())
         .to_owned();
+    if let Some(connection) = connection {
+        gated.and_where(Expr::exists(
+            Query::select()
+                .expr(Expr::val(1))
+                .from(EWorkerConnection)
+                .and_where(CWorkerConnection::Id.eq(connection))
+                .and_where(CWorkerConnection::DisconnectedAt.is_null())
+                .to_owned(),
+        ));
+    }
     let mut insert = Query::insert();
     insert
         .into_table(EDispatchedJob)
@@ -276,56 +309,7 @@ crate::sql_fn! {
         params = [EvaluationId];
 }
 
-pub async fn abandon_open_assignments_for_worker<C: ConnectionTrait>(
-    db: &C,
-    worker_id: &str,
-    before: chrono::NaiveDateTime,
-) -> Result<u64, DbErr> {
-    abandon_open(
-        db,
-        Some(
-            CDispatchedJob::WorkerId
-                .eq(worker_id)
-                .and(CDispatchedJob::DispatchedAt.lt(before)),
-        ),
-    )
-    .await
-}
-
-const RECOVERY_CLOSE_CHUNK: u64 = 10_000;
-
-/// The statement is chunked at [`RECOVERY_CLOSE_CHUNK`] rows.
-/// One statement over a six-figure backlog would hold WAL and row locks before the
-/// listener is bound.
-pub async fn abandon_open_cluster_assignments<C: ConnectionTrait>(
-    db: &C,
-    kept: &[ClusterAttemptId],
-) -> Result<u64, DbErr> {
-    let chunk = format!(
-        "\"dispatched_job\".\"id\" IN (SELECT id FROM dispatched_job \
-         WHERE finished_at IS NULL \
-         AND ((cluster_attempt IS NOT NULL AND cluster_attempt <> ALL($1::uuid[])) \
-         OR job_id IS NULL) \
-         LIMIT {RECOVERY_CLOSE_CHUNK})"
-    );
-    let kept: Vec<uuid::Uuid> = kept.iter().map(|a| a.into_inner()).collect();
-
-    let mut closed = 0;
-    loop {
-        let rows = abandon_open(
-            db,
-            Some(Expr::cust_with_values(
-                chunk.clone(),
-                [Value::from(kept.clone())],
-            )),
-        )
-        .await?;
-        closed += rows;
-        if rows < RECOVERY_CLOSE_CHUNK {
-            return Ok(closed);
-        }
-    }
-}
+const LOST_DISPATCH_CLOSE_CHUNK: u64 = 1_000;
 
 pub async fn abandon_open_assignments_for_jobs<C: ConnectionTrait>(
     db: &C,
@@ -345,97 +329,91 @@ pub async fn abandon_open_assignment<C: ConnectionTrait>(
     abandon_open(db, Some(CDispatchedJob::Id.eq(assignment_id))).await
 }
 
+fn id_is_any(ids: &[DispatchedJobId]) -> Expr {
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|d| d.into_inner()).collect();
+    Expr::cust_with_values(r#""dispatched_job"."id" = ANY($1)"#, [Value::from(ids)])
+}
+
 pub async fn abandon_open_assignments<C: ConnectionTrait>(
     db: &C,
     assignments: &[DispatchedJobId],
-) -> Result<u64, DbErr> {
+) -> Result<Vec<String>, DbErr> {
     if assignments.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
-    let ids: Vec<uuid::Uuid> = assignments.iter().map(|d| d.into_inner()).collect();
+    abandon_open_returning_keys(db, id_is_any(assignments)).await
+}
 
-    abandon_open(
+pub async fn abandon_jobs_on_closed_connections<C: ConnectionTrait>(
+    db: &C,
+    assignments: &[DispatchedJobId],
+) -> Result<Vec<String>, DbErr> {
+    if assignments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    abandon_open_returning_keys(
         db,
-        Some(Expr::cust_with_values(
-            r#""dispatched_job"."id" = ANY($1)"#,
-            [Value::from(ids)],
-        )),
+        id_is_any(assignments)
+            .and(Expr::cust(connection_is_open_sql()).not())
+            .and(Expr::cust(worker_reconnected_sql()).not()),
     )
     .await
 }
 
-pub async fn open_assignment_keys<C: ConnectionTrait>(
+pub async fn abandon_open_assignments_for_inactive_workers<C: ConnectionTrait>(
     db: &C,
-) -> Result<Vec<(DispatchedJobId, String, String)>, DbErr> {
-    EDispatchedJob::find()
-        .select_only()
-        .column(CDispatchedJob::Id)
-        .column(CDispatchedJob::JobId)
-        .column(CDispatchedJob::WorkerId)
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(CDispatchedJob::JobId.is_not_null())
-        .filter(CDispatchedJob::ClusterAttempt.is_null())
-        .into_tuple()
-        .all(db)
-        .await
-}
-
-pub async fn open_single_assignments_of_disconnected_workers<C: ConnectionTrait>(
-    db: &C,
-) -> Result<Vec<(DispatchedJobId, String, String)>, DbErr> {
-    EDispatchedJob::find()
-        .select_only()
-        .column(CDispatchedJob::Id)
-        .column(CDispatchedJob::JobId)
-        .column(CDispatchedJob::WorkerId)
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(CDispatchedJob::ClusterAttempt.is_null())
-        .filter(CDispatchedJob::JobId.is_not_null())
-        .filter(Expr::cust(
-            "NOT EXISTS (SELECT 1 FROM worker_connection \
-             WHERE worker_connection.worker_id = \"dispatched_job\".\"worker_id\" \
-             AND worker_connection.disconnected_at IS NULL)",
-        ))
-        .into_tuple()
-        .all(db)
-        .await
-}
-
-pub async fn keys_with_open_assignment<C: ConnectionTrait>(
-    db: &C,
-    job_keys: &[String],
 ) -> Result<Vec<String>, DbErr> {
-    if job_keys.is_empty() {
+    let chunk = format!(
+        "\"dispatched_job\".\"id\" IN (SELECT id FROM dispatched_job \
+         WHERE finished_at IS NULL AND cluster_attempt IS NULL AND NOT {live} \
+         LIMIT {LOST_DISPATCH_CLOSE_CHUNK})",
+        live = job_is_live_sql(),
+    );
+
+    abandon_open_returning_keys(db, Expr::cust(chunk)).await
+}
+
+pub async fn abandon_unreported_jobs<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    listed: &[DispatchedJobId],
+    connection: WorkerConnectionId,
+) -> Result<Vec<String>, DbErr> {
+    abandon_open_returning_keys(
+        db,
+        CDispatchedJob::WorkerId
+            .eq(worker_id)
+            .and(CDispatchedJob::ClusterAttempt.is_null())
+            .and(id_is_any(listed).not())
+            .and(Expr::cust_with_values(
+                r#""dispatched_job"."worker_connection" IS DISTINCT FROM $1"#,
+                [Value::from(connection.into_inner())],
+            )),
+    )
+    .await
+}
+
+pub async fn move_open_jobs_to_connection<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    listed: &[DispatchedJobId],
+    connection: WorkerConnectionId,
+) -> Result<Vec<DispatchedJobId>, DbErr> {
+    if listed.is_empty() {
         return Ok(Vec::new());
     }
 
-    EDispatchedJob::find()
-        .select_only()
-        .column(CDispatchedJob::JobId)
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(CDispatchedJob::JobId.is_in(job_keys.to_vec()))
-        .distinct()
-        .into_tuple()
-        .all(db)
-        .await
-}
-
-pub async fn open_single_assignments_of_worker<C: ConnectionTrait>(
-    db: &C,
-    worker_id: &str,
-) -> Result<Vec<(DispatchedJobId, String)>, DbErr> {
-    EDispatchedJob::find()
-        .select_only()
-        .column(CDispatchedJob::Id)
-        .column(CDispatchedJob::JobId)
+    let moved = EDispatchedJob::update_many()
+        .col_expr(CDispatchedJob::WorkerConnection, Expr::value(connection))
+        .filter(id_is_any(listed))
         .filter(CDispatchedJob::WorkerId.eq(worker_id))
         .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(CDispatchedJob::ClusterAttempt.is_null())
-        .filter(CDispatchedJob::JobId.is_not_null())
-        .into_tuple()
-        .all(db)
-        .await
+        .exec_with_returning(db)
+        .await?;
+
+    Ok(moved.into_iter().map(|row| row.id).collect())
 }
 
 pub async fn assignment_rows<C: ConnectionTrait>(
@@ -464,10 +442,7 @@ pub async fn find_worker_id_and_project_by_dispatched_job_id<C: ConnectionTrait>
         .await
 }
 
-pub(crate) async fn abandon_open<C: ConnectionTrait>(
-    db: &C,
-    scope: Option<Expr>,
-) -> Result<u64, DbErr> {
+fn abandon_open_update(scope: Option<Expr>) -> sea_orm::UpdateMany<EDispatchedJob> {
     let mut update = EDispatchedJob::update_many()
         .col_expr(
             CDispatchedJob::FinishedAt,
@@ -481,12 +456,25 @@ pub(crate) async fn abandon_open<C: ConnectionTrait>(
         update = update.filter(scope);
     }
 
-    let res = update
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .exec(db)
+    update.filter(CDispatchedJob::FinishedAt.is_null())
+}
+
+pub(crate) async fn abandon_open<C: ConnectionTrait>(
+    db: &C,
+    scope: Option<Expr>,
+) -> Result<u64, DbErr> {
+    Ok(abandon_open_update(scope).exec(db).await?.rows_affected)
+}
+
+pub(crate) async fn abandon_open_returning_keys<C: ConnectionTrait>(
+    db: &C,
+    scope: Expr,
+) -> Result<Vec<String>, DbErr> {
+    let closed = abandon_open_update(Some(scope))
+        .exec_with_returning(db)
         .await?;
 
-    Ok(res.rows_affected)
+    Ok(closed.into_iter().filter_map(|row| row.job_id).collect())
 }
 
 #[cfg(test)]
@@ -495,7 +483,7 @@ mod tests {
     use gradient_entity::build::BuildStatus;
     use gradient_entity::cluster_job::ClusterJobStatus;
     use gradient_entity::exec_job;
-    use gradient_entity::ids::{ClusterAttemptId, ClusterJobId};
+    use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, ServerInstanceId};
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::{build_assignment, build_job_key, eval_assignment, shape};
 
@@ -797,15 +785,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abandon_open_assignments_by_worker_cutoff_job_keys_single_id_and_id_list_closes_only_matching_open_rows_as_abandoned()
+    async fn abandon_open_assignments_by_job_keys_single_id_and_id_list_closes_only_matching_open_rows_as_abandoned()
      {
         let now = gradient_types::now();
-        let cutoff = now - chrono::Duration::hours(1);
         let long_ago = now - chrono::Duration::hours(2);
-        let ids: Vec<DispatchedJobId> = (0..10).map(|_| DispatchedJobId::now_v7()).collect();
+        let ids: Vec<DispatchedJobId> = (0..8).map(|_| DispatchedJobId::now_v7()).collect();
         let [
-            before,
-            after,
             other_worker,
             finished,
             by_build_key,
@@ -819,23 +804,20 @@ mod tests {
             unreachable!()
         };
         let specs = [
-            (before, "w1", long_ago, "k1"),
-            (after, "w1", now, "k2"),
-            (other_worker, "w2", long_ago, "k3"),
-            (finished, "w1", long_ago, "k4"),
-            (by_build_key, "w3", now, "build:k5"),
-            (by_eval_key, "w3", now, "eval:k6"),
-            (kept, "w3", now, "k7"),
-            (single, "w3", now, "k8"),
-            (listed_a, "w3", now, "k9"),
-            (listed_b, "w3", now, "k10"),
+            (other_worker, "w2", "k3"),
+            (finished, "w1", "k4"),
+            (by_build_key, "w3", "build:k5"),
+            (by_eval_key, "w3", "eval:k6"),
+            (kept, "w3", "k7"),
+            (single, "w3", "k8"),
+            (listed_a, "w3", "k9"),
+            (listed_b, "w3", "k10"),
         ];
         let mut seed = shape().evaluation(EvaluationId::now_v7());
-        for (id, worker, dispatched_at, key) in specs {
+        for (id, worker, key) in specs {
             seed = seed.eval_assignment().assignment_option(move |a| {
                 a.id = id;
                 a.worker_id = worker.into();
-                a.dispatched_at = dispatched_at;
                 a.job_id = Some(key.into());
             });
             if id == finished {
@@ -845,14 +827,13 @@ mod tests {
         let db = seed.into_database().await;
         let conn = db.connection();
 
-        let by_worker = abandon_open_assignments_for_worker(&conn, "w1", cutoff).await;
         let by_keys = abandon_open_assignments_for_jobs(
             &conn,
             &["build:k5".to_owned(), "eval:k6".to_owned(), "k4".to_owned()],
         )
         .await;
         let by_id = abandon_open_assignment(&conn, single).await;
-        let by_list = abandon_open_assignments(&conn, &[listed_a, listed_b]).await;
+        let by_list = abandon_open_assignments(&conn, &[listed_a, listed_b, finished]).await;
         let by_empty_list = abandon_open_assignments(&conn, &[]).await;
         let by_empty_keys = abandon_open_assignments_for_jobs(&conn, &[]).await;
 
@@ -863,90 +844,263 @@ mod tests {
             .map(|row| (row.id, (row.finished_at.is_some(), row.outcome)))
             .collect();
         db.finish().await;
-        assert_eq!(by_worker.expect("update"), 1);
         assert_eq!(by_keys.expect("update"), 2);
         assert_eq!(by_id.expect("update"), 1);
-        assert_eq!(by_list.expect("update"), 2);
-        assert_eq!(by_empty_list.expect("no-op"), 0);
+        let mut by_list = by_list.expect("update");
+        by_list.sort();
+        assert_eq!(by_list, ["k10", "k9"]);
+        assert!(by_empty_list.expect("no-op").is_empty());
         assert_eq!(by_empty_keys.expect("no-op"), 0);
         let abandoned = (true, Some(DispatchedJobOutcome::Abandoned));
-        for id in [
-            before,
-            by_build_key,
-            by_eval_key,
-            single,
-            listed_a,
-            listed_b,
-        ] {
+        for id in [by_build_key, by_eval_key, single, listed_a, listed_b] {
             assert_eq!(rows[&id], abandoned);
         }
-        for id in [after, other_worker, kept] {
+        for id in [other_worker, kept] {
             assert_eq!(rows[&id], (false, None));
         }
         assert_eq!(rows[&finished], (true, Some(DispatchedJobOutcome::Failed)));
     }
 
+    async fn connection(
+        conn: &impl ConnectionTrait,
+        worker: &str,
+        disconnected_at: Option<chrono::NaiveDateTime>,
+        jobs_held_until: Option<chrono::NaiveDateTime>,
+    ) -> WorkerConnectionId {
+        crate::rows::insert::<EWorkerConnection, _>(
+            conn,
+            gradient_entity::worker_connection::Model {
+                id: WorkerConnectionId::now_v7(),
+                worker_id: worker.into(),
+                connected_at: gradient_types::now(),
+                disconnected_at,
+                capabilities: serde_json::json!({}),
+                jobs_held_until,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the connection is written")
+        .id
+    }
+
+    async fn stamp(db: &TestDatabase, row: DispatchedJobId, connection: WorkerConnectionId) {
+        db.execute(&format!(
+            "UPDATE dispatched_job SET worker_connection = '{}' WHERE id = '{}'",
+            connection.into_inner(),
+            row.into_inner()
+        ))
+        .await;
+    }
+
     #[tokio::test]
-    async fn startup_abandon_open_cluster_assignments_closes_only_cluster_or_keyless_rows_in_chunks_over_large_backlog()
-     {
+    async fn lost_dispatch_sweep_closes_only_rows_whose_connection_is_closed_past_its_hold() {
         let now = gradient_types::now();
         let (cluster, attempt) = (ClusterJobId::now_v7(), ClusterAttemptId::now_v7());
-        let (keyless, single, finished_keyless) = (
-            DispatchedJobId::now_v7(),
-            DispatchedJobId::now_v7(),
-            DispatchedJobId::now_v7(),
-        );
-        let db = shape()
+        let ids: Vec<DispatchedJobId> = (0..6).map(|_| DispatchedJobId::now_v7()).collect();
+        let [on_open, held, expired, unowned, cluster_row, finished] = ids[..] else {
+            unreachable!()
+        };
+        let mut seed = shape()
             .evaluation(EvaluationId::now_v7())
             .cluster(cluster, true, 2, ClusterJobStatus::Running, 1, now)
             .evaluation_member_of(cluster, "server", true, None)
-            .cluster_attempt(cluster, attempt, Some(now), None, None)
-            .evaluation(EvaluationId::now_v7())
-            .eval_assignment()
-            .assignment_option(|a| {
-                a.id = keyless;
-                a.job_id = None;
-            })
-            .evaluation(EvaluationId::now_v7())
-            .eval_assignment()
-            .assignment_option(|a| a.id = single)
-            .evaluation(EvaluationId::now_v7())
-            .eval_assignment()
-            .assignment_option(|a| {
-                a.id = finished_keyless;
-                a.job_id = None;
-            })
-            .closed(DispatchedJobOutcome::Completed, now)
-            .into_database()
-            .await;
+            .cluster_attempt(cluster, attempt, Some(now), None, None);
+        for id in ids.iter().copied() {
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.job_id = Some(format!("k-{id}"));
+                    a.cluster_attempt = (id == cluster_row).then_some(attempt);
+                });
+            if id == finished {
+                seed = seed.closed(DispatchedJobOutcome::Completed, now);
+            }
+        }
+        let db = seed.into_database().await;
         let conn = db.connection();
-        let backlog = RECOVERY_CLOSE_CHUNK + 1;
-        db.execute(&format!(
-            "INSERT INTO dispatched_job \
-             SELECT (jsonb_populate_record(NULL::dispatched_job, \
-                       to_jsonb(t) || jsonb_build_object('id', uuidv7()))).* \
-             FROM dispatched_job t, generate_series(1, {backlog}) WHERE t.id = '{}'",
-            keyless.into_inner()
-        ))
+        let past = now - chrono::Duration::minutes(5);
+        let open = connection(&conn, "w1", None, None).await;
+        let holding = connection(
+            &conn,
+            "w2",
+            Some(past),
+            Some(now + chrono::Duration::hours(1)),
+        )
         .await;
+        let lapsed = connection(&conn, "w3", Some(past), Some(past)).await;
+        for (row, connection) in [
+            (on_open, open),
+            (held, holding),
+            (expired, lapsed),
+            (cluster_row, lapsed),
+            (finished, lapsed),
+        ] {
+            stamp(&db, row, connection).await;
+        }
 
-        let closed = abandon_open_cluster_assignments(&conn, &[])
+        let mut closed = abandon_open_assignments_for_inactive_workers(&conn)
             .await
-            .expect("the backlog closes");
+            .expect("the sweep runs");
+        let again = abandon_open_assignments_for_inactive_workers(&conn)
+            .await
+            .expect("the sweep runs");
 
-        let rows = db.rows::<EDispatchedJob>().await;
+        let open_rows: Vec<DispatchedJobId> = db
+            .rows::<EDispatchedJob>()
+            .await
+            .into_iter()
+            .filter(|r| r.finished_at.is_none() && ids.contains(&r.id))
+            .map(|r| r.id)
+            .collect();
         db.finish().await;
-        assert_eq!(closed, backlog + 2);
-        let open: Vec<_> = rows.iter().filter(|r| r.finished_at.is_none()).collect();
-        assert_eq!(open.iter().map(|r| r.id).collect::<Vec<_>>(), [single]);
-        let finished = rows.iter().find(|r| r.id == finished_keyless).expect("row");
-        assert_eq!(finished.outcome, Some(DispatchedJobOutcome::Completed));
-        assert!(
-            rows.iter()
-                .filter(|r| r.outcome == Some(DispatchedJobOutcome::Abandoned))
-                .count() as u64
-                == backlog + 2
-        );
+        closed.sort();
+        let mut expected = vec![format!("k-{expired}"), format!("k-{unowned}")];
+        expected.sort();
+        assert_eq!(closed, expected);
+        assert!(again.is_empty(), "a closed row is never requeued twice");
+        let mut open_rows = open_rows;
+        open_rows.sort();
+        let mut still_open = vec![on_open, held, cluster_row];
+        still_open.sort();
+        assert_eq!(open_rows, still_open);
+    }
+
+    #[tokio::test]
+    async fn reclaim_moves_listed_rows_and_closes_unreported_and_unreclaimed_rows_of_the_worker() {
+        let now = gradient_types::now();
+        let ids: Vec<DispatchedJobId> = (0..6).map(|_| DispatchedJobId::now_v7()).collect();
+        let [listed, unlisted, on_new, other_worker, finished, held] = ids[..] else {
+            unreachable!()
+        };
+        let mut seed = shape();
+        for id in ids.iter().copied() {
+            let worker = if id == other_worker { "w2" } else { "w1" };
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.worker_id = worker.into();
+                    a.job_id = Some(format!("k-{id}"));
+                });
+            if id == finished {
+                seed = seed.closed(DispatchedJobOutcome::Completed, now);
+            }
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        let hold = Some(now + chrono::Duration::hours(1));
+        let old = connection(&conn, "w1", Some(now), hold).await;
+        let new = connection(&conn, "w1", None, None).await;
+        for row in [listed, unlisted, other_worker, finished, held] {
+            stamp(&db, row, old).await;
+        }
+        stamp(&db, on_new, new).await;
+
+        let moved =
+            move_open_jobs_to_connection(&conn, "w1", &[listed, finished, other_worker], new)
+                .await
+                .expect("the move runs");
+        let unreported = abandon_unreported_jobs(&conn, "w1", &[listed, held], new)
+            .await
+            .expect("the close runs");
+        let unreclaimed = abandon_jobs_on_closed_connections(&conn, &[listed, held, on_new])
+            .await
+            .expect("the close runs");
+
+        let rows: HashMap<_, _> = db
+            .rows::<EDispatchedJob>()
+            .await
+            .into_iter()
+            .map(|r| (r.id, (r.finished_at.is_none(), r.worker_connection)))
+            .collect();
+        db.finish().await;
+        assert_eq!(moved, [listed]);
+        assert_eq!(unreported, [format!("k-{unlisted}")]);
+        assert_eq!(unreclaimed, [format!("k-{held}")]);
+        assert_eq!(rows[&listed], (true, Some(new)));
+        assert_eq!(rows[&on_new], (true, Some(new)));
+        assert_eq!(rows[&other_worker], (true, Some(old)));
+        assert!(!rows[&unlisted].0);
+        assert!(!rows[&held].0);
+    }
+
+    #[tokio::test]
+    async fn abandon_jobs_on_closed_connections_closes_rows_reconnected_on_same_instance_and_keeps_rows_reconnected_on_other_instances()
+     {
+        let now = gradient_types::now();
+        let (elsewhere, same) = (DispatchedJobId::now_v7(), DispatchedJobId::now_v7());
+        let mut seed = shape();
+        for (id, worker) in [(elsewhere, "w1"), (same, "w2")] {
+            seed = seed
+                .evaluation(EvaluationId::now_v7())
+                .eval_assignment()
+                .assignment_option(move |a| {
+                    a.id = id;
+                    a.worker_id = worker.into();
+                    a.job_id = Some(format!("k-{id}"));
+                });
+        }
+        let db = seed.into_database().await;
+        let conn = db.connection();
+        let (first, second) = (ServerInstanceId::now_v7(), ServerInstanceId::now_v7());
+        for (worker, row, reconnected_on) in [("w1", elsewhere, second), ("w2", same, first)] {
+            let sent = connection(&conn, worker, Some(now), None).await;
+            let current = connection(&conn, worker, None, None).await;
+            for (connection, instance) in [(sent, first), (current, reconnected_on)] {
+                db.execute(&format!(
+                    "UPDATE worker_connection SET server_instance = '{}' WHERE id = '{}'",
+                    instance.into_inner(),
+                    connection.into_inner()
+                ))
+                .await;
+            }
+            stamp(&db, row, sent).await;
+        }
+
+        let closed = abandon_jobs_on_closed_connections(&conn, &[elsewhere, same])
+            .await
+            .expect("the close runs");
+
+        db.finish().await;
+        assert_eq!(closed, [format!("k-{same}")]);
+    }
+
+    #[tokio::test]
+    async fn claim_on_a_closed_connection_loses() {
+        let now = gradient_types::now();
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let conn = db.connection();
+        let closed = connection(&conn, "w1", Some(now), None).await;
+        let open = connection(&conn, "w2", None, None).await;
+        let row = |worker: &str, connection| {
+            let db = &db;
+            let worker = worker.to_owned();
+            async move {
+                MDispatchedJob {
+                    worker_id: worker,
+                    worker_connection: Some(connection),
+                    ..eval_row(db, evaluation).await
+                }
+            }
+        };
+
+        let on_closed = claim_assignment(
+            &conn,
+            row("w1", closed).await,
+            ClaimGate::Eval { evaluation },
+        )
+        .await;
+        let on_open =
+            claim_assignment(&conn, row("w2", open).await, ClaimGate::Eval { evaluation }).await;
+
+        db.finish().await;
+        assert!(!on_closed.expect("the claim runs"));
+        assert!(on_open.expect("the claim runs"));
     }
 
     #[tokio::test]

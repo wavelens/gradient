@@ -61,9 +61,16 @@ impl Scheduler {
                 }
             };
 
-            match claim(&self.db, &self.graph, worker_id, &a.assignment_record)
-                .instrument(tracing::debug_span!("claim_dispatch"))
-                .await
+            let connection = self.worker_connection_ids.lock().get(worker_id).copied();
+            match claim(
+                &self.db,
+                &self.graph,
+                worker_id,
+                connection,
+                &a.assignment_record,
+            )
+            .instrument(tracing::debug_span!("claim_dispatch"))
+            .await
             {
                 Ok(true) => {
                     self.announce_assignment(worker_id, &a.assignment_record);
@@ -224,6 +231,7 @@ fn window_count(job_context: &serde_json::Value, key: &str) -> Option<i32> {
 pub(crate) fn assignment_row(
     rec: &AssignmentRecord,
     worker_id: &str,
+    connection: WorkerConnectionId,
     now: chrono::NaiveDateTime,
 ) -> gradient_entity::dispatched_job::Model {
     gradient_entity::dispatched_job::Model {
@@ -233,6 +241,7 @@ pub(crate) fn assignment_row(
         project: rec.project,
         task: rec.task,
         worker_id: worker_id.to_owned(),
+        worker_connection: Some(connection),
         job_id: Some(rec.job_id.clone()),
         score: rec.score,
         queued_at: rec.queued_at,
@@ -291,11 +300,17 @@ async fn claim(
     db: &DbContext,
     graph: &Graph,
     worker_id: &str,
+    connection: Option<WorkerConnectionId>,
     rec: &AssignmentRecord,
 ) -> anyhow::Result<bool> {
+    let Some(connection) = connection else {
+        anyhow::bail!(
+            "The worker has no open connection on this server instance, so the scheduler did not write the dispatch row."
+        );
+    };
     let won = gradient_db::scheduling::assignment_record::claim_assignment(
         &db.worker_db,
-        assignment_row(rec, worker_id, now()),
+        assignment_row(rec, worker_id, connection, now()),
         rec.into(),
     )
     .await

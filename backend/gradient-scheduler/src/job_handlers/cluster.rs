@@ -195,19 +195,32 @@ impl Scheduler {
         self.open_attempt(attempt, cluster, &seats).await;
 
         let now = gradient_types::now();
+        let members = {
+            let connections = self.worker_connection_ids.lock();
+            seats
+                .iter()
+                .map(|s| {
+                    let connection = *connections.get(&s.worker)?;
+                    Some((
+                        assignment_row(&s.record, &s.worker, connection, now),
+                        ClaimGate::from(&s.record),
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let Some(members) = members else {
+            warn!(
+                %attempt,
+                "no open worker connection to a cluster member on this server instance. back off the attempt"
+            );
+            self.back_off(attempt).await;
+            return true;
+        };
         let claim = ClusterClaim {
             cluster: cluster_id,
             attempt,
             now,
-            members: seats
-                .iter()
-                .map(|s| {
-                    (
-                        assignment_row(&s.record, &s.worker, now),
-                        ClaimGate::from(&s.record),
-                    )
-                })
-                .collect(),
+            members,
         };
 
         match gradient_db::scheduling::cluster::claim_cluster(&self.db.worker_db, claim).await {
