@@ -127,10 +127,6 @@ def stop_profilers(run):
     )
 
 
-def postgres_log():
-    return psql("SELECT current_setting('data_directory') || '/' || pg_current_logfile();", database="postgres")
-
-
 def log_size(path):
     return int(server.succeed(f"stat -c %s {path}").strip())
 
