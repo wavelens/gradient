@@ -241,9 +241,14 @@ Exec clusters swap the verdict above for `exec_verdict`. Checks run in table ord
 | Restart | A node failed or timed out without `keepRunning`, retries left | `attempts_outside_budget + 1` | `Queued`, one retry used on every row |
 | Fail | Same as Restart without retries, or Retry without budget | - | Own outcome per node, survivors `Aborted` |
 
-- After a server restart, the server can requeue every open cluster with `attempts_outside_budget + 1`. Those requeues never count against `retry_budget`.
-- Members never survive a lost worker connection or a server restart. Both lead to a restart of every node from its last phase.
-- Survivor reports after a restart change nothing.
+- Nodes of a started multi-node exec job wait for the worker after a lost connection or server restart. The wait can last `proto.assignmentReclaimGraceSecs`, the same grace as a single job.
+- Workers that return within the grace reattach their node. The attempt can continue with no requeue and no retry.
+- The server can rebuild the attempt from `cluster_attempt` and `exec_job_attempt.guest_address` after a restart. Workers keep the roster that they received at start.
+- Nodes with no reclaim within the grace count as lost. The server can assign verdict Retry to a lost node. An abort of a waiting node can lead to verdict Abort.
+- Startup recovery can keep an attempt only with an open assignment and a running VM on every node. Pairs with one completed node restart.
+- The server can requeue every other open cluster with `attempts_outside_budget + 1` at startup. These requeues never count toward `retry_budget`.
+- Nodes of a kept attempt that are lost after the grace period count toward `retry_budget`, the same as after a connection loss.
+- Survivor reports after restart change nothing.
 
 ## Related
 

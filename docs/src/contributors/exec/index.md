@@ -157,8 +157,8 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 
 - `ExecCluster.retries_left` is the lowest `min(retries_left, retries_cap)` over the seats.
 - `Restart` counts in `cluster_job.attempts_outside_budget` and never against `retry_budget`.
-- Requeues from a server restart also fall outside the budget.
-- Members never survive a lost worker connection or a server restart. Both end in a restart from the last phases.
+- A requeue after server restart does not count against the budget, with the exception of retained attempts.
+- Nodes for started jobs wait for a worker after loss of a connection or a server restart. A node that returns within the grace period for reuse can continue execution. The fate of nodes lost after the grace period is `Retry`.
 - Late reports of a survivor after a restart change nothing.
 - Only node 0 can activate `gradient/continue.json`, once every node completed.
 

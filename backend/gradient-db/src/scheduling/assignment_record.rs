@@ -15,7 +15,7 @@ use gradient_entity::dispatched_job::{
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::ids::{
-    DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId,
+    ClusterAttemptId, DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId,
 };
 use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
 use sea_orm::sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement, Value};
@@ -297,16 +297,29 @@ const RECOVERY_CLOSE_CHUNK: u64 = 10_000;
 /// The statement is chunked at [`RECOVERY_CLOSE_CHUNK`] rows.
 /// One statement over a six-figure backlog would hold WAL and row locks before the
 /// listener is bound.
-pub async fn abandon_open_cluster_assignments<C: ConnectionTrait>(db: &C) -> Result<u64, DbErr> {
+pub async fn abandon_open_cluster_assignments<C: ConnectionTrait>(
+    db: &C,
+    kept: &[ClusterAttemptId],
+) -> Result<u64, DbErr> {
     let chunk = format!(
         "\"dispatched_job\".\"id\" IN (SELECT id FROM dispatched_job \
-         WHERE finished_at IS NULL AND (cluster_attempt IS NOT NULL OR job_id IS NULL) \
+         WHERE finished_at IS NULL \
+         AND ((cluster_attempt IS NOT NULL AND cluster_attempt <> ALL($1::uuid[])) \
+         OR job_id IS NULL) \
          LIMIT {RECOVERY_CLOSE_CHUNK})"
     );
+    let kept: Vec<uuid::Uuid> = kept.iter().map(|a| a.into_inner()).collect();
 
     let mut closed = 0;
     loop {
-        let rows = abandon_open(db, Some(Expr::cust(chunk.clone()))).await?;
+        let rows = abandon_open(
+            db,
+            Some(Expr::cust_with_values(
+                chunk.clone(),
+                [Value::from(kept.clone())],
+            )),
+        )
+        .await?;
         closed += rows;
         if rows < RECOVERY_CLOSE_CHUNK {
             return Ok(closed);
@@ -362,6 +375,7 @@ pub async fn open_assignment_keys<C: ConnectionTrait>(
         .column(CDispatchedJob::WorkerId)
         .filter(CDispatchedJob::FinishedAt.is_null())
         .filter(CDispatchedJob::JobId.is_not_null())
+        .filter(CDispatchedJob::ClusterAttempt.is_null())
         .into_tuple()
         .all(db)
         .await
@@ -916,7 +930,7 @@ mod tests {
         ))
         .await;
 
-        let closed = abandon_open_cluster_assignments(&conn)
+        let closed = abandon_open_cluster_assignments(&conn, &[])
             .await
             .expect("the backlog closes");
 

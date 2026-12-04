@@ -32,6 +32,7 @@ pub struct RecoveryReport {
     pub builds_unpromoted: u64,
     pub evals_requeued: u64,
     pub cluster_attempts_closed: u64,
+    pub kept_attempt_members: Vec<crate::scheduling::cluster::KeptAttemptMember>,
     pub clusters_requeued: u64,
     pub clusters_aborted: u64,
     pub connections_closed: u64,
@@ -58,9 +59,11 @@ crate::sql_fn! {
 pub async fn recover_interrupted_work<C: ConnectionTrait>(
     conn: &C,
 ) -> Result<RecoveryReport, DbErr> {
-    // Cluster rows must close before the cluster recovery below, and every other open row keeps
-    // its work as it is until its worker reports it again or the reclaim grace ends.
-    abandon_open_cluster_assignments(conn).await?;
+    // Rows of multi-node attempts that cannot be reclaimed close before the cluster recovery below.
+    // Rows of reclaimable multi-node attempts hold their work until workers report again or the end
+    // of reclaim grace. So do all other open rows.
+    let reclaimable = crate::scheduling::cluster::list_reclaimable_cluster_attempts(conn).await?;
+    abandon_open_cluster_assignments(conn, &reclaimable).await?;
     let mut report = RecoveryReport {
         kept: kept_assignments(conn).await?,
         ..Default::default()
@@ -98,10 +101,18 @@ pub async fn recover_interrupted_work<C: ConnectionTrait>(
 
     report.evals_requeued = requeue_interrupted_evals(conn).await?;
 
-    let clusters = crate::scheduling::cluster::recover_cluster_attempts(conn).await?;
+    let clusters = crate::scheduling::cluster::recover_cluster_attempts(conn, &reclaimable).await?;
     report.cluster_attempts_closed = clusters.attempts_closed;
     report.clusters_requeued = clusters.clusters_requeued;
     report.clusters_aborted = clusters.clusters_aborted;
+    if !reclaimable.is_empty() {
+        report.kept_attempt_members =
+            crate::scheduling::cluster::list_open_multi_node_members(conn)
+                .await?
+                .into_iter()
+                .filter(|member| reclaimable.contains(&member.attempt))
+                .collect();
+    }
 
     report.connections_closed = gradient_entity::worker_connection::Entity::update_many()
         .col_expr(
@@ -235,6 +246,7 @@ mod tests {
 
     fn idle_db(kept: Vec<Row>) -> DatabaseConnection {
         mock_db()
+            .append_query_results([Vec::<Row>::new()])
             .append_exec_results([affected(0), affected(0)])
             .append_query_results([kept])
             .append_query_results([Vec::<Row>::new()])
@@ -259,6 +271,7 @@ mod tests {
     async fn all_operations_populate_report() {
         let mid_flight = DerivationId::now_v7();
         let db = mock_db()
+            .append_query_results([Vec::<Row>::new()])
             .append_exec_results([affected(1), affected(3)])
             .append_query_results([Vec::<Row>::new()])
             .append_query_results([vec![
@@ -360,7 +373,7 @@ mod tests {
         );
         let evals = sql
             .iter()
-            .find(|s| s.contains("FROM \"evaluation\""))
+            .find(|s| s.starts_with("SELECT \"evaluation\""))
             .expect("recovery reads the interrupted evaluations");
         assert!(
             evals.contains(&no_open_assignment_predicate(&eval_job_key_sql(

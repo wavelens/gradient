@@ -136,10 +136,10 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Claim whose `Assigned` transition failed or exceeded its budget (`assignment.rs`) | `Abandoned` |
 | Worker rejection of the assignment (`withdraw_assignment`) | `Abandoned` |
 | Reclaim grace over (`unreclaimed-job-sweep`), or the job missing from `RunningJobs` | `Abandoned` |
-| Session end without reclaim (cluster members, server-dialed sessions, protocol below 42, grace `0`) | `Abandoned` |
+| Session end without reclaim (cluster members other than multi-node exec nodes, server-dialed sessions, protocol below 42, grace `0`) | `Abandoned` |
 | Revoked project access for a worker (`abort_project_jobs_on_worker`), limited to that worker's jobs in the project | `Abandoned` |
 | Registration without reclaim (server-dialed session, protocol below 42): rows assigned before the process started | `Abandoned` |
-| Startup recovery (`abandon_open_cluster_assignments`), limited to cluster attempts | `Abandoned` |
+| Startup recovery (`abandon_open_cluster_assignments`), limited to cluster attempts the server does not keep | `Abandoned` |
 | Overdue abort reap, `abandoned-dispatch-sweep` | `Abandoned` |
 
 - `Abandoned` and `Failed` differ. The build can have succeeded before the server lost contact. These rows stay out of the board's failure rates and of history-based scoring.

@@ -725,6 +725,7 @@ pub async fn serve_web(
                 || r.builds_unpromoted > 0
                 || r.evals_requeued > 0
                 || r.cluster_attempts_closed > 0
+                || !r.kept_attempt_members.is_empty()
                 || r.connections_closed > 0
             {
                 tracing::warn!(
@@ -734,13 +735,16 @@ pub async fn serve_web(
                     builds_unpromoted = r.builds_unpromoted,
                     evals_requeued = r.evals_requeued,
                     cluster_attempts_closed = r.cluster_attempts_closed,
+                    multi_node_members_kept = r.kept_attempt_members.len(),
                     clusters_requeued = r.clusters_requeued,
                     clusters_aborted = r.clusters_aborted,
                     connections_closed = r.connections_closed,
                     "recovered interrupted work from previous process"
                 );
             }
-            scheduler.expect_reclaims(r.kept);
+            scheduler
+                .expect_reclaims(r.kept, r.kept_attempt_members)
+                .await;
         }
         Err(e) => tracing::error!(error = ?e, "failed to recover interrupted work"),
     }

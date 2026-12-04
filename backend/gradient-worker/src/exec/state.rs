@@ -22,6 +22,8 @@ pub struct StoredJob {
     pub ports: Vec<u16>,
     #[serde(default)]
     pub disk_mb: u64,
+    #[serde(default)]
+    pub cluster_attempt_id: Option<String>,
 }
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ mod tests {
             ssh: true,
             ports: vec![6006],
             disk_mb: 2048,
+            cluster_attempt_id: Some("attempt-1".into()),
         };
         let guest_id = GuestId::new();
         let state = GuestState {

@@ -12,10 +12,11 @@ use gradient_entity::cluster_job::{
     ClusterJobStatus, Column as CClusterJob, Entity as EClusterJob,
 };
 use gradient_entity::cluster_member::{Column as CClusterMember, Entity as EClusterMember};
-use gradient_entity::ids::{ClusterJobId, ClusterMemberId};
+use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, ClusterMemberId, DispatchedJobId};
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, DeleteMany, EntityTrait, ExprTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DbErr, DeleteMany, EntityTrait, ExprTrait, FromQueryResult,
+    QueryFilter, QuerySelect,
 };
 
 pub const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -153,11 +154,82 @@ pub struct ClusterRecovery {
     pub clusters_aborted: u64,
 }
 
+const EVERY_MEMBER_RUNS_ITS_VM: &str = r#"NOT EXISTS (
+SELECT 1 FROM cluster_member m
+WHERE m.cluster_job = "cluster_attempt"."cluster_job"
+  AND NOT EXISTS (
+    SELECT 1 FROM dispatched_job d
+    JOIN exec_job_attempt ea ON ea.assignment_id = d.id
+    WHERE d.cluster_attempt = "cluster_attempt"."id" AND d.finished_at IS NULL
+      AND ea.ended_at IS NULL AND ea.exec_job = m.exec_job))"#;
+
+pub async fn list_reclaimable_cluster_attempts<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<Vec<ClusterAttemptId>, DbErr> {
+    let running_without_dead_member = Query::select()
+        .column(CClusterJob::Id)
+        .from(EClusterJob)
+        .and_where(
+            Expr::col((EClusterJob, CClusterJob::Status)).eq(i16::from(ClusterJobStatus::Running)),
+        )
+        .and_where(Expr::exists(dead_member_of_cluster()).not())
+        .to_owned();
+
+    EClusterAttempt::find()
+        .select_only()
+        .column(CClusterAttempt::Id)
+        .filter(CClusterAttempt::FinishedAt.is_null())
+        .filter(CClusterAttempt::StartedAt.is_not_null())
+        .filter(CClusterAttempt::ClusterJob.in_subquery(running_without_dead_member))
+        .filter(Expr::cust(EVERY_MEMBER_RUNS_ITS_VM))
+        .into_tuple()
+        .all(conn)
+        .await
+}
+
+crate::sql! {
+    OPEN_MULTI_NODE_MEMBERS = r#"
+SELECT d.id AS assignment_id, d.job_id, d.worker_id, a.id AS attempt, a.cluster_job,
+       m.role, m."primary", j.node_index, ea.guest_address
+FROM dispatched_job d
+JOIN cluster_attempt a ON a.id = d.cluster_attempt
+JOIN exec_job_attempt ea ON ea.assignment_id = d.id
+JOIN exec_job j ON j.id = ea.exec_job
+JOIN cluster_member m ON m.cluster_job = a.cluster_job AND m.exec_job = j.id
+WHERE d.finished_at IS NULL AND d.job_id IS NOT NULL AND ea.ended_at IS NULL
+  AND a.finished_at IS NULL AND a.started_at IS NOT NULL"#,
+        params = [],
+        tier = Sweep;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
+pub struct KeptAttemptMember {
+    pub assignment_id: DispatchedJobId,
+    pub job_id: String,
+    pub worker_id: String,
+    pub attempt: ClusterAttemptId,
+    pub cluster_job: ClusterJobId,
+    pub role: String,
+    pub primary: bool,
+    pub node_index: i16,
+    pub guest_address: Option<String>,
+}
+
+pub async fn list_open_multi_node_members<C: ConnectionTrait>(
+    conn: &C,
+) -> Result<Vec<KeptAttemptMember>, DbErr> {
+    KeptAttemptMember::find_by_statement(OPEN_MULTI_NODE_MEMBERS.stmt())
+        .all(conn)
+        .await
+}
+
 pub async fn recover_cluster_attempts<C: ConnectionTrait>(
     conn: &C,
+    kept: &[ClusterAttemptId],
 ) -> Result<ClusterRecovery, DbErr> {
-    let unstarted = close_open_attempts(conn, true, ClusterAttemptOutcome::PrepareFailed).await?;
-    let started = close_open_attempts(conn, false, ClusterAttemptOutcome::Aborted).await?;
+    let unstarted =
+        close_open_attempts(conn, true, kept, ClusterAttemptOutcome::PrepareFailed).await?;
+    let started = close_open_attempts(conn, false, kept, ClusterAttemptOutcome::Aborted).await?;
     let aborted = EClusterJob::update_many()
         .col_expr(
             CClusterJob::Status,
@@ -177,6 +249,15 @@ pub async fn recover_cluster_attempts<C: ConnectionTrait>(
         .col_expr(CClusterJob::AttemptsOutsideBudget, counted_outside_budget())
         .col_expr(CClusterJob::UpdatedAt, Expr::value(gradient_types::now()))
         .filter(CClusterJob::Status.eq(ClusterJobStatus::Running))
+        .filter(
+            CClusterJob::Id.not_in_subquery(
+                Query::select()
+                    .column(CClusterAttempt::ClusterJob)
+                    .from(EClusterAttempt)
+                    .and_where(Expr::col(CClusterAttempt::FinishedAt).is_null())
+                    .to_owned(),
+            ),
+        )
         .exec(conn)
         .await?
         .rows_affected;
@@ -192,6 +273,7 @@ pub async fn recover_cluster_attempts<C: ConnectionTrait>(
 async fn close_open_attempts<C: ConnectionTrait>(
     conn: &C,
     unstarted: bool,
+    kept: &[ClusterAttemptId],
     outcome: ClusterAttemptOutcome,
 ) -> Result<u64, DbErr> {
     let started = if unstarted {
@@ -207,6 +289,7 @@ async fn close_open_attempts<C: ConnectionTrait>(
         .col_expr(CClusterAttempt::Outcome, Expr::value(i16::from(outcome)))
         .filter(CClusterAttempt::FinishedAt.is_null())
         .filter(started)
+        .filter(CClusterAttempt::Id.is_not_in(kept.iter().copied()))
         .exec(conn)
         .await?;
 
@@ -329,7 +412,7 @@ mod tests {
             .into_database()
             .await;
 
-        let recovered = recover_cluster_attempts(&db.connection())
+        let recovered = recover_cluster_attempts(&db.connection(), &[])
             .await
             .expect("recover");
 

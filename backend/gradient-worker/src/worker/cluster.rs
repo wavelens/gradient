@@ -33,6 +33,7 @@ pub(super) struct HeldJob {
 }
 
 pub(crate) struct ClusterStart {
+    pub attempt_id: String,
     pub inbox: ClusterInbox,
     pub address: AddressLease,
 }

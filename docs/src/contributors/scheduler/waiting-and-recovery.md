@@ -89,11 +89,11 @@ Returned jobs go back to the pending jobs. The server can score such a job again
 
 At server start, `gradient-web/src/lib.rs` runs `recover_interrupted_work` (`gradient-db/src/maintenance/recovery.rs`) one time. `unpark_draining_evals` can only start after that. The function restores work left behind by the previous run.
 
-1. **Assignments:** open `dispatched_job` rows of a cluster attempt go to `Abandoned`. Other open rows stay open so their worker can [reclaim](../proto/jobs.md#abort-and-lost-workers) them.
+1. **Assignments:** open `dispatched_job` rows of a cluster attempt go to `Abandoned`, except the rows of an attempt kept in step 5. Other open rows stay open so their worker can [reclaim](../proto/jobs.md#abort-and-lost-workers) them.
 2. **Attempts:** build attempts in `Running` state go to `Aborted`.
 3. **Shared builds:** shared builds in `Building` state go to `Queued` first. `unpromote_ungated` then moves builds with failing queue conditions back to `Created`.
 4. **Evaluations:** evaluations in `Fetching`, `EvaluatingFlake` or `EvaluatingDerivation` state turn `Queued`, each with a phase event. Their eval job lived on a worker. Evaluations in `Building` state keep their status and their re-queued builds.
-5. **Clusters:** every open [cluster attempt](clusters.md) closes (`PrepareFailed` when it never started, `Aborted` otherwise). A cluster in `Running` state goes back to `Queued`, or to `Aborted` when a member evaluation or shared build can no longer finish.
+5. **Clusters:** started multi-node exec attempt can stay open while open allocations and running VMs remain on every node. The cluster is still in `Running` and nodes wait for reclaim as with other retained allocations. All other open [cluster attempt](clusters.md) close (with `PrepareFailed` if they never started, otherwise `Aborted`). A cluster in `Running` state can return to `Queued`, or to `Aborted` if the cluster can no longer complete member evaluation or shared builds.
 
 - Jobs with an open assignment skip steps 2-4. They keep their status and attempt.
 - Kept assignments wait in the scheduler for `proto.assignmentReclaimGraceSecs`. Rows with no reclaim inside the grace return to the queue as a lost worker.

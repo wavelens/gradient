@@ -287,8 +287,8 @@ impl JobRegistry {
         self.aborting(|j| j.cluster.as_deref() == Some(attempt))
     }
 
-    fn abort_cluster_members(&self) -> usize {
-        self.aborting(|j| j.cluster.is_some())
+    fn abort_non_vm_members(&self) -> usize {
+        self.aborting(|j| j.cluster.is_some() && j.kind != JobKind::Exec)
     }
 
     fn aborting(&self, selected: impl Fn(&ActiveJob) -> bool) -> usize {
@@ -307,7 +307,7 @@ impl JobRegistry {
     fn running_assignments(&self) -> Vec<RunningAssignment> {
         self.running
             .values()
-            .filter(|j| j.cluster.is_none() && !*j.abort.borrow())
+            .filter(|j| !*j.abort.borrow())
             .map(|j| RunningAssignment {
                 assignment_id: j.assignment_id.get(),
                 kind: j.kind.clone(),
@@ -434,6 +434,7 @@ impl WorkerJobs {
         &self,
         job_id: String,
         assignment_id: String,
+        cluster: Option<String>,
         run: impl FnOnce(JobUpdater, AbortSignal, ExecInbox) -> BoxFuture<'static, Result<()>>,
     ) {
         self.writer.forget_reports(&job_id);
@@ -441,10 +442,13 @@ impl WorkerJobs {
             warn!(%job_id, error = %e, "unreadable log of a resumed exec job, its output starts over");
             JobLog::open_resumable(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP)
         });
-        let registered =
-            self.registry
-                .lock()
-                .register(job_id.clone(), JobKind::Exec, assignment_id, None, log);
+        let registered = self.registry.lock().register(
+            job_id.clone(),
+            JobKind::Exec,
+            assignment_id,
+            cluster,
+            log,
+        );
         let updater = self.updater(
             job_id.clone(),
             registered.assignment_id,
@@ -568,7 +572,7 @@ impl WorkerJobs {
         self.writer.detach();
         let mut registry = self.registry.lock();
         registry.close_guest_channels();
-        let members = registry.abort_cluster_members();
+        let members = registry.abort_non_vm_members();
         debug!(members, "session ended; running jobs continue");
     }
 }
@@ -820,7 +824,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cluster_member_is_aborted_when_the_session_ends() {
+    async fn a_session_end_aborts_build_members_and_keeps_vm_members_listed() {
         let (jobs, _base) = worker_jobs();
         let single = jobs.register(
             "build:x".to_owned(),
@@ -834,12 +838,25 @@ mod tests {
             "dispatch-2".to_owned(),
             Some("a1".to_owned()),
         );
+        let node = jobs.register(
+            "exec:z".to_owned(),
+            JobKind::Exec,
+            "dispatch-3".to_owned(),
+            Some("a2".to_owned()),
+        );
 
         jobs.end_session();
 
         assert!(!single.abort.is_aborted());
         assert!(member.abort.is_aborted());
-        assert_eq!(jobs.running_assignments().len(), 1);
+        assert!(!node.abort.is_aborted());
+        let mut listed: Vec<String> = jobs
+            .running_assignments()
+            .into_iter()
+            .map(|running| running.assignment_id)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["dispatch-1", "dispatch-3"]);
     }
 
     #[tokio::test]

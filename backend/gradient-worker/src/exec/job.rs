@@ -214,6 +214,7 @@ pub async fn execute(
     inbox: ExecInbox,
     cluster: Option<ClusterStart>,
 ) -> Result<()> {
+    let cluster_attempt_id = cluster.as_ref().map(|start| start.attempt_id.clone());
     let (cluster, held_address) = cluster_member(cluster, job.context.master_port)?;
     let token = SecretString::new(std::mem::take(&mut job.context.token));
     let project = parse_project_uuid_from_job_context(&job.context.project)?;
@@ -234,6 +235,7 @@ pub async fn execute(
         nix,
         abort,
         cluster,
+        cluster_attempt_id,
     };
     let source = guest_source(&run.job, host.config.allow_custom_images)?;
     program_store_path(&run.job.program)?;
@@ -350,7 +352,7 @@ fn cluster_member(
     start: Option<ClusterStart>,
     master_port: Option<u16>,
 ) -> Result<(Option<ClusterContext>, Option<AddressLease>), BuildError> {
-    let Some(ClusterStart { inbox, address }) = start else {
+    let Some(ClusterStart { inbox, address, .. }) = start else {
         return Ok((None, None));
     };
     let context = cluster_context(&inbox.me, &inbox.roster, master_port)
@@ -745,6 +747,7 @@ struct ExecRun<'a> {
     nix: StoreAccess<'a>,
     abort: AbortSignal,
     cluster: Option<ClusterContext>,
+    cluster_attempt_id: Option<String>,
 }
 
 impl ExecRun<'_> {
@@ -1021,6 +1024,7 @@ impl ExecRun<'_> {
             ssh: self.job.requirement.ssh,
             ports: self.job.requirement.ports.clone(),
             disk_mb: self.job.requirement.guest.disk_mb,
+            cluster_attempt_id: self.cluster_attempt_id.clone(),
         }
     }
 }

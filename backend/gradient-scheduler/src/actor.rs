@@ -24,7 +24,6 @@ use crate::jobs::{
     JobTracker, OtherIdleWorker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
     RefusedAndRevokedReattachedJobs, visible_to, worker_capability_flags_allow_job,
 };
-use gradient_db::maintenance::recovery::KeptAssignment;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
@@ -103,6 +102,12 @@ pub struct Counts {
     pub storage_backlog: crate::jobs::StorageBacklogSnapshot,
 }
 
+#[derive(Debug, Default)]
+pub struct CanceledJobs {
+    pub aborted_worker_jobs: Vec<(String, String)>,
+    pub removed_member_job_keys: Vec<String>,
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "one message per mailbox send; boxing only relocates the allocation"
@@ -112,6 +117,7 @@ pub enum SchedulerMsg {
     Unregister {
         worker: String,
         grace: Duration,
+        held_attempts: HashSet<ClusterAttemptId>,
         reply: RpcReplyPort<crate::jobs::Disconnected>,
     },
     TakeUnreclaimed {
@@ -307,7 +313,7 @@ pub enum SchedulerMsg {
         /// A shared build is global. The ones the abort spared are still wanted by a live
         /// evaluation, and their workers must keep building.
         aborted_shared_builds: Vec<DerivationBuildId>,
-        reply: RpcReplyPort<Vec<(String, String)>>,
+        reply: RpcReplyPort<CanceledJobs>,
     },
     Prioritize {
         evaluation: Option<EvaluationId>,
@@ -316,7 +322,7 @@ pub enum SchedulerMsg {
     },
     CancelJobs {
         job_ids: Vec<String>,
-        reply: RpcReplyPort<Vec<(String, String)>>,
+        reply: RpcReplyPort<CanceledJobs>,
     },
     ActiveJob {
         job_id: String,
@@ -447,8 +453,7 @@ pub enum SchedulerMsg {
 pub struct CoreArgs {
     pub policy: Arc<dyn ScoringPolicy>,
     pub job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
-    pub kept: Vec<KeptAssignment>,
-    pub reclaim_grace: Duration,
+    pub kept: Vec<(String, AwaitingReclaim)>,
 }
 
 pub struct SchedulerCore {
@@ -649,7 +654,12 @@ impl SchedulerCore {
 
     /// A build lost with its worker keeps the peak RAM the worker last reported for it. The
     /// next attempt reserves at least that much.
-    fn unregister(&mut self, worker: &str, grace: Duration) -> crate::jobs::Disconnected {
+    fn unregister(
+        &mut self,
+        worker: &str,
+        grace: Duration,
+        held_attempts: &HashSet<ClusterAttemptId>,
+    ) -> crate::jobs::Disconnected {
         let observed_peak_ram_mb = self.pool.observed_build_ram(worker);
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
         let orphaned = self.pool.unregister(worker);
@@ -657,8 +667,12 @@ impl SchedulerCore {
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
         let gone = if reclaims_jobs && !grace.is_zero() {
-            self.tracker
-                .hold_for_reclaim(worker, Instant::now() + grace, &observed_peak_ram_mb)
+            self.tracker.hold_for_reclaim(
+                worker,
+                Instant::now() + grace,
+                &observed_peak_ram_mb,
+                held_attempts,
+            )
         } else {
             self.tracker.worker_disconnected(worker)
         };
@@ -1191,19 +1205,7 @@ impl Actor for CoreActor {
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let mut tracker = JobTracker::new();
-        let deadline = Instant::now() + args.reclaim_grace;
-        for kept in args.kept {
-            tracker.await_reclaim(
-                AwaitingReclaim {
-                    worker: kept.worker_id,
-                    assignment_id: kept.assignment_id,
-                    job: None,
-                    deadline,
-                    observed_peak_ram_mb: None,
-                },
-                kept.job_key,
-            );
-        }
+        tracker.hold_again(args.kept);
         Ok(SchedulerCore {
             pool: WorkerPool::with_job_policy(args.job_policy),
             tracker,
@@ -1256,9 +1258,10 @@ impl Actor for CoreActor {
             SchedulerMsg::Unregister {
                 worker,
                 grace,
+                held_attempts,
                 reply,
             } => {
-                let _ = reply.send(core.unregister(&worker, grace));
+                let _ = reply.send(core.unregister(&worker, grace, &held_attempts));
             }
             SchedulerMsg::Reclaim {
                 worker,
@@ -1574,7 +1577,8 @@ impl Actor for CoreActor {
                     .tracker
                     .is_active_job_on_worker(&worker, &job_id)
                     .then(|| core.tracker.remove_active(&job_id))
-                    .flatten();
+                    .flatten()
+                    .or_else(|| core.tracker.take_finished_job(&worker, &job_id));
                 if job_succeeded && let Some(built @ PendingJob::Build(_)) = &job {
                     let present = built
                         .direct_inputs()
@@ -1628,9 +1632,14 @@ impl Actor for CoreActor {
                     evaluation: evaluation_id,
                     shared_builds: aborted_shared_builds.into_iter().collect(),
                 };
-                let to_abort = core.abort_running(|_, job| aborted.contains(job));
+                let canceled = CanceledJobs {
+                    aborted_worker_jobs: core.abort_running(|_, job| aborted.contains(job)),
+                    removed_member_job_keys: core.tracker.take_held_multi_node_keys(|_, job| {
+                        job.is_some_and(|job| aborted.contains(job))
+                    }),
+                };
                 core.tracker.remove_waiting_jobs(&aborted);
-                let _ = reply.send(to_abort);
+                let _ = reply.send(canceled);
             }
             SchedulerMsg::Prioritize {
                 evaluation,
@@ -1643,14 +1652,19 @@ impl Actor for CoreActor {
             }
             SchedulerMsg::CancelJobs { job_ids, reply } => {
                 let mut job_ids: HashSet<String> = job_ids.into_iter().collect();
-                let running = core.abort_running(|job_id, _| job_ids.contains(job_id));
-                for (_, job_id) in &running {
+                let canceled = CanceledJobs {
+                    aborted_worker_jobs: core.abort_running(|job_id, _| job_ids.contains(job_id)),
+                    removed_member_job_keys: core
+                        .tracker
+                        .take_held_multi_node_keys(|job_id, _| job_ids.contains(job_id)),
+                };
+                for (_, job_id) in &canceled.aborted_worker_jobs {
                     job_ids.remove(job_id);
                 }
                 for id in &job_ids {
                     core.tracker.remove_job(id);
                 }
-                let _ = reply.send(running);
+                let _ = reply.send(canceled);
             }
             SchedulerMsg::ActiveJob { job_id, reply } => {
                 let _ = reply.send(core.tracker.active_job(&job_id).cloned());
@@ -2122,7 +2136,7 @@ mod tests {
         core.pool
             .observe_build_ram("w1", Some(vec![(build.clone(), 70_000)]));
 
-        let gone = core.unregister("w1", Duration::ZERO);
+        let gone = core.unregister("w1", Duration::ZERO, &HashSet::new());
 
         assert_eq!(gone.observed_peak_ram_mb.get(&build), Some(&70_000));
         let requeued = core.tracker.pending_job(&build).expect("requeued");
@@ -2144,7 +2158,7 @@ mod tests {
         core.pool
             .observe_build_ram("w1", Some(vec![(build.clone(), 9_000_000)]));
 
-        let gone = core.unregister("w1", Duration::ZERO);
+        let gone = core.unregister("w1", Duration::ZERO, &HashSet::new());
 
         assert_eq!(
             gone.observed_peak_ram_mb.get(&build),

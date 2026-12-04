@@ -883,3 +883,220 @@ async fn a_worker_that_keeps_the_project_keeps_its_planned_cluster_seat() {
     );
     case.finish().await;
 }
+
+async fn running_reclaiming_pair(case: &SchedulerCase) -> Vec<StartedNode> {
+    for worker in [W1, W2] {
+        case.connect_reclaiming(worker, w_exec(pair_inventory()).zone(ZONE))
+            .await;
+    }
+    running_pair(case).await
+}
+
+async fn reclaim_node(case: &SchedulerCase, node: &StartedNode) -> Option<ClusterAttemptId> {
+    case.connect_reclaiming(node.worker, w_exec(pair_inventory()).zone(ZONE))
+        .await;
+    let reclaimed = case.reclaim(node.worker, &[node.assignment]).await;
+    assert!(
+        reclaimed.unknown.is_empty(),
+        "{} reclaims its node",
+        node.worker
+    );
+    let [reattached] = reclaimed.reattached.as_slice() else {
+        panic!(
+            "{} reattached one node, got {:?}",
+            node.worker, reclaimed.reattached
+        );
+    };
+    assert_eq!(reattached.job_id, node.key);
+    reattached.cluster
+}
+
+#[tokio::test]
+async fn a_reconnect_within_the_grace_keeps_both_nodes_running() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let running = statuses(&case).await;
+    let attempt = case
+        .scheduler
+        .cluster
+        .book
+        .attempt_of(&started[1].key)
+        .await;
+
+    case.disconnect(started[1].worker).await;
+    assert_eq!(
+        statuses(&case).await,
+        running,
+        "the nodes wait for the worker"
+    );
+    assert_eq!(reclaim_node(&case, &started[1]).await, attempt);
+    case.requeue_unreclaimed_after(Duration::from_secs(3600))
+        .await;
+
+    assert!(!aborts_cluster(case.signals(started[0].worker)));
+    assert_eq!(statuses(&case).await, running);
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Running, 0)
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_node_not_reclaimed_within_the_grace_restarts_the_pair() {
+    let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+
+    case.disconnect(started[1].worker).await;
+    case.requeue_unreclaimed_after(Duration::from_secs(3600))
+        .await;
+
+    assert!(aborts_cluster(case.signals(started[0].worker)));
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_running_pair_survives_a_server_restart() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let running = statuses(&case).await;
+    let book = &case.scheduler.cluster.book;
+    let attempt = book
+        .attempt_of(&started[0].key)
+        .await
+        .expect("the pair runs in one attempt");
+    let before = book.take(attempt).await.expect("the open attempt");
+
+    case.restart_server().await;
+    for node in &started {
+        assert_eq!(reclaim_node(&case, node).await, Some(attempt));
+    }
+    case.requeue_unreclaimed_after(Duration::from_secs(3600))
+        .await;
+
+    assert_eq!(statuses(&case).await, running);
+    let rebuilt = book.take(attempt).await.expect("the attempt is rebuilt");
+    let without_zone = |roster: &[ClusterPeer]| {
+        roster
+            .iter()
+            .map(|peer| (peer.index, peer.worker.clone(), peer.endpoint.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(without_zone(&rebuilt.roster), without_zone(&before.roster));
+    assert!(rebuilt.started && rebuilt.exec.is_some());
+    book.open(attempt, rebuilt).await;
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Running, 0)
+    );
+    case.finish().await;
+}
+
+async fn reclaim_dropped_node(case: &SchedulerCase, node: &StartedNode) {
+    case.connect_reclaiming(node.worker, w_exec(pair_inventory()).zone(ZONE))
+        .await;
+    let reclaimed = case.reclaim(node.worker, &[node.assignment]).await;
+    assert!(
+        reclaimed.reattached.is_empty(),
+        "{} gets no node back, got {:?}",
+        node.worker,
+        reclaimed.reattached
+    );
+    assert_eq!(
+        reclaimed
+            .unknown
+            .iter()
+            .map(|(assignment, _)| *assignment)
+            .collect::<Vec<_>>(),
+        vec![node.assignment]
+    );
+}
+
+#[tokio::test]
+async fn an_abort_drops_the_held_node_and_aborts_the_other_worker() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let evaluation = node_rows(&case).await[0].evaluation;
+
+    case.disconnect(started[1].worker).await;
+    case.abort_evaluation(evaluation).await;
+
+    let signals = case.signals(started[0].worker);
+    assert!(
+        signals.iter().any(|signal| matches!(
+            signal,
+            SessionSignal::Abort { job_id, .. } if *job_id == started[0].key
+        )),
+        "the running node is stopped: {signals:?}"
+    );
+    assert_eq!(
+        case.scheduler
+            .cluster
+            .book
+            .attempt_of(&started[1].key)
+            .await,
+        None,
+        "the attempt is settled"
+    );
+    reclaim_dropped_node(&case, &started[1]).await;
+    assert_ne!(
+        case.cluster(cluster).await.status,
+        ClusterJobStatus::Running
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn both_nodes_not_reclaimed_within_the_grace_requeue_without_retry() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+
+    for node in &started {
+        case.disconnect(node.worker).await;
+    }
+    case.requeue_unreclaimed_after(Duration::from_secs(3600))
+        .await;
+
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
+    );
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Queued, 0)
+    );
+    for node in &started {
+        reclaim_dropped_node(&case, node).await;
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_held_node_and_a_failed_node_restart_the_pair_with_no_retry_left() {
+    let (case, _) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let (failed, held) = (&started[0], &started[1]);
+
+    case.disconnect(held.worker).await;
+    case.fail(
+        failed.worker,
+        &failed.key,
+        failed.assignment,
+        failure(BuildFailureKind::Permanent),
+    )
+    .await;
+
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 0), (ExecJobStatus::Queued, 0)]
+    );
+    reclaim_dropped_node(&case, held).await;
+    case.finish().await;
+}

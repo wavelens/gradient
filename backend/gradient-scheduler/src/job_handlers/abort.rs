@@ -121,13 +121,15 @@ impl Scheduler {
     }
 
     pub async fn stop_job(&self, job_id: String) -> anyhow::Result<()> {
-        let running = self
+        let canceled = self
             .call(|reply| SchedulerMsg::CancelJobs {
                 job_ids: vec![job_id.clone()],
                 reply,
             })
             .await?;
-        if let Some((worker_id, job_id)) = running.first() {
+        self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+            .await;
+        if let Some((worker_id, job_id)) = canceled.aborted_worker_jobs.first() {
             info!(%worker_id, %job_id, "sent AbortJob to worker");
             return Ok(());
         }
@@ -244,29 +246,33 @@ impl Scheduler {
         if reaped.is_empty() {
             return reaped;
         }
+        self.abort_dropped_dispatches(&reaped).await;
+        warn!(jobs = ?reaped, grace_secs = grace.as_secs(), "worker never confirmed the abort; job dropped");
+        reaped
+    }
 
+    pub(crate) async fn abort_dropped_dispatches(&self, job_ids: &[String]) {
+        if job_ids.is_empty() {
+            return;
+        }
         if let Err(e) =
             gradient_db::scheduling::assignment_record::abandon_open_assignments_for_jobs(
                 &self.db.worker_db,
-                &reaped,
+                job_ids,
             )
             .await
         {
-            warn!(error = %e, "failed to close the dispatch rows of reaped aborts");
+            warn!(error = %e, "failed to close the dispatch rows of dropped jobs");
         }
-
-        for job_id in &reaped {
+        for job_id in job_ids {
             if self.cluster.book.attempt_of(job_id).await.is_none() {
                 continue;
             }
             let report = crate::cluster::MemberReport::Aborted { job: None };
-            if let Err(e) = self.on_cluster_member_closed(job_id, report).await {
-                warn!(error = %e, %job_id, "settling a reaped cluster member failed");
+            if let Err(e) = Box::pin(self.on_cluster_member_closed(job_id, report)).await {
+                warn!(error = %e, %job_id, "settling a dropped cluster member failed");
             }
         }
-
-        warn!(jobs = ?reaped, grace_secs = grace.as_secs(), "worker never confirmed the abort; job dropped");
-        reaped
     }
 
     pub async fn abort_evaluation_jobs(
@@ -276,13 +282,17 @@ impl Scheduler {
     ) -> Vec<(String, String)> {
         self.drop_import_waits(evaluation_id).await;
         self.drop_input_waits(evaluation_id);
-        self.call(|reply| SchedulerMsg::AbortEvaluation {
-            evaluation_id,
-            aborted_shared_builds,
-            reply,
-        })
-        .await
-        .unwrap_or_default()
+        let canceled: crate::actor::CanceledJobs = self
+            .call(|reply| SchedulerMsg::AbortEvaluation {
+                evaluation_id,
+                aborted_shared_builds,
+                reply,
+            })
+            .await
+            .unwrap_or_default();
+        self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+            .await;
+        canceled.aborted_worker_jobs
     }
 
     pub async fn abort_job(&self, worker_id: &str, job_id: String, reason: String) -> bool {

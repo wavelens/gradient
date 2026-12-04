@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -394,6 +394,18 @@ impl AttemptBook {
             .attempts
             .get(&attempt)
             .is_some_and(|s| s.split)
+    }
+
+    pub async fn unsettled_multi_node_attempts(&self) -> HashSet<ClusterAttemptId> {
+        self.0
+            .lock()
+            .attempts
+            .iter()
+            .filter(|(_, s)| {
+                s.exec.is_some() && s.started && s.verdict.is_none() && s.resolution.is_none()
+            })
+            .map(|(attempt, _)| *attempt)
+            .collect()
     }
 
     pub async fn is_exec(&self, attempt: ClusterAttemptId) -> bool {

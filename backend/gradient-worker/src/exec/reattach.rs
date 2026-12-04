@@ -178,6 +178,7 @@ mod tests {
             ssh: false,
             ports: Vec::new(),
             disk_mb: 0,
+            cluster_attempt_id: None,
         }
     }
 

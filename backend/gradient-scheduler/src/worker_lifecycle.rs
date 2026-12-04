@@ -379,10 +379,12 @@ impl Scheduler {
         self.pre_warm.forget(worker_id);
         self.close_worker_connection(worker_id).await;
         let worker = worker_id.to_owned();
+        let held_attempts = self.cluster.book.unsettled_multi_node_attempts().await;
         match self
             .call(|reply| SchedulerMsg::Unregister {
                 worker,
                 grace,
+                held_attempts,
                 reply,
             })
             .await
@@ -451,9 +453,10 @@ impl Scheduler {
                 unreclaimed.iter().map(|(_, held)| held.worker.clone()),
             )
             .await;
-        let (elsewhere, unreclaimed): (Vec<_>, Vec<_>) = unreclaimed
-            .into_iter()
-            .partition(|(_, held)| connected.contains(&held.worker));
+        let (elsewhere, unreclaimed): (Vec<_>, Vec<_>) =
+            unreclaimed.into_iter().partition(|(_, held)| {
+                held.cluster_attempt_id.is_none() && connected.contains(&held.worker)
+            });
         if !elsewhere.is_empty() {
             info!(
                 jobs = elsewhere.len(),
@@ -490,6 +493,14 @@ impl Scheduler {
     }
 
     pub(crate) async fn requeue_held(&self, held: Vec<(String, AwaitingReclaim)>) {
+        let (members, held): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|(_, held)| held.cluster_attempt_id.is_some());
+        let members = members
+            .into_iter()
+            .filter_map(|(key, held)| Some((key, held.job?)))
+            .collect();
+        self.report_lost_members(members).await;
         if held.is_empty() {
             return;
         }
@@ -532,6 +543,15 @@ impl Scheduler {
         )
         .await;
         self.build_kick.kick();
+    }
+
+    pub(crate) async fn report_lost_members(&self, members: Vec<(String, PendingJob)>) {
+        for (key, job) in members {
+            let report = crate::cluster::MemberReport::Lost { job };
+            if let Err(e) = self.on_cluster_member_closed(&key, report).await {
+                warn!(error = %e, %key, "settling a lost cluster member failed");
+            }
+        }
     }
 
     async fn put_back_in_reclaim_hold(&self, held: Vec<(String, AwaitingReclaim)>) {
