@@ -924,6 +924,20 @@ impl NarStore {
             .await
     }
 
+    pub async fn list_channel_tarballs(&self) -> Result<Vec<(String, i64)>> {
+        let listed = Path::from(format!("{}{CHANNEL_TARBALLS_DIR}", self.prefix));
+        let mut stream = self.inner.list(Some(&listed));
+        let mut tarballs = Vec::new();
+        while let Some(item) = stream.next().await {
+            let meta = item.context("list channel tarballs")?;
+            let location = meta.location.to_string();
+            if let Some(key) = location.strip_prefix(self.prefix.as_str()) {
+                tarballs.push((key.to_owned(), meta.last_modified.timestamp()));
+            }
+        }
+        Ok(tarballs)
+    }
+
     pub fn shards() -> Vec<String> {
         let chars = gradient_util::nix_hash::NIX32_CHARS;
         chars
@@ -1064,8 +1078,10 @@ pub fn exec_output_key(job: uuid::Uuid, path: &str) -> String {
 
 /// The object key for a channel tarball is `channel-tarballs/{task}/{update}.tar.xz`. `task` is the channel task ID. `update` is the ID of a `channel_update` row. `channel_update.tarball` stores the key.
 pub fn channel_tarball_key(task: uuid::Uuid, update: uuid::Uuid) -> String {
-    format!("channel-tarballs/{task}/{update}.tar.xz")
+    format!("{CHANNEL_TARBALLS_DIR}/{task}/{update}.tar.xz")
 }
+
+const CHANNEL_TARBALLS_DIR: &str = "channel-tarballs";
 
 async fn local_stream(
     path: PathBuf,
@@ -1921,8 +1937,14 @@ mod tests {
             read.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!((size, read.as_slice()), (7, b"tarball".as_slice()));
+        let listed = store.list_channel_tarballs().await.unwrap();
+        assert_eq!(
+            listed.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            [key.as_str()]
+        );
 
         store.delete_channel_tarball(&key).await.unwrap();
+        assert!(store.list_channel_tarballs().await.unwrap().is_empty());
         store.delete_channel_tarball(&key).await.unwrap();
         assert!(
             store

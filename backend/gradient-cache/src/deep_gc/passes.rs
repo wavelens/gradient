@@ -19,6 +19,7 @@ use tracing::warn;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pass {
     Blobs,
+    ChannelTarballs,
     ExecOutputs,
     Logs,
     Nars,
@@ -26,8 +27,9 @@ pub(super) enum Pass {
 }
 
 impl Pass {
-    const ALL: [Pass; 5] = [
+    const ALL: [Pass; 6] = [
         Pass::Blobs,
+        Pass::ChannelTarballs,
         Pass::ExecOutputs,
         Pass::Logs,
         Pass::Nars,
@@ -37,6 +39,7 @@ impl Pass {
     fn name(self) -> &'static str {
         match self {
             Pass::Blobs => "blobs",
+            Pass::ChannelTarballs => "channel-tarballs",
             Pass::ExecOutputs => "exec-outputs",
             Pass::Logs => "logs",
             Pass::Nars => "nars",
@@ -48,7 +51,7 @@ impl Pass {
         match self {
             Pass::Logs => log_shards(),
             Pass::Nars => NarStore::shards(),
-            Pass::Blobs | Pass::ExecOutputs | Pass::Partials => Vec::new(),
+            Pass::Blobs | Pass::ChannelTarballs | Pass::ExecOutputs | Pass::Partials => Vec::new(),
         }
     }
 }
@@ -82,6 +85,15 @@ pub(super) async fn run(
     };
     match pass {
         Pass::Blobs => pass_blobs(&db.worker_db, &db.config, &db.storage.nar_storage, report).await,
+        Pass::ChannelTarballs => {
+            delete_unreferenced_channel_tarballs(
+                &db.worker_db,
+                &db.config,
+                &db.storage.nar_storage,
+                report,
+            )
+            .await
+        }
         Pass::ExecOutputs => {
             pass_exec_outputs(&db.worker_db, &db.storage.nar_storage, report).await
         }
@@ -237,6 +249,53 @@ async fn pass_exec_outputs(
         }
     }
     Ok(())
+}
+
+async fn delete_unreferenced_channel_tarballs(
+    db: &WorkerDb,
+    config: &RuntimeConfig,
+    nar_storage: &NarStore,
+    report: &mut DeepGcReport,
+) -> Result<()> {
+    let listed = nar_storage
+        .list_channel_tarballs()
+        .await
+        .context("list channel tarballs")?;
+    report.channel_tarballs_listed += listed.len() as u64;
+    let cutoff = crate::nar::shard_repair::orphan_delete_cutoff_timestamp(config);
+    let old_enough: Vec<String> = listed
+        .into_iter()
+        .filter(|&(_, modified)| modified < cutoff)
+        .map(|(key, _)| key)
+        .collect();
+    if old_enough.is_empty() {
+        return Ok(());
+    }
+
+    let referenced = referenced_tarballs(db, &old_enough).await?;
+    for key in old_enough.iter().filter(|key| !referenced.contains(*key)) {
+        if let Err(e) = nar_storage.delete_channel_tarball(key).await {
+            warn!(error = %e, %key, "deep_gc: failed to delete orphan channel tarball");
+        } else {
+            report.orphan_channel_tarballs_removed += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn referenced_tarballs(db: &WorkerDb, keys: &[String]) -> Result<HashSet<String>> {
+    Ok(gradient_db::fetch_in_chunks(keys, |chunk| {
+        EChannelUpdate::find()
+            .select_only()
+            .column(CChannelUpdate::Tarball)
+            .filter(CChannelUpdate::Tarball.is_in(chunk))
+            .into_tuple::<String>()
+            .all(db)
+    })
+    .await
+    .context("query channel_update rows by tarball")?
+    .into_iter()
+    .collect())
 }
 
 async fn existing_exec_jobs(db: &WorkerDb, ids: &[ExecJobId]) -> Result<HashSet<ExecJobId>> {
@@ -584,6 +643,89 @@ mod tests {
             (
                 report.exec_output_jobs_scanned,
                 report.orphan_exec_outputs_removed
+            ),
+            (2, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_tarball_uploaded_within_the_grace_period_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nar = NarStore::local(tmp.path()).unwrap();
+        let key = gradient_storage::channel_tarball_key(
+            uuid::Uuid::from_u128(0x0600),
+            uuid::Uuid::from_u128(0x0900),
+        );
+        let staged = tmp.path().join("tarball.staged");
+        std::fs::write(&staged, b"tarball").unwrap();
+        nar.upload_tarball(&key, &staged).await.unwrap();
+
+        let state = test_server_state_with_log(
+            nar,
+            Arc::new(NoopLogStorage),
+            mock_db().into_connection(),
+            |config| config.gc.nar_upload_grace_hours = 24,
+        );
+        let mut report = DeepGcReport::default();
+        delete_unreferenced_channel_tarballs(
+            &state.worker_db,
+            &state.config,
+            &state.nar_storage,
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .nar_storage
+                .list_channel_tarballs()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(report.orphan_channel_tarballs_removed, 0);
+    }
+
+    #[tokio::test]
+    async fn channel_tarballs_without_a_channel_update_row_are_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nar = NarStore::local(tmp.path()).unwrap();
+        let task = uuid::Uuid::from_u128(0x0600);
+        let kept = gradient_storage::channel_tarball_key(task, uuid::Uuid::from_u128(0x0700));
+        let orphan = gradient_storage::channel_tarball_key(task, uuid::Uuid::from_u128(0x0800));
+        for key in [&kept, &orphan] {
+            let staged = tmp.path().join("tarball.staged");
+            std::fs::write(&staged, b"tarball").unwrap();
+            nar.upload_tarball(key, &staged).await.unwrap();
+        }
+
+        let db = mock_db()
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "tarball",
+                sea_orm::Value::from(kept.clone()),
+            )])]])
+            .into_connection();
+        let state = make_state(nar, Arc::new(NoopLogStorage), db);
+
+        let mut report = DeepGcReport::default();
+        delete_unreferenced_channel_tarballs(
+            &state.worker_db,
+            &state.config,
+            &state.nar_storage,
+            &mut report,
+        )
+        .await
+        .unwrap();
+        let remaining = state.nar_storage.list_channel_tarballs().await.unwrap();
+        assert_eq!(
+            remaining.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            [&kept]
+        );
+        assert_eq!(
+            (
+                report.channel_tarballs_listed,
+                report.orphan_channel_tarballs_removed
             ),
             (2, 1)
         );
