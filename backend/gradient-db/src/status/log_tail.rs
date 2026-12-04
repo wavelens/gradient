@@ -5,23 +5,24 @@
  */
 
 use anyhow::Result;
-use gradient_entity::build_log_chunk::{Column, Entity};
+use gradient_entity::build_log_chunk::{Column, Entity, Model};
 use gradient_entity::ids::BuildAttemptId;
 use gradient_storage::LogStorage;
-use gradient_storage::log_chunk::{ChunkSpan, read_chunks_from};
+use gradient_storage::log_chunk::{ChunkSpan, read_chunk_text, read_chunks_from};
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
 
+/// The stored chunks are the log itself. The live reader can add bytes from the local file only
+/// after the end of the last stored chunk. The local file must hold the same bytes at the same
+/// position as that chunk.
 #[derive(Default)]
 pub struct LogTail {
     attempt: Option<BuildAttemptId>,
     offset: u64,
+    last_compared_chunk: Option<(i32, bool)>,
 }
 
 impl LogTail {
-    pub fn after(attempt: Option<BuildAttemptId>, offset: u64) -> Self {
-        Self { attempt, offset }
-    }
-
     pub async fn appended(
         &mut self,
         db: &impl ConnectionTrait,
@@ -29,38 +30,88 @@ impl LogTail {
         attempt: BuildAttemptId,
     ) -> Result<String> {
         if self.attempt != Some(attempt) {
-            *self = Self::after(Some(attempt), 0);
+            *self = Self {
+                attempt: Some(attempt),
+                ..Self::default()
+            };
         }
 
-        let Some(inline) = logs.read_inline_from(attempt, self.offset).await? else {
-            let chunks = chunk_spans(db, attempt).await?;
-            let (text, end) = read_chunks_from(logs, attempt, &chunks, self.offset).await?;
-            self.offset = end;
+        let unread = Entity::find()
+            .filter(Column::BuildAttempt.eq(attempt))
+            .filter(
+                Expr::col(Column::ByteStart)
+                    .add(Expr::col(Column::ByteLen))
+                    .gt(self.offset as i64),
+            )
+            .order_by_asc(Column::ChunkIndex)
+            .all(db)
+            .await?;
+        let spans: Vec<ChunkSpan> = unread.iter().map(span).collect();
+        let (mut text, end) = read_chunks_from(logs, attempt, &spans, self.offset).await?;
+        self.offset = end;
 
+        let last = match unread.into_iter().last() {
+            Some(last) => Some(last),
+            None => {
+                Entity::find()
+                    .filter(Column::BuildAttempt.eq(attempt))
+                    .order_by_desc(Column::ChunkIndex)
+                    .one(db)
+                    .await?
+            }
+        };
+        let local_from = last.as_ref().map_or(0, |last| last.byte_start as u64);
+        let Some(local) = logs.read_inline_from(attempt, local_from).await? else {
             return Ok(text);
         };
+        if let Some(last) = &last
+            && !self
+                .local_file_matches_stored_chunk(logs, attempt, last, &local)
+                .await?
+        {
+            return Ok(text);
+        }
 
-        let (text, consumed) = complete_utf8(&inline);
+        let unread_local =
+            usize::try_from(self.offset.saturating_sub(local_from)).unwrap_or(usize::MAX);
+        let (local_text, consumed) = complete_utf8(local.get(unread_local..).unwrap_or_default());
+        text.push_str(&local_text);
         self.offset += consumed as u64;
-
         Ok(text)
+    }
+
+    async fn local_file_matches_stored_chunk(
+        &mut self,
+        logs: &dyn LogStorage,
+        attempt: BuildAttemptId,
+        chunk: &Model,
+        local_from_chunk_start: &[u8],
+    ) -> Result<bool> {
+        if let Some((index, matches)) = self.last_compared_chunk
+            && index == chunk.chunk_index
+        {
+            return Ok(matches);
+        }
+        let stored = read_chunk_text(
+            logs,
+            attempt,
+            chunk.chunk_index as u32,
+            u32::try_from(chunk.line_count).unwrap_or(0),
+        )
+        .await?;
+        let matches = local_from_chunk_start.starts_with(stored.as_bytes());
+        self.last_compared_chunk = Some((chunk.chunk_index, matches));
+        Ok(matches)
     }
 }
 
-async fn chunk_spans(db: &impl ConnectionTrait, attempt: BuildAttemptId) -> Result<Vec<ChunkSpan>> {
-    Ok(Entity::find()
-        .filter(Column::BuildAttempt.eq(attempt))
-        .order_by_asc(Column::ChunkIndex)
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|row| ChunkSpan {
-            index: row.chunk_index as u32,
-            byte_start: row.byte_start as u64,
-            byte_len: row.byte_len as u32,
-            line_count: row.line_count.max(0) as u32,
-        })
-        .collect())
+fn span(row: &Model) -> ChunkSpan {
+    ChunkSpan {
+        index: row.chunk_index as u32,
+        byte_start: row.byte_start as u64,
+        byte_len: row.byte_len as u32,
+        line_count: u32::try_from(row.line_count).unwrap_or(0),
+    }
 }
 
 fn complete_utf8(bytes: &[u8]) -> (String, usize) {

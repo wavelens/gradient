@@ -92,12 +92,12 @@ pub async fn substitute_log(
 
     match fetch_upstream_log(&db.user_supplied_url_http_client, &sources, drv_basename).await {
         Some(body) => {
-            if let Err(e) = db.storage.log_storage.append(attempt_id, &body).await {
-                warn!(error = %e, "substitute_log: log_storage.append failed");
-            } else if let Err(e) = gradient_db::status::finalize_build_log(&db, attempt_id).await {
+            if let Err(e) =
+                gradient_db::status::logging::append_to_log_chunks(&db, attempt_id, &body).await
+            {
                 warn!(
                     error = format!("{e:#}"),
-                    "substitute_log: failed to finalize the substituted log"
+                    "substitute_log: failed to store the substituted log"
                 );
             }
         }

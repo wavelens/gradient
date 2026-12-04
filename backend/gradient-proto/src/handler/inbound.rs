@@ -425,7 +425,7 @@ impl<'a> InboundContext<'a> {
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
-                let logs_flushed = self.logs.flushed().await;
+                let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
                 if let Some(assignment_id) = self.owned(&job_id, &assignment_id).await {
                     self.active.remove(&job_id);
                     self.job_events
@@ -451,7 +451,7 @@ impl<'a> InboundContext<'a> {
             } => {
                 let report = ReportedTimeline::received(spans, elapsed_ms);
                 self.forget_uploads(&job_id, uploads).await;
-                let logs_flushed = self.logs.flushed().await;
+                let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
                 let Some(assignment_id) = self.owned(&job_id, &assignment_id).await else {
                     return true;
                 };
@@ -1226,15 +1226,19 @@ impl<'a> InboundContext<'a> {
         self.scheduler.mark_worker_draining(self.peer_id).await;
     }
 
+    fn log_target(&self, job_id: &str) -> Option<LogTarget> {
+        match (self.active.build(job_id), self.active.exec_attempt(job_id)) {
+            (Some(build), _) => Some(LogTarget::Build(build)),
+            (None, Some(attempt)) => Some(LogTarget::ExecAttempt(attempt)),
+            (None, None) => None,
+        }
+    }
+
     async fn on_log_chunk(&mut self, job_id: &str, data: &[u8]) {
         trace!(peer_id = %self.peer_id, %job_id, bytes = data.len(), "LogChunk");
-        let target = match (self.active.build(job_id), self.active.exec_attempt(job_id)) {
-            (Some(build), _) => LogTarget::Build(build),
-            (None, Some(attempt)) => LogTarget::ExecAttempt(attempt),
-            (None, None) => {
-                debug!(peer_id = %self.peer_id, %job_id, "log chunk dropped: no build or exec job this session runs");
-                return;
-            }
+        let Some(target) = self.log_target(job_id) else {
+            debug!(peer_id = %self.peer_id, %job_id, "log chunk dropped: no build or exec job this session runs");
+            return;
         };
         self.logs.append(target, data.to_vec()).await;
     }
@@ -2922,7 +2926,7 @@ mod running_jobs_tests {
         assert!(ctx.handle(chunk, uploads).await);
 
         assert_eq!(session.active.build(&key), Some(shared_build));
-        let _ = session.logs.flushed().await.await;
+        let _ = session.logs.finished(None).await.await;
         assert_eq!(
             *written.lock(),
             vec![(LogTarget::Build(shared_build), b"line".to_vec())]
