@@ -41,7 +41,7 @@ All attempts start with their own job token. The `gradient` CLI in the guest can
 | `gradient pr open` in the program | Many pull requests per job, each with chosen paths |
 | `exec_tree` PR action | One pull request with every change, without a CLI call |
 
-Both ways need an `open_pr` action to name a Git host connection. Tasks without one return `There is no open_pr action on the task to specify a connection to the Git host.`.
+Both ways need an active `open_pr` action on the task. Tasks without one return `The task has no active open_pr action. Add one to allow pull requests.`. Both ways use the connection to the Git host of the task. Tasks without a connection return `The task has no connection to a Git host.`.
 
 ## 3. Open from the Program
 
@@ -51,7 +51,7 @@ gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
 
 - Listed paths limit the diff. Calls without paths take the whole tree, new untracked files included.
 - Equal paths without `--branch` update the same pull request.
-- Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host for the `open_pr` action. Only the protection measures for branches on the Git host protect the branch.
+- Force updates from Gradient move the branch from `--branch` or `branch_pattern` to the base branch and the new commit. These force updates go through the connection to the Git host of the task. Only the protection measures for branches on the Git host protect the branch.
 - Patches deleting a file fail with `the patch deletes <path>; deleting files is not supported`.
 - Secret values in the patch receive masks before the upload.
 - All options are in the [CLI reference](../reference/cli.md#pull-requests).
@@ -60,18 +60,17 @@ gradient pr open --title "flake: update inputs" --branch update/flake flake.lock
 
 === "UI"
 
-    Go to **Actions -> New Action** inside the task. Select **PR** as the type. Pick a value for **Git host connection**. Set **Generator** to **Exec Tree**.
+    Go to **Actions -> New Action** in the task. Select **PR** as the type. Set **Generator** to **Exec Tree**. This action can open a pull request through the task's connection to the Git host.
 
 === "Declarative"
 
-    Do the same as [GitHub guide](../guides/github.md#4-choose-the-connection-on-the-task) and declare the `github-acme` connection first.
+    Do the same as [GitHub guide](../guides/github.md#4-choose-the-connection-on-the-task) and choose the `github-acme` connection for the task first.
 
     ```nix
     services.gradient.state.tasks.infra.actions = [{
       name = "tree-pr";
       type = "open_pr";
       config = {
-        git_host_connection = "github-acme";
         generator = "exec_tree";
         branch_pattern = "update/{entry_point}"; # (1)!
       };

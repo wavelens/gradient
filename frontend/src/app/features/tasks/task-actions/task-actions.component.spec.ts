@@ -15,7 +15,6 @@ import { TaskActionsComponent } from './task-actions.component';
 import { NotifyService } from '@core/services/notify.service';
 import { ApiError } from '@core/services/api.service';
 import { ActionsService } from '@core/services/actions.service';
-import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { TasksService } from '@core/services/tasks.service';
 import { TeamsService } from '@core/services/teams.service';
@@ -55,16 +54,16 @@ const action: ActionResponse = {
 };
 
 const list = vi.fn();
-const listGitHostConnections = vi.fn();
+const getRepository = vi.fn();
 
 function setup(
   access: AccessState,
   actions: ActionResponse[] = [action],
   task: Partial<TaskDetailsResponse> = {},
-  gitHostConnections: GitHostConnectionSummary[] = [],
+  gitHostConnection: GitHostConnectionSummary | null = null,
 ): ComponentFixture<TaskActionsComponent> {
   list.mockReset().mockReturnValue(of(actions));
-  listGitHostConnections.mockReset().mockReturnValue(of(gitHostConnections));
+  getRepository.mockReset().mockReturnValue(of({ git_host_connection: gitHostConnection }));
   TestBed.configureTestingModule({
     imports: [TaskActionsComponent],
     providers: [
@@ -82,13 +81,13 @@ function setup(
           test: () => of(undefined),
         },
       },
-      { provide: GitHostConnectionsApi, useValue: { list: listGitHostConnections } },
       { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }) } },
       {
         provide: TasksService,
         useValue: {
           getTaskInfo: () => of({ display_name: 'Demo Task' }),
           getTasks: () => of({ items: [], total: 0, page: 1, per_page: 100 }),
+          getRepository,
         },
       },
       { provide: TeamsService, useValue: { projectGrants: () => of([]) } },
@@ -105,7 +104,7 @@ describe('TaskActionsComponent', () => {
     const fixture = setup({ managed: false, canEdit: false, canTrigger: false }, [action], { permissions: [] });
     const el = fixture.nativeElement as HTMLElement;
     expect(list).not.toHaveBeenCalled();
-    expect(listGitHostConnections).not.toHaveBeenCalled();
+    expect(getRepository).not.toHaveBeenCalled();
     expect(el.textContent).toContain('Only the members of this project can view this.');
     expect(Array.from(el.querySelectorAll('a')).some((a) => a.textContent?.includes('Repository'))).toBe(false);
   });
@@ -119,24 +118,25 @@ describe('TaskActionsComponent', () => {
     expect(editor.textContent).toContain('New Action');
   });
 
-  it('passes every git host connection of the project to the action form', () => {
-    const connection = (id: string, reports_status: boolean): GitHostConnectionSummary => ({
-      id,
+  it('passes the git host connection of the task to the action form', () => {
+    const connection: GitHostConnectionSummary = {
+      id: 'reporting',
       owner: { type: 'project', name: 'acme' },
-      name: id,
-      display_name: id,
+      name: 'reporting',
+      display_name: 'reporting',
       git_host_type: 'forgejo',
       receives_events: true,
-      reports_status,
+      reports_status: true,
       can_manage: false,
       access_token_refreshes_automatically: false,
       refused_signature_count: 0,
       task_count: 0,
-    });
-    const connections = [connection('reporting', true), connection('events-only', false)];
-    const fixture = setup({ managed: false, canEdit: false, canTrigger: false }, [action], {}, connections);
-    expect(listGitHostConnections).toHaveBeenCalledWith({ type: 'project', name: 'acme' });
-    expect(fixture.componentInstance.projectGitHostConnections()!.map((c) => c.id)).toEqual(['reporting', 'events-only']);
+    };
+    const fixture = setup({ managed: false, canEdit: false, canTrigger: false }, [action], {}, connection);
+    expect(getRepository).toHaveBeenCalledWith('acme', 'demo');
+    expect(fixture.componentInstance.taskGitHostConnection()?.id).toBe('reporting');
+    TestBed.resetTestingModule();
+    expect(setup({ managed: false, canEdit: false, canTrigger: false }).componentInstance.taskGitHostConnection()).toBeNull();
   });
 
   it('hides New Action / Edit / Delete / Test buttons under read-only', () => {

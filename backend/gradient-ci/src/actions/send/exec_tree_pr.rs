@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use gradient_db::exec_jobs::outputs;
 use gradient_db::lookup::by_id;
 use gradient_sources::git::is_valid_branch_name;
-use gradient_types::{ETask, ExecJobId, GitHostConnectionId, TaskActionId, TaskId};
+use gradient_types::{ETask, ExecJobId, TaskActionId, TaskId};
 use gradient_wire::types::TREE_PATCH_OUTPUT;
 use serde_json::Value as JsonValue;
 
@@ -32,7 +32,6 @@ pub(crate) async fn execute_exec_tree_pr(
     payload: &JsonValue,
     action_id: TaskActionId,
     task_id: TaskId,
-    git_host_connection_id: GitHostConnectionId,
     branch_pattern: &str,
     title_template: Option<&str>,
     body_template: Option<&str>,
@@ -66,7 +65,6 @@ pub(crate) async fn execute_exec_tree_pr(
             .await
             .context("load task")?
             .ok_or(ActionError::TaskNotFound { id: task_id })?,
-        git_host_connection: git_host_connection_id,
         start_commit: evaluation_commit_of_job(&ctx.db.worker_db, job).await?,
         patch,
         title: render(title_template, DEFAULT_TITLE),

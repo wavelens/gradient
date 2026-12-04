@@ -237,7 +237,7 @@ gradient account switch work
 | `gradient pr open [PATH]...` | `--title <TITLE>`, `--body <FILE>`, `--branch <NAME>`, `--base <REF>` | Open or update a pull request from the working tree changes of the listed paths, all paths by default |
 
 - Start commit: `GRADIENT_COMMIT` inside an exec job, else the merge base of `HEAD` and `origin/<base>`.
-- Pull requests use the connection to the Git host that the `open_pr` action on the selected task names. See [Open Pull Requests](../exec/pull-requests.md).
+- Pull requests use the connection to the Git host of the selected task. See [Open Pull Requests](../exec/pull-requests.md).
 
 ## Caches
 

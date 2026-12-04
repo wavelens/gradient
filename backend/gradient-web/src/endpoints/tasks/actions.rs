@@ -92,16 +92,16 @@ async fn validate_start_target(
 async fn validate_open_pr_git_host_connection(
     db: &WebDb,
     task: &MTask,
-    cfg: &ActionConfig,
+    action_type: ActionType,
+    active: bool,
 ) -> WebResult<()> {
-    let ActionConfig::OpenPr {
-        git_host_connection_id,
-        ..
-    } = cfg
-    else {
+    if action_type != ActionType::OpenPr || !active {
         return Ok(());
-    };
-    let allowed = check_git_host_connection_fits_task(db, task, *git_host_connection_id).await?;
+    }
+    let connection = task
+        .git_host_connection
+        .ok_or(GitHostConnectionRefusal::OpenPullRequestNeedsConnection)?;
+    let allowed = check_git_host_connection_fits_task(db, task, connection).await?;
     let connection = allowed.connection();
     if !connection.reports_status {
         return Err(GitHostConnectionRefusal::ConnectionCannotReportStatus {
@@ -256,7 +256,13 @@ pub async fn create_action(
         return Err(TaskRefusal::NoMailRecipients.into());
     }
 
-    validate_open_pr_git_host_connection(&state.web_db, &proj, &body.config).await?;
+    validate_open_pr_git_host_connection(
+        &state.web_db,
+        &proj,
+        body.config.action_type(),
+        body.active,
+    )
+    .await?;
 
     let existing = gradient_db::actions::by_name(&state.web_db, proj.id, &body.name).await?;
     if existing.is_some() {
@@ -364,7 +370,6 @@ pub async fn update_action(
         validate_destination(new_cfg, state.user_supplied_url_http_client.allowlist())?;
         validate_mail_teams(&state.web_db, project.id, new_cfg).await?;
         validate_start_target(&state.web_db, project.id, new_cfg).await?;
-        validate_open_pr_git_host_connection(&state.web_db, &proj, new_cfg).await?;
         match new_cfg {
             ActionConfig::SendMail { recipients, .. } if recipients.is_empty() => {
                 return Err(TaskRefusal::NoMailRecipients.into());
@@ -376,6 +381,13 @@ pub async fn update_action(
     if let Some(ref evs) = body.events {
         validate_task_action_events_for_type(existing_type, evs)?;
     }
+    validate_open_pr_git_host_connection(
+        &state.web_db,
+        &proj,
+        existing_type,
+        body.active.unwrap_or(row.active),
+    )
+    .await?;
 
     let read_at = row.updated_at;
     let mut active: ATaskAction = row.into();

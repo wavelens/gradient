@@ -19,7 +19,7 @@ use axum::{Extension, Json};
 pub use gradient_api_types::{CreatePullRequestRequest, PullRequestResponse};
 use gradient_ci::pull_requests::{
     PatchPullRequest, PullRequestError, default_branch_name, evaluation_commit_of_job,
-    open_from_patch, patch_paths, pull_request_git_host_connection,
+    open_from_patch, patch_paths,
 };
 use gradient_core::ServerState;
 use gradient_types::events::EventOwner;
@@ -50,9 +50,10 @@ impl Refusal for PullRequestRefusal {
 impl Refusal for PullRequestError {
     fn status(&self) -> RefusalStatus {
         match self {
-            Self::NoGitHostConnection | Self::NoCommit | Self::InvalidRepositoryUrl(_) => {
-                RefusalStatus::Conflict
-            }
+            Self::NoOpenPullRequestAction
+            | Self::NoGitHostConnection
+            | Self::NoCommit
+            | Self::InvalidRepositoryUrl(_) => RefusalStatus::Conflict,
             Self::GitHostConnectionCannotActOnTaskRepository(_) => RefusalStatus::Forbidden,
             Self::DeletesFile(_)
             | Self::DoesNotApply(_)
@@ -72,7 +73,7 @@ impl Refusal for PullRequestError {
     operation_id = "openTaskPullRequest",
     tag = "tasks",
     summary = "Open a pull request from a patch",
-    description = "Apply a unified diff to the start commit and create or update a pull request through the Git host connection of the task's `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files.\n\n**Access:** Members with the `triggerEvaluation` permission, or the job token of an exec job of the task.",
+    description = "Apply a unified diff to the starting commit. Use the task's connection to the Git host to create or update a pull request. The task needs an active `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files.\n\n**Access:** Members with the `triggerEvaluation` permission, or the job token of an exec job of the task.",
     params(TaskPath),
     request_body = CreatePullRequestRequest,
     responses((status = OK, description = "Opened pull request", body = PullRequestResponse), WebError)
@@ -92,9 +93,9 @@ pub async fn post_task_pull_request(
         check_base_branch_name_follows_git_branch_name_rule(base)?;
     }
     let start_commit = start_commit(&db.web_db, job, body.commit.as_deref()).await?;
-    let git_host_connection = pull_request_git_host_connection(&db.web_db, task.id)
-        .await?
-        .ok_or(PullRequestError::NoGitHostConnection)?;
+    if !gradient_db::actions::has_active_open_pr(&db.web_db, task.id).await? {
+        return Err(PullRequestError::NoOpenPullRequestAction.into());
+    }
     let patch = body.patch.into_bytes();
     let branch = match body.branch {
         Some(branch) => branch,
@@ -104,7 +105,6 @@ pub async fn post_task_pull_request(
     let owner = EventOwner::task(task.project, task.id);
     let request = PatchPullRequest {
         task,
-        git_host_connection,
         start_commit,
         patch,
         title: body.title,

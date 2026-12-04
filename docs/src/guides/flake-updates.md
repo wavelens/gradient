@@ -38,17 +38,16 @@ Supported input types: `github`, `gitlab` and `git`, including `git` over SSH wi
 
 === "UI"
 
-    Open [Actions] -> [New Action] in the task. Choose PR as the type. Select the connection for the Git host. Default settings work for most repositories.
+    Open [Actions] -> [New Action] on the task. Choose PR as the type. This action can open a pull request through the connection to the Git host that is configured on the Repository page of the task. The default settings work for most repositories.
 
 === "Declarative"
 
-    Do the same as [GitHub guide](github.md#4-choose-the-connection-on-the-task) and declare the `github-acme` connection first.
+    Do the same as [GitHub guide](github.md#4-choose-the-connection-on-the-task) and choose the `github-acme` connection for the task first.
 
     ```nix
     services.gradient.state.tasks.web-app.actions = [{
       name = "flake-update";
       type = "open_pr";
-      config.git_host_connection = "github-acme";
     }];
     ```
 
@@ -72,7 +71,7 @@ flowchart LR
     bump[Bump tracked inputs] --> verify[Evaluate and build] --> pr[Open or update the PR]
 ```
 
-- Force updates from Gradient go through the Git host connection of the `open_pr` action. These updates set each branch to the current base branch plus one new commit. Branch protection on the Git host is the only guard for a branch.
+- Force updates from Gradient go through the connection to the Git host of the task. These updates set each branch to the current base branch plus one new commit. Branch protection on the Git host is the only guard for a branch.
 - Pull requests never lag behind.
 - Unchanged `flake.lock` files trigger no pull request.
 - A failed build with the default `build` check blocks pull request creation.

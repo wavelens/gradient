@@ -6,7 +6,7 @@
 
 use crate::ActionError;
 use crate::context::CiContext;
-use crate::task_commit_status_posting::build_task_repository_reporter_if_git_host_connection_allowed;
+use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, Result};
 use gradient_types::{ActionConfig, MTask, MTaskAction};
 
@@ -17,10 +17,7 @@ pub async fn verify_git_host_action(
     action: &MTaskAction,
     task: &MTask,
 ) -> Result<()> {
-    let ActionConfig::OpenPr {
-        git_host_connection_id,
-        ..
-    } = serde_json::from_value::<ActionConfig>(action.config.clone())
+    let ActionConfig::OpenPr { .. } = serde_json::from_value::<ActionConfig>(action.config.clone())
         .context("decode action config")?
     else {
         anyhow::bail!("action does not use a Git host connection");
@@ -31,12 +28,7 @@ pub async fn verify_git_host_action(
             repository: task.repository.clone(),
         }
     })?;
-    let reporter = build_task_repository_reporter_if_git_host_connection_allowed(
-        ctx,
-        task,
-        git_host_connection_id,
-    )
-    .await??;
+    let reporter = build_task_git_host_client(ctx, task).await??;
 
     reporter
         .verify(&owner, &repo)

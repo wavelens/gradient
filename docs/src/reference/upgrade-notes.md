@@ -29,6 +29,15 @@ The sections for each release cover only the work that admins do after an upgrad
 - Task wildcards in `services.gradient.state.tasks.<name>.wildcard` are lists of patterns now.
 - A comma-separated string from 2.1 fails the evaluation with a message that names the task.
 
+### Pull Request Actions
+
+- `open_pr` actions use the task's connection to the Git host. Action configs no longer include a connection.
+- Move the name from `services.gradient.state.tasks.<name>.actions.*.config.git_host_connection` to `services.gradient.state.tasks.<name>.git_host_connection`. State files that contain the old field fail validation.
+- Use `reports_status = true` on the task connection for `open_pr` actions.
+- Database upgrades add a connection for `open_pr` actions to every task without a connection. Active actions take precedence over inactive ones, then the oldest action. Tasks with a connection keep it and their `open_pr` actions use it from then on.
+- The pull request API and `gradient pr open` still need an active `open_pr` action on the task.
+- Repository pages reject deletion of the task connection and selection of a connection without Reports status, for a task with an active `open_pr` action.
+
 ## 2.1
 
 ### Storage Backlog Limit

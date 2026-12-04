@@ -407,7 +407,7 @@ fn state_reporter_trigger_rejects_undeclared_github_app_connection() {
 }
 
 #[test]
-fn open_pr_action_rejects_undeclared_git_host_connection() {
+fn open_pr_action_rejects_own_or_missing_task_git_host_connection() {
     let cfg = make_state_with_git_host_connections_and_web_task_extra_fields(
         "{}",
         r#""actions": [{ "name": "flake-update", "type": "open_pr", "config": { "git_host_connection": "github-acme" } }]"#,
@@ -416,8 +416,15 @@ fn open_pr_action_rejects_undeclared_git_host_connection() {
     assert!(
         errors.iter().any(|(field, message)| field
             == "tasks.web.actions.flake-update.config.git_host_connection"
-            && message.contains("github-acme")),
-        "expected undeclared action connection to be rejected, got: {errors:?}"
+            && message.contains("tasks.web.git_host_connection")),
+        "expected the action connection to be rejected, got: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|(field, message)| field == "tasks.web.actions"
+                && message.contains("git_host_connection")),
+        "expected the missing task connection to be rejected, got: {errors:?}"
     );
 }
 
@@ -788,9 +795,10 @@ fn state_action_validate_accepts_open_pr() {
         "tasks": {
             "web": {
                 "name": "web", "project": "acme", "display_name": "Web",
-                "repository": "https://example.com/acme/web.git", "created_by": "alice",
+                "repository": "https://github.com/acme/web.git", "created_by": "alice",
+                "git_host_connection": "gh",
                 "actions": [
-                    { "name": "flake-update", "type": "open_pr", "config": { "git_host_connection": "gh" } }
+                    { "name": "flake-update", "type": "open_pr", "config": {} }
                 ]
             }
         }
@@ -1416,8 +1424,8 @@ fn a_start_evaluation_action_survives_export() {
     };
     let task_name = HashMap::from([(deploy, "deploy".to_string())]);
 
-    let exported = crate::export::export_action(&action, &HashMap::new(), &task_name)
-        .expect("the action is exported");
+    let exported =
+        crate::export::export_action(&action, &task_name).expect("the action is exported");
 
     assert_eq!(exported.action_type, "start_evaluation");
     assert_eq!(exported.config["task"], "deploy");

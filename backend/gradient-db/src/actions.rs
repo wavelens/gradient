@@ -19,6 +19,16 @@ pub async fn of_task<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<Vec<MTa
         .await
 }
 
+pub async fn has_active_open_pr<C: ConnectionTrait>(db: &C, task: TaskId) -> Result<bool, DbErr> {
+    Ok(ETaskAction::find()
+        .filter(CTaskAction::Task.eq(task))
+        .filter(CTaskAction::Active.eq(true))
+        .filter(CTaskAction::ActionType.eq(ActionType::OpenPr))
+        .one(db)
+        .await?
+        .is_some())
+}
+
 pub async fn by_id_in_task<C: ConnectionTrait>(
     db: &C,
     task: TaskId,
@@ -114,6 +124,157 @@ mod tests {
     use gradient_entity::task_action::ActionType;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::{rows, test_date};
+    use gradient_types::GitHostType;
+
+    async fn insert_owner_project_and_task(conn: &sea_orm::DatabaseConnection) -> MTask {
+        crate::rows::insert::<EUser, _>(conn, rows::user())
+            .await
+            .expect("the owner is written");
+        crate::rows::insert::<EProject, _>(conn, rows::project())
+            .await
+            .expect("the project is written");
+        crate::rows::insert::<ETask, _>(conn, rows::task())
+            .await
+            .expect("the task is written")
+    }
+
+    fn open_pr_action(
+        task: &MTask,
+        name: &str,
+        active: bool,
+        config: serde_json::Value,
+    ) -> MTaskAction {
+        MTaskAction {
+            id: TaskActionId::now_v7(),
+            task: task.id,
+            name: name.into(),
+            action_type: ActionType::OpenPr,
+            config,
+            events: serde_json::json!([]),
+            active,
+            created_by: task.created_by,
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn has_active_open_pr_requires_active_action() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let task = insert_owner_project_and_task(&conn).await;
+        insert(
+            &conn,
+            MTaskAction {
+                action_type: ActionType::SendWebRequest,
+                ..open_pr_action(&task, "hook", true, serde_json::json!({}))
+            },
+        )
+        .await
+        .expect("the action is written");
+        let paused = insert(
+            &conn,
+            open_pr_action(&task, "paused", false, serde_json::json!({})),
+        )
+        .await
+        .expect("the action is written");
+        assert!(!has_active_open_pr(&conn, task.id).await.unwrap());
+
+        let mut active = paused.into_active_model();
+        active.active = sea_orm::Set(true);
+        active.update(&conn).await.expect("the action is updated");
+        assert!(has_active_open_pr(&conn, task.id).await.unwrap());
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn migration_sets_task_connection_from_active_open_pr() {
+        let db = TestDatabase::create().await;
+        let conn = db.connection();
+        let task = insert_owner_project_and_task(&conn).await;
+        let mut connections = Vec::new();
+        for name in ["older-inactive", "active", "other-task"] {
+            connections.push(
+                crate::rows::insert::<EGitHostConnection, _>(
+                    &conn,
+                    MGitHostConnection {
+                        id: GitHostConnectionId::now_v7(),
+                        project: Some(task.project),
+                        name: name.into(),
+                        display_name: name.into(),
+                        git_host_type: GitHostType::Gitea,
+                        base_url: Some("https://gitea.example.com".into()),
+                        created_by: task.created_by,
+                        created_at: test_date(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the connection is written"),
+            );
+        }
+        let with_connection = crate::rows::insert::<ETask, _>(
+            &conn,
+            MTask {
+                id: TaskId::now_v7(),
+                name: "with-connection".into(),
+                git_host_connection: Some(connections[2].id),
+                ..rows::task()
+            },
+        )
+        .await
+        .expect("the task is written");
+        let config = |connection: GitHostConnectionId| serde_json::json!({ "type": "open_pr", "git_host_connection_id": connection });
+        insert(
+            &conn,
+            open_pr_action(&task, "older", false, config(connections[0].id)),
+        )
+        .await
+        .expect("the action is written");
+        insert(
+            &conn,
+            MTaskAction {
+                created_at: test_date() + chrono::Duration::minutes(1),
+                ..open_pr_action(&task, "newer", true, config(connections[1].id))
+            },
+        )
+        .await
+        .expect("the action is written");
+        insert(
+            &conn,
+            open_pr_action(&with_connection, "kept", true, config(connections[1].id)),
+        )
+        .await
+        .expect("the action is written");
+
+        conn.execute_unprepared(gradient_migration::COPY_OPEN_PR_CONNECTION_TO_TASKS_SQL)
+            .await
+            .expect("the migration runs");
+
+        let connection_of = async |id: TaskId| {
+            ETask::find_by_id(id)
+                .one(&conn)
+                .await
+                .unwrap()
+                .unwrap()
+                .git_host_connection
+        };
+        assert_eq!(connection_of(task.id).await, Some(connections[1].id));
+        assert_eq!(
+            connection_of(with_connection.id).await,
+            Some(connections[2].id)
+        );
+        for action in ETaskAction::find().all(&conn).await.unwrap() {
+            assert_eq!(
+                action.config,
+                serde_json::json!({ "type": "open_pr" }),
+                "{}",
+                action.name
+            );
+        }
+        db.finish().await;
+    }
 
     #[tokio::test]
     async fn latest_deliveries_by_task_action_ids_returns_newest_delivery_and_skips_actions_without_deliveries()

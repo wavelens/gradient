@@ -97,7 +97,7 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                     format!("{} actions cannot carry custom events", action.action_type),
                 );
             }
-            validate_task_open_pr_action_git_host_connection_declared(lookup, task, action, errors);
+            validate_task_open_pr_no_git_host_connection(task, action, errors);
             if !action_names.insert(action.name.as_str()) {
                 errors.push(
                     format!("tasks.{}.actions.{}.name", task.name, action.name),
@@ -238,31 +238,46 @@ fn validate_task_git_host_connection_reference(
             _ => {}
         }
     }
+
+    let has_open_pr_action = task
+        .actions
+        .iter()
+        .any(|action| action.action_type == ActionType::OpenPr.as_str());
+    if has_open_pr_action {
+        match (name, connection) {
+            (None, _) => errors.push(
+                format!("tasks.{}.actions", task.name),
+                "An `open_pr` action needs the task's `git_host_connection`.",
+            ),
+            (Some(_), Some(connection)) if !connection.reports_status() => errors.push(
+                format!("tasks.{}.actions", task.name),
+                format!(
+                    "An `open_pr` action needs a connection to a Git host with reports_status set. '{}' does not have that setting.",
+                    connection.name
+                ),
+            ),
+            _ => {}
+        }
+    }
 }
 
-fn validate_task_open_pr_action_git_host_connection_declared(
-    lookup: &EntityLookup,
+fn validate_task_open_pr_no_git_host_connection(
     task: &StateTask,
     action: &StateAction,
     errors: &mut ErrorCollector,
 ) {
-    if action.action_type != ActionType::OpenPr.as_str() {
-        return;
-    }
-    let Some(name) = action
-        .config
-        .get("git_host_connection")
-        .and_then(|value| value.as_str())
-    else {
-        return;
-    };
-    if find_declared_git_host_connection_for_task(lookup, &task.project, name).is_none() {
+    if action.action_type == ActionType::OpenPr.as_str()
+        && action.config.get("git_host_connection").is_some()
+    {
         errors.push(
             format!(
                 "tasks.{}.actions.{}.config.git_host_connection",
                 task.name, action.name
             ),
-            format_unknown_connection_name_error_message(name, &task.project),
+            format!(
+                "`open_pr` actions no longer take `git_host_connection`. They use the task's `git_host_connection`. Move the name to `tasks.{}.git_host_connection`.",
+                task.name
+            ),
         );
     }
 }

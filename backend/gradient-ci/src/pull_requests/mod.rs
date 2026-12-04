@@ -9,7 +9,7 @@ pub mod branch;
 
 use crate::actions::send::open_pr::configured_commit_ident;
 use crate::context::CiContext;
-use crate::task_commit_status_posting::build_task_repository_reporter_if_git_host_connection_allowed;
+use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, anyhow};
 use gradient_db::git_host_connection_repository_grants::GitHostConnectionRepositoryGrantError;
 use gradient_db::lookup::by_id;
@@ -17,10 +17,10 @@ use gradient_git_host::reporter::{CiReporter, parse_owner_repo};
 use gradient_git_host::{BranchCommit, CommitFile, CommitIdent};
 use gradient_types::input::{InputError, vec_to_hex};
 use gradient_types::{
-    ActionConfig, ActionType, CTaskAction, ECommit, EEvaluation, EExecJob, EProject, ETaskAction,
-    ExecJobId, GitHostConnectionId, MCommit, MTask, RepositoryUrl, TaskId,
+    ECommit, EEvaluation, EExecJob, EProject, ExecJobId, GitHostConnectionId, MCommit, MTask,
+    RepositoryUrl,
 };
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ConnectionTrait, DbErr};
 
 pub use apply::{patch_paths, patched_files};
 pub use branch::default_branch_name;
@@ -35,7 +35,6 @@ const COMMIT_HASH_BYTES: usize = 20;
 #[derive(Debug, Clone)]
 pub struct PatchPullRequest {
     pub task: MTask,
-    pub git_host_connection: GitHostConnectionId,
     pub start_commit: String,
     pub patch: Vec<u8>,
     pub title: String,
@@ -54,7 +53,9 @@ pub struct OpenedPullRequest {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PullRequestError {
-    #[error("There is no open_pr action on the task to specify a connection to the Git host.")]
+    #[error("The task has no active open_pr action. Add one to allow pull requests.")]
+    NoOpenPullRequestAction,
+    #[error("The task has no connection to a Git host.")]
     NoGitHostConnection,
     #[error("the job's evaluation has no git commit to apply the patch to")]
     NoCommit,
@@ -97,14 +98,14 @@ pub async fn open_from_patch(
             request.task.repository
         ))
     })?;
-    let reporter = build_task_repository_reporter_if_git_host_connection_allowed(
-        ctx,
-        &request.task,
-        request.git_host_connection,
-    )
-    .await
-    .map_err(PullRequestError::Forge)?
-    .map_err(PullRequestError::GitHostConnectionCannotActOnTaskRepository)?;
+    let connection = request
+        .task
+        .git_host_connection
+        .ok_or(PullRequestError::NoGitHostConnection)?;
+    let reporter = build_task_git_host_client(ctx, &request.task)
+        .await
+        .map_err(PullRequestError::Forge)?
+        .map_err(PullRequestError::GitHostConnectionCannotActOnTaskRepository)?;
     let files = files_of_patch(ctx, &request, repository).await?;
     let author = configured_commit_ident(
         &ctx.db.config.pull_requests.commit_name,
@@ -112,7 +113,7 @@ pub async fn open_from_patch(
     );
     let opened =
         open_with_reporter(reporter.as_ref(), &owner, &repo, files, &request, author).await?;
-    record_for_job(ctx, &request, &opened).await?;
+    record_for_job(ctx, &request, connection, &opened).await?;
     Ok(opened)
 }
 
@@ -156,28 +157,6 @@ pub(crate) async fn open_with_reporter(
         number: pr.number,
         branch: request.branch.clone(),
     })
-}
-
-pub async fn pull_request_git_host_connection<C: ConnectionTrait>(
-    db: &C,
-    task: TaskId,
-) -> Result<Option<GitHostConnectionId>, DbErr> {
-    let actions = ETaskAction::find()
-        .filter(CTaskAction::Task.eq(task))
-        .filter(CTaskAction::Active.eq(true))
-        .filter(CTaskAction::ActionType.eq(ActionType::OpenPr))
-        .order_by_asc(CTaskAction::CreatedAt)
-        .all(db)
-        .await?;
-    Ok(actions.into_iter().find_map(|action| {
-        match serde_json::from_value::<ActionConfig>(action.config).ok()? {
-            ActionConfig::OpenPr {
-                git_host_connection_id,
-                ..
-            } => Some(git_host_connection_id),
-            _ => None,
-        }
-    }))
 }
 
 pub async fn evaluation_commit_of_job<C: ConnectionTrait>(
@@ -268,6 +247,7 @@ async fn load_task_repository_git_credentials(
 async fn record_for_job(
     ctx: &CiContext,
     request: &PatchPullRequest,
+    connection: GitHostConnectionId,
     opened: &OpenedPullRequest,
 ) -> Result<(), PullRequestError> {
     let Some(job) = request.job else {
@@ -276,7 +256,7 @@ async fn record_for_job(
     gradient_db::exec_jobs::pull_requests::record(
         &ctx.db.worker_db,
         job,
-        request.git_host_connection,
+        connection,
         &opened.url,
         &opened.branch,
         opened.number,
@@ -366,7 +346,6 @@ mod tests {
         let touched: Vec<String> = paths.iter().map(|path| (*path).into()).collect();
         PatchPullRequest {
             task: MTask::default(),
-            git_host_connection: GitHostConnectionId::nil(),
             start_commit: "0".repeat(40),
             patch: Vec::new(),
             title: "update".into(),

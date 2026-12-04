@@ -15,8 +15,8 @@ use gradient_entity::ids::{
     BuildAttemptId, CacheUpstreamId, ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId,
     DerivationFeatureId, DerivationMetricId, DispatchedJobId, DispatchedJobPhaseId,
     EvalCacheStoreId, EvaluationFlakeInputOverrideId, EvaluationId, EvaluationInputUpdateId,
-    EvaluationMetricId, FeatureId, FlakeInputOverrideId, GitHostConnectionId, ProjectId,
-    TaskActionId, TaskId, TaskTriggerId, UserId,
+    EvaluationMetricId, FeatureId, FlakeInputOverrideId, ProjectId, TaskActionId, TaskId,
+    TaskTriggerId, UserId,
 };
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::task_trigger::TriggerType;
@@ -134,7 +134,6 @@ impl Shape {
         let task = self.tasks[self.current_task()].id;
         let created_by = self.owner();
         let config = ActionConfig::OpenPr {
-            git_host_connection_id: GitHostConnectionId::now_v7(),
             generator: PatchGeneratorKind::FlakeLock,
             granularity: PrGranularity::PerRun,
             verify_gate: VerifyGate::Build,

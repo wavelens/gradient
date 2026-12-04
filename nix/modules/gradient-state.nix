@@ -499,7 +499,6 @@
               name = "flake-lock-pr";
               type = "open_pr";
               config = {
-                git_host_connection = "gitea-prod";
                 generator = "flake_lock";
                 granularity = "per_input";
                 verify_gate = "build";
@@ -528,7 +527,7 @@
         type = types.nullOr types.str;
         default = null;
         description = ''
-          The name of the connection to the Git host for the task. Webhooks for push and pull requests arrive at this connection. This connection can report commit statuses. Gradient can search for that name in the task project, then in the team owning the project, then in the instance. Triggers `reporter_push` and `reporter_pull_request` need a connection with `receives_events = true`. Connections for a GitHub App also count. Declare the connection in `git_host_connections`. Use `null` to leave the task without a connection. Gradient doesn't automatically select or link a connection for declared tasks.
+          The name of the connection to the Git host for the task. Webhooks for push and pull requests arrive at this connection. This connection can report commit statuses. Gradient can search for that name in the task project, then in the team owning the project, then in the instance. Triggers `reporter_push` and `reporter_pull_request` need a connection with `receives_events = true`. Connections for a GitHub App also count. `open_pr` actions need a connection with `reports_status = true`. Declare the connection in `git_host_connections`. Use `null` to leave the task without a connection. Gradient doesn't automatically select or link a connection for declared tasks.
         '';
       };
 
@@ -803,8 +802,8 @@
             `{ webhook_url_file = "/etc/gradient/secrets/<name>-slack"; }`, the file holding the
             incoming webhook URL.
           - `open_pr` opens a pull request on the Git host with the result of a generator.
+            Pull requests go through the task's `git_host_connection`, which needs `reports_status = true`.
             It takes the following fields.
-            - `git_host_connection` (string) names the Git host connection that opens the pull request. Gradient looks it up like the task's `git_host_connection`.
             - `generator` (string, default `"flake_lock"`) chooses the change generator.
               `flake_lock` updates {file}`flake.lock`. `exec_tree` opens the
               {file}`gradient/tree.patch` output of an exec job once the job completes, with

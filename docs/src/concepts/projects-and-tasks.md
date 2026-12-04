@@ -53,13 +53,13 @@ A task can use the connection to the Git host of an instance or team only with a
 - **Letter Case**: Owner and name of a grant in Gradient stay lowercase. Comparisons ignore case.
 - **Team Connections**: Projects outside the team don't get a grant for the team connection.
 - **Host**: The repository URL must point to the host of the connection. Gitea and Forgejo connections need a base URL for this check.
-- **Declarative Tasks**: Tasks declared in `services.gradient.state` get a grant from the state file for exactly their own repository. `open_pr` actions with an instance connection or a team connection also get their own grant from the state file, for exactly the repository of each action. Tasks that leave the state file no longer have a grant.
+- **Declarative Tasks**: Tasks declared in `services.gradient.state` get a grant from the state file for exactly their own repository. `open_pr` actions with an instance connection or a team connection use the grant of their task. Tasks that leave the state file no longer have a grant.
 - **Linking**: New grants link every task in a project without a connection. The target repositories of the grant define the scope. New grants also link tasks whose connection was removed earlier. Tasks with a connection keep that connection. Tasks declared in the state file don't change. Takeovers of grants in the state file link no tasks. Grant removals leave the links in place. Connections stop acting for those tasks.
 
 A task without a grant:
 
 - The **Git host connection** list on the task doesn't include the connection.
-- Selecting the connection, an `open_pr` action with it and moving the task to another project all fail with `403`. Error messages show the name of the missing permission, `This task can't use Git host connection <id>: This connection has no grant for this repository in the task's project.`.
+- Selecting the connection and moving the task to another project both fail with `403`. Error messages show the name of the missing permission, `This task can't use Git host connection <id>: This connection has no grant for this repository in the task's project.`.
 - The connection's webhooks don't start an evaluation of the task. Commit statuses and pull requests stop too.
 
 Grants don't have a UI page yet. Superusers and team admins manage grants through the API.

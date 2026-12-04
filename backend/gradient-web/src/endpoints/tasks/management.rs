@@ -30,7 +30,6 @@ use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_db::WebDb;
 use gradient_db::git_host_connection_repository_grants::load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access;
-use gradient_types::actions::ActionConfig;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
@@ -916,37 +915,22 @@ async fn task_uses_git_host_connection_unusable_by_target_project(
     task: &MTask,
     target: &MProject,
 ) -> WebResult<bool> {
-    let actions = gradient_db::actions::of_task(db, task.id).await?;
-    let used: Vec<GitHostConnectionId> = task
-        .git_host_connection
-        .into_iter()
-        .chain(actions.into_iter().filter_map(|action| {
-            match serde_json::from_value::<ActionConfig>(action.config) {
-                Ok(ActionConfig::OpenPr {
-                    git_host_connection_id,
-                    ..
-                }) => Some(git_host_connection_id),
-                _ => None,
-            }
-        }))
-        .collect();
+    let Some(connection) = task.git_host_connection else {
+        return Ok(false);
+    };
     let task_with_target_project = MTask {
         project: target.id,
         ..task.clone()
     };
-    for connection in used {
-        if load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access(
+    Ok(
+        load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access(
             db,
             &task_with_target_project,
             connection,
         )
         .await?
-        .is_err()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        .is_err(),
+    )
 }
 
 #[cfg(test)]

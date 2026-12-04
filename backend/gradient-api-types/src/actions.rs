@@ -130,7 +130,6 @@ pub enum ActionConfig {
         token: Option<String>,
     },
     OpenPr {
-        git_host_connection_id: GitHostConnectionId,
         #[serde(default)]
         generator: PatchGeneratorKind,
         #[serde(default)]
