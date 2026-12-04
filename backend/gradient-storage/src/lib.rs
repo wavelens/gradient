@@ -25,6 +25,7 @@ mod s3_http_transport_with_stall_failure;
 pub mod sgr;
 pub mod source_nar;
 mod timed;
+pub mod upload_chunk;
 
 pub use self::context::StorageCtx;
 pub use self::debug_info::{BuildIdEntry, scan_build_ids};

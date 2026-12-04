@@ -9,6 +9,7 @@ use crate::eval_cache::EvalCacheSweep;
 use crate::pushed_store_path_signature_placeholder_insert::PushedStorePathSignaturePlaceholderInsertPass;
 use crate::signature_backfill_pass::StartedSigningSubscriptionSignatureBackfillPass;
 use crate::signatures::{SignSweep, SignSweepPublishAndSigningGapWithDelayedWake};
+use crate::staging_file_sweep::StagingFileSweep;
 use crate::units::Step;
 use crate::{blobs, deep_gc, evaluations, nar, storage_migrations};
 use gradient_core::ServerState;
@@ -108,6 +109,10 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
                 period: secs(config.eval.cache_sweep_interval_secs),
             },
         ),
+        ChildSpec::pass(StagingFileSweep {
+            config: Arc::clone(config),
+            period: secs(config.gc.interval_secs),
+        }),
     ]
 }
 

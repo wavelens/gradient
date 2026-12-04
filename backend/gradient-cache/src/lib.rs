@@ -25,6 +25,8 @@ mod signature_backfill_pass;
 #[cfg(feature = "server")]
 mod signatures;
 #[cfg(feature = "server")]
+mod staging_file_sweep;
+#[cfg(feature = "server")]
 mod storage_migrations;
 #[cfg(all(test, feature = "server"))]
 mod test_support;

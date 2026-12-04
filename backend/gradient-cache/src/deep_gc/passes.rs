@@ -6,6 +6,7 @@
 
 use super::DeepGcReport;
 use anyhow::{Context, Result};
+use gradient_db::chunked_upload_queries::{delete_stale_uploads, get_chunked_upload_try_ids};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::Graph;
 use gradient_storage::{LogStorage, NarStore, log_shards};
@@ -107,7 +108,7 @@ pub(super) async fn run(
             .await
         }
         Pass::Nars => pass_nars(db, graph, shard, report).await,
-        Pass::Partials => pass_partials(&db.config, &db.storage.nar_storage, report).await,
+        Pass::Partials => pass_partials(db, report).await,
     }
     .with_context(|| format!("deep GC unit {unit}"))
 }
@@ -354,30 +355,33 @@ async fn referenced_exec_attempts(
     .collect())
 }
 
-/// This is the only sweep of upload partials. A walk per session, request or maintenance tick would
-/// stall every waiter behind the filesystem.
-async fn pass_partials(
-    config: &RuntimeConfig,
-    nar_storage: &NarStore,
-    report: &mut DeepGcReport,
-) -> Result<()> {
+async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> {
+    let nar_storage = &db.storage.nar_storage;
     report.stale_partials_removed += nar_storage
         .delete_expired_temporary_nar_uploads()
         .await
         .context("clean up temporary NAR uploads")?;
-    let ttl = std::time::Duration::from_secs(config.nar.partial_ttl_secs);
-    let server = &config.server;
-    for root in [
-        server.nar_partial_dir(),
-        server.nar_upload_partial_dir(),
-        server.source_upload_partial_dir(),
-    ] {
-        let removed = gradient_storage::PartialStore::new(&root)?
-            .gc(ttl)
-            .await
-            .with_context(|| format!("sweep partials under {}", root.display()))?;
-        report.stale_partials_removed += removed as u64;
+    let ttl = std::time::Duration::from_secs(db.config.nar.partial_ttl_secs);
+    if ttl.is_zero() {
+        return Ok(());
     }
+    for upload_try_id in delete_stale_uploads(&db.worker_db, ttl)
+        .await
+        .context("delete expired chunked uploads")?
+    {
+        nar_storage
+            .delete_all_upload_chunks(upload_try_id)
+            .await
+            .context("delete chunks of an expired upload")?;
+        report.stale_partials_removed += 1;
+    }
+    let live = get_chunked_upload_try_ids(&db.worker_db)
+        .await
+        .context("list chunked uploads")?;
+    report.stale_partials_removed += nar_storage
+        .delete_old_chunks_without_live_try(ttl, &live)
+        .await
+        .context("delete chunks without an upload")?;
     Ok(())
 }
 
@@ -730,4 +734,85 @@ mod tests {
             (2, 1)
         );
     }
+
+    #[tokio::test]
+    async fn deep_gc_partials_deletes_stale_uploads_and_orphan_chunks() {
+        use gradient_db::chunked_upload_queries::{
+            ChunkedUploadKey, UploadKind, insert_or_reset_upload,
+        };
+        use sea_orm::ConnectionTrait as _;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let nar_dir = tempfile::tempdir().unwrap();
+        let nar = NarStore::local(nar_dir.path()).unwrap();
+        let state =
+            crate::test_support::test_server_state(nar.clone(), db.connection(), |config| {
+                config.nar.partial_ttl_secs = 3600;
+            });
+        let owner = uuid::Uuid::now_v7();
+        let (stale, fresh, orphan) = (
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+            uuid::Uuid::now_v7(),
+        );
+        for (name, upload_try_id) in [("stale", stale), ("fresh", fresh)] {
+            let chunk = nar
+                .write_upload_chunk(upload_try_id, b"nar".to_vec().into())
+                .await
+                .unwrap();
+            let key = ChunkedUploadKey {
+                kind: UploadKind::Nar,
+                owner,
+                name,
+            };
+            insert_or_reset_upload(&db.connection(), key, upload_try_id, chunk, 3)
+                .await
+                .unwrap();
+        }
+        db.connection()
+            .execute_unprepared(&format!(
+                "UPDATE chunked_uploads SET updated_at = updated_at - interval '2 hours' \
+                 WHERE upload_try_id = '{stale}'"
+            ))
+            .await
+            .unwrap();
+        let orphan_chunk = nar
+            .write_upload_chunk(orphan, b"nar".to_vec().into())
+            .await
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(
+                nar_dir
+                    .path()
+                    .join(format!("upload-chunks/{orphan}/{orphan_chunk}")),
+            )
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+
+        let mut report = DeepGcReport::default();
+        pass_partials(&state.db(), &mut report).await.unwrap();
+
+        let left: Vec<bool> = [stale, fresh, orphan]
+            .iter()
+            .map(|id| {
+                nar_dir
+                    .path()
+                    .join(format!("upload-chunks/{id}"))
+                    .read_dir()
+                    .is_ok_and(|mut entries| entries.next().is_some())
+            })
+            .collect();
+        assert_eq!(
+            (
+                report.stale_partials_removed,
+                get_chunked_upload_try_ids(&db.connection()).await.unwrap(),
+                left,
+            ),
+            (2, HashSet::from([fresh]), vec![false, true, false]),
+        );
+        db.finish().await;
+    }
+
 }

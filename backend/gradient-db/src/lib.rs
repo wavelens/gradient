@@ -21,6 +21,7 @@ pub mod caches;
 pub mod channel_trigger_versions;
 pub mod channel_updates;
 pub mod chunked;
+pub mod chunked_upload_queries;
 pub mod cli_device_authorizations;
 pub mod commits;
 pub mod connection;

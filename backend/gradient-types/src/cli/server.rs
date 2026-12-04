@@ -89,13 +89,9 @@ impl ServerArgs {
         self.base_dir.join("nar-partial")
     }
 
-    /// Where chunked HTTP cache uploads stage their `*.partial` files.
+    /// Directory where HTTP cache uploads that use a single request and uploads to the SSH store on
+    /// this instance stage their `*.partial` files.
     pub fn nar_upload_partial_dir(&self) -> std::path::PathBuf {
         self.base_dir.join("nar-upload-partial")
-    }
-
-    /// Where chunked source uploads stage their `*.partial` files.
-    pub fn source_upload_partial_dir(&self) -> std::path::PathBuf {
-        self.base_dir.join("source-upload-partial")
     }
 }

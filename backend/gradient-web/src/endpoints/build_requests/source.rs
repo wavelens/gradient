@@ -10,6 +10,7 @@ use crate::access::{Caller, ProjectAccess, load_project};
 use crate::api_spec::Binary;
 use crate::authorization::{MaybeApiKey, Principal};
 use crate::endpoints::ChunkReceived;
+use crate::endpoints::upload_chunk::{delete_upload_after_finalize, write_chunk_at_offset};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::ok_json;
@@ -21,12 +22,14 @@ use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 pub use gradient_api_types::SourceFinalize;
 use gradient_core::ServerState;
-use gradient_storage::PartialStore;
+use gradient_db::chunked_upload_queries::{
+    ChunkedUploadKey, UploadKind, find_chunked_upload, sum_received_bytes,
+};
 use gradient_storage::source_nar::source_nar_from_bytes;
-use gradient_types::RuntimeConfig;
 use gradient_types::{BaseResponse, MUser};
 use serde::Deserialize;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt as _;
 
 #[derive(utoipa::ToSchema)]
 pub struct SourceUploadForm {
@@ -134,10 +137,12 @@ pub struct SourceChunkQuery {
     project: String,
 }
 
-fn source_partial_store(config: &RuntimeConfig) -> WebResult<PartialStore> {
-    Ok(PartialStore::new(
-        config.server.source_upload_partial_dir(),
-    )?)
+fn source_upload_key<'a>(user: &MUser, upload: &'a str) -> ChunkedUploadKey<'a> {
+    ChunkedUploadKey {
+        kind: UploadKind::Source,
+        owner: user.id.into_inner(),
+        name: upload,
+    }
 }
 
 fn require_safe_upload_id(upload: &str) -> WebResult<()> {
@@ -186,21 +191,17 @@ pub async fn source_chunk(
     )
     .await?;
 
-    let store = source_partial_store(&state.config)?;
-    let key = format!("{}/{upload}", user.id);
-    let staged = store.received_len(&key, &upload).await?;
-    let staged_by_user = store
-        .sum_staged_upload_bytes_with_key_prefix(&format!("{}/", user.id))
-        .await?;
+    let key = source_upload_key(&user, &upload);
+    let staged = find_chunked_upload(&state.web_db, key)
+        .await?
+        .map_or(0, |staged| staged.received_bytes);
+    let staged_by_user =
+        sum_received_bytes(&state.web_db, UploadKind::Source, user.id.into_inner()).await?;
     if staged_by_user.saturating_sub(staged).saturating_add(end) > max {
         return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
     }
-    let received = if offset == 0 || offset == staged {
-        store.append(&key, &upload, offset, &body).await?;
-        end
-    } else {
-        staged
-    };
+    let received =
+        write_chunk_at_offset(&state.web_db, &state.nar_storage, key, offset, body).await?;
 
     Ok(ok_json(ChunkReceived { received }))
 }
@@ -211,7 +212,7 @@ pub async fn source_chunk(
     operation_id = "postBuildRequestSourceFinalize",
     tag = "build-requests",
     summary = "Finalise a chunked source upload and queue an evaluation",
-    description = "Reassembles the staged source NAR for `upload`, computes its\n`/nix/store/<hash>-source` path, signs it, lazily creates the per-project\n`build-request` task, queues an evaluation, and drops the partial.",
+    description = "Rebuild the staged source NAR for `upload`.\nCompute and sign the `/nix/store/<hash>-source` path of that NAR.\nCreate a `build-request` task for each project on demand.\nEnqueue the evaluation.\nDrop the staged upload.",
     params(("upload" = String, Path), SourceQuery),
     request_body = SourceFinalize,
     responses((status = OK, description = "Evaluation queued", body = DispatchResponse), WebError)
@@ -239,20 +240,26 @@ pub async fn source_finalize(
     )
     .await?;
 
-    let store = source_partial_store(&state.config)?;
-    let key = format!("{}/{upload}", user.id);
-    let nar_bytes =
-        store
-            .read_all(&key)
-            .await
-            .map_err(|e| BuildRequestRefusal::NoStagedSourceUpload {
-                reason: e.to_string(),
-            })?;
-
-    if nar_bytes.is_empty() {
-        let _ = store.discard(&key).await;
+    let key = source_upload_key(&user, &upload);
+    let staged = find_chunked_upload(&state.web_db, key).await?.ok_or(
+        BuildRequestRefusal::NoStagedSourceUpload {
+            reason: "no chunks arrived for this upload".into(),
+        },
+    )?;
+    if staged.received_bytes == 0 {
+        delete_upload_after_finalize(&state.web_db, &state.nar_storage, key, staged.upload_try_id)
+            .await;
         return Err(BuildRequestRefusal::EmptySourceUpload.into());
     }
+    let mut nar_bytes = Vec::new();
+    state
+        .nar_storage
+        .stream_chunks(staged.upload_try_id, staged.chunk_ids)
+        .read_to_end(&mut nar_bytes)
+        .await
+        .map_err(|e| BuildRequestRefusal::NoStagedSourceUpload {
+            reason: e.to_string(),
+        })?;
 
     let nar = source_nar_from_bytes(nar_bytes)
         .await
@@ -281,7 +288,8 @@ pub async fn source_finalize(
     )
     .await?;
 
-    let _ = store.discard(&key).await;
+    delete_upload_after_finalize(&state.web_db, &state.nar_storage, key, staged.upload_try_id)
+        .await;
 
     Ok(ok_json(response))
 }

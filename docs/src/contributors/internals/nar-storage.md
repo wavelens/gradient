@@ -88,10 +88,11 @@ Every storage backend checked against the database, a unit at a time (`gradient-
 | `blobs` | `build-request-blobs/...` objects and `build_request_blob` rows without a partner |
 | `logs/<xx>` | Logs of a shard, named by `BuildAttemptId`, without a `build_attempt` row. An attempt without a log is legitimate |
 | `nars/<xx>` | Two-character NAR shards out of 1024. Objects older than `gc.narUploadGraceHours` with no row to keep them. All `cached_path` rows of a shard with a missing object (index range on `hash`). Maintenance: eviction of outdated live paths. |
-| `partials` | Unfinished uploads under `nar-partial`, `nar-upload-partial` and `source-upload-partial` older than `nar.partialTtlSecs` and directories left empty by the older nested layout. These roots: no other sweep. A walk on a session or request path: a stall of that path behind the filesystem |
+| `partials` | Expired temporary NAR uploads. Chunked HTTP uploads with no writes during `nar.partialTtlSecs` (`chunked_uploads` rows and their `upload-chunks/...` objects). `upload-chunks/...` objects older than `nar.partialTtlSecs` with no rows. |
 
 - **Rounds:** an `admin_task` row, `kind = deep_gc`, `pending` -> `running` -> `completed`. A single active round per the partial unique index `admin_task_one_active_per_kind`.
 - **Background:** A round `gc.deepIntervalSecs` after the last round, a value of `0` to disable background rounds, a unit per `gc.deepPaceMs` in a background round.
+- **Local files:** Each instance can sweep its `nar-partial` and `nar-upload-partial` directories in the `staging-file-sweep` pass every `gc.intervalSecs`. Each instance can remove files older than `nar.partialTtlSecs`. A deep GC round can run on a single instance and cannot reach the disks of other instances.
 - **Requested:** A `POST /api/v1/admin/maintenance/deep-gc` call (superuser, `202`) for a round. A `POST` during an active round: back to the first unit. A requested round: units back to back.
 - **Checkpoint:** The `admin_task.checkpoint` column for the last finished unit, the running report in `progress`.
     - Both for the `GET /api/v1/admin/tasks[/{task_id}]` endpoint.

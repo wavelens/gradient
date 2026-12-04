@@ -36,6 +36,7 @@ mod m20270203_000000_create_instance_event_batch;
 mod m20270204_000000_create_evaluation_hold;
 mod m20270205_000000_add_stop_request_reauthorization_request_create_worker_drain;
 mod m20270206_000000_add_live_state_to_worker_connection;
+mod m20270207_000000_create_chunked_uploads;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -143,6 +144,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270204_000000_create_evaluation_hold::Migration),
             Box::new(m20270205_000000_add_stop_request_reauthorization_request_create_worker_drain::Migration),
             Box::new(m20270206_000000_add_live_state_to_worker_connection::Migration),
+            Box::new(m20270207_000000_create_chunked_uploads::Migration),
         ]
     }
 }

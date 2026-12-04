@@ -2737,9 +2737,11 @@ paths:
       - build-requests
       summary: Finalise a chunked source upload and queue an evaluation
       description: |-
-        Reassembles the staged source NAR for `upload`, computes its
-        `/nix/store/<hash>-source` path, signs it, lazily creates the per-project
-        `build-request` task, queues an evaluation, and drops the partial.
+        Rebuild the staged source NAR for `upload`.
+        Compute and sign the `/nix/store/<hash>-source` path of that NAR.
+        Create a `build-request` task for each project on demand.
+        Enqueue the evaluation.
+        Drop the staged upload.
       operationId: postBuildRequestSourceFinalize
       parameters:
       - name: upload
@@ -4626,14 +4628,14 @@ paths:
       - caches
       summary: Append a chunk of a NAR being uploaded
       description: |-
-        Appends one slice of a NAR to a server-side `.partial` staging file,
-        one per `(cache, hash)`. Used to upload NARs larger than the reverse
-        proxy's per-request body limit by splitting them across several requests.
-        Requires `writeStore`. `offset == 0` starts fresh (truncating any stale
-        partial); otherwise the chunk is appended only when `offset` equals the
-        bytes already staged. The response's `received` is authoritative: the
-        client sets its next offset to it (resending if it did not advance) and
-        calls `POST .../finalize` once `received` equals the NAR size.
+        Store one NAR slice per `(cache, hash)` in the staged upload.
+        All server instances share the staged upload, so consecutive chunks can reach different instances.
+        Use this endpoint to upload a large NAR in multiple requests when the NAR is larger than the per-request body size limit of the reverse proxy.
+        A request to this endpoint must include `writeStore`.
+        A `offset == 0` can start a new upload (and discard previously staged bytes).
+        Add a chunk only if the value of `offset` is equal to the bytes that are already staged.
+        The `received` of the response is the authoritative value.
+        The client can set the next offset to that value, resend the chunk when there is no progress and call `POST .../finalize` when `received` is equal to the NAR size.
 
         The chunk with `offset == 0` can start an upload. The API can return 409 when free storage on the cache or instance is under 10 MiB. Only the first chunk is subject to the check, so later chunks of an upload in progress can complete. Calls to `POST .../finalize` compare the declared `file_size` with free storage again.
       operationId: uploadCacheNarChunk
@@ -4686,9 +4688,11 @@ paths:
       - caches
       summary: Finalize a chunked NAR upload
       description: |-
-        Validates the fully staged NAR against its narinfo (the staged byte
-        length must equal `file_size`), imports it exactly like the single-shot
-        upload, and drops the `.partial`. Requires `writeStore`.
+        Validate a fully staged NAR against the matching narinfo.
+        Require a staged byte length of `file_size`.
+        Import the NAR exactly like a single upload.
+        Discard the staged upload.
+        Require `writeStore`.
 
         Finalize requests fail with 409 when the declared `file_size` plus 10 MiB go over free storage of the cache or the instance.
       operationId: finalizeCacheNarUpload
