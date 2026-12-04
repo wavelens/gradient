@@ -876,7 +876,6 @@ where
             );
 
             tx.commit().await.context("commit")?;
-            ctx.wake.delivery.notify_one();
             startable_set.publish();
             probe_requests.publish();
             dependency_output_signing_requests.publish(&ctx.wake.run_signature_sweep_now);

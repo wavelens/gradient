@@ -13,7 +13,7 @@ use gradient_ci::CiContext;
 use gradient_db::deliveries::pending::{Outcome, PendingDelivery};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_scheduler::Scheduler;
-use gradient_types::ids::PendingDeliveryId;
+use gradient_types::ids::{PendingDeliveryId, ServerInstanceId};
 use ractor::factory::{FactoryMessage, Job, JobOptions, Worker, WorkerId};
 use ractor::{ActorProcessingErr, ActorRef};
 
@@ -50,17 +50,24 @@ pub type DeliverJob = (ConsumedDeliveryWork, ActorRef<EffectsMsg>);
 
 pub struct DbStore {
     db: WorkerDb,
+    server_instance: ServerInstanceId,
 }
 
 impl DbStore {
-    pub fn new(db: WorkerDb) -> Arc<Self> {
-        Arc::new(Self { db })
+    pub fn new(db: WorkerDb, server_instance: ServerInstanceId) -> Arc<Self> {
+        Arc::new(Self {
+            db,
+            server_instance,
+        })
     }
 }
 
 impl PendingDeliveryStore for DbStore {
     async fn claim_due(&self, limit: usize) -> anyhow::Result<Vec<PendingDelivery>> {
-        Ok(gradient_db::deliveries::pending::claim_due(&self.db, limit).await?)
+        Ok(
+            gradient_db::deliveries::pending::claim_due(&self.db, limit, self.server_instance)
+                .await?,
+        )
     }
 
     async fn mark(&self, settled: &[(PendingDelivery, Outcome)]) -> anyhow::Result<()> {

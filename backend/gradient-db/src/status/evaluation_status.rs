@@ -300,7 +300,6 @@ async fn report_evaluation_status(
         },
     )
     .await?;
-    ctx.wake.delivery.notify_one();
 
     record_phase_event(
         &ctx.worker_db,

@@ -389,6 +389,7 @@ pub(crate) async fn dead_instance_pass(scheduler: &Scheduler) -> anyhow::Result<
             cluster_attempts_closed = process.clusters.attempts_closed,
             clusters_requeued = process.clusters.clusters_requeued,
             clusters_aborted = process.clusters.clusters_aborted,
+            pending_deliveries_made_due = process.pending_deliveries_made_due,
             "ended a server instance whose process stopped"
         );
         crate::build::requeue_closed_keys(

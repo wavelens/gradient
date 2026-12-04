@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
+use crate::deliveries::pending::release_dead_instance_claims;
 use crate::scheduling::cluster::{ClusterRecovery, close_ended_server_attempts};
 use crate::server_instance::liveness_advisory_lock_is_held;
 use crate::worker_connection::close_open_connections;
@@ -24,6 +25,7 @@ pub struct EndedServerProcess {
     pub server_instance: Option<ServerInstanceId>,
     pub connections_closed: u64,
     pub clusters: ClusterRecovery,
+    pub pending_deliveries_made_due: u64,
 }
 
 crate::sql_fn! {
@@ -103,11 +105,11 @@ where
         return Ok(None);
     }
 
-    // All cleanup steps for ended server instances run here, in the same transaction as the
-    // `ended_at` write. Later steps add the outbox rows that the instance claimed, its evaluation
-    // holds and the rows of the cross-instance event feed.
-    let ended =
+    // Cleanup for an ended server instance runs here, in the `ended_at` write transaction. Later
+    // steps add evaluation holds and its row in the event feed.
+    let mut ended =
         close_instance_connections_and_attempts(&txn, server_instance, reclaim_grace).await?;
+    ended.pending_deliveries_made_due = release_dead_instance_claims(&txn, server_instance).await?;
     txn.commit().await?;
 
     Ok(Some(ended))
@@ -131,6 +133,7 @@ pub async fn close_instance_connections_and_attempts<C: ConnectionTrait>(
         server_instance: Some(server_instance),
         connections_closed,
         clusters,
+        pending_deliveries_made_due: 0,
     })
 }
 
@@ -156,6 +159,7 @@ where
         server_instance: None,
         connections_closed,
         clusters,
+        pending_deliveries_made_due: 0,
     };
     Ok((ended != EndedServerProcess::default()).then_some(ended))
 }
@@ -202,6 +206,96 @@ mod tests {
         .await
         .expect("the connection is written")
         .id
+    }
+
+    #[tokio::test]
+    async fn an_ended_instance_releases_its_claimed_outbox_rows_at_once() {
+        use crate::deliveries::pending::{Outcome, PendingDeliveryKind, claim_due, enqueue, mark};
+        use gradient_entity::pending_delivery::Entity as EPendingDelivery;
+
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let dead = crate::rows::insert::<EServerInstance, _>(
+            &conn,
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_001,
+                started_at: gradient_types::now(),
+                ended_at: None,
+                host_name: "host".into(),
+                version: "test".into(),
+                storage_identity: "local:dead".into(),
+                secrets_fingerprint: "fingerprint".into(),
+            },
+        )
+        .await
+        .expect("the dead instance is written")
+        .id;
+        let other = ServerInstanceId::now_v7();
+        for key in ["delivered", "leased"] {
+            enqueue(
+                &conn,
+                PendingDeliveryKind::Event,
+                key.into(),
+                serde_json::json!({}),
+            )
+            .await
+            .expect("the row is written");
+        }
+        let claimed = claim_due(&conn, 8, dead)
+            .await
+            .expect("the rows are claimed");
+        let delivered = claimed
+            .iter()
+            .find(|row| row.key == "delivered")
+            .expect("the delivered row")
+            .clone();
+        mark(&conn, &[(delivered, Outcome::Delivered)])
+            .await
+            .expect("the outcome is written");
+        enqueue(
+            &conn,
+            PendingDeliveryKind::Event,
+            "other".into(),
+            serde_json::json!({}),
+        )
+        .await
+        .expect("the row is written");
+        claim_due(&conn, 8, other)
+            .await
+            .expect("the row is claimed");
+
+        let ended = end_dead_instances(&conn, GRACE)
+            .await
+            .expect("the pass runs");
+        let due_again = claim_due(&conn, 8, ServerInstanceId::now_v7())
+            .await
+            .expect("the claim runs");
+        let rows = db.rows::<EPendingDelivery>().await;
+        db.finish().await;
+
+        assert_eq!(
+            ended
+                .iter()
+                .map(|e| (e.server_instance, e.pending_deliveries_made_due))
+                .collect::<Vec<_>>(),
+            [(Some(dead), 1)]
+        );
+        assert_eq!(
+            due_again
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            ["leased"]
+        );
+        let claimed_by = |key: &str| {
+            rows.iter()
+                .find(|row| row.key == key)
+                .expect("the row")
+                .claimed_by
+        };
+        assert_eq!(claimed_by("delivered"), None);
+        assert_eq!(claimed_by("other"), Some(other));
     }
 
     #[tokio::test]

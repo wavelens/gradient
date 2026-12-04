@@ -99,7 +99,6 @@ pub(crate) async fn fire_once(db: &DbContext) -> anyhow::Result<()> {
     }
 
     enqueue_trigger_fires(&db.worker_db, &due).await?;
-    db.wake.delivery.notify_one();
     Ok(())
 }
 

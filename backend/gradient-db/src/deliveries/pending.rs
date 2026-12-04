@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 pub use gradient_entity::pending_delivery::PendingDeliveryKind;
-use gradient_types::ids::PendingDeliveryId;
+use gradient_types::ids::{PendingDeliveryId, ServerInstanceId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 
 pub const MAX_ATTEMPTS: i32 = 6;
@@ -36,7 +36,7 @@ crate::sql! {
          ON CONFLICT (kind, key) WHERE delivered_at IS NULL AND failed_at IS NULL DO NOTHING",
         params = [NewUuids(64), Int(3), Texts("pending-delivery-gate-probe", 64), Texts("{}", 64)];
 
-    PENDING_DELIVERY_CLAIM_DUE = "UPDATE pending_delivery o SET next_attempt_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => $2::int) \
+    PENDING_DELIVERY_CLAIM_DUE = "UPDATE pending_delivery o SET next_attempt_at = (now() AT TIME ZONE 'UTC') + make_interval(secs => $2::int), claimed_by = $3 \
          WHERE o.id IN ( \
              SELECT id FROM pending_delivery \
              WHERE delivered_at IS NULL AND failed_at IS NULL \
@@ -44,7 +44,7 @@ crate::sql! {
                AND kind IN (2, 3, 4, 5, 6, 7, 8, 9, 10) \
              ORDER BY next_attempt_at, id LIMIT $1 FOR UPDATE SKIP LOCKED) \
          RETURNING o.id, o.kind, o.key, o.payload, o.attempts, o.revision",
-        params = [Int(8), Int(CLAIM_LEASE_SECS)];
+        params = [Int(8), Int(CLAIM_LEASE_SECS), NewUuid];
 
     PENDING_DELIVERY_UPSERT_MANY_UNSETTLED = "INSERT INTO pending_delivery (id, kind, key, payload, created_at, next_attempt_at) \
          SELECT r.id, $2::smallint, r.key, r.payload::jsonb, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC') \
@@ -55,6 +55,7 @@ crate::sql! {
 
     /// Attempt count, dead-letter check and next attempt happen in one statement. Any separate write after the read of `attempts` can drop concurrent retries on the same row.
     RECORD_CLAIMED_PENDING_DELIVERY_OUTCOMES = "UPDATE pending_delivery p SET \
+             claimed_by = NULL, \
              attempts = CASE WHEN r.outcome = 'delivered' THEN p.attempts ELSE p.attempts + 1 END, \
              last_error = CASE WHEN r.outcome = 'delivered' THEN p.last_error ELSE r.error END, \
              delivered_at = CASE WHEN r.outcome = 'delivered' AND p.revision = r.revision THEN (now() AT TIME ZONE 'UTC') END, \
@@ -69,7 +70,12 @@ crate::sql! {
          WHERE p.id = r.id AND p.delivered_at IS NULL AND p.failed_at IS NULL",
         params = [NewUuids(64), Ints(0, 64), Texts("retry", 64), Texts("probe", 64), Ints(30, 64), Int(MAX_ATTEMPTS as i64)];
 
-    PENDING_DELIVERY_PENDING_COUNTS = "SELECT count(*) FILTER (WHERE delivered_at IS NULL AND failed_at IS NULL) AS pending, \
+    RELEASE_DEAD_INSTANCE_PENDING_DELIVERY_CLAIMS = "UPDATE pending_delivery \
+         SET next_attempt_at = (now() AT TIME ZONE 'UTC'), claimed_by = NULL \
+         WHERE claimed_by = $1 AND delivered_at IS NULL AND failed_at IS NULL",
+        params = [NewUuid];
+
+    PENDING_DELIVERY_PENDING_COUNTS ="SELECT count(*) FILTER (WHERE delivered_at IS NULL AND failed_at IS NULL) AS pending, \
          count(*) FILTER (WHERE failed_at IS NOT NULL) AS failed FROM pending_delivery",
         params = [],
         tier = Sweep;
@@ -219,6 +225,7 @@ fn build_pending_delivery_insert_bind_values(
 pub async fn claim_due<C: ConnectionTrait>(
     db: &C,
     limit: usize,
+    server_instance: ServerInstanceId,
 ) -> Result<Vec<PendingDelivery>, DbErr> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -228,6 +235,7 @@ pub async fn claim_due<C: ConnectionTrait>(
         .query_all_raw(PENDING_DELIVERY_CLAIM_DUE.bind([
             Value::BigInt(Some(limit as i64)),
             Value::BigInt(Some(CLAIM_LEASE_SECS)),
+            Value::Uuid(Some(server_instance.into_inner())),
         ]))
         .await?;
 
@@ -289,6 +297,19 @@ pub async fn mark<C: ConnectionTrait>(
     Ok(())
 }
 
+pub async fn release_dead_instance_claims<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(
+            RELEASE_DEAD_INSTANCE_PENDING_DELIVERY_CLAIMS
+                .bind([Value::Uuid(Some(server_instance.into_inner()))]),
+        )
+        .await?
+        .rows_affected())
+}
+
 fn truncate_delivery_error_message(error: &str) -> String {
     error.chars().take(4000).collect()
 }
@@ -342,8 +363,12 @@ mod tests {
         )
         .await;
 
-        let claimed = claim_due(&conn, 64).await.unwrap();
-        let claimed_again = claim_due(&conn, 64).await.unwrap();
+        let claimed = claim_due(&conn, 64, ServerInstanceId::now_v7())
+            .await
+            .unwrap();
+        let claimed_again = claim_due(&conn, 64, ServerInstanceId::now_v7())
+            .await
+            .unwrap();
 
         let mut kinds: Vec<i16> = claimed.iter().map(|row| i16::from(row.kind)).collect();
         kinds.sort_unstable();
@@ -363,7 +388,12 @@ mod tests {
     async fn claim_due_asks_for_nothing_when_there_is_no_room() {
         let db = empty_db();
 
-        assert!(claim_due(&db, 0).await.unwrap().is_empty());
+        assert!(
+            claim_due(&db, 0, ServerInstanceId::now_v7())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(db.into_transaction_log().is_empty());
     }
 
@@ -535,7 +565,7 @@ mod tests {
     }
 
     async fn claim_due_rows_or_panic(db: &DatabaseConnection) -> Vec<PendingDelivery> {
-        claim_due(db, 8)
+        claim_due(db, 8, ServerInstanceId::now_v7())
             .await
             .expect("claim_due leased a due delivery")
     }
