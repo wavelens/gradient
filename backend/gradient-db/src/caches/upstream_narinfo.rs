@@ -29,7 +29,7 @@ crate::sql! {
         FROM unnest($1::uuid[], $2::text[], $3::text[]) AS a(upstream, store_hash, narinfo) \
         ON CONFLICT (upstream, store_hash) DO UPDATE SET \
             narinfo = EXCLUDED.narinfo, checked_at = EXCLUDED.checked_at",
-        params = [NewUuids(8), Texts("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 8), Texts("StorePath: x", 8), Now];
+        params = [RepeatedUpstreamIds(8), CachedPathHashes(8), Texts("StorePath: x", 8), Now];
 
     FORGET_UPSTREAM_NARINFO_ANSWERS = "DELETE FROM upstream_narinfo WHERE upstream = $1",
         params = [NewUuid];

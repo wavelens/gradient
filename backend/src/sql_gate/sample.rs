@@ -72,6 +72,9 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         Param::TaskIds(_) => {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM task ORDER BY id LIMIT $1) s"
         }
+        Param::RepeatedUpstreamIds(_) => {
+            "SELECT array_agg(id) AS v FROM (SELECT id FROM cache_upstream ORDER BY id LIMIT $1) s"
+        }
         Param::TaskActionId => "SELECT id AS v FROM task_action ORDER BY id LIMIT 1",
         Param::GitHostConnectionId => "SELECT id AS v FROM git_host_connection ORDER BY id LIMIT 1",
         Param::CommitPrefixLow => {
@@ -125,7 +128,9 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::CacheIds(n)
         | Param::ProjectIds(n)
         | Param::TaskIds(n) => Shape::Uuids(*n),
-        Param::RepeatedProjectIds(n) | Param::RepeatedCacheIds(n) => Shape::RepeatedUuids(*n),
+        Param::RepeatedProjectIds(n)
+        | Param::RepeatedCacheIds(n)
+        | Param::RepeatedUpstreamIds(n) => Shape::RepeatedUuids(*n),
         Param::DerivationHash
         | Param::CachedPathHash
         | Param::CommitPrefixLow
