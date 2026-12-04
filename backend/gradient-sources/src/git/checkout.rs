@@ -129,6 +129,44 @@ fn check_out_into(dir: &Path, url: &str, commit: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn commit_working_tree(dir: &Path, message: &str) -> Result<String> {
+    let repo = match Repository::open(dir) {
+        Ok(repo) => repo,
+        Err(_) => Repository::init(dir).context("init the repository")?,
+    };
+    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    let mut index = repo.index().context("open the index")?;
+    index.clear().context("clear the index")?;
+    index
+        .add_all(["*"], git2::IndexAddOption::FORCE, None)
+        .context("stage the working tree")?;
+    index.write().context("write the index")?;
+    let tree = repo
+        .find_tree(index.write_tree().context("write the tree")?)
+        .context("read the written tree")?;
+    if let Some(parent) = &parent
+        && parent.tree_id() == tree.id()
+    {
+        return Ok(parent.id().to_string());
+    }
+    let time = git2::Time::new(parent.as_ref().map_or(0, |p| p.time().seconds()), 0);
+    let author = git2::Signature::new("gradient", "gradient@localhost", &time)
+        .context("create the commit author")?;
+    let commit = repo
+        .commit(
+            None,
+            &author,
+            &author,
+            message,
+            &tree,
+            &parent.iter().collect::<Vec<_>>(),
+        )
+        .context("commit the working tree")?;
+    repo.set_head_detached(commit)
+        .context("point HEAD at the commit")?;
+    Ok(commit.to_string())
+}
+
 fn log_debug_fetch_by_commit_hash_refused_fetch_branches_instead_without_username_and_password(
     error: &git2::Error,
     url: &str,

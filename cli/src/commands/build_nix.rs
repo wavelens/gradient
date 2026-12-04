@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::commands::build::{BuildParams, TrackedFile, result_link_name};
+use crate::commands::build::{BuildParams, TrackedFile, input_overrides_to_body, result_link_name};
 use crate::config::saved_login_for_invocation;
 use crate::error::{CliError, FileAction};
 use crate::input::server_base;
 use crate::output::{ExitKind, Output};
 use connector::ConnectorError;
-use connector::api::{ArtefactTree, DispatchResponse, OutputArtefacts};
+use connector::api::{
+    ArtefactTree, BaseCommitRequest, DispatchResponse, OutputArtefacts, SourceFinalize,
+};
 use futures::StreamExt as _;
 use harmonia_file_nar::NarByteStream;
 
@@ -23,6 +25,7 @@ pub async fn start_via_nar(
     project: &str,
     entries: &[TrackedFile],
     params: &BuildParams,
+    source: Option<BaseCommitRequest>,
     quiet: bool,
     out: Output,
 ) -> DispatchResponse {
@@ -80,17 +83,14 @@ pub async fn start_via_nar(
         }
     }
 
-    match requests
-        .finalize_source(
-            &upload,
-            project,
-            params.target.as_deref(),
-            params.system.as_deref(),
-            &params.overrides,
-            params.run.clone(),
-        )
-        .await
-    {
+    let body = SourceFinalize {
+        target: params.target.clone(),
+        system: params.system.clone(),
+        input_overrides: input_overrides_to_body(&params.overrides),
+        run: params.run.clone(),
+        source,
+    };
+    match requests.finalize_source(&upload, project, body).await {
         Ok(d) => d,
         Err(e) => out.err(
             ExitKind::from(&e),

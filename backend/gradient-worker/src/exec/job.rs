@@ -946,7 +946,8 @@ impl ExecRun<'_> {
             .with_context(|| format!("create {}", staging.display()))
             .map_err(BuildError::transient)?;
         let source = WorkSource::of(&self.job.context)?;
-        checkout_work(&staging, source, &self.nix, credentials, self.updater).await?;
+        self.job.context.commit =
+            checkout_work(&staging, source, &self.nix, credentials, self.updater).await?;
         Ok(staging)
     }
 

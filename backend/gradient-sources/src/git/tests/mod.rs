@@ -518,6 +518,52 @@ fn a_commit_lands_in_the_given_directory() {
     assert_eq!(checkout.head().unwrap().peel_to_commit().unwrap().id(), sha);
 }
 
+#[test]
+fn a_working_tree_without_repository_becomes_a_root_commit() {
+    let work = tempfile::TempDir::new().unwrap();
+    std::fs::write(work.path().join("flake.nix"), "{ }").unwrap();
+    std::fs::write(work.path().join(".gitignore"), "flake.nix\n").unwrap();
+
+    let commit = super::commit_working_tree(work.path(), "upload").unwrap();
+
+    let repo = git2::Repository::open(work.path()).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.id().to_string(), commit);
+    assert_eq!(head.parent_count(), 0);
+    assert!(head.tree().unwrap().get_name("flake.nix").is_some());
+}
+
+#[test]
+fn a_changed_working_tree_is_committed_on_top_of_its_head() {
+    let work = tempfile::TempDir::new().unwrap();
+    std::fs::write(work.path().join("kept"), "a").unwrap();
+    std::fs::write(work.path().join("deleted"), "a").unwrap();
+    let base = super::commit_working_tree(work.path(), "base").unwrap();
+    std::fs::remove_file(work.path().join("deleted")).unwrap();
+    std::fs::write(work.path().join("kept"), "b").unwrap();
+
+    let commit = super::commit_working_tree(work.path(), "upload").unwrap();
+
+    let repo = git2::Repository::open(work.path()).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap();
+    assert_eq!(head.id().to_string(), commit);
+    assert_eq!(head.parent_id(0).unwrap().to_string(), base);
+    assert!(head.tree().unwrap().get_name("deleted").is_none());
+    assert!(repo.statuses(None).unwrap().is_empty());
+}
+
+#[test]
+fn an_unchanged_working_tree_starts_from_its_head() {
+    let work = tempfile::TempDir::new().unwrap();
+    std::fs::write(work.path().join("flake.nix"), "{ }").unwrap();
+    let base = super::commit_working_tree(work.path(), "base").unwrap();
+
+    assert_eq!(
+        super::commit_working_tree(work.path(), "upload").unwrap(),
+        base
+    );
+}
+
 struct GitDaemon(std::process::Child);
 
 impl Drop for GitDaemon {

@@ -149,6 +149,7 @@ pub(crate) fn exec_job(spec: ExecSpec) -> PendingExecJob {
         entry_point: "apps.x86_64-linux.train".into(),
         repository: "git+ssh://git@example.com/repo".into(),
         commit: "abc123".into(),
+        source_repository_commit: None,
         architecture: "x86_64-linux".into(),
         retries_left: spec.retries,
         keep_vm_running: false,

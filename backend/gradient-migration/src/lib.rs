@@ -20,6 +20,7 @@ mod m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurre
 mod m20270119_000000_add_exec_job_waits_for_entry_points;
 mod m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion;
 mod m20270121_000000_move_open_pr_git_host_connection_to_task;
+mod m20270122_000000_add_evaluation_base_repository_and_commit_hash;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -94,6 +95,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270119_000000_add_exec_job_waits_for_entry_points::Migration),
             Box::new(m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::Migration),
             Box::new(m20270121_000000_move_open_pr_git_host_connection_to_task::Migration),
+            Box::new(m20270122_000000_add_evaluation_base_repository_and_commit_hash::Migration),
         ]
     }
 }

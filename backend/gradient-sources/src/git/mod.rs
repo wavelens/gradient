@@ -29,7 +29,7 @@ use tracing::instrument;
 pub use changed_paths::ComparisonBaseCommit;
 pub use checkout::{
     FetchedCommitInTemporaryBareRepository, checkout_commit, checkout_commit_into,
-    fetch_commit_into_new_bare_temporary_repository,
+    commit_working_tree, fetch_commit_into_new_bare_temporary_repository,
 };
 pub use commit_info::HeadCommit;
 pub use context::{

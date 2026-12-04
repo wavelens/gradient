@@ -1932,6 +1932,7 @@ pub(in crate::handler) mod fixture {
             entry_point: "apps.x86_64-linux.train".into(),
             repository: "https://example.com/repo".into(),
             commit: "abc123".into(),
+            source_repository_commit: None,
             architecture: "x86_64-linux".into(),
             spec: Default::default(),
             image_path: None,

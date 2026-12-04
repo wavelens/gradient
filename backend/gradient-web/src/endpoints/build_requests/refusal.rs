@@ -28,6 +28,8 @@ pub(crate) enum BuildRequestRefusal {
     RefAndRevTogether,
     #[error("`rev` must be a 40-character hex hash")]
     InvalidRev,
+    #[error("Set `source.commit` to a 40-character hexadecimal hash")]
+    InvalidCommitHash,
     #[error("Invalid repository URL: {reason}")]
     InvalidRepositoryUrl { reason: String },
     #[error("Invalid multipart payload: {reason}")]
@@ -78,6 +80,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::NegativeFileSize { .. }
             | Self::RefAndRevTogether
             | Self::InvalidRev
+            | Self::InvalidCommitHash
             | Self::InvalidRepositoryUrl { .. }
             | Self::InvalidMultipartPayload { .. }
             | Self::MissingFieldName

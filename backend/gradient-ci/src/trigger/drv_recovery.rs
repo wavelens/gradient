@@ -43,6 +43,8 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
         task: Some(task.id),
         repository: stuck.repository.clone(),
         commit: stuck.commit,
+        base_repository: stuck.base_repository.clone(),
+        base_commit_hash: stuck.base_commit_hash.clone(),
         wildcard: stuck.wildcard.clone(),
         branch: stuck.branch.clone(),
         concurrent: stuck.concurrent,

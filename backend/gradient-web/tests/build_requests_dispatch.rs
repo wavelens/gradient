@@ -16,6 +16,7 @@ use gradient_test_support::web::{make_test_server, signed_in};
 use gradient_types::consts::BASE_ROLE_WRITE_ID;
 use sea_orm::MockExecResult;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 fn dispatch_url(session: UploadSessionId) -> String {
     format!("/api/v1/build-requests/{}/dispatch", session)
@@ -281,7 +282,8 @@ async fn dispatched_parent(
     db: sea_orm::MockDatabase,
     auth: &str,
     parent_exec_job_allows_project_credentials_and_privileged_actions: Option<bool>,
-) -> (sea_orm::Value, sea_orm::Value) {
+    body: Value,
+) -> HashMap<String, sea_orm::Value> {
     let upload = UploadSessionId::now_v7();
     let task_id = TaskId::now_v7();
     let commit_model = build_request_commit();
@@ -330,7 +332,7 @@ async fn dispatched_parent(
     let res = make_test_server(db.clone())
         .post(&dispatch_url(upload))
         .add_header("authorization", auth)
-        .json(&json!({}))
+        .json(&body)
         .await;
     res.assert_status_ok();
 
@@ -339,39 +341,101 @@ async fn dispatched_parent(
         .iter()
         .find(|s| s.sql.starts_with(r#"INSERT INTO "evaluation""#))
         .expect("the evaluation is inserted");
-    let columns: Vec<&str> = insert.sql[insert.sql.find('(').expect("column list") + 1
+    let columns = insert.sql[insert.sql.find('(').expect("column list") + 1
         ..insert.sql.find(')').expect("column list end")]
         .split(", ")
-        .collect();
-    let inserted = |column: &str| {
-        let at = columns
-            .iter()
-            .position(|c| *c == column)
-            .expect("the insert names the column");
-        insert.values.as_ref().expect("bound values").0[at].clone()
-    };
-    (
-        inserted(r#""parent_exec_job""#),
-        inserted(r#""allows_project_credentials_and_privileged_actions""#),
-    )
+        .map(|column| column.trim_matches('"').to_owned());
+    columns
+        .zip(
+            insert
+                .values
+                .as_ref()
+                .expect("bound values")
+                .0
+                .iter()
+                .cloned(),
+        )
+        .collect()
 }
 
 #[tokio::test]
 async fn a_build_request_from_a_job_names_its_parent_job() {
-    let (from_job, job_credentials) =
-        dispatched_parent(job_token_auth(), JOB_TOKEN, Some(true)).await;
-    assert_eq!(from_job, sea_orm::Value::Uuid(Some(job_id().into_inner())));
-    assert_eq!(job_credentials, sea_orm::Value::Bool(Some(true)));
+    let from_job = dispatched_parent(job_token_auth(), JOB_TOKEN, Some(true), json!({})).await;
+    assert_eq!(
+        from_job["parent_exec_job"],
+        sea_orm::Value::Uuid(Some(job_id().into_inner()))
+    );
+    assert_eq!(
+        from_job["allows_project_credentials_and_privileged_actions"],
+        sea_orm::Value::Bool(Some(true))
+    );
 
     let (db, auth) = signed_in();
-    let (from_user, user_credentials) = dispatched_parent(db, &auth, None).await;
-    assert_eq!(from_user, sea_orm::Value::Uuid(None));
-    assert_eq!(user_credentials, sea_orm::Value::Bool(Some(true)));
+    let from_user = dispatched_parent(db, &auth, None, json!({})).await;
+    assert_eq!(from_user["parent_exec_job"], sea_orm::Value::Uuid(None));
+    assert_eq!(
+        from_user["allows_project_credentials_and_privileged_actions"],
+        sea_orm::Value::Bool(Some(true))
+    );
 }
 
 #[tokio::test]
 async fn exec_job_build_request_without_project_credentials_creates_evaluation_without_project_credentials()
  {
-    let (_, credentials) = dispatched_parent(job_token_auth(), JOB_TOKEN, Some(false)).await;
-    assert_eq!(credentials, sea_orm::Value::Bool(Some(false)));
+    let inserted = dispatched_parent(job_token_auth(), JOB_TOKEN, Some(false), json!({})).await;
+    assert_eq!(
+        inserted["allows_project_credentials_and_privileged_actions"],
+        sea_orm::Value::Bool(Some(false))
+    );
+}
+
+#[tokio::test]
+async fn a_build_request_stores_the_remote_commit_its_files_build_on() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let (db, auth) = signed_in();
+    let inserted = dispatched_parent(
+        db,
+        &auth,
+        None,
+        json!({ "source": { "repository": "https://example.com/o/r.git", "commit": commit } }),
+    )
+    .await;
+    assert_eq!(
+        inserted["base_repository"],
+        sea_orm::Value::String(Some("git+https://example.com/o/r.git".into()))
+    );
+    assert_eq!(
+        inserted["base_commit_hash"],
+        sea_orm::Value::Bytes(Some(hex::decode(commit).unwrap()))
+    );
+
+    let (db, auth) = signed_in();
+    let without_source = dispatched_parent(db, &auth, None, json!({})).await;
+    assert_eq!(
+        without_source["base_repository"],
+        sea_orm::Value::String(None)
+    );
+}
+
+#[tokio::test]
+async fn rejects_a_source_commit_that_is_no_full_hash() {
+    for source in [
+        json!({ "repository": "https://example.com/o/r.git", "commit": "abc123" }),
+        json!({ "repository": "/home/u/repo", "commit": "0123456789abcdef0123456789abcdef01234567" }),
+    ] {
+        let (db, auth) = signed_in();
+        let upload = UploadSessionId::now_v7();
+        let db = db
+            .append_query_results([vec![upload_session(upload, vec![], false, false)]])
+            .append_query_results([vec![project_member(BASE_ROLE_WRITE_ID)]])
+            .append_query_results([vec![write_role()]]);
+
+        let res = make_test_server(db.into_connection())
+            .post(&dispatch_url(upload))
+            .add_header("authorization", auth)
+            .json(&json!({ "source": source }))
+            .await;
+
+        res.assert_status(StatusCode::BAD_REQUEST);
+    }
 }

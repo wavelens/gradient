@@ -6,7 +6,7 @@
 
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::store_path::StorePath;
-use gradient_types::exec::Phase;
+use gradient_types::exec::{Phase, RepositoryCommit};
 use gradient_types::{ExecJobAttemptId, ExecJobId, MExecJob, ProjectId, TaskId, WaitingReason};
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, QueryResult, Value};
 use std::sync::LazyLock;
@@ -27,6 +27,7 @@ pub struct ExecDispatchRow {
     pub parent_job: Option<ExecJobId>,
     pub repository: String,
     pub commit: String,
+    pub source_repository_commit: Option<RepositoryCommit>,
     pub architecture: String,
     pub image_path: Option<String>,
     pub attempts_done: i32,
@@ -46,6 +47,7 @@ fn dispatch_rows_sql(filter: &str) -> String {
         "SELECT r.*, e.eval AS entry_point_name, ev.task AS task_id, t.project AS project_id, \
          t.wait_for_workers, pr.name AS project_name, t.name AS task_name, ev.parent_exec_job AS parent_job, ev.allows_project_credentials_and_privileged_actions, \
          ev.repository, encode(c.hash, 'hex') AS commit_hash, d.architecture, \
+         ev.base_repository, encode(ev.base_commit_hash, 'hex') AS base_commit_hash, \
          img.hash AS image_hash, img.package AS image_package, \
          (SELECT count(*) FROM exec_job_attempt a WHERE a.exec_job = r.id)::integer \
               AS attempts_done, \
@@ -143,6 +145,10 @@ fn dispatch_row(row: &QueryResult) -> Result<ExecDispatchRow, DbErr> {
         parent_job: row.try_get("", "parent_job")?,
         repository: row.try_get("", "repository")?,
         commit: row.try_get("", "commit_hash")?,
+        source_repository_commit: row
+            .try_get::<Option<String>>("", "base_repository")?
+            .zip(row.try_get::<Option<String>>("", "base_commit_hash")?)
+            .map(|(url, commit)| RepositoryCommit { url, commit }),
         architecture: row.try_get("", "architecture")?,
         image_path: image_hash.zip(image_package).map(|(hash, package)| {
             StorePath::from_hash_and_name_without_validation(hash, package).full()

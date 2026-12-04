@@ -17035,6 +17035,16 @@ components:
       enum:
       - flat
       - flat-square
+    BaseCommitRequest:
+      type: object
+      required:
+      - repository
+      - commit
+      properties:
+        repository:
+          type: string
+        commit:
+          type: string
     Binary:
       type: string
       format: binary
@@ -19118,6 +19128,10 @@ components:
         run:
           oneOf:
           - $ref: '#/components/schemas/RunOptions'
+          - type: 'null'
+        source:
+          oneOf:
+          - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
     DispatchResponse:
       type: object
@@ -24712,6 +24726,10 @@ components:
         run:
           oneOf:
           - $ref: '#/components/schemas/RunOptions'
+          - type: 'null'
+        source:
+          oneOf:
+          - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
     SourceUploadForm:
       type: object

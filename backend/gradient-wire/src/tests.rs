@@ -406,6 +406,27 @@ fn an_exec_output_upload_and_the_job_names_cross_the_wire() {
 }
 
 #[test]
+fn a_context_from_before_version_70_names_no_source_repository_commit() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::{JobContext, RepositoryCommit};
+
+    let context = JobContext {
+        repository: "/nix/store/aaaa-source".into(),
+        source_repository_commit: Some(RepositoryCommit {
+            url: "https://example.com/repo".into(),
+            commit: "a".repeat(40),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        from_bytes::<JobContext>(to_bytes(&context, 70).unwrap(), 70).unwrap(),
+        context
+    );
+    let older: JobContext = from_bytes(to_bytes(&context, 69).unwrap(), 69).unwrap();
+    assert_eq!(older.source_repository_commit, None);
+}
+
+#[test]
 fn a_flake_job_carries_its_flake_directory() {
     use crate::codec::{from_bytes, to_bytes};
     use crate::types::{FlakeJob, FlakeSource, FlakeStep};

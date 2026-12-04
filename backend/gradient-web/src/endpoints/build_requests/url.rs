@@ -5,8 +5,8 @@
  */
 
 use super::dispatch::{
-    BuildRequestSource, DispatchResponse, InputOverrideBody, parent_job, queue_build_request,
-    refuse_when_caches_full,
+    BuildRequestSource, COMMIT_HASH_BYTES, DispatchResponse, InputOverrideBody, parent_job,
+    queue_build_request, refuse_when_caches_full,
 };
 use super::refusal::BuildRequestRefusal;
 use crate::access::{Caller, ProjectAccess, load_project};
@@ -25,8 +25,6 @@ use gradient_types::{BaseResponse, MUser, RepositoryUrl};
 use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use std::sync::Arc;
-
-const COMMIT_HASH_BYTES: usize = 20;
 
 #[derive(Deserialize, Debug, utoipa::ToSchema)]
 pub struct UrlRequest {
@@ -138,6 +136,7 @@ pub async fn post_url(
             input_overrides,
             run_options: None,
             parent_exec_job: parent_job(principal),
+            base: None,
         },
     )
     .await?;

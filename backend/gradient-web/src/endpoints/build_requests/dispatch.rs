@@ -18,7 +18,9 @@ use anyhow::Context;
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;
-pub use gradient_api_types::{DispatchRequest, DispatchResponse, InputOverrideBody};
+pub use gradient_api_types::{
+    BaseCommitRequest, DispatchRequest, DispatchResponse, InputOverrideBody,
+};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::caches::capacity::project_caches_all_full;
@@ -33,16 +35,20 @@ use gradient_types::RuntimeConfig;
 use gradient_types::ids::{
     CommitId, EvaluationFlakeInputOverrideId, EvaluationId, UploadSessionId,
 };
-use gradient_types::input::{check_flake_input_override, check_manifest_path, decode_blake3_hex};
+use gradient_types::input::{
+    InputError, check_flake_input_override, check_manifest_path, decode_blake3_hex, hex_to_vec,
+};
 use gradient_types::{
     BaseResponse, ECache, EEvaluation, EExecJob, EUploadSession, MCommit, MEvaluation,
-    MEvaluationFlakeInputOverride, MUploadSession, MUser, OriginalStorePath, StorePath,
-    StorePathMapper, now,
+    MEvaluationFlakeInputOverride, MUploadSession, MUser, OriginalStorePath, RepositoryUrl,
+    StorePath, StorePathMapper, now,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::fs;
+
+pub(super) const COMMIT_HASH_BYTES: usize = 20;
 
 #[utoipa::path(
     post,
@@ -128,6 +134,7 @@ pub async fn post_dispatch(
             target: body.target,
             input_overrides,
             run: body.run,
+            source: body.source,
             session: Some(session),
             parent_job: parent_job(principal),
         },
@@ -141,8 +148,22 @@ pub(super) struct BuildRequestOptions {
     pub target: Option<String>,
     pub input_overrides: Vec<(String, String)>,
     pub run: Option<RunOptions>,
+    pub source: Option<BaseCommitRequest>,
     pub session: Option<MUploadSession>,
     pub parent_job: Option<gradient_types::ExecJobId>,
+}
+
+fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), BuildRequestRefusal> {
+    let repository: RepositoryUrl = source.repository.parse().map_err(|e: InputError| {
+        BuildRequestRefusal::InvalidRepositoryUrl {
+            reason: e.to_string(),
+        }
+    })?;
+    let commit_hash = hex_to_vec(&source.commit)
+        .ok()
+        .filter(|hash| hash.len() == COMMIT_HASH_BYTES)
+        .ok_or(BuildRequestRefusal::InvalidCommitHash)?;
+    Ok((repository.to_string(), commit_hash))
 }
 
 pub(super) fn parent_job(
@@ -162,6 +183,7 @@ pub(super) async fn finalize_build_request(
     for (input_name, url) in &options.input_overrides {
         check_flake_input_override(input_name, url)?;
     }
+    let base = options.source.map(parse_base_commit).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project).await?;
 
     let mapper = db.project_mapper(project).await?;
@@ -219,6 +241,7 @@ pub(super) async fn finalize_build_request(
             input_overrides: options.input_overrides,
             run_options: options.run,
             parent_exec_job: options.parent_job,
+            base,
         },
     )
     .await?;
@@ -260,6 +283,7 @@ pub(super) struct BuildRequestSource {
     pub input_overrides: Vec<(String, String)>,
     pub run_options: Option<RunOptions>,
     pub parent_exec_job: Option<gradient_types::ExecJobId>,
+    pub base: Option<(String, Vec<u8>)>,
 }
 
 async fn parent_exec_job_evaluation_allows_project_credentials<C: ConnectionTrait>(
@@ -312,6 +336,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
         Some(job) => parent_exec_job_evaluation_allows_project_credentials(tx, job).await?,
         None => true,
     };
+    let (base_repository, base_commit_hash) = source.base.unzip();
     let now_ts = now();
     let evaluation = gradient_db::evaluations::insert(
         tx,
@@ -327,6 +352,8 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             parent_exec_job: source.parent_exec_job,
             run_options: source.run_options,
             allows_project_credentials_and_privileged_actions,
+            base_repository,
+            base_commit_hash,
             created_at: now_ts,
             updated_at: now_ts,
             ..Default::default()

@@ -26,8 +26,9 @@ pub use self::git::{
     BranchCheckOutcome, BranchHead, ComparisonBaseCommit, FetchedCommitInTemporaryBareRepository,
     GitOperationCredentials, HeadCommit, HttpsGitCredential,
     SshGitPrivateKeyKnownHostsAndObservations, TaskUpdateCheck, check_task_updates,
-    checkout_commit, checkout_commit_into, fetch_commit_into_new_bare_temporary_repository,
-    fetch_ssh_host_key, get_changed_file_path_pairs_between_commits, get_commit_info, head_commit,
+    checkout_commit, checkout_commit_into, commit_working_tree,
+    fetch_commit_into_new_bare_temporary_repository, fetch_ssh_host_key,
+    get_changed_file_path_pairs_between_commits, get_commit_info, head_commit,
     register_git_transports_once, remote_branch_head, remote_tag_commit, resolve_remote_ref,
     set_default_git_http_client,
 };

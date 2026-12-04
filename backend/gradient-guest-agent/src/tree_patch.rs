@@ -61,14 +61,6 @@ pub async fn upload_tree_patch(
     redactor: &SecretRedactor,
     http: &HttpState,
 ) {
-    if !work.join(".git").exists() {
-        note(
-            &http.output,
-            &format!("no git checkout in {}, no tree patch", work.display()),
-        )
-        .await;
-        return;
-    }
     let patch = match patch_of_checkout(work.to_owned(), start_commit.to_owned()).await {
         Ok(patch) if patch.is_empty() => return,
         Ok(patch) => Bytes::from(redactor.redact(&patch)),
