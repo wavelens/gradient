@@ -106,7 +106,7 @@ pub struct Counts {
 #[derive(Debug, Default)]
 pub struct CanceledJobs {
     pub aborted_worker_jobs: Vec<(String, String)>,
-    pub removed_member_job_keys: Vec<String>,
+    pub removed_member_dispatches: Vec<(String, DispatchedJobId)>,
 }
 
 #[allow(
@@ -307,7 +307,7 @@ pub enum SchedulerMsg {
     },
     ReapOverdueAborts {
         grace: Duration,
-        reply: RpcReplyPort<Vec<String>>,
+        reply: RpcReplyPort<Vec<(String, DispatchedJobId)>>,
     },
     AbortEvaluation {
         evaluation_id: EvaluationId,
@@ -1625,11 +1625,16 @@ impl Actor for CoreActor {
             }
             SchedulerMsg::ReapOverdueAborts { grace, reply } => {
                 let reaped = core.tracker.take_overdue_aborts(Instant::now(), grace);
-                for (worker, job_id) in &reaped {
+                for (worker, job_id, _) in &reaped {
                     core.release_job(worker, job_id);
                 }
 
-                let _ = reply.send(reaped.into_iter().map(|(_, job_id)| job_id).collect());
+                let _ = reply.send(
+                    reaped
+                        .into_iter()
+                        .map(|(_, job_id, assignment)| (job_id, assignment))
+                        .collect(),
+                );
             }
             SchedulerMsg::AbortEvaluation {
                 evaluation_id,
@@ -1642,7 +1647,7 @@ impl Actor for CoreActor {
                 };
                 let canceled = CanceledJobs {
                     aborted_worker_jobs: core.abort_running(|_, job| aborted.contains(job)),
-                    removed_member_job_keys: core.tracker.take_held_multi_node_keys(|_, job| {
+                    removed_member_dispatches: core.tracker.remove_disconnected_worker_nodes(|_, job| {
                         job.is_some_and(|job| aborted.contains(job))
                     }),
                 };
@@ -1662,9 +1667,9 @@ impl Actor for CoreActor {
                 let mut job_ids: HashSet<String> = job_ids.into_iter().collect();
                 let canceled = CanceledJobs {
                     aborted_worker_jobs: core.abort_running(|job_id, _| job_ids.contains(job_id)),
-                    removed_member_job_keys: core
+                    removed_member_dispatches: core
                         .tracker
-                        .take_held_multi_node_keys(|job_id, _| job_ids.contains(job_id)),
+                        .remove_disconnected_worker_nodes(|job_id, _| job_ids.contains(job_id)),
                 };
                 for (_, job_id) in &canceled.aborted_worker_jobs {
                     job_ids.remove(job_id);

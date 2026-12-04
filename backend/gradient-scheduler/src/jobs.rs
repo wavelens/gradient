@@ -2168,22 +2168,22 @@ impl JobTracker {
         self.awaiting_reclaim.remove(job_id)?.job
     }
 
-    pub fn take_held_multi_node_keys(
+    pub fn remove_disconnected_worker_nodes(
         &mut self,
         matches: impl Fn(&str, Option<&PendingJob>) -> bool,
-    ) -> Vec<String> {
-        let keys: Vec<String> = self
+    ) -> Vec<(String, DispatchedJobId)> {
+        let removed: Vec<(String, DispatchedJobId)> = self
             .awaiting_reclaim
             .iter()
             .filter(|(key, held)| {
                 held.cluster_attempt_id.is_some() && matches(key, held.job.as_ref())
             })
-            .map(|(key, _)| key.clone())
+            .map(|(key, held)| (key.clone(), held.assignment_id))
             .collect();
-        for key in &keys {
+        for (key, _) in &removed {
             self.awaiting_reclaim.remove(key);
         }
-        keys
+        removed
     }
 
     pub fn hold_again(&mut self, held: Vec<(String, AwaitingReclaim)>) {
@@ -2240,7 +2240,11 @@ impl JobTracker {
         }
     }
 
-    pub fn take_overdue_aborts(&mut self, now: Instant, grace: Duration) -> Vec<(String, String)> {
+    pub fn take_overdue_aborts(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+    ) -> Vec<(String, String, DispatchedJobId)> {
         let overdue: Vec<String> = self
             .active
             .iter()
@@ -2255,7 +2259,7 @@ impl JobTracker {
             .into_iter()
             .filter_map(|job_id| {
                 let active = self.active.remove(&job_id)?;
-                Some((active.worker, job_id))
+                Some((active.worker, job_id, active.assignment_id))
             })
             .collect()
     }
@@ -3363,18 +3367,20 @@ mod tests {
         assert_eq!(tracker.active_count(), 1);
     }
 
-    fn assigned(tracker: &mut JobTracker, job_id: &str) {
+    fn assigned(tracker: &mut JobTracker, job_id: &str) -> DispatchedJobId {
         tracker.add_pending(job_id.into(), build_job(ProjectId::now_v7(), vec![]));
         let record = record_for(tracker, job_id);
+        let assignment = record.assignment_id;
         tracker
             .assign_pending("w1", job_id, record, None, None)
             .expect("the job assigns");
+        assignment
     }
 
     #[test]
     fn an_abort_the_worker_never_confirms_is_dropped_after_the_grace() {
         let mut tracker = JobTracker::new();
-        assigned(&mut tracker, "build:1");
+        let aborted = assigned(&mut tracker, "build:1");
         assigned(&mut tracker, "build:2");
         let (t0, grace) = (Instant::now(), Duration::from_secs(300));
 
@@ -3388,7 +3394,7 @@ mod tests {
         );
         assert_eq!(
             tracker.take_overdue_aborts(t0 + grace, grace),
-            vec![("w1".to_owned(), "build:1".to_owned())]
+            vec![("w1".to_owned(), "build:1".to_owned(), aborted)]
         );
         assert!(!tracker.contains_job("build:1"));
         assert!(
