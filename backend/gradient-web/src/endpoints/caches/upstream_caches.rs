@@ -512,7 +512,8 @@ pub async fn patch_cache_upstream(
         {
             return Err(CacheRefusal::StoredCredentialWouldBeSentToNewUpstreamCacheHost.into());
         }
-        should_clear_stored_nar_download_urls = new_url.is_some() || credential_change.is_some();
+        should_clear_stored_nar_download_urls =
+            new_url.is_some() || credential_change.is_some() || body.public_key.is_some();
         if let Some(url) = new_url {
             check_upstream_cache_destination_allowed_and_host_has_usable_address(
                 &url,
@@ -547,6 +548,8 @@ pub async fn patch_cache_upstream(
     gradient_db::rows::update::<ECacheUpstream, _>(&tx, row).await?;
     if should_clear_stored_nar_download_urls {
         gradient_db::caches::upstream::clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_upstream(&tx, upstream_id)
+            .await?;
+        gradient_db::caches::upstream_narinfo::forget_upstream_narinfo_answers(&tx, upstream_id)
             .await?;
     }
     tx.commit().await?;

@@ -12,7 +12,7 @@ use gradient_core::{WorkerJob, WorkerJobPolicy};
 use gradient_db::CacheDb;
 use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
 use gradient_storage::NarStore;
-use gradient_types::ids::{CacheId, CacheUpstreamId, CachedPathId, ProjectId};
+use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_types::*;
 use gradient_wire::transport::{
     Transport, external_arity_ok, may_consult_upstream_caches, pull_transport,
@@ -218,78 +218,6 @@ impl AllowedUpstreams<'_> {
     }
 }
 
-async fn extend_with_persisted_upstream(
-    db: &CacheDb,
-    allowed: AllowedUpstreams<'_>,
-    uncached_pairs: &[(String, String)],
-    result: &mut Vec<gradient_wire::types::CachedPath>,
-) -> HashSet<String> {
-    let mut served = HashSet::new();
-    if uncached_pairs.is_empty() {
-        return served;
-    }
-
-    let hashes: Vec<String> = uncached_pairs.iter().map(|(h, _)| h.clone()).collect();
-    let rows =
-        match gradient_db::caches::upstream::find_build_outputs_by_hashes_with_nar_urls_from_upstream_caches_workers_may_use(
-            db, hashes,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(error = %e, "persisted upstream lookup failed");
-                return served;
-            }
-        };
-
-    let upstream_ids: Vec<CacheUpstreamId> =
-        rows.iter().filter_map(|r| r.verified_by_upstream).collect();
-    let upstreams = match by_ids::<ECacheUpstream, _>(db, &upstream_ids).await {
-        Ok(upstreams) => upstreams,
-        Err(e) => {
-            warn!(error = %e, "Lookup of persisted upstream key failed");
-            return served;
-        }
-    };
-    let by_hash: HashMap<String, gradient_entity::derivation_output::Model> = rows
-        .into_iter()
-        .filter(|r| {
-            let key = r
-                .verified_by_upstream
-                .and_then(|id| upstreams.get(&id))
-                .and_then(|u| u.public_key.as_deref());
-            allowed.allow(key)
-        })
-        .filter_map(|r| Some((r.hash.clone()?, r)))
-        .collect();
-
-    for (hash, path) in uncached_pairs {
-        let Some(row) = by_hash.get(hash) else {
-            continue;
-        };
-        let Some(url) = row.external_url.clone() else {
-            continue;
-        };
-        result.push(gradient_wire::types::CachedPath {
-            path: path.clone(),
-            cached: true,
-            file_size: row.file_size.map(|v| v as u64),
-            nar_size: row.nar_size.map(|v| v as u64),
-            url: Some(url.into()),
-            nar_hash: row.nar_hash.clone(),
-            file_hash: row.file_hash.clone(),
-            references: expand_references(row.references.as_deref()),
-            signatures: None,
-            deriver: row.deriver.clone(),
-            ca: row.ca.clone(),
-        });
-        served.insert(hash.clone());
-    }
-
-    served
-}
-
 async fn extend_with_upstream_results(
     handles: &SessionHandles,
     allowed: AllowedUpstreams<'_>,
@@ -334,7 +262,8 @@ async fn extend_with_upstream_results(
         .iter()
         .filter_map(|(_, path)| StorePath::parse_stored(path).ok())
         .collect();
-    let batch = gradient_core::upstream::probe_batch(
+    let batch = gradient_core::upstream::probe_batch_cached(
+        db,
         &handles.db.user_supplied_url_http_client,
         endpoints,
         Arc::clone(&handles.upstream_query),
@@ -532,22 +461,14 @@ async fn query(
         .filter(|(hash, _)| !trusted.contains_key(*hash))
         .map(|(h, p)| (h.to_string(), p.to_string()))
         .collect();
+    if uncached_pairs.is_empty() {
+        return Ok(result);
+    }
 
     let allowed = AllowedUpstreams {
         worker,
         policy: &*handles.worker_job_policy,
     };
-    let resolved =
-        extend_with_persisted_upstream(&handles.cache_db, allowed, &uncached_pairs, &mut result)
-            .await;
-    let uncached_pairs: Vec<(String, String)> = uncached_pairs
-        .into_iter()
-        .filter(|(h, _)| !resolved.contains(h))
-        .collect();
-
-    if uncached_pairs.is_empty() {
-        return Ok(result);
-    }
     if let Some(mapper) = project_mapper(&handles.db, project_id).await {
         extend_with_upstream_results(
             handles,
@@ -711,19 +632,56 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct TrustedUpstreamOnly;
+    struct TrustedUpstreamOnly(String);
 
     impl WorkerJobPolicy for TrustedUpstreamOnly {
         fn allows(&self, worker: &str, job: WorkerJob<'_>) -> bool {
             worker != "restricted"
                 || matches!(job, WorkerJob::Substitution { verifying_keys }
-                    if verifying_keys.iter().all(|key| key.as_deref() == Some(TRUSTED_KEY)))
+                    if verifying_keys.iter().all(|key| key.as_deref() == Some(self.0.as_str())))
         }
     }
 
-    const TRUSTED_KEY: &str = "trusted-1:t0t0";
     const A_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
     const B_OUT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+    fn signed_narinfo_with_public_key(store_path: &str) -> (String, String) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let keypair = ed25519_compact::KeyPair::generate();
+        let nar_hash = "sha256:1bnnhb0pfx49mg15fmk3jx34wj8j24ygqcq7xww9g8qcyaf23rkf";
+        let fingerprint = format!("1;{store_path};{nar_hash};120;");
+        let sig = STANDARD.encode(*keypair.sk.sign(fingerprint, None));
+        let body = format!(
+            "StorePath: {store_path}\nURL: nar/x.nar.xz\nCompression: xz\nFileHash: {nar_hash}\n\
+             FileSize: 100\nNarHash: {nar_hash}\nNarSize: 120\nReferences: \n\
+             Sig: upstream-1:{sig}\n"
+        );
+        (body, format!("upstream-1:{}", STANDARD.encode(*keypair.pk)))
+    }
+
+    async fn insert_upstream_narinfo(
+        db: &gradient_fixtures::database::TestDatabase,
+        answers: &[(CacheUpstreamId, &str, Option<&str>)],
+    ) {
+        use gradient_db::caches::upstream_narinfo::{
+            StoredNarinfoAnswer, store_upstream_narinfo_answers,
+        };
+        let answers: Vec<StoredNarinfoAnswer> = answers
+            .iter()
+            .map(|&(upstream, hash, narinfo)| StoredNarinfoAnswer {
+                upstream,
+                store_hash: hash.to_owned(),
+                narinfo: narinfo.map(str::to_owned),
+            })
+            .collect();
+        store_upstream_narinfo_answers(&db.connection(), &answers)
+            .await
+            .expect("the answers are stored");
+    }
+
+    async fn fixture_project_id(db: &gradient_fixtures::database::TestDatabase) -> ProjectId {
+        db.rows::<gradient_entity::project::Entity>().await[0].id
+    }
 
     #[tokio::test]
     async fn a_restricted_worker_hears_only_of_upstream_hits_its_job_policy_allows() {
@@ -732,21 +690,17 @@ mod tests {
         use gradient_fixtures::shape::shape;
 
         let (trusted, other) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+        let (a_narinfo, trusted_key) =
+            signed_narinfo_with_public_key(&format!("/nix/store/{A_OUT}-a"));
+        let (b_narinfo, other_key) =
+            signed_narinfo_with_public_key(&format!("/nix/store/{B_OUT}-b"));
         let db = shape()
             .evaluation(gradient_types::ids::EvaluationId::now_v7())
-            .derivation("d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0-a.drv")
-            .cache_available()
-            .output(A_OUT)
-            .verified_by(trusted)
-            .derivation("d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1-b.drv")
-            .cache_available()
-            .output(B_OUT)
-            .verified_by(other)
             .into_cache(CacheId::now_v7())
             .upstream(
                 trusted,
                 "https://trusted.invalid",
-                TRUSTED_KEY,
+                &trusted_key,
                 CacheUpstreamKind::Http,
                 CacheSubscriptionMode::ReadWrite,
                 true,
@@ -754,18 +708,29 @@ mod tests {
             .upstream(
                 other,
                 "https://other.invalid",
-                "other-1:o0o0",
+                &other_key,
                 CacheUpstreamKind::Http,
                 CacheSubscriptionMode::ReadWrite,
                 true,
             )
             .into_database()
             .await;
+        insert_upstream_narinfo(
+            &db,
+            &[
+                (trusted, A_OUT, Some(&a_narinfo)),
+                (trusted, B_OUT, None),
+                (other, A_OUT, None),
+                (other, B_OUT, Some(&b_narinfo)),
+            ],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
         let state = TestState::new()
             .worker_db(db.connection())
             .web_db(db.connection())
             .cache_db(db.connection())
-            .worker_job_policy(Arc::new(TrustedUpstreamOnly))
+            .worker_job_policy(Arc::new(TrustedUpstreamOnly(trusted_key)))
             .build();
         let handles = SessionHandles::from_state(&state);
         let mut answered = Vec::new();
@@ -775,7 +740,7 @@ mod tests {
                 let found = query(
                     &handles,
                     worker,
-                    CacheQueryJob::for_test_project(ProjectId::nil()),
+                    CacheQueryJob::for_test_project(project),
                     &[path],
                     &[],
                     QueryMode::Pull,
@@ -819,28 +784,19 @@ mod tests {
             CacheUpstreamId::now_v7(),
             CacheUpstreamId::now_v7(),
         );
+        let (a_narinfo, open_key) =
+            signed_narinfo_with_public_key(&format!("/nix/store/{A_OUT}-a"));
+        let (b_narinfo, private_key) =
+            signed_narinfo_with_public_key(&format!("/nix/store/{B_OUT}-b"));
+        let (c_narinfo, inactive_key) =
+            signed_narinfo_with_public_key(&format!("/nix/store/{C_OUT}-c"));
         let db = shape()
             .evaluation(gradient_types::ids::EvaluationId::now_v7())
-            .derivation("brik07vzpr94765f88nfvnn6ip95vcnf-a.drv")
-            .cache_available()
-            .output(A_OUT)
-            .verified_by(open)
-            .derivation("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5-b.drv")
-            .cache_available()
-            .output(B_OUT)
-            .verified_by(private)
-            .derivation("1if07p7njnc1w7airw4mwfnh5wrvf8sj-c.drv")
-            .cache_available()
-            .output(C_OUT)
-            .verified_by(inactive)
-            .derivation("njh5k7lsibz3r2r87zwsanl138fxqyr4-d.drv")
-            .cache_available()
-            .output(D_OUT)
             .into_cache(CacheId::now_v7())
             .upstream(
                 open,
                 "https://open.invalid",
-                "open-1:o0o0",
+                &open_key,
                 CacheUpstreamKind::Http,
                 CacheSubscriptionMode::ReadOnly,
                 true,
@@ -848,7 +804,7 @@ mod tests {
             .upstream(
                 private,
                 "https://private.invalid",
-                "private-1:p0p0",
+                &private_key,
                 CacheUpstreamKind::Http,
                 CacheSubscriptionMode::ReadOnly,
                 true,
@@ -856,7 +812,7 @@ mod tests {
             .upstream(
                 inactive,
                 "https://inactive.invalid",
-                "inactive-1:i0i0",
+                &inactive_key,
                 CacheUpstreamKind::Http,
                 CacheSubscriptionMode::ReadOnly,
                 false,
@@ -874,6 +830,19 @@ mod tests {
         )
         .await
         .unwrap();
+        insert_upstream_narinfo(
+            &db,
+            &[
+                (open, A_OUT, Some(&a_narinfo)),
+                (open, B_OUT, None),
+                (open, C_OUT, None),
+                (open, D_OUT, None),
+                (private, B_OUT, Some(&b_narinfo)),
+                (inactive, C_OUT, Some(&c_narinfo)),
+            ],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
         let state = TestState::new()
             .worker_db(db.connection())
             .web_db(db.connection())
@@ -887,7 +856,7 @@ mod tests {
             let url = query(
                 &handles,
                 "worker",
-                CacheQueryJob::for_test_project(ProjectId::nil()),
+                CacheQueryJob::for_test_project(project),
                 &[path],
                 &[],
                 QueryMode::Pull,
@@ -905,13 +874,67 @@ mod tests {
             vec![
                 (
                     "a",
-                    Some(format!("https://upstream.invalid/nar/{A_OUT}.nar").into())
+                    Some("https://open.invalid/nar/x.nar.xz".to_owned().into())
                 ),
                 ("b", None),
                 ("c", None),
                 ("d", None),
             ]
         );
+        drop((handles, state));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_external_url_alone_no_longer_answers_an_external_query() {
+        use gradient_entity::cache_upstream::CacheUpstreamKind;
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+        use gradient_fixtures::shape::shape;
+
+        let unreachable = CacheUpstreamId::now_v7();
+        let (_, key) = signed_narinfo_with_public_key(&format!("/nix/store/{A_OUT}-a"));
+        let db = shape()
+            .evaluation(gradient_types::ids::EvaluationId::now_v7())
+            .derivation("d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0-a.drv")
+            .cache_available()
+            .output(A_OUT)
+            .verified_by(unreachable)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                unreachable,
+                "https://unreachable.invalid",
+                &key,
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .into_database()
+            .await;
+        let output = &db
+            .rows::<gradient_entity::derivation_output::Entity>()
+            .await[0];
+        assert!(output.external_url.is_some(), "{output:?}");
+        let project = fixture_project_id(&db).await;
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .build();
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = query(
+            &handles,
+            "worker",
+            CacheQueryJob::for_test_project(project),
+            &[format!("/nix/store/{A_OUT}-a")],
+            &[],
+            QueryMode::Pull,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(answer.is_empty(), "{answer:?}");
         drop((handles, state));
         db.finish().await;
     }

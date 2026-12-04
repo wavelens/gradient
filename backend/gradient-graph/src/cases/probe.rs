@@ -739,3 +739,71 @@ async fn p13_upstream_binary_cache_miss_for_entry_build_then_middle_build_gains_
     case.zero_drift("step 2").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn a_normal_upstream_hit_does_not_replace_a_never_copy_record() {
+    use gradient_entity::cache_upstream::CacheUpstreamKind;
+    use gradient_entity::ids::{CacheId, CacheUpstreamId};
+    use gradient_entity::project_cache::CacheSubscriptionMode;
+
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .output(A_OUT)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                never_copy,
+                "https://never-copy.example",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .upstream(
+                normal,
+                "https://normal.example",
+                "normal-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            ),
+    )
+    .await;
+    case.sql(&format!(
+        "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{never_copy}'"
+    ))
+    .await;
+    let hit_from = |upstream: CacheUpstreamId, url: &str| UpstreamHit {
+        url: Some(url.into()),
+        verified_by: Some(upstream),
+        ..narinfo(&[])
+    };
+    let recorded = || async {
+        let out = case.output_of(A, "out").await;
+        (out.external_url, out.verified_by_upstream)
+    };
+
+    case.upstream_hits(&[(A_OUT, hit_from(normal, "normal"))])
+        .await;
+    case.upstream_hits(&[(A_OUT, hit_from(never_copy, "never-copy"))])
+        .await;
+    assert_eq!(
+        recorded().await,
+        (Some("never-copy".into()), Some(never_copy)),
+        "a never-copy hit replaces a normal record"
+    );
+
+    case.upstream_hits(&[(A_OUT, hit_from(normal, "normal"))])
+        .await;
+    assert_eq!(
+        recorded().await,
+        (Some("never-copy".into()), Some(never_copy)),
+        "a normal hit keeps the never-copy record"
+    );
+    case.finish().await;
+}
