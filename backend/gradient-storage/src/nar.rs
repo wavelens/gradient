@@ -753,9 +753,16 @@ impl NarStore {
             .await
     }
 
-    pub async fn abort_multipart(&self, temporary_nar_storage_key: &str, upload_id: &str) {
-        if let Some(s3) = &self.s3_signer {
-            crate::multipart::abort(s3, &Path::from(temporary_nar_storage_key), upload_id).await;
+    pub async fn abort_multipart(
+        &self,
+        temporary_nar_storage_key: &str,
+        upload_id: &str,
+    ) -> Result<()> {
+        match &self.s3_signer {
+            Some(s3) => {
+                crate::multipart::abort(s3, &Path::from(temporary_nar_storage_key), upload_id).await
+            }
+            None => Ok(()),
         }
     }
 

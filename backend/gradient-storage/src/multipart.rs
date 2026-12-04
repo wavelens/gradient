@@ -96,7 +96,9 @@ pub(crate) async fn presign(
             part_urls,
         }),
         Err(e) => {
-            abort(s3, path, &upload_id).await;
+            if let Err(error) = abort(s3, path, &upload_id).await {
+                tracing::warn!(%path, upload_id, error = format!("{error:#}"), "failed to abort multipart upload");
+            }
             Err(e)
         }
     }
@@ -157,9 +159,10 @@ pub(crate) async fn complete(
 
 /// An upload left open is only costing storage until the bucket's `AbortIncompleteMultipartUpload`
 /// lifecycle rule is reaping it.
-pub(crate) async fn abort(s3: &AmazonS3, path: &Path, upload_id: &str) {
-    if let Err(e) = s3.abort_multipart(path, &upload_id.to_owned()).await {
-        tracing::warn!(%path, upload_id, error = %e, "failed to abort multipart upload");
+pub(crate) async fn abort(s3: &AmazonS3, path: &Path, upload_id: &str) -> Result<()> {
+    match s3.abort_multipart(path, &upload_id.to_owned()).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(e) => Err(e).context("abort the multipart upload"),
     }
 }
 

@@ -527,11 +527,11 @@ impl Actor for SessionActor {
         st.authorization_recheck_task.abort();
         st.upload_sweep_loop_task.abort();
         for granted in st.uploads.table.drain_granted() {
-            let nar_storage = st.handles.db.storage.nar_storage.clone();
+            let db = st.handles.db.clone();
             st.handles
                 .db
                 .shutdown
-                .spawn(async move { abandon_transfer(&nar_storage, granted).await });
+                .spawn(async move { abandon_transfer(&db, granted).await });
         }
         st.job_events.finish().await;
         st.scheduler.guest_channels.close_worker(&st.peer_id);

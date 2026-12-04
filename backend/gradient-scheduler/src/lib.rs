@@ -114,6 +114,10 @@ impl std::fmt::Debug for Scheduler {
 }
 
 impl Scheduler {
+    pub fn current_worker_connection_id(&self, worker_id: &str) -> Option<WorkerConnectionId> {
+        self.worker_connection_ids.lock().get(worker_id).copied()
+    }
+
     pub fn new(state: Arc<ServerState>) -> Self {
         let policy = gradient_pool::score::policy_for(state.config.scheduler.scoring_policy);
         let db = state.db();
