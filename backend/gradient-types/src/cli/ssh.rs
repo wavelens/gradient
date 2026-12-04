@@ -20,5 +20,9 @@ pub struct SshArgs {
     /// Port for the SSH server to listen on.
     #[arg(value_parser = port_in_range, default_value_t = 2222)]
     pub port: u16,
+    /// A file for the OpenSSH private host key. The server can generate an ed25519 key in the base
+    /// directory on first start if this file is absent. Multiple server instances on one database
+    /// need the same key file. Otherwise SSH clients see a changed host key when they connect to
+    /// another instance.
     pub host_key_file: Option<String>,
 }
