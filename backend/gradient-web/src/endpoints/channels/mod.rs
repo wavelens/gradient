@@ -1,0 +1,257 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+mod refusal;
+
+pub(crate) use self::refusal::ChannelDownloadRefusal;
+use crate::access::{Caller, TaskAccess, load_task};
+use crate::api_spec::{Binary, TaskPath};
+use crate::authorization::try_authenticate_basic;
+use crate::client_ip::{OptionalPeer, resolve_client_ip};
+use crate::error::{WebError, WebResult};
+use crate::extractors::Path;
+use crate::helpers::OptionExt;
+use crate::resource::Resource;
+use anyhow::Context;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use gradient_api_types::{ChannelUpdate, TaskCommitUpdateResponse};
+use gradient_core::ServerState;
+use gradient_db::channel_updates::{get_channel_update_by_id, latest_channel_update};
+use gradient_db::lookup::get_any_task_by_name;
+use gradient_types::*;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+pub(crate) fn task_channel_url(serve_url: &str, project: &str, task: &str) -> String {
+    format!(
+        "{}/channel/{project}/{task}",
+        serve_url.trim_end_matches('/')
+    )
+}
+
+pub(crate) fn channel_update_tarball_url(channel_url: &str, update: ChannelUpdateId) -> String {
+    format!("{channel_url}/updates/{update}/nixexprs.tar.xz")
+}
+
+pub(crate) fn channel_update_from_row(channel_url: &str, update: MChannelUpdate) -> ChannelUpdate {
+    ChannelUpdate {
+        id: update.id,
+        evaluation: update.evaluation,
+        commit: hex::encode(&update.commit_hash),
+        advanced_at: update.advanced_at,
+        has_default_nix: update.has_default_nix,
+        tarball_url: update
+            .tarball
+            .map(|_| channel_update_tarball_url(channel_url, update.id)),
+    }
+}
+
+/// Private projects, missing projects and invalid credentials all return the same 401. Nix can
+/// retry with its netrc entry, so the response doesn't reveal which projects exist.
+async fn authenticate_channel_task(
+    state: &ServerState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    project: String,
+    task: String,
+) -> WebResult<MTask> {
+    let peer_ip = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| peer.ip());
+    let client_ip = resolve_client_ip(headers, peer_ip, &state.config.network.trusted_proxies);
+    let credentials = try_authenticate_basic(
+        &state.web_db,
+        &state.jwt_secret,
+        &state.memory.last_used_stamps,
+        headers,
+        client_ip,
+    )
+    .await?;
+    let db = state.db();
+    match credentials {
+        Some((user, decoded)) => Ok(load_task(
+            &db,
+            Caller::User(&user),
+            decoded.api_key_context(),
+            project,
+            task,
+            TaskAccess::Readable,
+        )
+        .await?
+        .1),
+        None => match get_any_task_by_name(&db, project, task).await? {
+            Some((project, task)) if project.public => Ok(task),
+            _ => Err(ChannelDownloadRefusal::AuthenticationRequired.into()),
+        },
+    }
+}
+
+async fn get_latest_channel_update(
+    state: &ServerState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    project: String,
+    task: String,
+) -> WebResult<MChannelUpdate> {
+    let task = authenticate_channel_task(state, peer, headers, project, task).await?;
+    if task.kind != TaskKind::BuildAndPublishChannel {
+        return Err(ChannelDownloadRefusal::NotAChannelTask.into());
+    }
+    Ok(latest_channel_update(&state.web_db, task.id)
+        .await?
+        .ok_or(ChannelDownloadRefusal::NoUpdateYet)?)
+}
+
+pub(crate) async fn add_basic_auth_challenge(mut response: Response) -> Response {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Gradient\""),
+        );
+    }
+    response
+}
+
+#[utoipa::path(
+    get,
+    path = "/channel/{project}/{task}",
+    operation_id = "getChannel",
+    tag = "nix-channel",
+    summary = "Channel",
+    description = "Current commit and updates for a channel. The first step for `nix-channel` is a read of this URL. Public projects need no credentials. Private projects require a client to authenticate with HTTP Basic. Use an API key or a session token as the password, for example from netrc. Tasks that don't publish their channel get 404. Channels with no updates get 404.",
+    params(TaskPath),
+    responses((status = OK, description = "Current channel update", body = TaskCommitUpdateResponse), WebError)
+)]
+pub async fn get_channel_task_state(
+    state: State<Arc<ServerState>>,
+    OptionalPeer(peer): OptionalPeer,
+    headers: HeaderMap,
+    Path((project, task)): Path<(String, String)>,
+) -> WebResult<Json<TaskCommitUpdateResponse>> {
+    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    Ok(Json(TaskCommitUpdateResponse {
+        commit: hex::encode(&update.commit_hash),
+        update: update.id,
+        advanced_at: update.advanced_at,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/channel/{project}/{task}/nixexprs.tar.xz",
+    operation_id = "getChannelTarball",
+    tag = "nix-channel",
+    summary = "Channel tarball",
+    description = "The response is a 302 redirect to the tarball URL of the current update. That URL never changes. A flake can lock that URL in the tarball input through the `Link: <url>; rel=\"immutable\"` header.",
+    params(TaskPath),
+    responses((status = FOUND, description = "Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz`"), WebError)
+)]
+pub async fn redirect_to_current_tarball(
+    state: State<Arc<ServerState>>,
+    OptionalPeer(peer): OptionalPeer,
+    headers: HeaderMap,
+    Path((project, task)): Path<(String, String)>,
+) -> WebResult<Response> {
+    let channel_url = task_channel_url(&state.config.server.serve_url, &project, &task);
+    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    let tarball_url = channel_update_tarball_url(&channel_url, update.id);
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LINK, format!("<{tarball_url}>; rel=\"immutable\""))
+        .header(header::LOCATION, tarball_url)
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .body(Body::empty())
+        .context("build response")
+        .map_err(Into::into)
+}
+
+#[utoipa::path(
+    get,
+    path = "/channel/{project}/{task}/git-revision",
+    operation_id = "getChannelGitRevision",
+    tag = "nix-channel",
+    summary = "Channel git revision",
+    description = "Git commit hash of the current update as plain text.",
+    params(TaskPath),
+    responses((status = OK, description = "Commit hash", body = String, content_type = "text/plain"), WebError)
+)]
+pub async fn get_channel_git_revision(
+    state: State<Arc<ServerState>>,
+    OptionalPeer(peer): OptionalPeer,
+    headers: HeaderMap,
+    Path((project, task)): Path<(String, String)>,
+) -> WebResult<Response> {
+    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )
+        .body(Body::from(hex::encode(&update.commit_hash)))
+        .context("build response")
+        .map_err(Into::into)
+}
+
+#[utoipa::path(
+    get,
+    path = "/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz",
+    operation_id = "getChannelUpdateTarball",
+    tag = "nix-channel",
+    summary = "Channel update tarball",
+    description = "URLs of this form return the stored tarball of one channel update. The bytes at this URL never change. Retention policies store tarballs for the latest 20 updates. Older updates return 410.",
+    params(("project" = String, Path), ("task" = String, Path), ("update" = ChannelUpdateId, Path)),
+    responses(
+        (status = OK, description = "Tarball stream", body = Binary, content_type = "application/x-xz"),
+        (status = NOT_MODIFIED, description = "`If-None-Match` names this update"),
+        WebError
+    )
+)]
+pub async fn stream_channel_update_tarball(
+    state: State<Arc<ServerState>>,
+    OptionalPeer(peer): OptionalPeer,
+    headers: HeaderMap,
+    Path((project, task, update)): Path<(String, String, ChannelUpdateId)>,
+) -> WebResult<Response> {
+    let task = authenticate_channel_task(&state, peer, &headers, project, task).await?;
+    let update = get_channel_update_by_id(&state.web_db, update)
+        .await?
+        .filter(|update| update.task == task.id)
+        .or_not_found(Resource::ChannelUpdate)?;
+    let etag = format!("\"{}\"", update.id);
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|tag| tag.trim() == etag));
+    if unchanged {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .context("build response")
+            .map_err(Into::into);
+    }
+    let Some(key) = update.tarball else {
+        return Err(ChannelDownloadRefusal::TarballRemoved.into());
+    };
+    let (size, stream) = state
+        .nar_storage
+        .open_channel_tarball_stream(&key)
+        .await
+        .context("read channel tarball")?
+        .ok_or(ChannelDownloadRefusal::TarballRemoved)?;
+    Response::builder()
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-xz"),
+        )
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::ETAG, etag)
+        .body(Body::from_stream(stream))
+        .context("build response")
+        .map_err(Into::into)
+}

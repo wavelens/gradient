@@ -5,6 +5,7 @@
  */
 
 pub mod actions;
+pub mod channel;
 pub mod evaluations;
 pub mod flake_inputs;
 pub mod management;

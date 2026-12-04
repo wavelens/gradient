@@ -50,6 +50,7 @@ const JSON: &str = "application/json";
         (name = "workers", description = "Worker registration and live status (proto workers connected via WebSocket)"),
         (name = "caches", description = "Binary cache management"),
         (name = "nix-cache", description = "Nix binary cache protocol, served at the server root"),
+        (name = "nix-channel", description = "Nix channels published by channel tasks, served at the server root"),
         (name = "commits", description = "Commit records"),
         (name = "actions", description = "Per-task Actions (Send Mail, Send Web Request, Git Host Status Report)"),
         (name = "git-host-webhooks", description = "Incoming Git host webhooks (external Git hosts -> Gradient push triggers)"),
@@ -350,6 +351,7 @@ pub fn api_spec() -> Result<Spec, SpecError> {
         .merge(routes::cache_inspect())
         .merge(routes::cache_log())
         .merge(routes::cache_proto_route())
+        .merge(routes::channel_routes())
         .nest("/scim/v2", routes::scim_routes())
         .into_openapi();
 

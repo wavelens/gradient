@@ -473,6 +473,49 @@ pub struct PullRequestResponse {
     pub branch: String,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct TaskCommitUpdateResponse {
+    pub commit: String,
+    pub update: ChannelUpdateId,
+    pub advanced_at: chrono::NaiveDateTime,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ChannelUpdate {
+    pub id: ChannelUpdateId,
+    pub evaluation: Option<EvaluationId>,
+    pub commit: String,
+    pub advanced_at: chrono::NaiveDateTime,
+    pub has_default_nix: bool,
+    pub tarball_url: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ChannelBranchEvaluation {
+    pub id: EvaluationId,
+    pub commit: String,
+    pub status: EvaluationStatus,
+    pub created_at: chrono::NaiveDateTime,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ChannelUpdatePublishFailure {
+    pub error: String,
+    pub attempts: i32,
+    pub next_attempt_at: chrono::NaiveDateTime,
+    pub failed_at: Option<chrono::NaiveDateTime>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct TaskChannelResponse {
+    pub url: String,
+    pub channel_branch: String,
+    pub current_update: Option<ChannelUpdate>,
+    pub latest_evaluation: Option<ChannelBranchEvaluation>,
+    pub history: Vec<ChannelUpdate>,
+    pub last_failure: Option<ChannelUpdatePublishFailure>,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
 pub struct TaskCommitStatusPostAttempt {
     pub id: TaskCommitStatusPostAttemptId,

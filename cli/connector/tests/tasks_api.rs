@@ -202,3 +202,40 @@ async fn test_making_trigger_default_posts_to_default_endpoint_and_decodes_trigg
         .unwrap();
     assert!(trigger.is_default);
 }
+
+#[tokio::test]
+async fn channel_returns_current_update_and_history() {
+    let server = MockServer::start().await;
+    let update = serde_json::json!({
+        "id": "7e000000-0000-0000-0000-0000000000aa", "evaluation": "550e8400-e29b-41d4-a716-446655440001", "commit": "abc123",
+        "advanced_at": "2026-12-01T10:00:00", "has_default_nix": true,
+        "tarball_url": "https://ci.example/channel/proj/nightly/updates/7e000000-0000-0000-0000-0000000000aa/nixexprs.tar.xz"
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tasks/proj/nightly/channel"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(ok(serde_json::json!({
+                "url": "https://ci.example/channel/proj/nightly",
+                "channel_branch": "channel",
+                "current_update": update,
+                "latest_evaluation": {
+                    "id": "550e8400-e29b-41d4-a716-446655440001", "commit": "abc123", "status": "Completed",
+                    "created_at": "2026-12-01T09:00:00"
+                },
+                "history": [update],
+                "last_failure": null
+            }))),
+        )
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .base_url(server.uri())
+        .token("t")
+        .build()
+        .unwrap();
+    let channel = client.tasks().channel("proj", "nightly").await.unwrap();
+    assert_eq!(channel.url, "https://ci.example/channel/proj/nightly");
+    assert_eq!(channel.current_update, channel.history.first().cloned());
+    assert!(channel.last_failure.is_none());
+}

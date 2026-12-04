@@ -521,3 +521,56 @@ async fn test_action_create_with_invalid_config_json_exits_usage_error_before_re
     )
     .code(2);
 }
+
+#[tokio::test]
+async fn task_channel_show_and_history_print_channel() {
+    let server = MockServer::start().await;
+    let update = serde_json::json!({
+        "id": TASK_ID, "evaluation": null, "commit": "abc123",
+        "advanced_at": "2026-12-01T10:00:00", "has_default_nix": true, "tarball_url": null
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tasks/proj/nightly/channel"))
+        .respond_with(ok(serde_json::json!({
+            "url": "https://ci.example/channel/proj/nightly",
+            "channel_branch": "main",
+            "current_update": update,
+            "latest_evaluation": null,
+            "history": [update],
+            "last_failure": {
+                "error": "push rejected", "attempts": 3,
+                "next_attempt_at": "2026-12-01T11:00:00", "failed_at": null
+            }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    let shown = run_gradient_with_temp_home(&home, &["task", "channel", "show"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(
+        shown.contains("URL: https://ci.example/channel/proj/nightly"),
+        "{shown}"
+    );
+    assert!(shown.contains("push rejected"), "{shown}");
+    assert!(
+        shown.contains("Next attempt at 2026-12-01 11:00:00"),
+        "{shown}"
+    );
+
+    let history = run_gradient_with_temp_home(&home, &["task", "channel", "history"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let history = String::from_utf8(history).unwrap();
+    assert!(
+        history.contains("2026-12-01 10:00:00  abc123") && history.contains("(tarball removed)"),
+        "{history}"
+    );
+}

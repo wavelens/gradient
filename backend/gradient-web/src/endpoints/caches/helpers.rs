@@ -6,24 +6,18 @@
 
 use super::refusal::CacheRefusal;
 use crate::access::can_read_store;
-use crate::authorization::{
-    DecodedRequest, decode_jwt, reject_job_token_without_project_credentials_or_privileged_actions,
-};
+use crate::authorization::try_authenticate_basic;
 use crate::client_ip::resolve_client_ip;
 use crate::error::{WebError, WebResult};
 use crate::helpers::OptionExt;
-use crate::ip_allowlist::is_allowed as ip_allowed;
-use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
 use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::http::HeaderMap;
-use base64::Engine;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use gradient_db::WebDb;
-use gradient_db::lookup::by_id;
 use gradient_graph::Demotion;
 use gradient_graph::Graph;
 use gradient_storage::NarSource;
@@ -34,48 +28,6 @@ use gradient_util::nix_hash::normalize_nar_hash;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use uuid::Uuid;
-
-async fn try_authenticate_basic(
-    db: &WebDb,
-    jwt_secret: &SecretString,
-    last_used_stamps: &Debounce<Uuid>,
-    headers: &HeaderMap,
-    client_ip: IpAddr,
-) -> WebResult<Option<(MUser, DecodedRequest)>> {
-    let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) else {
-        return Ok(None);
-    };
-    let Ok(val) = auth.to_str() else {
-        return Ok(None);
-    };
-    let Some(encoded) = val.strip_prefix("Basic ") else {
-        return Ok(None);
-    };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-        return Ok(None);
-    };
-    let Ok(creds) = String::from_utf8(bytes) else {
-        return Ok(None);
-    };
-    let Some(password) = creds.split_once(':').map(|(_, p)| p.to_string()) else {
-        return Ok(None);
-    };
-    let Ok(decoded) = decode_jwt(db, jwt_secret, last_used_stamps, password).await else {
-        return Ok(None);
-    };
-    if reject_job_token_without_project_credentials_or_privileged_actions(&decoded).is_err() {
-        return Ok(None);
-    }
-    if let Some(ctx) = decoded.api_key_context()
-        && !ip_allowed(client_ip, &ctx.allowed_ips)
-    {
-        return Err(SharedRefusal::SourceIpNotAllowed.into());
-    }
-    Ok(by_id::<EUser, _>(db, decoded.user_id())
-        .await?
-        .filter(|user| user.active)
-        .map(|user| (user, decoded)))
-}
 
 async fn require_cache_auth(
     db: &WebDb,

@@ -4,8 +4,8 @@
 use crate::api::{
     CreateTriggerRequest, CreatedEntityResponse, DuplicateTaskRequest, EntryPointMetricsResponse,
     EvaluationSummary, MakeTaskRequest, Paginated, PaginatedEntryPoints, PatchTaskRequest,
-    TaskDetailsResponse, TaskMetricsResponse, TaskResponse, TransferOwnershipRequest,
-    TriggerConfig, TriggerOut, UpdateTriggerRequest,
+    TaskChannelResponse, TaskDetailsResponse, TaskMetricsResponse, TaskResponse,
+    TransferOwnershipRequest, TriggerConfig, TriggerOut, UpdateTriggerRequest,
 };
 use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
@@ -160,6 +160,26 @@ impl TasksApi<'_> {
                 "tasks/{}/{}/details",
                 encode_url_component(project),
                 encode_url_component(proj)
+            ),
+            true,
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn channel(
+        &self,
+        project: &str,
+        task: &str,
+    ) -> Result<TaskChannelResponse, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::GET,
+            &format!(
+                "tasks/{}/{}/channel",
+                encode_url_component(project),
+                encode_url_component(task)
             ),
             true,
         )?;

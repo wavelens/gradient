@@ -167,6 +167,21 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: TaskTriggerCommands,
     },
+    /// Show the Nix channel the selected task publishes.
+    Channel {
+        #[command(subcommand)]
+        cmd: TaskChannelCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TaskChannelCommands {
+    /// Show the channel URL, the current update, the newest evaluation of the channel branch and the last failure to publish an update.
+    #[command(add = McpToolMayRunCommand)]
+    Show,
+    /// List the updates of the channel, newest first.
+    #[command(add = McpToolMayRunCommand)]
+    History,
 }
 
 #[derive(Subcommand, Debug)]
@@ -950,6 +965,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             task_subcommands::run_flake_input_subcommand(cmd, out).await
         }
         Commands::Trigger { cmd } => task_subcommands::run_task_trigger_subcommand(cmd, out).await,
+        Commands::Channel { cmd } => task_subcommands::run_task_channel_subcommand(cmd, out).await,
     }
 }
 

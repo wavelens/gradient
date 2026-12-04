@@ -197,6 +197,8 @@ gradient account switch work
 | `gradient task trigger test <TRIGGER>` | - | Fire the trigger now against the current head commit of the task. |
 | `gradient task trigger default <TRIGGER>` | - | Set the trigger to default. Manual evaluations use that branch. |
 | `gradient task trigger rotate-trigger-secret <TRIGGER>` | - | Replace the secret of a `post_request` trigger and print the new secret once. |
+| `gradient task channel show` | - | Show the channel URL, the current update, the newest evaluation of the channel branch and the last failure to publish an update. |
+| `gradient task channel history` | - | List the updates of the channel, newest first. |
 
 - `project create`, `task create`, `task duplicate`, `cache create`, `team create`, and `task evaluate` print the UUID of the new item. Pass `--json` to print `{"id", "name", "url"}` instead. Find the web page of the new item at `url`.
 - `project show`, `project create`, and `task create` also list missing prerequisites in text mode. See `Wait for a cache subscription before evaluation: gradient project cache add <cache>` for an example.
