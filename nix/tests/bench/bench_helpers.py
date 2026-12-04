@@ -18,6 +18,10 @@ def psql(query, database="gradient"):
     return server.succeed(psql_command(query, database)).strip()
 
 
+def postgres_log():
+    return psql("SELECT current_setting('data_directory') || '/' || pg_current_logfile();", database="postgres")
+
+
 def dump_json(query, path, database="gradient"):
     server.succeed(
         psql_command(f"SELECT coalesce(json_agg(t), '[]') FROM ({query}) t;", database) + f" > {path}"

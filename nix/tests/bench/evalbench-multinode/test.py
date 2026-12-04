@@ -11,7 +11,6 @@ EVALUATION_STATUS_NAME_TO_DATABASE_VALUE = {"Building": 3, "Waiting": 4, "Comple
 EVAL_TIMEOUT = 900
 # Eval cache segment uploads add one compaction delivery to the queue, due after 15 minutes. Waiting for that delivery can leave each phase idle. Leased rows move next_attempt_at forward, so a filter on due time can skip deliveries that are still in progress.
 EVAL_CACHE_COMPACT_PENDING_DELIVERY_KIND = 7
-POSTGRES_LOG = "/var/lib/postgresql/18/log/postgresql.log"
 server_trace_directory = "/var/lib/gradient/trace"
 worker_trace_directory = "/var/lib/gradient-worker/trace"
 CPUS = sorted(os.sched_getaffinity(0))
@@ -247,7 +246,7 @@ def heaviest_statements():
 def save_slow_statements(label):
     slowest = statements_ranked_by("max_exec_time")
     heaviest = statements_ranked_by("total_exec_time")
-    logged = server.succeed(f"cat {POSTGRES_LOG}")
+    logged = server.succeed(f"cat {postgres_log()}")
     text = f"by max time:\n{slowest}\n\nby total time:\n{heaviest}\n\n{logged}"
     (pathlib.Path(server.out_dir) / f"slow-statements-{label}.txt").write_text(text)
     print(f"slow statements of {label}:\n{text}")
@@ -387,7 +386,7 @@ def measure(token, task):
     banner(f"evaluate {task} on {workers} workers")
     wait_until_delivered()
     psql("SELECT pg_stat_statements_reset();")
-    server.succeed(f": > {POSTGRES_LOG}")
+    server.succeed(f": > {postgres_log()}")
     load_before = {node.name: cpu_seconds(node) for node in [server] + WORKER_NODES}
     span_sizes = {node.name: get_span_trace_file_sizes(node) for node in [server] + WORKER_NODES[:workers]}
     eval_id = api("POST", f"tasks/project/{task}/evaluate", token, body={})["id"]
