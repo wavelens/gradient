@@ -74,7 +74,7 @@ Gradient requires two secrets. Each one must contain 48 random bytes in base64.
 The server loads these files as systemd credentials. Leave ownership with root.
 
 !!! warning
-    Without `cryptFile`, no secret in the database can be recovered. Back up `cryptFile` together with the database.
+    Without `cryptFile`, no secret in the database can be recovered. Back up `cryptFile` together with the database, see [Back Up and Restore](../guides/back-up-and-restore.md).
 
 ## 3. Database
 
@@ -173,6 +173,7 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
 
 - [First Project](first-project.md) walks through the first user, project and build
 - [Add a Remote Worker](../guides/remote-worker.md) covers build machines outside the server host
+- [Back Up and Restore](../guides/back-up-and-restore.md) for the database, the secret files and the state directory
 - [Configuration](../reference/configuration.md) lists all server and worker options
 - The [options search](https://wavelens.github.io/gradient-search) indexes every NixOS option
 

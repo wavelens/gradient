@@ -105,7 +105,7 @@ Set up a cache, a project and a task by following [First Project](first-project.
     ```
 
 !!! warning
-    The standalone instance uses plain HTTP, a single worker and no backups. To run it for a team, deploy with the NixOS module from the [Quick Start](quick-start.md).
+    Standalone instances use plain HTTP, a single worker and no scheduled backups. See [Back Up and Restore](../guides/back-up-and-restore.md#standalone) for a manual copy of the database, secret files and state directory. Teams deploy Gradient with the NixOS module from [Quick Start](quick-start.md).
 
 ## Next Steps
 

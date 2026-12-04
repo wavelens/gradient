@@ -431,7 +431,7 @@ Can't check the output path of <drv>. The input has no known output path.
 - Instances of release 2.0.1 fail nearly all requests against a database that release 2.1 migrated. Queries for users, tasks, teams and integrations fail.
 - Servers on release 2.0.1 can delete the migration records for release 2.1 at startup on a database that release 2.1 migrated. Later starts of release 2.1 fail at the first migration.
 - Never start an older server against a migrated database.
-- Back up the database before the upgrade.
+- Back up the database before the upgrade, see [Back Up and Restore](../guides/back-up-and-restore.md).
 - Restore that backup, the only rollback.
 - NAR files that release 2.1 uploaded have no database rows after the restore. Storage sweep jobs in release 2.0.1 delete those files after the upload grace period.
 - The steps in migration `m20261221_000001` take an ACCESS EXCLUSIVE lock on `cached_path` inside one transaction. Multiple full scans of the table occur in that transaction. The lock is in place until the end of the migration on the first server start after the upgrade. Large instances see a delayed server start. Requests get no response from the cache during that time.
