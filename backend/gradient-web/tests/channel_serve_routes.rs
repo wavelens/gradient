@@ -15,7 +15,8 @@ use axum_test::TestServer;
 use base64::Engine;
 use gradient_entity::ids::*;
 use gradient_entity::{
-    api, channel_update, commit, evaluation, project, project_user, role, session, task, user,
+    api, cache, channel_update, commit, evaluation, project, project_user, role, session, task,
+    user,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{commit_id, task_id, user_id};
@@ -77,21 +78,7 @@ async fn create_channel_route_test_fixtures(
         },
     )
     .await;
-    let now = chrono::Utc::now().naive_utc();
-    insert::<api::Entity>(
-        &conn,
-        api::Model {
-            id: ApiId::now_v7(),
-            owned_by: user_id(),
-            name: "nix".into(),
-            key: gradient_web::authorization::hash_api_key(API_KEY),
-            last_used_at: now,
-            created_at: now,
-            permission: mask_from(&[Permission::ViewProject]),
-            ..Default::default()
-        },
-    )
-    .await;
+    insert_api_key_with_view_project_permission(&conn, API_KEY, user_id(), None, None).await;
     insert::<commit::Entity>(
         &conn,
         commit::Model {
@@ -162,8 +149,34 @@ async fn create_channel_route_test_fixtures(
     }
 }
 
-fn basic_auth_header() -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("nix:GRAD{API_KEY}"));
+async fn insert_api_key_with_view_project_permission(
+    conn: &DatabaseConnection,
+    raw: &str,
+    owner: UserId,
+    project: Option<ProjectId>,
+    cache: Option<CacheId>,
+) {
+    let now = chrono::Utc::now().naive_utc();
+    insert::<api::Entity>(
+        conn,
+        api::Model {
+            id: ApiId::now_v7(),
+            owned_by: owner,
+            name: raw[..8].into(),
+            key: gradient_web::authorization::hash_api_key(raw),
+            last_used_at: now,
+            created_at: now,
+            permission: mask_from(&[Permission::ViewProject]),
+            project,
+            cache,
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+fn basic_auth_header(raw: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("nix:GRAD{raw}"));
     format!("Basic {encoded}")
 }
 
@@ -243,7 +256,7 @@ async fn private_project_channel_basic_auth() {
     let redirect = setup
         .server
         .get(&format!("{CHANNEL}/nixexprs.tar.xz"))
-        .add_header("authorization", basic_auth_header())
+        .add_header("authorization", basic_auth_header(API_KEY))
         .await;
     redirect.assert_status(StatusCode::FOUND);
     assert_eq!(
@@ -257,7 +270,7 @@ async fn private_project_channel_basic_auth() {
             "{CHANNEL}/updates/{}/nixexprs.tar.xz",
             setup.current
         ))
-        .add_header("authorization", basic_auth_header())
+        .add_header("authorization", basic_auth_header(API_KEY))
         .await;
     tarball.assert_status_ok();
     assert_eq!(tarball.as_bytes().as_ref(), TARBALL);
@@ -368,5 +381,123 @@ async fn test_get_channel_returns_url_update_evaluation_history() {
     );
     assert!(channel["history"][1]["tarball_url"].is_null());
     assert!(channel["last_failure"].is_null());
+    setup.db.finish().await;
+}
+
+#[tokio::test]
+async fn basic_auth_key_for_other_scope_redirects_to_public_tarball() {
+    let setup = create_channel_route_test_fixtures(
+        rows::public_project(),
+        TaskKind::BuildAndPublishChannel,
+    )
+    .await;
+    let conn = setup.db.connection();
+    let other_project_id = ProjectId::now_v7();
+    insert::<project::Entity>(
+        &conn,
+        rows::project_with_id(other_project_id, "other-project"),
+    )
+    .await;
+    insert::<cache::Entity>(&conn, rows::cache()).await;
+    let binary_cache_api_key = "d".repeat(64);
+    let other_project_api_key = "e".repeat(64);
+    insert_api_key_with_view_project_permission(
+        &conn,
+        &binary_cache_api_key,
+        user_id(),
+        None,
+        Some(gradient_fixtures::ids::cache_id()),
+    )
+    .await;
+    insert_api_key_with_view_project_permission(
+        &conn,
+        &other_project_api_key,
+        user_id(),
+        Some(other_project_id),
+        None,
+    )
+    .await;
+
+    for raw in [&binary_cache_api_key, &other_project_api_key] {
+        let redirect = setup
+            .server
+            .get(&format!("{CHANNEL}/nixexprs.tar.xz"))
+            .add_header("authorization", basic_auth_header(raw))
+            .await;
+        redirect.assert_status(StatusCode::FOUND);
+        assert_eq!(
+            redirect.header("location"),
+            update_tarball_url(setup.current).as_str()
+        );
+        let tarball = setup
+            .server
+            .get(&format!(
+                "{CHANNEL}/updates/{}/nixexprs.tar.xz",
+                setup.current
+            ))
+            .add_header("authorization", basic_auth_header(raw))
+            .await;
+        tarball.assert_status_ok();
+        assert_eq!(tarball.as_bytes().as_ref(), TARBALL);
+    }
+    setup.db.finish().await;
+}
+
+#[tokio::test]
+async fn private_project_non_member_api_key_404_unknown_api_key_401_basic() {
+    let setup =
+        create_channel_route_test_fixtures(rows::project(), TaskKind::BuildAndPublishChannel).await;
+    let conn = setup.db.connection();
+    let non_member_user_id = UserId::now_v7();
+    insert::<user::Entity>(
+        &conn,
+        user::Model {
+            id: non_member_user_id,
+            username: "non-member".into(),
+            email: "non-member@example.com".into(),
+            ..rows::user()
+        },
+    )
+    .await;
+    let non_member_api_key = "f".repeat(64);
+    insert_api_key_with_view_project_permission(
+        &conn,
+        &non_member_api_key,
+        non_member_user_id,
+        None,
+        None,
+    )
+    .await;
+
+    let tarball = format!("{CHANNEL}/updates/{}/nixexprs.tar.xz", setup.current);
+    for path in [
+        CHANNEL.to_owned(),
+        format!("{CHANNEL}/nixexprs.tar.xz"),
+        tarball.clone(),
+    ] {
+        setup
+            .server
+            .get(&path)
+            .add_header("authorization", basic_auth_header(&non_member_api_key))
+            .await
+            .assert_status_not_found();
+    }
+    setup
+        .server
+        .get("/channel/missing-project/test-task")
+        .add_header("authorization", basic_auth_header(&non_member_api_key))
+        .await
+        .assert_status_not_found();
+
+    let refused = setup
+        .server
+        .get(&tarball)
+        .add_header("authorization", basic_auth_header(&"0".repeat(64)))
+        .await;
+    refused.assert_status(StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused.header("www-authenticate"),
+        "Basic realm=\"Gradient\""
+    );
     setup.db.finish().await;
 }

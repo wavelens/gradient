@@ -53,15 +53,24 @@ pub(crate) fn channel_update_from_row(channel_url: &str, update: MChannelUpdate)
     }
 }
 
-/// Private projects, missing projects and invalid credentials all return the same 401. Nix can
-/// retry with its netrc entry, so the response doesn't reveal which projects exist.
+/// Public projects skip the credential check. Requests from Nix carry the netrc entry for that
+/// host on every call. Keys pinned to a cache or another project reject a channel that is
+/// otherwise public. A private project and a nonexistent project both return 401 without valid
+/// credentials. Both return 404 with valid credentials when the caller can't read the task. The
+/// response doesn't reveal which projects exist.
 async fn authenticate_channel_task(
     state: &ServerState,
     peer: Option<SocketAddr>,
     headers: &HeaderMap,
     project: String,
     task: String,
-) -> WebResult<MTask> {
+) -> WebResult<(MProject, MTask)> {
+    let db = state.db();
+    if let Some(project_task) = get_any_task_by_name(&db, project.clone(), task.clone()).await?
+        && project_task.0.public
+    {
+        return Ok(project_task);
+    }
     let peer_ip = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| peer.ip());
     let client_ip = resolve_client_ip(headers, peer_ip, &state.config.network.trusted_proxies);
     let credentials = try_authenticate_basic(
@@ -72,23 +81,18 @@ async fn authenticate_channel_task(
         client_ip,
     )
     .await?;
-    let db = state.db();
-    match credentials {
-        Some((user, decoded)) => Ok(load_task(
-            &db,
-            Caller::User(&user),
-            decoded.api_key_context(),
-            project,
-            task,
-            TaskAccess::Readable,
-        )
-        .await?
-        .1),
-        None => match get_any_task_by_name(&db, project, task).await? {
-            Some((project, task)) if project.public => Ok(task),
-            _ => Err(ChannelDownloadRefusal::AuthenticationRequired.into()),
-        },
-    }
+    let Some((user, decoded)) = credentials else {
+        return Err(ChannelDownloadRefusal::AuthenticationRequired.into());
+    };
+    load_task(
+        &db,
+        Caller::User(&user),
+        decoded.api_key_context(),
+        project,
+        task,
+        TaskAccess::Readable,
+    )
+    .await
 }
 
 async fn get_latest_channel_update(
@@ -97,14 +101,16 @@ async fn get_latest_channel_update(
     headers: &HeaderMap,
     project: String,
     task: String,
-) -> WebResult<MChannelUpdate> {
-    let task = authenticate_channel_task(state, peer, headers, project, task).await?;
+) -> WebResult<(String, MChannelUpdate)> {
+    let (project, task) = authenticate_channel_task(state, peer, headers, project, task).await?;
     if task.kind != TaskKind::BuildAndPublishChannel {
         return Err(ChannelDownloadRefusal::NotAChannelTask.into());
     }
-    Ok(latest_channel_update(&state.web_db, task.id)
+    let update = latest_channel_update(&state.web_db, task.id)
         .await?
-        .ok_or(ChannelDownloadRefusal::NoUpdateYet)?)
+        .ok_or(ChannelDownloadRefusal::NoUpdateYet)?;
+    let channel_url = task_channel_url(&state.config.server.serve_url, &project.name, &task.name);
+    Ok((channel_url, update))
 }
 
 pub(crate) async fn add_basic_auth_challenge(mut response: Response) -> Response {
@@ -133,7 +139,7 @@ pub async fn get_channel_task_state(
     headers: HeaderMap,
     Path((project, task)): Path<(String, String)>,
 ) -> WebResult<Json<TaskCommitUpdateResponse>> {
-    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    let (_, update) = get_latest_channel_update(&state, peer, &headers, project, task).await?;
     Ok(Json(TaskCommitUpdateResponse {
         commit: hex::encode(&update.commit_hash),
         update: update.id,
@@ -157,8 +163,8 @@ pub async fn redirect_to_current_tarball(
     headers: HeaderMap,
     Path((project, task)): Path<(String, String)>,
 ) -> WebResult<Response> {
-    let channel_url = task_channel_url(&state.config.server.serve_url, &project, &task);
-    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    let (channel_url, update) =
+        get_latest_channel_update(&state, peer, &headers, project, task).await?;
     let tarball_url = channel_update_tarball_url(&channel_url, update.id);
     Response::builder()
         .status(StatusCode::FOUND)
@@ -186,7 +192,7 @@ pub async fn get_channel_git_revision(
     headers: HeaderMap,
     Path((project, task)): Path<(String, String)>,
 ) -> WebResult<Response> {
-    let update = get_latest_channel_update(&state, peer, &headers, project, task).await?;
+    let (_, update) = get_latest_channel_update(&state, peer, &headers, project, task).await?;
     Response::builder()
         .header(
             header::CONTENT_TYPE,
@@ -217,7 +223,7 @@ pub async fn stream_channel_update_tarball(
     headers: HeaderMap,
     Path((project, task, update)): Path<(String, String, ChannelUpdateId)>,
 ) -> WebResult<Response> {
-    let task = authenticate_channel_task(&state, peer, &headers, project, task).await?;
+    let (_, task) = authenticate_channel_task(&state, peer, &headers, project, task).await?;
     let update = get_channel_update_by_id(&state.web_db, update)
         .await?
         .filter(|update| update.task == task.id)
