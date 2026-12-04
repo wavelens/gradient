@@ -26,6 +26,7 @@ mod m20270124_000000_add_project_nix_channels;
 mod m20270125_000000_add_evaluation_flake_commit_and_channel_pin;
 mod m20270126_000000_create_channel_trigger_version;
 mod m20270127_000000_add_task_kind_and_channel_branch;
+mod m20270128_000000_create_channel_update_and_queue_trigger;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -121,6 +122,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270125_000000_add_evaluation_flake_commit_and_channel_pin::Migration),
             Box::new(m20270126_000000_create_channel_trigger_version::Migration),
             Box::new(m20270127_000000_add_task_kind_and_channel_branch::Migration),
+            Box::new(m20270128_000000_create_channel_update_and_queue_trigger::Migration),
         ]
     }
 }

@@ -143,7 +143,17 @@ async fn consume(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
             requeue_legacy_task_event_commit_status_post_as_check(ctx, row).await
         }
         PendingDeliveryKind::CommitStatusCheckDelivery => post_commit_status(ctx, row).await,
+        PendingDeliveryKind::ChannelAdvance => deliver_channel_advance(ctx, row).await,
     }
+}
+
+async fn deliver_channel_advance(ctx: &EffectsCtx, row: &PendingDelivery) -> Result<()> {
+    gradient_db::channel_updates::publish_channel_update(
+        &ctx.db(),
+        TaskId::new(uuid_field(row, "task")?),
+        EvaluationId::new(uuid_field(row, "evaluation")?),
+    )
+    .await
 }
 
 fn failed_delivery_error_to_outcome(e: &anyhow::Error) -> Outcome {

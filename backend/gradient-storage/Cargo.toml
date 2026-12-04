@@ -52,6 +52,7 @@ zstd                           = { workspace = true }
 
 async-compression = { workspace = true }
 tar               = { workspace = true }
+xz2               = { workspace = true }
 
 [dev-dependencies]
 gradient-util = { workspace = true, features = ["test-functions"] }

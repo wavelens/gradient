@@ -906,6 +906,24 @@ impl NarStore {
         Ok(jobs.into_iter().collect())
     }
 
+    pub async fn upload_tarball(&self, key: &str, staged: &std::path::Path) -> Result<()> {
+        self.adopt_into(Path::from(format!("{}{key}", self.prefix)), staged)
+            .await
+    }
+
+    pub async fn open_channel_tarball_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<(u64, BoxStream<'static, Result<Bytes>>)>> {
+        self.get_stream_object(&Path::from(format!("{}{key}", self.prefix)), None)
+            .await
+    }
+
+    pub async fn delete_channel_tarball(&self, key: &str) -> Result<()> {
+        self.delete_object(&Path::from(format!("{}{key}", self.prefix)))
+            .await
+    }
+
     pub fn shards() -> Vec<String> {
         let chars = gradient_util::nix_hash::NIX32_CHARS;
         chars
@@ -1042,6 +1060,11 @@ const EXEC_OUTPUTS_DIR: &str = "exec-outputs";
 
 pub fn exec_output_key(job: uuid::Uuid, path: &str) -> String {
     format!("{EXEC_OUTPUTS_DIR}/{job}/{path}")
+}
+
+/// The object key for a channel tarball is `channel-tarballs/{task}/{update}.tar.xz`. `task` is the channel task ID. `update` is the ID of a `channel_update` row. `channel_update.tarball` stores the key.
+pub fn channel_tarball_key(task: uuid::Uuid, update: uuid::Uuid) -> String {
+    format!("channel-tarballs/{task}/{update}.tar.xz")
 }
 
 async fn local_stream(
@@ -1878,6 +1901,36 @@ mod tests {
             buf.extend_from_slice(&c.unwrap());
         }
         assert_eq!(buf, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn channel_tarball_is_uploaded_streamed_and_deleted_by_key() {
+        let (dir, store) = local_store();
+        let key = channel_tarball_key(uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let staged = dir.path().join("tarball.partial");
+        tokio::fs::write(&staged, b"tarball").await.unwrap();
+
+        store.upload_tarball(&key, &staged).await.unwrap();
+        let (size, mut stream) = store
+            .open_channel_tarball_stream(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut read = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            read.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!((size, read.as_slice()), (7, b"tarball".as_slice()));
+
+        store.delete_channel_tarball(&key).await.unwrap();
+        store.delete_channel_tarball(&key).await.unwrap();
+        assert!(
+            store
+                .open_channel_tarball_stream(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     async fn adopt_output(dir: &TempDir, store: &NarStore, job: uuid::Uuid, path: &str) {

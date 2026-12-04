@@ -172,6 +172,10 @@ impl CacheMaintenance {
             "upload-session GC",
             blobs::cleanup_expired_upload_sessions(&self.db).await,
         );
+        log_failure(
+            "channel tarball retention",
+            gradient_db::maintenance::gc::cleanup_old_channel_tarballs(&self.db).await,
+        );
         Ok(())
     }
 }

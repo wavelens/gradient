@@ -49,3 +49,8 @@ gradient-fixtures = { workspace = true }
 clap     = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+
+harmonia-file-nar = { workspace = true }
+tar               = { workspace = true }
+xz2               = { workspace = true }
+zstd              = { workspace = true }
