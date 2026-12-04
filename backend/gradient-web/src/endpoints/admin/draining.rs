@@ -11,7 +11,7 @@ use crate::extractors::JsonBody;
 use axum::{Extension, Json, extract::State};
 use gradient_core::ServerState;
 use gradient_scheduler::Scheduler;
-use gradient_types::BaseResponse;
+use gradient_types::{BaseResponse, MUser};
 use tracing::info;
 
 use crate::error::{WebError, WebResult};
@@ -23,24 +23,25 @@ pub use gradient_api_types::{DrainingResponse, SetDrainingRequest};
     path = "/draining",
     operation_id = "setDraining",
     tag = "admin",
-    summary = "Toggle instance draining",
-    description = "Enables or disables draining for the instance. While draining, the\nscheduler stops dispatching queued evaluations and builds, and every\nin-flight evaluation waits (`Waiting`, reason `draining`) so the\nserver can be stopped safely. When draining ends, evaluations with a\nfinished walk go back to `Building` and the others to `Queued`.\n\nDraining is in-memory only, so it always clears on the next server\nstartup, and the waiting evaluations return automatically.\n\nRequires `superuser`.",
+    summary = "Toggle fleet draining",
+    description = "Enable or disable draining for all server instances that share a database. Instances don't distribute queued evaluations, builds, or exec jobs while draining. All evaluations in progress wait (`Waiting`, reason `draining`). Server shutdown is safe during draining. Evaluations that completed the walk return to `Building` at the end of draining. Other evaluations return to `Queued`.\n\nServer instances keep the draining state in the database. Server restarts don't clear the draining state. A superuser can turn draining off.\n\n`superuser` is mandatory.",
     request_body = SetDrainingRequest,
     responses((status = OK, description = "Draining state applied", body = DrainingResponse), WebError)
 )]
 pub async fn set_draining(
     State(state): State<Arc<ServerState>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
+    Extension(user): Extension<MUser>,
     JsonBody(req): JsonBody<SetDrainingRequest>,
 ) -> WebResult<Json<BaseResponse<DrainingResponse>>> {
-    scheduler.draining.set(req.enabled).await;
-
-    let evaluations = if req.enabled {
-        gradient_db::evaluations::draining::wait_active_evals_for_draining(&state.worker_db).await
-    } else {
-        gradient_db::evaluations::draining::resume_drained_evals(&state.worker_db).await
-    }
+    let evaluations = gradient_db::evaluations::draining::set_draining(
+        &state.worker_db,
+        req.enabled,
+        Some(user.id),
+    )
+    .await
     .context("apply the draining transition")?;
+    scheduler.draining.set(req.enabled).await;
 
     info!(enabled = req.enabled, evaluations, "draining toggled");
 

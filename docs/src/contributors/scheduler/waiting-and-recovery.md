@@ -41,7 +41,7 @@ The waiting pass `refresh_waiting_state` (`gradient-scheduler/src/waiting_state.
 | `workers { unmet, connected_workers, available_architectures }` | `Building` with no worker that can fit the `(architecture, required_features)` of any blocking shared build | To `Building` once one worker can fit. To `Aborted` after 300 s on the same `unmet` set, unless `wait_for_workers` can be set on the task | Waiting pass |
 | `graph_stuck { pending_shared_builds }` | `Building` with a fitting worker for every blocking shared build, yet none can be handed out | To `Building` once the heal can free a shared build | Waiting pass |
 | `upstream_caches { pending_shared_builds, failing_upstream_caches }` | `Building` with a fitting worker, but a blocking shared build without an [upstream answer](upstream-substitution.md#no-answer). The list holds every upstream cache with errors in the last 5 minutes | To `Building` once every upstream cache can answer | Waiting pass |
-| `draining` | Every in-flight evaluation during an instance drain | At the end of draining or at startup (`resume_drained_evals`): to `Building` when the walk had finished (`status_after_draining`), otherwise to `Queued` | Waiting pass |
+| `draining` | Every in-flight evaluation during a fleet drain | End of drain (`set_draining`): completed walks lead to `Building` (`status_after_draining`). Other cases lead to `Queued`. The server can keep the waiting state at server start while the stored `fleet_settings.draining` flag is on. | Waiting pass |
 | `approval`, `no_cache` | Trigger conditions | Webhook and cache hooks (`gradient-ci/src/unpark.rs`) | Never touched by the waiting pass |
 | `cache_storage_full` | `Queued` with every writable project cache full, before the job enters the queue | To `Queued` by cache maintenance (`unpark_storage_full_all`) once one cache has room | Eval dispatch pass (`gradient-scheduler/src/full_caches.rs`) |
 
@@ -87,7 +87,7 @@ Returned jobs go back to the pending jobs. The server can score such a job again
 
 ## Startup Recovery
 
-At server start, `gradient-web/src/lib.rs` runs `recover_interrupted_work` (`gradient-db/src/maintenance/recovery.rs`) one time. `unpark_draining_evals` can only start after that. The function restores work left behind by the previous run.
+`gradient-web/src/lib.rs` can execute `recover_interrupted_work` (`gradient-db/src/maintenance/recovery.rs`) once at server startup and then read the saved draining flag (`Draining::reload_from_postgres`). This function can restore work left by the previous run.
 
 1. **Assignments:** open `dispatched_job` rows of a cluster attempt go to `Abandoned`, except the rows of an attempt kept in step 5. Other open rows stay open so their worker can [reclaim](../proto/jobs.md#abort-and-lost-workers) them.
 2. **Attempts:** build attempts in `Running` state go to `Aborted`.

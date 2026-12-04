@@ -738,12 +738,16 @@ pub async fn serve_web(
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
-    match gradient_db::evaluations::draining::resume_drained_evals(&state.worker_db).await {
-        Ok(n) if n > 0 => {
-            tracing::warn!(evaluations = n, "recovered evaluations parked by draining")
-        }
-        Ok(_) => {}
-        Err(e) => tracing::error!(error = ?e, "failed to recover draining-parked evaluations"),
+    match scheduler
+        .draining
+        .reload_from_postgres(&state.worker_db)
+        .await
+    {
+        Ok(true) => tracing::warn!(
+            "Fleet-wide draining is on. Server instances don't hand out new jobs until a superuser ends draining."
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::error!(error = ?e, "Failed to read the fleet draining state."),
     }
 
     endpoints::github_app_page_url_from_cache_or_refresh_in_background(

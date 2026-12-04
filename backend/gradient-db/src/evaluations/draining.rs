@@ -5,10 +5,60 @@
  */
 
 use gradient_entity::evaluation::EvaluationStatus;
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use gradient_entity::fleet_settings::{
+    ActiveModel as AFleetSettings, Column as CFleetSettings, Entity as EFleetSettings, ROW_ID,
+};
+use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
+    TransactionSession, TransactionTrait,
+};
 
 use gradient_types::*;
+
+use crate::notifications::{NotifyChannel, notify_channel};
+
+pub async fn fleet_draining<C: ConnectionTrait>(conn: &C) -> Result<bool, DbErr> {
+    Ok(EFleetSettings::find_by_id(ROW_ID)
+        .one(conn)
+        .await?
+        .is_some_and(|settings| settings.draining))
+}
+
+pub async fn set_draining<C: TransactionTrait>(
+    db: &C,
+    enabled: bool,
+    changed_by: Option<UserId>,
+) -> Result<u64, DbErr> {
+    let txn = db.begin().await?;
+    EFleetSettings::insert(AFleetSettings {
+        id: Set(ROW_ID),
+        draining: Set(enabled),
+        changed_at: Set(Some(now())),
+        changed_by: Set(changed_by),
+    })
+    .on_conflict(
+        OnConflict::column(CFleetSettings::Id)
+            .update_columns([
+                CFleetSettings::Draining,
+                CFleetSettings::ChangedAt,
+                CFleetSettings::ChangedBy,
+            ])
+            .to_owned(),
+    )
+    .exec(&txn)
+    .await?;
+
+    let evaluations = if enabled {
+        wait_active_evals_for_draining(&txn).await?
+    } else {
+        resume_drained_evals(&txn).await?
+    };
+    notify_channel(&txn, NotifyChannel::FleetSettings).await?;
+    txn.commit().await?;
+
+    Ok(evaluations)
+}
 
 pub async fn wait_active_evals_for_draining<C: ConnectionTrait>(conn: &C) -> Result<u64, DbErr> {
     let res = crate::status::evaluation_change(EvaluationStatus::WAIT_FOR_DRAINING)

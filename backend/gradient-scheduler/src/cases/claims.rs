@@ -2471,3 +2471,37 @@ async fn c43_a_rejected_build_is_not_offered_back_to_the_rejecting_worker() {
 
     case.finish().await;
 }
+
+#[tokio::test]
+async fn c44_a_fleet_drain_refuses_claims_of_an_instance_with_a_stale_cache_and_outlives_a_restart()
+{
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    let a = case.key(A).await;
+
+    second.resync_startable_set().await;
+    assert!(second.pending(&a).await, "after 1: I2.pending(build:A)");
+    second.check("step 1").await;
+
+    case.drain_server(true).await;
+    assert!(
+        !second.scheduler.draining.is_draining().await,
+        "after 2: I2 still caches no drain"
+    );
+
+    let refused = second.request_job(W2, JobKind::Build).await;
+    assert!(refused.is_none(), "after 3: result == nothing");
+    assert_eq!(case.assignments(&a).await, vec![], "after 3: dj(build:A)");
+    second.check("step 3").await;
+
+    second.restart_server().await;
+    assert!(
+        second.scheduler.draining.is_draining().await,
+        "after 4: I2 reads the drain at start"
+    );
+    second.check("step 4").await;
+
+    second.finish().await;
+    case.finish().await;
+}

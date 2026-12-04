@@ -17,7 +17,7 @@ Superusers open **Admin** in the header. Operations and lists in this area affec
 
 ## Draining
 
-Instance draining can block distribution of new jobs and allow running evaluations to finish. A server restart can clear this flag. Stopping without draining is safe. The server can re-queue interrupted work on the next startup.
+Draining can block new job dispatch on all server instances that share the database. Running evaluations wait. Database rows hold this flag across server restarts. The flag can stay on until superusers select **Disable Draining**. Admins can stop a server without draining. The server can requeue interrupted work at next start.
 
 Start **Drain** on a single worker. That worker can finish the jobs in flight and receive no new jobs. The worker can keep its connection open. Use **Undrain** to end the drain. Team administrators can use the same button on the workers page for their team. A worker can also start a drain after `SIGTERM`. The **Draining** badge can show that state. The UI can omit the **Undrain** button. Worker restarts end the drain.
 
