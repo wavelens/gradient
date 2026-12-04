@@ -8,7 +8,7 @@ mod entry_points;
 
 use super::TriggerError;
 use super::flake_snapshot::snapshot_flake_input_overrides;
-use super::new_evaluation::{ensure_no_active_evaluation, link_to_previous};
+use super::new_evaluation::{copy_channel_pins, ensure_no_active_evaluation, link_to_previous};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
@@ -77,12 +77,15 @@ where
         walk_mode: prev_eval.walk_mode,
         building_started_at: (!retry_must_walk_again).then_some(now),
         finished_at: (initial_status == EvaluationStatus::Completed).then_some(now),
+        flake_generated: prev_eval.flake_generated,
+        commit_was_branch_head: prev_eval.commit_was_branch_head,
         ..Default::default()
     }
     .into_active_model();
 
     let new_eval = aevaluation.insert(db).await?;
     link_to_previous(db, &new_eval).await?;
+    copy_channel_pins(db, prev_eval.id, new_eval_id).await?;
 
     snapshot_flake_input_overrides(db, task.id, new_eval.id).await?;
 

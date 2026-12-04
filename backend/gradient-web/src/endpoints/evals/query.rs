@@ -30,7 +30,9 @@ use crate::endpoints::evals::types::entry_point_brief_from_row_and_build_status;
 use crate::endpoints::evals::types::evaluation_message_response_from_message_row_and_entry_point_ids;
 use crate::endpoints::evals::types::new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration;
 use crate::endpoints::tasks::EvaluationTriggerSummary;
+use gradient_api_types::NixChannelPin;
 use gradient_entity::build::BuildStatus;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 #[utoipa::path(
     get,
@@ -166,6 +168,20 @@ pub async fn get_evaluation(
         }
         None => None,
     };
+    let pinned_channel_versions = EEvaluationChannelPin::find()
+        .filter(CEvaluationChannelPin::Evaluation.eq(evaluation.id))
+        .order_by_asc(CEvaluationChannelPin::Name)
+        .all(&state.web_db)
+        .await?
+        .into_iter()
+        .map(|pin| NixChannelPin {
+            name: pin.name,
+            url: pin.url,
+            locked_url: pin.locked_url,
+            nar_hash: pin.nar_hash,
+            last_modified: pin.last_modified,
+        })
+        .collect();
     let started_at = evaluation.started_at();
     let res = BaseResponse {
         error: false,
@@ -199,6 +215,8 @@ pub async fn get_evaluation(
             waiting_reason,
             progress,
             expected_thunks,
+            flake_generated: evaluation.flake_generated,
+            pinned_channel_versions,
             history,
         },
     };

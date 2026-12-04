@@ -1195,6 +1195,8 @@ export type EvaluationResponse = EvaluationAbortReplacementRetryPhaseStartsAndEx
   waiting_reason?: WaitingReason | null;
   progress?: EvaluationProgress | null;
   expected_thunks?: number | null;
+  flake_generated?: boolean;
+  pinned_channel_versions?: NixChannelPin[];
 };
 
 export type EvaluationStatus = "Queued" | "EvaluatingFlake" | "EvaluatingDerivation" | "Building" | "Waiting" | "Completed" | "Failed" | "Aborted" | "Fetching";
@@ -2093,6 +2095,14 @@ export interface NixCacheInfo {
   WantMassQuery: boolean;
   StoreDir: string;
   Priority: number;
+}
+
+export interface NixChannelPin {
+  name: string;
+  url: string;
+  locked_url: string;
+  nar_hash: string;
+  last_modified: number;
 }
 
 export interface NixPathInfo {

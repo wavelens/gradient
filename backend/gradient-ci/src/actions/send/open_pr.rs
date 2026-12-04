@@ -52,6 +52,14 @@ pub(crate) async fn execute_open_pr(
         .parse()
         .map_err(|_| ActionError::InvalidEvaluationId)?;
 
+    let flake_generated = by_id::<EEvaluation, _>(&ctx.db.worker_db, evaluation_id)
+        .await
+        .context("load evaluation")?
+        .is_some_and(|evaluation| evaluation.flake_generated);
+    if flake_generated {
+        return Ok(no_op());
+    }
+
     let sidecar = EEvaluationInputUpdate::find()
         .filter(CEvaluationInputUpdate::Evaluation.eq(evaluation_id))
         .one(&ctx.db.worker_db)

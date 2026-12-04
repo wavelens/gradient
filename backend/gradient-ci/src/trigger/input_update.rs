@@ -27,6 +27,7 @@ impl InputUpdateOutcome {
 pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
+    task_branch_key: &str,
     base_commit_hash: Vec<u8>,
     trigger: Option<TaskTriggerId>,
 ) -> Result<InputUpdateOutcome, TriggerError> {
@@ -56,6 +57,13 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
 
     let tracked: Vec<String> = overrides.into_iter().map(|o| o.input_name).collect();
     if tracked.is_empty() {
+        return Ok(InputUpdateOutcome::NotConfigured);
+    }
+
+    if gradient_db::evaluations::branch::newest_on_branch(db, task.id, task_branch_key)
+        .await?
+        .is_some_and(|newest| newest.flake_generated)
+    {
         return Ok(InputUpdateOutcome::NotConfigured);
     }
 

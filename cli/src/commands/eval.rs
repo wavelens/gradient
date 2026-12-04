@@ -82,6 +82,12 @@ pub fn subprocess_flags(args: &[String]) -> Option<bool> {
 pub fn run(args: EvalArgs) -> std::io::Result<()> {
     let system = attr_spec::default_nix_system();
     let (flake_ref, wildcards) = split_installables(&args.patterns, &system);
+    if Path::new(&flake_ref).is_dir() && !attr_spec::has_flake_nix(Path::new(&flake_ref)) {
+        Output::new(false).err(
+            ExitKind::Usage,
+            "No flake.nix in this directory. Use `gradient eval` for flakes only. Run `gradient build` to evaluate `default.nix` on the server with the project's Nix channels.",
+        );
+    }
     let flake_ref = resolve_flake_ref(&flake_ref);
 
     tokio::runtime::Builder::new_multi_thread()

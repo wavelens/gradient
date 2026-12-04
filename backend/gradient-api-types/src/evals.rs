@@ -458,8 +458,21 @@ pub struct EvaluationResponse {
     pub progress: Option<EvaluationProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_thunks: Option<u64>,
+    #[serde(default)]
+    pub flake_generated: bool,
+    #[serde(default)]
+    pub pinned_channel_versions: Vec<NixChannelPin>,
     #[serde(flatten)]
     pub history: EvaluationAbortReplacementRetryPhaseStartsAndExpectedDuration,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
+pub struct NixChannelPin {
+    pub name: String,
+    pub url: String,
+    pub locked_url: String,
+    pub nar_hash: String,
+    pub last_modified: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq, utoipa::ToSchema)]

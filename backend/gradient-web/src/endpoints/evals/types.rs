@@ -103,6 +103,8 @@ mod tests {
             waiting_reason: None,
             expected_thunks: progress.as_ref().map(|_| 450),
             progress,
+            flake_generated: false,
+            pinned_channel_versions: vec![],
             history: Default::default(),
         })
         .unwrap()

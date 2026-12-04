@@ -929,3 +929,61 @@ async fn v15_evaluation_with_no_derivations_stays_evaluating_flake_after_lost_st
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn v16_a_generated_flake_without_matching_attribute_fails_with_the_legacy_packages_hint() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::EvaluatingFlake)
+            .evaluation_option(|e| e.flake_generated = true),
+    )
+    .await;
+
+    stream_completed(&case, e1).await;
+
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Failed,
+        "after 1: evaluation(E1).status"
+    );
+    let messages = case.db.error_messages(e1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("legacyPackages.x86_64-linux.*"),
+        "{messages:?}"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn v17_a_generated_flake_with_an_entry_point_completes() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .only_evaluate()
+            .evaluation_option(|e| e.flake_generated = true),
+    )
+    .await;
+
+    case.walk(
+        case.tasked(
+            e1,
+            vec![with_attr(drv(A, &[]), "legacyPackages.x86_64-linux.a")],
+        )
+        .await,
+    )
+    .await;
+    stream_completed(&case, e1).await;
+
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Completed,
+        "after 2: evaluation(E1).status"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}

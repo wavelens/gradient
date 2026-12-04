@@ -20020,6 +20020,12 @@ components:
             - 'null'
             format: int64
             minimum: 0
+          flake_generated:
+            type: boolean
+          pinned_channel_versions:
+            type: array
+            items:
+              $ref: '#/components/schemas/NixChannelPin'
     EvaluationStatus:
       type: string
       enum:
@@ -22720,6 +22726,26 @@ components:
         Priority:
           type: integer
           format: int32
+    NixChannelPin:
+      type: object
+      required:
+      - name
+      - url
+      - locked_url
+      - nar_hash
+      - last_modified
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        locked_url:
+          type: string
+        nar_hash:
+          type: string
+        last_modified:
+          type: integer
+          format: int64
     NixPathInfo:
       type: object
       required:

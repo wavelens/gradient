@@ -260,6 +260,7 @@ async fn restart_with_all_cached_inserts_completed_eval() {
             last_insert_id: 0,
             rows_affected: 1,
         }])
+        .append_query_results([Vec::<gradient_entity::evaluation_channel_pin::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
         .append_query_results([vec![make_entry_point(new_eval_id, drv_a)]])
         .append_query_results([vec![make_entry_point(new_eval_id, drv_b)]])
@@ -318,6 +319,7 @@ async fn restart_with_one_failed_inserts_a_manual_retry_eval_and_inherits_the_na
             last_insert_id: 0,
             rows_affected: 1,
         }])
+        .append_query_results([Vec::<gradient_entity::evaluation_channel_pin::Model>::new()])
         .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
         .append_query_results([vec![make_entry_point(new_eval_id, drv_a)]])
         .append_query_results([vec![make_entry_point(new_eval_id, drv_b)]])
@@ -405,7 +407,7 @@ async fn input_update_noop_without_open_pr_action() {
         .append_query_results([Vec::<gradient_entity::task_action::Model>::new()])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -419,7 +421,7 @@ async fn input_update_noop_without_tracked_inputs() {
         .append_query_results([Vec::<gradient_entity::task_flake_input_override::Model>::new()])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -437,7 +439,7 @@ async fn input_update_pinned_override_blocks_run() {
         )]])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::NotConfigured);
@@ -452,6 +454,7 @@ async fn input_update_creates_eval_for_tracked_input() {
         .append_query_results([vec![open_pr_action(task.id)]])
         .append_query_results([vec![tracked_override(task.id, "nixpkgs", None)]])
         .append_query_results([Vec::<evaluation::Model>::new()])
+        .append_query_results([Vec::<evaluation::Model>::new()])
         .append_query_results([vec![gradient_entity::commit::Model {
             id: commit_id,
             hash: vec![0u8; 20],
@@ -465,10 +468,35 @@ async fn input_update_creates_eval_for_tracked_input() {
         }]])
         .into_connection();
 
-    let created = maybe_trigger_input_update(&db, &task, vec![0u8; 20], None)
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
         .await
         .unwrap();
     assert_eq!(created, InputUpdateOutcome::Started(vec![eval_id]));
+}
+
+#[tokio::test]
+async fn input_update_is_not_configured_when_the_newest_branch_evaluation_generated_its_flake() {
+    let task = make_task();
+    let newest = evaluation::Model {
+        flake_generated: true,
+        ..make_eval(EvaluationId::now_v7(), EvaluationStatus::Completed)
+    };
+    let db = mock_db()
+        .append_query_results([vec![open_pr_action(task.id)]])
+        .append_query_results([vec![tracked_override(task.id, "nixpkgs", None)]])
+        .append_query_results([vec![newest]])
+        .into_connection();
+
+    let created = maybe_trigger_input_update(&db, &task, "branch:main", vec![0u8; 20], None)
+        .await
+        .unwrap();
+    assert_eq!(created, InputUpdateOutcome::NotConfigured);
+    let log = raw_statements(db.into_transaction_log());
+    assert!(
+        log.iter()
+            .all(|s| !s.sql.starts_with(r#"INSERT INTO "evaluation""#)),
+        "no input-update evaluation is created"
+    );
 }
 
 #[test]
@@ -551,5 +579,74 @@ async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluati
     expected.sort();
     assert_eq!(inherited, expected);
     assert_eq!(db.entry_points(retry.id).await.len(), 1);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() {
+    use gradient_fixtures::shape::shape;
+    use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+    let previous = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(previous)
+        .evaluation_status(EvaluationStatus::Failed)
+        .evaluation_option(|e| {
+            e.flake_generated = true;
+            e.commit_was_branch_head = true;
+        })
+        .into_database()
+        .await;
+    let conn = db.connection();
+    let pin = MEvaluationChannelPin {
+        evaluation: previous,
+        name: "nixpkgs".into(),
+        url: "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz".into(),
+        locked_url: "https://releases.nixos.org/nixos/unstable/nixexprs.tar.xz".into(),
+        nar_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        last_modified: 1_700_000_000,
+    };
+    pin.clone()
+        .into_active_model()
+        .insert(&conn)
+        .await
+        .expect("the pin of the previous evaluation");
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(previous).await)
+        .await
+        .expect("the task");
+    let previous_evaluation = db
+        .find::<evaluation::Entity>(previous)
+        .await
+        .expect("the previous evaluation");
+
+    let retry = trigger_evaluation_retry(
+        &conn,
+        &task,
+        &previous_evaluation,
+        gradient_fixtures::rows::user().id,
+    )
+    .await
+    .expect("the retry is created");
+    let recovery = trigger_drv_recovery(&conn, &task, &retry)
+        .await
+        .expect("the recovery is created");
+
+    let pins = db.rows::<EEvaluationChannelPin>().await;
+    for copy in [&retry, &recovery] {
+        assert!(copy.flake_generated, "{:?}", copy.kind);
+        assert!(copy.commit_was_branch_head, "{:?}", copy.kind);
+        let copied: Vec<&MEvaluationChannelPin> =
+            pins.iter().filter(|p| p.evaluation == copy.id).collect();
+        assert_eq!(
+            copied,
+            [&MEvaluationChannelPin {
+                evaluation: copy.id,
+                ..pin.clone()
+            }],
+            "{:?}",
+            copy.kind
+        );
+    }
     db.finish().await;
 }
