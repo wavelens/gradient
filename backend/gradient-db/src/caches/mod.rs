@@ -10,6 +10,7 @@ pub mod demotion;
 pub mod members;
 pub mod reach;
 pub mod upstream;
+pub mod upstream_narinfo;
 pub mod usage;
 
 use gradient_entity::retired_cache_signing_key;

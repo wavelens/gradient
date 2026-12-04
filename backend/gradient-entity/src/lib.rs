@@ -104,6 +104,7 @@ pub mod team_user;
 pub mod team_worker;
 pub mod upload_session;
 pub mod upstream_metric;
+pub mod upstream_narinfo;
 pub mod user;
 pub mod user_cache_star;
 pub mod user_identity;
