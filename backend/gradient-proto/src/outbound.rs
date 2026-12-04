@@ -177,7 +177,11 @@ impl OutboundConnect {
 
     async fn start_dial(&self, target: DialTarget) {
         let worker_id = target.credentials.worker_id.clone();
-        if self.scheduler.is_worker_connected(&worker_id).await
+        if self
+            .scheduler
+            .is_worker_connected_anywhere(&worker_id)
+            .await
+            .unwrap_or(true)
             || !self.connecting.lock().await.insert(worker_id.clone())
         {
             return;
@@ -222,7 +226,11 @@ pub(crate) async fn dialable(
 
 async fn record_skip(scheduler: &Scheduler, worker_id: &str, reason: String) {
     debug!(%worker_id, %reason, "not dialing worker");
-    if scheduler.is_worker_connected(worker_id).await {
+    if scheduler
+        .is_worker_connected_anywhere(worker_id)
+        .await
+        .unwrap_or(false)
+    {
         return;
     }
 

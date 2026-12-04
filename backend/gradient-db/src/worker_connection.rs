@@ -90,20 +90,6 @@ pub async fn has_open_connection<C: ConnectionTrait>(
         > 0)
 }
 
-pub async fn other_server_has_worker_connection<C: ConnectionTrait>(
-    db: &C,
-    worker_id: &str,
-    server_instance: ServerInstanceId,
-) -> Result<bool, DbErr> {
-    Ok(EWorkerConnection::find()
-        .filter(CWorkerConnection::WorkerId.eq(worker_id))
-        .filter(CWorkerConnection::DisconnectedAt.is_null())
-        .filter(CWorkerConnection::ServerInstance.ne(server_instance))
-        .count(db)
-        .await?
-        > 0)
-}
-
 pub async fn write_live_state_to_worker_row<C: ConnectionTrait>(
     db: &C,
     worker_id: &str,
