@@ -21,7 +21,7 @@ flowchart LR
 | `reporter_push` | Push (reporter) | A push, a release or a merge queue entry | Skipped |
 | `reporter_pull_request` | Pull Request (reporter) | A pull request event or a `/gradient run` comment | Skipped, except for `/gradient run` |
 | `post_request` | POST request | A POST request to the trigger URL with the trigger secret | Skipped |
-| `nix_channel_polling` | Nix channel | Newer tarballs land in a Nix channel of the project (with Nix channels enabled for the project). | Evaluated again |
+| `nix_channel_polling` | [Nix channel](#nix-channel) | A newer tarball in a Nix channel of the project | Evaluated again |
 
 A task can have triggers in any combination. Use [declarative state reference](../reference/state.md#trigger-types) to list the options for each type. Use [concurrency table](projects-and-tasks.md#concurrency) to get the branch name of each evaluation.
 
@@ -69,6 +69,19 @@ Git host connections do not add triggers to a task. The **Triggers** page of a t
 | `30 6 * * Mon-Fri` | Monday to Friday at 06:30 UTC |
 | `0 0 */6 * * *` | Every 6 hours, at 00:00, 06:00, 12:00 and 18:00 UTC |
 | `0 3 1 * *` | On the first day of each month at 03:00 UTC |
+
+## Nix Channel
+
+- **Requirement**: Projects need Nix channels turned on. The API, declarative state and UI reject this type otherwise. Projects with the setting disabled stop the trigger.
+- **Interval**: `interval_secs`, minimum 10, default 3600. Each round can include the same random delay as polling.
+- **Branch**: `branch`, or the remote default branch if that branch is absent.
+- **Check**: Each round can send a `HEAD` request to the tarball URL of every [project channel](../guides/nix-channels.md) and follow redirects. The final URL, `ETag` and `Last-Modified` form the channel version.
+- **First Round**: First versions of channels go into storage without evaluation.
+- **Newer Tarball**: Changed versions start normal evaluation at the branch head even for an already evaluated commit.
+- **Failed Check**: Channels with a failed request drop out of that round. Other channels still count.
+- **Concurrency**: Task [concurrency policy](projects-and-tasks.md#concurrency) settings apply. A `skip` policy can leave the new versions unstored for a retry in the next round.
+- **Flake Inputs**: No update of flake inputs.
+- **Path Filters**: Not available for this type.
 
 ## Flake Input Updates
 
@@ -211,3 +224,4 @@ Gitea, Forgejo, and GitLab webhooks work the same way for the trigger URL and tr
 - [Projects and Tasks](projects-and-tasks.md): Default triggers, skip markers, concurrency
 - [Declarative State](../reference/state.md#trigger-types): All trigger options
 - [Update Flake Inputs](../guides/flake-updates.md): Polling and cron triggers for pull requests on `flake.lock`
+- [Build a Repository Without flake.nix](../guides/nix-channels.md): Nix channels of a project

@@ -30,6 +30,7 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 | `timeout_secs` | Optional limit, sent as `None` by the server today |
 | `input_overrides` | Flake input overrides of the task |
 | `input_update` | Set for a [flake update](../../guides/flake-updates.md) |
+| `nix_channels` | Channels for projects that enable Nix channels from protocol 71 on. Each entry can hold a name, a URL and an optional pin from an evaluation for a retry to repeat. `None` for all other projects. Only workers from protocol 71 on get these jobs |
 
 ### Fetch
 
@@ -46,6 +47,14 @@ Flake jobs fetch and evaluate a flake. The server can pick the steps at queue ti
 - Upload failures fail the whole flake job.
 - Fetch-only jobs send `JobCompleted` after the upload, with `EvalProgress` resent meanwhile.
 - The server can then queue the follow-up job. Evaluations without a `flake_source` fail instead.
+
+#### Generated Flake
+
+- **Condition**: A job with `nix_channels` and a repository without `flake.nix` but with `default.nix` or `shell.nix`.
+- Unpinned channels use the `fetchTree` input hook to get a lock. Workers that download the tarball read the `Link: <...>; rel="immutable"` header and lock its URL.
+- `gradient_sources::legacy_flake` can write `flake.nix` and `flake.lock` to the source path in place of steps 2 and 5. Those files stay out of the Git checkout.
+- Jobs with `input_update` fail.
+- `FetchResult` can store `flake_generated` and channel pins.
 
 ### Evaluate
 
@@ -120,7 +129,7 @@ Each build job contains a single `BuildSpec` and maps to one shared build (a `de
 | `JobUpdate` kind | Effect on the server |
 |---|---|
 | `Fetching`, `EvaluatingFlake`, `EvaluatingDerivations` | Evaluation status |
-| `FetchResult { flake_source }` | Store the fetched source in `evaluation.flake_source` |
+| `FetchResult { flake_source, flake_generated, nix_channel_pins }` | Store the fetched source in `evaluation.flake_source`, the flag in `evaluation.flake_generated` and the pins in `evaluation_channel_pin` |
 | `EvalResult` | Store a batch of derivations in the graph |
 | `EvalStats` | Evaluation metrics |
 | `InputUpdateResult` | Flake update candidate lock and bumped inputs |

@@ -86,6 +86,7 @@ Workers answer from the first source holding the input.
 - Requests of one job for the same input share the wait and the answer. Failed inputs keep their error for the rest of the evaluation.
 - The fetch step can request every locked input of `flake.lock` up front. Failures there remain warnings. The evaluation can retry such an input through the hook.
 - `gradient eval` and the `--eval-driver` mode use fetch byte `0`.
+- The Nix channels for the project use the same hook. The fetch step can request the tarball for each channel with `fetchTree` and type `tarball`. The worker for the tarball download can follow the `Link: <...>; rel="immutable"` header and lock that URL instead of the channel URL.
 
 ## Parent Side
 
