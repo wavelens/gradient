@@ -53,7 +53,7 @@ Stored paths keep one `cached_path` row per stored content. Storage keys are uni
 !!! warning "Bucket Requirements"
     - No object versioning, object lock or replication. Object lock and replication force versioning.
     - Versioned buckets retain a copy of every deleted NAR. No S3 GC can reclaim those copies.
-    - Configure an `AbortIncompleteMultipartUpload` lifecycle rule (e.g. 7 days). NARs over 256 MiB upload as multipart. A worker dying mid-upload leaves the parts behind.
+    - Set an `AbortIncompleteMultipartUpload` lifecycle rule as a fallback (for example, 7 days). NARs larger than 256 MiB use multipart upload. Allowed multipart uploads each get a `multipart_upload` row until commit or abort. Deep GC can abort uploads in the `partials` pass once worker connections close and job holds end.
 
 ## Build Logs
 
@@ -88,7 +88,7 @@ Every storage backend checked against the database, a unit at a time (`gradient-
 | `blobs` | `build-request-blobs/...` objects and `build_request_blob` rows without a partner |
 | `logs/<xx>` | Logs of a shard, named by `BuildAttemptId`, without a `build_attempt` row. An attempt without a log is legitimate |
 | `nars/<xx>` | Two-character NAR shards out of 1024. Objects older than `gc.narUploadGraceHours` with no row to keep them. All `cached_path` rows of a shard with a missing object (index range on `hash`). Maintenance: eviction of outdated live paths. |
-| `partials` | Expired temporary NAR uploads. Chunked HTTP uploads with no writes during `nar.partialTtlSecs` (`chunked_uploads` rows and their `upload-chunks/...` objects). `upload-chunks/...` objects older than `nar.partialTtlSecs` with no rows. |
+| `partials` | Expired temporary NAR uploads. Multipart uploads with `multipart_upload` rows whose worker connection closed and job hold ended. Abort them in S3, then delete the rows. Chunked HTTP uploads with no writes during `nar.partialTtlSecs` (`chunked_uploads` rows and their `upload-chunks/...` objects). `upload-chunks/...` objects older than `nar.partialTtlSecs` with no rows. |
 
 - **Rounds:** an `admin_task` row, `kind = deep_gc`, `pending` -> `running` -> `completed`. A single active round per the partial unique index `admin_task_one_active_per_kind`.
 - **Background:** A round `gc.deepIntervalSecs` after the last round, a value of `0` to disable background rounds, a unit per `gc.deepPaceMs` in a background round.

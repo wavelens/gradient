@@ -80,3 +80,4 @@ gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 tokio        = { workspace = true, features = ["macros"] }
 tokio-test   = { workspace = true }
+wiremock     = { workspace = true }

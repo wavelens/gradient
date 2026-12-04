@@ -10,14 +10,18 @@ mod table;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use gradient_db::DbContext;
 use gradient_db::caches::capacity::FreeBytesForUploads;
+use gradient_db::open_multipart_upload_queries::{
+    delete_multipart_upload_record, record_nar_upload_grant,
+};
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_storage::admission::{AdmissionSession, Admitted, ObjectKey};
 use gradient_storage::eval_cache_segment::{
     CheckedEvalCacheFingerprint, SEGMENT_MAX_BYTES, eval_cache_segment_key,
 };
-use gradient_storage::{NarStore, PartialStore, StorageTarget, exec_output_key, upload_lease};
+use gradient_storage::{PartialStore, StorageTarget, exec_output_key, upload_lease};
 use gradient_types::StorePath;
 use gradient_types::exec::{ContinueFileError, MAX_CONTINUE_FILE_BYTES};
 use gradient_types::ids::{CacheId, ProjectId};
@@ -328,7 +332,8 @@ impl InboundContext<'_> {
             .upload_target(key, size)
             .await?;
         let now = Instant::now();
-        let lease = match upload_lease(&target, size) {
+        let ttl = upload_lease(&target, size);
+        let lease = match ttl {
             Some(ttl) => Lease::Until(now + ttl),
             None => Lease::Idle {
                 last: now,
@@ -368,6 +373,24 @@ impl InboundContext<'_> {
                 temporary_nar_storage_key,
             } => {
                 let upload_id = grant.upload_id.clone();
+                let recorded = record_nar_upload_grant(
+                    &self.handles.db.worker_db,
+                    &temporary_nar_storage_key,
+                    &upload_id,
+                    self.scheduler.current_worker_connection_id(self.peer_id),
+                    chrono::Utc::now().naive_utc()
+                        + chrono::TimeDelta::from_std(ttl.unwrap_or_default())?,
+                )
+                .await;
+                if let Err(error) = recorded {
+                    abort_upload_and_delete_record(
+                        &self.handles.db,
+                        &temporary_nar_storage_key,
+                        &upload_id,
+                    )
+                    .await;
+                    return Err(error.into());
+                }
                 (
                     GrantTarget::Multipart(grant),
                     Transfer::Multipart {
@@ -547,26 +570,44 @@ impl InboundContext<'_> {
     }
 
     async fn abandon(&self, granted: Granted) {
-        abandon_transfer(&self.handles.db.storage.nar_storage, granted).await;
+        abandon_transfer(&self.handles.db, granted).await;
     }
 }
 
-pub(super) async fn abandon_transfer(nar_storage: &NarStore, granted: Granted) {
+pub(super) async fn abandon_transfer(db: &DbContext, granted: Granted) {
     if let Some(upload) = granted.transfer.to_temporary_nar_upload_object() {
-        abort_multipart_upload_and_delete_nar_upload_object(nar_storage, upload).await;
+        abort_multipart_upload_and_delete_nar_upload_object(db, upload).await;
     }
 }
 
 async fn abort_multipart_upload_and_delete_nar_upload_object(
-    nar_storage: &NarStore,
+    db: &DbContext,
     upload: TemporaryNarUploadObject,
 ) {
     let key = upload.temporary_nar_storage_key;
     if let Some(upload_id) = upload.multipart_upload_id {
-        nar_storage.abort_multipart(&key, &upload_id).await;
+        abort_upload_and_delete_record(db, &key, &upload_id).await;
     }
-    if let Err(error) = nar_storage.delete_temporary_nar_upload(&key).await {
+    if let Err(error) = db
+        .storage
+        .nar_storage
+        .delete_temporary_nar_upload(&key)
+        .await
+    {
         warn!(%key, %error, "Failed to delete temporary NAR upload");
+    }
+}
+
+async fn abort_upload_and_delete_record(db: &DbContext, key: &str, upload_id: &str) {
+    match db.storage.nar_storage.abort_multipart(key, upload_id).await {
+        Ok(()) => {
+            if let Err(error) = delete_multipart_upload_record(&db.worker_db, key).await {
+                warn!(%key, %error, "multipart upload record delete failed");
+            }
+        }
+        Err(error) => {
+            warn!(%key, upload_id, error = format!("{error:#}"), "multipart upload abort failed");
+        }
     }
 }
 

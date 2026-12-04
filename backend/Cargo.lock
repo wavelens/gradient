@@ -2642,6 +2642,7 @@ dependencies = [
  "tokio-test",
  "tracing",
  "uuid",
+ "wiremock",
  "zstd",
 ]
 

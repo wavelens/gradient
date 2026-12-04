@@ -192,8 +192,7 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
     }
     .await;
     if let (Err(UploadOutcome::Rejected { .. }), Some(upload)) = (&placed, temporary_upload) {
-        super::abort_multipart_upload_and_delete_nar_upload_object(&db.storage.nar_storage, upload)
-            .await;
+        super::abort_multipart_upload_and_delete_nar_upload_object(db, upload).await;
     }
     placed
 }
@@ -510,17 +509,13 @@ async fn complete_and_verify_multipart_nar_upload_if_no_other_content_for_path(
     let receipt = match &meta.multipart {
         Some(receipt) if receipt.upload_id == upload_id => receipt,
         Some(_) => {
-            nar_storage
-                .abort_multipart(temporary_nar_storage_key, upload_id)
-                .await;
+            super::abort_upload_and_delete_record(db, temporary_nar_storage_key, upload_id).await;
             return Err(rejected(
                 "A multipart receipt for a different upload.".into(),
             ));
         }
         None => {
-            nar_storage
-                .abort_multipart(temporary_nar_storage_key, upload_id)
-                .await;
+            super::abort_upload_and_delete_record(db, temporary_nar_storage_key, upload_id).await;
             return Err(rejected(
                 "The multipart upload reported no completed parts.".into(),
             ));
@@ -530,10 +525,16 @@ async fn complete_and_verify_multipart_nar_upload_if_no_other_content_for_path(
         .complete_multipart(temporary_nar_storage_key, receipt)
         .await
     {
-        nar_storage
-            .abort_multipart(temporary_nar_storage_key, upload_id)
-            .await;
+        super::abort_upload_and_delete_record(db, temporary_nar_storage_key, upload_id).await;
         return Err(retry(format!("completing the multipart upload: {e:#}")));
+    }
+    if let Err(error) = gradient_db::open_multipart_upload_queries::delete_multipart_upload_record(
+        &db.worker_db,
+        temporary_nar_storage_key,
+    )
+    .await
+    {
+        warn!(key = temporary_nar_storage_key, %error, "multipart upload record delete failed");
     }
     commit_worker_upload_to_store_path(
         db,

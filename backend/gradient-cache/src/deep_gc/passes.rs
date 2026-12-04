@@ -7,6 +7,9 @@
 use super::DeepGcReport;
 use anyhow::{Context, Result};
 use gradient_db::chunked_upload_queries::{delete_stale_uploads, get_chunked_upload_try_ids};
+use gradient_db::open_multipart_upload_queries::{
+    delete_multipart_upload_record, list_unfinishable_uploads,
+};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::Graph;
 use gradient_storage::{LogStorage, NarStore, log_shards};
@@ -361,6 +364,7 @@ async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> 
         .delete_expired_temporary_nar_uploads()
         .await
         .context("clean up temporary NAR uploads")?;
+    report.stale_partials_removed += abort_orphaned_multipart_uploads(db).await?;
     let ttl = std::time::Duration::from_secs(db.config.nar.partial_ttl_secs);
     if ttl.is_zero() {
         return Ok(());
@@ -383,6 +387,34 @@ async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> 
         .await
         .context("delete chunks without an upload")?;
     Ok(())
+}
+
+async fn abort_orphaned_multipart_uploads(db: &DbContext) -> Result<u64> {
+    let nar_storage = &db.storage.nar_storage;
+    let mut removed = 0;
+    for upload in list_unfinishable_uploads(&db.worker_db, 100)
+        .await
+        .context("list abandoned multipart uploads")?
+    {
+        let key = &upload.temporary_nar_storage_key;
+        if let Err(error) = nar_storage.abort_multipart(key, &upload.upload_id).await {
+            warn!(
+                key,
+                error = format!("{error:#}"),
+                "abandoned multipart upload abort failed"
+            );
+            continue;
+        }
+        nar_storage
+            .delete_temporary_nar_upload(key)
+            .await
+            .context("delete the object of an abandoned multipart upload")?;
+        delete_multipart_upload_record(&db.worker_db, key)
+            .await
+            .context("delete the record of an abandoned multipart upload")?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -815,4 +847,94 @@ mod tests {
         db.finish().await;
     }
 
+    #[tokio::test]
+    async fn aborts_upload_after_worker_disconnect_and_hold_end() {
+        use gradient_db::open_multipart_upload_queries::record_nar_upload_grant;
+        use gradient_entity::{ids::WorkerConnectionId, worker_connection};
+        use gradient_storage::S3Timeouts;
+        use sea_orm::{ActiveModelTrait as _, ConnectionTrait as _, IntoActiveModel as _};
+        use wiremock::matchers::{body_string_contains, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/bucket/tmp/closed.nar.zst"))
+            .and(query_param("uploadId", "up-closed"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param("delete", ""))
+            .and(body_string_contains("<Key>tmp/closed.nar.zst</Key>"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<DeleteResult><Deleted><Key>tmp/closed.nar.zst</Key></Deleted></DeleteResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let nar = NarStore::s3(
+            "bucket",
+            "us-east-1",
+            Some(&server.uri()),
+            Some("key"),
+            Some("secret"),
+            "",
+            false,
+            S3Timeouts::default(),
+        )
+        .unwrap();
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let state = crate::test_support::test_server_state(nar, db.connection(), |_| {});
+        let past = chrono::Utc::now().naive_utc() - chrono::TimeDelta::hours(1);
+        let (closed, live) = (WorkerConnectionId::now_v7(), WorkerConnectionId::now_v7());
+        for (id, disconnected_at) in [(closed, Some(past)), (live, None)] {
+            worker_connection::Model {
+                id,
+                worker_id: id.to_string(),
+                connected_at: past,
+                disconnected_at,
+                jobs_held_until: disconnected_at,
+                capabilities: serde_json::json!({}),
+                ..Default::default()
+            }
+            .into_active_model()
+            .insert(&db.connection())
+            .await
+            .unwrap();
+        }
+        for (key, upload_id, connection) in [
+            ("tmp/closed.nar.zst", "up-closed", closed),
+            ("tmp/live.nar.zst", "up-live", live),
+        ] {
+            record_nar_upload_grant(&db.connection(), key, upload_id, Some(connection), past)
+                .await
+                .unwrap();
+        }
+
+        let removed = abort_orphaned_multipart_uploads(&state.db())
+            .await
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        db.connection()
+            .execute_unprepared(&format!(
+                "UPDATE worker_connection SET disconnected_at = connected_at, \
+                 jobs_held_until = connected_at WHERE id = '{live}'"
+            ))
+            .await
+            .unwrap();
+        let left = list_unfinishable_uploads(&db.connection(), 10)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (
+                removed,
+                left.iter()
+                    .map(|upload| upload.upload_id.as_str())
+                    .collect::<Vec<_>>()
+            ),
+            (1, vec!["up-live"]),
+        );
+        db.finish().await;
+    }
 }
