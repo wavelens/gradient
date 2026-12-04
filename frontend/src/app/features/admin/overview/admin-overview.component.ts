@@ -70,7 +70,7 @@ export function formatDeepGcCheckpointLabel(checkpoint: string): string {
 
       <h2>Maintenance</h2>
       @if (h.draining) {
-        <div class="drain-banner">Instance is draining: scheduling is paused and in-flight evaluations are parked. Clears on restart.</div>
+        <div class="drain-banner">Instance is draining. All servers pause scheduling and evaluations in progress wait. The state can persist across restarts until an admin disables it.</div>
       }
       <div class="actions">
         <button grButton severity="secondary" size="small" label="Run Deep GC" (click)="runDeepGc()"></button>
@@ -200,7 +200,7 @@ export class AdminStatusTilesWithMaintenanceActionsComponent implements OnInit {
     this.confirm.confirm({
       title: 'Enable Draining',
       target: 'All projects on this instance',
-      consequence: 'No new evaluations or builds start and in-flight evaluations wait. A disable or a server restart can end draining.',
+      consequence: "No server can start a new evaluation or build. Evaluations in progress wait. Server restarts don't turn draining off. An admin can disable it.",
       confirmLabel: 'Enable Draining',
       failure: 'Failed to enable draining.',
       severity: 'danger',

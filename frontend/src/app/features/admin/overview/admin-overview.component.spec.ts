@@ -183,13 +183,18 @@ describe('AdminStatusTilesWithMaintenanceActionsComponent', () => {
       const fixture = setup({ ...HEALTH, draining: true });
       expect(fixture.nativeElement.textContent).toContain('Disable Draining');
       expect(fixture.nativeElement.textContent).toContain('Instance is draining');
+      expect(fixture.nativeElement.textContent).toContain('persist across restarts');
     });
 
     it('asks first, naming all projects, before it enables draining', () => {
       const setDraining = vi.fn(() => of({ draining: true }));
       const fixture = setup(HEALTH, setDraining);
       actionButton(fixture, 'Enable Draining').click();
-      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Enable Draining', target: 'All projects on this instance' }));
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+        title: 'Enable Draining',
+        target: 'All projects on this instance',
+        consequence: expect.stringContaining("Server restarts don't turn draining off"),
+      }));
       expect(setDraining).toHaveBeenCalledWith(true);
     });
 
