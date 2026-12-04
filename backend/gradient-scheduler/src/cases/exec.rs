@@ -375,6 +375,45 @@ async fn a_lost_worker_requeues_its_exec_job_without_a_retry() {
 }
 
 #[tokio::test]
+async fn an_exec_job_whose_row_closed_without_a_requeue_is_requeued_after_the_grace() {
+    let case = with_queued_job(EvaluationId::now_v7(), spec()).await;
+    let (_, assignment) = dispatched(&case).await;
+    gradient_db::scheduling::assignment_record::abandon_open_assignments(
+        &case.ctx.worker_db,
+        &[assignment],
+    )
+    .await
+    .expect("the row closes without a requeue");
+    case.respawn_core().await;
+
+    case.run_orphaned_dispatch_pass().await;
+    assert_eq!(
+        the_attempt(&case).await.end_reason,
+        None,
+        "after 1: the attempt stays open inside the grace"
+    );
+
+    case.db
+        .execute(&format!(
+            "UPDATE dispatched_job SET finished_at = finished_at - interval '901 seconds' \
+             WHERE id = '{assignment}'"
+        ))
+        .await;
+    case.run_orphaned_dispatch_pass().await;
+    assert_eq!(
+        the_attempt(&case).await.end_reason,
+        Some(AttemptEndReason::Lost),
+        "after 2: the attempt"
+    );
+    assert_eq!(
+        the_job(&case).await.status,
+        ExecJobStatus::Queued,
+        "after 2: the job"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_non_zero_exit_reported_by_the_worker_restarts_the_job() {
     let e1 = EvaluationId::now_v7();
     let case = with_queued_job(

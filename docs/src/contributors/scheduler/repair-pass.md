@@ -117,13 +117,14 @@ Scheduler loops live in `backend/gradient-scheduler/src/loops/background.rs`. A 
 
 | Pass | Every | Target | Action |
 |---|---|---|---|
-| `eval-completion-watchdog` | 60 s | Evaluation in `EvaluatingFlake`/`EvaluatingDerivation` whose newest eval assignment closed `Completed`/`Failed`, unwritten for 900 s | Re-sending `EvalStreamCompleted` or `EvalFailed` |
-| `stranded-build-sweep` | 60 s | `Building` shared build whose newest attempt's assignment closed `Abandoned`, unwritten for 900 s | Sending `OrphanedBuilds` (moving only rows still `Building`) |
+| `eval-completion-watchdog` | 60 s | Evaluation in `EvaluatingFlake`/`EvaluatingDerivation` whose newest eval assignment closed over 900 s ago, with the evaluation unwritten for 900 s | Re-sending `EvalStreamCompleted` after `Completed`, `EvalFailed` after `Failed`. Requeuing the evaluation after `Abandoned`: parked in `Waiting`, or failed once out of attempts |
+| `orphaned-dispatch-requeue` | 60 s | A shared build in `Building` or a running exec job with open attempts where the latest assignment closed `Abandoned` at least 900 seconds ago. There are also no writes to the shared build for 900 seconds. | Sending `OrphanedBuilds` for shared builds, moving only rows still `Building`. Ending the open exec attempt `Lost` and requeuing its job |
 | `abandoned-dispatch-sweep` | 60 s | Open `dispatched_job` row older than 1800 s | Reaping aborts unconfirmed after 300 s first, then closing the row `Abandoned` |
 | `graph-stuck-reheal` | Consistency check interval | `Waiting` evaluations with reason `GraphStuck` | Sending `Repair { Unstick }` |
 
 - The graph writer can hold a queued transition for up to 900 s. A re-send that races such a transition does no harm.
 - Both re-sent transitions can run repeatedly with the same result.
+- The server can close the row as `Abandoned` and stop before the requeue of that job. The `orphaned-dispatch-requeue` pass and the evaluation watchdog, after a grace period, requeue such jobs from the Postgres state.
 
 ## Closers of Assignment Rows
 

@@ -3732,7 +3732,7 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
     let expected = [
         EvaluationStatus::Building,
         EvaluationStatus::Fetching,
-        EvaluationStatus::EvaluatingFlake,
+        EvaluationStatus::Waiting,
         EvaluationStatus::Failed,
     ];
 
@@ -3754,7 +3754,8 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
 }
 
 #[tokio::test]
-async fn r24_stranded_build_sweep_requeues_closed_dispatch_and_reattached_worker_building_builds() {
+async fn r24_orphaned_dispatch_pass_requeues_closed_dispatch_and_reattached_worker_building_builds()
+{
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let seed = shape()
         .one(e1, A, A_OUT)
@@ -3782,7 +3783,7 @@ async fn r24_stranded_build_sweep_requeues_closed_dispatch_and_reattached_worker
     case.reattach(W1, &[(b.as_str(), row)]).await;
     case.check("step 0").await;
 
-    case.stranded_build_sweep().await;
+    case.run_orphaned_dispatch_pass().await;
     assert_eq!(
         case.sb(A).await.status,
         BuildStatus::Queued,

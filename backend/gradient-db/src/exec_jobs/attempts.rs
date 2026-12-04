@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_types::{
@@ -318,6 +319,41 @@ pub async fn open_of_job<C: ConnectionTrait>(
         .filter(CExecJobAttempt::EndedAt.is_null())
         .one(db)
         .await
+}
+
+fn find_jobs_with_stale_open_attempts_sql(grace_secs: i64) -> String {
+    format!(
+        "SELECT a.exec_job AS exec_job \
+         FROM exec_job_attempt a \
+         JOIN dispatched_job dj ON dj.id = a.assignment_id \
+         WHERE a.ended_at IS NULL \
+           AND dj.outcome = {abandoned} \
+           AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
+    )
+}
+
+crate::sql_fn! {
+    FIND_JOBS_WITH_STALE_OPEN_ATTEMPTS = || find_jobs_with_stale_open_attempts_sql(900),
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn find_jobs_with_stale_open_attempts<C: ConnectionTrait>(
+    db: &C,
+    grace_secs: i64,
+) -> Result<Vec<ExecJobId>, DbErr> {
+    let rows = db
+        .query_all_raw(
+            FIND_JOBS_WITH_STALE_OPEN_ATTEMPTS
+                .bind_built(find_jobs_with_stale_open_attempts_sql(grace_secs), []),
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.try_get::<uuid::Uuid>("", "exec_job").ok())
+        .map(ExecJobId::new)
+        .collect())
 }
 
 pub async fn set_guest_address<C: ConnectionTrait>(

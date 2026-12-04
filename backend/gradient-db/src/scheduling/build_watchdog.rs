@@ -15,13 +15,14 @@ fn stranded_building_shared_builds_sql(grace_secs: i64) -> String {
         "SELECT db.id AS shared_build \
          FROM derivation_build db \
          JOIN LATERAL ( \
-           SELECT dj.outcome FROM build_attempt ba \
+           SELECT dj.outcome, dj.finished_at FROM build_attempt ba \
            JOIN dispatched_job dj ON dj.id = ba.dispatched_job \
            WHERE ba.derivation_build = db.id \
            ORDER BY ba.created_at DESC LIMIT 1 \
          ) latest ON TRUE \
          WHERE db.status = {building} \
            AND latest.outcome = {abandoned} \
+           AND latest.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
            AND db.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
         building = crate::sql::status::build(BuildStatus::Building),
         abandoned = i16::from(DispatchedJobOutcome::Abandoned),
