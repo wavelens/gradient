@@ -90,6 +90,15 @@ impl WorkerDb {
         }
     }
 
+    pub(crate) fn postgres_pool(&self) -> Option<&sea_orm::sqlx::PgPool> {
+        match &self.pool().inner {
+            DatabaseConnectionType::SqlxPostgresPoolConnection(_) => {
+                Some(self.pool().get_postgres_connection_pool())
+            }
+            _ => None,
+        }
+    }
+
     fn pool(&self) -> &Arc<DatabaseConnection> {
         match &self.0 {
             WorkerConn::Pool(pool) | WorkerConn::Transaction { pool, .. } => pool,

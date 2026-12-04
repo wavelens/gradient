@@ -28,7 +28,7 @@ const LOCK_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 const LOCK_CHECK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-const LOCK_CONNECTION_TCP_TIMEOUT_SQL: &str = "SET tcp_keepalives_idle = 5; \
+pub(crate) const LOCK_CONNECTION_TCP_TIMEOUT_SQL: &str = "SET tcp_keepalives_idle = 5; \
      SET tcp_keepalives_interval = 5; \
      SET tcp_keepalives_count = 3; \
      SET tcp_user_timeout = 20000;";
