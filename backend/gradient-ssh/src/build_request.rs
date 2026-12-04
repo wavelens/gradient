@@ -214,7 +214,7 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
     Ok(Target {
         task: task.id,
         evaluation,
-        hold: handles.db.memory.held_evaluations.hold(evaluation).await,
+        hold: handles.db.hold_evaluation(evaluation).await?,
     })
 }
 
@@ -942,7 +942,19 @@ mod tests {
         allows_project_credentials_and_privileged_actions: bool,
     ) -> Session {
         Session::open(
-            SshHandles::for_tests(&TestState::new().web_db(db).build()),
+            SshHandles::for_tests(
+                &TestState::new()
+                    .web_db(db)
+                    .worker_db(
+                        gradient_fixtures::mock::mock_db()
+                            .append_exec_results([
+                                gradient_fixtures::mock::exec_ok(),
+                                gradient_fixtures::mock::exec_ok(),
+                            ])
+                            .into_connection(),
+                    )
+                    .build(),
+            ),
             gradient_fixtures::rows::user(),
             gradient_fixtures::rows::project(),
             0,
@@ -1002,8 +1014,7 @@ mod tests {
                 .db
                 .memory
                 .held_evaluations
-                .holds(running.id)
-                .await
+                .is_held_in_memory(running.id)
         );
         drop(target);
         assert!(
@@ -1012,8 +1023,7 @@ mod tests {
                 .db
                 .memory
                 .held_evaluations
-                .holds(running.id)
-                .await
+                .is_held_in_memory(running.id)
         );
     }
 
@@ -1040,8 +1050,7 @@ mod tests {
                 .db
                 .memory
                 .held_evaluations
-                .holds(created.id)
-                .await
+                .is_held_in_memory(created.id)
         );
     }
 

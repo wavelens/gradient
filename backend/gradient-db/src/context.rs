@@ -211,45 +211,71 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct HeldEvaluations(Arc<Mutex<HashMap<EvaluationId, usize>>>);
+pub struct HeldEvaluations {
+    counts: Arc<Mutex<HashMap<EvaluationId, usize>>>,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[must_use]
 #[derive(Debug)]
 pub struct Hold {
     held: HeldEvaluations,
     evaluation: EvaluationId,
+    db: WorkerDb,
+    server_instance: ServerInstanceId,
+    shutdown: Shutdown,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.held.release(self.evaluation);
+        if !self.held.release(self.evaluation) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (held, evaluation, db, server_instance) = (
+            self.held.clone(),
+            self.evaluation,
+            self.db.clone(),
+            self.server_instance,
+        );
+        self.shutdown.spawn(async move {
+            let _write = held.write_lock.lock().await;
+            if held.is_held_in_memory(evaluation) {
+                return;
+            }
+            if let Err(e) = crate::evaluation_hold_queries::delete_evaluation_hold(
+                &db,
+                evaluation,
+                server_instance,
+            )
+            .await
+            {
+                tracing::warn!(error = %e, %evaluation, "Failed to delete the evaluation hold. No removal before shutdown of this server instance.");
+            }
+        });
     }
 }
 
 impl HeldEvaluations {
-    pub async fn hold(&self, evaluation: EvaluationId) -> Hold {
-        *self.held().entry(evaluation).or_default() += 1;
-        Hold {
-            held: self.clone(),
-            evaluation,
-        }
-    }
-
-    pub async fn holds(&self, evaluation: EvaluationId) -> bool {
+    pub fn is_held_in_memory(&self, evaluation: EvaluationId) -> bool {
         self.held().contains_key(&evaluation)
     }
 
-    fn release(&self, evaluation: EvaluationId) {
+    fn release(&self, evaluation: EvaluationId) -> bool {
         if let Entry::Occupied(mut count) = self.held().entry(evaluation) {
             *count.get_mut() -= 1;
             if *count.get() == 0 {
                 count.remove();
+                return true;
             }
         }
+        false
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<EvaluationId, usize>> {
-        self.0
+        self.counts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -339,6 +365,36 @@ impl DbContext {
         }
     }
 
+    pub async fn hold_evaluation(&self, evaluation: EvaluationId) -> Result<Hold, sea_orm::DbErr> {
+        let held = &self.memory.held_evaluations;
+        let _write = held.write_lock.lock().await;
+        *held.held().entry(evaluation).or_default() += 1;
+        let hold = Hold {
+            held: held.clone(),
+            evaluation,
+            db: self.worker_db.detached(),
+            server_instance: self.server_instance_id,
+            shutdown: self.shutdown.clone(),
+        };
+        crate::evaluation_hold_queries::insert_evaluation_hold_ignore_existing(
+            &hold.db,
+            evaluation,
+            self.server_instance_id,
+        )
+        .await?;
+        Ok(hold)
+    }
+
+    pub async fn is_evaluation_held(
+        &self,
+        evaluation: EvaluationId,
+    ) -> Result<bool, sea_orm::DbErr> {
+        if self.memory.held_evaluations.is_held_in_memory(evaluation) {
+            return Ok(true);
+        }
+        crate::evaluation_hold_queries::evaluation_hold_exists(&self.worker_db, evaluation).await
+    }
+
     pub async fn record(&self, event: impl Into<gradient_types::Event>) {
         let event = event.into();
         let name = event.name();
@@ -414,17 +470,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn an_evaluation_stays_held_until_its_last_hold_drops() {
-        let held = HeldEvaluations::default();
+    async fn an_evaluation_stays_held_for_other_instances_until_its_last_hold_drops() {
+        let db = gradient_fixtures::shape::shape().into_database().await;
+        let (holder, _) = crate::test_ctx::ctx(db.connection()).await;
+        let (other, _) = crate::test_ctx::ctx(db.connection()).await;
         let evaluation = EvaluationId::now_v7();
 
-        let first = held.hold(evaluation).await;
-        let second = held.hold(evaluation).await;
+        let first = holder.hold_evaluation(evaluation).await.expect("held");
+        let second = holder.hold_evaluation(evaluation).await.expect("held");
         drop(first);
-        assert!(held.holds(evaluation).await);
-
+        let held_after_first_drop = other.is_evaluation_held(evaluation).await.expect("read");
         drop(second);
-        assert!(!held.holds(evaluation).await);
+        holder
+            .shutdown
+            .cancel_and_drain(std::time::Duration::from_secs(5))
+            .await;
+        let held_after_last_drop = other.is_evaluation_held(evaluation).await.expect("read");
+        drop((holder, other));
+        db.finish().await;
+
+        assert!(held_after_first_drop);
+        assert!(!held_after_last_drop);
     }
 
     #[tokio::test]

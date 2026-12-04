@@ -27,6 +27,7 @@ pub struct EndedServerProcess {
     pub connections_closed: u64,
     pub clusters: ClusterRecovery,
     pub pending_deliveries_made_due: u64,
+    pub evaluation_holds_released: u64,
 }
 
 crate::sql_fn! {
@@ -106,12 +107,12 @@ where
         return Ok(None);
     }
 
-    // Put cleanup for finished server instances here, inside the transaction that writes
-    // `ended_at`. A later step can add evaluation holds.
     let mut ended =
         close_instance_connections_and_attempts(&txn, server_instance, reclaim_grace).await?;
     ended.pending_deliveries_made_due = release_dead_instance_claims(&txn, server_instance).await?;
     delete_event_batches_for_instance(&txn, server_instance).await?;
+    ended.evaluation_holds_released =
+        crate::evaluation_hold_queries::delete_for_instance(&txn, server_instance).await?;
     txn.commit().await?;
 
     Ok(Some(ended))
@@ -136,6 +137,7 @@ pub async fn close_instance_connections_and_attempts<C: ConnectionTrait>(
         connections_closed,
         clusters,
         pending_deliveries_made_due: 0,
+        evaluation_holds_released: 0,
     })
 }
 
@@ -162,6 +164,7 @@ where
         connections_closed,
         clusters,
         pending_deliveries_made_due: 0,
+        evaluation_holds_released: 0,
     };
     Ok((ended != EndedServerProcess::default()).then_some(ended))
 }
@@ -424,5 +427,64 @@ mod tests {
             [Some(dead)]
         );
         assert_eq!(remaining, [other]);
+    }
+
+    #[tokio::test]
+    async fn an_ended_instance_releases_its_evaluation_holds_and_other_holds_stay() {
+        use crate::evaluation_hold_queries::{
+            evaluation_hold_exists, insert_evaluation_hold_ignore_existing,
+        };
+        use gradient_types::EvaluationId;
+
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let dead = crate::rows::insert::<EServerInstance, _>(
+            &conn,
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_003,
+                started_at: gradient_types::now(),
+                ended_at: None,
+                host_name: "host".into(),
+                version: "test".into(),
+                storage_identity: "local:dead".into(),
+                secrets_fingerprint: "fingerprint".into(),
+            },
+        )
+        .await
+        .expect("the dead instance is written")
+        .id;
+        let other = ServerInstanceId::now_v7();
+        let (held_by_dead, held_by_both) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        for (evaluation, instance) in [
+            (held_by_dead, dead),
+            (held_by_both, dead),
+            (held_by_both, other),
+        ] {
+            insert_evaluation_hold_ignore_existing(&conn, evaluation, instance)
+                .await
+                .expect("the hold is written");
+        }
+
+        let ended = end_dead_instances(&conn, GRACE)
+            .await
+            .expect("the pass runs");
+        let dead_hold_left = evaluation_hold_exists(&conn, held_by_dead)
+            .await
+            .expect("the holds are read");
+        let shared_hold_left = evaluation_hold_exists(&conn, held_by_both)
+            .await
+            .expect("the holds are read");
+        db.finish().await;
+
+        assert_eq!(
+            ended
+                .iter()
+                .map(|e| (e.server_instance, e.evaluation_holds_released))
+                .collect::<Vec<_>>(),
+            [(Some(dead), 2)]
+        );
+        assert!(!dead_hold_left);
+        assert!(shared_hold_left, "the hold of the live instance stays");
     }
 }

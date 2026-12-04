@@ -38,6 +38,7 @@ pub mod eval_costs;
 pub mod eval_reports;
 pub mod eval_shards;
 pub mod evaluation_channel_pins;
+pub mod evaluation_hold_queries;
 pub mod evaluations;
 pub mod exec_jobs;
 pub mod flake_input_overrides;
