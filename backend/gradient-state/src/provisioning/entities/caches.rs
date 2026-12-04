@@ -1113,6 +1113,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turning_on_never_copy_to_cache_clears_output_verification() {
+        let (db, cache, upstream) = test_db_with_hold().await;
+        db.execute("UPDATE cache_upstream SET never_copy_to_cache = false")
+            .await;
+
+        apply_upstream(&db, &cache, &[never_copy_upstream("https://cache.example")]).await;
+
+        let records = read_upstream_cache_test_records(&db).await;
+        let verified = db
+            .texts("SELECT hash FROM derivation_output WHERE verified_by_upstream IS NOT NULL")
+            .await;
+        db.finish().await;
+        assert_eq!(
+            (records, verified),
+            (
+                (vec![upstream.to_string()], vec![], vec!["a".repeat(32)]),
+                vec![]
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn changing_never_copy_upstream_url_releases_outputs() {
         let (db, cache, upstream) = test_db_with_hold().await;
 

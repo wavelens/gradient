@@ -207,13 +207,17 @@ pub async fn invalidate_upstream_narinfo(
     let hold_ends = stored.never_copy_to_cache
         && stored.active
         && updated.is_none_or(|u| !u.active || !u.never_copy_to_cache || source_changed);
+    let never_copy_turned_on =
+        !stored.never_copy_to_cache && updated.is_some_and(|u| u.never_copy_to_cache);
 
     if hold_ends {
         return crate::caches::demotion::end_cache_hold(txn, stored.id, None).await;
     }
-    if updated.is_some() && source_changed {
+    if updated.is_some() && (source_changed || never_copy_turned_on) {
         clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_upstream(txn, stored.id)
             .await?;
+    }
+    if updated.is_some() && source_changed {
         crate::caches::upstream_narinfo::forget_upstream_narinfo_answers(txn, stored.id).await?;
     }
 
