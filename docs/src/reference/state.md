@@ -180,6 +180,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | `upstream_caches.*.display_name` | null or string | `null` | Name shown in the UI for the upstream cache. Each external upstream cache needs this value. |
 | `upstream_caches.*.http1_only` | boolean | `false` | Whether requests to the external Nix binary cache use HTTP/1.1 only. Enable this for caches that break HTTP/2 transfers. |
 | `upstream_caches.*.mode` | one of `ReadWrite` `ReadOnly` `WriteOnly` | `"ReadWrite"` | Access mode for an internal upstream cache. |
+| `upstream_caches.*.never_copy_to_cache` | boolean | `false` | Whether paths of the external Nix binary cache stay out of the Gradient cache. Workers download them from the upstream cache on every use. Not available together with `basic_auth_user`, `basic_auth_password_file` or `bearer_token_file`. |
 | `upstream_caches.*.public_key` | null or string | `null` | Public key of the external Nix binary cache. Required for `external` upstream caches. |
 | `upstream_caches.*.type` | one of `internal` `external` | - | Kind of upstream: `internal` for another Gradient cache, `external` for a Nix binary cache URL. |
 | `upstream_caches.*.url` | null or string | `null` | URL of an external Nix binary cache. Always set this value on each external upstream cache. |

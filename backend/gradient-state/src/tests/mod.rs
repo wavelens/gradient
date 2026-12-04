@@ -1670,3 +1670,38 @@ fn test_state_file_validation_accepts_external_upstream_credentials_as_none_basi
         );
     }
 }
+
+#[test]
+fn never_copy_to_cache_upstream_is_refused_with_credentials() {
+    let errors_for = |credential: serde_json::Value| {
+        let mut upstream = serde_json::json!({
+            "type": "external",
+            "display_name": "nixos",
+            "url": "https://cache.example",
+            "public_key": "cache:key",
+            "never_copy_to_cache": true,
+        });
+        upstream
+            .as_object_mut()
+            .unwrap()
+            .extend(credential.as_object().unwrap().clone());
+        let mut cfg: StateConfiguration = serde_json::from_str(WITHOUT_OPTIONAL_FIELDS).unwrap();
+        cfg.caches.get_mut("main").unwrap().upstream_caches =
+            vec![serde_json::from_value(upstream).unwrap()];
+        errors_of(&cfg)
+            .into_iter()
+            .filter(|(field, _)| field == "caches.main.upstream_caches.0.never_copy_to_cache")
+            .count()
+    };
+
+    assert_eq!(
+        [
+            errors_for(serde_json::json!({})),
+            errors_for(serde_json::json!({ "bearer_token_file": "/run/t" })),
+            errors_for(
+                serde_json::json!({ "basic_auth_user": "alice", "basic_auth_password_file": "/run/pw" })
+            ),
+        ],
+        [0, 1, 1]
+    );
+}

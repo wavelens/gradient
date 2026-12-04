@@ -218,6 +218,7 @@ export class UpstreamCachesComponent implements OnInit {
     url: '',
     public_key: '',
     http1_only: false,
+    never_copy_to_cache: false,
     remote_cache: '',
     api_key: '',
     mode: 'ReadOnly' as CacheSubscriptionMode,
@@ -233,6 +234,7 @@ export class UpstreamCachesComponent implements OnInit {
     url: '',
     public_key: '',
     http1_only: false,
+    never_copy_to_cache: false,
     credentialChoice: 'keep' as HttpUpstreamCacheCredentialSelection,
     basicAuthUserName: '',
     password: '',
@@ -254,7 +256,15 @@ export class UpstreamCachesComponent implements OnInit {
   protected readonly credentialSentOnFetchStoredEncryptedAndNeverShownAgainHint =
     'Upstream cache requests from the server carry this credential. Storage layers keep the value encrypted. Later displays never show the value again.';
   protected readonly urlStartsWithPlainHttp = urlStartsWithPlainHttp;
-  protected readonly setCredentialKindAndClearSecretsOfOtherKinds = setCredentialKindAndClearSecretsOfOtherKinds;
+
+  isNeverCopyDisabled(form: HttpUpstreamCredentialFields): boolean {
+    return form.credentialChoice !== 'none';
+  }
+
+  onCredentialKindChange(form: HttpUpstreamCredentialFields & { never_copy_to_cache: boolean }, credentialChoice: HttpUpstreamCacheCredentialSelection): void {
+    setCredentialKindAndClearSecretsOfOtherKinds(form, credentialChoice);
+    if (this.isNeverCopyDisabled(form)) form.never_copy_to_cache = false;
+  }
 
   ngOnInit(): void {
     this.cacheName = this.route.snapshot.paramMap.get('cache') || '';
@@ -376,6 +386,7 @@ export class UpstreamCachesComponent implements OnInit {
       url: '',
       public_key: '',
       http1_only: false,
+      never_copy_to_cache: false,
       remote_cache: '',
       api_key: '',
       mode: 'ReadOnly',
@@ -397,6 +408,7 @@ export class UpstreamCachesComponent implements OnInit {
       url: upstream.url ?? '',
       public_key: upstream.public_key ?? '',
       http1_only: upstream.http1_only,
+      never_copy_to_cache: upstream.never_copy_to_cache,
       credentialChoice: upstream.credential_scheme ? 'keep' : 'none',
       basicAuthUserName: '',
       password: '',
@@ -430,6 +442,7 @@ export class UpstreamCachesComponent implements OnInit {
       data.url = this.editForm.url.trim();
       data.public_key = this.editForm.public_key.trim();
       data.http1_only = this.editForm.http1_only;
+      data.never_copy_to_cache = this.editForm.never_copy_to_cache;
       const credential = buildCredentialRequestBody(this.editForm);
       if (credential) data.credential = credential;
       else if (this.editForm.credentialChoice === 'none' && upstream.credential_scheme) data.credential = { scheme: 'none' };
@@ -480,6 +493,7 @@ export class UpstreamCachesComponent implements OnInit {
           url: this.upstreamForm.url,
           public_key: this.upstreamForm.public_key,
           http1_only: this.upstreamForm.http1_only,
+          never_copy_to_cache: this.upstreamForm.never_copy_to_cache,
           credential: buildCredentialRequestBody(this.upstreamForm),
         });
     }

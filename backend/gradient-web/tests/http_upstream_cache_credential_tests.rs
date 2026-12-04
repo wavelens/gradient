@@ -915,3 +915,101 @@ async fn patch_url_of_never_copy_cache_makes_build_unfetchable() {
 
     assert!(!fetchable);
 }
+
+const NEVER_COPY_REFUSAL: &str = "Only an HTTP upstream cache without credentials";
+
+fn never_copy_http_upstream(credential: Value) -> Value {
+    json!({
+        "type": "http",
+        "display_name": "nixos",
+        "url": "https://127.0.0.1:1/",
+        "public_key": PUBLIC_KEY,
+        "never_copy_to_cache": true,
+        "credential": credential,
+    })
+}
+
+async fn listed_never_copy_to_cache(setup: &Setup) -> Vec<Value> {
+    let listed = setup
+        .server
+        .get(&Setup::upstreams_path())
+        .add_header("authorization", &setup.auth)
+        .await;
+    listed.assert_status_ok();
+    listed.json::<Value>()["message"]
+        .as_array()
+        .expect("test step succeeds")
+        .iter()
+        .map(|item| item["never_copy_to_cache"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn never_copy_to_cache_round_trips_through_put_and_patch() {
+    let setup = Setup::new().await;
+    let id = setup.add_id(never_copy_http_upstream(Value::Null)).await;
+    let after_put = (
+        listed_never_copy_to_cache(&setup).await,
+        setup.stored_one().await.never_copy_to_cache,
+    );
+    setup
+        .patch(&id, json!({"never_copy_to_cache": false}))
+        .await
+        .assert_status_ok();
+    let after_off = setup.stored_one().await.never_copy_to_cache;
+    setup
+        .patch(&id, json!({"never_copy_to_cache": true}))
+        .await
+        .assert_status_ok();
+    let after_on = setup.stored_one().await.never_copy_to_cache;
+    setup.db.finish().await;
+
+    assert_eq!(after_put, (vec![json!(true)], true));
+    assert_eq!((after_off, after_on), (false, true));
+}
+
+#[tokio::test]
+async fn never_copy_to_cache_is_refused_with_credentials() {
+    let setup = Setup::new().await;
+    let with_bearer = setup
+        .add(never_copy_http_upstream(
+            json!({"scheme": "bearer", "token": TOKEN}),
+        ))
+        .await;
+    let rows_after_put = setup.stored().await.len();
+    let id = setup.add_id(never_copy_http_upstream(Value::Null)).await;
+    let adds_basic_auth = setup
+        .patch(
+            &id,
+            json!({"credential": {"scheme": "basic", "user": "alice", "password": PASSWORD}}),
+        )
+        .await;
+    let proto = insert_inactive_upstream_cache_row_with_stored_url(
+        &setup,
+        cache_upstream::CacheUpstreamKind::GradientProto,
+        "https://127.0.0.1:2",
+    )
+    .await;
+    let marks_proto = setup
+        .patch(&proto.to_string(), json!({"never_copy_to_cache": true}))
+        .await;
+    let mut stored: Vec<(bool, bool)> = setup
+        .stored()
+        .await
+        .iter()
+        .map(|row| (row.never_copy_to_cache, row.encrypted_credential.is_some()))
+        .collect();
+    stored.sort_unstable();
+    setup.db.finish().await;
+
+    for refused in [&with_bearer, &adds_basic_auth, &marks_proto] {
+        refused.assert_status_bad_request();
+        assert!(
+            refused.text().contains(NEVER_COPY_REFUSAL),
+            "{}",
+            refused.text()
+        );
+    }
+    assert_eq!(rows_after_put, 0);
+    assert_eq!(stored, [(false, false), (true, false)]);
+}

@@ -56,6 +56,8 @@ Use **Test** on an HTTP upstream cache to fetch its `nix-cache-info` over HTTP/1
 
 Some HTTP upstream caches break HTTP/2 transfers. Enable **HTTP/1.1 only** in the add or edit form for such an upstream cache. Declared caches take the value from `http1_only`. These upstream caches show an **HTTP/1.1** badge.
 
+An HTTP upstream cache with **Never copy to cache** enabled doesn't save paths to the Gradient cache. Workers download those paths from the upstream cache on each use and upload nothing. Gradient can count a build as substituted without a job when all its outputs live in such an upstream cache. The paths remain available only while they exist in the upstream cache. This option doesn't work for an upstream cache with credentials. Declared caches get their value from `never_copy_to_cache`. These upstream caches get an **Upstream only** badge.
+
 ## Upstream Credentials
 
 An HTTP upstream cache holds at most one stored credential. Stored credentials always stay encrypted at rest.
@@ -111,6 +113,8 @@ Gradient will decide per derivation whether a build is needed at all, before bui
 5. Derivations with a missing needed output land on a worker for building. Their inputs pass through the same check. A left-out output read by a later build can turn the derivation into a real build.
 
 Lookups only cover derivations an evaluation actually needs. Unresponsive upstream caches pause for a minute instead of slowing every lookup.
+
+Gradient can treat an output in an upstream cache with **Never copy to cache** enabled as present on the instance. Workers download such outputs only for builds that read them. Gradient can hold each upstream narinfo answer for one hour, hit or miss. New paths in an upstream cache can stay unrecognized for up to one hour.
 
 ## Sharing
 

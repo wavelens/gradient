@@ -69,6 +69,7 @@ sequenceDiagram
 - The server rewrites the `URL:` of an upstream narinfo to `nar/upstream/{id}/...` paths.
 - The server re-signs an upstream narinfo only, after it verify the upstream signature.
 - The `X-Cache` header read `HIT` for a local narinfo and `MISS` for an upstream one.
+- The narinfo endpoint can reuse [stored upstream answers](../scheduler/upstream-substitution.md#stored-narinfo-answers) for one hour. Stored misses skip that upstream cache.
 - Caches with `pull_through` off skip the upstream lookup (`pull_through_upstream_caches` in `gradient-db/src/caches/upstream.rs`). Narinfo, upstream NAR, debug info and build log requests then answer `404` on a miss.
 
 ## Realisations

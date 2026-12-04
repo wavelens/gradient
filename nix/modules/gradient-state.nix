@@ -88,6 +88,14 @@
         '';
       };
 
+      never_copy_to_cache = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Use this option to stop Gradient from copying paths from this external Nix binary cache to its own cache. Workers download these paths from the upstream cache when they need them. Workers upload nothing. Paths stay available only while the upstream cache keeps them. This option conflicts with `basic_auth_user`, `basic_auth_password_file` and `bearer_token_file`.
+        '';
+      };
+
       active = mkOption {
         type = types.bool;
         default = true;

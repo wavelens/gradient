@@ -80,6 +80,7 @@ export type AddUpstreamRequest = {
   url: string;
   public_key: string;
   http1_only?: boolean;
+  never_copy_to_cache?: boolean;
   credential?: HttpUpstreamCredentialRequest | null;
   type: "http";
 } | {
@@ -2300,6 +2301,7 @@ export interface PatchUpstreamRequest {
   url?: string | null;
   public_key?: string | null;
   http1_only?: boolean | null;
+  never_copy_to_cache?: boolean | null;
   active?: boolean | null;
   credential?: PatchHttpUpstreamCredentialRequest | null;
 }
@@ -3363,6 +3365,7 @@ export interface UpstreamCacheItem {
   kind: string;
   remote_cache?: string | null;
   http1_only: boolean;
+  never_copy_to_cache: boolean;
   active: boolean;
   stored_url_has_user_password_or_query: boolean;
   credential_scheme?: CredentialSchemeItem | null;

@@ -98,6 +98,30 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 - These upstream caches get an `HTTP/1.1` badge in the upstream list.
 - `POST /caches/{cache}/upstream-caches/{id}/test` (`probe_protocol` in `gradient-core/src/upstream_source.rs`) can fetch `nix-cache-info` twice. Both requests use a single-protocol ALPN, HTTP/1.1 only or HTTP/2 only. The test leaves `http1_only` untouched. A small `nix-cache-info` over HTTP/2 can prove nothing about resets inside large NAR bodies.
 
+## Never Copy to Cache
+
+HTTP upstream caches with `cache_upstream.never_copy_to_cache` keep their paths outside the Gradient cache. Database checks allow the flag only when `kind = Http` is present and `encrypted_credential` is absent. Workers never receive upstream cache credentials.
+
+- **Hold:** Treat an output with `external_url` and an active never-copy upstream cache in `verified_by_upstream` as held. Only `write_never_copy_outputs` can create that record. Never respond with `cached = true` for such a path before that write.
+- **Presence:** Held outputs act as `cached_path` rows (`sql_condition_for_output_without_cache_or_upstream_hold`) in the graph. Database functions for missing runtime dependencies use the same condition.
+- **No Job:** Passthroughs that have all required outputs go from `Created` or `Skipped` to `Substituted` without a job (`substitute_cache_available_shared_builds`). Queued and running builds keep the job. Workers on those jobs receive the answer `cached = true` and upload nothing.
+- **Pull:** Pull `CacheQuery` can provide NAR URLs of upstream caches in `verified_by_upstream` for held inputs. Any project can use holds. The job policy for workers (`AllowedUpstreams`) can still filter. Rejected workers receive `MissingInputs`.
+- **Push:** Push `CacheQuery` requests query the never-copy upstream cache of the producer project. Hits first take the hold. Those hits then get the answer `cached = true`. Workers then upload none of those paths and follow none of their references.
+- **Ranking:** Never-copy cache hits take priority over normal cache hits for the same output. `select_best_hit` can rank never-copy upstream caches ahead of latency. `write_never_copy_outputs` can replace normal records but not never-copy records.
+- **Derivation Files:** Upstream caches never answer for a `.drv` path.
+- **End of a Hold:** A hold can end on turning off the flag, deactivation, deletion, changes to the URL, key, or credentials, a miss on Pull, or demotion. `invalidate_upstream_narinfo` and `end_cache_hold` clear `external_url` and `verified_by_upstream` in one transaction. They also remove stored answers and update the needs-build marks in that transaction. A consistency check can then demote a `Substituted` build without its outputs.
+- **Silent Upstream Caches:** Timeouts, error statuses, or tripped breakers never end a hold.
+
+## Stored Narinfo Answers
+
+- The table `upstream_narinfo` can store one answer for each upstream cache and store hash. That answer is narinfo text on a hit, `NULL` on a miss and `checked_at`.
+- `probe_batch_cached` (`gradient-core/src/upstream.rs`) can read answers newer than `NARINFO_CACHE_LIFETIME` (1 hour) and query the upstream cache only for the rest. The probe loop, the query for the worker cache and the narinfo endpoint of the cache use stored answers.
+- Stored hits pass a signature check against the current `public_key` on every read.
+- Silent upstream caches leave no stored answers.
+- `store_hash` is the hash that upstream caches receive after the mapping of the store path. Different mappings never share a row.
+- Changes to the URL, key or credentials invalidate all answers for that upstream cache. Deletion can remove answers through a foreign key.
+- The retention pass can delete answers older than 1 hour (`PRUNE_STALE_UPSTREAM_NARINFO_ANSWERS_SQL`).
+
 ## Substitute Jobs
 
 `decide_build_spec_kind` in `gradient-scheduler/src/assign_mode.rs` reads the flag alone. No other input enters that decision.
@@ -111,7 +135,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 The `(name, store_path)` pairs have to travel inside the `BuildSpec`. The worker never opens the `.drv` file (`gradient-worker/src/executor/substitute.rs`).
 
 1. Skip outputs the Gradient cache already stored.
-2. Locate each remaining output with `CacheQuery { external: true }`, one path per query. The server can answer from the persisted `external_url`. Without that, it probes `Http` upstream caches first, then `GradientProto` upstream caches.
+2. Identify each remaining output by `CacheQuery { external: true }`. One path per query. The server can respond from a [stored narinfo answer](#stored-narinfo-answers) that is less than one hour old. The server can query the `Http` upstream cache first, then the `GradientProto` upstream cache, for every other output.
 3. Download with the redirect-following client. A body length other than the declared `file_size` can still pass, but only, if the decompressed bytes match `nar_hash`. Every other body means a missing output.
 4. Detect compression from the magic bytes, with the URL extension as fallback.
 5. Check the NAR against `nar_hash`, then push the bytes like any other output.

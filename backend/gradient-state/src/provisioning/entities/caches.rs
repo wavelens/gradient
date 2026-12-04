@@ -375,7 +375,6 @@ impl<'a> StateApplicator<'a> {
             let updated = MCacheUpstream {
                 id: stored.id,
                 remote_cache_name: stored.remote_cache_name.clone(),
-                never_copy_to_cache: stored.never_copy_to_cache,
                 credential_scheme,
                 encrypted_credential,
                 ..declared
@@ -459,6 +458,7 @@ impl<'a> StateApplicator<'a> {
                 url,
                 public_key,
                 http1_only,
+                never_copy_to_cache,
                 active,
                 basic_auth_user,
                 basic_auth_password_file,
@@ -485,6 +485,7 @@ impl<'a> StateApplicator<'a> {
                     url: Some(url.to_string()),
                     public_key: Some(public_key.clone()),
                     http1_only: *http1_only,
+                    never_copy_to_cache: *never_copy_to_cache,
                     active: *active,
                     ..Default::default()
                 };
@@ -932,6 +933,7 @@ mod tests {
                 url: "https://Attic.example/".into(),
                 public_key: "attic:key".into(),
                 http1_only: false,
+                never_copy_to_cache: false,
                 active: true,
                 basic_auth_user: None,
                 basic_auth_password_file: None,
@@ -1030,10 +1032,70 @@ mod tests {
         )
     }
 
+    fn never_copy_upstream(url: &str) -> StateUpstream {
+        StateUpstream::External {
+            display_name: "Private".into(),
+            url: url.into(),
+            public_key: "private:key".into(),
+            http1_only: false,
+            never_copy_to_cache: true,
+            active: true,
+            basic_auth_user: None,
+            basic_auth_password_file: None,
+            bearer_token_file: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_never_copy_to_cache_is_applied_and_turning_it_off_ends_the_hold() {
+        let (db, cache, _) = test_db_with_hold().await;
+        let fresh = TestDatabase::create().await;
+        let fresh_connection = fresh.connection();
+        rows::user()
+            .into_active_model()
+            .insert(&fresh_connection)
+            .await
+            .unwrap();
+        let fresh_cache = rows::cache()
+            .into_active_model()
+            .insert(&fresh_connection)
+            .await
+            .unwrap();
+
+        apply_upstream(
+            &fresh,
+            &fresh_cache,
+            &[never_copy_upstream("https://cache.example")],
+        )
+        .await;
+        apply_upstream(
+            &db,
+            &cache,
+            &[external_upstream("https://cache.example", None, None, None)],
+        )
+        .await;
+
+        let inserted = fresh
+            .texts("SELECT never_copy_to_cache::text FROM cache_upstream")
+            .await;
+        let turned_off = db
+            .texts("SELECT never_copy_to_cache::text FROM cache_upstream")
+            .await;
+        let still_held = db
+            .texts("SELECT hash FROM derivation_output WHERE verified_by_upstream IS NOT NULL")
+            .await;
+        fresh.finish().await;
+        db.finish().await;
+        assert_eq!(
+            (inserted, turned_off, still_held),
+            (vec!["true".to_owned()], vec!["false".to_owned()], vec![])
+        );
+    }
+
     #[tokio::test]
     async fn applying_same_upstream_caches_twice_keeps_ids_urls_narinfo() {
         let (db, cache, upstream) = test_db_with_hold().await;
-        let declared = [external_upstream("https://cache.example", None, None, None)];
+        let declared = [never_copy_upstream("https://cache.example")];
 
         apply_upstream(&db, &cache, &declared).await;
         apply_upstream(&db, &cache, &declared).await;
@@ -1115,6 +1177,7 @@ mod tests {
             url: url.into(),
             public_key: "private:key".into(),
             http1_only: false,
+            never_copy_to_cache: false,
             active: true,
             basic_auth_user: basic_auth_user.map(str::to_owned),
             basic_auth_password_file: basic_auth_password_file.map(str::to_owned),
