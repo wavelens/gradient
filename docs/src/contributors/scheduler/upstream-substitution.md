@@ -102,7 +102,7 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 
 HTTP upstream caches with `cache_upstream.never_copy_to_cache` keep their paths outside the Gradient cache. Database checks allow the flag only when `kind = Http` is present and `encrypted_credential` is absent. Workers never receive upstream cache credentials.
 
-- **Hold:** Treat an output with `external_url` and an active never-copy upstream cache in `verified_by_upstream` as held. Only `write_never_copy_outputs` can create that record. Never respond with `cached = true` for such a path before that write.
+- **Hold:** Treat an output with `external_url` and an active never-copy upstream cache in `verified_by_upstream` as held. A probe hit in `apply_upstream_hits` and `write_never_copy_outputs` are the two writers that create that record. `invalidate_upstream_narinfo` can delete old records for an upstream cache after admins turn on its flag. Never respond with `cached = true` for such a path before that write.
 - **Presence:** Held outputs act as `cached_path` rows (`sql_condition_for_output_without_cache_or_upstream_hold`) in the graph. Database functions for missing runtime dependencies use the same condition.
 - **No Job:** Passthroughs that have all required outputs go from `Created` or `Skipped` to `Substituted` without a job (`substitute_cache_available_shared_builds`). Queued and running builds keep the job. Workers on those jobs receive the answer `cached = true` and upload nothing.
 - **Pull:** Pull `CacheQuery` can provide NAR URLs of upstream caches in `verified_by_upstream` for held inputs. Any project can use holds. The job policy for workers (`AllowedUpstreams`) can still filter. Rejected workers receive `MissingInputs`.

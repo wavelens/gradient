@@ -916,6 +916,42 @@ async fn patch_url_of_never_copy_cache_makes_build_unfetchable() {
     assert!(!fetchable);
 }
 
+#[tokio::test]
+async fn enabling_never_copy_clears_derivation_output() {
+    let setup = Setup::new().await;
+    let (upstream, derivation) = add_upstream_cache_with_held_derivation(&setup).await;
+    setup
+        .db
+        .execute(&format!(
+            "UPDATE cache_upstream SET never_copy_to_cache = false WHERE id = '{upstream}'"
+        ))
+        .await;
+    let build_row = format!(
+        "SELECT concat_ws(' ', status, cache_available, substituted, fetchable) \
+         FROM derivation_build WHERE derivation = '{derivation}'"
+    );
+    let build_before = setup.db.texts(&build_row).await;
+
+    setup
+        .patch(&upstream.to_string(), json!({"never_copy_to_cache": true}))
+        .await
+        .assert_status_ok();
+    let build_after = setup.db.texts(&build_row).await;
+    let output_record = setup
+        .db
+        .texts(&format!(
+            "SELECT concat_ws(' ', external_url, verified_by_upstream) \
+             FROM derivation_output WHERE derivation = '{derivation}'"
+        ))
+        .await;
+    setup.db.finish().await;
+
+    assert_eq!(
+        (output_record, build_after),
+        (vec![String::new()], build_before)
+    );
+}
+
 const NEVER_COPY_REFUSAL: &str = "Only an HTTP upstream cache without credentials";
 
 fn never_copy_http_upstream(credential: Value) -> Value {
