@@ -36,6 +36,7 @@ const EVENT_RETENTION: Duration = Duration::from_secs(60);
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_EVENTS_KEPT_ON_WRITE_FAILURE: usize = 50_000;
 const READ_PAGE_ROWS: usize = 256;
+const ENDED_INSTANCE_REMOVAL_INTERVAL: Duration = Duration::from_secs(60);
 
 crate::sql! {
     INSERT_EVENT_BATCH =
@@ -72,6 +73,12 @@ crate::sql! {
          ORDER BY batch.server_instance, batch.sequence_number \
          LIMIT 256",
         params = [NewUuid, NewUuids(2), Ints(1, 2)];
+
+    SELECT_ENDED_INSTANCES_WITHOUT_BATCHES =
+        "SELECT known.id AS server_instance FROM unnest($1::uuid[]) AS known(id) \
+         WHERE NOT EXISTS (SELECT 1 FROM instance_event_batch batch WHERE batch.server_instance = known.id) \
+           AND NOT EXISTS (SELECT 1 FROM server_instance live WHERE live.id = known.id AND live.ended_at IS NULL)",
+        params = [NewUuids(2)];
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,11 +129,14 @@ async fn write_local_events_to_postgres(ctx: DbContext, mut events: EventRx) {
                 Err(RecvError::Closed) => return,
             },
             _ = flush.tick(), if missed_events || retry_batch.is_some() || !events_for_next_batch.is_empty() => {
+                if retry_batch.is_none() && std::mem::take(&mut missed_events) {
+                    next_batch_number += 1;
+                }
                 let batch = retry_batch.get_or_insert_with(|| std::mem::take(&mut events_for_next_batch));
                 match insert_event_batch(&ctx.worker_db, own, next_batch_number, batch).await {
                     Ok(()) => {
                         retry_batch = None;
-                        next_batch_number += 1 + i64::from(std::mem::take(&mut missed_events));
+                        next_batch_number += 1;
                     }
                     Err(e) => {
                         warn!(error = %e, "Failed to write a batch of events for the other server instances. Retrying.");
@@ -135,7 +145,7 @@ async fn write_local_events_to_postgres(ctx: DbContext, mut events: EventRx) {
                             warn!(dropped = kept, "Dropped events for the other server instances because writing them kept failing.");
                             retry_batch = None;
                             events_for_next_batch.clear();
-                            next_batch_number += 2;
+                            missed_events = true;
                         }
                     }
                 }
@@ -153,7 +163,16 @@ async fn relay_instance_events(ctx: DbContext, wake: Arc<Notify>) {
     let own = ctx.server_instance_id;
     let mut highest_read_batch_by_instance = None;
     let mut read_failed = false;
+    let mut last_ended_instance_removal = tokio::time::Instant::now();
     loop {
+        if let Some(highest) = &mut highest_read_batch_by_instance
+            && last_ended_instance_removal.elapsed() >= ENDED_INSTANCE_REMOVAL_INTERVAL
+        {
+            last_ended_instance_removal = tokio::time::Instant::now();
+            if let Err(e) = remove_ended_instances_without_batches(&ctx.worker_db, highest).await {
+                warn!(error = %e, "Failed to forget ended server instances in the event reader. Retrying later.");
+            }
+        }
         let read = match &mut highest_read_batch_by_instance {
             None => highest_batch_numbers_before_start(&ctx.worker_db, own)
                 .await
@@ -240,6 +259,27 @@ async fn highest_batch_numbers_before_start<C: ConnectionTrait>(
         .collect()
 }
 
+async fn remove_ended_instances_without_batches<C: ConnectionTrait>(
+    db: &C,
+    highest_read_batch_by_instance: &mut HashMap<ServerInstanceId, i64>,
+) -> Result<(), DbErr> {
+    if highest_read_batch_by_instance.is_empty() {
+        return Ok(());
+    }
+    let known: Vec<Uuid> = highest_read_batch_by_instance
+        .keys()
+        .map(|instance| instance.into_inner())
+        .collect();
+    for row in db
+        .query_all_raw(SELECT_ENDED_INSTANCES_WITHOUT_BATCHES.bind([Value::from(known)]))
+        .await?
+    {
+        let ended = ServerInstanceId::from(row.try_get::<Uuid>("", "server_instance")?);
+        highest_read_batch_by_instance.remove(&ended);
+    }
+    Ok(())
+}
+
 async fn publish_new_batches<C: ConnectionTrait>(
     db: &C,
     bus: &EventBus,
@@ -305,6 +345,111 @@ pub(crate) mod tests {
         SELECT_DISTINCT_SERVER_INSTANCE_IDS =
             "SELECT DISTINCT server_instance FROM instance_event_batch ORDER BY server_instance",
             params = [];
+
+        INSTANCE_BATCH_SEQUENCES_SQL =
+            "SELECT sequence_number FROM instance_event_batch WHERE server_instance = $1::uuid \
+             ORDER BY sequence_number",
+            params = [NewUuid];
+    }
+
+    async fn written_batch_sequences<C: ConnectionTrait>(
+        db: &C,
+        server_instance: ServerInstanceId,
+    ) -> Vec<i64> {
+        db.query_all_raw(
+            INSTANCE_BATCH_SEQUENCES_SQL.bind([Value::from(server_instance.into_inner())]),
+        )
+        .await
+        .expect("the batches are read")
+        .iter()
+        .map(|row| {
+            row.try_get::<i64>("", "sequence_number")
+                .expect("the column is a number")
+        })
+        .collect()
+    }
+
+    fn server_instance_row(
+        id: ServerInstanceId,
+        ended_at: Option<chrono::NaiveDateTime>,
+    ) -> gradient_entity::server_instance::Model {
+        gradient_entity::server_instance::Model {
+            id,
+            lock_number: 1,
+            started_at: gradient_types::now(),
+            ended_at,
+            host_name: "host".into(),
+            version: "test".into(),
+            storage_identity: "local:test".into(),
+            secrets_fingerprint: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_missed_events_skips_a_batch_number_in_its_next_write() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let (writer, _) = ctx(db.connection()).await;
+        let bus = EventBus::new(2);
+        let events = bus.subscribe();
+        for _ in 0..5 {
+            bus.publish(cache::Changed {});
+        }
+
+        writer
+            .shutdown
+            .spawn(write_local_events_to_postgres(writer.clone(), events));
+        let sequences = timeout(REMOTE_EVENT_WAIT, async {
+            loop {
+                let sequences = written_batch_sequences(&conn, writer.server_instance_id).await;
+                if !sequences.is_empty() {
+                    return sequences;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a batch is written");
+        settle(writer).await;
+        db.finish().await;
+
+        assert_eq!(sequences, [2]);
+    }
+
+    #[tokio::test]
+    async fn the_reader_forgets_only_ended_instances_without_batches() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let (ended, running, ended_with_batches, unregistered) = (
+            ServerInstanceId::now_v7(),
+            ServerInstanceId::now_v7(),
+            ServerInstanceId::now_v7(),
+            ServerInstanceId::now_v7(),
+        );
+        for row in [
+            server_instance_row(ended, Some(gradient_types::now())),
+            server_instance_row(running, None),
+            server_instance_row(ended_with_batches, Some(gradient_types::now())),
+        ] {
+            crate::rows::insert::<gradient_entity::server_instance::Entity, _>(&conn, row)
+                .await
+                .expect("the instance is registered");
+        }
+        insert_empty_event_batch(&conn, ended_with_batches, 1).await;
+        let mut highest: HashMap<_, _> = [ended, running, ended_with_batches, unregistered]
+            .into_iter()
+            .map(|instance| (instance, 1))
+            .collect();
+
+        remove_ended_instances_without_batches(&conn, &mut highest)
+            .await
+            .expect("the instances are read");
+        db.finish().await;
+
+        assert_eq!(
+            highest.into_keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([running, ended_with_batches])
+        );
     }
 
     const EVENT_BUS_READ_ONLY_SUBSCRIBER_FILES: &[&str] = &[
