@@ -30,6 +30,7 @@ pub enum Param {
     CacheId,
     CacheIds(usize),
     RepeatedCacheIds(usize),
+    RepeatedUpstreamIds(usize),
     TaskId,
     TaskIds(usize),
     TaskActionId,
