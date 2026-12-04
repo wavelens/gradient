@@ -239,6 +239,18 @@ crate::sql! {
          WHERE o.verified_by_upstream = $1 AND o.external_url IS NOT NULL AND o.hash IS NOT NULL",
         params = [NewUuid];
 
+    UPSTREAM_VERIFIED_OUTPUTS_BY_STORE_HASH = "SELECT DISTINCT o.hash, o.derivation, \
+             EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = o.hash) AS stored \
+         FROM derivation_output o \
+         WHERE o.verified_by_upstream = $1 AND o.external_url IS NOT NULL \
+           AND o.hash = ANY($2::text[])",
+        params = [NewUuid, CachedPathHashes(64)];
+
+    UPSTREAM_DERIVATION_OUTPUT_STORE_HASHES_SQL = "SELECT o.hash FROM derivation_output o \
+         WHERE o.verified_by_upstream = $1 AND o.external_url IS NOT NULL AND o.hash IS NOT NULL \
+         LIMIT $2",
+        params = [NewUuid, Int(1_000)];
+
     END_UPSTREAM_HOLD_SQL = "UPDATE derivation_output SET external_url = NULL, verified_by_upstream = NULL \
          WHERE verified_by_upstream = $1 AND hash = ANY($2::text[])",
         params = [NewUuid, CachedPathHashes(64)];
@@ -255,8 +267,13 @@ pub async fn end_cache_hold(
     upstream: gradient_types::CacheUpstreamId,
     store_hashes: Option<&[String]>,
 ) -> Result<Vec<crate::status::TransitionChange>, sea_orm::DbErr> {
-    let mut held = txn
-        .query_all_raw(UPSTREAM_VERIFIED_OUTPUTS.bind([upstream.into_inner().into()]))
+    let statement = match store_hashes {
+        Some(hashes) => UPSTREAM_VERIFIED_OUTPUTS_BY_STORE_HASH
+            .bind([upstream.into_inner().into(), hashes.to_vec().into()]),
+        None => UPSTREAM_VERIFIED_OUTPUTS.bind([upstream.into_inner().into()]),
+    };
+    let held = txn
+        .query_all_raw(statement)
         .await?
         .iter()
         .map(|row| {
@@ -267,9 +284,6 @@ pub async fn end_cache_hold(
             })
         })
         .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
-    if let Some(hashes) = store_hashes {
-        held.retain(|o| hashes.contains(&o.hash));
-    }
 
     match store_hashes {
         Some(hashes) => {
@@ -331,6 +345,32 @@ pub async fn end_upstream_hold(
     let transitions = end_cache_hold(&txn, upstream, store_hashes).await?;
     txn.commit().await?;
     crate::status::emit_transition_effects(ctx, &transitions).await
+}
+
+pub const MAX_HELD_STORE_PATH_HASHES_RELEASED_PER_TRANSACTION: i64 = 1_000;
+
+pub async fn end_all_upstream_holds(
+    ctx: &crate::DbContext,
+    upstream: gradient_types::CacheUpstreamId,
+) -> Result<(), sea_orm::DbErr> {
+    loop {
+        let mut hashes: Vec<String> = ctx
+            .worker_db
+            .query_all_raw(UPSTREAM_DERIVATION_OUTPUT_STORE_HASHES_SQL.bind([
+                upstream.into_inner().into(),
+                MAX_HELD_STORE_PATH_HASHES_RELEASED_PER_TRANSACTION.into(),
+            ]))
+            .await?
+            .iter()
+            .map(|row| row.try_get("", "hash"))
+            .collect::<Result<_, _>>()?;
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        end_upstream_hold(ctx, upstream, Some(&hashes)).await?;
+    }
 }
 
 /// The parents keep their cached outputs. Their next walk names the orphan producer below
@@ -1659,6 +1699,38 @@ mod tests {
         );
         assert!(!BuildStatus::TERMINAL_SUCCESS.contains(&held.status));
         assert!(parent_blocking_deps > 0);
+        assert!(external_urls.is_empty());
+        assert_eq!(
+            (
+                report.counter_drift,
+                report.runtime_drift,
+                report.need_drift
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn end_all_upstream_holds_clears_urls_and_success() {
+        let (db, upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+        crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+
+        end_all_upstream_holds(&ctx, upstream).await.unwrap();
+
+        let held = db.shared_build(&held_build()).await;
+        let external_urls = db
+            .texts("SELECT hash FROM derivation_output WHERE external_url IS NOT NULL")
+            .await;
+        let report = crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        drop(ctx);
+        db.finish().await;
+        assert!(!BuildStatus::TERMINAL_SUCCESS.contains(&held.status));
         assert!(external_urls.is_empty());
         assert_eq!(
             (

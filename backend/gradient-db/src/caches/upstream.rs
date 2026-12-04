@@ -196,21 +196,40 @@ pub async fn clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_
     Ok(())
 }
 
+fn upstream_source_changed(
+    stored: &MCacheUpstream,
+    updated: Option<&MCacheUpstream>,
+    credential_changed: bool,
+) -> bool {
+    credential_changed
+        || updated.is_none_or(|u| u.url != stored.url || u.public_key != stored.public_key)
+}
+
+pub fn row_change_ends_holds(
+    stored: &MCacheUpstream,
+    updated: Option<&MCacheUpstream>,
+    credential_changed: bool,
+) -> bool {
+    stored.never_copy_to_cache
+        && stored.active
+        && updated.is_none_or(|u| {
+            !u.active
+                || !u.never_copy_to_cache
+                || upstream_source_changed(stored, updated, credential_changed)
+        })
+}
+
 pub async fn invalidate_upstream_narinfo(
     txn: &sea_orm::DatabaseTransaction,
     stored: &MCacheUpstream,
     updated: Option<&MCacheUpstream>,
     credential_changed: bool,
 ) -> Result<Vec<crate::status::TransitionChange>, DbErr> {
-    let source_changed = credential_changed
-        || updated.is_none_or(|u| u.url != stored.url || u.public_key != stored.public_key);
-    let hold_ends = stored.never_copy_to_cache
-        && stored.active
-        && updated.is_none_or(|u| !u.active || !u.never_copy_to_cache || source_changed);
+    let source_changed = upstream_source_changed(stored, updated, credential_changed);
     let never_copy_turned_on =
         !stored.never_copy_to_cache && updated.is_some_and(|u| u.never_copy_to_cache);
 
-    if hold_ends {
+    if row_change_ends_holds(stored, updated, credential_changed) {
         return crate::caches::demotion::end_cache_hold(txn, stored.id, None).await;
     }
     if updated.is_some() && (source_changed || never_copy_turned_on) {
