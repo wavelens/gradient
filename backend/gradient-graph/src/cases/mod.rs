@@ -623,13 +623,16 @@ impl Case {
     ) -> Option<DispatchedJobId> {
         let substitute = output_names.is_some();
         let shared_build = self.sb(path).await.id;
-        let assignment = build_assignment(
-            evaluation,
-            self.db.project_of(evaluation).await,
-            self.db.task_of(evaluation).await,
-            shared_build,
-            gradient_types::now(),
-        );
+        let assignment = gradient_entity::dispatched_job::Model {
+            worker_connection: Some(self.db.ensure_open_worker_connection_id("worker").await),
+            ..build_assignment(
+                evaluation,
+                self.db.project_of(evaluation).await,
+                self.db.task_of(evaluation).await,
+                shared_build,
+                gradient_types::now(),
+            )
+        };
         let dispatched_job = assignment.id;
         if !claim_build(&self.ctx.worker_db, assignment, shared_build, output_names).await {
             return None;

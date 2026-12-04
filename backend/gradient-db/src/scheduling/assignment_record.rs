@@ -203,7 +203,7 @@ pub(crate) fn claim_statement(
         .filter_map(|c| row.get(c).into_value().map(|v| (c, Expr::val(v))))
         .unzip();
 
-    let mut gated = Query::select()
+    let gated = Query::select()
         .exprs(values)
         .and_where(gate.holds())
         .and_where(
@@ -216,17 +216,15 @@ pub(crate) fn claim_statement(
             )
             .not(),
         )
-        .to_owned();
-    if let Some(connection) = connection {
-        gated.and_where(Expr::exists(
+        .and_where(Expr::exists(
             Query::select()
                 .expr(Expr::val(1))
                 .from(EWorkerConnection)
                 .and_where(CWorkerConnection::Id.eq(connection))
                 .and_where(CWorkerConnection::DisconnectedAt.is_null())
                 .to_owned(),
-        ));
-    }
+        ))
+        .to_owned();
     let mut insert = Query::insert();
     insert
         .into_table(EDispatchedJob)

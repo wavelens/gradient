@@ -251,11 +251,6 @@ impl BuildStatus {
         to: Self::Created,
     };
 
-    pub const REQUEUE_MID_FLIGHT: Transition<Self> = Transition {
-        from: &[Self::Building],
-        to: Self::Queued,
-    };
-
     pub const ABORT: Transition<Self> = Transition {
         from: &Self::ABORTABLE,
         to: Self::Aborted,

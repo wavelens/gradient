@@ -271,12 +271,15 @@ mod tests {
         db: &TestDatabase,
         evaluation: EvaluationId,
     ) -> (MDispatchedJob, ClaimGate) {
-        let row = eval_assignment(
-            evaluation,
-            db.project_of(evaluation).await,
-            db.task_of(evaluation).await,
-            gradient_types::now(),
-        );
+        let row = MDispatchedJob {
+            worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
+            ..eval_assignment(
+                evaluation,
+                db.project_of(evaluation).await,
+                db.task_of(evaluation).await,
+                gradient_types::now(),
+            )
+        };
 
         (row, ClaimGate::Eval { evaluation })
     }
@@ -286,13 +289,16 @@ mod tests {
         evaluation: EvaluationId,
         shared_build: DerivationBuildId,
     ) -> (MDispatchedJob, ClaimGate) {
-        let row = build_assignment(
-            evaluation,
-            db.project_of(evaluation).await,
-            db.task_of(evaluation).await,
-            shared_build,
-            gradient_types::now(),
-        );
+        let row = MDispatchedJob {
+            worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
+            ..build_assignment(
+                evaluation,
+                db.project_of(evaluation).await,
+                db.task_of(evaluation).await,
+                shared_build,
+                gradient_types::now(),
+            )
+        };
         let gate = ClaimGate::Build {
             shared_build,
             output_names_to_substitute: None,
