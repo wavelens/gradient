@@ -12,7 +12,9 @@ use gradient_wire::messages::{
     FlakeInputSourceWire, QueryMode,
 };
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
-use gradient_wire::types::{EvalProgress, ImportOutcome, InputOutcome, Realisation};
+use gradient_wire::types::{
+    EvalProgress, ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,6 +24,8 @@ pub enum ReportedEvent {
     Fetching,
     FetchResult {
         flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<NixChannelInputPinned>,
     },
     EvaluatingFlake,
     EvaluatingDerivations,
@@ -270,8 +274,17 @@ impl JobReporter for RecordingJobReporter {
         Ok(())
     }
 
-    async fn report_fetch_result(&mut self, flake_source: Option<String>) -> Result<()> {
-        self.record(ReportedEvent::FetchResult { flake_source });
+    async fn report_fetch_result(
+        &mut self,
+        flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<NixChannelInputPinned>,
+    ) -> Result<()> {
+        self.record(ReportedEvent::FetchResult {
+            flake_source,
+            flake_generated,
+            nix_channel_pins,
+        });
         Ok(())
     }
 

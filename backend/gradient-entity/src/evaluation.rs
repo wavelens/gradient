@@ -235,6 +235,8 @@ pub struct Model {
     pub allows_project_credentials_and_privileged_actions: bool,
     pub base_repository: Option<String>,
     pub base_commit_hash: Option<Vec<u8>>,
+    pub flake_generated: bool,
+    pub commit_was_branch_head: bool,
 }
 
 impl Model {

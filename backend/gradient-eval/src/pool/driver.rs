@@ -16,6 +16,7 @@ use crate::ipc::EvalRequest;
 
 use super::dependencies::RefuseDependencies;
 use super::transport::{EvalWorker, SpawnConfig};
+use crate::nix_eval::EvalMode;
 
 pub async fn run_eval_driver(
     requests_path: &str,
@@ -33,6 +34,7 @@ pub async fn run_eval_driver(
             trace_dir: None,
             metrics: eval_metrics,
             fetch_through_parent: false,
+            eval_mode: EvalMode::PureEvalOn,
         },
         live,
         Arc::default(),

@@ -77,8 +77,13 @@ mod tests {
             r#"{"nodes":{"root":{}},"root":"root","version":7}"#,
         )
         .unwrap();
-        let evaluator =
-            NixEvaluator::new(None, None, Some(super::check_flake_lock_with_allowlist)).unwrap();
+        let evaluator = NixEvaluator::new(
+            gradient_eval::nix_eval::EvalMode::PureEvalOn,
+            None,
+            None,
+            Some(super::check_flake_lock_with_allowlist),
+        )
+        .unwrap();
 
         let err = evaluator
             .walker(&format!("path:{}", flake.display()), &[])

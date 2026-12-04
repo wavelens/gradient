@@ -61,7 +61,10 @@ async fn register_test_project_allowed_worker_and_return_session_signal_receiver
             GradientCapabilities::default(),
             ProjectAccess::OnlyListedProjects(HashSet::from([project_id()])),
             Arc::new(port),
-            false,
+            gradient_scheduler::ConnectionFacts {
+                reclaims_jobs: false,
+                protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+            },
         )
         .await
         .expect("the worker registers");

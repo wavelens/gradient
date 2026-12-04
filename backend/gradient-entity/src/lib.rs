@@ -60,6 +60,7 @@ pub mod eval_split;
 pub mod eval_subtree_cost;
 pub mod evaluation;
 pub mod evaluation_attr_cost;
+pub mod evaluation_channel_pin;
 pub mod evaluation_flake_input_override;
 pub mod evaluation_input_update;
 pub mod evaluation_message;

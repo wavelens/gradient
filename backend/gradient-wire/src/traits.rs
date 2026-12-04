@@ -36,7 +36,12 @@ pub trait JobReporter: Send + Sync {
 
     async fn query_known_derivations(&self, drv_paths: Vec<String>) -> Result<Vec<String>>;
     async fn report_fetching(&mut self) -> Result<()>;
-    async fn report_fetch_result(&mut self, flake_source: Option<String>) -> Result<()>;
+    async fn report_fetch_result(
+        &mut self,
+        flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<crate::types::NixChannelInputPinned>,
+    ) -> Result<()>;
 
     async fn report_input_update(
         &mut self,

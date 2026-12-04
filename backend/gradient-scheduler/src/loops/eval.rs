@@ -40,7 +40,9 @@ use crate::pending_job_input_store_paths::{
 };
 use gradient_db::exec_jobs::continuations::{self, ContinuationRow};
 use gradient_entity::store_path_mapping::StorePathMapper;
-use gradient_wire::types::{FlakeJob, FlakeStep, NixEvaluationFetchUrlAccess, RequiredPath};
+use gradient_wire::types::{
+    FlakeJob, FlakeStep, NixChannelInput, NixChannelPin, NixEvaluationFetchUrlAccess, RequiredPath,
+};
 
 pub(crate) struct EvalDispatch {
     pub(crate) scheduler: Arc<Scheduler>,
@@ -202,6 +204,7 @@ fn continuation_eval_job(
     );
     job.run_overrides = pending.job.run_overrides.clone();
     job.nix_evaluation_fetch_url_access = pending.job.nix_evaluation_fetch_url_access.clone();
+    job.nix_channels = pending.job.nix_channels.clone();
     Some(PendingEvalJob {
         job,
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: maps
@@ -327,6 +330,7 @@ fn assemble_eval_job(
         .get(&task_id)
         .cloned()
         .unwrap_or_default();
+    flake_job.nix_channels = maps.nix_channels_for_flake_job(eval.id, project_id);
 
     let estimate = eval_history.for_job(task_id, &flake_job.steps);
     let flake_fetch_needs_secrets = fetch_needs_secrets_capability(
@@ -401,6 +405,8 @@ struct EvalAssignMaps {
     sidecars: HashMap<EvaluationId, gradient_entity::evaluation_input_update::Model>,
     overrides: HashMap<EvaluationId, Vec<gradient_wire::types::FlakeInputOverride>>,
     projects: HashMap<TaskId, ProjectId>,
+    nix_channels: HashMap<ProjectId, Vec<NixChannelInput>>,
+    locked_channel_pins: HashMap<EvaluationId, Vec<NixChannelInput>>,
     fetch_url_access_by_task_id: HashMap<TaskId, NixEvaluationFetchUrlAccess>,
     build_request_tasks: HashSet<TaskId>,
     project_ids_and_repository_hosts_with_https_git_credential: HashSet<(ProjectId, String)>,
@@ -500,16 +506,88 @@ impl EvalAssignMaps {
             )
             .await?;
 
+        let enabled_project_ids: Vec<ProjectId> =
+            gradient_db::fetch_in_chunks(&project_ids, |chunk| async move {
+                EProject::find()
+                    .filter(CProject::Id.is_in(chunk))
+                    .filter(CProject::EnableNixChannels.eq(true))
+                    .all(db)
+                    .await
+            })
+            .await?
+            .into_iter()
+            .map(|project| project.id)
+            .collect();
+        let mut nix_channels: HashMap<ProjectId, Vec<NixChannelInput>> = enabled_project_ids
+            .iter()
+            .map(|project| (*project, Vec::new()))
+            .collect();
+        for channel in gradient_db::fetch_in_chunks(&enabled_project_ids, |chunk| async move {
+            EProjectNixChannel::find()
+                .filter(CProjectNixChannel::Project.is_in(chunk))
+                .order_by_asc(CProjectNixChannel::Name)
+                .all(db)
+                .await
+        })
+        .await?
+        {
+            nix_channels
+                .entry(channel.project)
+                .or_default()
+                .push(NixChannelInput {
+                    url: gradient_types::nix_channel::nix_channel_tarball_url(&channel.url),
+                    name: channel.name,
+                    pin: None,
+                });
+        }
+
+        let mut locked_channel_pins: HashMap<EvaluationId, Vec<NixChannelInput>> = HashMap::new();
+        for pin in gradient_db::fetch_in_chunks(&eval_ids, |chunk| async move {
+            EEvaluationChannelPin::find()
+                .filter(CEvaluationChannelPin::Evaluation.is_in(chunk))
+                .order_by_asc(CEvaluationChannelPin::Name)
+                .all(db)
+                .await
+        })
+        .await?
+        {
+            locked_channel_pins
+                .entry(pin.evaluation)
+                .or_default()
+                .push(NixChannelInput {
+                    name: pin.name,
+                    url: pin.url,
+                    pin: Some(NixChannelPin {
+                        locked_url: pin.locked_url,
+                        nar_hash: pin.nar_hash,
+                        last_modified: pin.last_modified,
+                    }),
+                });
+        }
+
         Ok(Self {
             commits,
             sidecars,
             overrides,
             projects,
+            nix_channels,
+            locked_channel_pins,
             fetch_url_access_by_task_id,
             build_request_tasks,
             project_ids_and_repository_hosts_with_https_git_credential,
             project_store_path_mappers: HashMap::new(),
         })
+    }
+
+    fn nix_channels_for_flake_job(
+        &self,
+        evaluation: EvaluationId,
+        project: ProjectId,
+    ) -> Option<Vec<NixChannelInput>> {
+        self.locked_channel_pins
+            .get(&evaluation)
+            .or_else(|| self.nix_channels.get(&project))
+            .cloned()
     }
 
     fn required_store_paths_to_pending_job_input_store_paths(
@@ -648,9 +726,15 @@ pub(crate) async fn project_id_for_eval(db: &WorkerDb, eval: &MEvaluation) -> Op
 
 #[cfg(test)]
 mod eval_source_tests {
-    use super::{build_nix_evaluation_fetch_url_access, flake_job_for_eval_source, member_job};
+    use super::{
+        EvalAssignMaps, build_nix_evaluation_fetch_url_access, flake_job_for_eval_source,
+        member_job,
+    };
     use gradient_types::fetch_source_allowlist_and_request_validation::ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES;
+    use gradient_types::{EvaluationId, ProjectId};
     use gradient_wire::types::{FlakeSource, FlakeStep, NixEvaluationFetchUrlAccess};
+    use gradient_wire::types::{NixChannelInput, NixChannelPin};
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn task_with_unrestricted_fetches_gets_all_allowed_remote_source_uri_schemes() {
@@ -840,6 +924,47 @@ mod eval_source_tests {
         assert_eq!(
             member_job(&job, 1).steps,
             vec![FlakeStep::EvaluateFlake, FlakeStep::EvaluateDerivations]
+        );
+    }
+
+    #[test]
+    fn flake_job_uses_channel_pins() {
+        let (pinned_evaluation, new_evaluation) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let (enabled_project, disabled_project) = (ProjectId::now_v7(), ProjectId::now_v7());
+        let channel = |pin: Option<NixChannelPin>| NixChannelInput {
+            name: "nixpkgs".into(),
+            url: "https://example.com/nixexprs.tar.xz".into(),
+            pin,
+        };
+        let pinned = channel(Some(NixChannelPin {
+            locked_url: "https://example.com/nixexprs.tar.xz".into(),
+            nar_hash: "sha256-a".into(),
+            last_modified: 1,
+        }));
+        let maps = EvalAssignMaps {
+            commits: HashMap::new(),
+            sidecars: HashMap::new(),
+            overrides: HashMap::new(),
+            projects: HashMap::new(),
+            nix_channels: HashMap::from([(enabled_project, vec![channel(None)])]),
+            locked_channel_pins: HashMap::from([(pinned_evaluation, vec![pinned.clone()])]),
+            fetch_url_access_by_task_id: HashMap::new(),
+            build_request_tasks: HashSet::new(),
+            project_ids_and_repository_hosts_with_https_git_credential: HashSet::new(),
+            project_store_path_mappers: HashMap::new(),
+        };
+
+        assert_eq!(
+            maps.nix_channels_for_flake_job(pinned_evaluation, enabled_project),
+            Some(vec![pinned])
+        );
+        assert_eq!(
+            maps.nix_channels_for_flake_job(new_evaluation, enabled_project),
+            Some(vec![channel(None)])
+        );
+        assert_eq!(
+            maps.nix_channels_for_flake_job(new_evaluation, disabled_project),
+            None
         );
     }
 }

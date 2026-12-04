@@ -149,6 +149,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         input.source_comment,
         input.started_by,
         input.walk_mode,
+        true,
         &input.code_trust,
     )
     .await

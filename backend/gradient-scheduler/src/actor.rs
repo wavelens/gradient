@@ -36,6 +36,7 @@ pub struct Registration {
     pub session: Arc<dyn SessionPort>,
     pub active: Vec<crate::jobs::Reattached>,
     pub reclaims_jobs: bool,
+    pub protocol_version: u16,
     pub held_jobs_wait_deadline: Instant,
     pub is_new_worker_connection: bool,
 }
@@ -1239,6 +1240,8 @@ impl Actor for CoreActor {
                 );
                 let revoked = core.restore(&reg.worker, reg.active);
                 core.pool.set_reclaims_jobs(&reg.worker, reg.reclaims_jobs);
+                core.pool
+                    .set_worker_protocol_version(&reg.worker, reg.protocol_version);
                 let unreclaimed = if reg.reclaims_jobs {
                     core.tracker.extend_reclaim_deadlines_for_worker(
                         &reg.worker,

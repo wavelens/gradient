@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
-use gradient_scheduler::Scheduler;
+use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::ids::ProjectId;
 use gradient_types::{RuntimeConfig, SecretString};
@@ -91,7 +91,7 @@ pub struct SessionState {
     authorized_peers: HashSet<ProjectId>,
     proof: HandshakeProof,
     failed_authorization_rechecks: u32,
-    reclaims_jobs: bool,
+    connection: ConnectionFacts,
     uploads: UploadSession,
     nar_serve_semaphore: Arc<Semaphore>,
     worker_store_path_bloom_filter_chunk_collector: WorkerStorePathBloomFilterChunkCollector,
@@ -134,14 +134,18 @@ impl Actor for SessionActor {
         )
         .map_err(|e| ActorProcessingErr::from(format!("{e:#}")))?;
         let port: Arc<dyn SessionPort> = Arc::new(SessionRef(myself.clone()));
-        let reclaims_jobs = proof.dialed_session().is_none() && socket.version().is_some();
+        let protocol_version = socket.version();
+        let connection = ConnectionFacts {
+            reclaims_jobs: proof.dialed_session().is_none() && protocol_version.is_some(),
+            protocol_version: protocol_version.unwrap_or_default(),
+        };
         let registered = match scheduler
             .register_worker(
                 &peer_id,
                 capabilities.clone(),
                 ProjectAccess::OnlyListedProjects(authorized_peers.clone()),
                 port,
-                reclaims_jobs,
+                connection,
             )
             .await
         {
@@ -207,7 +211,7 @@ impl Actor for SessionActor {
             authorized_peers,
             proof,
             failed_authorization_rechecks: 0,
-            reclaims_jobs,
+            connection,
             uploads,
             nar_serve_semaphore: Arc::new(Semaphore::new(max_serves)),
             worker_store_path_bloom_filter_chunk_collector: Default::default(),
@@ -498,7 +502,7 @@ impl Actor for SessionActor {
                         ProjectAccess::OnlyListedProjects(st.authorized_peers.clone()),
                         port,
                         active,
-                        st.reclaims_jobs,
+                        st.connection,
                     )
                     .await
                 {

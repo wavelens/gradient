@@ -80,6 +80,8 @@ pub struct FlakeInputSourceWire {
     pub branch: Option<String>,
 }
 
+pub const NIX_CHANNELS_SINCE: u16 = 71;
+
 #[derive(Proto, Debug, Clone, PartialEq)]
 pub struct FlakeJob {
     pub steps: Vec<FlakeStep>,

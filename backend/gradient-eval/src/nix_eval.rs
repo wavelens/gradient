@@ -19,6 +19,13 @@ pub type FlakeLockCheckFn = fn(
     override_references: &[&str],
 ) -> std::result::Result<(), String>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EvalMode {
+    #[default]
+    PureEvalOn,
+    FetchUnlockedTarball,
+}
+
 pub struct NixEvaluator {
     ctx: Arc<Context>,
     store: Arc<Store>,
@@ -107,6 +114,7 @@ fn ensure_store_writable() {}
 impl NixEvaluator {
     #[allow(clippy::arc_with_non_send_sync)]
     pub fn new(
+        eval_mode: EvalMode,
         realise_hook: Option<RealiseHook>,
         fetch_hook: Option<FetchHook>,
         nix_computed_flake_lock_check: Option<FlakeLockCheckFn>,
@@ -124,7 +132,13 @@ impl NixEvaluator {
         let mut builder = EvalStateBuilder::new(&store)?
             .with_flake_settings(&flake_settings)?
             .set_setting("eval-cache", "true")?
-            .set_setting("pure-eval", "true")?;
+            .set_setting(
+                "pure-eval",
+                match eval_mode {
+                    EvalMode::PureEvalOn => "true",
+                    EvalMode::FetchUnlockedTarball => "false",
+                },
+            )?;
         if let Some(hook) = realise_hook {
             builder = builder.set_realise_hook(hook)?;
         }
@@ -322,7 +336,7 @@ mod tests {
             eprintln!("{missing_nix_requirement_skip_line}");
             return;
         }
-        let ev = NixEvaluator::new(None, None, None).unwrap();
+        let ev = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
         let exported = serde_json::json!({
             "lockFile": { "nodes": {
                 "root": { "inputs": { "scp": "scp", "hgs": "hgs", "hgssh": "hgssh" } },
@@ -388,8 +402,14 @@ mod tests {
             .unwrap();
         };
         let flake_ref = format!("path:{}", flake.display());
-        let unchecked = NixEvaluator::new(None, None, None).unwrap();
-        let checked = NixEvaluator::new(None, None, Some(refuse_absolute_path_nodes)).unwrap();
+        let unchecked = NixEvaluator::new(EvalMode::PureEvalOn, None, None, None).unwrap();
+        let checked = NixEvaluator::new(
+            EvalMode::PureEvalOn,
+            None,
+            None,
+            Some(refuse_absolute_path_nodes),
+        )
+        .unwrap();
 
         write_flake(format!("path:{}", host_file.display()));
         let unlocked = unchecked

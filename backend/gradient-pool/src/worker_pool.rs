@@ -119,6 +119,12 @@ impl WorkerPool {
         }
     }
 
+    pub fn set_worker_protocol_version(&mut self, id: &str, protocol_version: u16) {
+        if let Some(slot) = self.workers.get_mut(id) {
+            slot.shared_mut().protocol_version = protocol_version;
+        }
+    }
+
     pub fn reclaims_jobs(&self, id: &str) -> bool {
         self.workers
             .get(id)
@@ -190,6 +196,7 @@ impl WorkerPool {
                 endpoint: s.endpoint.clone(),
                 exec: s.exec_inventory(),
                 allowed_jobs: AllowedJobs::of(id, &self.job_policy),
+                protocol_version: s.protocol_version,
             }
         })
     }
@@ -580,6 +587,7 @@ impl WorkerPool {
             download_speed_mbps: s.download_speed_mbps,
             zone: s.zone.clone(),
             exec: s.exec_inventory(),
+            protocol_version: s.protocol_version,
         }
     }
 
@@ -620,6 +628,7 @@ pub struct WorkerInfo {
     pub download_speed_mbps: Option<f32>,
     pub zone: Option<String>,
     pub exec: Option<ExecInventory>,
+    pub protocol_version: u16,
 }
 
 impl From<&WorkerInfo> for gradient_api_types::WorkerInfo {

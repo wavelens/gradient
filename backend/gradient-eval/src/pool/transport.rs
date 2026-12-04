@@ -25,6 +25,7 @@ use super::dependencies::{EvalDependencies, RefuseDependencies};
 use super::download::{DownloadSink, DownloadSlot, forward_nix_log};
 use super::live_thunks::LiveThunks;
 use super::lock;
+use crate::nix_eval::EvalMode;
 
 /// Match upstream Nix's `initNix` `setStackSize(64 MiB)`: 8 MiB stacks overflow in the libstdc++
 /// `std::regex` executor behind `builtins.match`.
@@ -44,6 +45,7 @@ pub(super) struct SpawnConfig {
     pub(super) trace_dir: Option<String>,
     pub(super) metrics: bool,
     pub(super) fetch_through_parent: bool,
+    pub(super) eval_mode: EvalMode,
 }
 
 /// The subprocess is this binary re-executed, so the flags and the cache home form the contract
@@ -160,12 +162,13 @@ impl Drop for PidGuard {
 }
 
 impl EvalWorker {
-    pub async fn spawn_for_fetch(config: &EvalPoolConfig) -> Result<Self> {
+    pub async fn spawn_for_fetch(config: &EvalPoolConfig, eval_mode: EvalMode) -> Result<Self> {
         let spawn = SpawnConfig {
             cache_dir: config.cache_dir.clone(),
             trace_dir: config.trace_dir.clone(),
             metrics: false,
             fetch_through_parent: false,
+            eval_mode,
         };
         Self::spawn(&spawn, Arc::default(), Arc::default()).await
     }
@@ -208,7 +211,10 @@ impl EvalWorker {
         worker.expect_handshake().await?;
         worker
             .stdin
-            .write_all(&[u8::from(config.fetch_through_parent)])
+            .write_all(&[
+                u8::from(config.fetch_through_parent),
+                u8::from(config.eval_mode == EvalMode::FetchUnlockedTarball),
+            ])
             .await
             .context("tell the eval worker how to fetch inputs")?;
 
@@ -754,6 +760,7 @@ mod tests {
                 trace_dir: None,
                 metrics: false,
                 fetch_through_parent: false,
+                eval_mode: EvalMode::PureEvalOn,
             },
         );
         let args: Vec<String> = plain
@@ -781,6 +788,7 @@ mod tests {
                 trace_dir: Some("/tmp/trace".into()),
                 metrics: true,
                 fetch_through_parent: true,
+                eval_mode: EvalMode::PureEvalOn,
             },
         );
         let args: Vec<String> = metrics

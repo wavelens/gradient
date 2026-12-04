@@ -585,7 +585,10 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
         && worker_capability_flags_allow_job(job, &c.capabilities)
         && match job {
             PendingJob::Exec(j) => j.fits(c),
-            PendingJob::Eval(_) => true,
+            PendingJob::Eval(j) => {
+                j.job.nix_channels.is_none()
+                    || c.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE
+            }
             PendingJob::Build(j) => c.can_run_build(&j.job),
         }
 }
@@ -2556,6 +2559,29 @@ mod tests {
         caps.capabilities.exec = false;
         assert!(!worker_capability_flags_allow_job(&job, &caps.capabilities));
         assert!(!job_eligible_for_caps(&job, Some(&caps)));
+    }
+
+    #[test]
+    fn nix_channels_requires_protocol_71() {
+        let without_channels = eval_job(ProjectId::now_v7());
+        let mut with_channels = eval_job(ProjectId::now_v7());
+        if let PendingJob::Eval(j) = &mut with_channels {
+            j.job.nix_channels = Some(vec![]);
+        }
+        let mut caps = WorkerCaps {
+            capabilities: GradientCapabilities {
+                eval: true,
+                network: true,
+                ..GradientCapabilities::default()
+            },
+            protocol_version: 70,
+            ..WorkerCaps::default()
+        };
+
+        assert!(job_eligible_for_caps(&without_channels, Some(&caps)));
+        assert!(!job_eligible_for_caps(&with_channels, Some(&caps)));
+        caps.protocol_version = 71;
+        assert!(job_eligible_for_caps(&with_channels, Some(&caps)));
     }
 
     #[test]

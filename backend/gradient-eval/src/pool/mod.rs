@@ -20,6 +20,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::ipc::{AttrError, DiscoveryShard, FlakeEvalTarget, ResolvedItem};
+use crate::nix_eval::EvalMode;
 
 use self::fan_out::{
     DiscoveryCall, MAX_CRASH_ATTEMPTS, crashed_listing, discovery_calls, entry_point_of,
@@ -70,6 +71,7 @@ impl EvalPool {
                 trace_dir: config.trace_dir,
                 metrics: config.metrics,
                 fetch_through_parent: config.fetch_through_parent,
+                eval_mode: EvalMode::PureEvalOn,
             },
             thunks,
         ));

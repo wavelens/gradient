@@ -37,8 +37,8 @@ use crate::proto::progress::{
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
 use gradient_wire::types::{
     BuildProgressPhase, BuildStage, EXEC_METRICS_SINCE, EvalShardOutcome, EvalShardSpec,
-    ExecMetrics, FinishedShard, GrantTarget, ImportOutcome, InputOutcome, Realisation,
-    SegmentFetch, SegmentSource, UploadMetadata, UploadObject, UrlWithSecretQuery,
+    ExecMetrics, FinishedShard, GrantTarget, ImportOutcome, InputOutcome, NixChannelInputPinned,
+    Realisation, SegmentFetch, SegmentSource, UploadMetadata, UploadObject, UrlWithSecretQuery,
 };
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable};
@@ -601,11 +601,16 @@ impl JobUpdater {
         }
     }
 
-    pub async fn report_fetch_result(&self, flake_source: Option<String>) -> Result<()> {
+    pub async fn report_fetch_result(
+        &self,
+        flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<NixChannelInputPinned>,
+    ) -> Result<()> {
         self.send_update(JobUpdateKind::FetchResult {
             flake_source,
-            flake_generated: false,
-            nix_channel_pins: Vec::new(),
+            flake_generated,
+            nix_channel_pins,
         })
         .await
     }
@@ -802,11 +807,16 @@ impl JobReporter for JobUpdater {
         self.send_update(JobUpdateKind::Fetching).await
     }
 
-    async fn report_fetch_result(&mut self, flake_source: Option<String>) -> Result<()> {
+    async fn report_fetch_result(
+        &mut self,
+        flake_source: Option<String>,
+        flake_generated: bool,
+        nix_channel_pins: Vec<NixChannelInputPinned>,
+    ) -> Result<()> {
         self.send_update(JobUpdateKind::FetchResult {
             flake_source,
-            flake_generated: false,
-            nix_channel_pins: Vec::new(),
+            flake_generated,
+            nix_channel_pins,
         })
         .await
     }

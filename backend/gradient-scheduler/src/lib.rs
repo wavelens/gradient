@@ -64,6 +64,7 @@ use scoring::Scoring;
 pub use job_handlers::guest_channel::{GuestChannelOpened, GuestChannelRefusal};
 pub use job_handlers::timeline::ReportedTimeline;
 pub use jobs::{AssignDecision, BoardActiveJob, DecisionCandidate, PendingJobInfo};
+pub use worker_lifecycle::ConnectionFacts;
 
 /// Linkers drop an unmentioned rlib and with it the `gradient_db::sql!` entries of the plan check.
 pub const fn link() {}

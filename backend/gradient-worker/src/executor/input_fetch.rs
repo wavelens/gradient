@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use gradient_eval::nix_eval::EvalMode;
 use gradient_eval::pool::{DownloadSink, EvalPoolConfig, EvalWorker};
 use gradient_types::SecretString;
 use gradient_types::fetch_source_allowlist_and_request_validation::{
@@ -84,7 +85,13 @@ impl InputDownloader for SubprocessDownloader {
         git_subprocess_environment: Vec<(String, String)>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String> {
-        let mut worker = EvalWorker::spawn_for_fetch(&self.0).await?;
+        let eval_mode = match AllowedFetchRequest::parse(&request) {
+            Ok(allowed) if allowed.is_tarball_fetch_tree_without_nar_hash() => {
+                EvalMode::FetchUnlockedTarball
+            }
+            _ => EvalMode::PureEvalOn,
+        };
+        let mut worker = EvalWorker::spawn_for_fetch(&self.0, eval_mode).await?;
         let allowed_fetch_uri_prefixes = ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES
             .iter()
             .map(|scheme| (*scheme).to_owned())
