@@ -67,7 +67,7 @@ server
 23:Authenticate{worker_id:str,tokens:seq<(str,str)>}
 24:ImportResult{job_id:str,request_id:str,outcome:[0:Completed{realisations:seq<{drv_path:str,output:str,path:str}>},1:Failed{drv_path:str,build_id:str,status:str},2:Unknown{drv_path:str}]}
 25:InputResult{job_id:str,request_id:str,outcome:[0:Fetched{response:str},1:Failed{message:str},2:Unplaced{message:str}]}
-26:FetchInput{fetch_id:str,project:str,request:str,ssh_key:opt<str>,ssh_host_keys:seq<{host:str,port:u16,public_key:str}>,https_git_credentials:seq<{host:str,username:str,password:str}>}
+26:FetchInput{fetch_id:str,project:str,request:str,ssh_key:opt<str>,ssh_host_keys:seq<{host:str,port:u16,public_key:str}>,https_git_credentials:seq<{host:str,username:str,password:str}>,needs_pure_eval_off:bool}
 27:InputProgress{job_id:str,request_id:str,bytes_done:u64,bytes_total:opt<u64>}
 28:EvalShardReply{job_id:str,outcome:[0:Wait{retry_after_ms:u32},1:Source{store_path:str,fingerprint:str},2:Plan{},3:Shard{{id:str,pattern:str,children:opt<seq<str>>,drv_paths:seq<str>}},4:Finished{}]}
 29:PreWarmVms{count:u32,sizes:seq<{size:{cpus:u32,memory_mb:u64,disk_mb:u64},count:u32}>}

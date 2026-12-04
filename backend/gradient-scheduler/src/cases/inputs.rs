@@ -70,6 +70,195 @@ async fn i01_an_input_request_goes_to_a_network_and_secrets_worker() {
     case.finish().await;
 }
 
+const NIX_CHANNEL_URL: &str = "https://channels.example.invalid/nixos-24.11/nixexprs.tar.xz";
+
+fn unpinned_tarball_request(url: &str) -> String {
+    format!(r#"{{"builtin":"fetchTree","args":{{"type":"tarball","url":"{url}"}}}}"#)
+}
+
+async fn enable_project_nix_channel(case: &SchedulerCase, evaluation: EvaluationId) {
+    use gradient_entity::{project, project_nix_channel};
+    use sea_orm::{ActiveModelTrait, Set};
+
+    let conn = case.db.connection();
+    let project = case.db.project_of(evaluation).await;
+    project::ActiveModel {
+        id: Set(project),
+        enable_nix_channels: Set(true),
+        ..Default::default()
+    }
+    .update(&conn)
+    .await
+    .expect("the project enables nix channels");
+    gradient_db::rows::insert::<project_nix_channel::Entity, _>(
+        &conn,
+        project_nix_channel::Model {
+            id: gradient_entity::ids::ProjectNixChannelId::now_v7(),
+            project,
+            name: "nixpkgs".into(),
+            url: NIX_CHANNEL_URL.into(),
+            managed: false,
+            created_by: None,
+            created_at: gradient_types::now(),
+        },
+    )
+    .await
+    .expect("the nix channel is written");
+}
+
+fn needs_pure_eval_off_of_fetches(case: &SchedulerCase, workers: &[&str]) -> Vec<bool> {
+    let mut flags: Vec<bool> = workers
+        .iter()
+        .flat_map(|worker| fetch_signals(case, worker))
+        .filter_map(|signal| match signal {
+            SessionSignal::FetchInput {
+                needs_pure_eval_off,
+                ..
+            } => Some(needs_pure_eval_off),
+            _ => None,
+        })
+        .collect();
+    flags.sort();
+    flags
+}
+
+#[tokio::test]
+async fn an_unpinned_nix_channel_of_the_job_is_fetched_with_pure_eval_off() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    enable_project_nix_channel(&case, e1).await;
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_network_secrets().slots(2)).await;
+
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        &unpinned_tarball_request(NIX_CHANNEL_URL),
+    )
+    .await;
+    assert_eq!(
+        needs_pure_eval_off_of_fetches(&case, &[W1, W2]),
+        vec![true],
+        "after 1: the unpinned channel tarball of the job is fetched with pure-eval off"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn unlocked_tarballs_outside_the_unpinned_nix_channels_of_the_job_keep_pure_eval_on() {
+    use gradient_entity::evaluation_channel_pin;
+
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    enable_project_nix_channel(&case, e1).await;
+    gradient_db::rows::insert::<evaluation_channel_pin::Entity, _>(
+        &case.db.connection(),
+        evaluation_channel_pin::Model {
+            evaluation: e1,
+            name: "nixpkgs".into(),
+            url: NIX_CHANNEL_URL.into(),
+            locked_url: NIX_CHANNEL_URL.into(),
+            nar_hash: "sha256-OXhFkURii0pxIkZ2DeaOUN+tybxn+ccJvfDKIsA2UXk=".into(),
+            last_modified: 1,
+        },
+    )
+    .await
+    .expect("the channel pin is written");
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_network_secrets().slots(2)).await;
+
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r1",
+        &unpinned_tarball_request(NIX_CHANNEL_URL),
+    )
+    .await;
+    case.input_request(
+        W1,
+        &eval_key(e1),
+        "r2",
+        &unpinned_tarball_request("https://example.invalid/other.tar.gz"),
+    )
+    .await;
+    assert_eq!(
+        needs_pure_eval_off_of_fetches(&case, &[W1, W2]),
+        vec![false, false],
+        "after 1: a pinned channel and a tarball outside the channels keep pure-eval on"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeated_fetch_result_replaces_the_channel_pins_and_stores_flake_generated() {
+    use gradient_entity::{evaluation, evaluation_channel_pin};
+    use gradient_wire::types::{NixChannelInputPinned, NixChannelPin};
+
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    enable_project_nix_channel(&case, e1).await;
+    evaluating(&case, W1, e1).await;
+    let pinned = |name: &str, nar_hash: &str| NixChannelInputPinned {
+        name: name.into(),
+        url: NIX_CHANNEL_URL.into(),
+        pin: NixChannelPin {
+            locked_url: "https://releases.example.invalid/nixos-24.11.1/nixexprs.tar.xz".into(),
+            nar_hash: nar_hash.into(),
+            last_modified: 1,
+        },
+    };
+    let source = || Some("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-source".to_owned());
+
+    case.scheduler
+        .persist_fetch_result(
+            &eval_key(e1),
+            source(),
+            true,
+            vec![
+                pinned("nixpkgs", "sha256-a"),
+                pinned("home-manager", "sha256-a"),
+            ],
+        )
+        .await;
+    case.scheduler
+        .persist_fetch_result(
+            &eval_key(e1),
+            source(),
+            true,
+            vec![pinned("nixpkgs", "sha256-b")],
+        )
+        .await;
+
+    let stored = case
+        .db
+        .find::<evaluation::Entity>(e1)
+        .await
+        .expect("the evaluation");
+    assert_eq!(
+        (stored.flake_source, stored.flake_generated),
+        (source(), true),
+        "after 2: the evaluation stores the generated flake source"
+    );
+    assert_eq!(
+        case.db
+            .rows::<evaluation_channel_pin::Entity>()
+            .await
+            .into_iter()
+            .map(|pin| (pin.name, pin.nar_hash))
+            .collect::<Vec<_>>(),
+        vec![("nixpkgs".to_owned(), "sha256-b".to_owned())],
+        "after 2: only the pins of the last fetch remain, limited to the channels of the job"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn public_https_git_input_fetch_signal_has_needs_secrets_false_for_network_only_worker() {
     let e1 = EvaluationId::now_v7();
@@ -1451,6 +1640,7 @@ fn fetches_of(case: &SchedulerCase, workers: &[&str]) -> Vec<Fetch> {
                     project,
                     request,
                     needs_secrets,
+                    ..
                 } => fetches.push(Fetch {
                     worker: (*worker).to_owned(),
                     fetch_id,

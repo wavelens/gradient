@@ -181,6 +181,8 @@ pub enum ServerMessage {
         ssh_host_keys: Vec<GitServerSshHostKey>,
         #[proto(65, default)]
         https_git_credentials: Vec<HttpsGitCredential>,
+        #[proto(71, default)]
+        needs_pure_eval_off: bool,
     },
 
     InputProgress {

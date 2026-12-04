@@ -967,4 +967,89 @@ mod eval_source_tests {
             None
         );
     }
+
+    #[tokio::test]
+    async fn load_reads_the_channels_of_enabled_projects_and_the_pins_of_each_evaluation() {
+        use gradient_entity::{evaluation, evaluation_channel_pin, project, project_nix_channel};
+        use sea_orm::{ActiveModelTrait, Set};
+
+        let (enabled, disabled) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(enabled)
+            .evaluation(disabled)
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let (enabled_project, disabled_project) =
+            (db.project_of(enabled).await, db.project_of(disabled).await);
+        project::ActiveModel {
+            id: Set(enabled_project),
+            enable_nix_channels: Set(true),
+            ..Default::default()
+        }
+        .update(&conn)
+        .await
+        .expect("the project enables nix channels");
+        for project in [enabled_project, disabled_project] {
+            gradient_db::rows::insert::<project_nix_channel::Entity, _>(
+                &conn,
+                project_nix_channel::Model {
+                    id: gradient_entity::ids::ProjectNixChannelId::now_v7(),
+                    project,
+                    name: "nixpkgs".into(),
+                    url: "https://channels.example.invalid/nixos-24.11".into(),
+                    managed: false,
+                    created_by: None,
+                    created_at: gradient_types::now(),
+                },
+            )
+            .await
+            .expect("the nix channel is written");
+        }
+        let pin = NixChannelPin {
+            locked_url: "https://releases.example.invalid/nixos-24.11.1/nixexprs.tar.xz".into(),
+            nar_hash: "sha256-a".into(),
+            last_modified: 1,
+        };
+        gradient_db::rows::insert::<evaluation_channel_pin::Entity, _>(
+            &conn,
+            evaluation_channel_pin::Model {
+                evaluation: enabled,
+                name: "nixpkgs".into(),
+                url: "https://channels.example.invalid/nixos-24.11/nixexprs.tar.xz".into(),
+                locked_url: pin.locked_url.clone(),
+                nar_hash: pin.nar_hash.clone(),
+                last_modified: pin.last_modified,
+            },
+        )
+        .await
+        .expect("the channel pin is written");
+        let mut evaluations = Vec::new();
+        for id in [enabled, disabled] {
+            evaluations.push(
+                db.find::<evaluation::Entity>(id)
+                    .await
+                    .expect("the evaluation"),
+            );
+        }
+
+        let maps = EvalAssignMaps::load(&gradient_db::WorkerDb::new(conn), &evaluations, &[])
+            .await
+            .expect("the maps load");
+
+        let channel = |pin: Option<NixChannelPin>| NixChannelInput {
+            name: "nixpkgs".into(),
+            url: "https://channels.example.invalid/nixos-24.11/nixexprs.tar.xz".into(),
+            pin,
+        };
+        assert_eq!(
+            maps.nix_channels,
+            HashMap::from([(enabled_project, vec![channel(None)])])
+        );
+        assert_eq!(
+            maps.locked_channel_pins,
+            HashMap::from([(enabled, vec![channel(Some(pin))])])
+        );
+        db.finish().await;
+    }
 }

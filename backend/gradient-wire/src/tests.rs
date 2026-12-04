@@ -1101,6 +1101,7 @@ fn fetch_input_drops_ssh_host_keys_below_version_63() {
         ssh_key: None,
         ssh_host_keys: vec![elektrat_host_key()],
         https_git_credentials: Vec::new(),
+        needs_pure_eval_off: false,
     };
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
@@ -1235,12 +1236,42 @@ fn fetch_input_https_git_credentials_carries_secret_round_trip_at_protocol_versi
             username: "x-access-token".into(),
             password: "ghp-secret".into(),
         }],
+        needs_pure_eval_off: false,
     };
     assert!(msg.carries_secret());
     assert_eq!(
         from_bytes::<ServerMessage>(to_bytes(&msg, version).unwrap(), version).unwrap(),
         msg
     );
+}
+
+#[test]
+fn fetch_input_needs_pure_eval_off_round_trips_at_version_71_and_is_dropped_below() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ServerMessage;
+
+    let since = crate::types::NIX_CHANNELS_SINCE;
+    let msg = ServerMessage::FetchInput {
+        fetch_id: "f1".into(),
+        project: "p".into(),
+        request: "{}".into(),
+        ssh_key: None,
+        ssh_host_keys: Vec::new(),
+        https_git_credentials: Vec::new(),
+        needs_pure_eval_off: true,
+    };
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&msg, since).unwrap(), since).unwrap(),
+        msg
+    );
+    let ServerMessage::FetchInput {
+        needs_pure_eval_off,
+        ..
+    } = from_bytes::<ServerMessage>(to_bytes(&msg, since - 1).unwrap(), since - 1).unwrap()
+    else {
+        panic!("decoded a different message");
+    };
+    assert!(!needs_pure_eval_off);
 }
 
 #[test]

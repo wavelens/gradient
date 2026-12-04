@@ -74,7 +74,7 @@ impl Scheduler {
         flake_generated: bool,
         nix_channel_pins: Vec<NixChannelInputPinned>,
     ) {
-        use sea_orm::{ActiveModelTrait, Set};
+        use sea_orm::Set;
 
         let Some(PendingJob::Eval(PendingEvalJob {
             evaluation_id,
@@ -93,16 +93,6 @@ impl Scheduler {
             warn!(error = %e, %task, "failed to record repository fetch");
         }
         let Some(path) = flake_source else { return };
-        let am = gradient_entity::evaluation::ActiveModel {
-            id: Set(evaluation_id),
-            flake_source: Set(Some(path)),
-            flake_generated: Set(flake_generated),
-            ..Default::default()
-        };
-        if let Err(e) = am.update(&self.db.worker_db).await {
-            warn!(error = %e, %evaluation_id, "failed to persist flake_source");
-        }
-
         let pins: Vec<AEvaluationChannelPin> = nix_channel_pins
             .into_iter()
             .filter(|pinned| {
@@ -118,12 +108,16 @@ impl Scheduler {
                 last_modified: Set(pinned.pin.last_modified),
             })
             .collect();
-        if let Err(e) = EEvaluationChannelPin::insert_many(pins)
-            .on_conflict_do_nothing()
-            .exec(&self.db.worker_db)
-            .await
+        if let Err(e) = write_fetch_result(
+            &self.db.worker_db,
+            evaluation_id,
+            path,
+            flake_generated,
+            pins,
+        )
+        .await
         {
-            warn!(error = %e, %evaluation_id, "failed to persist nix channel pins");
+            warn!(error = %e, %evaluation_id, "failed to persist flake_source and pins for nix channels");
         }
     }
 
@@ -556,6 +550,34 @@ impl DrvSource for ReportedInputDerivationFileAndHashModuloSource<'_> {
             "{input} is an input derivation of {dependent}. The evaluation worker has not reported the `.drv` file for {input}. The database does not hold a verified hash modulo for {input}. Two causes are possible.\n\nEvaluation workers older than the server report dependent derivations first. Upgrade the evaluation worker together with the server.\n\nThe cleanup of old unreferenced derivation rows deleted the row for {input} during this evaluation. Run the evaluation again."
         )
     }
+}
+
+async fn write_fetch_result(
+    db: &gradient_db::WorkerDb,
+    evaluation_id: EvaluationId,
+    flake_source: String,
+    flake_generated: bool,
+    pins: Vec<AEvaluationChannelPin>,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set, TransactionTrait};
+
+    let txn = db.begin().await?;
+    gradient_entity::evaluation::ActiveModel {
+        id: Set(evaluation_id),
+        flake_source: Set(Some(flake_source)),
+        flake_generated: Set(flake_generated),
+        ..Default::default()
+    }
+    .update(&txn)
+    .await?;
+    EEvaluationChannelPin::delete_many()
+        .filter(CEvaluationChannelPin::Evaluation.eq(evaluation_id))
+        .exec(&txn)
+        .await?;
+    if !pins.is_empty() {
+        EEvaluationChannelPin::insert_many(pins).exec(&txn).await?;
+    }
+    txn.commit().await
 }
 
 fn worker_pin_matches_job_channel(

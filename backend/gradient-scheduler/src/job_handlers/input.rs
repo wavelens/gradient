@@ -12,7 +12,7 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_pool::session_port::SessionSignal;
 use gradient_pool::{InputRequest, WorkerCaps, WorkerInfo, WorkerJob};
 use gradient_types::*;
-use gradient_wire::types::InputOutcome;
+use gradient_wire::types::{FlakeJob, InputOutcome};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{debug, warn};
 
@@ -101,6 +101,14 @@ impl Scheduler {
                 ),
             ),
         };
+        let needs_pure_eval_off = parsed
+            .unpinned_tarball_url
+            .as_deref()
+            .is_some_and(|url| has_unpinned_channel_url(&job.job, url));
+        let fetch_key = match needs_pure_eval_off {
+            true => format!("pure-eval-off/{fetch_key}"),
+            false => fetch_key,
+        };
 
         self.input_waits.register(NewInputWait {
             fetch_key,
@@ -108,7 +116,7 @@ impl Scheduler {
             project: job.project_id,
             project_git_credentials,
             content_hash_store_path: parsed.content_hash_store_path,
-            needs_pure_eval_off: parsed.needs_pure_eval_off,
+            needs_pure_eval_off,
             waiter,
         });
         self.dispatch_input_fetches().await;
@@ -384,6 +392,7 @@ impl Scheduler {
                 project: fetch.project,
                 request: fetch.request.clone(),
                 needs_secrets: fetch.needs_secrets,
+                needs_pure_eval_off: fetch.needs_pure_eval_off,
             };
             let claimed = self
                 .call(|reply| SchedulerMsg::ClaimInputFetch {
@@ -479,6 +488,13 @@ pub(crate) fn fetch_needs_secrets_capability(
     pairs: &HashSet<(ProjectId, String)>,
 ) -> bool {
     url_is_ssh || https_git_host.is_some_and(|host| pairs.contains(&(project, host.to_owned())))
+}
+
+fn has_unpinned_channel_url(job: &FlakeJob, url: &str) -> bool {
+    job.nix_channels
+        .iter()
+        .flatten()
+        .any(|channel| channel.pin.is_none() && channel.url == url)
 }
 
 fn read_store_path_from_worker_input_response(response: &str) -> Option<String> {

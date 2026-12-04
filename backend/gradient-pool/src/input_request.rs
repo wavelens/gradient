@@ -15,7 +15,7 @@ pub struct InputRequest {
     pub needs_secrets: bool,
     pub https_git_host: Option<String>,
     pub content_hash_store_path: Option<String>,
-    pub needs_pure_eval_off: bool,
+    pub unpinned_tarball_url: Option<String>,
 }
 
 impl InputRequest {
@@ -48,7 +48,10 @@ impl InputRequest {
                 .url_to_fetch()
                 .is_some_and(check_repository_url_is_ssh),
             https_git_host,
-            needs_pure_eval_off: request.is_tarball_fetch_tree_without_nar_hash(),
+            unpinned_tarball_url: request
+                .is_tarball_fetch_tree_without_nar_hash()
+                .then(|| request.url_to_fetch().map(str::to_owned))
+                .flatten(),
             content_hash_store_path,
             canonical_input_request_json,
         })
@@ -175,6 +178,28 @@ mod tests {
         assert_eq!(
             request.canonical_input_request_json,
             r#"{"builtin":"fetchTree","args":{"type":"tarball","url":"https://example.com/x.tar.gz"}}"#
+        );
+    }
+
+    #[test]
+    fn only_a_tarball_fetch_tree_without_nar_hash_has_an_unpinned_tarball_url() {
+        let url = |request: &str| InputRequest::parse(request).unwrap().unpinned_tarball_url;
+
+        assert_eq!(
+            url(
+                r#"{"builtin":"fetchTree","args":{"type":"tarball","url":"https://example.com/x.tar.gz"}}"#
+            ),
+            Some("https://example.com/x.tar.gz".to_owned())
+        );
+        assert_eq!(
+            url(&format!(
+                r#"{{"builtin":"fetchTree","args":{{"type":"tarball","url":"https://example.com/x.tar.gz","narHash":"{NAR_HASH}"}}}}"#
+            )),
+            None
+        );
+        assert_eq!(
+            url(r#"{"builtin":"fetchTarball","args":{"url":"https://example.com/x.tar.gz"}}"#),
+            None
         );
     }
 }

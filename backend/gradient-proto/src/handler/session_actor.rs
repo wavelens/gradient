@@ -384,6 +384,7 @@ impl Actor for SessionActor {
                 project,
                 request,
                 needs_secrets,
+                needs_pure_eval_off,
             }) => {
                 st.active.insert_fetch(fetch_id.clone(), project);
                 let fetch = InputFetch {
@@ -391,6 +392,7 @@ impl Actor for SessionActor {
                     project,
                     request,
                     needs_secrets,
+                    needs_pure_eval_off,
                 };
                 if send_input_fetch(
                     &st.writer,

@@ -579,7 +579,11 @@ pub(crate) fn worker_capability_flags_allow_job(
 
 fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
     let Some(c) = caps else {
-        return !matches!(job, PendingJob::Exec(_));
+        return match job {
+            PendingJob::Exec(_) => false,
+            PendingJob::Eval(j) => j.job.nix_channels.is_none(),
+            PendingJob::Build(_) => true,
+        };
     };
     c.allowed_jobs.contains(job.worker_job())
         && worker_capability_flags_allow_job(job, &c.capabilities)
@@ -2578,6 +2582,8 @@ mod tests {
             ..WorkerCaps::default()
         };
 
+        assert!(job_eligible_for_caps(&without_channels, None));
+        assert!(!job_eligible_for_caps(&with_channels, None));
         assert!(job_eligible_for_caps(&without_channels, Some(&caps)));
         assert!(!job_eligible_for_caps(&with_channels, Some(&caps)));
         caps.protocol_version = 71;
