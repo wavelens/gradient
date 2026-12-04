@@ -1,0 +1,176 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::HashSet;
+
+use chrono::NaiveDateTime;
+use gradient_entity::dispatched_job::{
+    Column as CDispatchedJob, DispatchedJobKind, Entity as EDispatchedJob,
+};
+use gradient_entity::drained_worker::{
+    Column as CDrainedWorker, Entity as EDrainedWorker, Model as MDrainedWorker,
+};
+use gradient_entity::ids::{EvaluationId, ServerInstanceId};
+use gradient_entity::worker_connection::{
+    Column as CWorkerConnection, Entity as EWorkerConnection,
+};
+use sea_orm::sea_query::{Condition, Expr, OnConflict, Value};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, IntoActiveModel, QueryFilter,
+    QuerySelect,
+};
+
+use crate::scheduling::assignment_record::job_is_live_sql;
+
+fn on_open_connection_of(server_instance: ServerInstanceId) -> Expr {
+    Expr::cust_with_values(
+        r#"EXISTS (SELECT 1 FROM worker_connection wc WHERE wc.id = "dispatched_job"."worker_connection" AND wc.disconnected_at IS NULL AND wc.server_instance = $1)"#,
+        [Value::from(server_instance.into_inner())],
+    )
+}
+
+async fn request_abort<C: ConnectionTrait>(
+    db: &C,
+    scope: Condition,
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    Ok(EDispatchedJob::update_many()
+        .col_expr(
+            CDispatchedJob::AbortRequestedAt,
+            Expr::value(gradient_types::now()),
+        )
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .filter(Expr::cust(job_is_live_sql()))
+        .filter(on_open_connection_of(server_instance).not())
+        .filter(scope)
+        .exec(db)
+        .await?
+        .rows_affected)
+}
+
+pub async fn request_abort_on_other_instances<C: ConnectionTrait>(
+    db: &C,
+    job_keys: &[String],
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    if job_keys.is_empty() {
+        return Ok(0);
+    }
+    request_abort(
+        db,
+        Condition::all().add(CDispatchedJob::JobId.is_in(job_keys.iter().cloned())),
+        server_instance,
+    )
+    .await
+}
+
+pub async fn request_abort_on_other_instance_dispatches<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    shared_build_keys: &[String],
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    let own_jobs = Condition::all()
+        .add(CDispatchedJob::Kind.ne(DispatchedJobKind::Build))
+        .add(CDispatchedJob::EvaluationId.eq(evaluation));
+    let scope = Condition::any()
+        .add(own_jobs)
+        .add(CDispatchedJob::JobId.is_in(shared_build_keys.iter().cloned()));
+    request_abort(db, scope, server_instance).await
+}
+
+pub async fn clear_abort_requests_for_local_dispatches<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<String>, DbErr> {
+    let cleared = EDispatchedJob::update_many()
+        .col_expr(
+            CDispatchedJob::AbortRequestedAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CDispatchedJob::AbortRequestedAt.is_not_null())
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .filter(on_open_connection_of(server_instance))
+        .exec_with_returning(db)
+        .await?;
+    Ok(cleared.into_iter().filter_map(|row| row.job_id).collect())
+}
+
+pub async fn request_access_recheck<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    server_instance: ServerInstanceId,
+) -> Result<u64, DbErr> {
+    Ok(EWorkerConnection::update_many()
+        .col_expr(
+            CWorkerConnection::RecheckAccessAt,
+            Expr::value(gradient_types::now()),
+        )
+        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.ne(server_instance))
+        .exec(db)
+        .await?
+        .rows_affected)
+}
+
+pub async fn clear_recheck_access_return_worker_ids<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+) -> Result<Vec<String>, DbErr> {
+    let cleared = EWorkerConnection::update_many()
+        .col_expr(
+            CWorkerConnection::RecheckAccessAt,
+            Expr::value(Option::<NaiveDateTime>::None),
+        )
+        .filter(CWorkerConnection::RecheckAccessAt.is_not_null())
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.eq(server_instance))
+        .exec_with_returning(db)
+        .await?;
+    Ok(cleared.into_iter().map(|row| row.worker_id).collect())
+}
+
+pub async fn insert_drained_worker_if_absent<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+) -> Result<(), DbErr> {
+    let row = MDrainedWorker {
+        worker_id: worker_id.to_owned(),
+        requested_at: gradient_types::now(),
+    };
+    EDrainedWorker::insert(row.into_active_model())
+        .on_conflict(
+            OnConflict::column(CDrainedWorker::WorkerId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_drained_worker<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+) -> Result<bool, DbErr> {
+    Ok(EDrainedWorker::delete_by_id(worker_id.to_owned())
+        .exec(db)
+        .await?
+        .rows_affected
+        > 0)
+}
+
+pub async fn load_drained_worker_ids<C: ConnectionTrait>(db: &C) -> Result<HashSet<String>, DbErr> {
+    Ok(EDrainedWorker::find()
+        .select_only()
+        .column(CDrainedWorker::WorkerId)
+        .into_tuple::<String>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
+}

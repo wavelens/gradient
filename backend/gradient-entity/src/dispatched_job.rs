@@ -101,6 +101,7 @@ pub struct Model {
     pub cluster_attempt: Option<ClusterAttemptId>,
     pub worker_elapsed_ms: Option<i64>,
     pub worker_connection: Option<WorkerConnectionId>,
+    pub abort_requested_at: Option<NaiveDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

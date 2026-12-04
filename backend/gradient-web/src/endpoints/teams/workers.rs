@@ -259,7 +259,7 @@ pub async fn patch_team_worker(
 
     reauth_team_workers(&scheduler, std::slice::from_ref(&worker_id)).await;
     if let Some(draining) = body.draining {
-        start_or_cancel_worker_admin_drain(&scheduler, &worker_id, draining).await;
+        start_or_cancel_worker_admin_drain(&scheduler, &worker_id, draining).await?;
     }
 
     audit

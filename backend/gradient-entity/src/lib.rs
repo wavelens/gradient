@@ -125,6 +125,7 @@ pub mod cluster_job;
 pub mod cluster_member;
 pub mod dispatched_job;
 pub mod dispatched_job_phase;
+pub mod drained_worker;
 pub mod exec_job;
 pub mod exec_job_attempt;
 pub mod exec_job_continuation;

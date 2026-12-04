@@ -34,13 +34,15 @@ pub enum NotifyChannel {
     PendingDelivery,
     FleetSettings,
     InstanceEventBatch,
+    WorkerControlChange,
 }
 
 impl NotifyChannel {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::PendingDelivery,
         Self::FleetSettings,
         Self::InstanceEventBatch,
+        Self::WorkerControlChange,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -48,6 +50,7 @@ impl NotifyChannel {
             Self::PendingDelivery => "pending_delivery",
             Self::FleetSettings => "fleet_settings",
             Self::InstanceEventBatch => "instance_event_batch",
+            Self::WorkerControlChange => "worker_control_change",
         }
     }
 
