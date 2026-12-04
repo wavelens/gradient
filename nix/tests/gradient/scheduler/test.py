@@ -10,8 +10,8 @@ def merged_journal():
     return sorted(rows, key=lambda e: e["at_us"])
 
 
-def upstream_access_log_line_count():
-    return int(server.succeed("cat /var/log/nginx/never-copy-upstream.log 2>/dev/null | wc -l").strip())
+def count_upstream_narinfo_requests(store_hash):
+    return int(server.succeed(f"grep -c '/{store_hash}.narinfo ' /var/log/nginx/never-copy-upstream.log || true").strip() or 0)
 
 
 def pct(xs, q):
@@ -160,6 +160,10 @@ lib_upstream_holds_output_sql = (
     "SELECT count(*) FROM derivation_output o JOIN cache_upstream u ON u.id = o.verified_by_upstream "
     f"WHERE o.hash = '{lib_store_hash}' AND o.external_url IS NOT NULL AND u.never_copy_to_cache"
 )
+lib_upstream_checked_at_sql = (
+    "SELECT n.checked_at FROM upstream_narinfo n JOIN cache_upstream u ON u.id = n.upstream "
+    f"WHERE n.store_hash = '{lib_store_hash}' AND u.never_copy_to_cache"
+)
 e = phase("upstream-never-copy")
 wait_evaluation(e, "Completed")
 assert builds_of("upstream-never-copy", "lib") == []
@@ -179,12 +183,22 @@ server.succeed("grep -q 'GET /never-copy-upstream/nar/' /var/log/nginx/never-cop
 assert_clean()
 latency_report("upstream-never-copy")
 
-banner("never-copy answer reuse")
-upstream_request_count_before_second_eval = upstream_access_log_line_count()
-wait_evaluation(evaluate("upstream-never-copy"), "Completed")
-assert all(daemon(w, "builds") == [] for w in WORKER_NODES), "an unchanged commit rebuilt something"
-assert upstream_access_log_line_count() == upstream_request_count_before_second_eval, "a stored narinfo answer was asked again"
+checked_at_before = sql(lib_upstream_checked_at_sql)
+assert checked_at_before, "no stored never-copy answer for lib"
+lib_narinfo_request_count_before_second_eval = count_upstream_narinfo_requests(lib_store_hash)
+assert lib_narinfo_request_count_before_second_eval > 0, "lib was never asked upstream"
+e = phase("never-copy-extra-entry-answer-reuse")
+wait_evaluation(e, "Completed")
+only_build("never-copy-extra-entry-answer-reuse", "client")
+assert builds_of("never-copy-extra-entry-answer-reuse", "lib") == []
+client_store_hash = out_of("never-copy-extra-entry-answer-reuse", "client").split("/")[-1].split("-")[0]
+assert count_upstream_narinfo_requests(client_store_hash) > 0, "the new entry point was never probed upstream"
+assert count_upstream_narinfo_requests(lib_store_hash) == lib_narinfo_request_count_before_second_eval, "lib was asked upstream again"
+assert sql(lib_upstream_checked_at_sql) == checked_at_before, "the stored answer for lib was refreshed"
+assert sql(lib_upstream_holds_output_sql) == "1", "lib lost its hold"
+assert uploaded(out_of("never-copy-extra-entry-answer-reuse", "client"))
 assert_clean()
+latency_report("never-copy-extra-entry-answer-reuse")
 
 banner("never-copy upstream lost a path")
 server.succeed(f"rm /var/lib/never-copy-upstream/{lib_store_hash}.narinfo && rm -r /var/lib/never-copy-upstream/nar")
