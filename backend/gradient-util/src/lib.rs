@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod nar;
 pub mod net;
 pub mod nix_hash;
+pub mod nix_literal;
 pub mod outbound_http_status_error;
 pub mod shutdown;
 pub mod ssh;

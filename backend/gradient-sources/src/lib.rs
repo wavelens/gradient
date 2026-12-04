@@ -11,6 +11,7 @@ pub mod error;
 pub mod evaluator;
 pub mod flake_lock;
 pub mod git;
+pub mod legacy_flake;
 pub mod secret;
 pub mod ssh_key;
 pub mod store;

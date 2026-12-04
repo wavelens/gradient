@@ -94,6 +94,29 @@ pub struct FlakeJob {
     pub run_overrides: Option<String>,
     #[proto(61, default)]
     pub nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess,
+    #[proto(71, default)]
+    pub nix_channels: Option<Vec<NixChannelInput>>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct NixChannelInput {
+    pub name: String,
+    pub url: String,
+    pub pin: Option<NixChannelPin>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct NixChannelPin {
+    pub locked_url: String,
+    pub nar_hash: String,
+    pub last_modified: i64,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+pub struct NixChannelInputPinned {
+    pub name: String,
+    pub url: String,
+    pub pin: NixChannelPin,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
@@ -175,6 +198,10 @@ pub enum JobUpdateKind {
     Fetching,
     FetchResult {
         flake_source: Option<String>,
+        #[proto(71, default)]
+        flake_generated: bool,
+        #[proto(71, default)]
+        nix_channel_pins: Vec<NixChannelInputPinned>,
     },
     EvaluatingFlake,
     EvaluatingDerivations,

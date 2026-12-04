@@ -159,6 +159,7 @@ fn inbound_update(
         }
         JobUpdateKind::FetchResult {
             flake_source: Some(flake_source),
+            ..
         } => paths.path(flake_source)?,
         JobUpdateKind::BuildOutput { outputs, .. } => {
             for output in outputs {

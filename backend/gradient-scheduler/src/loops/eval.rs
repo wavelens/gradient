@@ -592,6 +592,7 @@ pub(crate) fn flake_job_for_eval_source(
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         };
         let required = vec![RequiredPath {
             path: repository.to_owned(),
@@ -624,6 +625,7 @@ pub(crate) fn flake_job_for_eval_source(
         flake_dir: location.flake_dir.map(str::to_owned),
         run_overrides: None,
         nix_evaluation_fetch_url_access: Default::default(),
+        nix_channels: None,
     };
 
     (job, Vec::new())

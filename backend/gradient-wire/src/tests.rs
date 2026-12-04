@@ -444,6 +444,7 @@ fn a_flake_job_carries_its_flake_directory() {
         flake_dir: Some("nix".into()),
         run_overrides: None,
         nix_evaluation_fetch_url_access: Default::default(),
+        nix_channels: None,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 48).unwrap(), 48).unwrap(),
@@ -471,6 +472,7 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         flake_dir: None,
         run_overrides: None,
         nix_evaluation_fetch_url_access: NixEvaluationFetchUrlAccess::UnrestrictedEvaluation,
+        nix_channels: None,
     };
     assert_eq!(
         from_bytes::<FlakeJob>(to_bytes(&job, 61).unwrap(), 61).unwrap(),
@@ -481,6 +483,75 @@ fn flake_job_fetch_url_access_round_trips_and_v60_restricted_default() {
         older.nix_evaluation_fetch_url_access,
         NixEvaluationFetchUrlAccess::LockedInputsPlusExtraUrlPrefixes {
             extra_allowed_uri_prefixes: vec![],
+        }
+    );
+}
+
+#[test]
+fn a_flake_job_and_fetch_result_from_before_version_71_carry_no_nix_channels() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::{
+        FlakeJob, FlakeSource, FlakeStep, JobUpdateKind, NixChannelInput, NixChannelInputPinned,
+        NixChannelPin,
+    };
+
+    let pin = NixChannelPin {
+        locked_url: "https://releases.example.com/nixos-1/nixexprs.tar.xz".into(),
+        nar_hash: "sha256-ophg+3W6teOI3NxjdBZfSNoCyW93p+8dmtfHPCtMEs8=".into(),
+        last_modified: 1_700_000_000,
+    };
+    let job = FlakeJob {
+        steps: vec![FlakeStep::FetchFlake],
+        source: FlakeSource::Repository {
+            url: "https://h/o/r".into(),
+            commit: "0".repeat(40),
+        },
+        wildcards: vec!["legacyPackages.x86_64-linux.*".into()],
+        timeout_secs: None,
+        input_overrides: vec![],
+        input_update: None,
+        flake_dir: None,
+        run_overrides: None,
+        nix_evaluation_fetch_url_access: Default::default(),
+        nix_channels: Some(vec![
+            NixChannelInput {
+                name: "nixpkgs".into(),
+                url: "https://channels.example.com/nixos/nixexprs.tar.xz".into(),
+                pin: Some(pin.clone()),
+            },
+            NixChannelInput {
+                name: "home-manager".into(),
+                url: "https://example.com/hm.tar.gz".into(),
+                pin: None,
+            },
+        ]),
+    };
+    assert_eq!(
+        from_bytes::<FlakeJob>(to_bytes(&job, 71).unwrap(), 71).unwrap(),
+        job
+    );
+    let older: FlakeJob = from_bytes(to_bytes(&job, 70).unwrap(), 70).unwrap();
+    assert_eq!(older.nix_channels, None);
+
+    let result = JobUpdateKind::FetchResult {
+        flake_source: Some("/nix/store/aaaa-source".into()),
+        flake_generated: true,
+        nix_channel_pins: vec![NixChannelInputPinned {
+            name: "nixpkgs".into(),
+            url: "https://channels.example.com/nixos/nixexprs.tar.xz".into(),
+            pin,
+        }],
+    };
+    assert_eq!(
+        from_bytes::<JobUpdateKind>(to_bytes(&result, 71).unwrap(), 71).unwrap(),
+        result
+    );
+    assert_eq!(
+        from_bytes::<JobUpdateKind>(to_bytes(&result, 70).unwrap(), 70).unwrap(),
+        JobUpdateKind::FetchResult {
+            flake_source: Some("/nix/store/aaaa-source".into()),
+            flake_generated: false,
+            nix_channel_pins: Vec::new(),
         }
     );
 }
@@ -1089,6 +1160,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         })),
         cluster: None,
         ssh_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),

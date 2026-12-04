@@ -2829,6 +2829,7 @@ mod tests {
                 flake_dir: None,
                 run_overrides: None,
                 nix_evaluation_fetch_url_access: Default::default(),
+                nix_channels: None,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -2870,6 +2871,7 @@ mod tests {
                 flake_dir: None,
                 run_overrides: None,
                 nix_evaluation_fetch_url_access: Default::default(),
+                nix_channels: None,
             },
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             queued_at: gradient_types::now(),
@@ -3201,6 +3203,7 @@ mod tests {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         }
     }
 
@@ -4485,6 +4488,7 @@ mod tests {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         };
         assert!(is_fetch_only(&fetch_only));
 

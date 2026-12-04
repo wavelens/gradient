@@ -72,6 +72,7 @@ pub(crate) fn eval_job(peer: ProjectId) -> PendingEvalJob {
             flake_dir: None,
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
+            nix_channels: None,
         },
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
         queued_at: gradient_types::now(),

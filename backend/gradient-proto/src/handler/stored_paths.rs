@@ -491,6 +491,8 @@ async fn claim_evaluation_job_and_upload_test_paths(
                     &computed_source_store_path_hash_part(),
                     "source",
                 )),
+                flake_generated: false,
+                nix_channel_pins: Vec::new(),
             },
         )
         .await;
