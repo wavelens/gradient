@@ -366,9 +366,7 @@ where
     .await
 }
 
-pub async fn abandon_open_assignments_for_inactive_workers<C>(
-    db: &C,
-) -> Result<Vec<String>, DbErr>
+pub async fn abandon_open_assignments_for_inactive_workers<C>(db: &C) -> Result<Vec<String>, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -1119,11 +1117,12 @@ mod tests {
         let moved = move_open_jobs_to_connection(&mover, "w1", &[row], new)
             .await
             .expect("the move runs");
-        let sweep = tokio::spawn({
+        let mut closes = tokio::task::JoinSet::new();
+        closes.spawn({
             let conn = conn.clone();
             async move { abandon_open_assignments_for_inactive_workers(&conn).await }
         });
-        let unreclaimed = tokio::spawn({
+        closes.spawn({
             let conn = conn.clone();
             async move { abandon_jobs_on_closed_connections(&conn, &[row]).await }
         });
@@ -1136,16 +1135,17 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         mover.commit().await.expect("the move commits");
-        let swept = sweep.await.expect("the sweep task").expect("the sweep runs");
-        let unreclaimed = unreclaimed
+        let closed: Vec<Vec<String>> = closes
+            .join_all()
             .await
-            .expect("the close task")
-            .expect("the close runs");
+            .into_iter()
+            .map(|close| close.expect("the close runs"))
+            .collect();
 
         let after = db.find::<EDispatchedJob>(row).await.expect("the row");
         db.finish().await;
         assert_eq!(moved, [row]);
-        assert!(swept.is_empty() && unreclaimed.is_empty());
+        assert_eq!(closed, [Vec::<String>::new(), Vec::new()]);
         assert_eq!(
             (after.finished_at, after.worker_connection),
             (None, Some(new))
