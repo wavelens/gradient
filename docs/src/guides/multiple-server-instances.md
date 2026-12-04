@@ -91,6 +91,7 @@ The load balancer must meet these requirements.
 
 - Stop every server instance of the previous release first. Then start the new release on all hosts.
 - The start order of the new release is free. Only one server instance can migrate the schema at a time. The others wait and start after the migration.
+- A new server instance can check the workers that remain on the server from the previous release. The instance can wait one sample window for recent metric samples of those workers. A newer sample within that window can stop startup with an error.
 
 ## Failure of a Server Instance
 
@@ -100,7 +101,7 @@ Server instances hold a liveness lock in the database for their entire lifetime.
 |---|---|
 | Process crash or `SIGKILL` | Within seconds. PostgreSQL can release locks for closed connections. |
 | Host crash or network outage | After about 30 seconds of TCP keepalive with no response. |
-| Loss of database connection at the server instance itself | The instance can shut down within 5 seconds. systemd can relaunch it as a new instance. |
+| Loss of database connection at the server instance itself | The instance can shut down within 6 seconds. systemd can relaunch it as a new instance. |
 
 The remaining server instances take over afterwards.
 
