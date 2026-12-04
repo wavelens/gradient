@@ -226,25 +226,10 @@ async fn extend_with_upstream_results(
     uncached_pairs: &[(String, String)],
     result: &mut Vec<gradient_wire::types::CachedPath>,
 ) {
-    const UPSTREAM_WINDOW_MINUTES: i64 = 60;
-    let db = &handles.cache_db;
-
-    let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
-        db,
-        project_id,
-        UPSTREAM_WINDOW_MINUTES,
-    )
-    .await
-    {
-        Ok(eps) => eps
-            .into_iter()
-            .filter(|e| allowed.allow(e.public_key.as_deref()))
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            warn!(%project_id, error = %e, "CacheQuery upstream lookup failed");
-            return;
-        }
-    };
+    let endpoints = load_upstream_cache_endpoints(handles, project_id, |e| {
+        allowed.allow(e.public_key.as_deref())
+    })
+    .await;
     if endpoints.is_empty() {
         return;
     }
@@ -260,6 +245,28 @@ async fn extend_with_upstream_results(
     result.extend(batch.found.into_iter().map(|(hash, found)| {
         restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
     }));
+}
+
+async fn load_upstream_cache_endpoints(
+    handles: &SessionHandles,
+    project_id: ProjectId,
+    keep: impl Fn(&gradient_db::caches::upstream::UpstreamEndpoint) -> bool,
+) -> Vec<gradient_db::caches::upstream::UpstreamEndpoint> {
+    const UPSTREAM_WINDOW_MINUTES: i64 = 60;
+
+    match gradient_db::caches::upstream::upstream_endpoints_for_project(
+        &handles.cache_db,
+        project_id,
+        UPSTREAM_WINDOW_MINUTES,
+    )
+    .await
+    {
+        Ok(endpoints) => endpoints.into_iter().filter(keep).collect(),
+        Err(e) => {
+            warn!(%project_id, error = %e, "CacheQuery upstream lookup failed");
+            Vec::new()
+        }
+    }
 }
 
 fn requested_store_paths_by_hash(uncached_pairs: &[(String, String)]) -> HashMap<&str, &str> {
@@ -361,26 +368,31 @@ async fn pull_upstream_nar_urls(
             .insert(hash.as_str());
     }
 
-    let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
-    for (upstream, held_hashes) in held_hashes_by_upstream {
-        let endpoints = match gradient_db::caches::upstream::upstream_endpoints_by_ids(
+    let upstream_cache_ids: Vec<CacheUpstreamId> =
+        held_hashes_by_upstream.keys().copied().collect();
+    let mut allowed_never_copy_endpoints: HashMap<CacheUpstreamId, _> =
+        match gradient_db::caches::upstream::upstream_endpoints_by_ids(
             &handles.cache_db,
-            &[upstream],
+            &upstream_cache_ids,
         )
         .await
         {
-            Ok(eps) => eps
+            Ok(endpoints) => endpoints
                 .into_iter()
                 .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
-                .collect::<Vec<_>>(),
+                .map(|e| (e.id, e))
+                .collect(),
             Err(e) => {
-                warn!(%upstream, error = %e, "CacheQuery upstream lookup failed");
-                continue;
+                warn!(error = %e, "CacheQuery upstream lookup failed");
+                return;
             }
         };
-        if endpoints.is_empty() {
+
+    let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
+    for (upstream, held_hashes) in held_hashes_by_upstream {
+        let Some(endpoint) = allowed_never_copy_endpoints.remove(&upstream) else {
             continue;
-        }
+        };
 
         let answered_paths: HashSet<String> = result.iter().map(|c| c.path.clone()).collect();
         let unanswered_queries: Vec<(String, String)> = uncached_pairs
@@ -390,7 +402,7 @@ async fn pull_upstream_nar_urls(
             .collect();
         let batch = probe_upstreams_and_record_metrics(
             handles,
-            endpoints,
+            vec![endpoint],
             mapper,
             parse_requested_store_paths(&unanswered_queries),
         )
@@ -410,6 +422,28 @@ async fn pull_upstream_nar_urls(
             warn!(%upstream, error = %e, "failed to end the hold of a missing never-copy output");
         }
     }
+}
+
+fn probe_answer_to_narinfo(
+    hash: String,
+    found: gradient_core::upstream::VerifiedPath,
+) -> Option<gradient_db::caches::upstream::VerifiedUpstreamNarInfo> {
+    let path = found.path;
+    Some(gradient_db::caches::upstream::VerifiedUpstreamNarInfo {
+        hash,
+        upstream: found.verified_by,
+        url: path
+            .url?
+            .as_full_url_with_access_credential_query()
+            .to_owned(),
+        nar_hash: path.nar_hash,
+        file_hash: path.file_hash,
+        file_size: path.file_size.and_then(|v| i64::try_from(v).ok()),
+        nar_size: path.nar_size.and_then(|v| i64::try_from(v).ok()),
+        references: path.references.map(|r| r.join(" ")),
+        deriver: path.deriver,
+        ca: path.ca,
+    })
 }
 
 async fn extend_with_upstream_cache_hits(
@@ -466,24 +500,10 @@ async fn probe_never_copy_upstream(
     requested_non_derivation_paths: &[(String, String)],
     result: &mut [gradient_wire::types::CachedPath],
 ) {
-    const UPSTREAM_WINDOW_MINUTES: i64 = 60;
-
-    let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
-        &handles.cache_db,
-        project_id,
-        UPSTREAM_WINDOW_MINUTES,
-    )
-    .await
-    {
-        Ok(eps) => eps
-            .into_iter()
-            .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
-            .collect::<Vec<_>>(),
-        Err(e) => {
-            warn!(%project_id, error = %e, "CacheQuery upstream lookup failed");
-            return;
-        }
-    };
+    let endpoints = load_upstream_cache_endpoints(handles, project_id, |e| {
+        e.never_copy_to_cache && allowed.allow(e.public_key.as_deref())
+    })
+    .await;
     if endpoints.is_empty() {
         return;
     }
@@ -495,18 +515,12 @@ async fn probe_never_copy_upstream(
         parse_requested_store_paths(requested_non_derivation_paths),
     )
     .await;
-    let upstream_never_copy_paths: Vec<(String, CacheUpstreamId, String)> = batch
-        .found
-        .into_iter()
-        .filter_map(|(hash, found)| {
-            let url = found.path.url?;
-            Some((
-                hash,
-                found.verified_by,
-                url.as_full_url_with_access_credential_query().to_owned(),
-            ))
-        })
-        .collect();
+    let upstream_never_copy_paths: Vec<gradient_db::caches::upstream::VerifiedUpstreamNarInfo> =
+        batch
+            .found
+            .into_iter()
+            .filter_map(|(hash, found)| probe_answer_to_narinfo(hash, found))
+            .collect();
     if upstream_never_copy_paths.is_empty() {
         return;
     }
@@ -1191,6 +1205,29 @@ mod tests {
 
     const HELD_OUT: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
     const FRESH_OUT: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+    const DEPENDENT_DERIVATION_STORE_HASH: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+
+    fn never_copy_upstream_drv_path() -> String {
+        format!("{}-held.drv", "h".repeat(32))
+    }
+
+    fn runtime_dependent_drv_path() -> String {
+        format!("{}-dependent.drv", "g".repeat(32))
+    }
+
+    async fn shared_build_fetchable_and_missing_runtime_deps(
+        db: &gradient_fixtures::database::TestDatabase,
+        drv_path: &str,
+    ) -> String {
+        let (hash, _) = drv_path.split_once('-').expect("a drv path");
+        db.texts(&format!(
+            "SELECT b.fetchable::text || ' ' || b.missing_runtime_deps::text \
+             FROM derivation_build b JOIN derivation d ON d.id = b.derivation \
+             WHERE d.hash = '{hash}'"
+        ))
+        .await
+        .concat()
+    }
 
     fn held_path() -> String {
         format!("/nix/store/{HELD_OUT}-held")
@@ -1232,18 +1269,25 @@ mod tests {
         held_by: Option<CacheUpstreamId>,
         upstreams: &[SeededUpstream<'_>],
     ) -> gradient_fixtures::database::TestDatabase {
+        use gradient_entity::build::BuildStatus;
         use gradient_entity::cache_upstream::CacheUpstreamKind;
         use gradient_entity::project_cache::CacheSubscriptionMode;
         use gradient_fixtures::shape::shape;
 
         let mut seed = shape()
             .evaluation(gradient_types::ids::EvaluationId::now_v7())
-            .derivation(&format!("{}-held.drv", "h".repeat(32)))
-            .output(HELD_OUT);
+            .derivation(&never_copy_upstream_drv_path())
+            .output(HELD_OUT)
+            .build_status(BuildStatus::Completed);
         if let Some(upstream) = held_by {
             seed = seed.cache_available().verified_by(upstream);
         }
         seed = seed
+            .derivation(&runtime_dependent_drv_path())
+            .output(DEPENDENT_DERIVATION_STORE_HASH)
+            .build_status(BuildStatus::Completed)
+            .runtime_depends_on(&never_copy_upstream_drv_path())
+            .cached_output(&runtime_dependent_drv_path())
             .derivation(&format!("{}-fresh.drv", "f".repeat(32)))
             .output(FRESH_OUT)
             .into_cache(CacheId::now_v7());
@@ -1436,9 +1480,25 @@ mod tests {
         let project = fixture_project_id(&db).await;
         let state = state_allowing_loopback_upstreams(&db, None);
         let handles = SessionHandles::from_state(&state);
+        let closure = || async {
+            (
+                shared_build_fetchable_and_missing_runtime_deps(
+                    &db,
+                    &never_copy_upstream_drv_path(),
+                )
+                .await,
+                shared_build_fetchable_and_missing_runtime_deps(&db, &runtime_dependent_drv_path())
+                    .await,
+            )
+        };
+        gradient_db::graph::consistency::graph_consistency_report(&handles.db)
+            .await
+            .expect("the seed settles");
+        let before = closure().await;
 
         let answer = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
 
+        let after = closure().await;
         let hold = output_hold(&db, HELD_OUT).await;
         let answers = db
             .texts(&format!(
@@ -1450,6 +1510,16 @@ mod tests {
         assert!(answer.is_empty(), "{answer:?}");
         assert_eq!(hold, (None, None));
         assert!(answers.is_empty(), "{answers:?}");
+        assert_eq!(
+            before,
+            ("true 0".to_owned(), "true 0".to_owned()),
+            "before: the held producer and its runtime dependent"
+        );
+        assert_eq!(
+            after,
+            ("false 0".to_owned(), "false 1".to_owned()),
+            "after: the held producer and its runtime dependent"
+        );
     }
 
     #[tokio::test]

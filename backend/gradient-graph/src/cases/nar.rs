@@ -859,53 +859,88 @@ async fn a_commit_stores_the_content_address_of_its_path() {
     case.finish().await;
 }
 
-#[tokio::test]
-async fn a_locally_built_output_held_upstream_completes() {
+fn never_copy_upstream_graph(
+    e1: EvaluationId,
+    never_copy: gradient_entity::ids::CacheUpstreamId,
+) -> Shape {
     use gradient_entity::cache_upstream::CacheUpstreamKind;
-    use gradient_entity::ids::{CacheId, CacheUpstreamId};
+    use gradient_entity::ids::CacheId;
     use gradient_entity::project_cache::CacheSubscriptionMode;
 
-    let (e1, never_copy) = (EvaluationId::now_v7(), CacheUpstreamId::now_v7());
-    let case = Case::start(
-        shape()
-            .evaluation(e1)
-            .derivation(X)
-            .walked()
-            .entry_point("pkg.x")
-            .job()
-            .probed()
-            .drv_cached()
-            .output(X_OUT)
-            .depends_on(A)
-            .derivation(A)
-            .walked()
-            .job()
-            .probed()
-            .drv_cached()
-            .output(A_OUT)
-            .build_status(Completed)
-            .runtime_depends_on(B)
-            .derivation(B)
-            .walked()
-            .job()
-            .probed()
-            .drv_cached()
-            .output(B_OUT)
-            .build_status(Building)
-            .attempt(AttemptOutcome::Running, None)
-            .cached_output(A)
-            .into_cache(CacheId::now_v7())
-            .upstream(
-                never_copy,
-                "https://never-copy.example",
-                "never-copy-1:key",
-                CacheUpstreamKind::Http,
-                CacheSubscriptionMode::ReadOnly,
-                true,
-            )
-            .never_copy_to_cache(),
-    )
-    .await;
+    shape()
+        .evaluation(e1)
+        .derivation(X)
+        .walked()
+        .entry_point("pkg.x")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(X_OUT)
+        .depends_on(A)
+        .derivation(A)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(A_OUT)
+        .build_status(Completed)
+        .runtime_depends_on(B)
+        .derivation(B)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(B_OUT)
+        .build_status(Building)
+        .attempt(AttemptOutcome::Running, None)
+        .derivation(C)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(C_OUT)
+        .build_status(Completed)
+        .cached_output(A)
+        .cached_output(C)
+        .into_cache(CacheId::now_v7())
+        .upstream(
+            never_copy,
+            "https://never-copy.example",
+            "never-copy-1:key",
+            CacheUpstreamKind::Http,
+            CacheSubscriptionMode::ReadOnly,
+            true,
+        )
+        .never_copy_to_cache()
+}
+
+fn build_verified_upstream_nar_info(
+    never_copy: gradient_entity::ids::CacheUpstreamId,
+    hash: &str,
+    references: &[(&str, &str)],
+) -> gradient_db::caches::upstream::VerifiedUpstreamNarInfo {
+    let references: Vec<String> = references
+        .iter()
+        .map(|(hash, package)| format!("/nix/store/{hash}-{package}"))
+        .collect();
+    gradient_db::caches::upstream::VerifiedUpstreamNarInfo {
+        hash: hash.to_owned(),
+        upstream: never_copy,
+        url: format!("https://never-copy.example/nar/{hash}.nar"),
+        nar_hash: Some("sha256:nar".to_owned()),
+        nar_size: Some(2),
+        references: Some(references.join(" ")),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_locally_built_output_held_upstream_completes() {
+    let (e1, never_copy) = (
+        EvaluationId::now_v7(),
+        gradient_entity::ids::CacheUpstreamId::now_v7(),
+    );
+    let case = Case::start(never_copy_upstream_graph(e1, never_copy)).await;
     let a = case.sb(A).await;
     assert_eq!(
         (a.missing_runtime_deps, a.fetchable),
@@ -915,11 +950,7 @@ async fn a_locally_built_output_held_upstream_completes() {
 
     let held = gradient_db::caches::upstream::write_never_copy_outputs(
         &case.ctx,
-        &[(
-            B_OUT.to_owned(),
-            never_copy,
-            "https://never-copy.example/nar/b.nar".to_owned(),
-        )],
+        &[build_verified_upstream_nar_info(never_copy, B_OUT, &[])],
     )
     .await
     .expect("the hold is written");
@@ -937,6 +968,61 @@ async fn a_locally_built_output_held_upstream_completes() {
 
     let b = case.sb(B).await;
     assert_eq!((b.status, b.fetchable), (Completed, true), "after 2: sb(B)");
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn push_query_runtime_reference_breaks_fetchability() {
+    let (e1, never_copy) = (
+        EvaluationId::now_v7(),
+        gradient_entity::ids::CacheUpstreamId::now_v7(),
+    );
+    let case = Case::start(never_copy_upstream_graph(e1, never_copy)).await;
+
+    gradient_db::caches::upstream::write_never_copy_outputs(
+        &case.ctx,
+        &[build_verified_upstream_nar_info(
+            never_copy,
+            B_OUT,
+            &[(B_OUT, "b"), (C_OUT, "c")],
+        )],
+    )
+    .await
+    .expect("the hold is written");
+
+    let out = case.output_of(B, "out").await;
+    assert_eq!(
+        (out.nar_hash.as_deref(), out.nar_size),
+        (Some("sha256:nar"), Some(2)),
+        "after 1: the narinfo of B is recorded"
+    );
+    assert!(
+        case.edge_kind(B, C).await.is_some(),
+        "after 1: B runtime-depends on C"
+    );
+    let (a, b) = (case.sb(A).await, case.sb(B).await);
+    assert_eq!(
+        (b.missing_runtime_deps, a.missing_runtime_deps, a.fetchable),
+        (0, 0, true),
+        "after 1: sb(B), sb(A)"
+    );
+    case.zero_drift("step 1").await;
+
+    case.report_missing_nar_of_every_content_variant(C_OUT)
+        .await;
+
+    let (a, b) = (case.sb(A).await, case.sb(B).await);
+    assert_eq!(
+        (b.missing_runtime_deps, b.fetchable),
+        (1, false),
+        "after 2: sb(B) misses C"
+    );
+    assert_eq!(
+        (a.missing_runtime_deps, a.fetchable),
+        (1, false),
+        "after 2: sb(A) misses B"
+    );
     case.zero_drift("step 2").await;
     case.finish().await;
 }
