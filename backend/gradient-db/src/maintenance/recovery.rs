@@ -495,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn an_ended_instance_releases_its_evaluation_holds_and_other_holds_stay() {
         use crate::evaluation_hold_queries::{
-            evaluation_hold_exists, insert_evaluation_hold_ignore_existing,
+            insert_evaluation_hold_ignore_existing, other_instance_holds_evaluation,
         };
         use gradient_types::EvaluationId;
 
@@ -517,7 +517,7 @@ mod tests {
         .await
         .expect("the dead instance is written")
         .id;
-        let other = ServerInstanceId::now_v7();
+        let (other, reader) = (ServerInstanceId::now_v7(), ServerInstanceId::now_v7());
         let (held_by_dead, held_by_both) = (EvaluationId::now_v7(), EvaluationId::now_v7());
         for (evaluation, instance) in [
             (held_by_dead, dead),
@@ -532,10 +532,10 @@ mod tests {
         let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
-        let dead_hold_left = evaluation_hold_exists(&conn, held_by_dead)
+        let dead_hold_left = other_instance_holds_evaluation(&conn, held_by_dead, reader)
             .await
             .expect("the holds are read");
-        let shared_hold_left = evaluation_hold_exists(&conn, held_by_both)
+        let shared_hold_left = other_instance_holds_evaluation(&conn, held_by_both, reader)
             .await
             .expect("the holds are read");
         db.finish().await;

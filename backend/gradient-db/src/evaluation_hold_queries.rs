@@ -47,12 +47,14 @@ pub(crate) async fn delete_evaluation_hold<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn evaluation_hold_exists<C: ConnectionTrait>(
+pub async fn other_instance_holds_evaluation<C: ConnectionTrait>(
     db: &C,
     evaluation: EvaluationId,
+    own: ServerInstanceId,
 ) -> Result<bool, DbErr> {
     Ok(EEvaluationHold::find()
         .filter(CEvaluationHold::Evaluation.eq(evaluation))
+        .filter(CEvaluationHold::ServerInstance.ne(own))
         .count(db)
         .await?
         > 0)
