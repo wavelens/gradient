@@ -65,7 +65,7 @@ describe('ProjectChannelTable', () => {
   it('lists every channel of the project from one request', () => {
     const { root, listPublishedChannels } = render(() => of([NEXT, STABLE]));
     expect(listPublishedChannels).toHaveBeenCalledTimes(1);
-    expect(root.querySelector('h2')?.textContent).toBe('Channels');
+    expect(root.querySelector('h2')?.textContent).toBe('Published channels');
     const rows = Array.from(root.querySelectorAll('tbody tr'));
     expect(rows).toHaveLength(2);
     expect(rows[0].querySelectorAll('td')[1].textContent?.trim()).toBe('never');
@@ -80,7 +80,7 @@ describe('ProjectChannelTable', () => {
 
   it('shows a failed request as unavailable and not as a channel that never advanced', () => {
     const { root } = render(() => throwError(() => new Error('offline')));
-    expect(root.querySelector('[data-testid="channels-unavailable"]')?.textContent).toContain('Channels unavailable.');
+    expect(root.querySelector('[data-testid="channels-unavailable"]')?.textContent).toContain('Published channels unavailable.');
     expect(root.querySelector('tbody')).toBeNull();
     expect(root.textContent).not.toContain('never');
   });

@@ -8,18 +8,20 @@
 
 :host {
   display: inline-block;
+  max-width: 100%;
 }
 
 .gr-select-button {
   display: inline-flex;
+  max-width: 100%;
   border: 1px solid var(--gr-border);
   border-radius: $border-radius-sm;
   overflow: hidden;
 }
 
 .gr-select-button__item {
-  padding: 0 0.8rem;
-  height: $control-height;
+  padding: 0.25rem 0.8rem;
+  min-height: $control-height;
   background: var(--gr-surface-control);
   border: 0;
   border-right: 1px solid var(--gr-border);

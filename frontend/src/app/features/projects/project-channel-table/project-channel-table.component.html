@@ -6,13 +6,13 @@
 
 @if (channelsVisible()) {
   <div class="section">
-    <h2>Channels</h2>
+    <h2>Published channels</h2>
     @if (channelsFetchFailed()) {
       <gr-message-banner type="warning" data-testid="channels-unavailable">
         @if (channels().length) {
-          Channels unavailable. Showing the last loaded state.
+          Published channels unavailable. Showing the last loaded state.
         } @else {
-          Channels unavailable.
+          Published channels unavailable.
         }
         <button grButton type="button" size="small" text label="Retry" (click)="retryChannelList()"></button>
       </gr-message-banner>

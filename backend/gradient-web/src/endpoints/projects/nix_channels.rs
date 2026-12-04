@@ -112,7 +112,7 @@ async fn load_project_nix_channel(
     params(ProjectPath),
     responses((status = OK, description = "Nix channels by name", body = Vec<ProjectNixChannelSummary>), WebError)
 )]
-pub async fn list_project_upstream_channels(
+pub async fn list_project_nix_channels(
     ProjectScope { project, db, .. }: ProjectScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<ProjectNixChannelSummary>>>> {
     let channels = gradient_db::project_nix_channels::list(&db.web_db, project.id).await?;
