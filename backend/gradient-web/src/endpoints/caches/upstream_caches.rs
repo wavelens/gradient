@@ -472,6 +472,7 @@ pub async fn patch_cache_upstream(
     }
 
     let stored_url = record.url.clone().unwrap_or_default();
+    let stored_public_key = record.public_key.clone();
     let has_stored_credential = record.encrypted_credential.is_some();
     let mut row = record.into_active_model();
     let mut should_clear_stored_nar_download_urls = false;
@@ -512,8 +513,15 @@ pub async fn patch_cache_upstream(
         {
             return Err(CacheRefusal::StoredCredentialWouldBeSentToNewUpstreamCacheHost.into());
         }
+        let url_changed = new_url
+            .as_ref()
+            .is_some_and(|url| url.as_str() != stored_url);
+        let public_key_differs = body
+            .public_key
+            .as_deref()
+            .is_some_and(|key| Some(key) != stored_public_key.as_deref());
         should_clear_stored_nar_download_urls =
-            new_url.is_some() || credential_change.is_some() || body.public_key.is_some();
+            url_changed || public_key_differs || credential_change.is_some();
         if let Some(url) = new_url {
             check_upstream_cache_destination_allowed_and_host_has_usable_address(
                 &url,

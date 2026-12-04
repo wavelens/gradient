@@ -633,7 +633,7 @@ async fn changing_url_or_key_forgets_stored_narinfo_answers() {
         .add_id(http_upstream("plain", "https://127.0.0.1:1/", Value::Null))
         .await;
     let upstream = setup.stored_one().await.id;
-    let remember = || async {
+    let insert_narinfo_miss = || async {
         store_upstream_narinfo_answers(
             &setup.connection,
             &[StoredNarinfoAnswer {
@@ -645,7 +645,7 @@ async fn changing_url_or_key_forgets_stored_narinfo_answers() {
         .await
         .expect("test step succeeds");
     };
-    let remembered = || async {
+    let count_narinfo_rows = || async {
         setup
             .db
             .rows::<gradient_entity::upstream_narinfo::Entity>()
@@ -653,12 +653,12 @@ async fn changing_url_or_key_forgets_stored_narinfo_answers() {
             .len()
     };
 
-    remember().await;
+    insert_narinfo_miss().await;
     setup
         .patch(&upstream.to_string(), json!({"display_name": "renamed"}))
         .await
         .assert_status_ok();
-    assert_eq!(remembered().await, 1, "a rename keeps them");
+    assert_eq!(count_narinfo_rows().await, 1, "a rename keeps them");
 
     setup
         .patch(
@@ -667,9 +667,9 @@ async fn changing_url_or_key_forgets_stored_narinfo_answers() {
         )
         .await
         .assert_status_ok();
-    assert_eq!(remembered().await, 0, "a new public key");
+    assert_eq!(count_narinfo_rows().await, 0, "a new public key");
 
-    remember().await;
+    insert_narinfo_miss().await;
     setup
         .patch(
             &upstream.to_string(),
@@ -677,7 +677,88 @@ async fn changing_url_or_key_forgets_stored_narinfo_answers() {
         )
         .await
         .assert_status_ok();
-    assert_eq!(remembered().await, 0, "a new URL");
+    assert_eq!(count_narinfo_rows().await, 0, "a new URL");
+    setup.db.finish().await;
+}
+
+#[tokio::test]
+async fn resending_the_stored_url_and_key_keeps_recorded_nar_urls_and_stored_narinfo_answers() {
+    use gradient_db::caches::upstream_narinfo::{
+        StoredNarinfoAnswer, store_upstream_narinfo_answers,
+    };
+    use gradient_entity::{derivation, derivation_output};
+    use sea_orm::ActiveValue::Set;
+
+    let setup = Setup::new().await;
+    setup
+        .add_id(http_upstream("plain", "https://127.0.0.1:1/", Value::Null))
+        .await;
+    let stored = setup.stored_one().await;
+    let derivation_id = DerivationId::now_v7();
+    gradient_db::rows::insert::<derivation::Entity, _>(
+        &setup.connection,
+        gradient_fixtures::rows::derivation_named(derivation_id, "x"),
+    )
+    .await
+    .expect("test step succeeds");
+    let output = gradient_db::rows::insert::<derivation_output::Entity, _>(
+        &setup.connection,
+        gradient_fixtures::rows::derivation_output(derivation_id, "a4a4", Some(5)),
+    )
+    .await
+    .expect("test step succeeds");
+    gradient_db::rows::update::<derivation_output::Entity, _>(
+        &setup.connection,
+        derivation_output::ActiveModel {
+            id: Set(output.id),
+            external_url: Set(Some("https://127.0.0.1:1/nar/a4a4.nar".into())),
+            verified_by_upstream: Set(Some(stored.id)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("test step succeeds");
+    store_upstream_narinfo_answers(
+        &setup.connection,
+        &[StoredNarinfoAnswer {
+            upstream: stored.id,
+            store_hash: "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4".into(),
+            narinfo: None,
+        }],
+    )
+    .await
+    .expect("test step succeeds");
+
+    setup
+        .patch(
+            &stored.id.to_string(),
+            json!({
+                "display_name": "renamed",
+                "url": stored.url,
+                "public_key": stored.public_key,
+                "http1_only": true,
+            }),
+        )
+        .await
+        .assert_status_ok();
+
+    let row = setup
+        .db
+        .find::<derivation_output::Entity>(output.id)
+        .await
+        .expect("output row exists");
+    assert_eq!(
+        (row.external_url.is_some(), row.verified_by_upstream),
+        (true, Some(stored.id))
+    );
+    assert_eq!(
+        setup
+            .db
+            .rows::<gradient_entity::upstream_narinfo::Entity>()
+            .await
+            .len(),
+        1
+    );
     setup.db.finish().await;
 }
 

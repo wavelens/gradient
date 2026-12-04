@@ -176,8 +176,6 @@ WHERE o.id = h.id
     o.external_url IS NOT NULL
     AND EXISTS (SELECT 1 FROM cache_upstream held
                 WHERE held.id = o.verified_by_upstream AND held.active AND held.never_copy_to_cache)
-    AND NOT EXISTS (SELECT 1 FROM cache_upstream hit
-                    WHERE hit.id = h.verified_by_upstream AND hit.active AND hit.never_copy_to_cache)
   )
 "#,
         params = [Text(r#"[{"id": "00000000-0000-0000-0000-000000000000", "nar_size": 5}]"#)];
