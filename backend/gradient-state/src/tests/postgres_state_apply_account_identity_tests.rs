@@ -911,3 +911,34 @@ async fn apply_state_with_empty_created_by_for_new_project_task_or_cache_fails_a
     assert!(test_db.rows::<ECache>().await.is_empty());
     test_db.finish().await;
 }
+
+#[tokio::test]
+async fn concurrent_state_apply_is_idempotent() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    rows::admin_role()
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+    let state_json = r#"{
+        "users": { "admin": { "username": "admin", "name": "Admin", "email": "admin@x.io" } },
+        "projects": { "acme": {
+            "name": "acme", "display_name": "ACME", "private_key_file": "k",
+            "public": false, "created_by": "admin"
+        } }
+    }"#;
+
+    let (first, second) = tokio::join!(
+        state.apply(&db, state_json, false),
+        state.apply(&db, state_json, false),
+    );
+
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(test_db.rows::<EUser>().await.len(), 1);
+    assert_eq!(test_db.rows::<EProject>().await.len(), 1);
+    test_db.finish().await;
+}
