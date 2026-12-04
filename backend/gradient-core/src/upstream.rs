@@ -593,6 +593,7 @@ pub struct BatchProbe {
     pub found: HashMap<String, VerifiedPath>,
     pub unanswered: HashMap<String, Vec<CacheUpstreamId>>,
     pub missed: HashSet<String>,
+    pub upstream_misses: HashMap<String, Vec<CacheUpstreamId>>,
     pub stats: HashMap<CacheUpstreamId, UpstreamAccum>,
 }
 
@@ -635,6 +636,15 @@ async fn probe_batch(
 
     while let Some((hash, res)) = futs.next().await {
         fold_samples(&res.samples, &mut batch.stats);
+        let upstream_misses: Vec<CacheUpstreamId> = res
+            .samples
+            .iter()
+            .filter(|s| s.kind == SampleKind::Miss)
+            .map(|s| s.upstream)
+            .collect();
+        if !upstream_misses.is_empty() {
+            batch.upstream_misses.insert(hash.clone(), upstream_misses);
+        }
         match res.best {
             Some(found) => {
                 batch.found.insert(hash, found);
@@ -714,11 +724,11 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
         })
     });
     let misses = probe_result
-        .missed
+        .upstream_misses
         .iter()
-        .filter_map(|hash| sent_hash_by_target_hash.get(hash))
-        .flat_map(|sent_hash| {
-            ids.iter().map(|&upstream| StoredNarinfoAnswer {
+        .filter_map(|(hash, upstreams)| Some((sent_hash_by_target_hash.get(hash)?, upstreams)))
+        .flat_map(|(sent_hash, upstreams)| {
+            upstreams.iter().map(|&upstream| StoredNarinfoAnswer {
                 upstream,
                 store_hash: sent_hash.clone(),
                 narinfo: None,
@@ -729,6 +739,7 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
     batch.found.extend(probe_result.found);
     batch.missed.extend(probe_result.missed);
     batch.unanswered = probe_result.unanswered;
+    batch.upstream_misses = probe_result.upstream_misses;
     batch.stats = probe_result.stats;
     batch
 }
@@ -1813,6 +1824,35 @@ mod tests {
         let batch = probe_batch_cached_for_path(&db, vec![normal, never_copy.clone()]).await;
 
         assert_eq!(batch.found[SIGNED_HASH].verified_by, never_copy.id);
+        normal_server.verify().await;
+        never_copy_server.verify().await;
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn three_lookups_ask_each_upstream_once() {
+        let (response, key) = signed_narinfo_response();
+        let (normal_server, normal) = mock_upstream_with_response(response, 1).await;
+        let (never_copy_server, never_copy) =
+            mock_upstream_with_response(wiremock::ResponseTemplate::new(404), 1).await;
+        let normal = UpstreamEndpoint {
+            public_key: Some(key.clone()),
+            ..normal
+        };
+        let never_copy = UpstreamEndpoint {
+            public_key: Some(key),
+            never_copy_to_cache: true,
+            ..never_copy
+        };
+        let db =
+            create_test_db_with_upstream_caches(&[(normal.id, false), (never_copy.id, true)]).await;
+
+        for _ in 0..3 {
+            let batch =
+                probe_batch_cached_for_path(&db, vec![normal.clone(), never_copy.clone()]).await;
+            assert_eq!(batch.found[SIGNED_HASH].verified_by, normal.id);
+        }
+
         normal_server.verify().await;
         never_copy_server.verify().await;
         db.finish().await;
