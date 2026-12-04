@@ -189,6 +189,8 @@ pub enum AddUpstreamRequest {
         public_key: String,
         #[serde(default)]
         http1_only: bool,
+        #[serde(default)]
+        never_copy_to_cache: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         credential: Option<HttpUpstreamCredentialRequest>,
     },
@@ -238,6 +240,7 @@ pub struct UpstreamCacheItem {
     pub kind: String,
     pub remote_cache: Option<String>,
     pub http1_only: bool,
+    pub never_copy_to_cache: bool,
     pub active: bool,
     /// True when the stored URL holds a user, password or query, which `url` leaves out. Such an upstream cache can't be set active until its URL is fixed: with PATCH for an HTTP upstream cache, by creating it again for a Gradient Proto one.
     pub stored_url_has_user_password_or_query: bool,
@@ -256,6 +259,8 @@ pub struct PatchUpstreamRequest {
     pub public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http1_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub never_copy_to_cache: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

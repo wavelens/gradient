@@ -34,6 +34,12 @@ The sections for each release cover only the work that admins do after an upgrad
 - Task wildcards in `services.gradient.state.tasks.<name>.wildcard` are lists of patterns now.
 - A comma-separated string from 2.1 fails the evaluation with a message that names the task.
 
+### Upstream Caches
+
+- Upstream caches have a new API field `never_copy_to_cache`. API clients read this field on each listed upstream cache.
+- Gradient can keep each upstream narinfo response for 1 hour. New paths in an upstream cache can stay undetected for up to 1 hour.
+- Upstream caches with credentials cannot use `never_copy_to_cache`.
+
 ### Pull Request Actions
 
 - `open_pr` actions use the task's connection to the Git host. Action configs no longer include a connection.

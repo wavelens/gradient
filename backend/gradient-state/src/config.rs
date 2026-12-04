@@ -304,6 +304,8 @@ pub enum StateUpstream {
         public_key: String,
         #[serde(default)]
         http1_only: bool,
+        #[serde(default)]
+        never_copy_to_cache: bool,
         #[serde(default = "default_true")]
         active: bool,
         #[serde(default)]
@@ -469,6 +471,7 @@ fn default_upstream_caches() -> Vec<StateUpstream> {
         url: NIXOS_CACHE_URL.to_string(),
         public_key: NIXOS_CACHE_PUBLIC_KEY.to_string(),
         http1_only: false,
+        never_copy_to_cache: false,
         active: true,
         basic_auth_user: None,
         basic_auth_password_file: None,

@@ -129,6 +129,86 @@ async fn gradient_cache_upstream_add_rejects_both_internal_and_remote_cache_name
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn cache_upstream_add_never_copy_to_cache_conflicts_with_internal_cache_name() {
+    let server = MockServer::start().await;
+    let home = temp_home_with_gradient_config_token_and_project_for_mock_server(&server);
+    run_gradient_binary_with_json_in_home(
+        &home,
+        &[
+            "cache",
+            "upstream",
+            "add",
+            "prod",
+            "--internal-cache-name",
+            "base",
+            "--never-copy-to-cache",
+        ],
+    )
+    .failure();
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cache_upstream_add_and_edit_send_never_copy_to_cache() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/caches/prod/upstream-caches"))
+        .and(body_json(serde_json::json!({
+            "type": "http",
+            "display_name": "nixos",
+            "url": "https://cache.nixos.org",
+            "public_key": "cache.nixos.org-1:key",
+            "http1_only": false,
+            "never_copy_to_cache": true,
+        })))
+        .respond_with(ok(serde_json::json!(
+            "00000000-0000-0000-0000-00000000000c"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/v1/caches/prod/upstream-caches/u1"))
+        .and(body_json(serde_json::json!({"never_copy_to_cache": false})))
+        .respond_with(ok(serde_json::json!("updated")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = temp_home_with_gradient_config_token_and_project_for_mock_server(&server);
+    run_gradient_binary_with_json_in_home(
+        &home,
+        &[
+            "cache",
+            "upstream",
+            "add",
+            "prod",
+            "--display-name",
+            "nixos",
+            "--url",
+            "https://cache.nixos.org",
+            "--public-key",
+            "cache.nixos.org-1:key",
+            "--never-copy-to-cache",
+        ],
+    )
+    .success();
+    run_gradient_binary_with_json_in_home(
+        &home,
+        &[
+            "cache",
+            "upstream",
+            "edit",
+            "prod",
+            "u1",
+            "--never-copy-to-cache",
+            "false",
+        ],
+    )
+    .success();
+}
+
 fn write_secret_text_to_new_file_in_test_home_and_return_path(
     home: &TempDir,
     file_name: &str,
@@ -165,6 +245,7 @@ async fn test_gradient_cache_upstream_add_with_basic_auth_user_and_password_file
             "url": "https://cache.example.com",
             "public_key": "cache.example.com-1:key",
             "http1_only": false,
+            "never_copy_to_cache": false,
             "credential": {"scheme": "basic", "user": "alice", "password": "s3cret"}
         })))
         .respond_with(ok(serde_json::json!(
@@ -211,6 +292,7 @@ async fn cache_upstream_add_with_bearer_token_file_sends_http_upstream_request_w
             "url": "https://cache.example.com",
             "public_key": "cache.example.com-1:key",
             "http1_only": false,
+            "never_copy_to_cache": false,
             "credential": {"scheme": "bearer", "token": "tok"}
         })))
         .respond_with(ok(serde_json::json!(
@@ -442,6 +524,7 @@ async fn cache_upstream_list_prints_credential_kind_and_marks_rows_with_user_pas
             "kind": "http",
             "url": "https://cache.example.com",
             "http1_only": false,
+            "never_copy_to_cache": false,
             "active": !stored_url_is_unsafe,
             "stored_url_has_user_password_or_query": stored_url_is_unsafe,
             "credential_scheme": scheme

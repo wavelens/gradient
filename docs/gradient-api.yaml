@@ -5503,7 +5503,7 @@ paths:
 
         - **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.
         - **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.
-        - **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route.
+        - **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route. Paths of the http upstream cache never enter this cache when `never_copy_to_cache` is true. Workers download them from the upstream cache every time. Such an upstream cache can't have credentials.
 
         Callers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.
       operationId: addUpstreamCache
@@ -5580,7 +5580,8 @@ paths:
       summary: Update upstream cache
       description: |-
         Updates an upstream entry. For external upstream caches the mode is always forced to ReadOnly;
-        `url`, `public_key`, `http1_only` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.
+        `url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.
+        Set `never_copy_to_cache` only on HTTP upstream caches that have no credentials. Requests that set this flag on other upstream cache types, or that add credentials while the flag is on, get an error. The paths this upstream cache held for the graph become free when the flag is off. Gradient can build or copy them again.
         `active` toggles any upstream cache. An inactive upstream cache is kept but never queried. Setting `active` to true checks the stored URL again and refuses a URL with a username, password or query.
         A state-managed cache accepts only `active`, and the next server start restores the declared value.
         Callers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.
@@ -16607,6 +16608,8 @@ components:
             type: string
           http1_only:
             type: boolean
+          never_copy_to_cache:
+            type: boolean
           credential:
             oneOf:
             - $ref: '#/components/schemas/HttpUpstreamCredentialRequest'
@@ -23236,6 +23239,10 @@ components:
           type:
           - boolean
           - 'null'
+        never_copy_to_cache:
+          type:
+          - boolean
+          - 'null'
         active:
           type:
           - boolean
@@ -26216,6 +26223,7 @@ components:
       - mode
       - kind
       - http1_only
+      - never_copy_to_cache
       - active
       - stored_url_has_user_password_or_query
       properties:
@@ -26249,6 +26257,8 @@ components:
           - string
           - 'null'
         http1_only:
+          type: boolean
+        never_copy_to_cache:
           type: boolean
         active:
           type: boolean

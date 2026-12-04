@@ -34,6 +34,7 @@ const httpUpstream = {
   url: 'https://cache.example.org',
   public_key: 'cache.example.org-1:abc',
   http1_only: false,
+  never_copy_to_cache: false,
   active: true,
   stored_url_has_user_password_or_query: false,
 };
@@ -48,6 +49,7 @@ const oneUpstream = [
     url: null,
     public_key: null,
     http1_only: false,
+    never_copy_to_cache: false,
     active: true,
     stored_url_has_user_password_or_query: false,
   },
@@ -106,6 +108,12 @@ describe('UpstreamCachesComponent - badges', () => {
     const badges = rows.map((row) => Array.from(row.querySelectorAll('gr-badge')).map((b) => b.textContent?.trim()));
     expect(badges).toEqual([['Internal', 'Read Only'], ['HTTP', 'Read Only', 'No credentials']]);
   });
+
+  it('marks a never-copy upstream as upstream only', () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, [{ ...httpUpstream, never_copy_to_cache: true }]);
+    const badges = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('gr-row gr-badge')).map((b) => b.textContent?.trim());
+    expect(badges).toEqual(['HTTP', 'Read Only', 'No credentials', 'Upstream only']);
+  });
 });
 
 describe('UpstreamCachesComponent - HTTP upstream credential', () => {
@@ -143,6 +151,31 @@ describe('UpstreamCachesComponent - HTTP upstream credential', () => {
     expect(addHttpUpstream).toHaveBeenCalledWith('demo', expect.objectContaining({
       credential: { scheme: 'bearer', token: 'tok' },
     }));
+  });
+
+  it('adds an HTTP upstream that never copies to the cache', () => {
+    const { component, addHttpUpstream } = openAddHttpUpstreamDialogWithValidFields();
+    component.upstreamForm.never_copy_to_cache = true;
+    component.addUpstream();
+    expect(addHttpUpstream).toHaveBeenCalledWith('demo', expect.objectContaining({ never_copy_to_cache: true, credential: undefined }));
+  });
+
+  it('turns never copy to cache off and disables it once a credential is chosen', () => {
+    const { component } = openAddHttpUpstreamDialogWithValidFields();
+    component.upstreamForm.never_copy_to_cache = true;
+    component.onCredentialKindChange(component.upstreamForm, 'bearer');
+    expect(component.upstreamForm.never_copy_to_cache).toBe(false);
+    expect(component.isNeverCopyDisabled(component.upstreamForm)).toBe(true);
+  });
+
+  it('sends a changed never copy to cache flag on edit', () => {
+    const updateUpstream = vi.fn().mockReturnValue(of('ok'));
+    const fixture = setup(admin, [httpUpstream], updateUpstream);
+    const component = fixture.componentInstance;
+    component.openEditDialog(httpUpstream);
+    component.editForm.never_copy_to_cache = true;
+    component.saveUpstream();
+    expect(updateUpstream).toHaveBeenCalledWith('demo', 'u2', expect.objectContaining({ never_copy_to_cache: true }));
   });
 
   it('refuses a credential on an http:// address before asking the server', () => {

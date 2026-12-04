@@ -76,6 +76,10 @@ pub(crate) enum CacheRefusal {
     CacheIsOwnUpstream,
     #[error("Only HTTP binary-cache upstreams can be tested.")]
     UpstreamNotHttp,
+    #[error(
+        "Only an HTTP upstream cache without credentials can use `never_copy_to_cache`. Remove the credential first, or turn `never_copy_to_cache` off."
+    )]
+    NeverCopyUpstreamNeedsPlainHttpWithoutCredentials,
     #[error("{0}")]
     MultipartFieldUnreadable(String),
     #[error("invalid narinfo JSON: {reason}")]
@@ -169,6 +173,7 @@ impl Refusal for CacheRefusal {
             | Self::RemoteCacheNameBadCharacters
             | Self::CacheIsOwnUpstream
             | Self::UpstreamNotHttp
+            | Self::NeverCopyUpstreamNeedsPlainHttpWithoutCredentials
             | Self::MultipartFieldUnreadable(_)
             | Self::InvalidNarinfoJson { .. }
             | Self::MissingPart(_)

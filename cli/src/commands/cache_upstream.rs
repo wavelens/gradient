@@ -112,7 +112,7 @@ pub enum CacheUpstreamCommands {
         #[arg(long)]
         display_name: Option<String>,
         /// Name of the cache on this server
-        #[arg(long, conflicts_with_all = ["url", "public_key", "remote_cache_name", "http1_only", "api_key", "basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
+        #[arg(long, conflicts_with_all = ["url", "public_key", "remote_cache_name", "http1_only", "never_copy_to_cache", "api_key", "basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
         internal_cache_name: Option<String>,
         /// URL of the upstream cache
         #[arg(long)]
@@ -123,6 +123,9 @@ pub enum CacheUpstreamCommands {
         /// Communicate with the upstream cache over HTTP/1.1 only.
         #[arg(long, requires = "public_key")]
         http1_only: bool,
+        /// Don't copy paths from this upstream cache to the Gradient cache. Workers download from the upstream cache every time. Pair this flag with --public-key. Authentication flags don't work with this flag.
+        #[arg(long, requires = "public_key", conflicts_with_all = ["basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
+        never_copy_to_cache: bool,
         /// Name of the cache on a different Gradient server
         #[arg(long, requires = "url", conflicts_with_all = ["basic_auth_user", "basic_auth_password_file", "bearer_token_file"])]
         remote_cache_name: Option<String>,
@@ -158,6 +161,9 @@ pub enum CacheUpstreamCommands {
         /// Communicate with the upstream cache over HTTP/1.1 only.
         #[arg(long)]
         http1_only: Option<bool>,
+        /// Never copy paths from this HTTP upstream cache into the Gradient cache.
+        #[arg(long)]
+        never_copy_to_cache: Option<bool>,
         /// Turn the upstream cache on or off.
         #[arg(long)]
         active: Option<bool>,
@@ -204,6 +210,11 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                         .or(upstream.url.as_deref())
                         .unwrap_or("-");
                     let inactive = if upstream.active { "" } else { " [Inactive]" };
+                    let upstream_only = if upstream.never_copy_to_cache {
+                        " [Upstream only]"
+                    } else {
+                        ""
+                    };
                     let scheme = upstream
                         .credential_scheme
                         .as_ref()
@@ -214,12 +225,13 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                         ""
                     };
                     out.human(format!(
-                        "{} {} ({}, {}, credential: {scheme}): {}{}{}",
+                        "{} {} ({}, {}, credential: {scheme}): {}{}{}{}",
                         upstream.id.0,
                         upstream.display_name,
                         upstream.kind,
                         upstream.mode,
                         target,
+                        upstream_only,
                         inactive,
                         stored_url_marker
                     ));
@@ -234,6 +246,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
             url,
             public_key,
             http1_only,
+            never_copy_to_cache,
             remote_cache_name,
             api_key,
             cache_access_mode,
@@ -254,6 +267,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                         .unwrap_or_else(|error| out.fail(error)),
                     display_name: required(display_name, "--display-name"),
                     http1_only,
+                    never_copy_to_cache,
                     public_key,
                     url: required(url, "--url"),
                 },
@@ -285,6 +299,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
             url,
             public_key,
             http1_only,
+            never_copy_to_cache,
             active,
             credential_args,
             remove_credential,
@@ -300,6 +315,7 @@ pub async fn handle(cmd: CacheUpstreamCommands, out: Output) {
                 url,
                 public_key,
                 http1_only,
+                never_copy_to_cache,
                 active,
             };
             match caches.update_upstream_cache(&cache, &id, body).await {

@@ -45,6 +45,9 @@
             @if (u.http1_only) {
               <gr-badge severity="neutral">HTTP/1.1</gr-badge>
             }
+            @if (u.never_copy_to_cache) {
+              <gr-badge severity="neutral">Upstream only</gr-badge>
+            }
             @if (!u.active) {
               <gr-badge severity="neutral">Inactive</gr-badge>
             }
@@ -140,13 +143,16 @@
         <gr-form-field hint="For caches that break HTTP/2 transfers.">
           <gr-checkbox inputId="edit-http1-only" [(ngModel)]="editForm.http1_only" [binary]="true" label="HTTP/1.1 only" />
         </gr-form-field>
+        <gr-form-field hint="Workers download these paths from the upstream cache each time. Not available with credentials.">
+          <gr-checkbox inputId="edit-never-copy" [(ngModel)]="editForm.never_copy_to_cache" [disabled]="isNeverCopyDisabled(editForm)" [binary]="true" label="Never copy to cache" />
+        </gr-form-field>
         <gr-form-field
           label="Credentials"
           [hint]="urlStartsWithPlainHttp(editForm.url) ? credentialNeedsHttps : credentialSentOnFetchStoredEncryptedAndNeverShownAgainHint"
           [invalid]="!!editErrors().credentialChoice"
           [error]="editErrors().credentialChoice ?? ''"
         >
-          <gr-tab-switch ariaLabel="Credentials" [options]="getCredentialChoiceTabOptions()" [ngModel]="editForm.credentialChoice" (ngModelChange)="setCredentialKindAndClearSecretsOfOtherKinds(editForm, $event)" />
+          <gr-tab-switch ariaLabel="Credentials" [options]="getCredentialChoiceTabOptions()" [ngModel]="editForm.credentialChoice" (ngModelChange)="onCredentialKindChange(editForm, $event)" />
         </gr-form-field>
         @if (editForm.credentialChoice === 'basic') {
           <gr-form-field label="Username" for="edit-basic-user" [invalid]="!!editErrors().basicAuthUserName" [error]="editErrors().basicAuthUserName ?? ''">
@@ -267,13 +273,16 @@
       <gr-form-field hint="For caches that break HTTP/2 transfers.">
         <gr-checkbox inputId="up-http1-only" [(ngModel)]="upstreamForm.http1_only" [binary]="true" label="HTTP/1.1 only" />
       </gr-form-field>
+      <gr-form-field hint="Workers download these paths from the upstream cache each time. Not available with credentials.">
+        <gr-checkbox inputId="up-never-copy" [(ngModel)]="upstreamForm.never_copy_to_cache" [disabled]="isNeverCopyDisabled(upstreamForm)" [binary]="true" label="Never copy to cache" />
+      </gr-form-field>
       <gr-form-field
         label="Credentials"
         [hint]="urlStartsWithPlainHttp(upstreamForm.url) ? credentialNeedsHttps : credentialSentOnFetchStoredEncryptedAndNeverShownAgainHint"
         [invalid]="!!addErrors().credentialChoice"
         [error]="addErrors().credentialChoice ?? ''"
       >
-        <gr-tab-switch ariaLabel="Credentials" [options]="credentialTypeOptions" [ngModel]="upstreamForm.credentialChoice" (ngModelChange)="setCredentialKindAndClearSecretsOfOtherKinds(upstreamForm, $event)" />
+        <gr-tab-switch ariaLabel="Credentials" [options]="credentialTypeOptions" [ngModel]="upstreamForm.credentialChoice" (ngModelChange)="onCredentialKindChange(upstreamForm, $event)" />
       </gr-form-field>
       @if (upstreamForm.credentialChoice === 'basic') {
         <gr-form-field label="Username" for="up-basic-user" [invalid]="!!addErrors().basicAuthUserName" [error]="addErrors().basicAuthUserName ?? ''">

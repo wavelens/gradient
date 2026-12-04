@@ -685,6 +685,7 @@ fn export_upstream(
             .url,
             public_key: u.public_key.clone()?,
             http1_only: u.http1_only,
+            never_copy_to_cache: u.never_copy_to_cache,
             active: u.active,
             basic_auth_user: None,
             basic_auth_password_file: None,
@@ -924,6 +925,7 @@ mod tests {
             url: Some("https://cache.nixos.org".into()),
             public_key: Some("cache.nixos.org-1:abc".into()),
             http1_only: true,
+            never_copy_to_cache: true,
             active: false,
             ..Default::default()
         };
@@ -936,6 +938,7 @@ mod tests {
             StateUpstream::External {
                 active: false,
                 http1_only: true,
+                never_copy_to_cache: true,
                 ..
             }
         ));
@@ -952,6 +955,7 @@ mod tests {
             StateUpstream::External {
                 active: true,
                 http1_only: false,
+                never_copy_to_cache: false,
                 ..
             }
         ));

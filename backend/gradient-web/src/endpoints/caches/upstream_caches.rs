@@ -83,6 +83,7 @@ fn upstream_cache_item_from_upstream_cache_row_and_optional_upstream_gradient_ca
         kind: format!("{:?}", upstream.kind).to_lowercase(),
         remote_cache: upstream.remote_cache_name,
         http1_only: upstream.http1_only,
+        never_copy_to_cache: upstream.never_copy_to_cache,
         active: upstream.active,
         credential_scheme: upstream.credential_scheme.map(Into::into),
     }
@@ -96,6 +97,7 @@ fn patch_edits_managed_fields(body: &PatchUpstreamRequest) -> bool {
         || body.url.is_some()
         || body.public_key.is_some()
         || body.http1_only.is_some()
+        || body.never_copy_to_cache.is_some()
         || body.credential.is_some()
 }
 
@@ -146,6 +148,15 @@ fn validate_http(
         return Err(CacheRefusal::UpstreamCacheCredentialSentOverPlainHttp.into());
     }
     Ok((url, payload))
+}
+
+fn validate_never_copy_cache_row(row: &MCacheUpstream) -> Result<(), CacheRefusal> {
+    let refused = row.never_copy_to_cache
+        && (row.kind != CacheUpstreamKind::Http || row.encrypted_credential.is_some());
+    if refused {
+        return Err(CacheRefusal::NeverCopyUpstreamNeedsPlainHttpWithoutCredentials);
+    }
+    Ok(())
 }
 
 fn validate_https_and_encrypt_upstream_cache_credential(
@@ -286,7 +297,7 @@ pub async fn get_upstream_caches(
     operation_id = "addUpstreamCache",
     tag = "caches",
     summary = "Add upstream cache",
-    description = "Adds an upstream cache. Three types are supported, selected by the `type` discriminator:\n\n- **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.\n- **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.\n- **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route.\n\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
+    description = "Adds an upstream cache. Three types are supported, selected by the `type` discriminator:\n\n- **internal** - another Gradient-managed cache (referenced by name). Supports ReadOnly / ReadWrite / WriteOnly modes.\n- **gradient_proto** - a remote Gradient cache accessed via the binary WebSocket protocol (`/cache/{cache}/proto`). Supports optional `api_key` (stored encrypted at rest; write-only - never returned by the API) and pull mode.\n- **http** - an arbitrary Nix binary cache URL. Always ReadOnly. Supports an optional `credential` (`basic` with `user` and `password`, or `bearer` with `token`) over https:// only. The credential is stored encrypted at rest and is write-only: the API returns only `credential_scheme`. The URL can't contain a username, password or query. Workers never fetch from an upstream cache with a credential. Such an upstream cache serves only this cache's pull-through, build logs and the Test route. Paths of the http upstream cache never enter this cache when `never_copy_to_cache` is true. Workers download them from the upstream cache every time. Such an upstream cache can't have credentials.\n\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
     params(CachePath),
     request_body = AddUpstreamRequest,
     responses((status = OK, description = "Upstream added - returns the new upstream UUID", body = CacheUpstreamId), WebError)
@@ -344,6 +355,7 @@ pub async fn put_cache_upstream(
             url,
             public_key,
             http1_only,
+            never_copy_to_cache,
             credential,
         } => {
             let (url, payload) = validate_http(&url, &public_key, credential.as_ref())?;
@@ -366,6 +378,7 @@ pub async fn put_cache_upstream(
                 url: Some(url.to_string()),
                 public_key: Some(public_key),
                 http1_only,
+                never_copy_to_cache,
                 encrypted_credential,
                 credential_scheme,
                 ..Default::default()
@@ -407,6 +420,7 @@ pub async fn put_cache_upstream(
             }
         }
     };
+    validate_never_copy_cache_row(&record)?;
 
     let inserted =
         gradient_db::caches::upstream::insert_upstream_cache_if_below_max_upstream_count(
@@ -424,7 +438,7 @@ pub async fn put_cache_upstream(
     operation_id = "patchUpstreamCache",
     tag = "caches",
     summary = "Update upstream cache",
-    description = "Updates an upstream entry. For external upstream caches the mode is always forced to ReadOnly;\n`url`, `public_key`, `http1_only` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.\n`active` toggles any upstream cache. An inactive upstream cache is kept but never queried. Setting `active` to true checks the stored URL again and refuses a URL with a username, password or query.\nA state-managed cache accepts only `active`, and the next server start restores the declared value.\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
+    description = "Updates an upstream entry. For external upstream caches the mode is always forced to ReadOnly;\n`url`, `public_key`, `http1_only`, `never_copy_to_cache` and `credential` may be updated. `credential` takes `basic` (`user`, `password`) or `bearer` (`token`) to set or replace the stored credential, or `none` to remove it. A credential needs an https:// URL. Moving the URL to another scheme, host or port while a credential is stored needs the credential again in the same request, or its removal. For internal upstream caches only `mode` and `display_name` apply.\nSet `never_copy_to_cache` only on HTTP upstream caches that have no credentials. Requests that set this flag on other upstream cache types, or that add credentials while the flag is on, get an error. The paths this upstream cache held for the graph become free when the flag is off. Gradient can build or copy them again.\n`active` toggles any upstream cache. An inactive upstream cache is kept but never queried. Setting `active` to true checks the stored URL again and refuses a URL with a username, password or query.\nA state-managed cache accepts only `active`, and the next server start restores the declared value.\nCallers need `manageUpstreamCaches` for this cache. Callers also need `writeStore` for the upstream cache in ReadWrite mode or WriteOnly mode to link an internal upstream cache. Callers need `readStore` for the upstream cache in ReadOnly mode or ReadWrite mode unless the upstream cache is public.",
     params(CachePath, ("id" = CacheUpstreamId, Path)),
     request_body = PatchUpstreamRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -542,8 +556,12 @@ pub async fn patch_cache_upstream(
     } else if let Some(mode) = body.mode {
         row.mode = Set(mode);
     }
+    if let Some(never_copy_to_cache) = body.never_copy_to_cache {
+        row.never_copy_to_cache = Set(never_copy_to_cache);
+    }
 
     let updated = row.clone().try_into_model()?;
+    validate_never_copy_cache_row(&updated)?;
     let tx = db.web_db.inner().begin().await?;
     let transitions = gradient_db::caches::upstream::invalidate_upstream_narinfo(
         &tx,
@@ -653,6 +671,7 @@ mod tests {
             serde_json::json!({ "url": "https://x" }),
             serde_json::json!({ "public_key": "k:1" }),
             serde_json::json!({ "http1_only": true }),
+            serde_json::json!({ "never_copy_to_cache": false }),
             serde_json::json!({ "credential": { "scheme": "none" } }),
         ] {
             assert!(patch_edits_managed_fields(&patch(edit)));
