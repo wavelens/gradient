@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
+use gradient_db::maintenance::recovery::FreeLockSince;
+use gradient_db::server_instance::MAX_LIVENESS_LOCK_FAILURE_DETECTION_TIME;
 use gradient_util::supervision::{ChildCtx, ChildSpec, Pass};
 use tracing::info;
 
@@ -167,6 +169,7 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
             FleetPass::DeadInstanceTermination,
             DeadInstanceTermination {
                 scheduler: Arc::clone(scheduler),
+                free_since: FreeLockSince::new(MAX_LIVENESS_LOCK_FAILURE_DETECTION_TIME),
             },
         ),
         once_per_period(

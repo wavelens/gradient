@@ -16,17 +16,18 @@ use gradient_types::ServerInstanceId;
 use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar, raw_sql};
-use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
 
-const LOCK_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const LOCK_CONNECTION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 const LOCK_CHECK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub const MAX_LIVENESS_LOCK_FAILURE_DETECTION_TIME: Duration =
+    LOCK_CONNECTION_CHECK_INTERVAL.saturating_add(LOCK_CHECK_QUERY_TIMEOUT);
 
 pub(crate) const LOCK_CONNECTION_TCP_TIMEOUT_SQL: &str = "SET tcp_keepalives_idle = 5; \
      SET tcp_keepalives_interval = 5; \
@@ -225,14 +226,7 @@ impl LockedServerInstance {
         }
     }
 
-    pub async fn release_lock_and_end_instance<C>(
-        &self,
-        db: &C,
-        reclaim_grace: Duration,
-    ) -> Result<Option<crate::maintenance::recovery::EndedServerProcess>>
-    where
-        C: sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction> + ConnectionTrait,
-    {
+    pub async fn release_lock_and_close_connection(&self) -> Result<()> {
         if self.lock_connection_failed() {
             bail!(
                 "This server instance lost the liveness lock. Another instance can already handle the work."
@@ -245,12 +239,6 @@ impl LockedServerInstance {
                 .await?;
             let _ = sea_orm::sqlx::Connection::close(connection).await;
         }
-        Ok(crate::maintenance::recovery::end_dead_instance(
-            db,
-            self.id,
-            self.lock_number,
-            reclaim_grace,
-        )
-        .await?)
+        Ok(())
     }
 }

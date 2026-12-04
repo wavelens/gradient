@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
 use crate::deliveries::pending::release_dead_instance_claims;
@@ -44,9 +46,43 @@ fn jobs_held_until(reclaim_grace: Duration) -> Result<Expr, DbErr> {
     Ok(Expr::value(gradient_types::now() + grace))
 }
 
+#[derive(Debug)]
+pub struct FreeLockSince {
+    min_age: Duration,
+    first_seen: Mutex<HashMap<ServerInstanceId, Instant>>,
+}
+
+impl FreeLockSince {
+    pub fn new(min_age: Duration) -> Self {
+        Self {
+            min_age,
+            first_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take_instances_with_expired_free_locks(
+        &self,
+        free: &[(ServerInstanceId, i32)],
+    ) -> Vec<(ServerInstanceId, i32)> {
+        let now = Instant::now();
+        let mut first_seen = self
+            .first_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        first_seen.retain(|id, _| free.iter().any(|(free, _)| free == id));
+        free.iter()
+            .copied()
+            .filter(|(id, _)| {
+                now.duration_since(*first_seen.entry(*id).or_insert(now)) >= self.min_age
+            })
+            .collect()
+    }
+}
+
 pub async fn end_dead_instances<C>(
     db: &C,
     reclaim_grace: Duration,
+    lock_free: &FreeLockSince,
 ) -> Result<Vec<EndedServerProcess>, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction> + ConnectionTrait,
@@ -68,7 +104,7 @@ where
         .into_tuple()
         .all(db)
         .await?;
-    for (id, lock_number) in candidates {
+    for (id, lock_number) in lock_free.take_instances_with_expired_free_locks(&candidates) {
         if let Some(process) = end_dead_instance(db, id, lock_number, reclaim_grace).await? {
             ended.push(process);
         }
@@ -77,7 +113,7 @@ where
     Ok(ended)
 }
 
-pub async fn end_dead_instance<C>(
+async fn end_dead_instance<C>(
     db: &C,
     server_instance: ServerInstanceId,
     lock_number: i32,
@@ -270,7 +306,7 @@ mod tests {
             .await
             .expect("the row is claimed");
 
-        let ended = end_dead_instances(&conn, GRACE)
+        let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
         let due_again = claim_due(&conn, 8, ServerInstanceId::now_v7())
@@ -332,10 +368,10 @@ mod tests {
         let on_dead = open_connection(&conn, "w2", Some(dead)).await;
         let unowned = open_connection(&conn, "w3", None).await;
 
-        let ended = end_dead_instances(&conn, GRACE)
+        let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
-        let again = end_dead_instances(&conn, GRACE)
+        let again = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
         let rows = |id| {
@@ -352,12 +388,13 @@ mod tests {
             rows(unowned).await,
         );
         let instances = db.rows::<EServerInstance>().await;
-        let released = live.release_lock_and_end_instance(&conn, GRACE).await;
-        let live_ended = db
-            .find::<EServerInstance>(live.id())
+        live.release_lock_and_close_connection()
             .await
-            .expect("the instance")
-            .ended_at;
+            .expect("the lock is released");
+        let after_release = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
+            .await
+            .expect("the pass runs");
+        let live_row_after_release = rows(on_live).await;
         shutdown.cancel();
         db.finish().await;
 
@@ -382,8 +419,34 @@ mod tests {
             .map(|i| i.id)
             .collect();
         assert_eq!(ended_ids, [dead]);
-        assert!(released.expect("the release runs").is_some());
-        assert!(live_ended.is_some());
+        assert_eq!(
+            after_release
+                .iter()
+                .map(|e| (e.server_instance, e.connections_closed))
+                .collect::<Vec<_>>(),
+            [(Some(live.id()), 1)]
+        );
+        assert_eq!(
+            live_row_after_release.reason,
+            Some(ConnectionCloseReason::ServerEnded)
+        );
+        assert!(live_row_after_release.jobs_held_until > live_row_after_release.disconnected_at);
+    }
+
+    #[test]
+    fn an_instance_counts_as_dead_only_after_its_lock_stayed_free_for_the_minimum_age() {
+        let (a, b) = (ServerInstanceId::now_v7(), ServerInstanceId::now_v7());
+        let min_age = Duration::from_millis(50);
+        let free_since = FreeLockSince::new(min_age);
+
+        let first = free_since.take_instances_with_expired_free_locks(&[(a, 1), (b, 2)]);
+        std::thread::sleep(min_age);
+        let after_min_age_without_b = free_since.take_instances_with_expired_free_locks(&[(a, 1)]);
+        let b_seen_again = free_since.take_instances_with_expired_free_locks(&[(a, 1), (b, 2)]);
+
+        assert!(first.is_empty());
+        assert_eq!(after_min_age_without_b, [(a, 1)]);
+        assert_eq!(b_seen_again, [(a, 1)]);
     }
 
     #[tokio::test]
@@ -416,7 +479,7 @@ mod tests {
         }
         insert_empty_event_batch(&conn, other, 1).await;
 
-        let ended = end_dead_instances(&conn, GRACE)
+        let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
         let remaining = read_distinct_instance_ids(&conn).await;
@@ -466,7 +529,7 @@ mod tests {
                 .expect("the hold is written");
         }
 
-        let ended = end_dead_instances(&conn, GRACE)
+        let ended = end_dead_instances(&conn, GRACE, &FreeLockSince::new(Duration::ZERO))
             .await
             .expect("the pass runs");
         let dead_hold_left = evaluation_hold_exists(&conn, held_by_dead)
