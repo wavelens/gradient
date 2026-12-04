@@ -163,7 +163,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 ))
                 .routes(routes!(projects::secrets::get_project_sops_recipient))
                 .routes(routes!(
-                    projects::nix_channels::list_project_upstream_channels,
+                    projects::nix_channels::list_project_nix_channels,
                     projects::nix_channels::add_project_nix_channel
                 ))
                 .routes(routes!(
