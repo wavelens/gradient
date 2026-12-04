@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::pool::{WebDb, WorkerDb};
 use crate::scheduling::startable_set::StartableSet;
-use gradient_entity::ids::{CacheId, ProjectId};
+use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
 use gradient_entity::{MappingError, StorePathMapper, StorePathMapping};
 use gradient_storage::StorageCtx;
 use gradient_types::{DerivationId, EvaluationId, RuntimeConfig};
@@ -302,6 +302,7 @@ pub struct DbContext {
     pub config: Arc<RuntimeConfig>,
     pub storage: StorageCtx,
     pub shutdown: Shutdown,
+    pub server_instance_id: ServerInstanceId,
     pub events: gradient_types::EventBus,
     pub wake: Wakeups,
     pub memory: DbMemory,

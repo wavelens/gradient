@@ -191,6 +191,7 @@ pub fn make_ci_context_from_worker_and_web_databases(
             log_storage: std::sync::Arc::new(NoopLog),
         },
         shutdown: gradient_util::shutdown::Shutdown::new(),
+        server_instance_id: gradient_types::ServerInstanceId::now_v7(),
         events: gradient_types::EventBus::default(),
         wake: Default::default(),
         memory: Default::default(),

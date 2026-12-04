@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::advisory_locks::SUBSCRIPTION_SIGNATURE_BACKFILL_ADVISORY_LOCK_CLASS;
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::store_path_content_producer::StoredContentVariantProducerKind;
 use gradient_types::*;
@@ -176,8 +177,6 @@ pub async fn lock_cache_deletion_counts_for_share_in_cache_id_order<C: Connectio
         })
         .collect()
 }
-
-pub const SUBSCRIPTION_SIGNATURE_BACKFILL_ADVISORY_LOCK_CLASS: i32 = 647;
 
 crate::sql! {
     SELECT_PROJECT_CACHE_ROWS_THAT_OWE_SIGNATURE_BACKFILL_AFTER_CURSOR_OLDEST_FIRST_WITH_LIMIT =

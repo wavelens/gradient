@@ -77,7 +77,10 @@ pub async fn run(
         None
     };
 
-    let state = match init_state(cli, effective_options, extensions).await {
+    let gradient_core::ServerStateWithLock {
+        state,
+        server_instance,
+    } = match init_state(cli, effective_options, extensions).await {
         Ok(s) => s,
         Err(e) => {
             tracing::error!(error = %e, "server bootstrap failed");
@@ -124,7 +127,7 @@ pub async fn run(
     }
 
     info!("Starting web service");
-    gradient_web::serve_web(Arc::clone(&state), scheduler, listener).await?;
+    gradient_web::serve_web(Arc::clone(&state), scheduler, listener, server_instance).await?;
 
     Ok(())
 }

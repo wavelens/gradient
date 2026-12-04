@@ -1,0 +1,79 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use chrono::NaiveDateTime;
+use gradient_entity::ids::WorkerConnectionId;
+use gradient_entity::worker_connection::{
+    Column as CWorkerConnection, ConnectionCloseReason, Entity as EWorkerConnection,
+    Model as MWorkerConnection,
+};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter,
+    TransactionTrait,
+};
+
+pub async fn replace_worker_connection<C>(
+    db: &C,
+    row: MWorkerConnection,
+    jobs_held_until: NaiveDateTime,
+) -> Result<WorkerConnectionId, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    close_open_connections(
+        &txn,
+        CWorkerConnection::WorkerId.eq(row.worker_id.as_str()),
+        ConnectionCloseReason::Moved,
+        Expr::value(jobs_held_until),
+    )
+    .await?;
+    let id = crate::rows::insert::<EWorkerConnection, _>(&txn, row)
+        .await?
+        .id;
+    txn.commit().await?;
+
+    Ok(id)
+}
+
+pub async fn close_connection_and_hold_jobs<C: ConnectionTrait>(
+    db: &C,
+    connection: WorkerConnectionId,
+    jobs_held_until: NaiveDateTime,
+    reason: ConnectionCloseReason,
+) -> Result<bool, DbErr> {
+    let closed = close_open_connections(
+        db,
+        CWorkerConnection::Id.eq(connection),
+        reason,
+        Expr::value(jobs_held_until),
+    )
+    .await?;
+
+    Ok(closed == 1)
+}
+
+pub(crate) async fn close_open_connections<C: ConnectionTrait>(
+    db: &C,
+    scope: Expr,
+    reason: ConnectionCloseReason,
+    jobs_held_until: Expr,
+) -> Result<u64, DbErr> {
+    let res = EWorkerConnection::update_many()
+        .col_expr(
+            CWorkerConnection::DisconnectedAt,
+            Expr::value(gradient_types::now()),
+        )
+        .col_expr(CWorkerConnection::Reason, Expr::value(reason))
+        .col_expr(CWorkerConnection::JobsHeldUntil, jobs_held_until)
+        .filter(scope)
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .exec(db)
+        .await?;
+
+    Ok(res.rows_affected)
+}

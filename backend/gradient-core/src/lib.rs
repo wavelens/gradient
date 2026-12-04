@@ -25,6 +25,9 @@ pub use state_root::{
     eval_progress, last_used_stamps,
 };
 
+use gradient_db::server_instance::{
+    LockedServerInstance, ServerInstanceRow, register_server_instance,
+};
 use gradient_db::{
     CacheDb, DbMemory, WebDb, WorkerDb,
     connection::{connect_cache_db, connect_db, connect_web_db},
@@ -75,11 +78,19 @@ pub enum InitError {
     S3Storage(String),
     #[error("local NAR storage error: {0}")]
     LocalStorage(String),
+    #[error("Failed to register the server instance: {0}")]
+    InstanceRegistrationFailed(#[source] anyhow::Error),
+}
+
+pub struct ServerStateWithLock {
+    pub state: Arc<ServerState>,
+    pub server_instance: Arc<LockedServerInstance>,
 }
 
 struct ValidatedStartupSettings {
     admin_configured_endpoint_http_client: reqwest::Client,
     jwt_secret: SecretString,
+    secrets_fingerprint: String,
     email: Arc<dyn gradient_notify::EmailSender>,
     nar_storage: NarStore,
     log_storage: Arc<dyn gradient_storage::LogStorage>,
@@ -119,10 +130,11 @@ pub fn build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_p
 async fn load_and_check_secret_files_and_external_endpoints_before_database(
     cli: &Cli,
 ) -> Result<ValidatedStartupSettings, InitError> {
-    gradient_types::input::load_secret_bytes(&cli.secrets.crypt_file)
+    let crypt_key = gradient_types::input::load_secret_bytes(&cli.secrets.crypt_file)
         .map_err(InitError::EncryptionKeyFile)?;
     let jwt_secret =
         gradient_types::input::load_secret(&cli.secrets.jwt_file).map_err(InitError::JwtSecret)?;
+    let secrets_fingerprint = secrets_fingerprint(&crypt_key, &jwt_secret);
 
     let local_log_storage = FileLogStorage::new(&cli.server.base_dir)
         .await
@@ -203,17 +215,45 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
     Ok(ValidatedStartupSettings {
         admin_configured_endpoint_http_client,
         jwt_secret,
+        secrets_fingerprint,
         email: Arc::new(email_service),
         nar_storage,
         log_storage,
     })
 }
 
+fn secrets_fingerprint(crypt_key: &SecretBytes, jwt_secret: &SecretString) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(crypt_key.expose());
+    hasher.update([0]);
+    hasher.update(jwt_secret.expose().as_bytes());
+    hex::encode(&hasher.finalize()[..16])
+}
+
+fn read_host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+fn storage_identity(cli: &Cli, host_name: &str) -> String {
+    match cli.s3_config() {
+        Some(s3) => format!(
+            "s3:{}/{}/{}",
+            s3.endpoint.as_deref().unwrap_or("aws"),
+            s3.bucket,
+            s3.prefix
+        ),
+        None => format!("local:{host_name}:{}", cli.server.base_dir.display()),
+    }
+}
+
 pub async fn init_state(
     cli: Cli,
     effective_options: Vec<gradient_types::cli::EffectiveConfigOption>,
     extensions: ServerExtensions,
-) -> Result<Arc<ServerState>, InitError> {
+) -> Result<ServerStateWithLock, InitError> {
     if cli.secrets.crypt_file.is_empty() || cli.secrets.jwt_file.is_empty() {
         return Err(InitError::MissingSecrets);
     }
@@ -236,6 +276,7 @@ pub async fn init_state(
     let ValidatedStartupSettings {
         admin_configured_endpoint_http_client,
         jwt_secret,
+        secrets_fingerprint,
         email,
         nar_storage,
         log_storage,
@@ -246,6 +287,21 @@ pub async fn init_state(
     let cache_db = connect_cache_db(&cli)
         .await
         .map_err(InitError::CacheDatabase)?;
+
+    let shutdown = Shutdown::new();
+    let host_name = read_host_name();
+    let server_instance = register_server_instance(
+        &db,
+        ServerInstanceRow {
+            storage_identity: storage_identity(&cli, &host_name),
+            host_name,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            secrets_fingerprint,
+        },
+        &shutdown,
+    )
+    .await
+    .map_err(InitError::InstanceRegistrationFailed)?;
 
     let state_transitions = load_and_apply_state(
         &db,
@@ -290,7 +346,8 @@ pub async fn init_state(
         admin_configured_endpoint_http_client,
         user_supplied_url_http_client,
         git_host: gradient_git_host::GitHostRegistry::with_builtin(),
-        shutdown: Shutdown::new(),
+        shutdown,
+        server_instance_id: server_instance.id(),
         jwt_secret,
         started_at: chrono::Utc::now(),
         events: gradient_types::EventBus::default(),
@@ -317,7 +374,10 @@ pub async fn init_state(
         .await
         .map_err(|e| InitError::Database(e.into()))?;
 
-    Ok(state)
+    Ok(ServerStateWithLock {
+        state,
+        server_instance,
+    })
 }
 
 #[cfg(test)]
@@ -329,9 +389,9 @@ mod tests {
         let mut cli = gradient_test_support::cli::test_cli();
         cli.secrets.crypt_file = "/nonexistent/gradient-crypt".into();
         cli.database.url = Some("postgres://127.0.0.1:1/unreachable".into());
-        let error = init_state(cli, Vec::new(), ServerExtensions::default())
-            .await
-            .expect_err("bootstrap fails");
+        let Err(error) = init_state(cli, Vec::new(), ServerExtensions::default()).await else {
+            panic!("bootstrap fails");
+        };
         assert!(matches!(error, InitError::EncryptionKeyFile(_)), "{error}");
     }
 }

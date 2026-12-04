@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::advisory_locks::SCHEMA_PREPARATION_LOCK;
 use anyhow::{Context, Result};
 use sea_orm::DatabaseConnection;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const SCHEMA_PREPARATION_LOCK: i64 = 646;
 const SCHEMA_PREPARATION_LOCK_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SCHEMA_PREPARATION_LOCK_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(30);
 

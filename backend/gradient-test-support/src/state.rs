@@ -158,6 +158,7 @@ impl TestState {
             user_supplied_url_http_client,
             git_host: gradient_git_host::GitHostRegistry::with_builtin(),
             shutdown: gradient_util::shutdown::Shutdown::new(),
+            server_instance_id: gradient_types::ServerInstanceId::now_v7(),
             jwt_secret: SecretString::new(TEST_JWT_SECRET.to_string()),
             started_at: self.started_at.unwrap_or_else(Utc::now),
             events: gradient_types::EventBus::default(),

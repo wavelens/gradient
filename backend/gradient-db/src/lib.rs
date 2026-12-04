@@ -6,6 +6,7 @@
 
 pub mod access;
 pub mod actions;
+pub mod advisory_locks;
 pub mod api_keys;
 pub mod audit_log;
 pub mod build_jobs;
@@ -63,6 +64,7 @@ pub mod pull_request_summaries;
 pub mod roles;
 pub mod rows;
 pub mod scheduling;
+pub mod server_instance;
 pub mod sessions;
 pub mod sql;
 pub mod ssh_keys;
@@ -77,6 +79,7 @@ pub mod upload_sessions;
 pub mod user_identities;
 pub mod users;
 pub mod webhooks;
+pub mod worker_connection;
 pub mod worker_names;
 pub mod worker_registrations;
 pub mod yearly_instance_summary;

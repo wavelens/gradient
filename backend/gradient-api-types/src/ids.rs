@@ -156,6 +156,7 @@ id_newtype!(DispatchedJobPhaseId);
 id_newtype!(MetricRollupId);
 id_newtype!(PhaseEventId);
 id_newtype!(WorkerConnectionId);
+id_newtype!(ServerInstanceId);
 id_newtype!(ExecJobId);
 id_newtype!(ExecJobAttemptId);
 id_newtype!(ExecJobPhaseId);

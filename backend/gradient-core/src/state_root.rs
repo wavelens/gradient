@@ -19,7 +19,7 @@ use gradient_ci::manifest_state::{ManifestStateStore, PendingCredentialsStore};
 use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_db::task_board::BuildStatusCountsCache;
 use gradient_db::{CacheDb, DbContext, DbMemory, Wakeups, WebDb, WorkerDb};
-use gradient_entity::ids::{CacheId, ProjectId};
+use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
 use gradient_entity::{MappingError, StorePathMapper};
 use gradient_git_host::GitHostRegistry;
 use gradient_graph::Graph;
@@ -69,6 +69,7 @@ pub struct AppState {
     pub user_supplied_url_http_client: gradient_util::http::HttpClientForUserSuppliedUrls,
     pub git_host: GitHostRegistry,
     pub shutdown: Shutdown,
+    pub server_instance_id: ServerInstanceId,
     pub jwt_secret: SecretString,
     pub started_at: DateTime<Utc>,
     pub events: gradient_types::EventBus,
@@ -123,6 +124,7 @@ impl AppState {
             config: self.config.clone(),
             storage: self.storage(),
             shutdown: self.shutdown.clone(),
+            server_instance_id: self.server_instance_id,
             events: self.events.clone(),
             wake: self.wake.clone(),
             memory: self.memory.db.clone(),

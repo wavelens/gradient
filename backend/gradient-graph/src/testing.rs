@@ -48,6 +48,7 @@ pub async fn ctx_with_crypt_file(db: DatabaseConnection, crypt_file: &str) -> Db
             ),
         },
         shutdown: Shutdown::new(),
+        server_instance_id: gradient_types::ServerInstanceId::now_v7(),
         events: gradient_types::EventBus::new(16),
         wake: Default::default(),
         memory: Default::default(),
