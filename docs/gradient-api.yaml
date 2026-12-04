@@ -8688,6 +8688,148 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/nix-channels:
+    get:
+      tags:
+      - projects
+      summary: List project Nix channels
+      description: List the Nix channels for this project. Response entries include a channel URL and the tarball URL that Nix downloads for that channel.
+      operationId: listProjectNixChannels
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Nix channels by name
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectNixChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Add a project Nix channel
+      description: Add a Nix channel to a project. Start the name with a letter or an underscore. Use only letters, digits, underscores and dashes in the name. Treat the name `self` as reserved. Use http or https in the URL. Keep credentials out of the URL. Point the URL at a host with server approval. Requests for this endpoint need the project setting `enable_nix_channels` and the `manageProjectSettings` permission. Projects in declarative state reject this request.
+      operationId: addProjectNixChannel
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddNixChannelRequest'
+        required: true
+      responses:
+        '200':
+          description: Nix channel added
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectNixChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/nix-channels/{name}:
+    delete:
+      tags:
+      - projects
+      summary: Delete a project Nix channel
+      description: Delete a Nix channel from a project. Declarative state can set a channel and this operation can't remove that channel here.
+      operationId: deleteProjectNixChannel
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Nix channel deleted
+          content:
+            text/plain:
+              schema:
+                type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Change a project Nix channel URL
+      description: Change the URL of a Nix channel. The same URL rules apply as when adding a channel. Channels set in declarative state can't change here.
+      operationId: updateProjectNixChannelUrl
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchProjectNixChannelRequest'
+        required: true
+      responses:
+        '200':
+          description: Nix channel changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ProjectNixChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects/{project}/public:
     post:
       tags:
@@ -16560,6 +16702,16 @@ components:
           type: string
         add_as_member_immediately:
           type: boolean
+    AddNixChannelRequest:
+      type: object
+      required:
+      - name
+      - url
+      properties:
+        name:
+          type: string
+        url:
+          type: string
     AddTeamMemberRequest:
       type: object
       required:
@@ -23077,6 +23229,13 @@ components:
           type:
           - boolean
           - 'null'
+    PatchProjectNixChannelRequest:
+      type: object
+      required:
+      - url
+      properties:
+        url:
+          type: string
     PatchProjectRequest:
       type: object
       properties:
@@ -23097,6 +23256,10 @@ components:
           - boolean
           - 'null'
         allow_exec_in_build_requests:
+          type:
+          - boolean
+          - 'null'
+        enable_nix_channels:
           type:
           - boolean
           - 'null'
@@ -23559,6 +23722,30 @@ components:
     ProjectId:
       type: string
       format: uuid
+    ProjectNixChannelSummary:
+      type: object
+      required:
+      - name
+      - url
+      - tarball_url
+      - managed
+      - created_at
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+        tarball_url:
+          type: string
+        managed:
+          type: boolean
+        created_by:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
     ProjectReadinessResponse:
       type: object
       required:
@@ -23611,6 +23798,7 @@ components:
       - public
       - hide_build_requests
       - allow_exec_in_build_requests
+      - enable_nix_channels
       - managed
       - created_by
       - created_at
@@ -23633,6 +23821,8 @@ components:
         hide_build_requests:
           type: boolean
         allow_exec_in_build_requests:
+          type: boolean
+        enable_nix_channels:
           type: boolean
         managed:
           type: boolean
@@ -23718,6 +23908,7 @@ components:
       - public
       - hide_build_requests
       - allow_exec_in_build_requests
+      - enable_nix_channels
       - managed
       - created_by
       - created_at
@@ -23742,6 +23933,8 @@ components:
         hide_build_requests:
           type: boolean
         allow_exec_in_build_requests:
+          type: boolean
+        enable_nix_channels:
           type: boolean
         managed:
           type: boolean

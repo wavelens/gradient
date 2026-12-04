@@ -51,6 +51,7 @@ services.gradient.state = {
 | `created_by` | string | - | Name of the user who created the project. |
 | `description` | null or string | `null` | Free-text description of the project. |
 | `display_name` | string | `name` | Name shown for the project in the UI. |
+| `enable_nix_channels` | bool | `false` | Set to `true` to enable Nix channels for the project. Use `false` to keep current behavior and ignore the channel list. |
 | `git_https_credentials` | list of submodule | `[ ]` | Credentials for cloning Git repositories over HTTPS. One entry per host. State apply operations delete a credential that is no longer in this list at the next apply. The REST API does not allow creating, changing or deleting credentials for projects managed by declarative state. |
 | `git_https_credentials.*.host` | string | - | A bare hostname with an optional port (for example `github.com` or `git.example.com:8443`). URLs, usernames, paths and IPv6 addresses are invalid. |
 | `git_https_credentials.*.password_file` | string | - | File with a password or access token. Passwords stay encrypted on the server. |
@@ -62,6 +63,7 @@ services.gradient.state = {
 | `members.*.role` | string | - | Role assigned to the user: one of the built-in `Admin`, `Write` or `View`, or a custom role declared for this project in `state.roles`. |
 | `members.*.user` | string | - | Name of the user to add as a member, declared in `state.users`. |
 | `name` | string | attribute name | Unique name of the project. |
+| `nix_channels` | attrs of string | `{ }` | Nix channels of the project. One entry for each channel name, with the channel URL as value. Names begin with a letter or underscore and contain only letters, numbers, underscores and dashes. Reserve `self`. URLs start with http or https. They carry no credentials and point to a host on the server allowlist. Channels that leave this list vanish on the next state apply. Channels that come through the API stay untouched. |
 | `owner_team` | null or string | `null` | Team with ownership of the project. Grants for that project come from the team's `new_projects` settings. |
 | `private_key_file` | string | - | Path to the SSH private key used for Git access. |
 | `public` | bool | `false` | Set to `true` to make the project visible to all users. |

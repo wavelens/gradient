@@ -22,6 +22,8 @@ interface NavigationOptions {
   execEnabled?: boolean;
   superuser?: boolean;
   url?: string;
+  enableNixChannels?: boolean;
+  nixChannelsEnabledOverride?: boolean;
 }
 
 async function configureTestBedNavigateAndRenderProjectSettingsSideNavigation(options: NavigationOptions) {
@@ -33,13 +35,14 @@ async function configureTestBedNavigateAndRenderProjectSettingsSideNavigation(op
       { provide: ConfigService, useValue: { execEnabled: options.execEnabled ?? true } },
       {
         provide: ActivatedRoute,
-        useValue: projectRouteStub('acme', { managed: false, canEdit: false, canTrigger: false }, { permissions: options.permissions, role: options.role }),
+        useValue: projectRouteStub('acme', { managed: false, canEdit: false, canTrigger: false }, { permissions: options.permissions, role: options.role, enable_nix_channels: options.enableNixChannels ?? false }),
       },
     ],
   });
   if (options.url) await TestBed.inject(Router).navigateByUrl(options.url);
   const fixture = TestBed.createComponent(ProjectSettingsNavigationComponent);
   fixture.componentRef.setInput('projectUrlName', 'acme');
+  if (options.nixChannelsEnabledOverride !== undefined) fixture.componentRef.setInput('nixChannelsEnabledOverride', options.nixChannelsEnabledOverride);
   fixture.detectChanges();
   await fixture.whenStable();
   fixture.detectChanges();
@@ -72,6 +75,24 @@ describe('ProjectSettingsNavigationComponent', () => {
   it('leaves out secrets when the server has exec jobs turned off', async () => {
     const labels = (await linkLabels({ permissions: ['viewProject', 'manageProjectSettings'], role: 'Admin', execEnabled: false })).map(([label]) => label);
     expect(labels).not.toContain('Secrets');
+  });
+
+  it('links Nix channels to a member only while the project has them turned on', async () => {
+    const labels = async (enableNixChannels: boolean) =>
+      (await linkLabels({ permissions: ['viewProject'], role: 'View', enableNixChannels })).map(([label]) => label);
+    expect(await labels(true)).toContain('Nix channels');
+    TestBed.resetTestingModule();
+    expect(await labels(false)).not.toContain('Nix channels');
+  });
+
+  it('follows the saved setting passed in by the General page over the resolved project', async () => {
+    const root = await configureTestBedNavigateAndRenderProjectSettingsSideNavigation({ permissions: ['viewProject'], role: 'View', enableNixChannels: false, nixChannelsEnabledOverride: true });
+    const hrefs = Array.from(root.querySelectorAll('a'), (link) => link.getAttribute('href'));
+    expect(hrefs).toContain('/project/acme/nix-channels');
+  });
+
+  it('shows no Nix channels link to a visitor who is not a project member', async () => {
+    expect(await linkLabels({ permissions: [], role: null, enableNixChannels: true })).toEqual([]);
   });
 
   it('shows no navigation to a visitor who is not a project member', async () => {

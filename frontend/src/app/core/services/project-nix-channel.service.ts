@@ -1,0 +1,33 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { Injectable, inject } from '@angular/core';
+import { Observable } from 'rxjs';
+import { ApiService } from './api.service';
+import { AddNixChannelRequest, PatchProjectNixChannelRequest, ProjectNixChannelSummary } from '@core/models';
+
+@Injectable({ providedIn: 'root' })
+export class ProjectNixChannelService {
+  private api = inject(ApiService);
+
+  list(project: string): Observable<ProjectNixChannelSummary[]> {
+    return this.api.get<ProjectNixChannelSummary[]>(`projects/${project}/nix-channels`);
+  }
+
+  create(project: string, name: string, url: string): Observable<ProjectNixChannelSummary> {
+    const body: AddNixChannelRequest = { name, url };
+    return this.api.post<ProjectNixChannelSummary>(`projects/${project}/nix-channels`, body);
+  }
+
+  updateChannelUrlByName(project: string, name: string, url: string): Observable<ProjectNixChannelSummary> {
+    const body: PatchProjectNixChannelRequest = { url };
+    return this.api.patch<ProjectNixChannelSummary>(`projects/${project}/nix-channels/${name}`, body);
+  }
+
+  remove(project: string, name: string): Observable<void> {
+    return this.api.delete<void>(`projects/${project}/nix-channels/${name}`);
+  }
+}

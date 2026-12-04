@@ -110,6 +110,9 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     let git_https_credentials = gradient_entity::project_git_https_credential::Entity::find()
         .all(db)
         .await?;
+    let nix_channels = gradient_entity::project_nix_channel::Entity::find()
+        .all(db)
+        .await?;
 
     let username = id_name_map(users.iter().map(|u| (u.id, u.username.clone())));
     let project_name = id_name_map(projects.iter().map(|o| (o.id, o.name.clone())));
@@ -184,6 +187,11 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 username: credential.username.clone(),
                 password_file: String::new(),
             })
+            .collect();
+        project.nix_channels = nix_channels
+            .iter()
+            .filter(|channel| channel.project == o.id)
+            .map(|channel| (channel.name.clone(), channel.url.clone()))
             .collect();
         config.projects.insert(o.name.clone(), project);
     }
@@ -449,6 +457,8 @@ fn export_project(
         public: project.public,
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
+        enable_nix_channels: project.enable_nix_channels,
+        nix_channels: Default::default(),
         created_by: name_or_blank(username, project.created_by),
         members,
         teams,

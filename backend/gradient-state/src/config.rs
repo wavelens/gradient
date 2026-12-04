@@ -50,6 +50,10 @@ pub struct StateProject {
     pub hide_build_requests: bool,
     #[serde(default)]
     pub allow_exec_in_build_requests: bool,
+    #[serde(default)]
+    pub enable_nix_channels: bool,
+    #[serde(default)]
+    pub nix_channels: BTreeMap<String, String>,
     pub created_by: String,
     /// Empty lists keep the legacy behavior and add `created_by` as Admin. Non-empty lists are
     /// authoritative. They revoke memberships not listed there. Only users declared in the state

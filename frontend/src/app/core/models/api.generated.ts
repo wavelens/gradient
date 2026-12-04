@@ -64,6 +64,11 @@ export interface AddMemberRequest {
   add_as_member_immediately?: boolean;
 }
 
+export interface AddNixChannelRequest {
+  name: string;
+  url: string;
+}
+
 export interface AddTeamMemberRequest {
   user: string;
   role: TeamRole;
@@ -2251,12 +2256,17 @@ export interface PatchProjectGrantRequest {
   workers?: boolean | null;
 }
 
+export interface PatchProjectNixChannelRequest {
+  url: string;
+}
+
 export interface PatchProjectRequest {
   name?: IndexName | null;
   display_name?: string | null;
   description?: string | null;
   hide_build_requests?: boolean | null;
   allow_exec_in_build_requests?: boolean | null;
+  enable_nix_channels?: boolean | null;
   owner_team?: string | null;
 }
 
@@ -2406,6 +2416,15 @@ export type ProjectGitHttpsCredentialId = string;
 
 export type ProjectId = string;
 
+export interface ProjectNixChannelSummary {
+  name: string;
+  url: string;
+  tarball_url: string;
+  managed: boolean;
+  created_by?: string | null;
+  created_at: string;
+}
+
 export interface ProjectReadinessResponse {
   ready: boolean;
   workers: ProjectReadinessWorkers;
@@ -2430,6 +2449,7 @@ export interface ProjectResponse {
   public: boolean;
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
+  enable_nix_channels: boolean;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
   created_by: UserId;
@@ -2471,6 +2491,7 @@ export interface ProjectSummary {
   public: boolean;
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
+  enable_nix_channels: boolean;
   managed: boolean;
   owner_team?: TeamNameAndDisplayName | null;
   created_by: UserId;

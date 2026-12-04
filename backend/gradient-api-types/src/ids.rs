@@ -164,6 +164,7 @@ id_newtype!(ExecJobTokenId);
 id_newtype!(ProjectSecretId);
 id_newtype!(ProjectSshHostKeyId);
 id_newtype!(ProjectGitHttpsCredentialId);
+id_newtype!(ProjectNixChannelId);
 id_newtype!(WorkerSampleId);
 id_newtype!(YearlyBuildResourceRecordId);
 id_newtype!(YearlyInstanceRecapSnapshotId);

@@ -22,6 +22,7 @@ import { links } from '@shared/routing';
 })
 export class ProjectSettingsNavigationComponent {
   projectUrlName = input.required<string>();
+  nixChannelsEnabledOverride = input<boolean | undefined>(undefined);
 
   private authService = inject(AuthService);
   private config = inject(ConfigService);
@@ -43,6 +44,9 @@ export class ProjectSettingsNavigationComponent {
       { label: 'Git host connections', icon: 'hub', link: links.projectPage(name, 'git-host-connections') },
       ...(this.config.execEnabled && accessTo(project, 'manageProjectSettings').canEdit
         ? [{ label: 'Secrets', icon: 'key', link: links.projectPage(name, 'secrets') }]
+        : []),
+      ...((this.nixChannelsEnabledOverride() ?? project?.enable_nix_channels)
+        ? [{ label: 'Nix channels', icon: 'link', link: links.projectPage(name, 'nix-channels') }]
         : []),
       ...(accessTo(project, 'manageWebhooks').canEdit
         ? [{ label: 'Event notifications', icon: 'webhook', link: links.projectPage(name, 'webhooks') }]

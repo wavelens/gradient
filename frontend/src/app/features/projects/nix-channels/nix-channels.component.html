@@ -1,0 +1,108 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Nix channels">
+  <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
+  @if (canManageChannels()) {
+    <button slot="actions" grButton label="Add channel" icon="add" (click)="startAdd()"></button>
+  }
+
+  @if (!nixChannelsEnabled()) {
+    <gr-message-banner type="info">
+      Nix channels are off for this project. Turn them on in the General settings to add or change channels.
+      <a grButton label="General settings" icon="tune" severity="secondary" size="small" [routerLink]="generalSettingsLink()"></a>
+    </gr-message-banner>
+  }
+
+  <gr-load-state
+    [loading]="loading()"
+    [error]="loadError()"
+    [empty]="channels().length === 0"
+    loadingMessage="Loading Nix channels..."
+    errorTitle="Failed to load Nix channels"
+    emptyIcon="link"
+    emptyTitle="No Nix channels"
+    (retry)="loadChannels()"
+  >
+    <gr-row-list>
+      @for (channel of channels(); track channel.name) {
+        <gr-row icon="link">
+          <span class="channel-name">&lt;{{ channel.name }}&gt;</span>
+          @if (channel.managed) {
+            <app-server-configuration-managed-lock-button />
+          }
+          <span slot="meta" class="channel-url">{{ channel.url }}</span>
+          @if (canManageChannels() && !channel.managed) {
+            <div slot="actions" class="phone-icon-buttons">
+              <button
+                grButton
+                label="Change URL"
+                icon="edit"
+                severity="secondary"
+                size="small"
+                (click)="openChannelUrlDialog(channel)"
+              ></button>
+              <button
+                grButton
+                label="Delete"
+                icon="delete"
+                severity="danger"
+                size="small"
+                (click)="startDelete(channel)"
+              ></button>
+            </div>
+          }
+        </gr-row>
+      }
+    </gr-row-list>
+  </gr-load-state>
+</gr-page-layout>
+
+<gr-dialog
+  [header]="channelToEdit() ? 'Change channel URL' : 'Add Nix channel'"
+  [visible]="dialogOpen()"
+  (visibleChange)="$event || closeDialog()"
+  [error]="formError()"
+  [busy]="saving()"
+  width="520px"
+>
+  <gr-form-field
+    label="Name"
+    for="channel-name"
+    hint="Enter a value for use as &lt;name&gt; in a Nix expression. Valid characters are letters, digits, underscores and dashes. Start with a letter or an underscore."
+    [invalid]="nameError() !== null"
+    [error]="nameError() ?? undefined"
+  >
+    <input
+      grInput
+      id="channel-name"
+      autocomplete="off"
+      placeholder="e.g. nixpkgs"
+      [disabled]="channelToEdit() !== null"
+      [ngModel]="name()"
+      (ngModelChange)="name.set($event)"
+    />
+  </gr-form-field>
+  <gr-form-field
+    label="URL"
+    for="channel-url"
+    hint="An http or https URL. Nix downloads nixexprs.tar.xz below it unless the URL already points to a tarball."
+  >
+    <input
+      grInput
+      id="channel-url"
+      type="url"
+      autocomplete="off"
+      placeholder="https://channels.nixos.org/nixos-unstable"
+      [ngModel]="url()"
+      (ngModelChange)="url.set($event)"
+    />
+  </gr-form-field>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" (click)="closeDialog()" [disabled]="saving()"></button>
+    <button grButton label="Save" icon="check" (click)="save()" [loading]="saving()" [disabled]="!canSave()"></button>
+  </div>
+</gr-dialog>

@@ -452,6 +452,14 @@ export const routes: Routes = [
           import('./features/projects/secrets/secrets.component').then((m) => m.SecretsComponent),
       },
 
+      {
+        path: 'project/:project/nix-channels',
+        title: 'Nix channels',
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () =>
+          import('./features/projects/nix-channels/nix-channels.component').then((m) => m.NixChannelsComponent),
+      },
+
       // Event notifications
       {
         path: 'project/:project/webhooks',

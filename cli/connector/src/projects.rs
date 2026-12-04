@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    AddMemberRequest, CacheSubscriptionItem, ChangeMemberRoleRequest, CreateRoleRequest,
-    CreatedEntityResponse, GrantProjectRequest, MakeProjectRequest, MemberItem, Paginated,
-    PatchProjectGrantRequest, PatchProjectRequest, PatchRoleRequest, PendingInvitationItem,
-    PersonWithAccessToProjectOrCache, ProjectReadinessResponse, ProjectResponse, ProjectRoleOwner,
+    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, ChangeMemberRoleRequest,
+    CreateRoleRequest, CreatedEntityResponse, GrantProjectRequest, MakeProjectRequest, MemberItem,
+    Paginated, PatchProjectGrantRequest, PatchProjectNixChannelRequest, PatchProjectRequest,
+    PatchRoleRequest, PendingInvitationItem, PersonWithAccessToProjectOrCache,
+    ProjectNixChannelSummary, ProjectReadinessResponse, ProjectResponse, ProjectRoleOwner,
     ProjectSecretSummary, ProjectSummary, PutProjectSecretRequest, RemoveMemberRequest,
     RevokeInvitationRequest, RoleResponse, SopsRecipientResponse, SubscribeCacheRequest,
     TeamGrantEntry,
@@ -430,6 +431,80 @@ impl ProjectsApi<'_> {
             Method::DELETE,
             &format!(
                 "projects/{}/secrets/{}",
+                encode_url_component(project),
+                encode_url_component(name)
+            ),
+            true,
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn list_nix_channels(
+        &self,
+        project: &str,
+    ) -> Result<Vec<ProjectNixChannelSummary>, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::GET,
+            &format!("projects/{}/nix-channels", encode_url_component(project)),
+            true,
+        )?;
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn add_nix_channel(
+        &self,
+        project: &str,
+        body: AddNixChannelRequest,
+    ) -> Result<ProjectNixChannelSummary, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::POST,
+            &format!("projects/{}/nix-channels", encode_url_component(project)),
+            true,
+        )?
+        .json(&body);
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn update_project_nix_channel(
+        &self,
+        project: &str,
+        name: &str,
+        body: PatchProjectNixChannelRequest,
+    ) -> Result<ProjectNixChannelSummary, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::PATCH,
+            &format!(
+                "projects/{}/nix-channels/{}",
+                encode_url_component(project),
+                encode_url_component(name)
+            ),
+            true,
+        )?
+        .json(&body);
+        http::decode(req.send().await?).await
+    }
+
+    pub async fn delete_nix_channel(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<bool, ConnectorError> {
+        let req = http::request(
+            self.0.http(),
+            self.0.base_url(),
+            self.0.token(),
+            Method::DELETE,
+            &format!(
+                "projects/{}/nix-channels/{}",
                 encode_url_component(project),
                 encode_url_component(name)
             ),

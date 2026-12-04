@@ -72,6 +72,8 @@ pub struct PatchProjectRequest {
     pub hide_build_requests: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_exec_in_build_requests: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_nix_channels: Option<bool>,
     /// Omitted fields leave the owner team unchanged. A team name can set the owner team. JSON null can clear the owner team.
     #[serde(
         default,
@@ -91,6 +93,7 @@ pub struct ProjectSummary {
     pub public: bool,
     pub hide_build_requests: bool,
     pub allow_exec_in_build_requests: bool,
+    pub enable_nix_channels: bool,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
     pub created_by: UserId,
@@ -111,6 +114,7 @@ pub struct ProjectResponse {
     pub public: bool,
     pub hide_build_requests: bool,
     pub allow_exec_in_build_requests: bool,
+    pub enable_nix_channels: bool,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
     pub created_by: UserId,
@@ -185,6 +189,27 @@ pub struct ProjectSecretSummary {
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 pub struct PutProjectSecretRequest {
     pub value: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ProjectNixChannelSummary {
+    pub name: String,
+    pub url: String,
+    pub tarball_url: String,
+    pub managed: bool,
+    pub created_by: Option<String>,
+    pub created_at: chrono::NaiveDateTime,
+}
+
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+pub struct AddNixChannelRequest {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
+pub struct PatchProjectNixChannelRequest {
+    pub url: String,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

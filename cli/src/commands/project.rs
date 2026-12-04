@@ -26,10 +26,11 @@ use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use clap_complete::engine::ArgValueCompleter;
 use connector::api::{
-    AddMemberRequest, CacheSubscriptionMode, GrantProjectRequest, MakeProjectRequest,
-    PatchProjectGrantRequest, PatchProjectRequest, ProjectDisplayName, ProjectName,
-    PutProjectSecretRequest, RemoveMemberRequest, RevokeInvitationRequest, SubscribeCacheRequest,
-    SubscriptionStatus, TaskRepositoryFetchStatus, TeamRole,
+    AddMemberRequest, AddNixChannelRequest, CacheSubscriptionMode, GrantProjectRequest,
+    MakeProjectRequest, PatchProjectGrantRequest, PatchProjectNixChannelRequest,
+    PatchProjectRequest, ProjectDisplayName, ProjectName, PutProjectSecretRequest,
+    RemoveMemberRequest, RevokeInvitationRequest, SubscribeCacheRequest, SubscriptionStatus,
+    TaskRepositoryFetchStatus, TeamRole,
 };
 use connector::git_host_connections::GitHostConnectionSetOwner;
 use connector::webhooks::WebhookResource;
@@ -82,6 +83,9 @@ pub enum Commands {
         /// New description
         #[arg(short = 'c', long)]
         description: Option<String>,
+        /// Turn Nix channels on or off for the project
+        #[arg(long)]
+        enable_nix_channels: Option<bool>,
     },
     /// Delete the selected project
     #[command(add = McpToolMayRunCommand)]
@@ -109,6 +113,11 @@ pub enum Commands {
     Secret {
         #[command(subcommand)]
         cmd: ProjectSecretCommands,
+    },
+    /// Manage the Nix channels of the selected project
+    Channel {
+        #[command(subcommand)]
+        cmd: ProjectChannelCommands,
     },
     /// Print the SOPS recipient to encrypt the sops files in the repository
     #[command(add = McpToolMayRunCommand)]
@@ -227,6 +236,37 @@ pub enum ProjectSecretCommands {
     #[command(add = UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES)]
     Delete {
         /// Secret name
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectChannelCommands {
+    /// List the Nix channels of the selected project
+    #[command(add = McpToolMayRunCommand)]
+    List,
+    /// Add a Nix channel to the selected project
+    #[command(add = McpToolMayRunCommand)]
+    Add {
+        /// Channel name, used in lookup paths like <nixpkgs>
+        name: String,
+        /// Channel URL, for example https://channels.nixos.org/nixos-unstable
+        url: String,
+    },
+    /// Change the URL of a Nix channel
+    #[command(add = McpToolMayRunCommand)]
+    Update {
+        /// Channel name, used in lookup paths like <nixpkgs>
+        #[arg(add = ArgValueCompleter::new(completion::project_channel_names))]
+        name: String,
+        /// Channel URL, for example https://channels.nixos.org/nixos-unstable
+        url: String,
+    },
+    /// Remove a Nix channel
+    #[command(add = McpToolMayRunCommand)]
+    Remove {
+        /// Channel name, used in lookup paths like <nixpkgs>
+        #[arg(add = ArgValueCompleter::new(completion::project_channel_names))]
         name: String,
     },
 }
@@ -418,6 +458,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             new_name,
             display_name,
             description,
+            enable_nix_channels,
         } => {
             let project = selected_project(out);
 
@@ -435,7 +476,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                     .default_value(current.description),
             ];
 
-            let input = handle_input(input_fields, false, out);
+            let input = handle_input(input_fields, enable_nix_channels.is_some(), out);
 
             match client
                 .projects()
@@ -449,6 +490,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         description: Some(input.get("Description")),
                         hide_build_requests: None,
                         allow_exec_in_build_requests: None,
+                        enable_nix_channels,
                         owner_team: None,
                     },
                 )
@@ -712,6 +754,61 @@ pub async fn handle(cmd: Commands, out: Output) {
                         Err(e) => out.fail(e),
                     }
                 }
+            }
+        }
+
+        Commands::Channel { cmd } => {
+            let project = selected_project(out);
+            let client = client_from_config(out);
+            let projects = client.projects();
+
+            let saved = match cmd {
+                ProjectChannelCommands::List => {
+                    match projects.list_nix_channels(&project).await {
+                        Ok(channels) => {
+                            out.ok(&channels);
+                            if channels.is_empty() {
+                                out.human("No Nix channels in the project.");
+                            }
+                            for channel in channels {
+                                out.human(format!("{}: {}", channel.name, channel.url));
+                            }
+                        }
+                        Err(e) => out.fail(e),
+                    }
+                    return;
+                }
+                ProjectChannelCommands::Add { name, url } => {
+                    projects
+                        .add_nix_channel(&project, AddNixChannelRequest { name, url })
+                        .await
+                }
+                ProjectChannelCommands::Update { name, url } => {
+                    projects
+                        .update_project_nix_channel(
+                            &project,
+                            &name,
+                            PatchProjectNixChannelRequest { url },
+                        )
+                        .await
+                }
+                ProjectChannelCommands::Remove { name } => {
+                    match projects.delete_nix_channel(&project, &name).await {
+                        Ok(_) => {
+                            out.ok(&serde_json::json!({"deleted": true, "name": name}));
+                            out.human("Removed the Nix channel.");
+                        }
+                        Err(e) => out.fail(e),
+                    }
+                    return;
+                }
+            };
+            match saved {
+                Ok(channel) => {
+                    out.ok(&channel);
+                    out.human("Nix channel saved.");
+                }
+                Err(e) => out.fail(e),
             }
         }
 

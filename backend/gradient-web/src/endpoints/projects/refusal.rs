@@ -42,6 +42,16 @@ pub(crate) enum ProjectRefusal {
     GitCredentialHostIsNotBareHost { host: String },
     #[error("Username and password can't be empty.")]
     EmptyGitCredentialUserNameOrPassword,
+    #[error(
+        "Nix channels remain off for this project. Turn on `enable_nix_channels` in the project settings first."
+    )]
+    NixChannelsDisabled,
+    #[error("{reason}")]
+    InvalidChannelName { reason: String },
+    #[error("{reason}")]
+    InvalidChannelUrl { reason: String },
+    #[error("Nix channel \"{name}\" is managed by the declarative state")]
+    ChannelSetByStateFile { name: String },
 }
 
 impl Refusal for ProjectRefusal {
@@ -56,13 +66,17 @@ impl Refusal for ProjectRefusal {
             | Self::InvalidSshHostPublicKey { .. }
             | Self::EmptyGitServerHostName
             | Self::GitCredentialHostIsNotBareHost { .. }
-            | Self::EmptyGitCredentialUserNameOrPassword => RefusalStatus::BadRequest,
+            | Self::EmptyGitCredentialUserNameOrPassword
+            | Self::InvalidChannelName { .. }
+            | Self::InvalidChannelUrl { .. } => RefusalStatus::BadRequest,
             Self::GitServerSshHostKeyReadFailed { .. } => RefusalStatus::BadGateway,
             Self::TeamWorkerManagedOnTeamPage
             | Self::ProjectWorkerPageCannotDrainWorkerOnSharedMachine
             | Self::DeclaredInServerStateConfiguration
             | Self::ManagedSecret { .. }
-            | Self::UnusableSopsKey { .. } => RefusalStatus::Conflict,
+            | Self::UnusableSopsKey { .. }
+            | Self::NixChannelsDisabled
+            | Self::ChannelSetByStateFile { .. } => RefusalStatus::Conflict,
         }
     }
 }
