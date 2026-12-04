@@ -308,11 +308,11 @@ WITH hit AS (
       AND NOT EXISTS (SELECT 1 FROM cache_upstream cur
                       WHERE cur.id = o.verified_by_upstream
                         AND cur.never_copy_to_cache AND cur.active)
-    RETURNING o.hash, o.derivation, o.references_list
+    RETURNING o.hash
 )
-SELECT hash, derivation, references_list FROM written
+SELECT hash FROM written
 UNION ALL
-SELECT o.hash, o.derivation, NULL FROM derivation_output o
+SELECT o.hash FROM derivation_output o
 JOIN cache_upstream cur ON cur.id = o.verified_by_upstream
 WHERE o.hash IN (SELECT hash FROM hit) AND o.external_url IS NOT NULL
   AND cur.never_copy_to_cache AND cur.active
@@ -375,43 +375,28 @@ pub async fn write_never_copy_outputs(
     let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, &hashes).await?;
     producers.sort_unstable();
     producers.dedup();
-    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &producers).await?;
-    let complete_before: std::collections::HashSet<DerivationId> =
-        crate::graph::runtime_can_start::complete_locked_builds(&seed_lock)
-            .await?
-            .into_iter()
-            .collect();
-    let incomplete_build_ids: Vec<DerivationId> = producers
+
+    let locked_output_producers =
+        crate::graph::runtime_dependencies::derivations_for_output_hashes(&txn, hashes.clone())
+            .await?;
+    let references_by_referrer: Vec<(DerivationId, Vec<String>)> = hits
         .iter()
-        .copied()
-        .filter(|d| !complete_before.contains(d))
+        .filter_map(|hit| {
+            let tokens: Vec<String> = hit
+                .references
+                .as_deref()?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            Some((locked_output_producers.get(&hit.hash)?, tokens))
+        })
+        .flat_map(|(referrers, tokens)| {
+            referrers
+                .iter()
+                .filter(|referrer| producers.binary_search(referrer).is_ok())
+                .map(move |referrer| (*referrer, tokens.clone()))
+        })
         .collect();
-
-    let producer_ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
-    let rows = txn
-        .query_all_raw(
-            WRITE_NEVER_COPY_OUTPUTS_SQL.bind([narinfo_rows.into(), producer_ids.into()]),
-        )
-        .await?;
-    let mut held = Vec::with_capacity(rows.len());
-    let mut references_by_referrer: Vec<(DerivationId, Vec<String>)> = Vec::new();
-    for row in &rows {
-        held.push(row.try_get::<String>("", "hash")?);
-        let references: Option<String> = row.try_get("", "references_list")?;
-        let tokens: Vec<String> = references
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if !tokens.is_empty() {
-            let referrer = DerivationId::new(row.try_get("", "derivation")?);
-            references_by_referrer.push((referrer, tokens));
-        }
-    }
-    held.sort_unstable();
-    held.dedup();
-
     let mut changes = Vec::new();
     if crate::graph::runtime_dependencies::insert_runtime_dependencies_from_references(
         &txn,
@@ -431,6 +416,31 @@ pub async fn write_never_copy_outputs(
         );
     }
 
+    let seed_lock = crate::graph::can_start::lock_seed_shared_builds(&txn, &producers).await?;
+    let complete_before: std::collections::HashSet<DerivationId> =
+        crate::graph::runtime_can_start::complete_locked_builds(&seed_lock)
+            .await?
+            .into_iter()
+            .collect();
+    let incomplete_build_ids: Vec<DerivationId> = producers
+        .iter()
+        .copied()
+        .filter(|d| !complete_before.contains(d))
+        .collect();
+
+    let producer_ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
+    let rows = txn
+        .query_all_raw(
+            WRITE_NEVER_COPY_OUTPUTS_SQL.bind([narinfo_rows.into(), producer_ids.into()]),
+        )
+        .await?;
+    let mut held = rows
+        .iter()
+        .map(|r| r.try_get::<String>("", "hash"))
+        .collect::<Result<Vec<_>, DbErr>>()?;
+    held.sort_unstable();
+    held.dedup();
+
     let seeded =
         crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &incomplete_build_ids)
             .await?;
@@ -440,6 +450,10 @@ pub async fn write_never_copy_outputs(
         let fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
         changes.extend(fetchable.changes);
         marked = fetchable.marked;
+    }
+    if !seeded.incomplete.is_empty() {
+        let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.incomplete).await?;
+        changes.extend(crate::graph::can_start::lost_fetchability(&lock).await?);
     }
     txn.commit().await?;
 

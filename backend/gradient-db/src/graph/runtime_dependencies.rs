@@ -120,6 +120,30 @@ pub async fn producers_of_tokens<C: ConnectionTrait>(
     crate::graph::reachability::producers_of_hashes(db, &hashes).await
 }
 
+pub async fn derivations_for_output_hashes<C: ConnectionTrait>(
+    db: &C,
+    hashes: Vec<String>,
+) -> Result<HashMap<String, Vec<DerivationId>>, DbErr> {
+    let mut producers_by_hash: HashMap<String, Vec<DerivationId>> = HashMap::new();
+    if hashes.is_empty() {
+        return Ok(producers_by_hash);
+    }
+
+    for row in db
+        .query_all_raw(PRODUCERS_BY_HASH.bind([hashes.into()]))
+        .await?
+    {
+        let hash: String = row.try_get("", "hash")?;
+        let producer: uuid::Uuid = row.try_get("", "derivation")?;
+        producers_by_hash
+            .entry(hash)
+            .or_default()
+            .push(DerivationId::new(producer));
+    }
+
+    Ok(producers_by_hash)
+}
+
 pub async fn insert_runtime_dependencies_from_references<C: ConnectionTrait>(
     db: &C,
     references_by_referrer: &[(DerivationId, Vec<String>)],
@@ -134,18 +158,7 @@ pub async fn insert_runtime_dependencies_from_references<C: ConnectionTrait>(
         return Ok(0);
     }
 
-    let mut producers_by_hash: HashMap<String, Vec<DerivationId>> = HashMap::new();
-    for row in db
-        .query_all_raw(PRODUCERS_BY_HASH.bind([hashes.into()]))
-        .await?
-    {
-        let hash: String = row.try_get("", "hash")?;
-        let producer: uuid::Uuid = row.try_get("", "derivation")?;
-        producers_by_hash
-            .entry(hash)
-            .or_default()
-            .push(DerivationId::new(producer));
-    }
+    let producers_by_hash = derivations_for_output_hashes(db, hashes).await?;
     let pairs: Vec<(DerivationId, DerivationId)> = references_by_referrer
         .iter()
         .flat_map(|(referrer, tokens)| {

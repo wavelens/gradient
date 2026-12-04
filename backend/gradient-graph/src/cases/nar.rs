@@ -990,6 +990,7 @@ async fn push_query_runtime_reference_breaks_fetchability() {
     )
     .await
     .expect("the hold is written");
+    case.build_completed(B).await;
 
     let out = case.output_of(B, "out").await;
     assert_eq!(
@@ -1003,8 +1004,13 @@ async fn push_query_runtime_reference_breaks_fetchability() {
     );
     let (a, b) = (case.sb(A).await, case.sb(B).await);
     assert_eq!(
-        (b.missing_runtime_deps, a.missing_runtime_deps, a.fetchable),
-        (0, 0, true),
+        (
+            b.missing_runtime_deps,
+            b.fetchable,
+            a.missing_runtime_deps,
+            a.fetchable
+        ),
+        (0, true, 0, true),
         "after 1: sb(B), sb(A)"
     );
     case.zero_drift("step 1").await;
@@ -1012,6 +1018,58 @@ async fn push_query_runtime_reference_breaks_fetchability() {
     case.report_missing_nar_of_every_content_variant(C_OUT)
         .await;
 
+    let (a, b) = (case.sb(A).await, case.sb(B).await);
+    assert_eq!(
+        (b.missing_runtime_deps, b.fetchable),
+        (1, false),
+        "after 2: sb(B) misses C"
+    );
+    assert_eq!(
+        (a.missing_runtime_deps, a.fetchable),
+        (1, false),
+        "after 2: sb(A) misses B"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_repeated_push_hold_with_a_missing_reference_retracts_fetchability() {
+    let (e1, never_copy) = (
+        EvaluationId::now_v7(),
+        gradient_entity::ids::CacheUpstreamId::now_v7(),
+    );
+    let case = Case::start(never_copy_upstream_graph(e1, never_copy)).await;
+    case.report_missing_nar_of_every_content_variant(C_OUT)
+        .await;
+    gradient_db::caches::upstream::write_never_copy_outputs(
+        &case.ctx,
+        &[build_verified_upstream_nar_info(never_copy, B_OUT, &[])],
+    )
+    .await
+    .expect("the hold is written");
+    case.build_completed(B).await;
+
+    let (a, b) = (case.sb(A).await, case.sb(B).await);
+    assert_eq!(
+        (b.fetchable, a.fetchable),
+        (true, true),
+        "after 1: sb(B), sb(A)"
+    );
+    case.zero_drift("step 1").await;
+
+    let held = gradient_db::caches::upstream::write_never_copy_outputs(
+        &case.ctx,
+        &[build_verified_upstream_nar_info(
+            never_copy,
+            B_OUT,
+            &[(C_OUT, "c")],
+        )],
+    )
+    .await
+    .expect("the repeated hold is answered");
+
+    assert_eq!(held, vec![B_OUT.to_owned()], "after 2: held hashes");
     let (a, b) = (case.sb(A).await, case.sb(B).await);
     assert_eq!(
         (b.missing_runtime_deps, b.fetchable),
