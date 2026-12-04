@@ -68,21 +68,51 @@ pub trait LogStorage: Send + Sync + std::fmt::Debug {
         Box::pin(async { Ok(()) })
     }
 
+    fn list_local_attempt_ids(&self) -> BoxFuture<'_, Result<Vec<BuildAttemptId>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn reassemble_chunks<'a>(
         &'a self,
         attempt_id: BuildAttemptId,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let mut out = String::new();
-            let mut index = 0u32;
-            while let Ok(raw) = self.read_chunk(attempt_id, index).await {
-                let bytes = zstd::stream::decode_all(&raw[..])?;
-                out.push_str(&String::from_utf8_lossy(&bytes));
-                index += 1;
+            for batch_start in (0u32..).step_by(MAX_CONCURRENT_CHUNK_READS) {
+                let batch = futures::future::join_all(
+                    (batch_start..)
+                        .take(MAX_CONCURRENT_CHUNK_READS)
+                        .map(|index| self.read_chunk(attempt_id, index)),
+                )
+                .await;
+                for raw in batch {
+                    match raw {
+                        Ok(raw) => out.push_str(&String::from_utf8_lossy(
+                            &zstd::stream::decode_all(&raw[..])?,
+                        )),
+                        Err(e) if is_not_found(&e) => return Ok(out),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             Ok(out)
         })
     }
+}
+
+pub const MAX_CONCURRENT_CHUNK_READS: usize = 16;
+
+pub async fn read_stored_log_with_local_tail(
+    storage: &dyn LogStorage,
+    attempt_id: BuildAttemptId,
+) -> Result<String> {
+    let stored = storage.reassemble_chunks(attempt_id).await?;
+    let local = storage.read_inline(attempt_id).await?;
+    Ok(if local.starts_with(&stored) {
+        local
+    } else {
+        stored
+    })
 }
 
 pub fn log_shards() -> Vec<String> {
@@ -186,12 +216,30 @@ impl LogStorage for FileLogStorage {
     }
 
     fn read<'a>(&'a self, attempt_id: BuildAttemptId) -> BoxFuture<'a, Result<String>> {
+        Box::pin(read_stored_log_with_local_tail(self, attempt_id))
+    }
+
+    fn list_local_attempt_ids(&self) -> BoxFuture<'_, Result<Vec<BuildAttemptId>>> {
         Box::pin(async move {
-            let inline = self.read_inline(attempt_id).await?;
-            if !inline.is_empty() {
-                return Ok(inline);
+            let mut out = Vec::new();
+            for shard in log_shards() {
+                let mut entries = match fs::read_dir(self.logs_dir.join(shard)).await {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                while let Some(entry) = entries.next_entry().await? {
+                    let name = entry.file_name();
+                    if let Some(id) = name
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(".log"))
+                        .and_then(layout::attempt_of)
+                    {
+                        out.push(id);
+                    }
+                }
             }
-            self.reassemble_chunks(attempt_id).await
+            Ok(out)
         })
     }
 
@@ -330,17 +378,15 @@ impl LogStorage for S3LogStorage {
     }
 
     fn read<'a>(&'a self, attempt_id: BuildAttemptId) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async move {
-            let inline = self.read_inline(attempt_id).await?;
-            if !inline.is_empty() {
-                return Ok(inline);
-            }
-            self.reassemble_chunks(attempt_id).await
-        })
+        Box::pin(read_stored_log_with_local_tail(self, attempt_id))
     }
 
     fn read_inline<'a>(&'a self, attempt_id: BuildAttemptId) -> BoxFuture<'a, Result<String>> {
         self.local.read_inline(attempt_id)
+    }
+
+    fn list_local_attempt_ids(&self) -> BoxFuture<'_, Result<Vec<BuildAttemptId>>> {
+        self.local.list_local_attempt_ids()
     }
 
     fn read_inline_from<'a>(
@@ -475,12 +521,33 @@ mod tests {
         let storage = FileLogStorage::new(dir.path()).await.unwrap();
         let id = sample_id();
         storage.append(id, "hello").await.unwrap();
-        storage.write_chunk(id, 0, b"z").await.unwrap();
+        storage
+            .write_chunk(id, 0, &compressed("hel"))
+            .await
+            .unwrap();
 
         let shard = dir.path().join("logs").join("fe");
         assert!(shard.join(format!("{SAMPLE}.log")).exists());
         assert!(shard.join(SAMPLE).join("chunk_00000000.zst").exists());
         assert_eq!(storage.read(id).await.unwrap(), "hello");
+        assert_eq!(storage.list_local_attempt_ids().await.unwrap(), vec![id]);
+    }
+
+    fn compressed(text: &str) -> Vec<u8> {
+        zstd::stream::encode_all(text.as_bytes(), 1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_ignores_a_local_log_that_differs_from_the_stored_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s3, _store) = s3_storage(dir.path()).await;
+        let id = sample_id();
+        s3.append(id, "first\nstale\n").await.unwrap();
+        for (index, text) in (0..).zip(["first\n", "second\n"]) {
+            s3.write_chunk(id, index, &compressed(text)).await.unwrap();
+        }
+
+        assert_eq!(s3.read(id).await.unwrap(), "first\nsecond\n");
     }
 
     #[tokio::test]

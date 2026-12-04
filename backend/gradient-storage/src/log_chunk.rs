@@ -5,7 +5,7 @@
  */
 
 use super::sgr::SgrState;
-use crate::log::LogStorage;
+use crate::log::{LogStorage, MAX_CONCURRENT_CHUNK_READS};
 use anyhow::{Context, Result};
 use gradient_types::constants::LOG_CHUNK_ZSTD_LEVEL;
 use gradient_types::ids::BuildAttemptId;
@@ -87,17 +87,24 @@ pub async fn read_chunks(
     log_key: BuildAttemptId,
     count: u32,
 ) -> Result<String> {
-    let mut out = String::new();
-    for index in 0..count {
-        match storage.read_chunk(log_key, index).await {
-            Ok(raw) => out.push_str(&String::from_utf8_lossy(&zstd::stream::decode_all(
-                &raw[..],
-            )?)),
-            Err(e) if crate::log::is_not_found(&e) => out.push_str(MISSING_CHUNK_LINE),
-            Err(e) => return Err(e),
-        }
+    let chunks: Vec<(u32, u32)> = (0..count).map(|index| (index, 1)).collect();
+    Ok(read_chunk_texts(storage, log_key, &chunks).await?.concat())
+}
+
+async fn read_chunk_texts(
+    storage: &dyn LogStorage,
+    log_key: BuildAttemptId,
+    chunks: &[(u32, u32)],
+) -> Result<Vec<String>> {
+    let mut texts = Vec::with_capacity(chunks.len());
+    for batch in chunks.chunks(MAX_CONCURRENT_CHUNK_READS) {
+        let reads: Vec<_> = batch
+            .iter()
+            .map(|&(index, line_count)| read_chunk_text(storage, log_key, index, line_count))
+            .collect();
+        texts.extend(futures::future::try_join_all(reads).await?);
     }
-    Ok(out)
+    Ok(texts)
 }
 
 pub struct ChunkSpan {
@@ -128,18 +135,21 @@ pub async fn read_chunks_from(
     chunks: &[ChunkSpan],
     offset: u64,
 ) -> Result<(String, u64)> {
+    let unread: Vec<&ChunkSpan> = chunks
+        .iter()
+        .filter(|chunk| chunk.byte_start + u64::from(chunk.byte_len) > offset)
+        .collect();
+    let indexes: Vec<(u32, u32)> = unread
+        .iter()
+        .map(|chunk| (chunk.index, chunk.line_count))
+        .collect();
+    let texts = read_chunk_texts(storage, log_key, &indexes).await?;
     let mut text = String::new();
     let mut end = offset;
-    for chunk in chunks {
-        let chunk_end = chunk.byte_start + chunk.byte_len as u64;
-        if chunk_end <= offset {
-            continue;
-        }
-
-        let chunk_text = read_chunk_text(storage, log_key, chunk.index, chunk.line_count).await?;
+    for (chunk, chunk_text) in unread.into_iter().zip(texts) {
         let skip = usize::try_from(offset.saturating_sub(chunk.byte_start)).unwrap_or(usize::MAX);
         text.push_str(chunk_text.get(skip..).unwrap_or_default());
-        end = chunk_end;
+        end = chunk.byte_start + u64::from(chunk.byte_len);
     }
 
     Ok((text, end))
