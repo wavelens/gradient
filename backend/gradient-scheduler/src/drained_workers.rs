@@ -9,18 +9,17 @@ use std::collections::HashSet;
 use gradient_util::sync::Mutex;
 
 #[derive(Debug, Default)]
-pub struct DrainedWorkerSet(Mutex<HashSet<String>>);
+pub struct DrainedWorkerSet {
+    workers: Mutex<HashSet<String>>,
+    pub(crate) refresh_lock: tokio::sync::Mutex<()>,
+}
 
 impl DrainedWorkerSet {
-    pub fn insert(&self, worker_id: &str) {
-        self.0.lock().insert(worker_id.to_owned());
-    }
-
-    pub fn remove(&self, worker_id: &str) -> bool {
-        self.0.lock().remove(worker_id)
-    }
-
     pub fn contains(&self, worker_id: &str) -> bool {
-        self.0.lock().contains(worker_id)
+        self.workers.lock().contains(worker_id)
+    }
+
+    pub(crate) fn replace_all(&self, workers: HashSet<String>) -> HashSet<String> {
+        std::mem::replace(&mut *self.workers.lock(), workers)
     }
 }

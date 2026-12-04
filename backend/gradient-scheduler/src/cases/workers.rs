@@ -2479,7 +2479,12 @@ async fn an_admin_drain_reaches_the_worker_outlives_a_reconnect_and_can_be_cance
     case.admit_startable_moves().await;
     drain_signals(&case, &[W1]);
 
-    assert!(case.scheduler.mark_worker_draining_by_admin(W1).await);
+    assert!(
+        case.scheduler
+            .mark_worker_draining_by_admin(W1)
+            .await
+            .expect("the drain is stored")
+    );
     assert_eq!(case.signals(W1), vec![SessionSignal::Draining]);
     assert!(case.request_job(W1, JobKind::Build).await.is_none());
 
@@ -2488,13 +2493,155 @@ async fn an_admin_drain_reaches_the_worker_outlives_a_reconnect_and_can_be_cance
     assert!(case.signals(W1).contains(&SessionSignal::Draining));
     assert!(case.request_job(W1, JobKind::Build).await.is_none());
 
-    assert!(case.scheduler.cancel_worker_admin_drain(W1).await);
+    assert!(
+        case.scheduler
+            .cancel_worker_admin_drain(W1)
+            .await
+            .expect("the drain is removed")
+    );
     assert!(case.signals(W1).contains(&SessionSignal::DrainCancelled));
     assert!(case.request_job(W1, JobKind::Build).await.is_some());
 
     case.disconnect(W1).await;
     case.connect(W1, w_all().slots(2)).await;
     assert!(!case.signals(W1).contains(&SessionSignal::Draining));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_admin_drain_and_an_access_recheck_reach_a_worker_of_another_instance_and_the_drain_outlives_a_restart()
+ {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all().slots(2)).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    drain_signals(&second, &[W2]);
+
+    assert!(
+        case.scheduler
+            .mark_worker_draining_by_admin(W2)
+            .await
+            .expect("the drain is stored"),
+        "a worker of another instance counts as connected"
+    );
+    case.scheduler.request_reauth(W2).await;
+    assert!(second.signals(W2).is_empty());
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the holding instance applies the commands");
+    let signals = second.signals(W2);
+    assert!(
+        signals.contains(&SessionSignal::Draining) && signals.contains(&SessionSignal::Reauth),
+        "{signals:?}"
+    );
+    assert!(second.request_job(W2, JobKind::Build).await.is_none());
+
+    let restarted = case.second_instance().await;
+    restarted
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("a restarted instance loads the drains");
+    assert!(restarted.scheduler.drained_workers.contains(W2));
+    restarted.finish().await;
+
+    assert!(
+        case.scheduler
+            .cancel_worker_admin_drain(W2)
+            .await
+            .expect("the drain is removed")
+    );
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the holding instance applies the cancel");
+    assert!(second.signals(W2).contains(&SessionSignal::DrainCancelled));
+    assert!(second.request_job(W2, JobKind::Build).await.is_some());
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_abort_reaches_its_eval_job_on_a_worker_of_another_instance() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    let key = eval_key(e1);
+    second.assign_queued_evals().await;
+    second
+        .request_job(W2, JobKind::Flake)
+        .await
+        .expect("W2 gets eval:E1");
+    drain_signals(&second, &[W2]);
+
+    case.abort_evaluation(e1).await;
+    case.settled().await;
+    let requested = case.open_assignment(&key).await.expect("open(eval:E1)");
+    assert!(requested.abort_requested_at.is_some());
+
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the holding instance applies the abort");
+    let signals = second.signals(W2);
+    assert!(
+        signals
+            .iter()
+            .any(|s| matches!(s, SessionSignal::Abort { job_id, .. } if *job_id == key)),
+        "{signals:?}"
+    );
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_stop_request_reaches_a_job_on_a_worker_of_another_instance() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W2, JobKind::Build)
+        .await
+        .expect("W2 gets build:A");
+    drain_signals(&second, &[W2]);
+    let open = case.open_assignment(&a).await.expect("open(build:A)");
+
+    case.scheduler
+        .stop_job(open.id, a.clone())
+        .await
+        .expect("the stop is requested");
+    let requested = case.open_assignment(&a).await.expect("still open");
+    assert!(requested.abort_requested_at.is_some());
+    assert!(second.signals(W2).is_empty());
+
+    second
+        .scheduler
+        .apply_worker_commands()
+        .await
+        .expect("the holding instance applies the stop");
+    let signals = second.signals(W2);
+    assert!(
+        matches!(signals.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == a),
+        "{signals:?}"
+    );
+    let open = case
+        .open_assignment(&a)
+        .await
+        .expect("open until the worker confirms the abort");
+    assert_eq!(open.abort_requested_at, None);
+
+    second.finish().await;
     case.finish().await;
 }
 

@@ -1120,7 +1120,7 @@ paths:
       tags:
       - admin
       summary: List workers
-      description: List every worker in the instance. Team workers, project registrations and connected workers without registration all appear here. Entries list the owning team, project registration, the projects that belong to the worker, connection status and live info for connected workers. An admin drain can keep `requested_by_admin` true while active. Reconnects do not clear the drain. An admin cancel or a server restart can clear the drain. Requests need `superuser`.
+      description: List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.
       operationId: listWorkers
       responses:
         '200':
@@ -1212,7 +1212,7 @@ paths:
       tags:
       - admin
       summary: Drain or undrain worker
-      description: 'Start an admin drain (`draining: true`) or cancel the drain (`draining: false`). Drained workers receive no new jobs. They finish running jobs and keep the drain state on reconnect until an admin can cancel the drain or the server can restart. Return the worker as `listWorkers`. Add `superuser` to the request.'
+      description: 'Start an admin drain (`draining: true`) or cancel the drain (`draining: false`). Drained workers take no new jobs. The worker can finish running jobs. The drain can persist across reconnects and server restarts. An admin can cancel it at any time. Return the worker as `listWorkers`. Callers supply `superuser`.'
       operationId: updateWorker
       parameters:
       - name: worker

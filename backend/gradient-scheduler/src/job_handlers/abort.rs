@@ -127,7 +127,7 @@ impl Scheduler {
     ) -> anyhow::Result<()> {
         let canceled = self
             .call(|reply| SchedulerMsg::CancelJobs {
-                job_ids: vec![job_id],
+                job_ids: vec![job_id.clone()],
                 reply,
             })
             .await?;
@@ -135,6 +135,17 @@ impl Scheduler {
             .await;
         if let Some((worker_id, job_id)) = canceled.aborted_worker_jobs.first() {
             info!(%worker_id, %job_id, "sent AbortJob to worker");
+            return Ok(());
+        }
+        let requested =
+            gradient_db::cross_instance_worker_commands::request_abort_on_other_instances(
+                &self.db.worker_db,
+                std::slice::from_ref(&job_id),
+                self.db.server_instance_id,
+            )
+            .await?;
+        if requested > 0 {
+            self.notify_requested_aborts(Ok(requested)).await;
             return Ok(());
         }
 
@@ -287,6 +298,11 @@ impl Scheduler {
     ) -> Vec<(String, String)> {
         self.drop_import_waits(evaluation_id).await;
         self.drop_input_waits(evaluation_id);
+        let shared_build_keys: Vec<String> = aborted_shared_builds
+            .iter()
+            .copied()
+            .map(crate::jobs::build_job_key)
+            .collect();
         let canceled: crate::actor::CanceledJobs = self
             .call(|reply| SchedulerMsg::AbortEvaluation {
                 evaluation_id,
@@ -297,6 +313,15 @@ impl Scheduler {
             .unwrap_or_default();
         self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
             .await;
+        let requested =
+            gradient_db::cross_instance_worker_commands::request_abort_on_other_instance_dispatches(
+                &self.db.worker_db,
+                evaluation_id,
+                &shared_build_keys,
+                self.db.server_instance_id,
+            )
+            .await;
+        self.notify_requested_aborts(requested).await;
         canceled.aborted_worker_jobs
     }
 

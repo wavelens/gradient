@@ -30,6 +30,7 @@ pub mod probe;
 pub mod reclaim;
 pub mod views;
 pub mod waiting_state;
+pub mod worker_command_apply;
 
 mod assign_mode;
 mod count;
@@ -209,19 +210,49 @@ impl Scheduler {
     }
 
     pub(crate) async fn cancel_jobs(&self, eval_id: EvaluationId, job_ids: Vec<String>) {
+        let mut elsewhere: std::collections::HashSet<String> = job_ids.iter().cloned().collect();
         match self
             .call(|reply| SchedulerMsg::CancelJobs { job_ids, reply })
             .await
         {
             Ok(canceled) => {
                 for (worker_id, job_id) in canceled.aborted_worker_jobs {
+                    elsewhere.remove(&job_id);
                     tracing::info!(%worker_id, %job_id, %eval_id, "sent AbortJob to worker");
+                }
+                for (job_id, _) in &canceled.removed_member_dispatches {
+                    elsewhere.remove(job_id);
                 }
                 self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
                     .await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, %eval_id, "cancelling jobs did not reach the scheduler");
+            }
+        }
+        let elsewhere: Vec<String> = elsewhere.into_iter().collect();
+        let requested =
+            gradient_db::cross_instance_worker_commands::request_abort_on_other_instances(
+                &self.db.worker_db,
+                &elsewhere,
+                self.db.server_instance_id,
+            )
+            .await;
+        self.notify_requested_aborts(requested).await;
+    }
+
+    pub(crate) async fn notify_requested_aborts(&self, requested: Result<u64, sea_orm::DbErr>) {
+        match requested {
+            Ok(0) => {}
+            Ok(rows) => {
+                tracing::info!(
+                    rows,
+                    "Requested an abort from the server instance that held the worker."
+                );
+                self.notify_worker_control_change().await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to ask other server instances to abort jobs for the workers that they hold.");
             }
         }
     }

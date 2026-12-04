@@ -23,10 +23,15 @@ use crate::build;
 use crate::jobs::{AwaitingReclaim, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
+use gradient_db::cross_instance_worker_commands::{
+    delete_drained_worker, insert_drained_worker_if_absent, request_access_recheck,
+};
 use gradient_db::scheduling::assignment_record::{
     abandon_jobs_on_closed_connections, abandon_unreported_jobs,
 };
-use gradient_db::worker_connection::{close_connection_and_hold_jobs, replace_worker_connection};
+use gradient_db::worker_connection::{
+    close_connection_and_hold_jobs, has_open_connection, replace_worker_connection,
+};
 use gradient_entity::ids::{DispatchedJobId, WorkerConnectionId};
 use gradient_entity::worker_connection::ConnectionCloseReason;
 use gradient_pool::ProjectAccess;
@@ -77,6 +82,13 @@ impl Scheduler {
         self.call(|reply| SchedulerMsg::IsConnected { worker, reply })
             .await
             .unwrap_or(false)
+    }
+
+    pub async fn is_worker_connected_anywhere(&self, worker_id: &str) -> Result<bool> {
+        if self.is_worker_connected(worker_id).await {
+            return Ok(true);
+        }
+        Ok(has_open_connection(&self.db.worker_db, worker_id).await?)
     }
 
     pub async fn worker_port(&self, worker: &str) -> Option<Arc<dyn SessionPort>> {
@@ -367,6 +379,15 @@ impl Scheduler {
                 worker: worker_id.to_owned(),
             })
             .await;
+        match request_access_recheck(&self.db.worker_db, worker_id, self.db.server_instance_id)
+            .await
+        {
+            Ok(0) => {}
+            Ok(_) => self.notify_worker_control_change().await,
+            Err(e) => {
+                warn!(error = %e, %worker_id, "Failed to ask the other server instances to re-check the project access of the worker.");
+            }
+        }
     }
 
     pub async fn update_worker_capabilities(&self, worker_id: &str, caps: WorkerCapabilities) {
@@ -602,18 +623,28 @@ impl Scheduler {
         info!(%worker_id, "worker marked draining");
     }
 
-    pub async fn mark_worker_draining_by_admin(&self, worker_id: &str) -> bool {
-        self.drained_workers.insert(worker_id);
-        let Some(port) = self.worker_port(worker_id).await else {
-            return false;
-        };
-        self.mark_worker_draining(worker_id).await;
-        port.signal(SessionSignal::Draining);
-        true
+    pub async fn mark_worker_draining_by_admin(&self, worker_id: &str) -> Result<bool> {
+        insert_drained_worker_if_absent(&self.db.worker_db, worker_id)
+            .await
+            .context("Failed to store the admin drain of the worker. Other server instances do not see it.")?;
+        self.apply_admin_drain_change().await;
+        self.is_worker_connected_anywhere(worker_id).await
     }
 
-    pub async fn cancel_worker_admin_drain(&self, worker_id: &str) -> bool {
-        self.drained_workers.remove(worker_id);
+    pub async fn cancel_worker_admin_drain(&self, worker_id: &str) -> Result<bool> {
+        delete_drained_worker(&self.db.worker_db, worker_id).await?;
+        self.apply_admin_drain_change().await;
+        self.is_worker_connected_anywhere(worker_id).await
+    }
+
+    async fn apply_admin_drain_change(&self) {
+        self.notify_worker_control_change().await;
+        if let Err(e) = self.sync_worker_drain_state().await {
+            warn!(error = %e, "Failed to reload the admin drain for the worker. The previous state can stay in effect until the next check.");
+        }
+    }
+
+    pub(crate) async fn clear_worker_draining(&self, worker_id: &str) -> bool {
         let worker = worker_id.to_owned();
         let connected = self
             .call(|reply| SchedulerMsg::CancelDraining { worker, reply })

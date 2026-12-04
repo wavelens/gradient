@@ -155,12 +155,13 @@ pub(crate) async fn start_or_cancel_worker_admin_drain(
     scheduler: &Scheduler,
     worker_id: &str,
     draining: bool,
-) {
+) -> WebResult<()> {
     if draining {
-        scheduler.mark_worker_draining_by_admin(worker_id).await;
+        scheduler.mark_worker_draining_by_admin(worker_id).await?;
     } else {
-        scheduler.cancel_worker_admin_drain(worker_id).await;
+        scheduler.cancel_worker_admin_drain(worker_id).await?;
     }
+    Ok(())
 }
 
 async fn find_admin_worker(
@@ -181,7 +182,7 @@ async fn find_admin_worker(
     operation_id = "listWorkers",
     tag = "admin",
     summary = "List workers",
-    description = "List every worker in the instance. Team workers, project registrations and connected workers without registration all appear here. Entries list the owning team, project registration, the projects that belong to the worker, connection status and live info for connected workers. An admin drain can keep `requested_by_admin` true while active. Reconnects do not clear the drain. An admin cancel or a server restart can clear the drain. Requests need `superuser`.",
+    description = "List all workers in the instance. Team workers, project registrations and workers that connect without registration all appear here. Entries include the owning team and the project registration. Entries also list the projects that belong to the worker, the connection status and live information for connected workers. Admin drains keep `requested_by_admin` true while active. A reconnect or server restart doesn't clear the drain. Only an admin can clear the drain. Requests need `superuser`.",
     responses((status = OK, description = "Worker List", body = Vec<AdminWorkerListEntry>), WebError)
 )]
 pub async fn get_workers(
@@ -213,7 +214,7 @@ pub async fn set_all_workers_draining(
         .iter()
         .filter(|worker| worker.requested_by_admin != body.draining)
     {
-        start_or_cancel_worker_admin_drain(&scheduler, &worker.worker_id, body.draining).await;
+        start_or_cancel_worker_admin_drain(&scheduler, &worker.worker_id, body.draining).await?;
     }
     Ok(ok_json(
         load_full_admin_worker_list(&state.web_db, &scheduler).await?,
@@ -246,7 +247,7 @@ pub async fn get_worker(
     operation_id = "updateWorker",
     tag = "admin",
     summary = "Drain or undrain worker",
-    description = "Start an admin drain (`draining: true`) or cancel the drain (`draining: false`). Drained workers receive no new jobs. They finish running jobs and keep the drain state on reconnect until an admin can cancel the drain or the server can restart. Return the worker as `listWorkers`. Add `superuser` to the request.",
+    description = "Start an admin drain (`draining: true`) or cancel the drain (`draining: false`). Drained workers take no new jobs. The worker can finish running jobs. The drain can persist across reconnects and server restarts. An admin can cancel it at any time. Return the worker as `listWorkers`. Callers supply `superuser`.",
     params(("worker" = String, Path)),
     request_body = UpdateWorkerRequest,
     responses((status = OK, description = "Worker", body = AdminWorkerListEntry), WebError)
@@ -259,7 +260,7 @@ pub async fn update_worker(
 ) -> WebResult<Json<BaseResponse<AdminWorkerListEntry>>> {
     find_admin_worker(&state.web_db, &scheduler, &worker).await?;
     if let Some(draining) = body.draining {
-        start_or_cancel_worker_admin_drain(&scheduler, &worker, draining).await;
+        start_or_cancel_worker_admin_drain(&scheduler, &worker, draining).await?;
     }
     Ok(ok_json(
         find_admin_worker(&state.web_db, &scheduler, &worker).await?,

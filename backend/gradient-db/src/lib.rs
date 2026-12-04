@@ -25,6 +25,7 @@ pub mod cli_device_authorizations;
 pub mod commits;
 pub mod connection;
 pub mod context;
+pub mod cross_instance_worker_commands;
 pub mod dashboard;
 pub mod deliveries;
 pub mod derivation_builds;

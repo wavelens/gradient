@@ -5,15 +5,15 @@
  */
 
 use chrono::NaiveDateTime;
-use gradient_entity::ids::WorkerConnectionId;
+use gradient_entity::ids::{ServerInstanceId, WorkerConnectionId};
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, ConnectionCloseReason, Entity as EWorkerConnection,
     Model as MWorkerConnection,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, TransactionTrait,
 };
 
 pub async fn replace_worker_connection<C>(
@@ -76,4 +76,30 @@ pub(crate) async fn close_open_connections<C: ConnectionTrait>(
         .await?;
 
     Ok(res.rows_affected)
+}
+
+pub async fn has_open_connection<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+) -> Result<bool, DbErr> {
+    Ok(EWorkerConnection::find()
+        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .count(db)
+        .await?
+        > 0)
+}
+
+pub async fn other_server_has_worker_connection<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    server_instance: ServerInstanceId,
+) -> Result<bool, DbErr> {
+    Ok(EWorkerConnection::find()
+        .filter(CWorkerConnection::WorkerId.eq(worker_id))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.ne(server_instance))
+        .count(db)
+        .await?
+        > 0)
 }
