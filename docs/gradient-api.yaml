@@ -11500,6 +11500,47 @@ paths:
       security:
       - {}
       - bearerAuth: []
+  /api/v1/tasks/{project}/{task}/channel:
+    get:
+      tags:
+      - tasks
+      summary: Get the channel of a task
+      description: |-
+        Channel URL, current update, newest evaluation of the channel branch with its status, the newest 50 updates and the last failure to publish an update. Tasks that do not publish a channel answer 404.
+
+        **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
+      operationId: getTaskChannel
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Channel of the task
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/TaskChannelResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/tasks/{project}/{task}/check-repository:
     post:
       tags:
@@ -15955,6 +15996,159 @@ paths:
       security:
       - {}
       - cacheBasic: []
+  /channel/{project}/{task}:
+    get:
+      tags:
+      - nix-channel
+      summary: Channel
+      description: Current commit and updates for a channel. The first step for `nix-channel` is a read of this URL. Public projects need no credentials. Private projects require a client to authenticate with HTTP Basic. Use an API key or a session token as the password, for example from netrc. Tasks that don't publish their channel get 404. Channels with no updates get 404.
+      operationId: getChannel
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Current channel update
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskCommitUpdateResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - cacheBasic: []
+  /channel/{project}/{task}/git-revision:
+    get:
+      tags:
+      - nix-channel
+      summary: Channel git revision
+      description: Git commit hash of the current update as plain text.
+      operationId: getChannelGitRevision
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Commit hash
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - cacheBasic: []
+  /channel/{project}/{task}/nixexprs.tar.xz:
+    get:
+      tags:
+      - nix-channel
+      summary: Channel tarball
+      description: 'The response is a 302 redirect to the tarball URL of the current update. That URL never changes. A flake can lock that URL in the tarball input through the `Link: <url>; rel="immutable"` header.'
+      operationId: getChannelTarball
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '302':
+          description: Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz`
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - cacheBasic: []
+  /channel/{project}/{task}/updates/{update}/nixexprs.tar.xz:
+    get:
+      tags:
+      - nix-channel
+      summary: Channel update tarball
+      description: URLs of this form return the stored tarball of one channel update. The bytes at this URL never change. Retention policies store tarballs for the latest 20 updates. Older updates return 410.
+      operationId: getChannelUpdateTarball
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: task
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: update
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ChannelUpdateId'
+      responses:
+        '200':
+          description: Tarball stream
+          content:
+            application/x-xz:
+              schema:
+                $ref: '#/components/schemas/Binary'
+        '304':
+          description: '`If-None-Match` names this update'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - cacheBasic: []
   /metrics:
     get:
       tags:
@@ -18260,6 +18454,71 @@ components:
           items:
             type: string
           default: []
+    ChannelBranchEvaluation:
+      type: object
+      required:
+      - id
+      - commit
+      - status
+      - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/EvaluationId'
+        commit:
+          type: string
+        status:
+          $ref: '#/components/schemas/EvaluationStatus'
+        created_at:
+          type: string
+          format: date-time
+    ChannelUpdate:
+      type: object
+      required:
+      - id
+      - commit
+      - advanced_at
+      - has_default_nix
+      properties:
+        id:
+          $ref: '#/components/schemas/ChannelUpdateId'
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        commit:
+          type: string
+        advanced_at:
+          type: string
+          format: date-time
+        has_default_nix:
+          type: boolean
+        tarball_url:
+          type:
+          - string
+          - 'null'
+    ChannelUpdateId:
+      type: string
+      format: uuid
+    ChannelUpdatePublishFailure:
+      type: object
+      required:
+      - error
+      - attempts
+      - next_attempt_at
+      properties:
+        error:
+          type: string
+        attempts:
+          type: integer
+          format: int32
+        next_attempt_at:
+          type: string
+          format: date-time
+        failed_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
     CheckRepositoryRequest:
       type: object
       properties:
@@ -25196,6 +25455,33 @@ components:
     TaskActionId:
       type: string
       format: uuid
+    TaskChannelResponse:
+      type: object
+      required:
+      - url
+      - channel_branch
+      - history
+      properties:
+        url:
+          type: string
+        channel_branch:
+          type: string
+        current_update:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelUpdate'
+          - type: 'null'
+        latest_evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelBranchEvaluation'
+          - type: 'null'
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChannelUpdate'
+        last_failure:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelUpdatePublishFailure'
+          - type: 'null'
     TaskCommitStatusPostAttempt:
       type: object
       required:
@@ -25225,6 +25511,20 @@ components:
     TaskCommitStatusPostAttemptId:
       type: string
       format: uuid
+    TaskCommitUpdateResponse:
+      type: object
+      required:
+      - commit
+      - update
+      - advanced_at
+      properties:
+        commit:
+          type: string
+        update:
+          $ref: '#/components/schemas/ChannelUpdateId'
+        advanced_at:
+          type: string
+          format: date-time
     TaskDetailsResponse:
       type: object
       required:
@@ -27513,6 +27813,8 @@ tags:
   description: Binary cache management
 - name: nix-cache
   description: Nix binary cache protocol, served at the server root
+- name: nix-channel
+  description: Nix channels published by channel tasks, served at the server root
 - name: commits
   description: Commit records
 - name: actions

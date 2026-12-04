@@ -837,6 +837,15 @@ in {
               proxy_send_timeout 1h;
               proxy_read_timeout 1h;
             '';
+
+            "/channel/" = serverLocation ''
+              client_max_body_size ${toString proxyMaxBodyBytes};
+              proxy_buffering off;
+              proxy_request_buffering off;
+              proxy_connect_timeout 1h;
+              proxy_send_timeout 1h;
+              proxy_read_timeout 1h;
+            '';
           };
         };
       };
@@ -853,6 +862,9 @@ in {
               reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
             }
             handle /cache/* {
+              reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
+            }
+            handle /channel/* {
               reverse_proxy http://${cfg.listenAddr}:${toString cfg.port}
             }
             ${lib.optionalString cfg.ssh.enable ''

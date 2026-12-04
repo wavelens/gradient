@@ -565,11 +565,19 @@ pub fn create_router_with_scheduler(
         .layer(axum::Extension(Arc::clone(&proto_limiter)))
         .layer(axum::Extension(Arc::clone(&sessions)));
 
+    let (channel_routes, _) = routes::channel_routes().split_for_parts();
+    let channel_routes = channel_routes
+        .route_layer(middleware::map_response(
+            endpoints::channels::add_basic_auth_challenge,
+        ))
+        .route_layer(GovernorLayer::new(nar_cache_limit()?));
+
     app = app
         .merge(cache_routes)
         .merge(cache_inspect)
         .merge(cache_log)
-        .merge(cache_proto_route);
+        .merge(cache_proto_route)
+        .merge(channel_routes);
 
     if let Some(scim) = &state.config.scim {
         let token = authorization::ScimBearerTokenSha256Digest::load(&scim.token_file)

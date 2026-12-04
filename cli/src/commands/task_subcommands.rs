@@ -8,16 +8,17 @@ use crate::commands::git_host_connection::{
     print_git_host_connection_line, print_incoming_webhook_delivery_line,
 };
 use crate::commands::task::{
-    FlakeInputCommands, TaskActionCommands, TaskRepositoryCommands, TaskTriggerCommands,
+    FlakeInputCommands, TaskActionCommands, TaskChannelCommands, TaskRepositoryCommands,
+    TaskTriggerCommands,
 };
 use crate::input::{client_from_config, selected_task};
 use crate::output::{Color, ExitKind, Output};
 use connector::Client;
 use connector::api::{
-    ActionConfig, CreateActionRequest, CreateFlakeInputOverrideRequest, CreateTriggerRequest,
-    FlakeInputOverrideId, GitHostConnectionSummary, TaskActionId, TaskCommitStatusPostAttempt,
-    TaskGitHostChainStepAction, TaskRepositoryResponse, TriggerConfig, UpdateActionRequest,
-    UpdateTriggerRequest,
+    ActionConfig, ChannelUpdate, CreateActionRequest, CreateFlakeInputOverrideRequest,
+    CreateTriggerRequest, FlakeInputOverrideId, GitHostConnectionSummary, TaskActionId,
+    TaskCommitStatusPostAttempt, TaskGitHostChainStepAction, TaskRepositoryResponse, TriggerConfig,
+    UpdateActionRequest, UpdateTriggerRequest,
 };
 use serde::de::DeserializeOwned;
 
@@ -718,6 +719,64 @@ pub async fn run_task_trigger_subcommand(cmd: TaskTriggerCommands, out: Output) 
             out.ok(&trigger);
             out.human("Replaced the secret of the trigger.");
             print_generated_post_request_trigger_secret_with_warning(out, &trigger);
+        }
+    }
+}
+
+pub async fn run_task_channel_subcommand(cmd: TaskChannelCommands, out: Output) {
+    let (project, task) = selected_task(out);
+    let client = client_from_config(out);
+    let channel_state = client
+        .tasks()
+        .channel(&project, &task)
+        .await
+        .unwrap_or_else(|e| out.fail(e));
+    out.ok(&channel_state);
+    let print_channel_update = |update: &ChannelUpdate| {
+        let line = format!("{}  {}  {}", update.advanced_at, update.commit, update.id);
+        match update.tarball_url {
+            Some(_) => out.human(line),
+            None => out.human(out.paint(&format!("{line}  (tarball removed)"), Color::White)),
+        }
+    };
+
+    match cmd {
+        TaskChannelCommands::Show => {
+            out.human(format!("URL: {}", channel_state.url));
+            out.human(format!("Channel branch: {}", channel_state.channel_branch));
+            match &channel_state.current_update {
+                Some(update) => {
+                    out.human("Current update:");
+                    print_channel_update(update);
+                }
+                None => out.human("No channel update yet."),
+            }
+            if let Some(evaluation) = &channel_state.latest_evaluation {
+                out.human(format!(
+                    "Newest evaluation of the channel branch: {} {} at {} ({})",
+                    evaluation.id, evaluation.status, evaluation.commit, evaluation.created_at
+                ));
+            }
+            if let Some(failure) = &channel_state.last_failure {
+                out.human(out.paint(
+                    &format!(
+                        "Last failure to publish an update (attempt {}): {}",
+                        failure.attempts, failure.error
+                    ),
+                    Color::Red,
+                ));
+                match failure.failed_at {
+                    Some(failed_at) => out.human(format!("Gave up at {failed_at}")),
+                    None => out.human(format!("Next attempt at {}", failure.next_attempt_at)),
+                }
+            }
+        }
+
+        TaskChannelCommands::History => {
+            if channel_state.history.is_empty() {
+                out.human("No channel update yet.");
+            }
+            channel_state.history.iter().for_each(print_channel_update);
         }
     }
 }

@@ -466,6 +466,7 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(tasks::management::get_task))
                 .routes(routes!(tasks::evaluations::get_task_evaluations))
                 .routes(routes!(tasks::evaluations::get_task_details))
+                .routes(routes!(tasks::channel::get_task_channel))
                 .routes(routes!(tasks::evaluations::get_task_entry_points))
                 .routes(routes!(tasks::metrics::get_task_metrics))
                 .routes(routes!(tasks::metrics::get_entry_point_metrics))
@@ -700,6 +701,17 @@ pub(crate) fn cache_log() -> OpenApiRouter<Arc<ServerState>> {
 pub(crate) fn cache_proto_route() -> OpenApiRouter<Arc<ServerState>> {
     optionally_secured(
         OpenApiRouter::new().routes(routes!(caches::proto::cache_proto)),
+        CACHE_BASIC,
+    )
+}
+
+pub(crate) fn channel_routes() -> OpenApiRouter<Arc<ServerState>> {
+    optionally_secured(
+        OpenApiRouter::new()
+            .routes(routes!(channels::get_channel_task_state))
+            .routes(routes!(channels::redirect_to_current_tarball))
+            .routes(routes!(channels::get_channel_git_revision))
+            .routes(routes!(channels::stream_channel_update_tarball)),
         CACHE_BASIC,
     )
 }

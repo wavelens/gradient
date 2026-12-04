@@ -107,6 +107,20 @@ pub async fn latest_normal_evaluation<C: ConnectionTrait>(
         }))
 }
 
+pub async fn latest_evaluation<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    channel_branch: &str,
+) -> Result<Option<MEvaluation>, DbErr> {
+    EEvaluation::find()
+        .filter(CEvaluation::Task.eq(task))
+        .filter(CEvaluation::Branch.eq(branch_key::branch(channel_branch)))
+        .order_by_desc(CEvaluation::CreatedAt)
+        .order_by_desc(CEvaluation::Id)
+        .one(db)
+        .await
+}
+
 pub async fn latest_channel_update<C: ConnectionTrait>(
     db: &C,
     task: TaskId,

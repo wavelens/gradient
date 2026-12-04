@@ -583,6 +583,31 @@ export interface ChangedFilePathFilter {
   exclude_paths?: string[];
 }
 
+export interface ChannelBranchEvaluation {
+  id: EvaluationId;
+  commit: string;
+  status: EvaluationStatus;
+  created_at: string;
+}
+
+export interface ChannelUpdate {
+  id: ChannelUpdateId;
+  evaluation?: EvaluationId | null;
+  commit: string;
+  advanced_at: string;
+  has_default_nix: boolean;
+  tarball_url?: string | null;
+}
+
+export type ChannelUpdateId = string;
+
+export interface ChannelUpdatePublishFailure {
+  error: string;
+  attempts: number;
+  next_attempt_at: string;
+  failed_at?: string | null;
+}
+
 export interface CheckRepositoryRequest {
   repository?: string | null;
 }
@@ -2964,6 +2989,15 @@ export type TaskActionDeliveryId = string;
 
 export type TaskActionId = string;
 
+export interface TaskChannelResponse {
+  url: string;
+  channel_branch: string;
+  current_update?: ChannelUpdate | null;
+  latest_evaluation?: ChannelBranchEvaluation | null;
+  history: ChannelUpdate[];
+  last_failure?: ChannelUpdatePublishFailure | null;
+}
+
 export interface TaskCommitStatusPostAttempt {
   id: TaskCommitStatusPostAttemptId;
   event: string;
@@ -2974,6 +3008,12 @@ export interface TaskCommitStatusPostAttempt {
 }
 
 export type TaskCommitStatusPostAttemptId = string;
+
+export interface TaskCommitUpdateResponse {
+  commit: string;
+  update: ChannelUpdateId;
+  advanced_at: string;
+}
 
 export interface TaskDetailsResponse {
   id: TaskId;

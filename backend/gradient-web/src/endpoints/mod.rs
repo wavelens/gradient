@@ -19,6 +19,7 @@ pub mod board_subjects;
 pub mod build_requests;
 pub mod builds;
 pub mod caches;
+pub mod channels;
 pub mod commits;
 pub mod dashboard;
 pub mod evals;
