@@ -7,11 +7,13 @@
 use std::time::Duration;
 
 use gradient_entity::evaluation_message::{self, MessageLevel};
-use gradient_entity::ids::{DerivationId, EvaluationId, ProjectId, TaskId, WorkerRegistrationId};
+use gradient_entity::ids::{
+    DerivationId, EvaluationId, ProjectId, TaskId, WorkerConnectionId, WorkerRegistrationId,
+};
 use gradient_entity::{
     build_attempt, build_job, cached_path, cached_path_signature, derivation, derivation_build,
     derivation_dependency, derivation_output, dispatched_job, entry_point, evaluation, project,
-    task, worker_registration,
+    task, worker_connection, worker_registration,
 };
 use gradient_migration::{Migrator, MigratorTrait};
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -87,6 +89,30 @@ impl TestDatabase {
 
     pub async fn execute(&self, sql: &str) {
         run(&self.connection, sql).await;
+    }
+
+    pub async fn ensure_open_worker_connection_id(&self, worker: &str) -> WorkerConnectionId {
+        let open = worker_connection::Entity::find()
+            .filter(worker_connection::Column::WorkerId.eq(worker))
+            .filter(worker_connection::Column::DisconnectedAt.is_null())
+            .one(&self.connection)
+            .await
+            .expect("the connection reads");
+        if let Some(open) = open {
+            return open.id;
+        }
+        worker_connection::Model {
+            id: WorkerConnectionId::now_v7(),
+            worker_id: worker.into(),
+            connected_at: gradient_types::now(),
+            capabilities: serde_json::json!({}),
+            ..Default::default()
+        }
+        .into_active_model()
+        .insert(&self.connection)
+        .await
+        .expect("the connection is written")
+        .id
     }
 
     #[expect(

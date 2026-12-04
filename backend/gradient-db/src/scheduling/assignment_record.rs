@@ -22,10 +22,12 @@ use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
 };
 use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
-use sea_orm::sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement, Value};
+use sea_orm::sea_query::{
+    Expr, InsertStatement, LockType, OnConflict, Query, SelectStatement, Value,
+};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, IntoActiveModel,
-    Iterable, QueryFilter, QueryOrder, QuerySelect,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
+    ExprTrait, IntoActiveModel, Iterable, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::collections::HashMap;
 
@@ -345,34 +347,75 @@ pub async fn abandon_open_assignments<C: ConnectionTrait>(
     abandon_open_returning_keys(db, id_is_any(assignments)).await
 }
 
-pub async fn abandon_jobs_on_closed_connections<C: ConnectionTrait>(
+pub async fn abandon_jobs_on_closed_connections<C>(
     db: &C,
     assignments: &[DispatchedJobId],
-) -> Result<Vec<String>, DbErr> {
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
     if assignments.is_empty() {
         return Ok(Vec::new());
     }
 
-    abandon_open_returning_keys(
+    abandon_open_locked(
         db,
         id_is_any(assignments)
             .and(Expr::cust(connection_is_open_sql()).not())
             .and(Expr::cust(worker_reconnected_sql()).not()),
+        None,
     )
     .await
 }
 
-pub async fn abandon_open_assignments_for_inactive_workers<C: ConnectionTrait>(
+pub async fn abandon_open_assignments_for_inactive_workers<C>(
     db: &C,
-) -> Result<Vec<String>, DbErr> {
-    let chunk = format!(
-        "\"dispatched_job\".\"id\" IN (SELECT id FROM dispatched_job \
-         WHERE finished_at IS NULL AND cluster_attempt IS NULL AND NOT {live} \
-         LIMIT {LOST_DISPATCH_CLOSE_CHUNK})",
-        live = job_is_live_sql(),
-    );
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    abandon_open_locked(
+        db,
+        CDispatchedJob::ClusterAttempt
+            .is_null()
+            .and(Expr::cust(job_is_live_sql()).not()),
+        Some(LOST_DISPATCH_CLOSE_CHUNK),
+    )
+    .await
+}
 
-    abandon_open_returning_keys(db, Expr::cust(chunk)).await
+/// Lock the rows first, then close them in the second statement. A single UPDATE can wait for row
+/// locks and recheck the rows themselves, but that UPDATE can read `worker_connection` from an old
+/// snapshot. Then that UPDATE can close rows that a reclaim moved to the open connection in the
+/// meantime. The second statement can read with a new snapshot and confirm the move.
+async fn abandon_open_locked<C>(
+    db: &C,
+    scope: Expr,
+    limit: Option<u64>,
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    let locked: Vec<DispatchedJobId> = EDispatchedJob::find()
+        .select_only()
+        .column(CDispatchedJob::Id)
+        .filter(scope.clone())
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .order_by_asc(CDispatchedJob::Id)
+        .limit(limit)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple()
+        .all(&txn)
+        .await?;
+    let keys = if locked.is_empty() {
+        Vec::new()
+    } else {
+        abandon_open_returning_keys(&txn, id_is_any(&locked).and(scope)).await?
+    };
+    txn.commit().await?;
+
+    Ok(keys)
 }
 
 pub async fn abandon_unreported_jobs<C: ConnectionTrait>(
@@ -405,10 +448,18 @@ pub async fn move_open_jobs_to_connection<C: ConnectionTrait>(
         return Ok(Vec::new());
     }
 
+    let locked_in_id_order = Query::select()
+        .column(CDispatchedJob::Id)
+        .from(EDispatchedJob)
+        .and_where(id_is_any(listed))
+        .and_where(CDispatchedJob::WorkerId.eq(worker_id))
+        .and_where(CDispatchedJob::FinishedAt.is_null())
+        .order_by(CDispatchedJob::Id, sea_orm::Order::Asc)
+        .lock(LockType::NoKeyUpdate)
+        .to_owned();
     let moved = EDispatchedJob::update_many()
         .col_expr(CDispatchedJob::WorkerConnection, Expr::value(connection))
-        .filter(id_is_any(listed))
-        .filter(CDispatchedJob::WorkerId.eq(worker_id))
+        .filter(CDispatchedJob::Id.in_subquery(locked_in_id_order))
         .filter(CDispatchedJob::FinishedAt.is_null())
         .exec_with_returning(db)
         .await?;
@@ -543,13 +594,16 @@ mod tests {
         shared_build: DerivationBuildId,
         output_names_to_substitute: Option<Vec<&str>>,
     ) -> bool {
-        let row = build_assignment(
-            evaluation,
-            db.project_of(evaluation).await,
-            db.task_of(evaluation).await,
-            shared_build,
-            gradient_types::now(),
-        );
+        let row = MDispatchedJob {
+            worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
+            ..build_assignment(
+                evaluation,
+                db.project_of(evaluation).await,
+                db.task_of(evaluation).await,
+                shared_build,
+                gradient_types::now(),
+            )
+        };
         let gate = ClaimGate::Build {
             shared_build,
             output_names_to_substitute: output_names_to_substitute
@@ -631,12 +685,15 @@ mod tests {
     }
 
     async fn eval_row(db: &TestDatabase, evaluation: EvaluationId) -> MDispatchedJob {
-        eval_assignment(
-            evaluation,
-            db.project_of(evaluation).await,
-            db.task_of(evaluation).await,
-            gradient_types::now(),
-        )
+        MDispatchedJob {
+            worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
+            ..eval_assignment(
+                evaluation,
+                db.project_of(evaluation).await,
+                db.task_of(evaluation).await,
+                gradient_types::now(),
+            )
+        }
     }
 
     async fn claim_eval(db: &TestDatabase, evaluation: EvaluationId) -> bool {
@@ -1029,6 +1086,72 @@ mod tests {
         assert_eq!(rows[&other_worker], (true, Some(old)));
         assert!(!rows[&unlisted].0);
         assert!(!rows[&held].0);
+    }
+
+    async fn sessions_waiting_on_a_lock(db: &TestDatabase) -> usize {
+        db.texts(
+            "SELECT pid::text FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        .await
+        .len()
+    }
+
+    #[tokio::test]
+    async fn a_close_waiting_on_a_reclaim_move_keeps_the_row_the_move_put_on_an_open_connection() {
+        let now = gradient_types::now();
+        let row = DispatchedJobId::now_v7();
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .eval_assignment()
+            .assignment_option(move |a| {
+                a.id = row;
+                a.worker_id = "w1".into();
+                a.job_id = Some(format!("k-{row}"));
+            })
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let past = now - chrono::Duration::minutes(5);
+        let lapsed = connection(&conn, "w1", Some(past), Some(past)).await;
+        let new = connection(&conn, "w1", None, None).await;
+        stamp(&db, row, lapsed).await;
+
+        let mover = conn.begin().await.expect("the move transaction opens");
+        let moved = move_open_jobs_to_connection(&mover, "w1", &[row], new)
+            .await
+            .expect("the move runs");
+        let sweep = tokio::spawn({
+            let conn = conn.clone();
+            async move { abandon_open_assignments_for_inactive_workers(&conn).await }
+        });
+        let unreclaimed = tokio::spawn({
+            let conn = conn.clone();
+            async move { abandon_jobs_on_closed_connections(&conn, &[row]).await }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sessions_waiting_on_a_lock(&db).await < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "both closes wait on the row lock of the move"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        mover.commit().await.expect("the move commits");
+        let swept = sweep.await.expect("the sweep task").expect("the sweep runs");
+        let unreclaimed = unreclaimed
+            .await
+            .expect("the close task")
+            .expect("the close runs");
+
+        let after = db.find::<EDispatchedJob>(row).await.expect("the row");
+        db.finish().await;
+        assert_eq!(moved, [row]);
+        assert!(swept.is_empty() && unreclaimed.is_empty());
+        assert_eq!(
+            (after.finished_at, after.worker_connection),
+            (None, Some(new))
+        );
     }
 
     #[tokio::test]
