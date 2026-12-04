@@ -47,13 +47,25 @@ crate::sql_fn! {
         status_write = StatusWrite::build(BuildStatus::SUBSTITUTE_CREATED);
 }
 
+/// Presence covers copies from any project. Needed outputs come from a never-copy upstream or from
+/// a copy that all projects with a live job trust. Otherwise keep a Substitute job in the build.
+/// Let that job copy the path for those projects.
 pub async fn substitute_cache_available_shared_builds<C: ConnectionTrait>(
     db: &C,
     derivations: &[DerivationId],
+    trusted_cached_outputs: &[(DerivationId, String)],
 ) -> Result<Vec<TransitionChange>, DbErr> {
     let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
+    let (owners, names): (Vec<uuid::Uuid>, Vec<String>) = trusted_cached_outputs
+        .iter()
+        .map(|(derivation, name)| (derivation.into_inner(), name.clone()))
+        .unzip();
     let rows = db
-        .query_all_raw(SUBSTITUTE_CACHE_AVAILABLE_SHARED_BUILDS.bind([ids.into()]))
+        .query_all_raw(SUBSTITUTE_CACHE_AVAILABLE_SHARED_BUILDS.bind([
+            ids.into(),
+            owners.into(),
+            names.into(),
+        ]))
         .await?;
 
     Ok(returned_transitions(rows))
@@ -67,17 +79,27 @@ fn substitute_cache_available_shared_builds_sql() -> String {
             updated_at = (now() AT TIME ZONE 'UTC')
         WHERE db.derivation = ANY($1::uuid[]) AND db.status IN ({unstarted})
           AND db.cache_available AND {present}
+          AND NOT EXISTS (
+            SELECT 1 FROM derivation_output o
+            WHERE o.derivation = db.derivation AND o.name <> ALL(db.unneeded_outputs)
+              AND NOT {held}
+              AND NOT EXISTS (
+                SELECT 1 FROM unnest($2::uuid[], $3::text[]) AS trusted(derivation, name)
+                WHERE trusted.derivation = o.derivation AND trusted.name = o.name))
         RETURNING db.derivation, old.status AS from_status, db.status AS to_status
         "#,
         substituted = crate::sql::status::to(BuildStatus::SUBSTITUTE_SHARED),
         unstarted = crate::sql::status::from(BuildStatus::SUBSTITUTE_SHARED),
         present = crate::graph::predicates::present_predicate("db"),
+        held = crate::graph::predicates::sql_condition_for_external_output_from_never_copy_upstream(
+            "o"
+        ),
     )
 }
 
 crate::sql_fn! {
     SUBSTITUTE_CACHE_AVAILABLE_SHARED_BUILDS = substitute_cache_available_shared_builds_sql,
-        params = [DerivationIds(64)],
+        params = [DerivationIds(64), DerivationIds(64), Texts("out", 64)],
         status_write = StatusWrite::build(BuildStatus::SUBSTITUTE_SHARED);
 }
 
