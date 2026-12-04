@@ -66,6 +66,7 @@ use authorization::{RateLimitBucketOwner, WebSocketCredentialRecheckDependencies
 use endpoints::caches::binary_cache_browser_redirect;
 use endpoints::{handle_404, metrics};
 use gradient_core::{InitError, ServerState};
+use gradient_db::server_instance::LockedServerInstance;
 use gradient_scheduler::Scheduler;
 use gradient_util::supervision::ChildSpec;
 use gradient_wire::{PerIpLimiter, ProtoLimiter};
@@ -716,6 +717,7 @@ pub async fn serve_web(
     state: Arc<ServerState>,
     scheduler: Arc<Scheduler>,
     listener: tokio::net::TcpListener,
+    server_instance: Arc<LockedServerInstance>,
 ) -> std::io::Result<()> {
     let sessions = gradient_proto::SessionsHandle::new();
     let app = create_router_with_scheduler(
@@ -724,38 +726,6 @@ pub async fn serve_web(
         Arc::clone(&sessions),
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-
-    match gradient_db::maintenance::recovery::recover_interrupted_work(&state.worker_db).await {
-        Ok(r) => {
-            if !r.kept.is_empty()
-                || r.attempts_aborted > 0
-                || r.builds_requeued > 0
-                || r.builds_unpromoted > 0
-                || r.evals_requeued > 0
-                || r.cluster_attempts_closed > 0
-                || !r.kept_attempt_members.is_empty()
-                || r.connections_closed > 0
-            {
-                tracing::warn!(
-                    assignments_kept = r.kept.len(),
-                    attempts_aborted = r.attempts_aborted,
-                    builds_requeued = r.builds_requeued,
-                    builds_unpromoted = r.builds_unpromoted,
-                    evals_requeued = r.evals_requeued,
-                    cluster_attempts_closed = r.cluster_attempts_closed,
-                    multi_node_members_kept = r.kept_attempt_members.len(),
-                    clusters_requeued = r.clusters_requeued,
-                    clusters_aborted = r.clusters_aborted,
-                    connections_closed = r.connections_closed,
-                    "recovered interrupted work from previous process"
-                );
-            }
-            scheduler
-                .expect_reclaims(r.kept, r.kept_attempt_members)
-                .await;
-        }
-        Err(e) => tracing::error!(error = ?e, "failed to recover interrupted work"),
-    }
 
     match gradient_db::evaluations::draining::resume_drained_evals(&state.worker_db).await {
         Ok(n) if n > 0 => {
@@ -796,6 +766,22 @@ pub async fn serve_web(
     shutdown
         .cancel_and_drain(gradient_util::supervision::GRACEFUL_SERVER_SHUTDOWN_TIME_BUDGET)
         .await;
+
+    let ended = server_instance
+        .release_lock_and_end_instance(
+            &state.worker_db,
+            Duration::from_secs(state.config.proto.assignment_reclaim_grace_secs),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+    if let Some(ended) = ended {
+        tracing::info!(
+            server_instance = %server_instance.id(),
+            connections_closed = ended.connections_closed,
+            cluster_attempts_closed = ended.clusters.attempts_closed,
+            "ended server instance"
+        );
+    }
 
     serve_result
 }

@@ -9,7 +9,7 @@
 //! A flip is holding its shared build's key exclusively until commit.
 //! A seed is holding its dependencies' keys shared, and the second one is waiting for the first.
 
-pub const SHARED_BUILD_LOCK_NAMESPACE: i32 = 643;
+use crate::advisory_locks::SHARED_BUILD_LOCK_NAMESPACE;
 
 pub(crate) fn advisory_filter(
     shared_builds_param: &str,

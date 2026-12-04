@@ -44,6 +44,7 @@ chrono                = { workspace = true }
 futures               = { workspace = true }
 harmonia-file-nar              = { workspace = true }
 hex                   = { workspace = true }
+sha2                  = { workspace = true }
 reqwest               = { workspace = true }
 utoipa            = { workspace = true }
 sea-orm               = { workspace = true }

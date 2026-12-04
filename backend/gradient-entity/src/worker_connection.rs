@@ -5,10 +5,36 @@
  */
 
 use chrono::NaiveDateTime;
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::WorkerConnectionId;
+use crate::ids::{ServerInstanceId, WorkerConnectionId};
+
+#[repr(i16)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    DeriveActiveEnum,
+    EnumIter,
+    Deserialize,
+    Serialize,
+    IntoPrimitive,
+    TryFromPrimitive,
+)]
+#[sea_orm(rs_type = "i16", db_type = "SmallInteger")]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionCloseReason {
+    #[sea_orm(num_value = 0)]
+    Disconnected = 0,
+    #[sea_orm(num_value = 1)]
+    Moved = 1,
+    #[sea_orm(num_value = 2)]
+    ServerEnded = 2,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "worker_connection")]
@@ -19,7 +45,9 @@ pub struct Model {
     pub connected_at: NaiveDateTime,
     pub disconnected_at: Option<NaiveDateTime>,
     pub capabilities: Json,
-    pub reason: Option<i16>,
+    pub reason: Option<ConnectionCloseReason>,
+    pub server_instance: Option<ServerInstanceId>,
+    pub jobs_held_until: Option<NaiveDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

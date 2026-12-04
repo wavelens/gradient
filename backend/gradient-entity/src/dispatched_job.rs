@@ -9,7 +9,9 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ClusterAttemptId, DispatchedJobId, EvaluationId, ProjectId, TaskId};
+use crate::ids::{
+    ClusterAttemptId, DispatchedJobId, EvaluationId, ProjectId, TaskId, WorkerConnectionId,
+};
 
 #[repr(i16)]
 #[derive(
@@ -98,6 +100,7 @@ pub struct Model {
     pub dependency_count: Option<i32>,
     pub cluster_attempt: Option<ClusterAttemptId>,
     pub worker_elapsed_ms: Option<i64>,
+    pub worker_connection: Option<WorkerConnectionId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

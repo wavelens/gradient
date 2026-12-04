@@ -6,6 +6,7 @@
 
 //! The `evaluation_shared_build_*` triggers are the only writers of the ledger.
 
+use crate::advisory_locks::FOLD_LOCK;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
@@ -58,11 +59,11 @@ crate::sql! {
         tier = Bulk;
 
     FOLD_LOCK_TRY = "SELECT pg_try_advisory_xact_lock($1) AS locked",
-        params = [Int(640)],
+        params = [Int(FOLD_LOCK)],
         tier = Hot;
 
     FOLD_LOCK_WAIT = "SELECT pg_advisory_xact_lock($1)",
-        params = [Int(640)],
+        params = [Int(FOLD_LOCK)],
         tier = Hot;
 
     // SKIP LOCKED is keeping the fold and the recount from waiting on an evaluation row.
@@ -165,8 +166,6 @@ fn in_flight_evals_sql() -> String {
         crate::sql::status::eval_in(&EvaluationStatus::ACTIVE),
     )
 }
-
-const FOLD_LOCK: i64 = 640;
 
 fn uuids(evaluations: &[EvaluationId]) -> Value {
     evaluations
