@@ -581,7 +581,7 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
     let Some(c) = caps else {
         return match job {
             PendingJob::Exec(_) => false,
-            PendingJob::Eval(j) => j.job.nix_channels.is_none(),
+            PendingJob::Eval(j) => !has_nix_channels(&j.job),
             PendingJob::Build(_) => true,
         };
     };
@@ -590,11 +590,18 @@ fn job_eligible_for_caps(job: &PendingJob, caps: Option<&WorkerCaps>) -> bool {
         && match job {
             PendingJob::Exec(j) => j.fits(c),
             PendingJob::Eval(j) => {
-                j.job.nix_channels.is_none()
+                !has_nix_channels(&j.job)
                     || c.protocol_version >= gradient_wire::types::NIX_CHANNELS_SINCE
             }
             PendingJob::Build(j) => c.can_run_build(&j.job),
         }
+}
+
+/// An empty list can mean a project with the Nix channels setting on and no channels. Workers below protocol version 71 can still evaluate these jobs for repositories with flake.nix. Only jobs with one or more channels wait for new workers.
+fn has_nix_channels(job: &FlakeJob) -> bool {
+    job.nix_channels
+        .as_ref()
+        .is_some_and(|channels| !channels.is_empty())
 }
 
 pub(crate) struct AbortedJobs {
@@ -2567,11 +2574,20 @@ mod tests {
 
     #[test]
     fn nix_channels_requires_protocol_71() {
+        let with_nix_channels = |channels: Vec<gradient_wire::types::NixChannelInput>| {
+            let mut job = eval_job(ProjectId::now_v7());
+            if let PendingJob::Eval(j) = &mut job {
+                j.job.nix_channels = Some(channels);
+            }
+            job
+        };
         let without_channels = eval_job(ProjectId::now_v7());
-        let mut with_channels = eval_job(ProjectId::now_v7());
-        if let PendingJob::Eval(j) = &mut with_channels {
-            j.job.nix_channels = Some(vec![]);
-        }
+        let setting_on_without_channels = with_nix_channels(Vec::new());
+        let with_channels = with_nix_channels(vec![gradient_wire::types::NixChannelInput {
+            name: "nixpkgs".into(),
+            url: "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz".into(),
+            pin: None,
+        }]);
         let mut caps = WorkerCaps {
             capabilities: GradientCapabilities {
                 eval: true,
@@ -2583,8 +2599,13 @@ mod tests {
         };
 
         assert!(job_eligible_for_caps(&without_channels, None));
+        assert!(job_eligible_for_caps(&setting_on_without_channels, None));
         assert!(!job_eligible_for_caps(&with_channels, None));
         assert!(job_eligible_for_caps(&without_channels, Some(&caps)));
+        assert!(job_eligible_for_caps(
+            &setting_on_without_channels,
+            Some(&caps)
+        ));
         assert!(!job_eligible_for_caps(&with_channels, Some(&caps)));
         caps.protocol_version = 71;
         assert!(job_eligible_for_caps(&with_channels, Some(&caps)));
