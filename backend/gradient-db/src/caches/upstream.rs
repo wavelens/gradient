@@ -196,6 +196,23 @@ pub async fn clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_
     Ok(())
 }
 
+crate::sql! {
+    INSERT_RUNTIME_DEP_RECHECK_FOR_UPSTREAM = "INSERT INTO derivation_build_pending_missing_runtime_deps_recheck (derivation) \
+         SELECT DISTINCT o.derivation FROM derivation_output o \
+         WHERE o.verified_by_upstream = $1 AND o.external_url IS NOT NULL",
+        params = [NewUuid];
+}
+
+pub async fn insert_runtime_dep_recheck_for_upstream<C: ConnectionTrait>(
+    db: &C,
+    upstream: CacheUpstreamId,
+) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(INSERT_RUNTIME_DEP_RECHECK_FOR_UPSTREAM.bind([upstream.into_inner().into()]))
+        .await?
+        .rows_affected())
+}
+
 crate::sql_fn! {
     UPSTREAM_ENDPOINTS_FOR_PROJECT = || upstream_endpoints_sql(60),
         params = [ProjectId];

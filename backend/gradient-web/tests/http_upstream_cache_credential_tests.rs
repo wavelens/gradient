@@ -789,3 +789,120 @@ async fn adding_upstream_cache_beyond_per_cache_limit_is_refused_with_403_and_no
     );
     setup.db.finish().await;
 }
+
+async fn add_upstream_cache_with_held_derivation(setup: &Setup) -> (CacheUpstreamId, DerivationId) {
+    use gradient_entity::{derivation, derivation_output};
+    use sea_orm::ActiveValue::Set;
+
+    setup
+        .add_id(http_upstream(
+            "never copy",
+            "https://127.0.0.1:1/",
+            Value::Null,
+        ))
+        .await;
+    let upstream = setup.stored_one().await.id;
+    setup
+        .db
+        .execute(&format!(
+            "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{upstream}'"
+        ))
+        .await;
+    let derivation_id = DerivationId::now_v7();
+    gradient_db::rows::insert::<derivation::Entity, _>(
+        &setup.connection,
+        gradient_fixtures::rows::derivation_named(derivation_id, "held"),
+    )
+    .await
+    .expect("test step succeeds");
+    let output = gradient_db::rows::insert::<derivation_output::Entity, _>(
+        &setup.connection,
+        gradient_fixtures::rows::derivation_output(derivation_id, "a4a4", Some(5)),
+    )
+    .await
+    .expect("test step succeeds");
+    gradient_db::rows::update::<derivation_output::Entity, _>(
+        &setup.connection,
+        derivation_output::ActiveModel {
+            id: Set(output.id),
+            external_url: Set(Some("https://127.0.0.1:1/nar/a4a4.nar".into())),
+            verified_by_upstream: Set(Some(upstream)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("test step succeeds");
+    setup
+        .db
+        .execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+        .await;
+
+    (upstream, derivation_id)
+}
+
+async fn queued_runtime_dep_rechecks(setup: &Setup) -> Vec<String> {
+    setup
+        .db
+        .texts(
+            "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck ORDER BY 1",
+        )
+        .await
+}
+
+#[tokio::test]
+async fn deactivating_the_upstream_queues_a_recheck() {
+    let setup = Setup::new().await;
+    let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
+
+    setup
+        .patch(&upstream.to_string(), json!({"display_name": "renamed"}))
+        .await
+        .assert_status_ok();
+    let after_rename = queued_runtime_dep_rechecks(&setup).await;
+    setup
+        .patch(&upstream.to_string(), json!({"active": false}))
+        .await
+        .assert_status_ok();
+    let after_deactivation = queued_runtime_dep_rechecks(&setup).await;
+    setup.db.finish().await;
+
+    assert_eq!(
+        (after_rename, after_deactivation),
+        (Vec::<String>::new(), vec![held.to_string()])
+    );
+}
+
+#[tokio::test]
+async fn deleting_the_upstream_queues_a_recheck() {
+    let setup = Setup::new().await;
+    let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
+
+    setup
+        .server
+        .delete(&format!("{}/{upstream}", Setup::upstreams_path()))
+        .add_header("authorization", &setup.auth)
+        .await
+        .assert_status_ok();
+    let queued = queued_runtime_dep_rechecks(&setup).await;
+    setup.db.finish().await;
+
+    assert_eq!(queued, vec![held.to_string()]);
+}
+
+#[tokio::test]
+async fn changing_the_url_of_a_never_copy_upstream_queues_a_recheck() {
+    let setup = Setup::new().await;
+    let (upstream, held) = add_upstream_cache_with_held_derivation(&setup).await;
+
+    setup
+        .patch(
+            &upstream.to_string(),
+            json!({"url": "https://127.0.0.1:1/other"}),
+        )
+        .await
+        .assert_status_ok();
+    let queued = queued_runtime_dep_rechecks(&setup).await;
+    setup.db.finish().await;
+
+    assert_eq!(queued, vec![held.to_string()]);
+}

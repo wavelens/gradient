@@ -305,6 +305,18 @@ impl<'a> StateApplicator<'a> {
         cache_name: &str,
         upstream_caches: &[StateUpstream],
     ) -> Result<(), DynError> {
+        let never_copy_upstreams = ECacheUpstream::find()
+            .filter(CCacheUpstream::Cache.eq(cache_id))
+            .filter(CCacheUpstream::NeverCopyToCache.eq(true))
+            .all(self.db)
+            .await?;
+        for upstream in never_copy_upstreams {
+            gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(
+                self.db,
+                upstream.id,
+            )
+            .await?;
+        }
         ECacheUpstream::delete_many()
             .filter(CCacheUpstream::Cache.eq(cache_id))
             .exec(self.db)
@@ -840,6 +852,70 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(found, HashSet::from(["https://attic.example".to_owned()]));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn removing_never_copy_cache_queues_derivations_for_recheck() {
+        let db = TestDatabase::create().await;
+        let connection = db.connection();
+        rows::user()
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        let cache = rows::cache()
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        let upstream = CacheUpstreamId::now_v7();
+        cache_upstream::Model {
+            never_copy_to_cache: true,
+            ..rows::external_upstream(upstream, cache.id, "https://cache.example", "cache:key")
+        }
+        .into_active_model()
+        .insert(&connection)
+        .await
+        .unwrap();
+        let held = DerivationId::now_v7();
+        rows::derivation_named(held, "held")
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        derivation_output::Model {
+            external_url: Some("https://cache.example/nar/a4a4.nar".into()),
+            verified_by_upstream: Some(upstream),
+            ..rows::derivation_output(held, "a4a4", Some(5))
+        }
+        .into_active_model()
+        .insert(&connection)
+        .await
+        .unwrap();
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+
+        let transaction = sea_orm::TransactionTrait::begin(&connection).await.unwrap();
+        let app = StateApplicator {
+            db: &transaction,
+            crypt_secret_file: "",
+            credentials_dir: Path::new(""),
+            email_enabled: false,
+            user_url_destination_allowlist: &Default::default(),
+        };
+        app.apply_upstream_caches(cache.id, &cache.name, &[])
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        assert_eq!(
+            db.texts(
+                "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck"
+            )
+            .await,
+            [held.to_string()]
+        );
         db.finish().await;
     }
 

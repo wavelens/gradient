@@ -453,14 +453,32 @@ pub async fn retire_outputs(
     txn: &DatabaseTransaction,
     content: &StoreContentToRetire,
 ) -> Result<Retired, DbErr> {
+    match read_output_completeness(txn, content).await? {
+        Some(retire) => retire.retire_outputs(txn).await,
+        None => Ok(Retired::default()),
+    }
+}
+
+/// Callers read this before they clear anything that can make outputs present, such as an upstream hold. That clear can remove completeness and runtime dependents then become incomplete.
+pub struct RetireOutputs {
+    cached_path_ids: Vec<CachedPathId>,
+    owners: Vec<DerivationId>,
+    gone: Vec<DerivationId>,
+    was_complete: BTreeSet<DerivationId>,
+}
+
+pub async fn read_output_completeness(
+    txn: &DatabaseTransaction,
+    content: &StoreContentToRetire,
+) -> Result<Option<RetireOutputs>, DbErr> {
     let hashes = content.store_hashes_of_touched_cached_paths(txn).await?;
     if hashes.is_empty() {
-        return Ok(Retired::default());
+        return Ok(None);
     }
 
     txn.execute_raw(LOCK_CACHED_PATHS.bind([hashes.clone().into()]))
         .await?;
-    let ids = content.cached_path_ids(txn).await?;
+    let cached_path_ids = content.cached_path_ids(txn).await?;
     let graph_hashes = &content
         .store_hashes_without_cached_path_after_retire(txn)
         .await?;
@@ -475,27 +493,39 @@ pub async fn retire_outputs(
     let was_complete: BTreeSet<DerivationId> =
         complete_among(txn, &gone).await?.into_iter().collect();
 
-    let unreferenced_cached_path_object_storage_keys: Vec<String> = if ids.is_empty() {
-        Vec::new()
-    } else {
-        txn.query_all_raw(
-            DELETE_CACHED_PATHS_BY_ID_RETURNING_UNREFERENCED_OBJECT_KEYS
-                .bind([cached_path_ids_value(&ids)]),
-        )
-        .await?
-        .iter()
-        .filter_map(|r| r.try_get::<String>("", "nar_object_storage_key").ok())
-        .collect()
-    };
+    Ok(Some(RetireOutputs {
+        cached_path_ids,
+        owners,
+        gone,
+        was_complete,
+    }))
+}
 
-    let incomplete = lost_completeness(txn, &gone, &was_complete).await?;
-    let transitions = retire_shared_builds(txn, &gone, &incomplete, &owners).await?;
+impl RetireOutputs {
+    pub async fn retire_outputs(self, txn: &DatabaseTransaction) -> Result<Retired, DbErr> {
+        let unreferenced_cached_path_object_storage_keys: Vec<String> =
+            if self.cached_path_ids.is_empty() {
+                Vec::new()
+            } else {
+                txn.query_all_raw(
+                    DELETE_CACHED_PATHS_BY_ID_RETURNING_UNREFERENCED_OBJECT_KEYS
+                        .bind([cached_path_ids_value(&self.cached_path_ids)]),
+                )
+                .await?
+                .iter()
+                .filter_map(|r| r.try_get::<String>("", "nar_object_storage_key").ok())
+                .collect()
+            };
 
-    Ok(Retired {
-        unreferenced_cached_path_object_storage_keys,
-        incomplete,
-        transitions,
-    })
+        let incomplete = lost_completeness(txn, &self.gone, &self.was_complete).await?;
+        let transitions = retire_shared_builds(txn, &self.gone, &incomplete, &self.owners).await?;
+
+        Ok(Retired {
+            unreferenced_cached_path_object_storage_keys,
+            incomplete,
+            transitions,
+        })
+    }
 }
 
 pub(crate) async fn lost_completeness(
