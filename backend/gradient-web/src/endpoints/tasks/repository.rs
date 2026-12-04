@@ -424,6 +424,11 @@ pub async fn save_task_repository_connection_and_commit_status(
         task.report_status && connection.as_ref().is_some_and(|row| row.reports_status)
     });
     check_report_status_is_possible(connection.as_ref(), report_status)?;
+    if !connection.as_ref().is_some_and(|row| row.reports_status)
+        && gradient_db::actions::has_active_open_pr(&db.web_db, task.id).await?
+    {
+        return Err(GitHostConnectionRefusal::OpenPullRequestNeedsReportStatus.into());
+    }
 
     let mut active: ATask = task.into();
     active.git_host_connection = Set(connection.as_ref().map(|row| row.id));

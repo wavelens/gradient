@@ -87,8 +87,12 @@ fn with_task_member(db: MockDatabase) -> MockDatabase {
 }
 
 fn with_task_edit(db: MockDatabase) -> MockDatabase {
+    with_given_task_edit(db, task())
+}
+
+fn with_given_task_edit(db: MockDatabase, task: gradient_entity::task::Model) -> MockDatabase {
     db.append_query_results([vec![project()]])
-        .append_query_results([vec![task()]])
+        .append_query_results([vec![task]])
         .append_query_results([vec![project_member(BASE_ROLE_ADMIN_ID)]])
         .append_query_results([vec![admin_role()]])
 }
@@ -906,24 +910,21 @@ fn build_task_repository_grant_for_git_host_connection(
     }
 }
 
-fn build_open_pull_request_action_request_body_with_git_host_connection(
-    connection: GitHostConnectionId,
-) -> Value {
-    json!({
-        "name": "update-inputs",
-        "config": { "type": "open_pr", "git_host_connection_id": connection },
-    })
+fn open_pull_request_action_request_body() -> Value {
+    json!({ "name": "update-inputs", "config": { "type": "open_pr" } })
+}
+
+fn task_with_git_host_connection(connection: GitHostConnectionId) -> gradient_entity::task::Model {
+    gradient_entity::task::Model {
+        git_host_connection: Some(connection),
+        ..task()
+    }
 }
 
 #[tokio::test]
-async fn open_pull_request_action_with_instance_connection_is_refused_without_repository_grant() {
+async fn open_pr_action_without_git_host_is_rejected() {
     let session_id = SessionId::now_v7();
-    let connection = build_instance_gitea_connection_for_task_repository_host();
-    let db = with_task_edit(with_auth(mock_db(), session_id))
-        .append_query_results([vec![connection.clone()]])
-        .append_query_results([vec![project()]])
-        .append_query_results([Vec::<git_host_connection_repository_grant::Model>::new()])
-        .into_connection();
+    let db = with_task_edit(with_auth(mock_db(), session_id)).into_connection();
 
     let res = make_test_server(db.clone())
         .post(BASE_URL)
@@ -931,7 +932,64 @@ async fn open_pull_request_action_with_instance_connection_is_refused_without_re
             "authorization",
             format!("Bearer {}", make_token(session_id)),
         )
-        .json(&build_open_pull_request_action_request_body_with_git_host_connection(connection.id))
+        .json(&open_pull_request_action_request_body())
+        .await;
+
+    res.assert_status_bad_request();
+    assert_eq!(
+        res.json::<Value>()["message"],
+        "Select a connection to a Git host on the task before adding a pull request action."
+    );
+    assert!(!format!("{:?}", db.into_transaction_log()).contains(r#"INSERT INTO \"task_action\""#));
+}
+
+#[tokio::test]
+async fn reactivate_open_pr_action_without_git_host_is_rejected() {
+    let session_id = SessionId::now_v7();
+    let paused = task_action::Model {
+        action_type: ActionType::OpenPr,
+        config: json!({ "type": "open_pr" }),
+        events: json!([]),
+        active: false,
+        ..send_mail_action_row()
+    };
+    let db = with_task_edit(with_auth(mock_db(), session_id))
+        .append_query_results([vec![paused]])
+        .into_connection();
+
+    let res = make_test_server(db.clone())
+        .patch(&format!("{BASE_URL}/{}", action_id()))
+        .add_header(
+            "authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .json(&json!({ "active": true }))
+        .await;
+
+    res.assert_status_bad_request();
+    assert!(!format!("{:?}", db.into_transaction_log()).contains(r#"UPDATE \"task_action\""#));
+}
+
+#[tokio::test]
+async fn open_pr_refused_for_instance_connection_without_repository_grant() {
+    let session_id = SessionId::now_v7();
+    let connection = build_instance_gitea_connection_for_task_repository_host();
+    let db = with_given_task_edit(
+        with_auth(mock_db(), session_id),
+        task_with_git_host_connection(connection.id),
+    )
+    .append_query_results([vec![connection.clone()]])
+    .append_query_results([vec![project()]])
+    .append_query_results([Vec::<git_host_connection_repository_grant::Model>::new()])
+    .into_connection();
+
+    let res = make_test_server(db.clone())
+        .post(BASE_URL)
+        .add_header(
+            "authorization",
+            format!("Bearer {}", make_token(session_id)),
+        )
+        .json(&open_pull_request_action_request_body())
         .await;
 
     res.assert_status(axum::http::StatusCode::FORBIDDEN);
@@ -944,24 +1002,27 @@ async fn open_pull_request_action_with_instance_connection_is_refused_without_re
 }
 
 #[tokio::test]
-async fn open_pull_request_action_with_instance_connection_succeeds_with_repository_grant() {
+async fn open_pr_action_with_instance_connection_repository_grant_succeeds() {
     let session_id = SessionId::now_v7();
     let connection = build_instance_gitea_connection_for_task_repository_host();
     let stored = task_action::Model {
         name: "update-inputs".into(),
         action_type: ActionType::OpenPr,
-        config: json!({ "type": "open_pr", "git_host_connection_id": connection.id }),
+        config: json!({ "type": "open_pr" }),
         events: json!([]),
         ..send_mail_action_row()
     };
-    let db = with_task_edit(with_auth(mock_db(), session_id))
-        .append_query_results([vec![connection.clone()]])
-        .append_query_results([vec![project()]])
-        .append_query_results([vec![build_task_repository_grant_for_git_host_connection(
-            connection.id,
-        )]])
-        .append_query_results([Vec::<task_action::Model>::new()])
-        .append_query_results([vec![stored]]);
+    let db = with_given_task_edit(
+        with_auth(mock_db(), session_id),
+        task_with_git_host_connection(connection.id),
+    )
+    .append_query_results([vec![connection.clone()]])
+    .append_query_results([vec![project()]])
+    .append_query_results([vec![build_task_repository_grant_for_git_host_connection(
+        connection.id,
+    )]])
+    .append_query_results([Vec::<task_action::Model>::new()])
+    .append_query_results([vec![stored]]);
 
     let res = make_test_server(db.into_connection())
         .post(BASE_URL)
@@ -969,7 +1030,7 @@ async fn open_pull_request_action_with_instance_connection_succeeds_with_reposit
             "authorization",
             format!("Bearer {}", make_token(session_id)),
         )
-        .json(&build_open_pull_request_action_request_body_with_git_host_connection(connection.id))
+        .json(&open_pull_request_action_request_body())
         .await;
 
     res.assert_status_ok();
@@ -980,22 +1041,24 @@ async fn open_pull_request_action_with_instance_connection_succeeds_with_reposit
 }
 
 #[tokio::test]
-async fn updating_open_pull_request_action_to_instance_owned_git_host_connection_without_repository_grant_is_refused()
- {
+async fn update_open_pr_refused_without_repository_grant() {
     let session_id = SessionId::now_v7();
     let connection = build_instance_gitea_connection_for_task_repository_host();
     let existing = task_action::Model {
         action_type: ActionType::OpenPr,
-        config: json!({ "type": "open_pr", "git_host_connection_id": GitHostConnectionId::now_v7() }),
+        config: json!({ "type": "open_pr" }),
         events: json!([]),
         ..send_mail_action_row()
     };
-    let db = with_task_edit(with_auth(mock_db(), session_id))
-        .append_query_results([vec![existing]])
-        .append_query_results([vec![connection.clone()]])
-        .append_query_results([vec![project()]])
-        .append_query_results([Vec::<git_host_connection_repository_grant::Model>::new()])
-        .into_connection();
+    let db = with_given_task_edit(
+        with_auth(mock_db(), session_id),
+        task_with_git_host_connection(connection.id),
+    )
+    .append_query_results([vec![existing]])
+    .append_query_results([vec![connection.clone()]])
+    .append_query_results([vec![project()]])
+    .append_query_results([Vec::<git_host_connection_repository_grant::Model>::new()])
+    .into_connection();
 
     let res = make_test_server(db.clone())
         .patch(&format!("{BASE_URL}/{}", action_id()))
@@ -1003,7 +1066,7 @@ async fn updating_open_pull_request_action_to_instance_owned_git_host_connection
             "authorization",
             format!("Bearer {}", make_token(session_id)),
         )
-        .json(&json!({ "config": { "type": "open_pr", "git_host_connection_id": connection.id } }))
+        .json(&json!({ "config": { "type": "open_pr", "update_existing": false } }))
         .await;
 
     res.assert_status(axum::http::StatusCode::FORBIDDEN);

@@ -12107,7 +12107,7 @@ paths:
       - tasks
       summary: Open a pull request from a patch
       description: |-
-        Apply a unified diff to the start commit and create or update a pull request through the Git host connection of the task's `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files.
+        Apply a unified diff to the starting commit. Use the task's connection to the Git host to create or update a pull request. The task needs an active `open_pr` action. Exec jobs use the job's evaluation commit as the start commit and can show the pull request on the job. Other callers pass `commit`. Segments in the specified `branch` use `/` as separator. All segments stay non-empty. All segments contain only letters, digits, `.`, `_` and `-`. Segments never start with `.`, never contain `..` and never end with `.lock`. Names for omitted `branch` live under `gradient/`. Git rules for branch names apply to the specified `base`. Callers that omit `branch` get a branch name from the changed paths, so the same path can update one pull request. A patch can add and change files but cannot delete files.
 
         **Access:** Members with the `triggerEvaluation` permission, or the job token of an exec job of the task.
       operationId: openTaskPullRequest
@@ -16413,11 +16413,8 @@ components:
             - send_web_request
       - type: object
         required:
-        - git_host_connection_id
         - type
         properties:
-          git_host_connection_id:
-            $ref: '#/components/schemas/GitHostConnectionId'
           generator:
             $ref: '#/components/schemas/PatchGeneratorKind'
           granularity:

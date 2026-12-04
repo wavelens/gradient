@@ -92,7 +92,7 @@ services.gradient.state = {
 | `flake_input_overrides` | attrs of submodule | `{ }` | Overrides applied when fetching flake inputs, with one entry per input name. |
 | `flake_input_overrides.<name>.keep_url` | bool | `false` | Whether to force-update this input from its flake-declared URL. |
 | `flake_input_overrides.<name>.url` | null or string | `null` | Flake reference that replaces this input. |
-| `git_host_connection` | null or string | `null` | Name of the connection for the Git host of a task. Lookup order is the task's project first, then the team for the project, then the instance. Push triggers, pull request triggers and `report_status` use this name. Team and instance connections get a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for exactly the task repository. The grant and the task disappear at the same time. Gradient won't select or link a connection automatically for declared tasks. Declared values override the UI and API. |
+| `git_host_connection` | null or string | `null` | Name of the connection for the Git host of a task. Lookup order is the task's project first, then the team for the project, then the instance. Push triggers, pull request triggers, `report_status` and `open_pr` actions use this name. Team and instance connections get a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for exactly the task repository. The grant and the task disappear at the same time. Gradient won't select or link a connection automatically for declared tasks. Declared values override the UI and API. |
 | `id` | null or string | `null` | UUID of the task. Declare a value to rename an existing task by changing its name. Evaluation and triggers carry over. Keep the task in that project. |
 | `keep_evaluations` | int | `30` | Finished evaluations stay regardless of result, up to this number. Active evaluations don't block GC and don't count toward this number. Aborted evaluations go first during GC, then the oldest evaluations. The most recent evaluation and the most recent completed evaluation always stay, even above this number. Set this number in the range 1 to `eval.maxKeep`. |
 | `multi_node_evaluation` | bool | `false` | Whether more than one eval worker may evaluate one evaluation of this task together. The server can split an evaluation only when past evaluations predict a gain. |
@@ -260,7 +260,7 @@ Trigger rules, cron syntax and pull request commands are in [Triggers](../concep
 | `send_web_request` | Required | `url`, `token_file` |
 | `send_matrix_message` | Required | `homeserver`, `room_id`, `access_token_file` |
 | `send_slack_message` | Required | `webhook_url_file` |
-| `open_pr` | Empty | `git_host_connection`, `generator`, `granularity`, `verify_gate`, `branch_pattern`, `title_template`, `body_template`, `update_existing`, see [Update Flake Inputs](../guides/flake-updates.md). `generator` is `flake_lock` (default) or `exec_tree` for the `gradient/tree.patch` output of an exec job |
+| `open_pr` | Empty | `generator`, `granularity`, `verify_gate`, `branch_pattern`, `title_template`, `body_template`, `update_existing`, see [Update Flake Inputs](../guides/flake-updates.md). `generator` is `flake_lock` (default) or `exec_tree` for the `gradient/tree.patch` output of an exec job |
 | `start_evaluation` | Required | `task`: a task of the same project, evaluated at its head commit |
 
 Event names live in the [events reference](events.md).

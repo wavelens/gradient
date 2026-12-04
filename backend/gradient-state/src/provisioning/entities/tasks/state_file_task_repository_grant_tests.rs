@@ -84,26 +84,6 @@ fn state_tasks(project: &MProject, repository: &str) -> HashMap<String, StateTas
     HashMap::from([(TASK_NAME.to_owned(), task)])
 }
 
-fn build_state_tasks_with_one_task_using_git_host_connection_only_for_open_pr(
-    project: &MProject,
-    repository: &str,
-) -> HashMap<String, StateTask> {
-    let task: StateTask = serde_json::from_value(serde_json::json!({
-        "name": TASK_NAME,
-        "project": project.name,
-        "display_name": "Deploy",
-        "repository": repository,
-        "created_by": rows::user().username,
-        "actions": [{
-            "name": "flake-update",
-            "type": "open_pr",
-            "config": { "git_host_connection": "shared" },
-        }],
-    }))
-    .unwrap();
-    HashMap::from([(TASK_NAME.to_owned(), task)])
-}
-
 async fn assert_no_task_rows_and_no_repository_grant_rows(database: &TestDatabase) {
     assert!(database.rows::<ETask>().await.is_empty());
     assert!(
@@ -428,60 +408,6 @@ async fn admin_repository_grant_stays_after_state_file_task_leaves() {
         database.rows::<EGitHostConnectionRepositoryGrant>().await,
         [admin_grant]
     );
-    database.finish().await;
-}
-
-#[tokio::test]
-async fn git_host_connection_used_only_by_open_pr_action_gets_state_file_task_repository_grant() {
-    let Setup {
-        database,
-        db,
-        project,
-    } = setup(None).await;
-    let connection = insert_shared_connection(&db, None, GitHostType::GitHub).await;
-
-    apply(
-        &db,
-        &build_state_tasks_with_one_task_using_git_host_connection_only_for_open_pr(
-            &project,
-            "https://github.com/acme/infra",
-        ),
-    )
-    .await
-    .unwrap();
-
-    let grants = database.rows::<EGitHostConnectionRepositoryGrant>().await;
-    assert_eq!(grants.len(), 1);
-    assert_eq!(grants[0].git_host_connection, connection.id);
-    assert_eq!(grants[0].repository_owner, "acme");
-    assert_eq!(grants[0].repository_name.as_deref(), Some("infra"));
-    assert_eq!(grants[0].source, RepositoryGrantSource::StateFile);
-    database.finish().await;
-}
-
-#[tokio::test]
-async fn applying_state_file_for_task_repository_grant_fails_and_stores_nothing_when_open_pr_action_connection_is_on_another_git_host()
- {
-    let Setup {
-        database,
-        db,
-        project,
-    } = setup(None).await;
-    insert_shared_connection(&db, None, GitHostType::GitHub).await;
-
-    let error = apply(
-        &db,
-        &build_state_tasks_with_one_task_using_git_host_connection_only_for_open_pr(
-            &project,
-            "https://gitlab.com/acme/infra",
-        ),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(error.contains("Task 'deploy'"), "{error}");
-    assert!(error.contains("differ"), "{error}");
-    assert_no_task_rows_and_no_repository_grant_rows(&database).await;
     database.finish().await;
 }
 

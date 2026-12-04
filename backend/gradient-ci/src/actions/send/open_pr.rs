@@ -7,7 +7,7 @@
 use crate::ActionError;
 use crate::actions::ExecutorOk;
 use crate::context::CiContext;
-use crate::task_commit_status_posting::build_task_repository_reporter_if_git_host_connection_allowed;
+use crate::task_commit_status_posting::build_task_git_host_client;
 use anyhow::{Context, Result, anyhow};
 use gradient_db::lookup::by_id;
 use gradient_git_host::reporter::parse_owner_repo;
@@ -15,8 +15,8 @@ use gradient_git_host::{BranchCommit, CommitFile, CommitIdent};
 use gradient_sources::git::is_valid_branch_name;
 use gradient_types::{
     AOpenPrState, CEvaluationInputUpdate, COpenPrState, ECommit, EEvaluation,
-    EEvaluationInputUpdate, EOpenPrState, ETask, EvaluationId, GitHostConnectionId, OpenPrStateId,
-    RepositoryLocation, TaskActionId, TaskId,
+    EEvaluationInputUpdate, EOpenPrState, ETask, EvaluationId, OpenPrStateId, RepositoryLocation,
+    TaskActionId, TaskId,
 };
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter};
@@ -40,7 +40,6 @@ pub(crate) async fn execute_open_pr(
     payload: &JsonValue,
     action_id: TaskActionId,
     task_id: TaskId,
-    git_host_connection_id: GitHostConnectionId,
     branch_pattern: &str,
     title_template: Option<&str>,
     body_template: Option<&str>,
@@ -91,12 +90,7 @@ pub(crate) async fn execute_open_pr(
         return Err(ActionError::InvalidPullRequestBranchName { branch }.into());
     }
 
-    let reporter = build_task_repository_reporter_if_git_host_connection_allowed(
-        ctx,
-        &task,
-        git_host_connection_id,
-    )
-    .await??;
+    let reporter = build_task_git_host_client(ctx, &task).await??;
     let base_branch = reporter
         .default_branch(&owner, &repo)
         .await

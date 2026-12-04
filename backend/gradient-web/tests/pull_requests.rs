@@ -20,9 +20,7 @@ use gradient_test_support::web::{
     make_test_server, make_token, spawn_loopback_http_server_with_connection_counter,
 };
 use gradient_types::consts::BASE_ROLE_ADMIN_ID;
-use gradient_types::{
-    ActionConfig, ActionType, GitHostType, PatchGeneratorKind, PrGranularity, SessionId, VerifyGate,
-};
+use gradient_types::{ActionType, GitHostType, SessionId};
 use sea_orm::MockDatabase;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -54,6 +52,22 @@ fn authorized_db_with_task(session_id: SessionId, task: task::Model) -> MockData
         .append_query_results([vec![admin_role()]])
 }
 
+fn active_open_pr_task_action() -> task_action::Model {
+    task_action::Model {
+        id: TaskActionId::now_v7(),
+        task: task_id(),
+        name: "open-pr".into(),
+        action_type: ActionType::OpenPr,
+        config: json!({ "type": "open_pr" }),
+        events: json!([]),
+        active: true,
+        created_by: user_id(),
+        created_at: test_date(),
+        updated_at: test_date(),
+        ..Default::default()
+    }
+}
+
 async fn open(db: MockDatabase, session_id: SessionId, body: Value) -> axum_test::TestResponse {
     make_test_server(db.into_connection())
         .post("/api/v1/tasks/test-project/test-task/pull-requests")
@@ -66,7 +80,7 @@ async fn open(db: MockDatabase, session_id: SessionId, body: Value) -> axum_test
 }
 
 #[tokio::test]
-async fn a_task_without_an_open_pr_action_answers_409() {
+async fn test_post_pull_request_without_open_pr_action_returns_409() {
     let session_id = SessionId::now_v7();
     let db = authorized_db(session_id).append_query_results([Vec::<task_action::Model>::new()]);
 
@@ -80,7 +94,26 @@ async fn a_task_without_an_open_pr_action_answers_409() {
     assert_eq!(res.status_code(), StatusCode::CONFLICT);
     assert_eq!(
         res.json::<Value>()["message"],
-        "There is no open_pr action on the task to specify a connection to the Git host."
+        "The task has no active open_pr action. Add one to allow pull requests."
+    );
+}
+
+#[tokio::test]
+async fn test_post_pull_request_without_git_host_returns_409() {
+    let session_id = SessionId::now_v7();
+    let db = authorized_db(session_id).append_query_results([vec![active_open_pr_task_action()]]);
+
+    let res = open(
+        db,
+        session_id,
+        json!({ "title": "update", "patch": PATCH, "commit": "a".repeat(40) }),
+    )
+    .await;
+
+    assert_eq!(res.status_code(), StatusCode::CONFLICT);
+    assert_eq!(
+        res.json::<Value>()["message"],
+        "The task has no connection to a Git host."
     );
 }
 
@@ -91,30 +124,8 @@ async fn task_with_server_disk_repository_answers_409_before_git_fetch() {
         repository: "file:owner/repo".into(),
         ..task()
     };
-    let open_pr = task_action::Model {
-        id: TaskActionId::now_v7(),
-        task: task_id(),
-        name: "open-pr".into(),
-        action_type: ActionType::OpenPr,
-        config: serde_json::to_value(ActionConfig::OpenPr {
-            git_host_connection_id: GitHostConnectionId::now_v7(),
-            generator: PatchGeneratorKind::FlakeLock,
-            granularity: PrGranularity::PerRun,
-            verify_gate: VerifyGate::Build,
-            branch_pattern: "gradient/update".into(),
-            title_template: None,
-            body_template: None,
-            update_existing: true,
-        })
-        .unwrap(),
-        events: json!([]),
-        active: true,
-        last_fired_at: None,
-        created_by: user_id(),
-        created_at: test_date(),
-        updated_at: test_date(),
-    };
-    let db = authorized_db_with_task(session_id, local_task).append_query_results([vec![open_pr]]);
+    let db = authorized_db_with_task(session_id, local_task)
+        .append_query_results([vec![active_open_pr_task_action()]]);
 
     let res = open(
         db,
@@ -200,20 +211,8 @@ async fn pull_request_via_api_using_instance_owned_git_host_connection_without_r
     let session = live_session(session_id);
     let task_on_loopback_host = task::Model {
         repository: format!("{base_url}/acme/app.git"),
+        git_host_connection: Some(connection.id),
         ..task()
-    };
-    let open_pr_action = task_action::Model {
-        id: TaskActionId::now_v7(),
-        task: task_on_loopback_host.id,
-        name: "update-inputs".into(),
-        action_type: ActionType::OpenPr,
-        config: json!({ "type": "open_pr", "git_host_connection_id": connection.id }),
-        events: json!([]),
-        active: true,
-        created_by: user_id(),
-        created_at: test_date(),
-        updated_at: test_date(),
-        ..Default::default()
     };
     let db = mock_db()
         .append_query_results([vec![session.clone()]])
@@ -223,7 +222,7 @@ async fn pull_request_via_api_using_instance_owned_git_host_connection_without_r
         .append_query_results([vec![task_on_loopback_host]])
         .append_query_results([vec![project_member(BASE_ROLE_ADMIN_ID)]])
         .append_query_results([vec![admin_role()]])
-        .append_query_results([vec![open_pr_action]])
+        .append_query_results([vec![active_open_pr_task_action()]])
         .append_query_results([vec![connection]])
         .append_query_results([vec![project()]])
         .append_query_results([Vec::<git_host_connection_repository_grant::Model>::new()])

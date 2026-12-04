@@ -779,6 +779,45 @@ async fn an_explicit_null_connection_removes_the_connection_and_its_commit_statu
 }
 
 #[tokio::test]
+async fn explicit_null_connection_is_refused_while_open_pr_action_is_active() {
+    let (s, connection) = database_with_task_using_a_status_reporting_connection().await;
+    gradient_db::rows::insert::<gradient_entity::task_action::Entity, _>(
+        &s.db.connection(),
+        gradient_entity::task_action::Model {
+            id: TaskActionId::now_v7(),
+            task: task_id(),
+            name: "update-inputs".into(),
+            action_type: gradient_types::ActionType::OpenPr,
+            config: json!({ "type": "open_pr" }),
+            events: json!([]),
+            active: true,
+            created_by: user_id(),
+            created_at: test_date(),
+            updated_at: test_date(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let res = s
+        .server
+        .patch(URL)
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "git_host_connection": null }))
+        .await;
+
+    res.assert_status_bad_request();
+    assert_eq!(
+        read_test_task_row_from_database(&s)
+            .await
+            .git_host_connection,
+        Some(connection.id)
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn an_empty_patch_changes_nothing() {
     let (s, connection) = database_with_task_using_a_status_reporting_connection().await;
 

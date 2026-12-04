@@ -61,6 +61,12 @@ pub(crate) enum GitHostConnectionRefusal {
     ConnectionCannotReportStatus { name: String },
     #[error("Select a connection to a Git host before enabling commit status reporting.")]
     ReportStatusNeedsConnection,
+    #[error("Select a connection to a Git host on the task before adding a pull request action.")]
+    OpenPullRequestNeedsConnection,
+    #[error(
+        "Pull request actions of this task need a connection to a Git host with Reports status. Remove those actions first or choose a connection with Reports status."
+    )]
+    OpenPullRequestNeedsReportStatus,
     #[error("{0}")]
     StatusTestNotPossible(String),
     #[error("No Gitea or Forgejo OAuth2 application configured on this server")]

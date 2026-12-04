@@ -13,7 +13,6 @@ export type ActionConfig = {
   token?: string | null;
   type: "send_web_request";
 } | {
-  git_host_connection_id: GitHostConnectionId;
   generator?: PatchGeneratorKind;
   granularity?: PrGranularity;
   verify_gate?: VerifyGate;

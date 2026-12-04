@@ -11,7 +11,6 @@ import { ActivatedRoute, RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { finalize } from 'rxjs';
 import { ActionsService } from '@core/services/actions.service';
-import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { TasksService } from '@core/services/tasks.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -74,7 +73,6 @@ export class TaskActionsComponent implements OnInit {
   protected readonly getDeliveryResultReason = getDeliveryResultReason;
   private route = inject(ActivatedRoute);
   private actionsService = inject(ActionsService);
-  private gitHostConnections = inject(GitHostConnectionsApi);
   private crumbs = inject(BreadcrumbsService);
   private accessSvc = inject(AccessService);
   private teamsService = inject(TeamsService);
@@ -109,7 +107,7 @@ export class TaskActionsComponent implements OnInit {
   breadcrumb = computed(() => this.crumbs.taskSettings(this.projectName, this.taskName));
 
   actions = signal<ActionResponse[]>([]);
-  projectGitHostConnections = signal<GitHostConnectionSummary[] | null>(null);
+  taskGitHostConnection = signal<GitHostConnectionSummary | null | undefined>(undefined);
   mailTeams = signal<string[]>([]);
   projectTasks = signal<{ id: string; name: string; display_name: string }[]>([]);
 
@@ -136,7 +134,7 @@ export class TaskActionsComponent implements OnInit {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.taskName = this.route.snapshot.paramMap.get('task') || '';
     this.loadActions();
-    this.loadProjectGitHostConnections();
+    this.loadTaskGitHostConnection();
     this.loadProjectTasks();
     this.teamsService.projectGrants(this.projectName).subscribe({
       next: (grants) => this.mailTeams.set(grants.filter((g) => g.users && !g.pending).map((g) => g.team)),
@@ -163,11 +161,11 @@ export class TaskActionsComponent implements OnInit {
     });
   }
 
-  private loadProjectGitHostConnections(): void {
+  private loadTaskGitHostConnection(): void {
     if (!this.viewerIsProjectMember()) return;
-    this.gitHostConnections.list({ type: 'project', name: this.projectName }).subscribe({
-      next: (list) => this.projectGitHostConnections.set(list),
-      error: () => this.projectGitHostConnections.set(null),
+    this.tasksService.getRepository(this.projectName, this.taskName).subscribe({
+      next: (repository) => this.taskGitHostConnection.set(repository.git_host_connection ?? null),
+      error: () => this.taskGitHostConnection.set(undefined),
     });
   }
 

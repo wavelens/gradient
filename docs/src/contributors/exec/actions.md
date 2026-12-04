@@ -55,16 +55,19 @@ flowchart LR
 
 `open_from_patch` can open or update a pull request from a unified diff. The in-job endpoint and the `ExecTree` generator share the service.
 
-1. Find the valid `open_pr` actions for the task (`pull_request_git_host_connection`). No action: `NoGitHostConnection`.
-2. Clone the start commit into a fresh checkout (`checkout_commit`, project SSH key).
-3. Apply the patch (`apply::patched_files`). Added and modified paths keep their new contents.
-4. Build the reporter for the connection of the action to the Git host.
+1. Check that the task has a connection to a Git host. No connection: `NoGitHostConnection`.
+2. Build the client for the task's connection to the Git host and check the repository grant of the connection (`build_task_git_host_client`).
+3. Clone the start commit into a fresh checkout (`checkout_commit`, project SSH key).
+4. Apply the patch (`apply::patched_files`). Added and modified paths keep their new contents.
 5. Push the files onto the base branch with `upsert_branch`, one commit with the title as message.
 6. Call `open_or_update_pr`. Record the pull request on `exec_job_pull_request` for a job caller.
 
+The first step of the in-job endpoint is a check for the active `open_pr` action on the task. No active action on the task -> `NoOpenPullRequestAction`. This check doesn't apply to the `ExecTree` generator, because the generator itself is part of such an action.
+
 | Error | Status | Message |
 |---|---|---|
-| `NoGitHostConnection` | `409` | `There is no open_pr action on the task to specify a connection to the Git host.` |
+| `NoOpenPullRequestAction` | `409` | `The task has no active open_pr action. Add one to allow pull requests.` |
+| `NoGitHostConnection` | `409` | `The task has no connection to a Git host.` |
 | `NoCommit` | `409` | `the job's evaluation has no git commit to apply the patch to` |
 | `DeletesFile` | `422` | `the patch deletes <path>; deleting files is not supported` |
 | `DoesNotApply` | `422` | The `git2` reason |

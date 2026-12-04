@@ -104,7 +104,7 @@ export class ActionFormComponent implements OnChanges {
 
   mode = input<FormMode>('create');
   existing = input<ActionResponse | null>(null);
-  projectGitHostConnections = input<GitHostConnectionSummary[] | null>(null);
+  taskGitHostConnection = input<GitHostConnectionSummary | null | undefined>(undefined);
   tasks = input<TaskOption[]>([]);
   open = input<boolean>(false);
   error = input<string | null>(null);
@@ -145,7 +145,6 @@ export class ActionFormComponent implements OnChanges {
   );
   roomId = signal('');
   secretValue = signal('');
-  gitHostConnectionId = signal('');
   prGenerator = signal<PatchGeneratorKind>('flake_lock');
   prGranularity = signal<PrGranularity>('per_run');
   prVerifyGate = signal<VerifyGate>('build');
@@ -190,22 +189,6 @@ export class ActionFormComponent implements OnChanges {
 
   readonly taskOptions = computed(() => this.tasks().map((t) => entityToPickerOption(t, t.id)));
 
-  readonly gitHostConnectionDropdownOptions = computed(() =>
-    (this.projectGitHostConnections() ?? [])
-      .filter((connection) => connection.reports_status)
-      .map((connection) => ({ label: connection.display_name, value: connection.id })),
-  );
-
-  private readonly connectionsWithReportsOff = computed(() =>
-    (this.projectGitHostConnections() ?? []).filter((connection) => !connection.reports_status),
-  );
-  readonly projectGitConnectionsWithReportsOff = computed(() =>
-    this.connectionsWithReportsOff().filter((connection) => connection.owner.type === 'project'),
-  );
-  readonly teamOrInstanceConnectionsWithReportsOff = computed(() =>
-    this.connectionsWithReportsOff().filter((connection) => connection.owner.type !== 'project'),
-  );
-
   readonly defaultBranchPattern = computed(() => DEFAULT_BRANCH_PATTERN[this.prGenerator()]);
 
   readonly prEventsHint = computed(() =>
@@ -235,7 +218,7 @@ export class ActionFormComponent implements OnChanges {
       slackUrl: creating
         ? requiredUrl(this.secretValue(), 'Enter the webhook URL.')
         : fieldChecks.httpUrl(this.secretValue()),
-      gitHostConnection: this.gitHostConnectionId() ? null : 'Select a connection to a Git host.',
+      gitHostConnection: this.gitHostConnectionError(),
       branchPattern: this.branchPatternError(),
       startTask: this.startTask() ? null : 'Select a task.',
       events: this.events().length ? null : 'Select at least one event.',
@@ -251,6 +234,13 @@ export class ActionFormComponent implements OnChanges {
   touch(field: ActionField, value: string | readonly unknown[]): void {
     if (value.length === 0 && !this.touched().has(field)) return;
     this.touched.update((fields) => new Set(fields).add(field));
+  }
+
+  private gitHostConnectionError(): string | null {
+    const connection = this.taskGitHostConnection();
+    if (connection === undefined || !this.active()) return null;
+    if (connection === null) return 'Select a connection to a Git host for this task first.';
+    return connection.reports_status ? null : 'Turn on Reports status for this connection first.';
   }
 
   private recipientsError(): string | null {
@@ -308,7 +298,6 @@ export class ActionFormComponent implements OnChanges {
     this.initialHomeserverUrl.set('');
     this.roomId.set('');
     this.secretValue.set('');
-    this.gitHostConnectionId.set('');
     this.startTask.set('');
     this.resetPrFields();
   }
@@ -333,7 +322,6 @@ export class ActionFormComponent implements OnChanges {
         this.url.set(cfg.url);
         break;
       case 'open_pr':
-        this.gitHostConnectionId.set(cfg.git_host_connection_id);
         this.resetPrFields();
         this.prGenerator.set(cfg.generator ?? this.prGenerator());
         this.prGranularity.set(cfg.granularity ?? this.prGranularity());
@@ -404,7 +392,6 @@ export class ActionFormComponent implements OnChanges {
       case 'open_pr': {
         const cfg: Extract<ActionConfig, { type: 'open_pr' }> = {
           type: 'open_pr',
-          git_host_connection_id: this.gitHostConnectionId(),
           generator: this.prGenerator(),
           branch_pattern: this.prBranchPattern().trim(),
           update_existing: this.prUpdateExisting(),

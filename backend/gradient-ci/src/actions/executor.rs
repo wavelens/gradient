@@ -63,7 +63,6 @@ pub async fn execute_action(
             execute_send_web_request(ctx, event, &envelope, &url, token.as_deref()).await
         }
         ActionConfig::OpenPr {
-            git_host_connection_id,
             generator: PatchGeneratorKind::ExecTree,
             branch_pattern,
             title_template,
@@ -76,7 +75,6 @@ pub async fn execute_action(
                 &content,
                 action_id,
                 task_id,
-                git_host_connection_id,
                 &branch_pattern,
                 title_template.as_deref(),
                 body_template.as_deref(),
@@ -85,7 +83,6 @@ pub async fn execute_action(
             .await
         }
         ActionConfig::OpenPr {
-            git_host_connection_id,
             branch_pattern,
             title_template,
             body_template,
@@ -98,7 +95,6 @@ pub async fn execute_action(
                 &content,
                 action_id,
                 task_id,
-                git_host_connection_id,
                 &branch_pattern,
                 title_template.as_deref(),
                 body_template.as_deref(),

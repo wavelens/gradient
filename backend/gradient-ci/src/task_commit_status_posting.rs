@@ -17,7 +17,6 @@ use anyhow::{Context, Result, anyhow};
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryAccessProof, GitHostConnectionRepositoryGrantError,
     load_task_git_host_connection_project_and_grants_and_check_repository_access,
-    load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access,
 };
 use gradient_db::lookup::by_id;
 use gradient_entity::task_commit_status_post_attempt as post_attempt;
@@ -97,15 +96,13 @@ pub(crate) async fn build_git_host_reporter_refusing_other_repositories(
     )))
 }
 
-pub(crate) async fn build_task_repository_reporter_if_git_host_connection_allowed(
+pub(crate) async fn build_task_git_host_client(
     ctx: &CiContext,
     task: &MTask,
-    connection: GitHostConnectionId,
 ) -> Result<Result<Arc<dyn CiReporter>, GitHostConnectionRepositoryGrantError>> {
-    let allowed = load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access(
+    let allowed = load_task_git_host_connection_project_and_grants_and_check_repository_access(
         &ctx.db.worker_db,
         task,
-        connection,
     )
     .await
     .context("check the git host connection of the task")?;

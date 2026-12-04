@@ -201,7 +201,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         let task_actions = actions
             .iter()
             .filter(|a| a.task == p.id)
-            .filter_map(|a| export_action(a, &connection_name, &task_name))
+            .filter_map(|a| export_action(a, &task_name))
             .collect();
         let flake_input_overrides = overrides
             .iter()
@@ -574,7 +574,6 @@ fn enum_str<T: serde::Serialize>(value: &T) -> String {
 
 pub(crate) fn export_action(
     a: &gradient_entity::task_action::Model,
-    connection_name: &HashMap<GitHostConnectionId, String>,
     task_name: &HashMap<TaskId, String>,
 ) -> Option<super::StateAction> {
     let cfg: ActionConfig = serde_json::from_value(a.config.clone()).ok()?;
@@ -597,7 +596,6 @@ pub(crate) fn export_action(
             (ActionType::SendWebRequest, c)
         }
         ActionConfig::OpenPr {
-            git_host_connection_id,
             generator,
             granularity,
             verify_gate,
@@ -607,13 +605,6 @@ pub(crate) fn export_action(
             update_existing,
         } => {
             let mut c = serde_json::Map::new();
-            c.insert(
-                "git_host_connection".into(),
-                connection_name
-                    .get(&git_host_connection_id)
-                    .cloned()?
-                    .into(),
-            );
             c.insert("generator".into(), enum_str(&generator).into());
             c.insert("granularity".into(), enum_str(&granularity).into());
             c.insert("verify_gate".into(), enum_str(&verify_gate).into());

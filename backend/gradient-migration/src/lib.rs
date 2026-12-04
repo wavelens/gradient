@@ -19,6 +19,7 @@ mod m20270117_000000_set_derivation_fillfactor_and_drop_unused_phase_event_subje
 mod m20270118_000000_drop_build_attempt_build_job_foreign_key_and_index_concurrently;
 mod m20270119_000000_add_exec_job_waits_for_entry_points;
 mod m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion;
+mod m20270121_000000_move_open_pr_git_host_connection_to_task;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -65,6 +66,9 @@ pub const FILL_PROJECT_AND_WORKER_CREDENTIAL_OF_OLD_DERIVATION_METRICS_SQL: &str
 pub const COPY_DERIVATION_TRAITS_TO_OLD_DERIVATION_METRICS_SQL: &str =
     m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::COPY_SQL;
 
+pub const COPY_OPEN_PR_CONNECTION_TO_TASKS_SQL: &str =
+    m20270121_000000_move_open_pr_git_host_connection_to_task::MOVE_SQL;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -89,6 +93,7 @@ impl MigratorTrait for Migrator {
             ),
             Box::new(m20270119_000000_add_exec_job_waits_for_entry_points::Migration),
             Box::new(m20270120_000000_keep_derivation_metric_rows_after_derivation_deletion::Migration),
+            Box::new(m20270121_000000_move_open_pr_git_host_connection_to_task::Migration),
         ]
     }
 }

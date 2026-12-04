@@ -145,7 +145,6 @@ impl InstanceOwnedGitHostConnectionTestFixture {
                 name: "update inputs".into(),
                 action_type: ActionType::OpenPr,
                 config: serde_json::to_value(ActionConfig::OpenPr {
-                    git_host_connection_id: self.connection.id,
                     generator: Default::default(),
                     granularity: Default::default(),
                     verify_gate: Default::default(),
@@ -310,7 +309,6 @@ async fn pull_request_from_patch_without_repository_grant_is_refused() {
         &setup.ctx,
         PatchPullRequest {
             task: setup.task.clone(),
-            git_host_connection: setup.connection.id,
             start_commit: "0".repeat(40),
             patch: b"diff --git a/README b/README\n".to_vec(),
             title: "Update".into(),

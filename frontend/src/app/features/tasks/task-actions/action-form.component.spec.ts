@@ -17,7 +17,6 @@ function createFixture(smtpEnabled: boolean): ComponentFixture<ActionFormCompone
   });
   const fixture = TestBed.createComponent(ActionFormComponent);
   fixture.componentRef.setInput('open', true);
-  fixture.componentRef.setInput('projectGitHostConnections', []);
   return fixture;
 }
 
@@ -98,7 +97,6 @@ describe('ActionFormComponent', () => {
     fixture.detectChanges();
     const c = fixture.componentInstance;
     c.onTypeChange('open_pr');
-    c.gitHostConnectionId.set('int-1');
     c.name.set('updater');
     c.events.set(['build.completed']);
     let emitted: any;
@@ -119,57 +117,81 @@ describe('ActionFormComponent', () => {
     expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/task/web/flake-inputs');
   });
 
-  it('lists only connections that report status and names the hidden ones with a link to their settings', () => {
-    const connection = (id: string, reports_status: boolean, owner: GitHostConnectionSummary['owner'] = { type: 'project', name: 'acme' }): GitHostConnectionSummary => ({
-      id,
-      owner,
-      name: id,
-      display_name: `Forge ${id}`,
-      git_host_type: 'forgejo',
-      receives_events: true,
-      reports_status,
-      can_manage: true,
-      access_token_refreshes_automatically: false,
-      refused_signature_count: 0,
-      task_count: 0,
-    });
-    const fixture = createFixture(true);
-    fixture.componentRef.setInput('project', 'acme');
-    fixture.componentRef.setInput('projectGitHostConnections', [
-      connection('a', true),
-      connection('b', false),
-      connection('c', false),
-      connection('d', false, { type: 'instance' }),
-    ]);
-    fixture.detectChanges();
-    fixture.componentInstance.onTypeChange('open_pr');
-    fixture.detectChanges();
-    expect(fixture.componentInstance.gitHostConnectionDropdownOptions()).toEqual([{ label: 'Forge a', value: 'a' }]);
-    const hint = document.body.querySelector('[data-testid="pr-hidden-git-host-connections"]');
-    expect(hint?.textContent?.replace(/\s+/g, ' ')).toContain('Reports status is off: Forge b, Forge c.');
-    expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
-    expect(document.body.querySelector('[data-testid="pr-hidden-shared-git-host-connections"]')?.textContent).toContain('Forge d');
-    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).toBeNull();
+  const connection = (reports_status: boolean, owner: GitHostConnectionSummary['owner'] = { type: 'project', name: 'acme' }): GitHostConnectionSummary => ({
+    id: 'forge',
+    owner,
+    name: 'forge',
+    display_name: 'Forge',
+    git_host_type: 'forgejo',
+    receives_events: true,
+    reports_status,
+    can_manage: true,
+    access_token_refreshes_automatically: false,
+    refused_signature_count: 0,
+    task_count: 0,
   });
 
-  it('claims no missing connection while the connections are not loaded', () => {
-    const fixture = createFixture(true);
-    fixture.componentRef.setInput('projectGitHostConnections', null);
-    fixture.detectChanges();
-    fixture.componentInstance.onTypeChange('open_pr');
-    fixture.detectChanges();
-    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).toBeNull();
-  });
-
-  it('says the project has no connection to a Git host when it has none', () => {
+  function openPullRequestForm(taskGitHostConnection: GitHostConnectionSummary | null | undefined): ComponentFixture<ActionFormComponent> {
     const fixture = createFixture(true);
     fixture.componentRef.setInput('project', 'acme');
+    fixture.componentRef.setInput('task', 'web');
+    fixture.componentRef.setInput('taskGitHostConnection', taskGitHostConnection);
     fixture.detectChanges();
     fixture.componentInstance.onTypeChange('open_pr');
     fixture.detectChanges();
-    const hint = document.body.querySelector('[data-testid="pr-no-git-host-connection"]');
+    return fixture;
+  }
+
+  it('names the task connection that opens pull requests and links to the Repository page', () => {
+    const fixture = openPullRequestForm(connection(true));
+    expect(document.body.querySelector('[data-testid="pr-task-git-host-connection"]')?.textContent).toContain('Forge');
+    expect(document.body.querySelector('[data-testid="pr-task-repository-link"]')?.getAttribute('href')).toBe('/project/acme/task/web/repository');
+    expect(fixture.componentInstance.errors().gitHostConnection).toBeNull();
+  });
+
+  it('refuses to save while the task has no connection to a Git host', () => {
+    const fixture = openPullRequestForm(null);
+    const c = fixture.componentInstance;
+    c.name.set('updater');
+    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).not.toBeNull();
+    const emitted: unknown[] = [];
+    c.saved.subscribe((r) => emitted.push(r));
+    c.onSubmit();
+    fixture.detectChanges();
+    expect(document.querySelector('.gr-dialog .field-error')?.textContent).toContain('Select a connection to a Git host');
+    expect(emitted).toEqual([]);
+  });
+
+  it('saves a paused pull request action while the task has no connection to a Git host', () => {
+    const fixture = openPullRequestForm(null);
+    const c = fixture.componentInstance;
+    c.name.set('updater');
+    c.active.set(false);
+    const emitted: unknown[] = [];
+    c.saved.subscribe((r) => emitted.push(r));
+    c.onSubmit();
+    expect(c.errors().gitHostConnection).toBeNull();
+    expect(emitted).toHaveLength(1);
+  });
+
+  it('links the project connections when the task connection has Reports status off', () => {
+    openPullRequestForm(connection(false));
+    const hint = document.body.querySelector('[data-testid="pr-task-git-host-connection"]');
     expect(hint?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
-    expect(document.body.querySelector('[data-testid="pr-hidden-git-host-connections"]')).toBeNull();
+    expect(hint?.textContent).not.toContain('can create pull requests');
+  });
+
+  it('points to the admins when an instance connection has Reports status off', () => {
+    openPullRequestForm(connection(false, { type: 'instance' }));
+    const hint = document.body.querySelector('[data-testid="pr-task-git-host-connection"]');
+    expect(hint?.textContent).toContain('instance admins');
+    expect(hint?.querySelector('a')).toBeNull();
+  });
+
+  it('claims no missing connection while the task connection is not loaded', () => {
+    const fixture = openPullRequestForm(undefined);
+    expect(document.body.querySelector('[data-testid="pr-no-git-host-connection"]')).toBeNull();
+    expect(fixture.componentInstance.errors().gitHostConnection).toBeNull();
   });
 
   it('starts empty on the next open after a create', () => {
@@ -346,14 +368,12 @@ describe('ActionFormComponent', () => {
     expect(c.generatorOptions.map((o) => o.value)).toContain('exec_tree');
     c.name.set('exec-pr');
     c.onTypeChange('open_pr');
-    c.gitHostConnectionId.set('int-1');
     c.onGeneratorChange('exec_tree');
     let emitted: CreateActionRequest | undefined;
     c.saved.subscribe((r) => (emitted = r as CreateActionRequest));
     c.onSubmit();
     expect(emitted!.config).toEqual({
       type: 'open_pr',
-      git_host_connection_id: 'int-1',
       generator: 'exec_tree',
       branch_pattern: 'gradient/{entry_point}',
       update_existing: true,
@@ -443,7 +463,6 @@ describe('ActionFormComponent - validation', () => {
     const c = fixture.componentInstance;
     c.name.set('updater');
     c.onTypeChange('open_pr');
-    c.gitHostConnectionId.set('int-1');
     c.prGranularity.set('per_input');
     const { emitted, errors } = submitAndCollect(fixture);
     expect(errors).toEqual([expect.stringContaining('{input}')]);

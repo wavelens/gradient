@@ -31,11 +31,10 @@ fn matches_event_send_mail_filters_by_stored_events() {
 }
 
 fn open_pr(gate: gradient_types::VerifyGate) -> gradient_types::MTaskAction {
-    use gradient_types::{ActionConfig, GitHostConnectionId};
+    use gradient_types::ActionConfig;
 
     let mut a = action_with(ActionType::OpenPr, vec![]);
     a.config = serde_json::to_value(ActionConfig::OpenPr {
-        git_host_connection_id: GitHostConnectionId::now_v7(),
         generator: Default::default(),
         granularity: Default::default(),
         verify_gate: gate,
@@ -589,11 +588,10 @@ fn open_pr_and_start_evaluation_are_dropped_for_unapproved_fork_pull_request() {
 }
 
 fn exec_tree() -> gradient_types::MTaskAction {
-    use gradient_types::{ActionConfig, GitHostConnectionId, PatchGeneratorKind};
+    use gradient_types::{ActionConfig, PatchGeneratorKind};
 
     let mut a = action_with(ActionType::OpenPr, vec![]);
     a.config = serde_json::to_value(ActionConfig::OpenPr {
-        git_host_connection_id: GitHostConnectionId::now_v7(),
         generator: PatchGeneratorKind::ExecTree,
         granularity: Default::default(),
         verify_gate: Default::default(),
@@ -640,7 +638,7 @@ fn exec_tree_fires_on_exec_job_completed_only() {
 #[test]
 fn an_exec_tree_action_without_a_tree_patch_opens_nothing() {
     use gradient_entity::exec_job_output;
-    use gradient_types::{ExecJobId, GitHostConnectionId, TaskActionId, TaskId};
+    use gradient_types::{ExecJobId, TaskActionId, TaskId};
 
     for outputs in [
         vec![],
@@ -659,7 +657,6 @@ fn an_exec_tree_action_without_a_tree_patch_opens_nothing() {
                 &payload,
                 TaskActionId::now_v7(),
                 TaskId::now_v7(),
-                GitHostConnectionId::now_v7(),
                 "gradient/{entry_point}",
                 None,
                 None,

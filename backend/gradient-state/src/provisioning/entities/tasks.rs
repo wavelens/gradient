@@ -78,10 +78,7 @@ impl<'a> StateApplicator<'a> {
             check_task_git_host_connection_capabilities(state_task, connection)
                 .map_err(|e| format!("Task '{}': {}", state_task.name, e))?;
             implied_grants.extend(repository_grants_needed_by_state_file_task(
-                state_task,
-                project,
-                connection,
-                connections,
+                state_task, project, connection,
             )?);
             let connection_id = connection.map(|connection| connection.id);
 
@@ -216,20 +213,14 @@ impl<'a> StateApplicator<'a> {
         }
 
         for (task_id, created_by_id, project_id, state_task) in applied {
-            self.apply_task_actions(
-                task_id,
-                created_by_id,
-                project_id,
-                &connections_by_project[&project_id],
-                state_task,
-            )
-            .await
-            .map_err(|e| {
-                format!(
-                    "Failed to apply actions for task '{}': {}",
-                    state_task.name, e
-                )
-            })?;
+            self.apply_task_actions(task_id, created_by_id, project_id, state_task)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to apply actions for task '{}': {}",
+                        state_task.name, e
+                    )
+                })?;
         }
 
         make_state_file_repository_grants_match_state_file(self.db, &implied_grants).await?;
@@ -241,7 +232,6 @@ impl<'a> StateApplicator<'a> {
         task_id: TaskId,
         created_by: UserId,
         project_id: ProjectId,
-        connections: &HashMap<String, MGitHostConnection>,
         state_task: &StateTask,
     ) -> Result<(), DynError> {
         let task_name = state_task.name.as_str();
@@ -275,7 +265,6 @@ impl<'a> StateApplicator<'a> {
                     project: &state_task.project,
                     task: task_name,
                 },
-                connections,
                 &tasks,
                 &ActionConfigCreationSettings {
                     email_enabled: self.email_enabled,
@@ -714,43 +703,30 @@ fn repository_grants_needed_by_state_file_task(
     state_task: &StateTask,
     project: &MProject,
     task_connection: Option<&MGitHostConnection>,
-    connections: &HashMap<String, MGitHostConnection>,
-) -> Result<Vec<StateFileRepositoryGrant>, String> {
-    let open_pr_connections = state_task
-        .actions
-        .iter()
-        .filter(|action| action.action_type == "open_pr")
-        .filter_map(|action| action.config.get("git_host_connection")?.as_str())
-        .filter_map(|name| connections.get(name));
-    let mut implied = Vec::new();
-    for connection in task_connection.into_iter().chain(open_pr_connections) {
-        let fitting = check_git_host_connection_task_repository_access_without_grants(
-            connection,
-            project,
-            &state_task.repository,
+) -> Result<Option<StateFileRepositoryGrant>, String> {
+    let Some(connection) = task_connection else {
+        return Ok(None);
+    };
+    let fitting = check_git_host_connection_task_repository_access_without_grants(
+        connection,
+        project,
+        &state_task.repository,
+    )
+    .map_err(|refusal| {
+        format!(
+            "Task '{}': connection '{}' for the Git host: {}",
+            state_task.name, connection.name, refusal
         )
-        .map_err(|refusal| {
-            format!(
-                "Task '{}': connection '{}' for the Git host: {}",
-                state_task.name, connection.name, refusal
-            )
-        })?;
-        if fitting.needs_grant {
-            implied.push(StateFileRepositoryGrant::new(
-                connection.id,
-                project.id,
-                &fitting.repository,
-            ));
-        }
-    }
-    Ok(implied)
+    })?;
+    Ok(fitting
+        .needs_grant
+        .then(|| StateFileRepositoryGrant::new(connection.id, project.id, &fitting.repository)))
 }
 
 /// Action secrets come from credentials `gradient_action_${project}_${task}_${name}_${field}`, so actions with the same name in different tasks never share secrets. They go through encryption with the crypt key of the server before storage, in line with the REST `create_action` path.
 pub(crate) fn build_action_config(
     a: &StateAction,
     owner: &ProjectAndTaskNames,
-    connections: &HashMap<String, MGitHostConnection>,
     tasks: &HashMap<String, TaskId>,
     settings: &ActionConfigCreationSettings,
 ) -> Result<ActionConfig, DynError> {
@@ -837,19 +813,6 @@ pub(crate) fn build_action_config(
             })
         }
         "open_pr" => {
-            let connection_name = want("git_host_connection")?.as_str().ok_or_else(|| {
-                format!(
-                    "action '{}': git_host_connection needs to be a string",
-                    a.name
-                )
-            })?;
-            let git_host_connection_id = connections.get(connection_name).ok_or_else(|| {
-                format!(
-                    "action '{}': connection to git host '{}' is not available in the task's project",
-                    a.name, connection_name
-                )
-            })?
-                .id;
             let generator: PatchGeneratorKind = parse_action_enum(a, "generator")?;
             let granularity: PrGranularity = parse_action_enum(a, "granularity")?;
             let verify_gate: VerifyGate = parse_action_enum(a, "verify_gate")?;
@@ -875,7 +838,6 @@ pub(crate) fn build_action_config(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             Ok(ActionConfig::OpenPr {
-                git_host_connection_id,
                 generator,
                 granularity,
                 verify_gate,
@@ -935,6 +897,24 @@ pub(crate) fn check_task_git_host_connection_capabilities(
             Some(connection) if !connection.receives_events => {
                 return Err(format!(
                     "The reporter_push/reporter_pull_request triggers need a connection to a git host with receives_events set. '{}' does not have that setting.",
+                    connection.name
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let has_open_pr_action = task
+        .actions
+        .iter()
+        .any(|action| action.action_type == ActionType::OpenPr.as_str());
+    if has_open_pr_action {
+        match connection {
+            None => {
+                return Err("An `open_pr` action needs the task's `git_host_connection`.".into());
+            }
+            Some(connection) if !connection.reports_status => {
+                return Err(format!(
+                    "An `open_pr` action needs a connection to a Git host with reports_status set. '{}' does not have that setting.",
                     connection.name
                 ));
             }
@@ -1251,7 +1231,6 @@ mod action_helper_tests {
                 task: "web",
             },
             &HashMap::new(),
-            &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
                 crypt_key: &key(),
@@ -1288,7 +1267,6 @@ mod action_helper_tests {
                 task: "web",
             },
             &HashMap::new(),
-            &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: false,
                 crypt_key: &key(),
@@ -1315,7 +1293,6 @@ mod action_helper_tests {
                 project: "acme",
                 task: "web",
             },
-            &HashMap::new(),
             &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
@@ -1393,7 +1370,6 @@ mod action_helper_tests {
                 task: "web",
             },
             &HashMap::new(),
-            &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
                 crypt_key: &key(),
@@ -1411,64 +1387,6 @@ mod action_helper_tests {
         }
     }
 
-    fn open_pr(connection: &str) -> StateAction {
-        StateAction {
-            name: "flake-update".into(),
-            action_type: "open_pr".into(),
-            active: true,
-            events: vec![],
-            config: serde_json::json!({ "git_host_connection": connection }),
-        }
-    }
-
-    fn build_with_connections(
-        a: &StateAction,
-        connections: &HashMap<String, MGitHostConnection>,
-    ) -> Result<ActionConfig, DynError> {
-        build_action_config(
-            a,
-            &ProjectAndTaskNames {
-                project: "acme",
-                task: "web",
-            },
-            connections,
-            &HashMap::new(),
-            &ActionConfigCreationSettings {
-                email_enabled: true,
-                crypt_key: &key(),
-                credentials_dir: Path::new("/nonexistent"),
-                user_url_destination_allowlist: &Default::default(),
-            },
-        )
-    }
-
-    #[test]
-    fn test_open_pr_git_host_connection_name_resolves_to_id() {
-        let forge = GitHostConnectionId::new(Uuid::from_u128(3));
-        let connections = HashMap::from([(
-            "forge".to_string(),
-            MGitHostConnection {
-                id: forge,
-                name: "forge".into(),
-                ..Default::default()
-            },
-        )]);
-
-        let cfg = build_with_connections(&open_pr("forge"), &connections).unwrap();
-
-        assert!(matches!(
-            cfg,
-            ActionConfig::OpenPr { git_host_connection_id, .. } if git_host_connection_id == forge
-        ));
-    }
-
-    #[test]
-    fn open_pr_with_unavailable_connection_fails_with_error_naming_it() {
-        let err = build_with_connections(&open_pr("missing"), &HashMap::new()).unwrap_err();
-
-        assert!(err.to_string().contains("'missing'"), "got: {err}");
-    }
-
     #[test]
     fn build_rejects_unknown_action_type() {
         let a = StateAction {
@@ -1484,7 +1402,6 @@ mod action_helper_tests {
                 project: "acme",
                 task: "web",
             },
-            &HashMap::new(),
             &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
@@ -1515,7 +1432,6 @@ mod action_helper_tests {
                 project: "acme",
                 task: "web",
             },
-            &HashMap::new(),
             &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
@@ -1548,7 +1464,6 @@ mod action_helper_tests {
                 task: "web",
             },
             &HashMap::new(),
-            &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
                 crypt_key: &key(),
@@ -1575,7 +1490,6 @@ mod action_helper_tests {
                 project: "acme",
                 task: "web",
             },
-            &HashMap::new(),
             &HashMap::new(),
             &ActionConfigCreationSettings {
                 email_enabled: true,
@@ -1620,7 +1534,6 @@ mod action_helper_tests {
                 project: "acme",
                 task: "update",
             },
-            &HashMap::new(),
             tasks,
             &ActionConfigCreationSettings {
                 email_enabled: true,
@@ -1718,6 +1631,35 @@ mod tests_check_task_git_host_connection_capabilities {
         let capable = connection(true, true);
         assert_eq!(
             check_task_git_host_connection_capabilities(&pushed, Some(&capable)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn open_pr_action_needs_task_connection_that_reports_status() {
+        let mut updating = task(false, vec![StateTrigger::default_polling()]);
+        updating.actions = vec![StateAction {
+            name: "flake-update".into(),
+            action_type: "open_pr".into(),
+            active: true,
+            events: vec![],
+            config: serde_json::json!({}),
+        }];
+
+        let without = check_task_git_host_connection_capabilities(&updating, None).unwrap_err();
+        assert!(without.contains("git_host_connection"), "got: {without}");
+
+        let silent = connection(true, false);
+        let err =
+            check_task_git_host_connection_capabilities(&updating, Some(&silent)).unwrap_err();
+        assert!(
+            err.contains("reports_status") && err.contains("'forge'"),
+            "got: {err}"
+        );
+
+        let reporting = connection(false, true);
+        assert_eq!(
+            check_task_git_host_connection_capabilities(&updating, Some(&reporting)),
             Ok(())
         );
     }

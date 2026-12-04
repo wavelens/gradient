@@ -1297,53 +1297,6 @@ async fn moving_task_with_instance_connection_requires_repository_grant_in_targe
 }
 
 #[tokio::test]
-async fn move_task_with_instance_connection_open_pr_action_and_no_target_repository_grant_is_refused()
- {
-    let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
-    let target = insert_project_named_target_project_and_add_test_user_as_admin_member(&s).await;
-    let instance = insert_test_git_host_connection(
-        &s,
-        make_instance_gitea_connection_for_task_repository_host(),
-    )
-    .await;
-    gradient_db::rows::insert::<gradient_entity::task_action::Entity, _>(
-        &s.db.connection(),
-        gradient_entity::task_action::Model {
-            id: TaskActionId::now_v7(),
-            task: gradient_fixtures::ids::task_id(),
-            name: "update-inputs".into(),
-            action_type: gradient_types::ActionType::OpenPr,
-            config: json!({ "type": "open_pr", "git_host_connection_id": instance.id }),
-            events: json!([]),
-            active: true,
-            created_by: user_id(),
-            created_at: test_date(),
-            updated_at: test_date(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    send_request_to_move_test_task_to_target_project(&s)
-        .await
-        .assert_status_conflict();
-    assert_eq!(read_project_id_for_test_task(&s).await, project_id());
-
-    insert_task_repository_grant_allowing_project_to_use_git_host_connection(
-        &s,
-        instance.id,
-        target.id,
-    )
-    .await;
-    send_request_to_move_test_task_to_target_project(&s)
-        .await
-        .assert_status_ok();
-    assert_eq!(read_project_id_for_test_task(&s).await, target.id);
-    s.db.finish().await;
-}
-
-#[tokio::test]
 async fn moving_a_task_needs_a_git_host_connection_the_target_project_can_use() {
     let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
     let conn = s.db.connection();
