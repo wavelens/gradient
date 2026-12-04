@@ -29,7 +29,7 @@ use gradient_db::server_instance::{
     LockedServerInstance, ServerInstanceRow, register_server_instance,
 };
 use gradient_db::{
-    CacheDb, DbMemory, WebDb, WorkerDb,
+    CacheDb, DbMemory, Wakeups, WebDb, WorkerDb,
     connection::{connect_cache_db, connect_db, connect_web_db},
 };
 use gradient_notify::EmailService;
@@ -80,6 +80,8 @@ pub enum InitError {
     LocalStorage(String),
     #[error("Failed to register the server instance: {0}")]
     InstanceRegistrationFailed(#[source] anyhow::Error),
+    #[error("Failed to listen for Postgres notifications: {0}")]
+    PostgresNotifyListener(#[source] anyhow::Error),
 }
 
 pub struct ServerStateWithLock {
@@ -302,6 +304,12 @@ pub async fn init_state(
     )
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
+    let postgres_notify = gradient_db::notifications::Listener::connect_and_listen(
+        db.get_postgres_connection_pool(),
+        &shutdown,
+    )
+    .await
+    .map_err(InitError::PostgresNotifyListener)?;
 
     let state_transitions = load_and_apply_state(
         &db,
@@ -351,7 +359,10 @@ pub async fn init_state(
         jwt_secret,
         started_at: chrono::Utc::now(),
         events: gradient_types::EventBus::default(),
-        wake: Default::default(),
+        wake: Wakeups {
+            postgres_notify,
+            ..Default::default()
+        },
         graph: Graph::new(),
         extensions,
         memory: InstanceMemory {

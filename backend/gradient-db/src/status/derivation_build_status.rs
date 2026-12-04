@@ -212,7 +212,6 @@ pub async fn announce_entry_point_statuses(
         })
         .collect();
     crate::deliveries::events::record_many(db, &ctx.events, reports).await?;
-    ctx.wake.delivery.notify_one();
 
     Ok(())
 }

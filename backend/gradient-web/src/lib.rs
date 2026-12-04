@@ -790,6 +790,7 @@ pub async fn serve_web(
             server_instance = %server_instance.id(),
             connections_closed = ended.connections_closed,
             cluster_attempts_closed = ended.clusters.attempts_closed,
+            pending_deliveries_made_due = ended.pending_deliveries_made_due,
             "ended server instance"
         );
     }

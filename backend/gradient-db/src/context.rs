@@ -257,7 +257,7 @@ impl HeldEvaluations {
 
 #[derive(Clone, Debug, Default)]
 pub struct Wakeups {
-    pub delivery: Arc<Notify>,
+    pub postgres_notify: crate::notifications::Listener,
     pub eval_assign: Arc<Notify>,
     pub run_cache_maintenance_now: Arc<Notify>,
     pub run_signature_sweep_now: Arc<Notify>,
@@ -347,7 +347,6 @@ impl DbContext {
         {
             tracing::error!(error = %e, event = %name, "failed to record an event");
         }
-        self.wake.delivery.notify_one();
     }
 
     pub fn request_signature_sweep_to_check_parent_build_derivations(

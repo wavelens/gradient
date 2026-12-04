@@ -9,7 +9,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::PendingDeliveryId;
+use crate::ids::{PendingDeliveryId, ServerInstanceId};
 
 #[repr(i16)]
 #[derive(
@@ -67,6 +67,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub last_error: Option<String>,
     pub revision: i32,
+    pub claimed_by: Option<ServerInstanceId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

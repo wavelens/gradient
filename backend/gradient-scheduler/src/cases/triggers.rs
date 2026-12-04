@@ -1565,7 +1565,9 @@ async fn t30_a_post_request_while_a_firing_is_in_flight_creates_another_firing_a
             .await
             .expect("the post request firing is queued");
     }
-    let claimed = pending::claim_due(db, 8).await.expect("the firings claim");
+    let claimed = pending::claim_due(db, 8, gradient_types::ServerInstanceId::now_v7())
+        .await
+        .expect("the firings claim");
     let [in_flight] = claimed.as_slice() else {
         panic!("after 1: a single claimed firing, got {claimed:?}");
     };

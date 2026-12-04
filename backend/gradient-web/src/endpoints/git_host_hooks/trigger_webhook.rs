@@ -102,6 +102,5 @@ async fn enqueue_post_request_trigger_fire_and_wake_delivery_consumer(
     )
     .await
     .context("internal error")?;
-    db.wake.delivery.notify_one();
     Ok(())
 }

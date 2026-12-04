@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gradient_core::ServerState;
+use gradient_db::notifications::NotifyChannel;
 use gradient_scheduler::Scheduler;
 use gradient_util::supervision::{ChildCtx, ChildSpec};
 use ractor::factory::queues::DefaultQueue;
@@ -89,7 +90,7 @@ async fn spawn(
         None,
         EffectsActor::<DbStore, FactoryHandoff>::default(),
         EffectsArgs {
-            store: DbStore::new(state.worker_db.clone()),
+            store: DbStore::new(state.worker_db.clone(), state.server_instance_id),
             hand_off: Arc::new(FactoryHandoff { factory }),
             capacity: MAX_IN_FLIGHT_PENDING_DELIVERY_ROWS,
             tick: TICK,
@@ -100,12 +101,16 @@ async fn spawn(
     .await?;
 
     let waker = effects.clone();
+    let due = state
+        .wake
+        .postgres_notify
+        .subscribe(NotifyChannel::PendingDelivery);
     let shutdown = state.shutdown.clone();
     shutdown.spawn(async move {
         loop {
             tokio::select! {
                 () = child.cancel.cancelled() => break,
-                () = state.wake.delivery.notified() => {
+                () = due.notified() => {
                     if waker.cast(EffectsMsg::Wake).is_err() {
                         warn!("the effects actor is gone; stopping the delivery waker");
                         break;
