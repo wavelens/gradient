@@ -559,7 +559,9 @@ in {
           default = null;
           description = ''
             File containing the OpenSSH private host key. Set it to `null` to generate an ed25519
-            key in {option}`services.gradient.baseDir` on first start.
+            key in {option}`services.gradient.baseDir` on first start. Several server instances on
+            one database need the same key file. Otherwise SSH clients see a changed host key when
+            they reach another instance.
           '';
         };
 

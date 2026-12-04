@@ -1625,7 +1625,7 @@
     "flag": "ssh-host-key-file",
     "env": "GRADIENT_SSH_HOST_KEY_FILE",
     "type": "Option<String>",
-    "description": "",
+    "description": "A file for the OpenSSH private host key. The server can generate an ed25519 key in the base\ndirectory on first start if this file is absent. Multiple server instances on one database\nneed the same key file. Otherwise SSH clients see a changed host key when they connect to\nanother instance.",
     "default": null,
     "values": []
   },
