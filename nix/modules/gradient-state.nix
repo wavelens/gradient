@@ -743,7 +743,7 @@
             fields in `cron` (`min hour dom mon dow`, seconds are `0`) or 6 fields
             (`sec min hour dom mon dow`). The default for `branch` is remote HEAD.
           - `post_request` takes `{ branch = "main"; }`. A POST request to `/api/v1/hooks/trigger/<id>` with the trigger secret fires the trigger and `branch` defaults to the remote HEAD.
-          - The value of ``nix_channel_polling`` is ``{ interval_secs = 3600; branch = "main"; }``. This setting can check all Nix channels of the project. A channel with a newer tarball can trigger evaluation of the unchanged head of ``branch``. ``enable_nix_channels`` is a requirement for the project.
+          - The value of `nix_channel_polling` is `{ interval_secs = 3600; branch = "main"; }`. This setting can check all Nix channels of the project. A channel with a newer tarball can trigger evaluation of the unchanged head of `branch`. `enable_nix_channels` is a requirement for the project.
 
           Empty `branches`, `tags` and `actions` lists match everything.
 
