@@ -6,21 +6,21 @@
 
 use crate::api_spec::TaskPath;
 use crate::endpoints::channels::{
-    ChannelDownloadRefusal, channel_update_from_row, task_channel_url,
+    ChannelDownloadRefusal, channel_branch_evaluation_from_parts, channel_update_from_row,
+    task_channel_url,
 };
 use crate::error::{WebError, WebResult};
 use crate::helpers::ok_json;
 use crate::scope::{Readable, TaskScope};
 use axum::Json;
 use axum::extract::State;
-use gradient_api_types::{
-    ChannelBranchEvaluation, ChannelUpdatePublishFailure, TaskChannelResponse,
-};
+use gradient_api_types::{ChannelUpdatePublishFailure, TaskChannelResponse};
 use gradient_core::ServerState;
 use gradient_db::channel_updates::{
     latest_evaluation, latest_for_task, pending_delivery_error_with_time,
 };
 use gradient_db::lookup::by_id;
+use gradient_db::task_board::cached_build_status_counts;
 use gradient_types::*;
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ const MAX_HISTORY_UPDATES: u64 = 50;
     operation_id = "getTaskChannel",
     tag = "tasks",
     summary = "Get the channel of a task",
-    description = "Channel URL, current update, newest evaluation of the channel branch with its status, the newest 50 updates and the last failure to publish an update. Tasks that do not publish a channel answer 404.\n\n**Access:** Anyone for public projects, members with the `viewProject` permission otherwise.",
+    description = "Channel URL, current update, channel branch's latest evaluation (status, build counts), latest 50 updates, last publish failure. Tasks that don't publish a channel return 404.\n\n**Access:** Anyone for public projects, members with the `viewProject` permission otherwise.",
     params(TaskPath),
     responses((status = OK, description = "Channel of the task", body = TaskChannelResponse), WebError)
 )]
@@ -58,14 +58,22 @@ pub async fn get_task_channel(
     {
         Some(evaluation) => {
             let commit = by_id::<ECommit, _>(&state.web_db, evaluation.commit).await?;
-            Some(ChannelBranchEvaluation {
-                id: evaluation.id,
-                commit: commit
-                    .map(|commit| hex::encode(commit.hash))
+            let status_counts = cached_build_status_counts(
+                &state.web_db,
+                &state.memory.build_status_counts,
+                &[(evaluation.id, evaluation.graph_version)],
+            )
+            .await?;
+            Some(channel_branch_evaluation_from_parts(
+                evaluation.id,
+                commit.as_ref().map_or(&[][..], |commit| &commit.hash),
+                evaluation.status,
+                evaluation.created_at,
+                &status_counts
+                    .get(&evaluation.id)
+                    .cloned()
                     .unwrap_or_default(),
-                status: evaluation.status,
-                created_at: evaluation.created_at,
-            })
+            ))
         }
         None => None,
     };

@@ -496,6 +496,18 @@ pub struct ChannelBranchEvaluation {
     pub commit: String,
     pub status: EvaluationStatus,
     pub created_at: chrono::NaiveDateTime,
+    pub total_builds: i64,
+    pub failed_builds: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ChannelSummary {
+    pub name: String,
+    pub display_name: String,
+    pub channel_branch: String,
+    pub url: String,
+    pub current_update: Option<ChannelUpdate>,
+    pub latest_evaluation: Option<ChannelBranchEvaluation>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]

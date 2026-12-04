@@ -14,8 +14,8 @@ use gradient_storage::nar_extract::nar_reader_from_stream;
 use gradient_types::*;
 use sea_orm::sea_query::{LockType, OnConflict};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, Value,
 };
 use tokio::io::AsyncRead;
 
@@ -166,6 +166,64 @@ pub async fn pending_delivery_error_with_time<C: ConnectionTrait>(
         .order_by_desc(CPendingDelivery::CreatedAt)
         .one(db)
         .await
+}
+
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct ChannelUpdateRow {
+    pub task: TaskId,
+    pub name: String,
+    pub display_name: String,
+    pub channel_branch: String,
+    pub update_id: Option<ChannelUpdateId>,
+    pub update_evaluation: Option<EvaluationId>,
+    pub update_commit_hash: Option<Vec<u8>>,
+    pub update_advanced_at: Option<NaiveDateTime>,
+    pub update_has_default_nix: Option<bool>,
+    pub update_tarball: Option<String>,
+    pub evaluation_id: Option<EvaluationId>,
+    pub evaluation_status: Option<EvaluationStatus>,
+    pub evaluation_created_at: Option<NaiveDateTime>,
+    pub evaluation_graph_version: Option<i64>,
+    pub evaluation_commit_hash: Option<Vec<u8>>,
+}
+
+fn project_channel_publishing_tasks_sql() -> String {
+    format!(
+        "SELECT t.id AS task, t.name, t.display_name, t.channel_branch, \
+            u.id AS update_id, u.evaluation AS update_evaluation, u.commit_hash AS update_commit_hash, \
+            u.advanced_at AS update_advanced_at, u.has_default_nix AS update_has_default_nix, u.tarball AS update_tarball, \
+            e.id AS evaluation_id, e.status AS evaluation_status, e.created_at AS evaluation_created_at, \
+            e.graph_version AS evaluation_graph_version, c.hash AS evaluation_commit_hash \
+        FROM task t \
+        LEFT JOIN LATERAL (SELECT cu.id, cu.evaluation, cu.commit_hash, cu.advanced_at, cu.has_default_nix, cu.tarball \
+            FROM channel_update cu WHERE cu.task = t.id \
+            ORDER BY cu.advanced_at DESC, cu.id DESC LIMIT 1) u ON true \
+        LEFT JOIN LATERAL (SELECT ev.id, ev.status, ev.created_at, ev.graph_version, ev.commit \
+            FROM evaluation ev WHERE ev.task = t.id AND ev.branch = '{branch_prefix}' || t.channel_branch \
+            ORDER BY ev.created_at DESC, ev.id DESC LIMIT 1) e ON true \
+        LEFT JOIN commit c ON c.id = e.commit \
+        WHERE t.project = $1 AND t.kind = {channel_kind} AND t.channel_branch IS NOT NULL \
+        ORDER BY t.name",
+        branch_prefix = branch_key::branch(""),
+        channel_kind = TaskKind::BuildAndPublishChannel as i16,
+    )
+}
+
+crate::sql_fn! {
+    PROJECT_CHANNEL_PUBLISHING_TASKS_WITH_LATEST_UPDATE_AND_EVALUATION = project_channel_publishing_tasks_sql,
+        params = [ProjectId];
+}
+
+pub async fn channel_tasks_with_latest_state<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+) -> Result<Vec<ChannelUpdateRow>, DbErr> {
+    ChannelUpdateRow::find_by_statement(
+        PROJECT_CHANNEL_PUBLISHING_TASKS_WITH_LATEST_UPDATE_AND_EVALUATION
+            .bind([Value::Uuid(Some(project.into_inner()))]),
+    )
+    .all(db)
+    .await
 }
 
 pub async fn load_approved_channel_advance<C: ConnectionTrait>(

@@ -38,7 +38,7 @@
     @if (canCreateTask()) {
       <a slot="empty-action" grButton label="Connect repository" [routerLink]="links.projectPage(projectName, 'connect')"></a>
     }
-    <app-project-channel-table [project]="projectName" [tasks]="tasks.items()" />
+    <app-project-channel-table [project]="project" />
     <div class="section">
       <h2>Tasks</h2>
       <gr-card-grid>

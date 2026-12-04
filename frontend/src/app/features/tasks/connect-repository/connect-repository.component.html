@@ -41,7 +41,7 @@
           </gr-form-field>
           <app-name-fields noun="task" [names]="names" [submitAttempted]="attempted()" [(displayName)]="form.display_name" [(name)]="form.name" (submitted)="continueFromRepository()" />
           <gr-form-field label="Branch" for="connect-branch" hint="Leave empty to build the default branch (HEAD) of the repository.">
-            <input grInput id="connect-branch" [(ngModel)]="form.branch" placeholder="HEAD (default branch)" (keyup.enter)="continueFromRepository()" />
+            <input grInput id="connect-branch" [(ngModel)]="form.branch" (ngModelChange)="onBranchChange($event)" placeholder="HEAD (default branch)" (keyup.enter)="continueFromRepository()" />
           </gr-form-field>
           <gr-form-field label="Evaluation Wildcard" for="connect-wildcard"
             [invalid]="!!wildcardError" [error]="wildcardError ?? ''">
@@ -59,7 +59,7 @@
             @if (form.kind === 'build_and_publish_channel') {
               <gr-form-field label="Channel branch" for="connect-channel-branch" required hint="Channel evaluations come from this branch."
                 [invalid]="!!channelBranchError" [error]="channelBranchError ?? ''">
-                <input grInput id="connect-channel-branch" [(ngModel)]="form.channel_branch" placeholder="main" (keyup.enter)="continueFromRepository()" />
+                <input grInput id="connect-channel-branch" [(ngModel)]="form.channel_branch" (ngModelChange)="channelBranchEdited = true" placeholder="main" (keyup.enter)="continueFromRepository()" />
               </gr-form-field>
             }
           }

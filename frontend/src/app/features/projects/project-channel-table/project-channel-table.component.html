@@ -4,39 +4,51 @@
   SPDX-License-Identifier: AGPL-3.0-only
 -->
 
-@if (rows().length) {
+@if (channelsVisible()) {
   <div class="section">
     <h2>Channels</h2>
-    <gr-table>
-      <thead>
-        <tr>
-          <th>Channel</th>
-          <th>Last advanced</th>
-          <th>Commit</th>
-          <th>Newest evaluation</th>
-        </tr>
-      </thead>
-      <tbody>
-        @for (row of rows(); track row.task.id) {
-          @let update = row.channel?.current_update;
-          <tr>
-            <td><a [routerLink]="links.task(project(), row.task.name)">{{ row.task.display_name }}</a></td>
-            <td>
-              @if (update) {
-                <gr-badge [severity]="ageSeverity(update.advanced_at)">{{ update.advanced_at | relativeTime }}</gr-badge>
-              } @else {
-                <span class="text-secondary">never</span>
-              }
-            </td>
-            <td class="mono" [title]="update?.commit ?? ''">{{ update ? commitLabel(update.commit) : '' }}</td>
-            <td>
-              @if (row.channel?.latest_evaluation; as latest) {
-                <a [routerLink]="links.task(project(), row.task.name, latest.id)"><gr-eval-status-badge [status]="latest.status" /></a>
-              }
-            </td>
-          </tr>
+    @if (channelsFetchFailed()) {
+      <gr-message-banner type="warning" data-testid="channels-unavailable">
+        @if (channels().length) {
+          Channels unavailable. Showing the last loaded state.
+        } @else {
+          Channels unavailable.
         }
-      </tbody>
-    </gr-table>
+        <button grButton type="button" size="small" text label="Retry" (click)="retryChannelList()"></button>
+      </gr-message-banner>
+    }
+    @if (channels().length) {
+      <gr-table>
+        <thead>
+          <tr>
+            <th>Channel</th>
+            <th>Last advanced</th>
+            <th>Commit</th>
+            <th>Newest evaluation</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (channel of channels(); track channel.name) {
+            @let update = channel.current_update;
+            <tr>
+              <td><a [routerLink]="links.task(project().name, channel.name)">{{ channel.display_name }}</a></td>
+              <td>
+                @if (update) {
+                  <gr-badge [severity]="ageSeverity(update.advanced_at)">{{ update.advanced_at | relativeTime }}</gr-badge>
+                } @else {
+                  <span class="text-secondary">never</span>
+                }
+              </td>
+              <td class="mono" [title]="update?.commit ?? ''">{{ update ? commitLabel(update.commit) : '' }}</td>
+              <td>
+                @if (channel.latest_evaluation; as latest) {
+                  <a [routerLink]="links.task(project().name, channel.name, latest.id)"><gr-eval-status-badge [status]="latest.status" /></a>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </gr-table>
+    }
   </div>
 }

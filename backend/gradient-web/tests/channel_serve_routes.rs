@@ -13,10 +13,11 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::StatusCode;
 use axum_test::TestServer;
 use base64::Engine;
+use gradient_entity::build::BuildStatus;
 use gradient_entity::ids::*;
 use gradient_entity::{
-    api, cache, channel_update, commit, evaluation, project, project_user, role, session, task,
-    user,
+    api, build_job, cache, channel_update, commit, derivation, derivation_build, evaluation,
+    project, project_user, role, session, task, user,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{commit_id, task_id, user_id};
@@ -25,7 +26,7 @@ use gradient_fixtures::test_date;
 use gradient_storage::NarStore;
 use gradient_test_support::prelude::test_cli;
 use gradient_test_support::state::TestState;
-use gradient_test_support::web::bearer;
+use gradient_test_support::web::{bearer, bearer_for_user};
 use gradient_types::TaskKind;
 use gradient_types::branch_key;
 use gradient_types::consts::BASE_ROLE_VIEW_ID;
@@ -381,6 +382,175 @@ async fn test_get_channel_returns_url_update_evaluation_history() {
     );
     assert!(channel["history"][1]["tarball_url"].is_null());
     assert!(channel["last_failure"].is_null());
+    setup.db.finish().await;
+}
+
+async fn insert_builds_of_evaluation(
+    conn: &DatabaseConnection,
+    evaluation: EvaluationId,
+    statuses: &[BuildStatus],
+) {
+    for (index, status) in statuses.iter().enumerate() {
+        let derivation_id = DerivationId::now_v7();
+        insert::<derivation::Entity>(
+            conn,
+            rows::derivation_named(derivation_id, &format!("package-{index}")),
+        )
+        .await;
+        let shared_build = DerivationBuildId::now_v7();
+        insert::<derivation_build::Entity>(
+            conn,
+            derivation_build::Model {
+                id: shared_build,
+                derivation: derivation_id,
+                status: *status,
+                created_at: test_date(),
+                updated_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await;
+        insert::<build_job::Entity>(
+            conn,
+            build_job::Model {
+                id: BuildJobId::now_v7(),
+                evaluation,
+                derivation: derivation_id,
+                derivation_build: shared_build,
+                score_breakdown: serde_json::json!({}),
+                created_at: test_date(),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_get_channel_counts_total_and_failed_builds_of_the_newest_evaluation() {
+    let setup =
+        create_channel_route_test_fixtures(rows::project(), TaskKind::BuildAndPublishChannel).await;
+    insert_builds_of_evaluation(
+        &setup.db.connection(),
+        setup.evaluation,
+        &[
+            BuildStatus::FailedPermanent,
+            BuildStatus::DependencyFailed,
+            BuildStatus::Completed,
+            BuildStatus::Skipped,
+        ],
+    )
+    .await;
+    let response = setup
+        .server
+        .get("/api/v1/tasks/test-project/test-task/channel")
+        .add_header("authorization", bearer(setup.session))
+        .await;
+    response.assert_status_ok();
+    let channel: serde_json::Value = response.json();
+    assert_eq!(channel["message"]["latest_evaluation"]["total_builds"], 3);
+    assert_eq!(channel["message"]["latest_evaluation"]["failed_builds"], 2);
+    setup.db.finish().await;
+}
+
+#[tokio::test]
+async fn test_project_channels_lists_every_channel_task_for_members_only() {
+    let setup =
+        create_channel_route_test_fixtures(rows::project(), TaskKind::BuildAndPublishChannel).await;
+    let conn = setup.db.connection();
+    insert_builds_of_evaluation(
+        &conn,
+        setup.evaluation,
+        &[BuildStatus::FailedTimeout, BuildStatus::Completed],
+    )
+    .await;
+    let never_advanced = TaskId::now_v7();
+    insert::<task::Entity>(
+        &conn,
+        task::Model {
+            id: never_advanced,
+            name: "a-never-advanced".into(),
+            kind: TaskKind::BuildAndPublishChannel,
+            channel_branch: Some("release".into()),
+            ..rows::task()
+        },
+    )
+    .await;
+    insert::<task::Entity>(
+        &conn,
+        task::Model {
+            id: TaskId::now_v7(),
+            name: "build-only".into(),
+            ..rows::task()
+        },
+    )
+    .await;
+
+    let response = setup
+        .server
+        .get("/api/v1/projects/test-project/channels")
+        .add_header("authorization", bearer(setup.session))
+        .await;
+    response.assert_status_ok();
+    let body: serde_json::Value = response.json();
+    let channels = body["message"].as_array().unwrap();
+    let names: Vec<_> = channels.iter().map(|c| c["name"].clone()).collect();
+    assert_eq!(names, ["a-never-advanced", "test-task"]);
+
+    assert_eq!(channels[0]["channel_branch"], "release");
+    assert!(channels[0]["current_update"].is_null());
+    assert!(channels[0]["latest_evaluation"].is_null());
+
+    let published = &channels[1];
+    assert_eq!(published["url"], format!("http://127.0.0.1:3000{CHANNEL}"));
+    assert_eq!(published["channel_branch"], "main");
+    assert_eq!(published["current_update"]["id"], setup.current.to_string());
+    assert_eq!(
+        published["current_update"]["tarball_url"],
+        update_tarball_url(setup.current)
+    );
+    assert_eq!(published["current_update"]["commit"], "ab".repeat(20));
+    let latest = &published["latest_evaluation"];
+    assert_eq!(latest["id"], setup.evaluation.to_string());
+    assert_eq!(latest["status"], "Completed");
+    assert_eq!(latest["commit"], "ab".repeat(20));
+    assert_eq!(latest["total_builds"], 2);
+    assert_eq!(latest["failed_builds"], 1);
+
+    let non_member = UserId::now_v7();
+    insert::<user::Entity>(
+        &conn,
+        user::Model {
+            id: non_member,
+            username: "non-member".into(),
+            email: "non-member@example.com".into(),
+            ..rows::user()
+        },
+    )
+    .await;
+    let non_member_session = SessionId::now_v7();
+    insert::<session::Entity>(
+        &conn,
+        session::Model {
+            user_id: non_member,
+            ..rows::live_session(non_member_session)
+        },
+    )
+    .await;
+    setup
+        .server
+        .get("/api/v1/projects/test-project/channels")
+        .add_header(
+            "authorization",
+            bearer_for_user(non_member, non_member_session),
+        )
+        .await
+        .assert_status_not_found();
+    setup
+        .server
+        .get("/api/v1/projects/test-project/channels")
+        .await
+        .assert_status_not_found();
     setup.db.finish().await;
 }
 

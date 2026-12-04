@@ -7,26 +7,21 @@
 import { ChangeDetectionStrategy, Component, computed, inject, input, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { takeUntilDestroyed, toObservable } from '@angular/core/rxjs-interop';
-import { catchError, distinctUntilChanged, forkJoin, map, of, switchMap } from 'rxjs';
-import { BadgeComponent, TableComponent } from '@gradient/ui/ui';
+import { EMPTY, catchError, distinctUntilChanged, map, switchMap, tap } from 'rxjs';
+import { BadgeComponent, ButtonComponent, MessageBannerComponent, TableComponent } from '@gradient/ui/ui';
 import { EvalStatusBadgeComponent } from '@shared/ui';
 import { links } from '@shared/routing';
 import { commitLabel } from '@shared/evaluation';
 import { CurrentTimeSignal, RelativeTimePipe } from '@shared/text';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
-import { TasksService } from '@core/services/tasks.service';
-import { TaskChannelResponse, TaskResponse } from '@core/models';
+import { ProjectsService } from '@core/services/projects.service';
+import { ChannelSummary, ProjectResponse } from '@core/models';
 import { channelAgeSeverity } from '@features/tasks/task-channel-panel/channel-age';
-
-interface ChannelRow {
-  task: TaskResponse;
-  channel: TaskChannelResponse | null;
-}
 
 @Component({
   selector: 'app-project-channel-table',
   standalone: true,
-  imports: [RouterLink, BadgeComponent, TableComponent, EvalStatusBadgeComponent, RelativeTimePipe],
+  imports: [RouterLink, BadgeComponent, ButtonComponent, MessageBannerComponent, TableComponent, EvalStatusBadgeComponent, RelativeTimePipe],
   templateUrl: './project-channel-table.component.html',
   styleUrl: './project-channel-table.component.scss',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -34,39 +29,45 @@ interface ChannelRow {
 export class ProjectChannelTable {
   protected readonly links = links;
   protected readonly commitLabel = commitLabel;
-  private tasksService = inject(TasksService);
+  private projects = inject(ProjectsService);
   private now = inject(CurrentTimeSignal).currentTimeMilliseconds;
 
-  project = input.required<string>();
-  tasks = input.required<TaskResponse[]>();
+  project = input.required<ProjectResponse>();
 
-  channelTasks = computed(() => this.tasks().filter((task) => task.kind === 'build_and_publish_channel'));
-  rows = signal<ChannelRow[]>([]);
+  channels = signal<ChannelSummary[]>([]);
+  channelsFetchFailed = signal(false);
+  channelsVisible = computed(() => this.channels().length > 0 || (this.channelsFetchFailed() && this.project().enable_nix_channels));
 
   constructor() {
-    toObservable(this.channelTasks)
+    toObservable(computed(() => this.project().name))
       .pipe(
-        distinctUntilChanged((before, after) => before.map((task) => task.id).join() === after.map((task) => task.id).join()),
-        switchMap((tasks) => this.fetchRows(tasks)),
+        distinctUntilChanged(),
+        tap(() => this.channels.set([])),
+        switchMap(() => this.fetchChannels()),
         takeUntilDestroyed(),
       )
-      .subscribe((rows) => this.rows.set(rows));
-    runReloadIntervalWhileTabVisible(() => this.fetchRows(this.channelTasks()).pipe(map((rows) => this.rows.set(rows))));
+      .subscribe();
+    runReloadIntervalWhileTabVisible(() => this.fetchChannels());
+  }
+
+  retryChannelList(): void {
+    this.fetchChannels().subscribe();
   }
 
   protected ageSeverity(advancedAt: string) {
     return channelAgeSeverity(advancedAt, this.now());
   }
 
-  private fetchRows(tasks: TaskResponse[]) {
-    if (!tasks.length) return of([]);
-    return forkJoin(
-      tasks.map((task) =>
-        this.tasksService.getTaskChannel(this.project(), task.name).pipe(
-          map((channel): ChannelRow => ({ task, channel })),
-          catchError(() => of<ChannelRow>({ task, channel: null })),
-        ),
-      ),
+  private fetchChannels() {
+    return this.projects.getProjectChannels(this.project().name).pipe(
+      map((channels) => {
+        this.channels.set(channels);
+        this.channelsFetchFailed.set(false);
+      }),
+      catchError(() => {
+        this.channelsFetchFailed.set(true);
+        return EMPTY;
+      }),
     );
   }
 }

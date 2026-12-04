@@ -588,6 +588,17 @@ export interface ChannelBranchEvaluation {
   commit: string;
   status: EvaluationStatus;
   created_at: string;
+  total_builds: number;
+  failed_builds: number;
+}
+
+export interface ChannelSummary {
+  name: string;
+  display_name: string;
+  channel_branch: string;
+  url: string;
+  current_update?: ChannelUpdate | null;
+  latest_evaluation?: ChannelBranchEvaluation | null;
 }
 
 export interface ChannelUpdate {

@@ -467,6 +467,7 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(tasks::evaluations::get_task_evaluations))
                 .routes(routes!(tasks::evaluations::get_task_details))
                 .routes(routes!(tasks::channel::get_task_channel))
+                .routes(routes!(projects::channels::list_project_channel_tasks))
                 .routes(routes!(tasks::evaluations::get_task_entry_points))
                 .routes(routes!(tasks::metrics::get_task_metrics))
                 .routes(routes!(tasks::metrics::get_entry_point_metrics))

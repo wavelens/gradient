@@ -56,7 +56,7 @@ export class TaskChannelPanelComponent implements OnInit {
     const channel = this.channel();
     const latest = channel?.latest_evaluation;
     if (!latest || latest.commit === channel.current_update?.commit) return false;
-    return latest.status === 'Failed' || latest.status === 'Aborted';
+    return latest.status === 'Failed' || latest.status === 'Aborted' || latest.failed_builds > 0;
   });
   nixChannelAddCommand = computed(() => {
     const channel = this.channel();

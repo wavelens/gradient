@@ -34,11 +34,15 @@ function channelResponse(extra: Partial<TaskChannelResponse> = {}): TaskChannelR
     url: 'https://gradient.example/channel/acme/stable',
     channel_branch: 'main',
     current_update: current,
-    latest_evaluation: { id: 'eval-u2', commit: 'a1b2c3d4e5f6', status: 'Completed', created_at: isoHoursAgo(4) },
+    latest_evaluation: { id: 'eval-u2', commit: 'a1b2c3d4e5f6', status: 'Completed', created_at: isoHoursAgo(4), total_builds: 140, failed_builds: 0 },
     history: [current, update('u1', '77aa0b1c2d3e', 48)],
     last_failure: null,
     ...extra,
   };
+}
+
+function heldBack(root: HTMLElement): string | undefined {
+  return root.querySelector('[data-testid="channel-held-back"]')?.textContent?.replace(/\s+/g, ' ').trim();
 }
 
 function copyFieldValues(root: HTMLElement): string {
@@ -106,9 +110,16 @@ describe('TaskChannelPanelComponent', () => {
 
   it('says the channel is held back when the newest evaluation of the branch failed', () => {
     const { root } = render(
-      channelResponse({ latest_evaluation: { id: 'eval-9', commit: 'f9e8d7c6b5a4', status: 'Failed', created_at: isoHoursAgo(1) } }),
+      channelResponse({ latest_evaluation: { id: 'eval-9', commit: 'f9e8d7c6b5a4', status: 'Failed', created_at: isoHoursAgo(1), total_builds: 0, failed_builds: 0 } }),
     );
-    expect(root.querySelector('[data-testid="channel-latest-evaluation"]')?.textContent).toContain('channel held back');
+    expect(heldBack(root)).toBe('channel held back');
+  });
+
+  it('counts the failed builds that hold the channel back', () => {
+    const { root } = render(
+      channelResponse({ latest_evaluation: { id: 'eval-9', commit: 'f9e8d7c6b5a4', status: 'Completed', created_at: isoHoursAgo(1), total_builds: 140, failed_builds: 2 } }),
+    );
+    expect(heldBack(root)).toBe('2 of 140 builds failed, channel held back');
   });
 
   it('shows the last publish failure and the history of updates', () => {

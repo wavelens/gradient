@@ -21,10 +21,13 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use gradient_api_types::{ChannelUpdate, TaskCommitUpdateResponse};
+use gradient_api_types::{
+    BuildStatusCounts, ChannelBranchEvaluation, ChannelUpdate, TaskCommitUpdateResponse,
+};
 use gradient_core::ServerState;
 use gradient_db::channel_updates::{get_channel_update_by_id, latest_channel_update};
 use gradient_db::lookup::get_any_task_by_name;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -38,6 +41,27 @@ pub(crate) fn task_channel_url(serve_url: &str, project: &str, task: &str) -> St
 
 pub(crate) fn channel_update_tarball_url(channel_url: &str, update: ChannelUpdateId) -> String {
     format!("{channel_url}/updates/{update}/nixexprs.tar.xz")
+}
+
+pub(crate) fn channel_branch_evaluation_from_parts(
+    id: EvaluationId,
+    commit_hash: &[u8],
+    status: EvaluationStatus,
+    created_at: chrono::NaiveDateTime,
+    status_counts: &gradient_db::task_board::BuildStatusCounts,
+) -> ChannelBranchEvaluation {
+    let mut counts = BuildStatusCounts::default();
+    for (&build_status, &count) in status_counts {
+        counts.add(build_status, count);
+    }
+    ChannelBranchEvaluation {
+        id,
+        commit: hex::encode(commit_hash),
+        status,
+        created_at,
+        total_builds: counts.total(),
+        failed_builds: counts.failed + counts.dependency_failed,
+    }
 }
 
 pub(crate) fn channel_update_from_row(channel_url: &str, update: MChannelUpdate) -> ChannelUpdate {
