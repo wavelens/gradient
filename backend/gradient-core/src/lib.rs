@@ -27,6 +27,7 @@ pub use state_root::{
 
 use gradient_db::server_instance::{
     LockedServerInstance, ServerInstanceRow, register_server_instance,
+    wait_for_previous_release_to_stop,
 };
 use gradient_db::{
     CacheDb, DbMemory, Wakeups, WebDb, WorkerDb,
@@ -292,6 +293,13 @@ pub async fn init_state(
 
     let shutdown = Shutdown::new();
     let host_name = read_host_name();
+    wait_for_previous_release_to_stop(
+        &db,
+        std::time::Duration::from_secs(cli.metrics.worker_sample_interval_secs.get())
+            .saturating_mul(4),
+    )
+    .await
+    .map_err(InitError::InstanceRegistrationFailed)?;
     let server_instance = register_server_instance(
         &db,
         ServerInstanceRow {

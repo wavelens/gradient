@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::NaiveDateTime;
 use gradient_entity::server_instance::{
     Column as CServerInstance, Entity as EServerInstance, Model as MServerInstance,
 };
@@ -16,7 +17,9 @@ use gradient_types::ServerInstanceId;
 use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
 use sea_orm::sqlx::{AssertSqlSafe, PgConnection, query_scalar, raw_sql};
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
@@ -142,6 +145,69 @@ pub async fn register_server_instance(
     Ok(instance)
 }
 
+fn previous_release_metric_time_and_now_sql(recent_sample_duration: Duration) -> String {
+    format!(
+        "SELECT max(s.at) AS newest, now() AT TIME ZONE 'UTC' AS db_now \
+         FROM worker_connection wc \
+         JOIN worker_sample s ON s.worker_id = wc.worker_id \
+           AND s.at > (now() AT TIME ZONE 'UTC') - make_interval(secs => {secs}) \
+         WHERE wc.disconnected_at IS NULL AND wc.server_instance IS NULL",
+        secs = recent_sample_duration.as_secs(),
+    )
+}
+
+crate::sql_fn! {
+    PREVIOUS_RELEASE_METRIC_TIME_AND_NOW_SQL =
+        || previous_release_metric_time_and_now_sql(Duration::from_secs(60)),
+        params = [];
+}
+
+async fn query_previous_release_worker_sample_and_db_time(
+    db: &DatabaseConnection,
+    recent_sample_duration: Duration,
+) -> Result<(Option<NaiveDateTime>, NaiveDateTime)> {
+    let row = db
+        .query_one_raw(PREVIOUS_RELEASE_METRIC_TIME_AND_NOW_SQL.bind_built(
+            previous_release_metric_time_and_now_sql(recent_sample_duration),
+            [],
+        ))
+        .await
+        .context("read the worker samples of the previous release")?
+        .context("the aggregate returned no row")?;
+    Ok((
+        row.try_get("", "newest")
+            .context("read the newest worker sample")?,
+        row.try_get("", "db_now")
+            .context("read the database time")?,
+    ))
+}
+
+/// A worker_connection row with no server_instance comes from the previous release. New samples of
+/// that worker after the wait show that the previous release is still active for that worker.
+pub async fn wait_for_previous_release_to_stop(
+    db: &DatabaseConnection,
+    recent_sample_duration: Duration,
+) -> Result<()> {
+    let (Some(first), now) =
+        query_previous_release_worker_sample_and_db_time(db, recent_sample_duration).await?
+    else {
+        return Ok(());
+    };
+    info!(
+        "Workers from the previous release still fetch metric samples. The server instance must wait for those samples to stop before startup."
+    );
+    let age = (now - first).to_std().unwrap_or_default();
+    tokio::time::sleep(recent_sample_duration.saturating_sub(age)).await;
+    let (latest, _) =
+        query_previous_release_worker_sample_and_db_time(db, recent_sample_duration).await?;
+    if latest.is_some_and(|latest| latest > first) {
+        bail!(
+            "A server from the previous release can still hold workers on this database. Stop all servers of the previous release before the new release can start."
+        );
+    }
+    Ok(())
+}
+
 async fn check_other_server_identity(
     db: &DatabaseConnection,
     row: &ServerInstanceRow,
@@ -240,5 +306,77 @@ impl LockedServerInstance {
             let _ = sea_orm::sqlx::Connection::close(connection).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gradient_entity::ids::{WorkerConnectionId, WorkerSampleId};
+    use gradient_entity::{worker_connection, worker_sample};
+    use gradient_fixtures::shape::shape;
+    use sea_orm::IntoActiveModel;
+
+    const RECENT: Duration = Duration::from_secs(2);
+
+    async fn connect(db: &DatabaseConnection, worker: &str) {
+        crate::rows::insert::<worker_connection::Entity, _>(
+            db,
+            worker_connection::Model {
+                id: WorkerConnectionId::now_v7(),
+                worker_id: worker.into(),
+                connected_at: gradient_types::now(),
+                capabilities: serde_json::json!({}),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the connection is written");
+    }
+
+    async fn sample(db: &DatabaseConnection, worker: &str, age: chrono::Duration) {
+        worker_sample::Entity::insert(
+            worker_sample::Model {
+                id: WorkerSampleId::now_v7(),
+                worker_id: worker.into(),
+                at: chrono::Utc::now().naive_utc() - age,
+                capabilities: serde_json::json!({}),
+                ..Default::default()
+            }
+            .into_active_model(),
+        )
+        .exec_without_returning(db)
+        .await
+        .expect("the sample is written");
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_out_quiet_previous_release_workers_and_refuses_a_live_previous_release()
+    {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        wait_for_previous_release_to_stop(&conn, RECENT)
+            .await
+            .expect("no previous release, no wait");
+
+        connect(&conn, "quiet").await;
+        sample(&conn, "quiet", chrono::Duration::milliseconds(500)).await;
+        let started = std::time::Instant::now();
+        wait_for_previous_release_to_stop(&conn, RECENT)
+            .await
+            .expect("the samples stopped");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+
+        connect(&conn, "live").await;
+        sample(&conn, "live", chrono::Duration::zero()).await;
+        let (waited, ()) = tokio::join!(wait_for_previous_release_to_stop(&conn, RECENT), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sample(&conn, "live", chrono::Duration::zero()).await;
+        });
+        assert!(
+            waited.is_err(),
+            "a newer sample shows a live previous release"
+        );
+        db.finish().await;
     }
 }
