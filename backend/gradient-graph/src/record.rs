@@ -1442,7 +1442,10 @@ struct Substitutable {
 }
 
 enum Found<'a> {
-    UpstreamHits(&'a HashMap<String, UpstreamHit>),
+    UpstreamHits {
+        hits: &'a HashMap<String, UpstreamHit>,
+        incomplete_build_ids: &'a [DerivationId],
+    },
     HeldBeforeTheProbe,
 }
 
@@ -1557,10 +1560,31 @@ pub(crate) async fn apply_upstream_hits(
         return Ok(Vec::new());
     }
 
+    let txn = db
+        .as_transaction()
+        .context("write upstream hits inside a transaction")?;
+    let seed_lock = gradient_db::graph::can_start::lock_seed_shared_builds(txn, &touched).await?;
+    let complete_before: HashSet<DerivationId> =
+        gradient_db::graph::runtime_can_start::complete_locked_builds(&seed_lock)
+            .await?
+            .into_iter()
+            .collect();
+    let incomplete_build_ids: Vec<DerivationId> = touched
+        .iter()
+        .copied()
+        .filter(|d| !complete_before.contains(d))
+        .collect();
     persist_narinfo(db, &hit_rows, hits).await?;
 
-    let newly_cache_available =
-        substitute_with_inputs(ctx, &touched, Found::UpstreamHits(hits)).await?;
+    let newly_cache_available = substitute_with_inputs(
+        ctx,
+        &touched,
+        Found::UpstreamHits {
+            hits,
+            incomplete_build_ids: &incomplete_build_ids,
+        },
+    )
+    .await?;
 
     let mut roots = touched;
     roots.extend_from_slice(&newly_cache_available);
@@ -1648,7 +1672,7 @@ async fn substitute_available(
     let stored = cached_output_ids_trusted_by_live_project_jobs(db, &outputs).await?;
     let stored_here = |o: &MDerivationOutput| stored.contains(&o.id);
     let hit = |o: &MDerivationOutput| match found {
-        Found::UpstreamHits(hits) => o.hash.as_ref().is_some_and(|h| hits.contains_key(h)),
+        Found::UpstreamHits { hits, .. } => o.hash.as_ref().is_some_and(|h| hits.contains_key(h)),
         Found::HeldBeforeTheProbe => false,
     };
     let available = |o: &MDerivationOutput| hit(o) || o.external_url.is_some() || stored_here(o);
@@ -1665,20 +1689,41 @@ async fn substitute_available(
     let seed_lock =
         gradient_db::graph::can_start::lock_seed_shared_builds(txn, shared_builds).await?;
     let flipped = flip_cache_available(db, substitutable(&outputs, available, &needed)).await?;
+    let mut freshly_present = flipped.freshly_present;
+    let mut changes = match found {
+        Found::UpstreamHits {
+            incomplete_build_ids,
+            ..
+        } => {
+            freshly_present.extend_from_slice(incomplete_build_ids);
+            gradient_db::graph::promotion::substitute_cache_available_shared_builds(
+                db,
+                shared_builds,
+            )
+            .await
+            .context("substitute shared builds that need no job for outputs")?
+        }
+        Found::HeldBeforeTheProbe => Vec::new(),
+    };
 
-    let seeded = gradient_db::graph::runtime_can_start::seed_runtime_deps(
-        &seed_lock,
-        &flipped.freshly_present,
-    )
-    .await?;
-    if !seeded.complete.is_empty() {
-        let lock = gradient_db::graph::can_start::lock_shared_builds(txn, &seeded.complete).await?;
+    let seeded =
+        gradient_db::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &freshly_present)
+            .await?;
+    let mut newly_fetchable_build_ids = seeded.complete;
+    newly_fetchable_build_ids.extend(changes.iter().map(|change| change.derivation));
+    newly_fetchable_build_ids.sort_unstable();
+    newly_fetchable_build_ids.dedup();
+    if !newly_fetchable_build_ids.is_empty() {
+        let lock =
+            gradient_db::graph::can_start::lock_shared_builds(txn, &newly_fetchable_build_ids)
+                .await?;
         let fetchable = gradient_db::graph::can_start::became_fetchable(&lock).await?;
         ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
             fetchable.marked,
         );
-        gradient_db::status::emit_transition_effects(ctx, &fetchable.changes).await?;
+        changes.extend(fetchable.changes);
     }
+    gradient_db::status::emit_transition_effects(ctx, &changes).await?;
 
     Ok(flipped.all)
 }

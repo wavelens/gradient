@@ -216,6 +216,11 @@ impl BuildStatus {
         to: Self::Substituted,
     };
 
+    pub const SUBSTITUTE_SHARED: Transition<Self> = Transition {
+        from: &[Self::Created, Self::Skipped],
+        to: Self::Substituted,
+    };
+
     pub const COMPLETE_CACHED: Transition<Self> = Transition {
         from: &[
             Self::Created,

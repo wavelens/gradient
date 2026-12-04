@@ -163,6 +163,15 @@ pub fn sql_condition_for_derivation_output_without_cached_path(output: &str) -> 
     format!("NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = {output}.hash)")
 }
 
+pub fn sql_condition_for_output_without_cache_or_upstream_hold(output: &str) -> String {
+    format!(
+        "({without_cached_path} AND NOT ({output}.external_url IS NOT NULL AND EXISTS \
+         (SELECT 1 FROM cache_upstream cu WHERE cu.id = {output}.verified_by_upstream \
+          AND cu.never_copy_to_cache AND cu.active)))",
+        without_cached_path = sql_condition_for_derivation_output_without_cached_path(output),
+    )
+}
+
 const PARENT_REFERENCES: &str = "coalesce(pcp.\"references\", po.references_list)";
 
 fn store_path_tokens(output: &str) -> String {
@@ -329,19 +338,22 @@ pub fn shared_builds_not_present_sql() -> String {
 
 pub fn sql_condition_for_needed_output_without_cached_path(output: &str, build: &str) -> String {
     format!(
-        "{output}.name <> ALL({build}.unneeded_outputs) AND {without_cached_path}",
-        without_cached_path = sql_condition_for_derivation_output_without_cached_path(output),
+        "{output}.name <> ALL({build}.unneeded_outputs) AND {without_cache_or_hold}",
+        without_cache_or_hold = sql_condition_for_output_without_cache_or_upstream_hold(output),
     )
 }
 
 fn all_outputs_cached_or_unneeded(alias: &str) -> String {
-    format!("bool_and(cp.id IS NOT NULL OR o.name = ANY({alias}.unneeded_outputs))")
+    format!(
+        "bool_and(NOT {without_cache_or_hold} OR o.name = ANY({alias}.unneeded_outputs))",
+        without_cache_or_hold = sql_condition_for_output_without_cache_or_upstream_hold("o"),
+    )
 }
 
 pub fn present_value(alias: &str) -> String {
     format!(
         "coalesce((SELECT {all_outputs} \
-                   FROM derivation_output o LEFT JOIN cached_path cp ON cp.hash = o.hash \
+                   FROM derivation_output o \
                    WHERE o.derivation = {alias}.derivation), false)",
         all_outputs = all_outputs_cached_or_unneeded(alias),
     )
@@ -1222,5 +1234,60 @@ mod tests {
 
         assert_eq!((&sets[0], &negated), (&incomplete, &incomplete));
         assert_eq!((&sets[1], &negated_present), (&not_present, &not_present));
+    }
+
+    #[tokio::test]
+    async fn present_predicate_counts_an_output_held_only_by_an_active_never_copy_upstream() {
+        use gradient_entity::cache_upstream::CacheUpstreamKind;
+        use gradient_entity::ids::{CacheId, CacheUpstreamId};
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+
+        let path = |key: &str| format!("/nix/store/{}-held.drv", key.repeat(32));
+        let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+        let upstream = |shape: gradient_fixtures::shape::Shape, id, url: &str| {
+            shape.upstream(
+                id,
+                url,
+                "key-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+        };
+        let shape = gradient_fixtures::shape::shape()
+            .evaluation(gradient_entity::ids::EvaluationId::now_v7())
+            .into_cache(CacheId::now_v7());
+        let shape = upstream(shape, never_copy, "https://never-copy.example");
+        let db = upstream(shape, normal, "https://normal.example")
+            .derivation(&path("1"))
+            .output(&"1".repeat(32))
+            .cache_available()
+            .verified_by(never_copy)
+            .derivation(&path("2"))
+            .output(&"2".repeat(32))
+            .cache_available()
+            .verified_by(normal)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{never_copy}'"
+        ))
+        .await;
+
+        let present = derivation_ids_matching(&db, &present_predicate("db")).await;
+        let present_by_value = derivation_ids_matching(&db, &present_value("db")).await;
+        let not_present = derivation_ids_matching(
+            &db,
+            &format!("db.derivation IN ({})", shared_builds_not_present_sql()),
+        )
+        .await;
+        let (held, normal_hit) = (
+            ids_of(&db, &[&path("1")]).await,
+            ids_of(&db, &[&path("2")]).await,
+        );
+        db.finish().await;
+
+        assert_eq!((&present, &present_by_value), (&held, &held));
+        assert_eq!(not_present, normal_hit);
     }
 }

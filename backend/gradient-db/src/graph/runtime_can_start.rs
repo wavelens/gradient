@@ -358,6 +358,10 @@ pub async fn complete_among(
     ))
 }
 
+pub async fn complete_locked_builds(lock: &SeedLock<'_>) -> Result<Vec<DerivationId>, DbErr> {
+    complete_among(lock.txn, &lock.derivations).await
+}
+
 #[derive(Debug, Default)]
 pub struct Retired {
     pub unreferenced_cached_path_object_storage_keys: Vec<String>,

@@ -6,12 +6,14 @@
 
 use gradient_db::graph::repair::RepairScope;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::EvaluationId;
+use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
+use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
 use super::{A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, C_OUT2, Case, D, D_OUT, commit_of, narinfo};
-use crate::messages::Transition;
+use crate::messages::{Transition, UpstreamHit};
 
 fn a_builds_with(evaluation: EvaluationId, outputs_of_b: &[&str]) -> Shape {
     shape()
@@ -962,6 +964,299 @@ async fn s17_a_complete_producer_whose_unneeded_output_only_another_project_hold
         case.closure_state(D).await,
         (true, 0),
         "after 1: sb(D) fetchable, missing_runtime_deps"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+fn make_passthrough_test_graph(
+    derivations: Shape,
+    never_copy: CacheUpstreamId,
+    normal: CacheUpstreamId,
+    never_copy_active: bool,
+) -> Shape {
+    derivations
+        .into_cache(CacheId::now_v7())
+        .upstream(
+            never_copy,
+            "https://never-copy.example",
+            "never-copy-1:key",
+            CacheUpstreamKind::Http,
+            CacheSubscriptionMode::ReadOnly,
+            never_copy_active,
+        )
+        .upstream(
+            normal,
+            "https://normal.example",
+            "normal-1:key",
+            CacheUpstreamKind::Http,
+            CacheSubscriptionMode::ReadOnly,
+            true,
+        )
+}
+
+fn upstream_hit(upstream: CacheUpstreamId, references: &[(&str, &str)]) -> UpstreamHit {
+    UpstreamHit {
+        verified_by: Some(upstream),
+        ..narinfo(references)
+    }
+}
+
+async fn mark_upstream_never_copy(case: &Case, upstream: CacheUpstreamId) {
+    case.sql(&format!(
+        "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{upstream}'"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_passthrough_held_only_by_a_never_copy_upstream_is_substituted_without_a_job() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        a_builds_with(e1, &["out"]),
+        never_copy,
+        normal,
+        true,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+
+    case.upstream_hits(&[(B_OUT, upstream_hit(never_copy, &[(B_OUT, "b")]))])
+        .await;
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.substituted, b.fetchable),
+        (BuildStatus::Substituted, true, true),
+        "sb(B) status, substituted, fetchable"
+    );
+    assert!(
+        case.assigned(e1, B, true).await.is_none(),
+        "no worker can claim a job for B"
+    );
+    assert_eq!(
+        case.queue_state(A).await,
+        (BuildStatus::Queued, 0),
+        "sb(A) status, blocking_deps"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn mixed_passthrough_keeps_a_substitute_job() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        a_builds_with(e1, &["out", "dev"]),
+        never_copy,
+        normal,
+        true,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+
+    case.upstream_hits(&[
+        (B_OUT, upstream_hit(never_copy, &[(B_OUT, "b")])),
+        (B_OUT2, upstream_hit(normal, &[(B_OUT2, "b-dev")])),
+    ])
+    .await;
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.cache_available, b.substituted),
+        (BuildStatus::Queued, true, false),
+        "sb(B) status, cache_available, substituted"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_skipped_passthrough_becomes_substituted_once_held() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        shape()
+            .evaluation(e1)
+            .derivation(B)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Skipped),
+        never_copy,
+        normal,
+        true,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+    assert_eq!(case.sb(B).await.status, BuildStatus::Skipped, "before");
+
+    case.upstream_hits(&[(B_OUT, upstream_hit(never_copy, &[(B_OUT, "b")]))])
+        .await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.substituted, b.fetchable),
+        (BuildStatus::Substituted, true, true),
+        "sb(B) status, substituted, fetchable"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_already_cache_available_passthrough_is_substituted_once_held() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .job()
+            .output(B_OUT)
+            .named_output(B_OUT2, "dev")
+            .cache_available()
+            .verified_by(normal),
+        never_copy,
+        normal,
+        true,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.cache_available),
+        (BuildStatus::Created, true),
+        "before: sb(B) status, cache_available"
+    );
+
+    case.upstream_hits(&[
+        (B_OUT, upstream_hit(never_copy, &[(B_OUT, "b")])),
+        (B_OUT2, upstream_hit(never_copy, &[(B_OUT2, "b-dev")])),
+    ])
+    .await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.substituted, b.fetchable),
+        (BuildStatus::Substituted, true, true),
+        "sb(B) status, substituted, fetchable"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_inactive_never_copy_upstream_holds_nothing() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        a_builds_with(e1, &["out"]),
+        never_copy,
+        normal,
+        false,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+
+    case.upstream_hits(&[(B_OUT, upstream_hit(never_copy, &[(B_OUT, "b")]))])
+        .await;
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.cache_available, b.substituted, b.fetchable),
+        (BuildStatus::Queued, true, false, false),
+        "sb(B) status, cache_available, substituted, fetchable"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_db_ripple_counts_a_held_output_as_present() {
+    let e1 = EvaluationId::now_v7();
+    let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+    let case = Case::start(make_passthrough_test_graph(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(B_OUT)
+            .runtime_depends_on(C)
+            .derivation(C)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(C_OUT)
+            .derivation(D)
+            .walked()
+            .drv_cached()
+            .output(D_OUT)
+            .cached_output(D)
+            .build_status(BuildStatus::Completed)
+            .runtime_depends_on(B),
+        never_copy,
+        normal,
+        true,
+    ))
+    .await;
+    mark_upstream_never_copy(&case, never_copy).await;
+    assert_eq!(
+        (case.closure_state(B).await, case.closure_state(D).await),
+        ((false, 1), (false, 1)),
+        "before: sb(B) and sb(D) fetchable, missing_runtime_deps"
+    );
+
+    case.upstream_hits(&[
+        (
+            B_OUT,
+            upstream_hit(never_copy, &[(B_OUT, "b"), (C_OUT, "c")]),
+        ),
+        (C_OUT, upstream_hit(never_copy, &[(C_OUT, "c")])),
+    ])
+    .await;
+    case.upstream_probed(&[B, C]).await;
+
+    assert_eq!(
+        (case.sb(C).await.status, case.sb(B).await.status),
+        (BuildStatus::Substituted, BuildStatus::Substituted),
+        "sb(C) and sb(B) status"
+    );
+    assert_eq!(
+        (case.closure_state(B).await, case.closure_state(D).await),
+        ((true, 0), (true, 0)),
+        "sb(B) and sb(D) fetchable, missing_runtime_deps"
+    );
+    assert_eq!(
+        case.queue_state(A).await,
+        (BuildStatus::Queued, 0),
+        "sb(A) status, blocking_deps"
     );
     case.zero_drift("step 1").await;
     case.finish().await;
