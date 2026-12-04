@@ -6,7 +6,7 @@
 
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::assignment_record::{
-    eval_of_key, exec_job_of_key, shared_build_of_key,
+    abandon_open_assignments, eval_of_key, exec_job_of_key, shared_build_of_key,
 };
 use gradient_db::status::{
     EvaluationFailure, update_evaluation_status, update_evaluation_status_with_error,
@@ -57,40 +57,29 @@ async fn eval_assign_count(db: &WorkerDb, evaluation_id: EvaluationId) -> u64 {
         })
 }
 
-async fn abandon_dispatched_jobs(db: &WorkerDb, keys: &[String]) {
-    match gradient_db::scheduling::assignment_record::abandon_open_assignments_for_jobs(db, keys)
-        .await
-    {
-        Ok(rows) if rows > 0 => {
-            info!(rows, "closed dispatch telemetry for orphaned jobs");
-        }
-        Ok(_) => {}
-        Err(e) => warn!(error = %e, "failed to close dispatch telemetry for orphaned jobs"),
-    }
-}
-
 /// The state machine is letting evaluations reach `Queued` only via `Waiting`. Orphaned evaluations
-/// park to `Waiting`, and the repair pass right after is recovering them to `Queued`.
-pub async fn requeue_orphaned_jobs(
+/// park to `Waiting` and the repair pass right after is recovering them to `Queued`.
+pub(crate) async fn close_dispatch_rows_and_requeue_jobs(
     db: &DbContext,
     graph: &Graph,
-    orphaned: &[PendingJob],
+    dispatch_rows: &[DispatchedJobId],
     observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
     cause: gradient_graph::OrphanCause,
 ) {
-    let keys: Vec<String> = orphaned.iter().map(PendingJob::job_key).collect();
-    requeue_orphaned_keys(db, graph, &keys, observed_peak_ram_mb, cause).await;
-}
-
-pub(crate) async fn requeue_orphaned_keys(
-    db: &DbContext,
-    graph: &Graph,
-    keys: &[String],
-    observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
-    cause: gradient_graph::OrphanCause,
-) {
-    abandon_dispatched_jobs(&db.worker_db, keys).await;
-    requeue_closed_keys(db, graph, keys, observed_peak_ram_mb, cause).await;
+    let keys = match abandon_open_assignments(&db.worker_db, dispatch_rows).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            warn!(error = %e, "Failed to close dispatch rows for orphaned jobs. Those jobs stay out of the queue until a recovery pass can close the rows.");
+            return;
+        }
+    };
+    if !keys.is_empty() {
+        info!(
+            rows = keys.len(),
+            "closed dispatch telemetry for orphaned jobs"
+        );
+    }
+    requeue_closed_keys(db, graph, &keys, observed_peak_ram_mb, cause).await;
 }
 
 pub(crate) async fn requeue_closed_keys(

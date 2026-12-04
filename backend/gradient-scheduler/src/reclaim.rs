@@ -304,17 +304,8 @@ impl Scheduler {
         restored
     }
 
-    async fn requeue_revoked(&self, worker_id: &str, revoked: &[(String, PendingJob)]) {
-        let mut members = Vec::new();
-        let mut jobs = Vec::new();
-        for (key, job) in revoked {
-            if self.cluster.book.attempt_of(key).await.is_some() {
-                members.push((key.clone(), job.clone()));
-            } else {
-                jobs.push(job.clone());
-            }
-        }
-        self.report_lost_members(members).await;
+    async fn requeue_revoked(&self, worker_id: &str, revoked: &[(String, DispatchedJobId)]) {
+        let jobs: Vec<DispatchedJobId> = revoked.iter().map(|(_, id)| *id).collect();
         self.requeue_revoked_jobs(worker_id, &jobs).await;
     }
 

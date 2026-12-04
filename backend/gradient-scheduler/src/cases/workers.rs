@@ -278,6 +278,58 @@ async fn w04_a_disconnect_while_building_requeues_the_build_for_another_worker()
 }
 
 #[tokio::test]
+async fn w04_a_disconnect_does_not_requeue_a_build_whose_row_another_instance_closed() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+
+    case.admit_startable_moves().await;
+    let a1 = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("after 1: W1 gets build:A")
+        .assignment_id();
+    case.report_building(W1, &a).await;
+    let closed_elsewhere = gradient_db::scheduling::assignment_record::abandon_open_assignments(
+        &case.ctx.worker_db,
+        &[a1],
+    )
+    .await
+    .expect("close a1 as another instance");
+    assert_eq!(closed_elsewhere, vec![a.clone()], "after 2: a1 closed");
+    let before = case.counters(e1).await;
+
+    case.disconnect(W1).await;
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, Some(DispatchedJobOutcome::Abandoned))],
+        "after 3: dj(build:A)"
+    );
+    assert!(
+        case.attempts(A)
+            .await
+            .iter()
+            .all(|t| t.reason != Some(AttemptFailureReason::WorkerLost)),
+        "after 3: no WorkerLost verdict from this instance"
+    );
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Building,
+        "after 3: sb(A).status"
+    );
+    assert_eq!(case.counters(e1).await, before, "after 3: counters(E1)");
+
+    case.connect(W2, w_all()).await;
+    assert!(
+        case.request_job(W2, JobKind::Build).await.is_none(),
+        "after 4: W2 gets nothing while the other instance owns build:A"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn w05_a_disconnect_before_the_building_report_leaves_no_attempt() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;

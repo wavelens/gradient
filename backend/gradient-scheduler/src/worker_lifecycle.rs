@@ -20,7 +20,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::Scheduler;
 use crate::actor::{Registered, Registration, SchedulerMsg, WorkerCapabilities, WorkerMetrics};
 use crate::build;
-use crate::jobs::{AwaitingReclaim, PendingJob, reclaim_grace};
+use crate::jobs::{AwaitingReclaim, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::scheduling::assignment_record::{
@@ -37,6 +37,9 @@ pub struct ConnectionFacts {
     pub reclaims_jobs: bool,
     pub protocol_version: u16,
 }
+
+const WORKER_CONNECTION_CLOSE_RETRY_FIRST_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_CLOSE_CONNECTION_DELAY: Duration = Duration::from_secs(30);
 
 pub(crate) async fn record_worker_sample(
     db: &impl sea_orm::ConnectionTrait,
@@ -246,9 +249,9 @@ impl Scheduler {
                 anyhow::anyhow!("Worker {worker_id} already connected to this scheduler")
             })?;
         let worker_id = worker_id.as_str();
-        let revoked: Vec<PendingJob> = std::mem::take(&mut registered.revoked)
+        let revoked: Vec<DispatchedJobId> = std::mem::take(&mut registered.revoked)
             .into_iter()
-            .map(|(_, job)| job)
+            .map(|(_, assignment_id)| assignment_id)
             .collect();
         self.requeue_revoked_jobs(worker_id, &revoked).await;
         if let Some(caps) = reports.capabilities {
@@ -293,15 +296,22 @@ impl Scheduler {
         let Some(connection) = connection else {
             return;
         };
+        let held_until = jobs_held_until(grace);
         if let Err(e) = close_connection_and_hold_jobs(
             &self.db.worker_db,
             connection,
-            jobs_held_until(grace),
+            held_until,
             ConnectionCloseReason::Disconnected,
         )
         .await
         {
-            warn!(error = %e, %worker_id, "Failed to close worker connection. The jobs of the worker stay assigned until termination of this server instance.");
+            warn!(error = %e, %worker_id, "Failed to close the worker connection. Retrying in the background.");
+            self.db.shutdown.spawn(retry_close_connection(
+                self.db.clone(),
+                worker_id.to_owned(),
+                connection,
+                held_until,
+            ));
         }
     }
 
@@ -331,12 +341,16 @@ impl Scheduler {
         self.requeue_revoked_jobs(worker_id, &revoked_jobs).await;
     }
 
-    pub(crate) async fn requeue_revoked_jobs(&self, worker_id: &str, revoked_jobs: &[PendingJob]) {
+    pub(crate) async fn requeue_revoked_jobs(
+        &self,
+        worker_id: &str,
+        revoked_jobs: &[DispatchedJobId],
+    ) {
         if revoked_jobs.is_empty() {
             return;
         }
         info!(%worker_id, aborted = revoked_jobs.len(), "aborted jobs that the worker can no longer run");
-        build::requeue_orphaned_jobs(
+        build::close_dispatch_rows_and_requeue_jobs(
             &self.db,
             &self.graph,
             revoked_jobs,
@@ -452,7 +466,7 @@ impl Scheduler {
         worker_id: &str,
         gone: crate::jobs::Disconnected,
     ) {
-        build::requeue_orphaned_jobs(
+        build::close_dispatch_rows_and_requeue_jobs(
             &self.db,
             &self.graph,
             &gone.requeued,
@@ -461,7 +475,10 @@ impl Scheduler {
         )
         .await;
         for lost in gone.cluster_members {
-            let report = crate::cluster::MemberReport::Lost { job: lost.job };
+            let report = crate::cluster::MemberReport::Lost {
+                job: lost.job,
+                assignment_id: lost.assignment_id,
+            };
             if let Err(e) = self.on_cluster_member_closed(&lost.key, report).await {
                 warn!(error = %e, %worker_id, key = %lost.key, "settling a lost cluster member failed");
             }
@@ -607,6 +624,38 @@ impl Scheduler {
             self.build_kick.kick();
         }
         connected
+    }
+}
+
+async fn retry_close_connection(
+    db: gradient_db::DbContext,
+    worker_id: String,
+    connection: WorkerConnectionId,
+    held_until: chrono::NaiveDateTime,
+) {
+    let mut delay = WORKER_CONNECTION_CLOSE_RETRY_FIRST_DELAY;
+    loop {
+        tokio::select! {
+            () = db.shutdown.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        match close_connection_and_hold_jobs(
+            &db.worker_db,
+            connection,
+            held_until,
+            ConnectionCloseReason::Disconnected,
+        )
+        .await
+        {
+            Ok(_) => {
+                info!(%worker_id, "Closed the worker connection after a retry.");
+                return;
+            }
+            Err(e) => {
+                debug!(error = %e, %worker_id, "closing the worker connection failed again");
+                delay = (delay * 2).min(MAX_RETRY_CLOSE_CONNECTION_DELAY);
+            }
+        }
     }
 }
 

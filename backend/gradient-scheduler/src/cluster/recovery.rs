@@ -37,7 +37,7 @@ impl Scheduler {
             } => {
                 if let MemberReport::Completed { job }
                 | MemberReport::Failed { job, .. }
-                | MemberReport::Lost { job } = report
+                | MemberReport::Lost { job, .. } = report
                     && !matches!(job, PendingJob::Exec(_))
                 {
                     self.return_member(&worker, job_id, assignment_id, job, attempt)
@@ -231,11 +231,11 @@ impl Scheduler {
         match report {
             MemberReport::Completed { job } => self.settle_completed(job, false).await,
             MemberReport::Failed { job, failure } => self.settle_failed(job, &failure, None).await,
-            MemberReport::Lost { job } => {
-                crate::build::requeue_orphaned_jobs(
+            MemberReport::Lost { assignment_id, .. } => {
+                crate::build::close_dispatch_rows_and_requeue_jobs(
                     &self.db,
                     &self.graph,
-                    &[job],
+                    &[assignment_id],
                     &Default::default(),
                     gradient_graph::OrphanCause::WorkerLost,
                 )
@@ -290,6 +290,7 @@ mod tests {
     fn lost() -> MemberReport {
         MemberReport::Lost {
             job: PendingJob::Eval(eval_job(ProjectId::now_v7())),
+            assignment_id: DispatchedJobId::now_v7(),
         }
     }
 

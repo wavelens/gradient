@@ -951,13 +951,14 @@ impl Reattached {
 #[derive(Debug)]
 pub struct LostMember {
     pub attempt: ClusterAttemptId,
+    pub assignment_id: DispatchedJobId,
     pub key: String,
     pub job: PendingJob,
 }
 
 #[derive(Debug, Default)]
 pub struct Disconnected {
-    pub requeued: Vec<PendingJob>,
+    pub requeued: Vec<DispatchedJobId>,
     pub requeued_keys: Vec<String>,
     pub cluster_members: Vec<LostMember>,
     pub observed_peak_ram_mb: HashMap<String, u64>,
@@ -978,13 +979,13 @@ pub struct HeldReclaim {
     pub reattached: Vec<Reattached>,
     pub unresolved: Vec<DispatchedJobId>,
     pub seeded: Vec<(String, AwaitingReclaim)>,
-    pub revoked: Vec<(String, PendingJob)>,
+    pub revoked: Vec<(String, DispatchedJobId)>,
 }
 
 #[derive(Debug, Default)]
 pub struct RefusedAndRevokedReattachedJobs {
     pub refused: Vec<Reattached>,
-    pub revoked: Vec<(String, PendingJob)>,
+    pub revoked: Vec<(String, DispatchedJobId)>,
 }
 
 pub fn reclaim_grace(configured: Duration, exits_at: Option<Instant>, now: Instant) -> Duration {
@@ -1803,6 +1804,13 @@ impl JobTracker {
             .is_some_and(|a| a.worker == worker_id)
     }
 
+    pub fn active_dispatch_id(&self, worker_id: &str, job_id: &str) -> Option<DispatchedJobId> {
+        self.active
+            .get(job_id)
+            .filter(|a| a.worker == worker_id)
+            .map(|a| a.assignment_id)
+    }
+
     pub fn active_build_dispatch(
         &self,
         worker_id: &str,
@@ -2036,15 +2044,17 @@ impl JobTracker {
             };
             match active.cluster {
                 Some(attempt) => {
-                    let job = self.active.remove(&job_id).map(|a| a.job);
-                    gone.cluster_members.extend(job.map(|job| LostMember {
-                        attempt,
-                        key: job_id,
-                        job,
-                    }));
+                    let removed = self.active.remove(&job_id);
+                    gone.cluster_members
+                        .extend(removed.map(|active| LostMember {
+                            attempt,
+                            assignment_id: active.assignment_id,
+                            job: active.job,
+                            key: job_id,
+                        }));
                 }
                 None => {
-                    gone.requeued.push(active.job.clone());
+                    gone.requeued.push(active.assignment_id);
                     gone.requeued_keys.push(job_id);
                 }
             }

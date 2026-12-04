@@ -44,7 +44,7 @@ pub struct Registration {
 pub struct Registered {
     pub last_seen: Arc<AtomicI64>,
     pub unreclaimed: Vec<(String, AwaitingReclaim)>,
-    pub revoked: Vec<(String, PendingJob)>,
+    pub revoked: Vec<(String, DispatchedJobId)>,
 }
 
 pub type WorkerCapabilities = gradient_pool::WorkerProfile;
@@ -166,7 +166,7 @@ pub enum SchedulerMsg {
         worker: String,
         project_access: ProjectAccess,
         capabilities: GradientCapabilities,
-        reply: RpcReplyPort<Vec<PendingJob>>,
+        reply: RpcReplyPort<Vec<DispatchedJobId>>,
     },
     Reauth {
         worker: String,
@@ -571,7 +571,7 @@ impl SchedulerCore {
         worker: &str,
         project_access: ProjectAccess,
         capabilities: GradientCapabilities,
-    ) -> Vec<PendingJob> {
+    ) -> Vec<DispatchedJobId> {
         let aborted = self.abort_and_requeue_jobs_worker_is_not_allowed_to_run(
             worker,
             &project_access,
@@ -584,7 +584,10 @@ impl SchedulerCore {
                 && !core.every_seated_worker_can_run_its_assigned_member(&held.placement)
         });
         self.request_idle_worker_signal();
-        aborted.into_iter().map(|(_, job)| job).collect()
+        aborted
+            .into_iter()
+            .map(|(_, assignment_id)| assignment_id)
+            .collect()
     }
 
     fn release_cluster_reservation_if(
@@ -623,8 +626,8 @@ impl SchedulerCore {
         worker: &str,
         project_access: &ProjectAccess,
         capabilities: &GradientCapabilities,
-    ) -> Vec<(String, PendingJob)> {
-        let lost: Vec<(String, PendingJob, &'static str)> = self
+    ) -> Vec<(String, DispatchedJobId)> {
+        let lost: Vec<(String, &'static str)> = self
             .tracker
             .active_jobs()
             .filter(|(job_id, on, _)| *on == worker && !self.tracker.is_aborting(job_id))
@@ -636,17 +639,20 @@ impl SchedulerCore {
                 } else {
                     return None;
                 };
-                Some((job_id.to_owned(), job.clone(), reason))
+                Some((job_id.to_owned(), reason))
             })
             .collect();
         let mut job_ids = Vec::with_capacity(lost.len());
         let mut aborted = Vec::with_capacity(lost.len());
-        for (job_id, job, reason) in lost {
+        for (job_id, reason) in lost {
+            let Some(assignment_id) = self.tracker.active_dispatch_id(worker, &job_id) else {
+                continue;
+            };
             self.pool
                 .send_abort(worker, job_id.clone(), reason.to_owned());
             self.release_job(worker, &job_id);
             job_ids.push(job_id.clone());
-            aborted.push((job_id, job));
+            aborted.push((job_id, assignment_id));
         }
         self.return_to_pending(&job_ids);
         aborted
@@ -687,7 +693,11 @@ impl SchedulerCore {
         }
     }
 
-    fn restore(&mut self, worker: &str, reattached: Vec<Reattached>) -> Vec<(String, PendingJob)> {
+    fn restore(
+        &mut self,
+        worker: &str,
+        reattached: Vec<Reattached>,
+    ) -> Vec<(String, DispatchedJobId)> {
         for reattached in reattached {
             let job_id = reattached.job_id.clone();
             let kind = reattached.job.job_kind();
@@ -1570,10 +1580,7 @@ impl Actor for CoreActor {
                 reply,
             } => {
                 let worker_idle = core.release_job(&worker, &job_id);
-                let dispatched_job = core
-                    .tracker
-                    .active_build_dispatch(&worker, &job_id)
-                    .map(|(dispatched_job, _)| dispatched_job);
+                let dispatched_job = core.tracker.active_dispatch_id(&worker, &job_id);
                 let job = core
                     .tracker
                     .is_active_job_on_worker(&worker, &job_id)
