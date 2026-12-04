@@ -290,31 +290,51 @@ crate::sql! {
            AND cu.never_copy_to_cache AND cu.active",
         params = [CachedPathHashes(64)];
 
-    WRITE_NEVER_COPY_OUTPUTS_SQL = "WITH hit AS (\
-             SELECT h.hash, h.upstream, h.url \
-             FROM unnest($1::text[], $2::uuid[], $3::text[]) AS h(hash, upstream, url) \
-             JOIN cache_upstream cu ON cu.id = h.upstream \
-             WHERE cu.never_copy_to_cache AND cu.active), \
-         written AS (\
-             UPDATE derivation_output o SET external_url = hit.url, verified_by_upstream = hit.upstream \
-             FROM hit \
-             WHERE o.hash = hit.hash AND o.derivation = ANY($4::uuid[]) \
-               AND NOT EXISTS (SELECT 1 FROM cache_upstream cur \
-                               WHERE cur.id = o.verified_by_upstream \
-                                 AND cur.never_copy_to_cache AND cur.active) \
-             RETURNING o.hash) \
-         SELECT hash FROM written \
-         UNION \
-         SELECT o.hash FROM derivation_output o \
-         JOIN hit ON hit.hash = o.hash \
-         JOIN cache_upstream cur ON cur.id = o.verified_by_upstream \
-         WHERE o.external_url IS NOT NULL AND cur.never_copy_to_cache AND cur.active",
+    WRITE_NEVER_COPY_OUTPUTS_SQL = r#"
+WITH hit AS (
+    SELECT h.* FROM jsonb_to_recordset($1::jsonb) AS h(
+        hash text, upstream uuid, url text, nar_hash text, file_hash text, file_size bigint,
+        nar_size bigint, "references" text, deriver text, ca text)
+    JOIN cache_upstream cu ON cu.id = h.upstream
+    WHERE cu.never_copy_to_cache AND cu.active
+), written AS (
+    UPDATE derivation_output o SET
+        external_url = hit.url, verified_by_upstream = hit.upstream,
+        nar_hash = hit.nar_hash, file_hash = hit.file_hash, file_size = hit.file_size,
+        references_list = hit."references", deriver = hit.deriver,
+        nar_size = COALESCE(o.nar_size, hit.nar_size), ca = COALESCE(o.ca, hit.ca)
+    FROM hit
+    WHERE o.hash = hit.hash AND o.derivation = ANY($2::uuid[])
+      AND NOT EXISTS (SELECT 1 FROM cache_upstream cur
+                      WHERE cur.id = o.verified_by_upstream
+                        AND cur.never_copy_to_cache AND cur.active)
+    RETURNING o.hash, o.derivation, o.references_list
+)
+SELECT hash, derivation, references_list FROM written
+UNION ALL
+SELECT o.hash, o.derivation, NULL FROM derivation_output o
+JOIN cache_upstream cur ON cur.id = o.verified_by_upstream
+WHERE o.hash IN (SELECT hash FROM hit) AND o.external_url IS NOT NULL
+  AND cur.never_copy_to_cache AND cur.active
+"#,
         params = [
-            CachedPathHashes(64),
-            NewUuids(64),
-            Texts("https://cache.example/nar/x.nar", 64),
+            Text(r#"[{"hash": "[hash0]", "upstream": "00000000-0000-0000-0000-000000000000", "url": "https://cache.example/nar/x.nar"}]"#),
             DerivationIds(64)
         ];
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct VerifiedUpstreamNarInfo {
+    pub hash: String,
+    pub upstream: CacheUpstreamId,
+    pub url: String,
+    pub nar_hash: Option<String>,
+    pub file_hash: Option<String>,
+    pub file_size: Option<i64>,
+    pub nar_size: Option<i64>,
+    pub references: Option<String>,
+    pub deriver: Option<String>,
+    pub ca: Option<String>,
 }
 
 pub async fn held_outputs_for_store_hashes<C: ConnectionTrait>(
@@ -341,15 +361,15 @@ pub async fn held_outputs_for_store_hashes<C: ConnectionTrait>(
 /// Workers still upload those paths.
 pub async fn write_never_copy_outputs(
     ctx: &crate::DbContext,
-    hits: &[(String, CacheUpstreamId, String)],
+    hits: &[VerifiedUpstreamNarInfo],
 ) -> Result<Vec<String>, DbErr> {
     if hits.is_empty() {
         return Ok(Vec::new());
     }
 
-    let hashes: Vec<String> = hits.iter().map(|(hash, _, _)| hash.clone()).collect();
-    let upstreams: Vec<uuid::Uuid> = hits.iter().map(|(_, id, _)| id.into_inner()).collect();
-    let urls: Vec<String> = hits.iter().map(|(_, _, url)| url.clone()).collect();
+    let hashes: Vec<String> = hits.iter().map(|hit| hit.hash.clone()).collect();
+    let narinfo_rows = serde_json::to_string(hits)
+        .map_err(|e| DbErr::Custom(format!("serialize never-copy narinfo: {e}")))?;
 
     let txn = ctx.worker_db.begin().await?;
     let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, &hashes).await?;
@@ -368,33 +388,65 @@ pub async fn write_never_copy_outputs(
         .collect();
 
     let producer_ids: Vec<uuid::Uuid> = producers.iter().map(|d| d.into_inner()).collect();
-    let held = txn
-        .query_all_raw(WRITE_NEVER_COPY_OUTPUTS_SQL.bind([
-            hashes.into(),
-            upstreams.into(),
-            urls.into(),
-            producer_ids.into(),
-        ]))
-        .await?
-        .iter()
-        .map(|r| r.try_get::<String>("", "hash"))
-        .collect::<Result<Vec<_>, DbErr>>()?;
+    let rows = txn
+        .query_all_raw(
+            WRITE_NEVER_COPY_OUTPUTS_SQL.bind([narinfo_rows.into(), producer_ids.into()]),
+        )
+        .await?;
+    let mut held = Vec::with_capacity(rows.len());
+    let mut references_by_referrer: Vec<(DerivationId, Vec<String>)> = Vec::new();
+    for row in &rows {
+        held.push(row.try_get::<String>("", "hash")?);
+        let references: Option<String> = row.try_get("", "references_list")?;
+        let tokens: Vec<String> = references
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if !tokens.is_empty() {
+            let referrer = DerivationId::new(row.try_get("", "derivation")?);
+            references_by_referrer.push((referrer, tokens));
+        }
+    }
+    held.sort_unstable();
+    held.dedup();
+
+    let mut changes = Vec::new();
+    if crate::graph::runtime_dependencies::insert_runtime_dependencies_from_references(
+        &txn,
+        &references_by_referrer,
+    )
+    .await?
+        > 0
+    {
+        let mut referrers: Vec<DerivationId> =
+            references_by_referrer.iter().map(|(d, _)| *d).collect();
+        referrers.sort_unstable();
+        referrers.dedup();
+        changes.extend(
+            crate::graph::can_start::update_and_settle_need(&txn, &referrers)
+                .await?
+                .changes,
+        );
+    }
 
     let seeded =
         crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &incomplete_build_ids)
             .await?;
-    let mut changes = Vec::new();
     let mut marked = Vec::new();
     if !seeded.complete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.complete).await?;
         let fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
-        changes = fetchable.changes;
+        changes.extend(fetchable.changes);
         marked = fetchable.marked;
     }
     txn.commit().await?;
 
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(marked);
-    crate::status::emit_transition_effects(ctx, &changes).await?;
+    if let Err(error) = crate::status::emit_transition_effects(ctx, &changes).await {
+        tracing::warn!(%error, "failed to emit never-copy upstream retention effects");
+    }
     Ok(held)
 }
 
