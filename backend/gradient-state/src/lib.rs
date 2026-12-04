@@ -34,10 +34,10 @@ pub async fn load_and_apply_state(
     delete_state: bool,
     email_enabled: bool,
     user_url_destination_allowlist: &gradient_util::http_validation::UserUrlDestinationAllowlist,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<gradient_db::status::TransitionChange>, Box<dyn std::error::Error>> {
     let Some(path) = state_file_path else {
         tracing::info!("No state file configured, skipping state management");
-        return Ok(());
+        return Ok(Vec::new());
     };
 
     tracing::info!(path, "Loading state configuration");

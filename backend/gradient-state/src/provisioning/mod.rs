@@ -33,7 +33,7 @@ pub(super) async fn apply_state_to_database(
     delete_state: bool,
     email_enabled: bool,
     user_url_destination_allowlist: &gradient_util::http_validation::UserUrlDestinationAllowlist,
-) -> Result<(), DynError> {
+) -> Result<Vec<gradient_db::status::TransitionChange>, DynError> {
     tracing::info!("Applying state to database");
 
     let transaction = db.begin().await?;
@@ -59,7 +59,7 @@ pub(super) async fn apply_state_to_database(
     app.apply_git_host_connections(&config.git_host_connections, &team_ids)
         .await?;
     app.apply_tasks(&config.tasks).await?;
-    app.apply_caches(&config.caches, &team_ids).await?;
+    let transitions = app.apply_caches(&config.caches, &team_ids).await?;
     app.apply_project_teams(&config.projects, &team_ids).await?;
     app.apply_cache_teams(&config.caches, &team_ids).await?;
     app.apply_api_keys(&config.api_keys).await?;
@@ -68,7 +68,7 @@ pub(super) async fn apply_state_to_database(
     transaction.commit().await?;
 
     tracing::info!("State applied successfully");
-    Ok(())
+    Ok(transitions)
 }
 
 struct StateApplicator<'a> {

@@ -247,7 +247,7 @@ pub async fn init_state(
         .await
         .map_err(InitError::CacheDatabase)?;
 
-    load_and_apply_state(
+    let state_transitions = load_and_apply_state(
         &db,
         cli.state.file.as_deref(),
         &cli.secrets.crypt_file,
@@ -279,7 +279,7 @@ pub async fn init_state(
         bytes: config.upload.bytes_budget.get(),
     };
 
-    Ok(Arc::new(ServerState {
+    let state = Arc::new(ServerState {
         worker_db: WorkerDb::new(db),
         web_db: WebDb::new(web_db),
         cache_db: CacheDb::new(cache_db),
@@ -312,7 +312,12 @@ pub async fn init_state(
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
         },
-    }))
+    });
+    gradient_db::status::emit_transition_effects(&state.db(), &state_transitions)
+        .await
+        .map_err(|e| InitError::Database(e.into()))?;
+
+    Ok(state)
 }
 
 #[cfg(test)]
