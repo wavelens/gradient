@@ -9,7 +9,7 @@ use gradient_git_host::repository_fit::GitHostConnectionAddress;
 use gradient_types::git_host::{
     GitHostConnectionCapabilities, base_url_of_git_host_type_and_base_url,
 };
-use gradient_types::triggers::{ConcurrencyPolicy, TriggerType};
+use gradient_types::triggers::{ConcurrencyPolicy, TaskKind, TriggerType};
 use gradient_types::{
     DEFAULT_TASK_WILDCARD, GitHostType, NIXOS_CACHE_NAME, NIXOS_CACHE_PUBLIC_KEY, NIXOS_CACHE_URL,
 };
@@ -123,6 +123,10 @@ pub struct StateTask {
     pub git_host_connection: Option<String>,
     #[serde(default)]
     pub report_status: bool,
+    #[serde(default)]
+    pub kind: TaskKind,
+    #[serde(default)]
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

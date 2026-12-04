@@ -27,6 +27,8 @@ pub(crate) enum TaskRefusal {
     InvalidRepositoryUrl(String),
     #[error("{0}")]
     InvalidWildcard(String),
+    #[error(transparent)]
+    ChannelBranchMissing(#[from] gradient_types::MissingChannelBranchError),
     #[error("Keep Evaluations must be at least 1")]
     KeepEvaluationsBelowMinimum,
     #[error("Keep Evaluations cannot exceed the server maximum {maximum}")]
@@ -120,6 +122,7 @@ impl Refusal for TaskRefusal {
             | Self::InvalidRepositoryUrl(_)
             | Self::InvalidWildcard(_)
             | Self::KeepEvaluationsBelowMinimum
+            | Self::ChannelBranchMissing(_)
             | Self::KeepEvaluationsAboveMaximum { .. }
             | Self::RepositoryCheckFailed { .. }
             | Self::AlreadyInProject

@@ -85,6 +85,7 @@ services.gradient.state = {
 | `actions.*.name` | string | - | Action name, unique within the task. |
 | `actions.*.type` | one of `send_mail` `send_web_request` `send_matrix_message` `send_slack_message` `open_pr` `start_evaluation` | - | The kind of action, which determines the expected `config`. |
 | `active` | bool | `true` | Whether this task is active. |
+| `channel_branch` | null or string | `null` | The branch where tasks of type `build_and_publish_channel` publish evaluated commits as a Nix channel. Required for that type. `null` is the stored value for `build_only` tasks. The value set there has no effect. |
 | `concurrency` | one of `auto` `hard_abort` `soft_abort` `skip` `all` | `"auto"` | What happens when a new trigger event arrives while an evaluation of the same branch is still running, see [concurrency](../concepts/projects-and-tasks.md#concurrency). |
 | `created_by` | string | - | User name of the task's creator. |
 | `description` | null or string | `null` | Description of the task. |
@@ -97,6 +98,7 @@ services.gradient.state = {
 | `git_host_connection` | null or string | `null` | Name of the connection for the Git host of a task. Lookup order is the task's project first, then the team for the project, then the instance. Push triggers, pull request triggers, `report_status` and `open_pr` actions use this name. Team and instance connections get a [repository grant](../concepts/projects-and-tasks.md#repository-grants) for exactly the task repository. The grant and the task disappear at the same time. Gradient won't select or link a connection automatically for declared tasks. Declared values override the UI and API. |
 | `id` | null or string | `null` | UUID of the task. Declare a value to rename an existing task by changing its name. Evaluation and triggers carry over. Keep the task in that project. |
 | `keep_evaluations` | int | `30` | Finished evaluations stay regardless of result, up to this number. Active evaluations don't block GC and don't count toward this number. Aborted evaluations go first during GC, then the oldest evaluations. The most recent evaluation and the most recent completed evaluation always stay, even above this number. Set this number in the range 1 to `eval.maxKeep`. |
+| `kind` | one of `build_only` `build_and_publish_channel` | `"build_only"` | What the task does during evaluation. `build_only` does evaluation and build. `build_and_publish_channel` can also publish commits from `channel_branch` as Nix channels. This kind doesn't depend on `enable_nix_channels` of the project. |
 | `multi_node_evaluation` | bool | `false` | Whether more than one eval worker may evaluate one evaluation of this task together. The server can split an evaluation only when past evaluations predict a gain. |
 | `name` | string | attribute name | Unique name of the task. |
 | `only_evaluate` | bool | `false` | Set to `true` to evaluate the task only. Evaluations end after evaluation. No build. No exec jobs run. |

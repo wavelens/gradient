@@ -133,9 +133,9 @@ name_kind!(RoleKind, "Role Name");
 name_kind!(GitHostConnectionKind, "Git host connection name");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskKind;
+pub struct TaskNameKind;
 
-impl NameKind for TaskKind {
+impl NameKind for TaskNameKind {
     const INVALID_NAME_ERROR_LABEL: &'static str = "Task Name";
 
     fn check_index(name: &str) -> Result<(), IndexOrDisplayNameValidationError> {
@@ -274,13 +274,13 @@ checked_name!(DisplayName, check_display);
 
 pub type ProjectName = IndexName<ProjectKind>;
 pub type CacheName = IndexName<CacheKind>;
-pub type TaskName = IndexName<TaskKind>;
+pub type TaskName = IndexName<TaskNameKind>;
 pub type TeamName = IndexName<TeamKind>;
 pub type RoleName = IndexName<RoleKind>;
 pub type GitHostConnectionName = IndexName<GitHostConnectionKind>;
 
 pub type ProjectDisplayName = DisplayName<ProjectKind>;
 pub type CacheDisplayName = DisplayName<CacheKind>;
-pub type TaskDisplayName = DisplayName<TaskKind>;
+pub type TaskDisplayName = DisplayName<TaskNameKind>;
 pub type TeamDisplayName = DisplayName<TeamKind>;
 pub type UserDisplayName = DisplayName<UserKind>;

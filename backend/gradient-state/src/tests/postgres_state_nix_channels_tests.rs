@@ -165,3 +165,81 @@ fn a_declared_channel_named_self_fails_validation() {
         validation.errors
     );
 }
+
+fn state_with_web_task(task_kind_fields: Value) -> String {
+    let mut task = json!({
+        "name": "web", "project": "acme", "display_name": "Web",
+        "repository": "https://github.com/acme/web", "created_by": "admin"
+    });
+    task.as_object_mut()
+        .unwrap()
+        .extend(task_kind_fields.as_object().unwrap().clone());
+    let mut state: Value = serde_json::from_str(&state_with_channels(json!({}))).unwrap();
+    state["tasks"] = json!({ "web": task });
+    state.to_string()
+}
+
+#[tokio::test]
+async fn task_kind_and_channel_branch_are_stored_and_exported_back() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    rows::admin_role()
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+
+    state
+        .apply(
+            &db,
+            &state_with_web_task(
+                json!({ "kind": "build_and_publish_channel", "channel_branch": " stable " }),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    let stored = test_db.rows::<ETask>().await.remove(0);
+    let exported = crate::export::export_state(&db).await.unwrap();
+    state
+        .apply(
+            &db,
+            &state_with_web_task(json!({ "kind": "build_only", "channel_branch": "stable" })),
+            true,
+        )
+        .await
+        .unwrap();
+    let switched_back = test_db.rows::<ETask>().await.remove(0);
+
+    assert_eq!(stored.kind, TaskKind::BuildAndPublishChannel);
+    assert_eq!(stored.channel_branch.as_deref(), Some("stable"));
+    assert_eq!(exported.tasks["web"].kind, TaskKind::BuildAndPublishChannel);
+    assert_eq!(
+        exported.tasks["web"].channel_branch.as_deref(),
+        Some("stable")
+    );
+    assert_eq!(switched_back.kind, TaskKind::BuildOnly);
+    assert_eq!(switched_back.channel_branch, None);
+    test_db.finish().await;
+}
+
+#[test]
+fn a_declared_channel_task_without_channel_branch_fails_validation() {
+    let config: crate::StateConfiguration = serde_json::from_str(&state_with_web_task(
+        json!({ "kind": "build_and_publish_channel", "channel_branch": "  " }),
+    ))
+    .unwrap();
+
+    let validation = config.validate();
+
+    assert!(
+        validation
+            .errors
+            .iter()
+            .any(|e| e.field == "tasks.web.channel_branch"),
+        "{:?}",
+        validation.errors
+    );
+}

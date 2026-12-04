@@ -203,7 +203,7 @@ pub async fn get(
     operation_id = "createTask",
     tag = "tasks",
     summary = "Create task",
-    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status.",
+    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.",
     params(("project" = String, Path)),
     request_body = MakeTaskRequest,
     responses((status = OK, description = "Created a task.", body = CreatedEntityResponse), WebError)
@@ -256,6 +256,10 @@ pub async fn put(
             .collect::<WebResult<Vec<_>>>()?,
     };
 
+    let kind = body.kind.unwrap_or_default();
+    let channel_branch = kind
+        .channel_branch_to_store(body.channel_branch.as_deref())
+        .map_err(TaskRefusal::from)?;
     let extra_allowed_uri_prefixes =
         validate_extra_allowed_uri_prefixes(body.extra_allowed_uri_prefixes.unwrap_or_default())?;
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
@@ -290,6 +294,8 @@ pub async fn put(
         extra_allowed_uri_prefixes,
         git_host_connection,
         report_status,
+        kind,
+        channel_branch,
         ..Default::default()
     };
 
@@ -378,7 +384,7 @@ pub async fn get_task(
     operation_id = "patchTask",
     tag = "tasks",
     summary = "Update task",
-    description = "Update one or more fields of a task. Changes to `repository`, `wildcard`, `only_evaluate`, `exec_enabled`, `multi_node_evaluation`, `restrict_evaluation_fetches` or `extra_allowed_uri_prefixes` trigger a re-evaluation of the latest commit. Other fields take effect at the next evaluation.",
+    description = "Update one or more fields of a task. Changes to `repository`, `wildcard`, `only_evaluate`, `exec_enabled`, `multi_node_evaluation`, `restrict_evaluation_fetches` or `extra_allowed_uri_prefixes` trigger a re-evaluation of the latest commit. Other fields take effect at the next evaluation. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.",
     params(TaskPath),
     request_body = PatchTaskRequest,
     responses((status = OK, description = "Updated", body = String, content_type = "application/json"), WebError)
@@ -392,7 +398,17 @@ pub async fn patch_task(
     JsonBody(body): JsonBody<PatchTaskRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let owner = EventOwner::task(project.id, task.id);
+    let kind = body.kind.unwrap_or(task.kind);
+    let channel_branch = kind
+        .channel_branch_to_store(
+            body.channel_branch
+                .as_deref()
+                .or(task.channel_branch.as_deref()),
+        )
+        .map_err(TaskRefusal::from)?;
     let fields = changed_fields([
+        ("kind", body.kind.is_some()),
+        ("channel_branch", channel_branch != task.channel_branch),
         ("name", body.name.is_some()),
         ("display_name", body.display_name.is_some()),
         ("description", body.description.is_some()),
@@ -486,6 +502,8 @@ pub async fn patch_task(
         patcher.atask.extra_allowed_uri_prefixes =
             Set(validate_extra_allowed_uri_prefixes(prefixes)?);
     }
+    atask.kind = Set(kind);
+    atask.channel_branch = Set(channel_branch);
 
     if evaluation_inputs_changed {
         atask.force_evaluation = Set(true);
@@ -763,6 +781,10 @@ pub async fn duplicate_task(
 
     let now = gradient_types::now();
     let source_id = task.id;
+    let channel_branch = task
+        .kind
+        .channel_branch_to_store(Some(branch))
+        .map_err(TaskRefusal::from)?;
     let copy = MTask {
         id: TaskId::now_v7(),
         name: body.name.into_inner(),
@@ -776,6 +798,7 @@ pub async fn duplicate_task(
         last_fetch_at: None,
         last_fetch_ok_at: None,
         last_fetch_error: None,
+        channel_branch,
         ..task
     };
     let triggers = gradient_db::triggers::of_task(&db.web_db, source_id).await?;

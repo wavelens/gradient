@@ -55,6 +55,51 @@ pub enum ConcurrencyPolicy {
     Auto = 4,
 }
 
+#[repr(i16)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
+#[cfg_attr(
+    feature = "server-only-sea-orm-and-trait-derives",
+    derive(sea_orm::DeriveActiveEnum, sea_orm::EnumIter)
+)]
+#[cfg_attr(
+    feature = "server-only-sea-orm-and-trait-derives",
+    sea_orm(rs_type = "i16", db_type = "SmallInteger")
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 0)
+    )]
+    BuildOnly = 0,
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 1)
+    )]
+    BuildAndPublishChannel = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("A task of kind build_and_publish_channel needs a channel_branch.")]
+pub struct MissingChannelBranchError;
+
+impl TaskKind {
+    pub fn channel_branch_to_store(
+        self,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, MissingChannelBranchError> {
+        match self {
+            Self::BuildOnly => Ok(None),
+            Self::BuildAndPublishChannel => requested
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(|branch| Some(branch.to_owned()))
+                .ok_or(MissingChannelBranchError),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct ActionResponse {
     pub id: TaskActionId,
@@ -155,6 +200,10 @@ pub struct MakeTaskRequest {
     pub git_host_connection: Option<GitHostConnectionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_status: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
@@ -194,6 +243,10 @@ pub struct PatchTaskRequest {
     pub restrict_evaluation_fetches: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_allowed_uri_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
@@ -271,6 +324,12 @@ pub struct TaskResponse {
     pub can_edit: bool,
     pub can_trigger: bool,
     pub permissions: Vec<Permission>,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub kind: TaskKind,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, utoipa::ToSchema)]
@@ -379,6 +438,12 @@ pub struct TaskDetailsResponse {
     pub can_trigger: bool,
     pub permissions: Vec<Permission>,
     pub managed: bool,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub kind: TaskKind,
+    #[serde(default)]
+    #[schema(required = true)]
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, utoipa::ToSchema)]

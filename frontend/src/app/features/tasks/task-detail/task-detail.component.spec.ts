@@ -122,6 +122,8 @@ function taskFor(
     can_edit: access.canEdit,
     can_trigger: access.canTrigger,
     permissions: [...(access.canEdit ? ['editTask' as const, 'manageWorkers' as const] : []), ...(access.canTrigger ? ['triggerEvaluation' as const] : [])],
+    kind: 'build_only' as const,
+    channel_branch: null,
     managed: access.managed,
   };
 }

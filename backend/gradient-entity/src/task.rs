@@ -9,7 +9,7 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{EvaluationId, GitHostConnectionId, ProjectId, TaskId, UserId};
-pub use gradient_api_types::ConcurrencyPolicy;
+pub use gradient_api_types::{ConcurrencyPolicy, TaskKind};
 
 #[derive(Clone, Debug, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "task")]
@@ -46,6 +46,8 @@ pub struct Model {
     pub last_fetch_error: Option<String>,
     pub git_host_connection: Option<GitHostConnectionId>,
     pub report_status: bool,
+    pub kind: TaskKind,
+    pub channel_branch: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

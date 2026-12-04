@@ -144,6 +144,8 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
         can_edit: mask_grants(permissions, Permission::EditTask),
         can_trigger: mask_grants(permissions, Permission::TriggerEvaluation),
         permissions: mask_to_vec(permissions),
+        kind: task.kind,
+        channel_branch: task.channel_branch,
     }
 }
 
@@ -181,6 +183,8 @@ pub fn build_task_details_response_from_task_row_queue_summary_last_evaluations_
         can_edit: mask_grants(permissions, Permission::EditTask),
         can_trigger: mask_grants(permissions, Permission::TriggerEvaluation),
         permissions: mask_to_vec(permissions),
+        kind: task.kind,
+        channel_branch: task.channel_branch,
         managed: task.managed,
     }
 }
