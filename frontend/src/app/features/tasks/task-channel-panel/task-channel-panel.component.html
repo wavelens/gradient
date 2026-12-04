@@ -1,0 +1,92 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (channel(); as c) {
+  <section class="channel-panel" aria-label="Channel">
+    <dl class="channel-facts">
+      <dt>Channel</dt>
+      <dd>
+        <span class="mono">{{ task().name }}</span>
+        <gr-copy-field inline [value]="c.url" copyLabel="Copy channel URL" />
+        <span class="text-secondary">branch <span class="mono">{{ c.channel_branch }}</span></span>
+      </dd>
+
+      <dt>Advanced</dt>
+      <dd data-testid="channel-current-update">
+        @if (currentUpdate(); as update) {
+          <gr-badge [severity]="ageSeverity()" data-testid="channel-age">{{ update.advanced_at | relativeTime }}</gr-badge>
+          @if (update.evaluation) {
+            <a class="mono" [routerLink]="links.task(project(), task().name, update.evaluation)" [title]="update.commit">commit {{ commitLabel(update.commit) }}</a>
+          } @else {
+            <span class="mono" [title]="update.commit">commit {{ commitLabel(update.commit) }}</span>
+          }
+        } @else {
+          <span class="text-secondary">No updates yet. No commits on the channel until the first evaluation of the channel branch with successful builds.</span>
+        }
+      </dd>
+
+      @if (c.latest_evaluation; as latest) {
+        <dt>Latest</dt>
+        <dd data-testid="channel-latest-evaluation">
+          <a class="mono" [routerLink]="links.task(project(), task().name, latest.id)" [title]="latest.commit">commit {{ commitLabel(latest.commit) }}</a>
+          <gr-eval-status-badge [status]="latest.status" />
+          @if (channelStayedOnOldCommit()) {
+            <span class="held-back">channel held back</span>
+          }
+        </dd>
+      }
+
+      <dt>Subscribe</dt>
+      <dd class="channel-subscribe">
+        <gr-copy-field [value]="nixChannelAddCommand()" copyLabel="Copy nix-channel command" />
+        <gr-copy-field [value]="flakeInputLine()" copyLabel="Copy flake input" />
+      </dd>
+
+      @if (nixConfLines(); as lines) {
+        <dt>Binaries</dt>
+        <dd class="channel-subscribe">
+          <gr-copy-field multiline [value]="lines" copyLabel="Copy nix.conf lines" />
+          <span class="text-secondary">
+            Add these lines to nix.conf to fetch prebuilt packages from the project caches.
+            <a [routerLink]="links.projectPage(project(), 'caches')">Caches</a>
+          </span>
+        </dd>
+      }
+
+      @if (shownHistory().length > 1) {
+        <dt>History</dt>
+        <dd>
+          <ol class="channel-history">
+            @for (update of shownHistory(); track update.id) {
+              <li>
+                @if (update.evaluation) {
+                  <a class="mono" [routerLink]="links.task(project(), task().name, update.evaluation)" [title]="update.commit">{{ commitLabel(update.commit) }}</a>
+                } @else {
+                  <span class="mono" [title]="update.commit">{{ commitLabel(update.commit) }}</span>
+                }
+                <span class="text-secondary">{{ update.advanced_at | relativeTime }}</span>
+              </li>
+            }
+          </ol>
+        </dd>
+      }
+    </dl>
+
+    @if (currentUpdate()?.has_default_nix === false) {
+      <gr-message-banner type="warning" data-testid="channel-no-default-nix">No default.nix at the root of the latest channel tarball. Use this tarball as a flake input. nix-channel --add can't import it.</gr-message-banner>
+    }
+    @if (c.last_failure; as failure) {
+      <gr-message-banner type="error" data-testid="channel-last-failure">
+        Publishing failed after {{ failure.attempts }} {{ failure.attempts === 1 ? 'attempt' : 'attempts' }}: {{ failure.error }}
+      </gr-message-banner>
+    }
+  </section>
+} @else if (loadError()) {
+  <gr-message-banner type="error">
+    Couldn't load the channel.
+    <button grButton label="Retry" icon="refresh" severity="secondary" size="small" (click)="load()"></button>
+  </gr-message-banner>
+}

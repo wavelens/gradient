@@ -143,6 +143,7 @@ export const routes: Routes = [
             title: 'Task Settings',
             canActivate: [authGuard],
             canDeactivate: [unsavedChangesGuard],
+            resolve: { projectAccess: projectAccessResolver },
             loadComponent: () =>
               import('./features/tasks/task-settings/task-settings.component').then(
                 (m) => m.TaskSettingsComponent,

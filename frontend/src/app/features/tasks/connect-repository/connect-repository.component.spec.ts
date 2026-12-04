@@ -33,8 +33,8 @@ const MISSING_CACHE: ProjectReadinessResponse = {
   repository: { status: 'unchecked', tasks: [] },
 };
 
-function render(query: Record<string, string>, tasks: object, projects: object = {}, permissions: string[] = ['createTask', 'editTask'], suggestions: unknown[] = [pushSuggestion, pullRequestSuggestion], connections: GitHostConnectionSummary[] = [], listConnections: () => Observable<GitHostConnectionSummary[]> = () => of(connections), config: object = {}, superuser = false) {
-  const data = { projectAccess: { project: { managed: false, permissions } } };
+function render(query: Record<string, string>, tasks: object, projects: object = {}, permissions: string[] = ['createTask', 'editTask'], suggestions: unknown[] = [pushSuggestion, pullRequestSuggestion], connections: GitHostConnectionSummary[] = [], listConnections: () => Observable<GitHostConnectionSummary[]> = () => of(connections), config: object = {}, superuser = false, enableNixChannels = false) {
+  const data = { projectAccess: { project: { managed: false, permissions, enable_nix_channels: enableNixChannels } } };
   TestBed.configureTestingModule({
     imports: [ConnectRepositoryComponent],
     providers: [
@@ -117,6 +117,56 @@ describe('ConnectRepositoryComponent', () => {
     expect(buildTaskCreationTriggersFromWizardChoices({ branch: 'main', polling: false, nix_channel_polling: true, cron: '', suggestions: [] })).toEqual([
       { type: 'nix_channel_polling', interval_secs: 3600, branch: 'main' },
     ]);
+  });
+
+  describe('task kind', () => {
+    const renderWithNixChannels = (enabled: boolean, createTask = vi.fn(() => of({ id: 't1', name: 'my-app', url: '' }))) => {
+      const fixture = render({}, { createTask, getRepository: () => of({ repository: '', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }) }, {}, undefined, undefined, undefined, undefined, {}, false, enabled);
+      return { fixture, createTask, el: fixture.nativeElement as HTMLElement };
+    };
+    const fillRepository = (fixture: ReturnType<typeof render>) => fixture.componentInstance.repositoryChanged('https://git.example.com/acme/my-app.git');
+
+    it('looks as before and sends no kind while the project has Nix channels off', () => {
+      const { fixture, createTask, el } = renderWithNixChannels(false);
+      expect(el.querySelector('[data-testid="connect-task-kind"]')).toBeNull();
+      expect(el.querySelector('[data-testid="legacy-packages-wildcard-hint"]')).toBeNull();
+      fillRepository(fixture);
+      fixture.componentInstance.createTaskWithTriggersAndOpenTask();
+      expect(createTask).toHaveBeenCalledWith('acme', expect.not.objectContaining({ kind: expect.anything() }));
+    });
+
+    const kindOption = (el: HTMLElement, label: string) =>
+      Array.from(el.querySelectorAll<HTMLButtonElement>('[data-testid="connect-task-kind"] [role="radio"]')).find((b) => b.textContent?.trim() === label);
+
+    it('preselects Build only and offers the legacyPackages wildcard hint with Nix channels on', async () => {
+      const { fixture, el } = renderWithNixChannels(true);
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(fixture.componentInstance.form.kind).toBe('build_only');
+      const selected = el.querySelector('[data-testid="connect-task-kind"] [aria-checked="true"]');
+      expect(selected?.textContent?.trim()).toBe('Build only');
+      expect(el.querySelector('#connect-channel-branch')).toBeNull();
+      expect(el.querySelector('[data-testid="legacy-packages-wildcard-hint"]')?.textContent).toContain('legacyPackages.x86_64-linux.*');
+    });
+
+    it('asks for the channel branch of a channel task and sends kind and branch', async () => {
+      const { fixture, createTask, el } = renderWithNixChannels(true);
+      const comp = fixture.componentInstance;
+      fillRepository(fixture);
+      kindOption(el, 'Build and publish channel')?.click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      expect(comp.form.kind).toBe('build_and_publish_channel');
+      expect(el.querySelector('#connect-channel-branch')).not.toBeNull();
+      comp.continueFromRepository();
+      expect(comp.step()).toBe('repository');
+      expect(comp.channelBranchError).toBe('Enter the branch for the channel.');
+      comp.form.channel_branch = ' stable ';
+      comp.continueFromRepository();
+      expect(comp.step()).toBe('git-host');
+      comp.createTaskWithTriggersAndOpenTask();
+      expect(createTask).toHaveBeenCalledWith('acme', expect.objectContaining({ kind: 'build_and_publish_channel', channel_branch: 'stable' }));
+    });
   });
 
   it('shows the reason of a failed access test and still lets the user continue', () => {

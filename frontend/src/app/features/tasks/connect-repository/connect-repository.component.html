@@ -46,8 +46,23 @@
           <gr-form-field label="Evaluation Wildcard" for="connect-wildcard"
             [invalid]="!!wildcardError" [error]="wildcardError ?? ''">
             <gr-label-help slot="label" doc="reference/wildcards/" title="Learn about evaluation wildcards" explanationText="Output pattern to evaluate" />
+            @if (project()?.enable_nix_channels) {
+              <span slot="hint" data-testid="legacy-packages-wildcard-hint">Repositories without flake.nix expose default.nix as legacyPackages.&lt;system&gt;. Use legacyPackages.x86_64-linux.* for them.</span>
+            }
             <input grInput id="connect-wildcard" [(ngModel)]="form.wildcard" (keyup.enter)="continueFromRepository()" />
           </gr-form-field>
+          @if (showsTaskKindChoice()) {
+            <gr-form-field label="Kind" hint="Channel tasks publish the source of the latest fully successful evaluation of the channel branch as a Nix channel.">
+              <gr-select-button ariaLabel="Task kind" [options]="taskKindOptions" optionLabel="label" optionValue="value" [allowEmpty]="false"
+                [(ngModel)]="form.kind" data-testid="connect-task-kind" />
+            </gr-form-field>
+            @if (form.kind === 'build_and_publish_channel') {
+              <gr-form-field label="Channel branch" for="connect-channel-branch" required hint="Channel evaluations come from this branch."
+                [invalid]="!!channelBranchError" [error]="channelBranchError ?? ''">
+                <input grInput id="connect-channel-branch" [(ngModel)]="form.channel_branch" placeholder="main" (keyup.enter)="continueFromRepository()" />
+              </gr-form-field>
+            }
+          }
           <div class="gr-form-actions gr-form-actions--end">
             <a grButton label="Back" severity="secondary" [routerLink]="links.project(projectName)" (click)="clearSavedWizardInput()"></a>
             <button grButton label="Continue" icon="arrow_forward" (grSubmit)="continueFromRepository()"

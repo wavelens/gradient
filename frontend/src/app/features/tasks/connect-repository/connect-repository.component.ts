@@ -22,11 +22,13 @@ import {
   LoadStateComponent,
   MessageBannerComponent,
   PageLayoutComponent,
+  SelectButtonComponent,
   SelectComponent,
   SettingsSectionComponent,
   SubmitDirective,
 } from '@gradient/ui/ui';
-import { GitHostConnectionOwner, GitHostConnectionSummary, TaskRepositoryResponse, TriggerConfig } from '@core/models';
+import { GitHostConnectionOwner, GitHostConnectionSummary, TaskKind, TaskRepositoryResponse, TriggerConfig } from '@core/models';
+import { taskKindOptions } from '../task-kind-options';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { TasksService } from '@core/services/tasks.service';
 import { ProjectsService } from '@core/services/projects.service';
@@ -112,6 +114,7 @@ export function buildTaskCreationTriggersFromWizardChoices(choices: {
     NameFieldsComponent,
     LabelHelpComponent,
     SelectComponent,
+    SelectButtonComponent,
     GitHostConnectionDialogComponent,
     TaskRepositoryStatusCheckSummaryComponent,
     GithubAppInstallLinkComponent,
@@ -152,7 +155,21 @@ export class ConnectRepositoryComponent implements OnInit {
     (name) => this.tasks.checkTaskNameAvailable(this.projectName, name),
     RESERVED_TASK_NAMES,
   );
-  form = { repository: '', display_name: '', name: '', wildcard: DEFAULT_WILDCARD, branch: '', polling: true, nix_channel_polling: false, cron: '', exec_enabled: false };
+  form = {
+    repository: '',
+    display_name: '',
+    name: '',
+    wildcard: DEFAULT_WILDCARD,
+    branch: '',
+    polling: true,
+    nix_channel_polling: false,
+    cron: '',
+    exec_enabled: false,
+    kind: 'build_only' as TaskKind,
+    channel_branch: '',
+  };
+  protected readonly taskKindOptions = taskKindOptions;
+  showsTaskKindChoice = computed(() => this.project()?.enable_nix_channels ?? false);
   private autofilledDisplayName = '';
   attempted = signal(false);
   creating = signal(false);
@@ -190,6 +207,15 @@ export class ConnectRepositoryComponent implements OnInit {
     return wildcard ? wildcardError(wildcard) : null;
   }
 
+  get channelBranchError(): string | null {
+    if (!this.publishesChannel() || this.form.channel_branch.trim()) return null;
+    return this.attempted() ? 'Enter the branch for the channel.' : null;
+  }
+
+  private publishesChannel(): boolean {
+    return this.showsTaskKindChoice() && this.form.kind === 'build_and_publish_channel';
+  }
+
   get cronError(): string | null {
     const cron = this.form.cron.trim();
     if (!cron) return null;
@@ -224,7 +250,12 @@ export class ConnectRepositoryComponent implements OnInit {
     if (!saved) return;
     removeSavedConnectRepositoryWizardInput();
     if (saved.project !== this.projectName || !this.access().canEdit) return;
-    this.form = { ...saved.form, nix_channel_polling: saved.form.nix_channel_polling ?? false };
+    this.form = {
+      ...saved.form,
+      nix_channel_polling: saved.form.nix_channel_polling ?? false,
+      kind: saved.form.kind === 'build_and_publish_channel' ? 'build_and_publish_channel' : 'build_only',
+      channel_branch: saved.form.channel_branch ?? '',
+    };
     this.autofilledDisplayName = repositoryName(saved.form.repository) === saved.form.display_name ? saved.form.display_name : '';
     const savedStepIndex = STEPS.findIndex((s) => s.id === saved.step);
     if (savedStepIndex >= 1) this.loadConnections(saved.selectedConnectionId);
@@ -248,7 +279,7 @@ export class ConnectRepositoryComponent implements OnInit {
   continueFromRepository(): void {
     if (this.names.blocksSubmit()) return;
     this.attempted.set(true);
-    if (!this.form.name || !this.form.display_name || this.repositoryError || this.wildcardError) {
+    if (!this.form.name || !this.form.display_name || this.repositoryError || this.wildcardError || this.channelBranchError) {
       this.revealFirstInvalid(() => this.host.nativeElement);
       return;
     }
@@ -356,6 +387,7 @@ export class ConnectRepositoryComponent implements OnInit {
         exec_enabled: this.form.exec_enabled,
         triggers: buildTaskCreationTriggersFromWizardChoices({ ...this.form, suggestions: this.suggestions() }),
         ...(this.selectedConnectionId() === null ? {} : { git_host_connection: this.selectedConnectionId() || null }),
+        ...(this.publishesChannel() ? { kind: this.form.kind, channel_branch: this.form.channel_branch.trim() } : {}),
       })
       .subscribe({
         next: (task) => {

@@ -46,6 +46,7 @@ import { injectTaskAccess, injectTaskAccessData } from '@core/resolvers/inject-a
 import { groupEntryPoints } from './entry-point-groups';
 import { firstLine } from '@features/evaluations/evaluation-summary/summary-text';
 import { ExecJobListComponent } from '@features/exec-jobs/exec-job-list/exec-job-list.component';
+import { TaskChannelPanelComponent } from '../task-channel-panel/task-channel-panel.component';
 import { CopyMenuService, links } from '@shared/routing';
 import { removeAnsiEscapeSequences } from '@shared/log';
 import { CurrentTimeSignal, formatDuration, monthDayClockTime, plural, ServerTimestampToLocalDateTimePipe } from '@shared/text';
@@ -75,7 +76,7 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
     SegmentedBarComponent, ThunkProgressComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
     ExecJobListComponent, WaitingNoticeComponent,
-    RepositoryFetchBannerComponent, LiveStatusComponent,
+    RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent,
   ],
   templateUrl: './task-detail.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,

@@ -28,6 +28,19 @@
       <input grInput id="task-wildcard" [(ngModel)]="formData.wildcard" [appManagedDisable]="access()" (keyup.enter)="saveSettings()" />
     </gr-form-field>
 
+    @if (showsTaskKindChoice()) {
+      <gr-form-field label="Kind" hint="Channel tasks publish the source of the latest fully successful evaluation of the channel branch as a Nix channel.">
+        <gr-select-button ariaLabel="Task kind" [options]="taskKindOptions" optionLabel="label" optionValue="value" [allowEmpty]="false"
+          [(ngModel)]="formData.kind" [appManagedDisable]="access()" data-testid="task-kind" />
+      </gr-form-field>
+      @if (formData.kind === 'build_and_publish_channel') {
+        <gr-form-field label="Channel branch" for="task-channel-branch" required hint="Channel evaluations come from this branch."
+          [invalid]="!!channelBranchError" [error]="channelBranchError ?? ''">
+          <input grInput id="task-channel-branch" [(ngModel)]="formData.channel_branch" [appManagedDisable]="access()" placeholder="main" (keyup.enter)="saveSettings()" />
+        </gr-form-field>
+      }
+    }
+
     <gr-form-field label="Keep Evaluations" for="task-keep" required
       [invalid]="!!keepEvaluationsError" [error]="keepEvaluationsError ?? ''">
       <gr-label-help slot="label" doc="concepts/projects-and-tasks/#task" title="Number of completed evaluations to retain for metrics and history" />
