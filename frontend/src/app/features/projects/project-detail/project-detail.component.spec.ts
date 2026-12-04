@@ -53,7 +53,7 @@ function render(
       { provide: AuthService, useValue: { isAuthenticated: () => authenticated, user: () => (authenticated ? { superuser } : null) } },
       { provide: TasksService, useValue: { getTasks: tasks } },
       { provide: StarsService, useValue: { starred, set: () => of(true) } },
-      { provide: ProjectsService, useValue: { getSubscribedCaches, getProjectReadiness, getProject: () => NEVER, getProjectChannels: () => of([]) } },
+      { provide: ProjectsService, useValue: { getSubscribedCaches, getProjectReadiness, getProject: () => NEVER, listPublishedChannels: () => of([]) } },
       { provide: TeamsService, useValue: {} },
     ],
   });

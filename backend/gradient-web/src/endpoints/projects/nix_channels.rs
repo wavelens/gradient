@@ -92,7 +92,7 @@ fn validate_channel_url(url: &str, allowlist: &UserUrlDestinationAllowlist) -> W
         })
 }
 
-async fn get_project_channel(
+async fn load_project_nix_channel(
     db: &impl sea_orm::ConnectionTrait,
     project: ProjectId,
     name: &str,
@@ -112,7 +112,7 @@ async fn get_project_channel(
     params(ProjectPath),
     responses((status = OK, description = "Nix channels by name", body = Vec<ProjectNixChannelSummary>), WebError)
 )]
-pub async fn list_project_channels(
+pub async fn list_project_upstream_channels(
     ProjectScope { project, db, .. }: ProjectScope<Member>,
 ) -> WebResult<Json<BaseResponse<Vec<ProjectNixChannelSummary>>>> {
     let channels = gradient_db::project_nix_channels::list(&db.web_db, project.id).await?;
@@ -137,7 +137,7 @@ pub async fn list_project_channels(
     request_body = AddNixChannelRequest,
     responses((status = OK, description = "Nix channel added", body = ProjectNixChannelSummary), WebError)
 )]
-pub async fn add_project_channel(
+pub async fn add_project_nix_channel(
     ProjectScope {
         project, user, db, ..
     }: ProjectScope<RequiresUnmanaged<can::ManageProjectSettings>>,
@@ -197,7 +197,7 @@ pub async fn update_project_nix_channel_url(
 ) -> WebResult<Json<BaseResponse<ProjectNixChannelSummary>>> {
     refuse_if_nix_channels_disabled(&project)?;
     let name: String = params.param("name")?;
-    let channel = get_project_channel(&db.web_db, project.id, &name).await?;
+    let channel = load_project_nix_channel(&db.web_db, project.id, &name).await?;
     refuse_managed(&channel)?;
     let url = validate_channel_url(&body.url, state.user_supplied_url_http_client.allowlist())?;
     let previous_url = channel.url.clone();
@@ -235,7 +235,7 @@ pub async fn delete_project_nix_channel(
 ) -> WebResult<Json<BaseResponse<bool>>> {
     refuse_if_nix_channels_disabled(&project)?;
     let name: String = params.param("name")?;
-    let channel = get_project_channel(&db.web_db, project.id, &name).await?;
+    let channel = load_project_nix_channel(&db.web_db, project.id, &name).await?;
     refuse_managed(&channel)?;
     let deleted = gradient_db::project_nix_channels::delete(&db.web_db, project.id, &name).await?;
 

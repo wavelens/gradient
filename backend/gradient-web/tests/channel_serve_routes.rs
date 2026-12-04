@@ -17,7 +17,7 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::ids::*;
 use gradient_entity::{
     api, build_job, cache, channel_update, commit, derivation, derivation_build, evaluation,
-    project, project_user, role, session, task, user,
+    pending_delivery, project, project_user, role, session, task, user,
 };
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::ids::{commit_id, task_id, user_id};
@@ -385,6 +385,50 @@ async fn test_get_channel_returns_url_update_evaluation_history() {
     setup.db.finish().await;
 }
 
+#[tokio::test]
+async fn test_get_channel_shows_the_publish_failure_text_to_members_only() {
+    let setup = create_channel_route_test_fixtures(
+        rows::public_project(),
+        TaskKind::BuildAndPublishChannel,
+    )
+    .await;
+    let internal_error = "upload to s3://internal-bucket/channel-tarballs failed";
+    setup
+        .db
+        .execute(&format!(
+            "UPDATE pending_delivery SET last_error = '{internal_error}', delivered_at = NULL \
+             WHERE kind = {}",
+            i16::from(pending_delivery::PendingDeliveryKind::ChannelAdvance)
+        ))
+        .await;
+    let failure_text = |authorization: Option<String>| {
+        let mut request = setup
+            .server
+            .get("/api/v1/tasks/test-project/test-task/channel");
+        if let Some(authorization) = authorization {
+            request = request.add_header("authorization", authorization);
+        }
+        async move {
+            let response = request.await;
+            response.assert_status_ok();
+            let channel: serde_json::Value = response.json();
+            channel["message"]["last_failure"]["error"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    assert_eq!(
+        failure_text(Some(bearer(setup.session))).await,
+        internal_error
+    );
+    let public_text = failure_text(None).await;
+    assert!(!public_text.is_empty());
+    assert!(!public_text.contains("s3://"), "{public_text}");
+    setup.db.finish().await;
+}
+
 async fn insert_builds_of_evaluation(
     conn: &DatabaseConnection,
     evaluation: EvaluationId,
@@ -488,7 +532,7 @@ async fn test_project_channels_lists_every_channel_task_for_members_only() {
 
     let response = setup
         .server
-        .get("/api/v1/projects/test-project/channels")
+        .get("/api/v1/projects/test-project/published-channels")
         .add_header("authorization", bearer(setup.session))
         .await;
     response.assert_status_ok();
@@ -539,7 +583,7 @@ async fn test_project_channels_lists_every_channel_task_for_members_only() {
     .await;
     setup
         .server
-        .get("/api/v1/projects/test-project/channels")
+        .get("/api/v1/projects/test-project/published-channels")
         .add_header(
             "authorization",
             bearer_for_user(non_member, non_member_session),
@@ -548,7 +592,7 @@ async fn test_project_channels_lists_every_channel_task_for_members_only() {
         .assert_status_not_found();
     setup
         .server
-        .get("/api/v1/projects/test-project/channels")
+        .get("/api/v1/projects/test-project/published-channels")
         .await
         .assert_status_not_found();
     setup.db.finish().await;

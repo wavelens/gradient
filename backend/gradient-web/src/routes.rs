@@ -163,8 +163,8 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 ))
                 .routes(routes!(projects::secrets::get_project_sops_recipient))
                 .routes(routes!(
-                    projects::nix_channels::list_project_channels,
-                    projects::nix_channels::add_project_channel
+                    projects::nix_channels::list_project_upstream_channels,
+                    projects::nix_channels::add_project_nix_channel
                 ))
                 .routes(routes!(
                     projects::nix_channels::update_project_nix_channel_url,
@@ -467,7 +467,9 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(tasks::evaluations::get_task_evaluations))
                 .routes(routes!(tasks::evaluations::get_task_details))
                 .routes(routes!(tasks::channel::get_task_channel))
-                .routes(routes!(projects::channels::list_project_channel_tasks))
+                .routes(routes!(
+                    projects::published_channels::list_published_nix_channels
+                ))
                 .routes(routes!(tasks::evaluations::get_task_entry_points))
                 .routes(routes!(tasks::metrics::get_task_metrics))
                 .routes(routes!(tasks::metrics::get_entry_point_metrics))

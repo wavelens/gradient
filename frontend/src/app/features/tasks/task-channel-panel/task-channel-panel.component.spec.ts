@@ -98,7 +98,7 @@ describe('TaskChannelPanelComponent', () => {
   it('offers the nix-channel command and the flake input line for the channel URL', () => {
     const text = copyFieldValues(render(channelResponse()).root);
     expect(text).toContain('nix-channel --add https://gradient.example/channel/acme/stable stable');
-    expect(text).toContain('inputs.stable.url = "https://gradient.example/channel/acme/stable/nixexprs.tar.xz";');
+    expect(text).toContain('inputs.stable = { url = "https://gradient.example/channel/acme/stable/nixexprs.tar.xz"; flake = false; };');
   });
 
   it('notes a tarball without default.nix only when the current update has none', () => {

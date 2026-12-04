@@ -15,7 +15,7 @@ import {
   PendingInvitationItem,
   CacheSubscriptionItem,
   CacheSubscriptionMode,
-  ChannelSummary,
+  TaskChannelSummary,
   SubscribableCache,
   ProjectResponse,
   MakeProjectRequest,
@@ -166,8 +166,8 @@ export class ProjectsService {
     return this.api.get<ProjectReadinessResponse>(`projects/${project}/readiness`, asSectionRequest());
   }
 
-  getProjectChannels(project: string): Observable<ChannelSummary[]> {
-    return this.api.get<ChannelSummary[]>(`projects/${project}/channels`, asSectionRequest());
+  listPublishedChannels(project: string): Observable<TaskChannelSummary[]> {
+    return this.api.get<TaskChannelSummary[]>(`projects/${project}/published-channels`, asSectionRequest());
   }
 
   getSubscribedCaches(project: string): Observable<CacheSubscriptionItem[]> {

@@ -8134,44 +8134,6 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
-  /api/v1/projects/{project}/channels:
-    get:
-      tags:
-      - projects
-      summary: List the channels of a project
-      description: |-
-        All tasks in a project that publish Nix channels, sorted by name. Each entry lists the channel URL, the current update and the latest evaluation of the channel branch. That evaluation includes its status and build counts.
-
-        **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
-      operationId: getProjectChannels
-      parameters:
-      - name: project
-        in: path
-        required: true
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Channels of the project
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                - error
-                - message
-                properties:
-                  error:
-                    type: boolean
-                  message:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ChannelSummary'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-      - {}
-      - bearerAuth: []
   /api/v1/projects/{project}/git-host-connections:
     get:
       tags:
@@ -8930,6 +8892,44 @@ paths:
         default:
           $ref: '#/components/responses/Error'
       security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/published-channels:
+    get:
+      tags:
+      - projects
+      summary: List the published Nix channels of a project
+      description: |-
+        All tasks in a project that publish Nix channels, sorted by name. Each entry lists the channel URL, the current update and the latest evaluation of the channel branch. That evaluation includes its status and build counts.
+
+        **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
+      operationId: listProjectPublishedNixChannels
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Published Nix channels of the project
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TaskChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
       - bearerAuth: []
   /api/v1/projects/{project}/readiness:
     get:
@@ -11544,7 +11544,7 @@ paths:
       - tasks
       summary: Get the channel of a task
       description: |-
-        Channel URL, current update, channel branch's latest evaluation (status, build counts), latest 50 updates, last publish failure. Tasks that don't publish a channel return 404.
+        The endpoint can report the channel URL, the current updates, the latest evaluation of the channel branch (status, build count), the latest 50 updates and the last publish failure. Only project members can view the error text of the last publish failure. Other callers get generic text. Tasks that don't publish a channel return 404.
 
         **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
       operationId: getTaskChannel
@@ -18517,30 +18517,6 @@ components:
         failed_builds:
           type: integer
           format: int64
-    ChannelSummary:
-      type: object
-      required:
-      - name
-      - display_name
-      - channel_branch
-      - url
-      properties:
-        name:
-          type: string
-        display_name:
-          type: string
-        channel_branch:
-          type: string
-        url:
-          type: string
-        current_update:
-          oneOf:
-          - $ref: '#/components/schemas/ChannelUpdate'
-          - type: 'null'
-        latest_evaluation:
-          oneOf:
-          - $ref: '#/components/schemas/ChannelBranchEvaluation'
-          - type: 'null'
     ChannelUpdate:
       type: object
       required:
@@ -25551,6 +25527,30 @@ components:
         last_failure:
           oneOf:
           - $ref: '#/components/schemas/ChannelUpdatePublishFailure'
+          - type: 'null'
+    TaskChannelSummary:
+      type: object
+      required:
+      - name
+      - display_name
+      - channel_branch
+      - url
+      properties:
+        name:
+          type: string
+        display_name:
+          type: string
+        channel_branch:
+          type: string
+        url:
+          type: string
+        current_update:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelUpdate'
+          - type: 'null'
+        latest_evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelBranchEvaluation'
           - type: 'null'
     TaskCommitStatusPostAttempt:
       type: object

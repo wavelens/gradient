@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::access::can_view_project;
 use crate::api_spec::TaskPath;
 use crate::endpoints::channels::{
     ChannelDownloadRefusal, channel_branch_evaluation_from_parts, channel_update_from_row,
@@ -25,6 +26,8 @@ use gradient_types::*;
 use std::sync::Arc;
 
 const MAX_HISTORY_UPDATES: u64 = 50;
+const NON_MEMBER_ERROR_TEXT: &str =
+    "Publishing the newest channel update failed. Project members can see the error details.";
 
 #[utoipa::path(
     get,
@@ -32,12 +35,18 @@ const MAX_HISTORY_UPDATES: u64 = 50;
     operation_id = "getTaskChannel",
     tag = "tasks",
     summary = "Get the channel of a task",
-    description = "Channel URL, current update, channel branch's latest evaluation (status, build counts), latest 50 updates, last publish failure. Tasks that don't publish a channel return 404.\n\n**Access:** Anyone for public projects, members with the `viewProject` permission otherwise.",
+    description = "The endpoint can report the channel URL, the current updates, the latest evaluation of the channel branch (status, build count), the latest 50 updates and the last publish failure. Only project members can view the error text of the last publish failure. Other callers get generic text. Tasks that don't publish a channel return 404.\n\n**Access:** Anyone for public projects, members with the `viewProject` permission otherwise.",
     params(TaskPath),
     responses((status = OK, description = "Channel of the task", body = TaskChannelResponse), WebError)
 )]
 pub async fn get_task_channel(
-    TaskScope { project, task, .. }: TaskScope<Readable>,
+    TaskScope {
+        project,
+        task,
+        user,
+        api_key,
+        ..
+    }: TaskScope<Readable>,
     state: State<Arc<ServerState>>,
 ) -> WebResult<Json<BaseResponse<TaskChannelResponse>>> {
     let Some(channel_branch) = task
@@ -78,10 +87,21 @@ pub async fn get_task_channel(
         None => None,
     };
 
+    let caller_is_member = match &user {
+        Some(user) => {
+            user.superuser
+                || can_view_project(&state.web_db, user.id, project.id, api_key.as_ref()).await?
+        }
+        None => false,
+    };
     let last_failure = pending_delivery_error_with_time(&state.web_db, task.id)
         .await?
         .map(|delivery| ChannelUpdatePublishFailure {
-            error: delivery.last_error.unwrap_or_default(),
+            error: if caller_is_member {
+                delivery.last_error.unwrap_or_default()
+            } else {
+                NON_MEMBER_ERROR_TEXT.to_owned()
+            },
             attempts: delivery.attempts,
             next_attempt_at: delivery.next_attempt_at,
             failed_at: delivery.failed_at,
