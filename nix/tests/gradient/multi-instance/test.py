@@ -159,7 +159,17 @@ poll(
     "the worker did not reattach its running build to the surviving instance",
 )
 
-banner("The build finishes and the evaluation completes on the survivor")
+banner(f"{dead} restarts on its old base directory while the build is still active")
+INSTANCES[dead].succeed("systemctl start gradient-server.service")
+INSTANCES[dead].wait_for_open_port(3000)
+poll(
+    f"SELECT count(*) FROM server_instance WHERE host_name = '{dead}' AND ended_at IS NULL;",
+    "1",
+    f"the restarted server on {dead} did not register",
+)
+restarted_id = sql(f"SELECT id FROM server_instance WHERE host_name = '{dead}' AND ended_at IS NULL;")
+
+banner("The build finishes and the evaluation completes")
 builder.succeed("timeout 30 sh -c 'echo released > /run/sandboxPipeDir/gate'")
 status = None
 for _ in range(150):
@@ -168,7 +178,25 @@ for _ in range(150):
         break
     server.sleep(2)
 assert status == "Completed", f"the evaluation is {status}:{journals()}"
-INSTANCES[dead].fail("systemctl is-active gradient-server.service")
+
+banner("Each instance returns the same build log")
+build_job = sql(f"SELECT id FROM build_job WHERE derivation_build = '{build}' LIMIT 1;")
+logs = {}
+for _ in range(30):
+    logs = {
+        name: server.succeed(
+            f"curl -sf -H 'Accept: text/plain' -H 'Authorization: Bearer {token}' "
+            f"http://{name}:3000/api/v1/builds/{build_job}/log"
+        )
+        for name in INSTANCES
+    }
+    if all("before the gate" in log and "after the gate" in log for log in logs.values()):
+        break
+    server.sleep(2)
+assert len(set(logs.values())) == 1, f"the instances return different build logs: {logs}"
+assert "before the gate" in logs[survivor] and "after the gate" in logs[survivor], (
+    f"the build log misses lines: {logs[survivor]!r}"
+)
 
 attempts = sql(
     "SELECT count(*)::text || ' ' || string_agg(outcome::text, ',') "
@@ -209,13 +237,6 @@ failed = sql("SELECT count(*) FROM pending_delivery WHERE failed_at IS NOT NULL;
 assert failed == "0", f"{failed} deliveries failed"
 
 banner("A crashed VM releases the liveness lock through TCP keepalive")
-INSTANCES[dead].succeed("systemctl start gradient-server.service")
-poll(
-    f"SELECT count(*) FROM server_instance WHERE host_name = '{dead}' AND ended_at IS NULL;",
-    "1",
-    f"the restarted server on {dead} did not register",
-)
-restarted_id = sql(f"SELECT id FROM server_instance WHERE host_name = '{dead}' AND ended_at IS NULL;")
 INSTANCES[dead].crash()
 poll(
     f"SELECT (ended_at IS NOT NULL)::text FROM server_instance WHERE id = '{restarted_id}';",
