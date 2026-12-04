@@ -25,7 +25,8 @@ pub use crate::types::{
 };
 pub use crate::types::{
     DeviceClass, DeviceRequest, DeviceRequestError, ExecAllow, ExecDefaults, ExecInventory,
-    ExecJob, ExecLimits, ExecRequirement, ExecSpec, JobContext, Phase, SopsFile, exec_image_attr,
+    ExecJob, ExecLimits, ExecRequirement, ExecSpec, JobContext, Phase, RepositoryCommit, SopsFile,
+    exec_image_attr,
 };
 pub use client::ClientMessage;
 pub use server::{FailedPeer, ServerMessage};

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use git2::ErrorClass;
 use gradient_types::{RepositoryLocation, RepositoryUrl};
+use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use gradient_wire::types::JobContext;
 use tokio_util::sync::CancellationToken;
 
@@ -22,26 +23,42 @@ use crate::proto::prefetch::{MissingInputs, SubstituteNotOnUpstream, ensure_path
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkSource<'a> {
-    StorePath(&'a str),
-    Git { url: RepositoryUrl, commit: &'a str },
+    StorePath {
+        store_path: &'a str,
+        base: Option<(RepositoryUrl, &'a str)>,
+    },
+    Git {
+        url: RepositoryUrl,
+        commit: &'a str,
+    },
 }
 
 impl<'a> WorkSource<'a> {
     pub fn of(context: &'a JobContext) -> Result<Self, BuildError> {
         let clone_url = RepositoryLocation::of(&context.repository).clone_url;
         if clone_url.starts_with(STORE_DIR) {
-            return Ok(Self::StorePath(clone_url));
+            let base = context
+                .source_repository_commit
+                .as_ref()
+                .map(|base| Ok((parse_repository(&base.url)?, base.commit.as_str())))
+                .transpose()?;
+            return Ok(Self::StorePath {
+                store_path: clone_url,
+                base,
+            });
         }
-        let url = context
-            .repository
-            .parse()
-            .with_context(|| format!("job repository `{}`", context.repository))
-            .map_err(BuildError::permanent)?;
         Ok(Self::Git {
-            url,
+            url: parse_repository(&context.repository)?,
             commit: &context.commit,
         })
     }
+}
+
+fn parse_repository(repository: &str) -> Result<RepositoryUrl, BuildError> {
+    repository
+        .parse()
+        .with_context(|| format!("job repository `{repository}`"))
+        .map_err(BuildError::permanent)
 }
 
 pub async fn checkout_work(
@@ -50,21 +67,77 @@ pub async fn checkout_work(
     nix: &StoreAccess<'_>,
     credentials: &JobCredentials,
     updater: &mut JobUpdater,
-) -> Result<(), BuildError> {
+) -> Result<String, BuildError> {
     match source {
-        WorkSource::StorePath(store_path) => {
+        WorkSource::StorePath { store_path, base } => {
             let _root = nix.gcroots.add(store_path).await;
             ensure_path(nix.store, store_path, updater)
                 .await
                 .map_err(store_path_failure)?;
-            copy_store_path(work, store_path)
+            checkout_uploaded_tree(work, store_path, base, credentials, updater)
                 .await
                 .map_err(BuildError::transient)
         }
         WorkSource::Git { url, commit } => clone_commit(work, url, commit, credentials, updater)
             .await
+            .map(|()| commit.to_owned())
             .map_err(git_failure),
     }
+}
+
+async fn checkout_uploaded_tree(
+    work: &Path,
+    store_path: &str,
+    base: Option<(RepositoryUrl, &str)>,
+    credentials: &JobCredentials,
+    updater: &mut JobUpdater,
+) -> Result<String> {
+    if let Some((url, commit)) = base {
+        let shown_url = url.git_connection_url_for_log_without_username_password_and_query();
+        if let Err(error) = clone_commit(work, url, commit, credentials, updater).await {
+            let error =
+                remove_user_name_and_password_from_urls_in_error_text(&format!("{error:#}"));
+            let _ = updater
+                .send_log_note(&format!(
+                    "cannot clone commit {commit} from {shown_url}, so /work has the uploaded files without the history of that repository: {error}"
+                ))
+                .await;
+            std::fs::remove_dir_all(work)
+                .and_then(|()| std::fs::create_dir_all(work))
+                .with_context(|| format!("empty {}", work.display()))?;
+        }
+    }
+    let (from, to) = (PathBuf::from(store_path), work.to_path_buf());
+    let stopped = CancellationToken::new();
+    let _stop_when_dropped = stopped.clone().drop_guard();
+    tokio::task::spawn_blocking(move || checkout_uploaded_tree_blocking(&from, &to, &stopped))
+        .await
+        .context("checkout task panicked")?
+        .with_context(|| format!("check out {store_path} into the work directory"))
+}
+
+fn checkout_uploaded_tree_blocking(
+    from: &Path,
+    to: &Path,
+    stopped: &CancellationToken,
+) -> Result<String> {
+    remove_entries_except_git(to)?;
+    copy_writable_tree(from, to, stopped)?;
+    gradient_sources::commit_working_tree(to, "Files uploaded by gradient run")
+}
+
+fn remove_entries_except_git(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        match entry.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(entry.path())?,
+            false => std::fs::remove_file(entry.path())?,
+        }
+    }
+    Ok(())
 }
 
 async fn clone_commit(
@@ -86,16 +159,6 @@ async fn clone_commit(
         send_ssh_host_key_observations_or_log_warning(updater, ssh).await;
     }
     cloned
-}
-
-async fn copy_store_path(work: &Path, store_path: &str) -> Result<()> {
-    let (from, to) = (PathBuf::from(store_path), work.to_path_buf());
-    let stopped = CancellationToken::new();
-    let _stop_when_dropped = stopped.clone().drop_guard();
-    tokio::task::spawn_blocking(move || copy_writable_tree(&from, &to, &stopped))
-        .await
-        .context("copy task panicked")?
-        .with_context(|| format!("copy {store_path} into the work directory"))
 }
 
 fn copy_writable_tree(from: &Path, to: &Path, stopped: &CancellationToken) -> std::io::Result<()> {
@@ -187,7 +250,24 @@ mod tests {
         let uploaded = context("/nix/store/aaaa-source", NO_COMMIT);
         assert_eq!(
             WorkSource::of(&uploaded).unwrap(),
-            WorkSource::StorePath("/nix/store/aaaa-source")
+            WorkSource::StorePath {
+                store_path: "/nix/store/aaaa-source",
+                base: None
+            }
+        );
+        let based = JobContext {
+            source_repository_commit: Some(gradient_wire::types::RepositoryCommit {
+                url: "https://h/o/r".into(),
+                commit: "abc123".into(),
+            }),
+            ..uploaded
+        };
+        assert_eq!(
+            WorkSource::of(&based).unwrap(),
+            WorkSource::StorePath {
+                store_path: "/nix/store/aaaa-source",
+                base: Some(("https://h/o/r".parse().unwrap(), "abc123"))
+            }
         );
         let repository = context("https://h/o/r?dir=nix", "abc123");
         assert_eq!(
@@ -293,6 +373,45 @@ mod tests {
             std::fs::read_link(work.path().join("link")).unwrap(),
             PathBuf::from("src/main.rs")
         );
+    }
+
+    #[test]
+    fn uploaded_files_replace_the_cloned_files_in_a_commit_on_top_of_the_base() {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("flake.nix"), "{ }").unwrap();
+        std::fs::write(work.path().join("removed-locally"), "x").unwrap();
+        let base = gradient_sources::commit_working_tree(work.path(), "base").unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let edited = store.path().join("flake.nix");
+        std::fs::write(&edited, "{ edited = true; }").unwrap();
+        std::fs::set_permissions(&edited, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let start =
+            checkout_uploaded_tree_blocking(store.path(), work.path(), &CancellationToken::new())
+                .unwrap();
+
+        let repo = git2::Repository::open(work.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.id().to_string(), start);
+        assert_eq!(head.parent_id(0).unwrap().to_string(), base);
+        assert!(!work.path().join("removed-locally").exists());
+        assert!(repo.statuses(None).unwrap().is_empty());
+        std::fs::write(work.path().join("flake.nix"), "changed by the job").unwrap();
+    }
+
+    #[test]
+    fn uploaded_files_without_base_become_a_repository_of_their_own() {
+        let work = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        std::fs::write(store.path().join("flake.nix"), "{ }").unwrap();
+
+        let start =
+            checkout_uploaded_tree_blocking(store.path(), work.path(), &CancellationToken::new())
+                .unwrap();
+
+        let repo = git2::Repository::open(work.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!((head.id().to_string(), head.parent_count()), (start, 0));
     }
 
     #[test]

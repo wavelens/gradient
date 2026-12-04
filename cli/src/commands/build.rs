@@ -12,7 +12,10 @@ use crate::tui::watch::eval_is_terminal;
 use connector::ConnectorError;
 #[cfg(not(feature = "nix"))]
 use connector::api::ArtefactTree;
-use connector::api::{DispatchResponse, EvaluationResponse, EvaluationStatus, RunOptions};
+use connector::api::{
+    BaseCommitRequest, DispatchResponse, EvaluationResponse, EvaluationStatus, InputOverrideBody,
+    RunOptions,
+};
 #[cfg(not(feature = "nix"))]
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -155,7 +158,8 @@ pub(crate) async fn submit_build_request(
         out.err(ExitKind::Api, "No tracked files to upload.");
     }
 
-    let started = upload_and_start(&client, &project, &entries, &params, quiet, out).await;
+    let source = find_remote_commit_and_url(&repo);
+    let started = upload_and_start(&client, &project, &entries, &params, source, quiet, out).await;
     (client, started)
 }
 
@@ -171,6 +175,65 @@ pub(crate) fn failure_message(status: EvaluationStatus, error: Option<&str>) -> 
     })
 }
 
+fn find_remote_commit_and_url(repo: &git2::Repository) -> Option<BaseCommitRequest> {
+    let head = repo.head().ok()?;
+    let local = head.peel_to_commit().ok()?.id();
+    let upstream = head.name().ok().and_then(|branch| {
+        let remote = repo.branch_upstream_remote(branch).ok()?;
+        let tracking = repo.branch_upstream_name(branch).ok()?;
+        Some((
+            remote.as_str().ok()?.to_owned(),
+            tracking.as_str().ok()?.to_owned(),
+        ))
+    });
+    let (remote, tracking) =
+        upstream.unwrap_or_else(|| ("origin".to_owned(), "refs/remotes/origin/HEAD".to_owned()));
+    let remote_commit = repo.refname_to_id(&tracking).ok()?;
+    let commit = repo.merge_base(local, remote_commit).ok()?;
+    let remote = repo.find_remote(&remote).ok()?;
+    let url = remote
+        .url()
+        .ok()
+        .filter(|url| is_accepted_remote_url(url))?;
+    Some(BaseCommitRequest {
+        repository: strip_url_credentials(url),
+        commit: commit.to_string(),
+    })
+}
+
+fn is_accepted_remote_url(url: &str) -> bool {
+    match url.split_once("://") {
+        Some((scheme, _)) => matches!(scheme, "https" | "http" | "ssh" | "git"),
+        None => url.split_once(':').is_some_and(|(user_and_host, _)| {
+            user_and_host.contains('@') && !user_and_host.contains('/')
+        }),
+    }
+}
+
+fn strip_url_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    if !matches!(scheme, "http" | "https") {
+        return url.to_owned();
+    }
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
+}
+
+pub(crate) fn input_overrides_to_body(overrides: &[(String, String)]) -> Vec<InputOverrideBody> {
+    overrides
+        .iter()
+        .map(|(input_name, url)| InputOverrideBody {
+            input_name: input_name.clone(),
+            url: url.clone(),
+        })
+        .collect()
+}
+
 pub(crate) fn result_link_name(index: usize) -> String {
     match index {
         0 => "result".to_owned(),
@@ -183,17 +246,20 @@ async fn upload_and_start(
     project: &str,
     entries: &[TrackedFile],
     params: &BuildParams,
+    source: Option<BaseCommitRequest>,
     quiet: bool,
     out: Output,
 ) -> DispatchResponse {
     #[cfg(feature = "nix")]
     {
-        crate::commands::build_nix::start_via_nar(client, project, entries, params, quiet, out)
-            .await
+        crate::commands::build_nix::start_via_nar(
+            client, project, entries, params, source, quiet, out,
+        )
+        .await
     }
     #[cfg(not(feature = "nix"))]
     {
-        start_via_manifest(client, project, entries, params, quiet, out).await
+        start_via_manifest(client, project, entries, params, source, quiet, out).await
     }
 }
 
@@ -203,10 +269,11 @@ async fn start_via_manifest(
     project: &str,
     entries: &[TrackedFile],
     params: &BuildParams,
+    source: Option<BaseCommitRequest>,
     quiet: bool,
     out: Output,
 ) -> DispatchResponse {
-    use connector::api::{DispatchRequest, InputOverrideBody, ManifestEntry, ManifestRequest};
+    use connector::api::{DispatchRequest, ManifestEntry, ManifestRequest};
 
     if !quiet {
         out.human(format!(
@@ -293,15 +360,6 @@ async fn start_via_manifest(
         }
     }
 
-    let input_overrides = params
-        .overrides
-        .iter()
-        .map(|(input_name, url)| InputOverrideBody {
-            input_name: input_name.clone(),
-            url: url.clone(),
-        })
-        .collect();
-
     match client
         .build_requests()
         .start(
@@ -309,8 +367,9 @@ async fn start_via_manifest(
             DispatchRequest {
                 target: params.target.clone(),
                 system: params.system.clone(),
-                input_overrides,
+                input_overrides: input_overrides_to_body(&params.overrides),
                 run: params.run.clone(),
+                source,
             },
         )
         .await
@@ -536,10 +595,99 @@ fn hash_file(path: &Path) -> std::io::Result<(String, i64)> {
 mod tests {
     use super::{
         GitIndexPathUploadCheckResult, check_tracked_path_within_repo_root, failure_message,
-        normalize_installable, normalize_target, result_link_name,
+        find_remote_commit_and_url, is_accepted_remote_url, normalize_installable,
+        normalize_target, result_link_name, strip_url_credentials,
     };
     use connector::api::EvaluationStatus;
     use std::os::unix::fs::symlink;
+
+    fn commit_file(repo: &git2::Repository, name: &str) -> git2::Oid {
+        std::fs::write(repo.workdir().unwrap().join(name), name).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new(name)).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("test", "test@example.com").unwrap();
+        let parents: Vec<_> = repo
+            .head()
+            .ok()
+            .and_then(|h| h.peel_to_commit().ok())
+            .into_iter()
+            .collect();
+        let parents: Vec<_> = parents.iter().collect();
+        repo.commit(Some("HEAD"), &signature, &signature, name, &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_base_commit_is_the_last_commit_shared_with_the_remote() {
+        let origin_dir = tempfile::tempdir().unwrap();
+        let origin = git2::Repository::init(origin_dir.path()).unwrap();
+        let pushed = commit_file(&origin, "pushed");
+        let clone_dir = tempfile::tempdir().unwrap();
+        let origin_url = origin_dir.path().to_str().unwrap();
+        let clone = git2::Repository::clone(origin_url, clone_dir.path()).unwrap();
+        commit_file(&clone, "local");
+        assert!(find_remote_commit_and_url(&clone).is_none());
+
+        clone
+            .remote_set_url("origin", "https://user:token@example.com/o/r.git")
+            .unwrap();
+        let base = find_remote_commit_and_url(&clone).unwrap();
+
+        assert_eq!(base.commit, pushed.to_string());
+        assert_eq!(base.repository, "https://example.com/o/r.git");
+    }
+
+    #[test]
+    fn only_remote_urls_the_server_accepts_are_sent() {
+        for url in [
+            "https://example.com/o/r.git",
+            "ssh://git@example.com/o/r.git",
+            "git://example.com/o/r.git",
+            "git@example.com:o/r.git",
+        ] {
+            assert!(is_accepted_remote_url(url), "{url}");
+        }
+        for url in [
+            "/srv/repo",
+            "../upstream",
+            "file:///srv/repo",
+            "example.com:o/r.git",
+            "./a@b:c",
+        ] {
+            assert!(!is_accepted_remote_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_repository_without_remote_has_no_base_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        assert!(find_remote_commit_and_url(&repo).is_none());
+        commit_file(&repo, "local");
+        assert!(find_remote_commit_and_url(&repo).is_none());
+    }
+
+    #[test]
+    fn credentials_are_removed_from_http_remote_urls_only() {
+        assert_eq!(
+            strip_url_credentials("https://user:token@example.com/o/r.git"),
+            "https://example.com/o/r.git"
+        );
+        assert_eq!(
+            strip_url_credentials("https://example.com/a@b/r.git"),
+            "https://example.com/a@b/r.git"
+        );
+        assert_eq!(
+            strip_url_credentials("ssh://git@example.com/o/r.git"),
+            "ssh://git@example.com/o/r.git"
+        );
+        assert_eq!(
+            strip_url_credentials("git@example.com:o/r.git"),
+            "git@example.com:o/r.git"
+        );
+    }
 
     #[test]
     fn tracked_paths_upload_only_files_inside_the_repository() {

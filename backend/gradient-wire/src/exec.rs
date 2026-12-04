@@ -276,6 +276,14 @@ pub struct JobContext {
     pub task_name: String,
     #[proto(49, default)]
     pub master_port: Option<u16>,
+    #[proto(70, default)]
+    pub source_repository_commit: Option<RepositoryCommit>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepositoryCommit {
+    pub url: String,
+    pub commit: String,
 }
 
 #[derive(Proto, Debug, Clone, PartialEq)]

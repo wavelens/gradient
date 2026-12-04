@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::api::{
-    BlobsResponse, ChunkReceived, DispatchRequest, DispatchResponse, InputOverrideBody,
-    ManifestRequest, ManifestResponse, RunOptions, SourceFinalize,
+    BlobsResponse, ChunkReceived, DispatchRequest, DispatchResponse, ManifestRequest,
+    ManifestResponse, SourceFinalize,
 };
 use crate::http::encode_url_component;
 use crate::{Client, ConnectorError, http};
@@ -96,23 +96,8 @@ impl BuildRequestsApi<'_> {
         &self,
         upload: &str,
         project: &str,
-        target: Option<&str>,
-        system: Option<&str>,
-        overrides: &[(String, String)],
-        run: Option<RunOptions>,
+        body: SourceFinalize,
     ) -> Result<DispatchResponse, ConnectorError> {
-        let body = SourceFinalize {
-            target: target.map(str::to_owned),
-            system: system.map(str::to_owned),
-            input_overrides: overrides
-                .iter()
-                .map(|(input_name, url)| InputOverrideBody {
-                    input_name: input_name.clone(),
-                    url: url.clone(),
-                })
-                .collect(),
-            run,
-        };
         let req = http::request(
             self.0.http(),
             self.0.base_url(),
@@ -150,28 +135,22 @@ impl BuildRequestsApi<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::InputOverrideBody;
 
     #[test]
     fn input_overrides_skipped_when_empty_and_present_when_set() {
-        let empty = SourceFinalize {
-            target: None,
-            system: None,
-            input_overrides: vec![],
-            run: None,
-        };
+        let empty = SourceFinalize::default();
         assert!(
             !serde_json::to_string(&empty)
                 .unwrap()
                 .contains("input_overrides")
         );
         let set = SourceFinalize {
-            target: None,
-            system: None,
             input_overrides: vec![InputOverrideBody {
                 input_name: "nixpkgs".into(),
                 url: "github:NixOS/nixpkgs".into(),
             }],
-            run: None,
+            ..Default::default()
         };
         assert!(serde_json::to_string(&set).unwrap().contains("nixpkgs"));
     }

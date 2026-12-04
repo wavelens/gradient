@@ -29,6 +29,14 @@ pub struct DispatchRequest {
     pub input_overrides: Vec<InputOverrideBody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BaseCommitRequest>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct BaseCommitRequest {
+    pub repository: String,
+    pub commit: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
@@ -51,16 +59,18 @@ pub struct ManifestResponse {
     pub missing: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+#[derive(Deserialize, Serialize, Default, utoipa::ToSchema)]
 pub struct SourceFinalize {
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
     pub system: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_overrides: Vec<InputOverrideBody>,
     #[serde(default)]
     pub run: Option<RunOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BaseCommitRequest>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]

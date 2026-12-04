@@ -233,6 +233,8 @@ pub struct Model {
     pub aborted_by: Option<UserId>,
     pub superseded_by: Option<EvaluationId>,
     pub allows_project_credentials_and_privileged_actions: bool,
+    pub base_repository: Option<String>,
+    pub base_commit_hash: Option<Vec<u8>>,
 }
 
 impl Model {

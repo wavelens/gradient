@@ -112,7 +112,7 @@ Apps with `dependsOn = null` get a job without a start after the build.
 
 ## 4. Read the Job Context
 
-Find a checkout of the commit under evaluation in `/work`. Build requests that include uploaded source get a writable copy of that source instead, without `.git`. Programs start as the user `gradient` in that directory. Task URLs with `?dir=<rel-dir>` start the program in `/work/<rel-dir>`, see [Repository URL](../concepts/projects-and-tasks.md#repository-url). Context values arrive as environment variables and in `/run/gradient/context.json`.
+The files in `/work` form a checkout of the commit under evaluation. Jobs from `gradient build` and `gradient run` receive uploaded files as a new commit. That commit is on top of the last commit that the local branch and its remote share. The worker can create a new repository after a missing common commit or a failed fetch. Only the uploaded files form the commit. The commit that started the job is in `GRADIENT_COMMIT`. Programs start in that directory as user `gradient`. Task URLs that contain `?dir=<rel-dir>` start the program at `/work/<rel-dir>`. See [Repository URL](../concepts/projects-and-tasks.md#repository-url) for details. Context values arrive as environment variables and inside `/run/gradient/context.json`.
 
 | Variable | Value |
 |---|---|

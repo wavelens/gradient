@@ -58,6 +58,8 @@ where
         task: Some(task.id),
         repository: prev_eval.repository.clone(),
         commit: prev_eval.commit,
+        base_repository: prev_eval.base_repository.clone(),
+        base_commit_hash: prev_eval.base_commit_hash.clone(),
         wildcard: prev_eval.wildcard.clone(),
         branch: prev_eval.branch.clone(),
         status: initial_status,

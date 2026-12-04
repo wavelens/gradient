@@ -24,6 +24,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - Apps with `autostart = false` need `dependsOn = null` instead. Apps without `autostart` need no change, see [Choose the Start](../exec/apps.md#start).
 - The API field `autostart` of exec jobs gave way to `depends_on`. Jobs with a manual start have `null` in `depends_on`.
 
+### Git Repository for Uploads
+
+- Jobs from `gradient build` and `gradient run` find a git repository in `/work`, see [Read the Job Context](../exec/apps.md#4-read-the-job-context).
+- `/work` can hold jobs without `.git` until workers and servers run 2.2. CLIs before 2.2 don't send a remote commit and `/work` can keep the uploaded files as a single commit.
+
 ### Task Wildcard
 
 - Task wildcards in `services.gradient.state.tasks.<name>.wildcard` are lists of patterns now.

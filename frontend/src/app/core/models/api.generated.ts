@@ -225,6 +225,11 @@ export interface AverageLoadBucket {
 
 export type BadgeStyle = "flat" | "flat-square";
 
+export interface BaseCommitRequest {
+  repository: string;
+  commit: string;
+}
+
 export type Binary = string;
 
 export interface BlobsResponse {
@@ -946,6 +951,7 @@ export interface DispatchRequest {
   system?: string | null;
   input_overrides?: InputOverrideBody[];
   run?: RunOptions | null;
+  source?: BaseCommitRequest | null;
 }
 
 export interface DispatchResponse {
@@ -2831,6 +2837,7 @@ export interface SourceFinalize {
   system?: string | null;
   input_overrides?: InputOverrideBody[];
   run?: RunOptions | null;
+  source?: BaseCommitRequest | null;
 }
 
 export interface SourceUploadForm {
