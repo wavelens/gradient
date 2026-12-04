@@ -23,7 +23,7 @@ mod m20270121_000000_move_open_pr_git_host_connection_to_task;
 mod m20270122_000000_add_evaluation_base_repository_and_commit_hash;
 mod m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo;
 mod m20270124_000000_add_project_nix_channels;
-mod m20270125_000000_add_evaluation_flake_commit_and_channel_pin;
+mod m20270125_000000_add_evaluation_flake_branch_head_and_channel_pin;
 mod m20270126_000000_create_channel_trigger_version;
 mod m20270127_000000_add_task_kind_and_channel_branch;
 mod m20270128_000000_create_channel_update_and_queue_trigger;
@@ -119,7 +119,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270122_000000_add_evaluation_base_repository_and_commit_hash::Migration),
             Box::new(m20270123_000000_add_never_copy_to_cache_and_upstream_narinfo::Migration),
             Box::new(m20270124_000000_add_project_nix_channels::Migration),
-            Box::new(m20270125_000000_add_evaluation_flake_commit_and_channel_pin::Migration),
+            Box::new(m20270125_000000_add_evaluation_flake_branch_head_and_channel_pin::Migration),
             Box::new(m20270126_000000_create_channel_trigger_version::Migration),
             Box::new(m20270127_000000_add_task_kind_and_channel_branch::Migration),
             Box::new(m20270128_000000_create_channel_update_and_queue_trigger::Migration),

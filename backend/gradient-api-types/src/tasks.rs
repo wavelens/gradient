@@ -501,7 +501,7 @@ pub struct ChannelBranchEvaluation {
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
-pub struct ChannelSummary {
+pub struct TaskChannelSummary {
     pub name: String,
     pub display_name: String,
     pub channel_branch: String,

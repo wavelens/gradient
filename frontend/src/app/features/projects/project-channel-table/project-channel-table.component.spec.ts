@@ -7,15 +7,15 @@
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { Observable, of, throwError } from 'rxjs';
-import type { ChannelSummary, ProjectResponse } from '@core/models';
+import { NEVER, Observable, of, throwError } from 'rxjs';
+import type { ProjectResponse, TaskChannelSummary } from '@core/models';
 import { ProjectsService } from '@core/services/projects.service';
 import { CurrentTimeSignal, serverTime } from '@shared/text';
 import { ProjectChannelTable } from './project-channel-table.component';
 
 const NOW = serverTime('2026-12-04T12:00:00').getTime();
 
-const STABLE: ChannelSummary = {
+const STABLE: TaskChannelSummary = {
   name: 'stable',
   display_name: 'Stable',
   channel_branch: 'main',
@@ -30,7 +30,7 @@ const STABLE: ChannelSummary = {
   latest_evaluation: { id: 'e2', commit: 'f9e8d7c6b5a4', status: 'Failed', created_at: new Date(NOW).toISOString(), total_builds: 140, failed_builds: 2 },
 };
 
-const NEXT: ChannelSummary = {
+const NEXT: TaskChannelSummary = {
   name: 'next',
   display_name: 'Next',
   channel_branch: 'next',
@@ -39,32 +39,32 @@ const NEXT: ChannelSummary = {
   latest_evaluation: null,
 };
 
-function render(response: () => Observable<ChannelSummary[]>, enableNixChannels = true) {
-  const getProjectChannels = vi.fn(response);
+function render(response: () => Observable<TaskChannelSummary[]>, enableNixChannels = true) {
+  const listPublishedChannels = vi.fn(response);
   TestBed.configureTestingModule({
     imports: [ProjectChannelTable],
     providers: [
       provideRouter([]),
-      { provide: ProjectsService, useValue: { getProjectChannels } },
+      { provide: ProjectsService, useValue: { listPublishedChannels } },
       { provide: CurrentTimeSignal, useValue: { currentTimeMilliseconds: signal(NOW).asReadonly() } },
     ],
   });
   const fixture = TestBed.createComponent(ProjectChannelTable);
   fixture.componentRef.setInput('project', { name: 'acme', enable_nix_channels: enableNixChannels } as ProjectResponse);
   fixture.detectChanges();
-  return { fixture, root: fixture.nativeElement as HTMLElement, getProjectChannels };
+  return { fixture, root: fixture.nativeElement as HTMLElement, listPublishedChannels };
 }
 
 describe('ProjectChannelTable', () => {
   it('stays hidden when the project has no channel task', () => {
-    const { root, getProjectChannels } = render(() => of([]));
-    expect(getProjectChannels).toHaveBeenCalledWith('acme');
+    const { root, listPublishedChannels } = render(() => of([]));
+    expect(listPublishedChannels).toHaveBeenCalledWith('acme');
     expect(root.querySelector('h2')).toBeNull();
   });
 
   it('lists every channel of the project from one request', () => {
-    const { root, getProjectChannels } = render(() => of([NEXT, STABLE]));
-    expect(getProjectChannels).toHaveBeenCalledTimes(1);
+    const { root, listPublishedChannels } = render(() => of([NEXT, STABLE]));
+    expect(listPublishedChannels).toHaveBeenCalledTimes(1);
     expect(root.querySelector('h2')?.textContent).toBe('Channels');
     const rows = Array.from(root.querySelectorAll('tbody tr'));
     expect(rows).toHaveLength(2);
@@ -87,7 +87,7 @@ describe('ProjectChannelTable', () => {
 
   it('keeps the last loaded channels when a reload fails and loads them again on Retry', () => {
     let fail = false;
-    const { fixture, root, getProjectChannels } = render(() => (fail ? throwError(() => new Error('offline')) : of([STABLE])));
+    const { fixture, root, listPublishedChannels } = render(() => (fail ? throwError(() => new Error('offline')) : of([STABLE])));
     fail = true;
     fixture.componentInstance.retryChannelList();
     fixture.detectChanges();
@@ -97,7 +97,18 @@ describe('ProjectChannelTable', () => {
     fail = false;
     root.querySelector<HTMLButtonElement>('[data-testid="channels-unavailable"] button')?.click();
     fixture.detectChanges();
-    expect(getProjectChannels).toHaveBeenCalledTimes(3);
+    expect(listPublishedChannels).toHaveBeenCalledTimes(3);
+    expect(root.querySelector('[data-testid="channels-unavailable"]')).toBeNull();
+  });
+
+  it('drops the unavailable note of the previous project when the project changes', () => {
+    let response: () => Observable<TaskChannelSummary[]> = () => throwError(() => new Error('offline'));
+    const { fixture, root } = render(() => response());
+    expect(root.querySelector('[data-testid="channels-unavailable"]')).not.toBeNull();
+
+    response = () => NEVER;
+    fixture.componentRef.setInput('project', { name: 'other', enable_nix_channels: true } as ProjectResponse);
+    fixture.detectChanges();
     expect(root.querySelector('[data-testid="channels-unavailable"]')).toBeNull();
   });
 

@@ -13,7 +13,7 @@ use crate::helpers::ok_json;
 use crate::scope::{ProjectScope, Readable};
 use axum::Json;
 use axum::extract::State;
-use gradient_api_types::{ChannelSummary, ChannelUpdate};
+use gradient_api_types::{ChannelUpdate, TaskChannelSummary};
 use gradient_core::ServerState;
 use gradient_db::channel_updates::channel_tasks_with_latest_state;
 use gradient_db::task_board::cached_build_status_counts;
@@ -22,18 +22,18 @@ use std::sync::Arc;
 
 #[utoipa::path(
     get,
-    path = "/projects/{project}/channels",
-    operation_id = "getProjectChannels",
+    path = "/projects/{project}/published-channels",
+    operation_id = "listProjectPublishedNixChannels",
     tag = "projects",
-    summary = "List the channels of a project",
+    summary = "List the published Nix channels of a project",
     description = "All tasks in a project that publish Nix channels, sorted by name. Each entry lists the channel URL, the current update and the latest evaluation of the channel branch. That evaluation includes its status and build counts.\n\n**Access:** Anyone for public projects, members with the `viewProject` permission otherwise.",
     params(ProjectPath),
-    responses((status = OK, description = "Channels of the project", body = Vec<ChannelSummary>), WebError)
+    responses((status = OK, description = "Published Nix channels of the project", body = Vec<TaskChannelSummary>), WebError)
 )]
-pub async fn list_project_channel_tasks(
+pub async fn list_published_nix_channels(
     ProjectScope { project, .. }: ProjectScope<Readable>,
     state: State<Arc<ServerState>>,
-) -> WebResult<Json<BaseResponse<Vec<ChannelSummary>>>> {
+) -> WebResult<Json<BaseResponse<Vec<TaskChannelSummary>>>> {
     let rows = channel_tasks_with_latest_state(&state.web_db, project.id).await?;
     let evaluations_with_graph_version: Vec<_> = rows
         .iter()
@@ -80,7 +80,7 @@ pub async fn list_project_channel_tasks(
                     }
                     _ => None,
                 };
-                ChannelSummary {
+                TaskChannelSummary {
                     name: row.name,
                     display_name: row.display_name,
                     channel_branch: row.channel_branch,

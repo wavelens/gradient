@@ -64,7 +64,7 @@ export class TaskChannelPanelComponent implements OnInit {
   });
   flakeInputLine = computed(() => {
     const channel = this.channel();
-    return channel ? `inputs.${this.task().name}.url = "${channel.url}/nixexprs.tar.xz";` : '';
+    return channel ? `inputs.${this.task().name} = { url = "${channel.url}/nixexprs.tar.xz"; flake = false; };` : '';
   });
   shownHistory = computed(() => (this.channel()?.history ?? []).slice(0, HISTORY_SHOWN));
 

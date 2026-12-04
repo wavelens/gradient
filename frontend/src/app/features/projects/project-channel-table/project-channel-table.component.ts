@@ -15,7 +15,7 @@ import { commitLabel } from '@shared/evaluation';
 import { CurrentTimeSignal, RelativeTimePipe } from '@shared/text';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { ProjectsService } from '@core/services/projects.service';
-import { ChannelSummary, ProjectResponse } from '@core/models';
+import { ProjectResponse, TaskChannelSummary } from '@core/models';
 import { channelAgeSeverity } from '@features/tasks/task-channel-panel/channel-age';
 
 @Component({
@@ -34,7 +34,7 @@ export class ProjectChannelTable {
 
   project = input.required<ProjectResponse>();
 
-  channels = signal<ChannelSummary[]>([]);
+  channels = signal<TaskChannelSummary[]>([]);
   channelsFetchFailed = signal(false);
   channelsVisible = computed(() => this.channels().length > 0 || (this.channelsFetchFailed() && this.project().enable_nix_channels));
 
@@ -42,7 +42,10 @@ export class ProjectChannelTable {
     toObservable(computed(() => this.project().name))
       .pipe(
         distinctUntilChanged(),
-        tap(() => this.channels.set([])),
+        tap(() => {
+          this.channels.set([]);
+          this.channelsFetchFailed.set(false);
+        }),
         switchMap(() => this.fetchChannels()),
         takeUntilDestroyed(),
       )
@@ -59,7 +62,7 @@ export class ProjectChannelTable {
   }
 
   private fetchChannels() {
-    return this.projects.getProjectChannels(this.project().name).pipe(
+    return this.projects.listPublishedChannels(this.project().name).pipe(
       map((channels) => {
         this.channels.set(channels);
         this.channelsFetchFailed.set(false);

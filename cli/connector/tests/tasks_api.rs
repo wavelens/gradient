@@ -220,7 +220,7 @@ async fn channel_returns_current_update_and_history() {
                 "current_update": update,
                 "latest_evaluation": {
                     "id": "550e8400-e29b-41d4-a716-446655440001", "commit": "abc123", "status": "Completed",
-                    "created_at": "2026-12-01T09:00:00"
+                    "created_at": "2026-12-01T09:00:00", "total_builds": 3, "failed_builds": 1
                 },
                 "history": [update],
                 "last_failure": null
@@ -237,5 +237,11 @@ async fn channel_returns_current_update_and_history() {
     let channel = client.tasks().channel("proj", "nightly").await.unwrap();
     assert_eq!(channel.url, "https://ci.example/channel/proj/nightly");
     assert_eq!(channel.current_update, channel.history.first().cloned());
+    assert_eq!(
+        channel
+            .latest_evaluation
+            .map(|evaluation| (evaluation.total_builds, evaluation.failed_builds)),
+        Some((3, 1))
+    );
     assert!(channel.last_failure.is_none());
 }

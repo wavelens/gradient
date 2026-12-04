@@ -592,15 +592,6 @@ export interface ChannelBranchEvaluation {
   failed_builds: number;
 }
 
-export interface ChannelSummary {
-  name: string;
-  display_name: string;
-  channel_branch: string;
-  url: string;
-  current_update?: ChannelUpdate | null;
-  latest_evaluation?: ChannelBranchEvaluation | null;
-}
-
 export interface ChannelUpdate {
   id: ChannelUpdateId;
   evaluation?: EvaluationId | null;
@@ -3007,6 +2998,15 @@ export interface TaskChannelResponse {
   latest_evaluation?: ChannelBranchEvaluation | null;
   history: ChannelUpdate[];
   last_failure?: ChannelUpdatePublishFailure | null;
+}
+
+export interface TaskChannelSummary {
+  name: string;
+  display_name: string;
+  channel_branch: string;
+  url: string;
+  current_update?: ChannelUpdate | null;
+  latest_evaluation?: ChannelBranchEvaluation | null;
 }
 
 export interface TaskCommitStatusPostAttempt {
