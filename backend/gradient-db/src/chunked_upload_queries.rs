@@ -1,0 +1,210 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use sea_orm::{ConnectionTrait, DbErr, QueryResult, Value};
+use uuid::Uuid;
+
+#[repr(i16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadKind {
+    Nar = 1,
+    Source = 2,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkedUploadKey<'a> {
+    pub kind: UploadKind,
+    pub owner: Uuid,
+    pub name: &'a str,
+}
+
+impl ChunkedUploadKey<'_> {
+    fn values(&self) -> [Value; 3] {
+        [
+            (self.kind as i16).into(),
+            self.owner.into(),
+            self.name.to_owned().into(),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkedUploadRow {
+    pub upload_try_id: Uuid,
+    pub received_bytes: u64,
+    pub chunk_ids: Vec<Uuid>,
+}
+
+crate::sql! {
+    INSERT_OR_RESET_UPLOAD =
+        "INSERT INTO chunked_uploads AS upload \
+             (kind, owner, name, upload_try_id, received_bytes, chunk_ids, updated_at) \
+         VALUES ($1::int2, $2::uuid, $3::text, $4::uuid, $5::int8, ARRAY[$6::uuid], \
+             now() AT TIME ZONE 'UTC') \
+         ON CONFLICT (kind, owner, name) DO UPDATE SET upload_try_id = excluded.upload_try_id, \
+             received_bytes = excluded.received_bytes, chunk_ids = excluded.chunk_ids, \
+             updated_at = excluded.updated_at \
+         RETURNING old.upload_try_id AS replaced_try_id",
+        params = [Int(1), NewUuid, Text("upload"), NewUuid, Int(1), NewUuid];
+
+    APPEND_CHUNK_AT_OFFSET =
+        "UPDATE chunked_uploads SET received_bytes = $6::int8, \
+             chunk_ids = array_append(chunk_ids, $7::uuid), updated_at = now() AT TIME ZONE 'UTC' \
+         WHERE kind = $1::int2 AND owner = $2::uuid AND name = $3::text \
+           AND upload_try_id = $4::uuid AND received_bytes = $5::int8 \
+         RETURNING received_bytes",
+        params = [Int(1), NewUuid, Text("upload"), NewUuid, Int(1), Int(2), NewUuid];
+
+    FIND_CHUNKED_UPLOAD =
+        "SELECT upload_try_id, received_bytes, chunk_ids FROM chunked_uploads \
+         WHERE kind = $1::int2 AND owner = $2::uuid AND name = $3::text",
+        params = [Int(1), NewUuid, Text("upload")];
+
+    SUM_RECEIVED_BYTES =
+        "SELECT coalesce(sum(received_bytes), 0)::int8 AS received_bytes FROM chunked_uploads \
+         WHERE kind = $1::int2 AND owner = $2::uuid",
+        params = [Int(1), NewUuid];
+
+    DELETE_CHUNKED_UPLOAD_IF_TRY_ID_MATCHES =
+        "DELETE FROM chunked_uploads WHERE kind = $1::int2 AND owner = $2::uuid \
+           AND name = $3::text AND upload_try_id = $4::uuid",
+        params = [Int(1), NewUuid, Text("upload"), NewUuid];
+
+    DELETE_STALE_UPLOADS =
+        "DELETE FROM chunked_uploads \
+         WHERE updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => $1::int8) \
+         RETURNING upload_try_id",
+        params = [Int(86400)];
+
+    GET_CHUNKED_UPLOAD_TRY_IDS = "SELECT upload_try_id FROM chunked_uploads",
+        params = [];
+}
+
+fn byte_count(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn signed(bytes: u64) -> i64 {
+    i64::try_from(bytes).unwrap_or(i64::MAX)
+}
+
+pub async fn insert_or_reset_upload<C: ConnectionTrait>(
+    db: &C,
+    key: ChunkedUploadKey<'_>,
+    upload_try_id: Uuid,
+    first_chunk_id: Uuid,
+    received_bytes: u64,
+) -> Result<Option<Uuid>, DbErr> {
+    let [kind, owner, name] = key.values();
+    let row = db
+        .query_one_raw(INSERT_OR_RESET_UPLOAD.bind([
+            kind,
+            owner,
+            name,
+            upload_try_id.into(),
+            signed(received_bytes).into(),
+            first_chunk_id.into(),
+        ]))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chunked_uploads".into()))?;
+    row.try_get::<Option<Uuid>>("", "replaced_try_id")
+}
+
+pub async fn append_chunk_at_offset<C: ConnectionTrait>(
+    db: &C,
+    key: ChunkedUploadKey<'_>,
+    upload_try_id: Uuid,
+    offset: u64,
+    chunk_id: Uuid,
+    end: u64,
+) -> Result<bool, DbErr> {
+    let [kind, owner, name] = key.values();
+    Ok(db
+        .query_one_raw(APPEND_CHUNK_AT_OFFSET.bind([
+            kind,
+            owner,
+            name,
+            upload_try_id.into(),
+            signed(offset).into(),
+            signed(end).into(),
+            chunk_id.into(),
+        ]))
+        .await?
+        .is_some())
+}
+
+fn chunked_upload_row(row: &QueryResult) -> Result<ChunkedUploadRow, DbErr> {
+    Ok(ChunkedUploadRow {
+        upload_try_id: row.try_get("", "upload_try_id")?,
+        received_bytes: byte_count(row.try_get("", "received_bytes")?),
+        chunk_ids: row.try_get("", "chunk_ids")?,
+    })
+}
+
+pub async fn find_chunked_upload<C: ConnectionTrait>(
+    db: &C,
+    key: ChunkedUploadKey<'_>,
+) -> Result<Option<ChunkedUploadRow>, DbErr> {
+    db.query_one_raw(FIND_CHUNKED_UPLOAD.bind(key.values()))
+        .await?
+        .as_ref()
+        .map(chunked_upload_row)
+        .transpose()
+}
+
+pub async fn sum_received_bytes<C: ConnectionTrait>(
+    db: &C,
+    kind: UploadKind,
+    owner: Uuid,
+) -> Result<u64, DbErr> {
+    SUM_RECEIVED_BYTES
+        .scalar::<_, _, i64>(db, [(kind as i16).into(), owner.into()], "received_bytes")
+        .await
+        .map(byte_count)
+}
+
+pub async fn delete_chunked_upload_if_try_id_matches<C: ConnectionTrait>(
+    db: &C,
+    key: ChunkedUploadKey<'_>,
+    upload_try_id: Uuid,
+) -> Result<bool, DbErr> {
+    let [kind, owner, name] = key.values();
+    Ok(db
+        .execute_raw(DELETE_CHUNKED_UPLOAD_IF_TRY_ID_MATCHES.bind([
+            kind,
+            owner,
+            name,
+            upload_try_id.into(),
+        ]))
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+pub async fn delete_stale_uploads<C: ConnectionTrait>(
+    db: &C,
+    older_than: Duration,
+) -> Result<Vec<Uuid>, DbErr> {
+    let secs = i64::try_from(older_than.as_secs()).unwrap_or(i64::MAX);
+    db.query_all_raw(DELETE_STALE_UPLOADS.bind([secs.into()]))
+        .await?
+        .iter()
+        .map(|row| row.try_get("", "upload_try_id"))
+        .collect()
+}
+
+pub async fn get_chunked_upload_try_ids<C: ConnectionTrait>(
+    db: &C,
+) -> Result<HashSet<Uuid>, DbErr> {
+    db.query_all_raw(GET_CHUNKED_UPLOAD_TRY_IDS.stmt())
+        .await?
+        .iter()
+        .map(|row| row.try_get("", "upload_try_id"))
+        .collect()
+}

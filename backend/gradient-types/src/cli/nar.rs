@@ -54,9 +54,10 @@ pub struct NarArgs {
     #[arg(default_value = "16")]
     pub max_concurrent_downloads: NonZeroUsize,
 
-    /// Maximum age in seconds of an unfinished upload staged under
-    /// {file}`<services.gradient.baseDir>`, counted from its last write. Older uploads disappear
-    /// in the next deep GC. Set it to `0` to keep every unfinished upload.
+    /// Maximum age in seconds for unfinished uploads. Use the last write as the start of the age.
+    /// Use this limit for files staged under {file}`<services.gradient.baseDir>` and chunked HTTP
+    /// uploads in NAR storage. The next cleanup can remove uploads older than this. Set the value to
+    /// `0` to keep all unfinished uploads.
     #[arg(default_value_t = 86400)]
     pub partial_ttl_secs: u64,
 }

@@ -13,16 +13,44 @@ use gradient_test_support::state::TestState;
 use gradient_test_support::web::signed_in;
 use gradient_types::consts::{BASE_CACHE_ROLE_ADMIN_ID, BASE_CACHE_ROLE_VIEW_ID};
 use gradient_web::create_router;
-use sea_orm::{DatabaseConnection, MockDatabase};
+use sea_orm::MockDatabase;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-fn mock_database_and_auth_header_for_signed_in_cache_admin() -> (DatabaseConnection, String) {
+fn mock_database_and_auth_header_for_signed_in_cache_admin() -> (MockDatabase, String) {
     let (db, auth) = signed_in();
     let db = db
         .append_query_results([vec![cache()]])
         .append_query_results([vec![cache_member(BASE_CACHE_ROLE_ADMIN_ID)]])
         .append_query_results([vec![cache_admin_role()]]);
-    (db.into_connection(), auth)
+    (db, auth)
+}
+
+fn count_staged_upload_files(base_dir: &std::path::Path) -> usize {
+    ["nar-upload-partial", "upload-chunks"]
+        .iter()
+        .flat_map(|dir| list_regular_files(&base_dir.join(dir)))
+        .count()
+}
+
+fn list_regular_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| match entry.path() {
+            path if path.is_dir() => list_regular_files(&path),
+            path => vec![path],
+        })
+        .collect()
+}
+
+fn mock_single_cell_result(
+    column: &str,
+    value: sea_orm::Value,
+) -> [BTreeMap<String, sea_orm::Value>; 1] {
+    [BTreeMap::from([(column.to_owned(), value)])]
 }
 
 #[tokio::test]
@@ -37,7 +65,7 @@ async fn chunk_upload_rejects_too_long_or_forbidden_store_path_name_with_bad_req
         let base_dir = upload_server_base_temp_dir.path().to_path_buf();
         let (db, auth) = mock_database_and_auth_header_for_signed_in_cache_admin();
         let server = TestState::new()
-            .web_db(db)
+            .web_db(db.into_connection())
             .config(move |config| config.server.base_dir = base_dir)
             .server();
 
@@ -51,28 +79,29 @@ async fn chunk_upload_rejects_too_long_or_forbidden_store_path_name_with_bad_req
             .await;
 
         response.assert_status(StatusCode::BAD_REQUEST);
-        let partial_dir = upload_server_base_temp_dir
-            .path()
-            .join("nar-upload-partial");
-        assert!(
-            std::fs::read_dir(&partial_dir)
-                .map(|entries| entries.count() == 0)
-                .unwrap_or(true),
+        assert_eq!(
+            count_staged_upload_files(upload_server_base_temp_dir.path()),
+            0,
             "{segment}"
         );
     }
 }
 
 #[tokio::test]
-async fn chunk_upload_with_longest_valid_store_path_name_succeeds_and_uses_same_partial_file_name()
-{
+async fn chunk_upload_uses_store_path_hash_as_staging_name() {
     let hash = "a".repeat(32);
     let longest_valid_chunk_url_path_segment = format!("{hash}-{}", "n".repeat(211));
-    let mut partial_upload_staging_file_names = Vec::new();
     for segment in [hash.clone(), longest_valid_chunk_url_path_segment] {
         let upload_server_base_temp_dir = tempfile::TempDir::new().unwrap();
         let base_dir = upload_server_base_temp_dir.path().to_path_buf();
         let (db, auth) = mock_database_and_auth_header_for_signed_in_cache_admin();
+        let db = db
+            .append_query_results([mock_single_cell_result(
+                "replaced_try_id",
+                sea_orm::Value::Uuid(None),
+            )])
+            .into_connection();
+        let log = db.clone();
         let server = TestState::new()
             .web_db(db)
             .config(move |config| config.server.base_dir = base_dir)
@@ -86,24 +115,21 @@ async fn chunk_upload_with_longest_valid_store_path_name_succeeds_and_uses_same_
             .add_header("authorization", auth)
             .bytes(vec![1u8, 2, 3].into())
             .await;
+        drop(server);
 
         response.assert_status_ok();
-        let partial_dir = upload_server_base_temp_dir
-            .path()
-            .join("nar-upload-partial");
-        partial_upload_staging_file_names.push(
-            std::fs::read_dir(&partial_dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .filter(|name| name.ends_with(".partial"))
-                .collect::<Vec<_>>(),
+        assert_eq!(
+            count_staged_upload_files(upload_server_base_temp_dir.path()),
+            1
         );
+        let staged_names: Vec<_> =
+            gradient_fixtures::mock::all_statements(log.into_transaction_log())
+                .into_iter()
+                .filter(|statement| statement.sql.contains("INSERT INTO chunked_uploads"))
+                .map(|statement| statement.values.unwrap().0[2].clone())
+                .collect();
+        assert_eq!(staged_names, vec![sea_orm::Value::from(hash.clone())]);
     }
-    assert_eq!(partial_upload_staging_file_names[0].len(), 1);
-    assert_eq!(
-        partial_upload_staging_file_names[0],
-        partial_upload_staging_file_names[1]
-    );
 }
 
 const DIRECT_UPLOAD_ROUTES: [&str; 3] = ["nars", "chunk", "finalize"];
@@ -242,11 +268,21 @@ async fn cache_upload_free_storage_checks_single_shot_and_finalize_with_10_mib_r
                 ..cache()
             }]])
             .append_query_results([vec![cache_member(BASE_CACHE_ROLE_ADMIN_ID)]])
-            .append_query_results([vec![cache_admin_role()]])
-            .append_query_results([[std::collections::BTreeMap::from([(
-                "total".to_owned(),
-                sea_orm::Value::BigInt(Some(1024 * 1024 * 1024 - free)),
-            )])]]);
+            .append_query_results([vec![cache_admin_role()]]);
+        let db = match route {
+            "chunk?offset=3" => {
+                db.append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            }
+            _ => db
+                .append_query_results([mock_single_cell_result(
+                    "total",
+                    sea_orm::Value::BigInt(Some(1024 * 1024 * 1024 - free)),
+                )])
+                .append_query_results([mock_single_cell_result(
+                    "replaced_try_id",
+                    sea_orm::Value::Uuid(None),
+                )]),
+        };
         let server = TestState::new()
             .web_db(db.into_connection())
             .config(move |config| config.server.base_dir = base_dir)
@@ -273,13 +309,7 @@ async fn cache_upload_free_storage_checks_single_shot_and_finalize_with_10_mib_r
             assert_eq!(body["code"], "conflict", "{route}: {body}");
             let message = body["message"].as_str().unwrap_or_default();
             assert!(message.contains(&cache().name), "{route}: {message}");
-            let partial_dir = base.path().join("nar-upload-partial");
-            assert!(
-                std::fs::read_dir(&partial_dir)
-                    .map(|entries| entries.count() == 0)
-                    .unwrap_or(true),
-                "{route}"
-            );
+            assert_eq!(count_staged_upload_files(base.path()), 0, "{route}");
         } else {
             response.assert_status_ok();
         }

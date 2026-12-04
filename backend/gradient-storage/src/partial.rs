@@ -270,17 +270,6 @@ impl PartialStore {
         tokio::fs::read_to_string(self.token_path(key)).await.ok()
     }
 
-    pub async fn read_all(&self, key: &str) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        tokio::fs::File::open(self.partial_path(key))
-            .await
-            .with_context(|| format!("open partial {key} for read"))?
-            .read_to_end(&mut buf)
-            .await
-            .context("read partial")?;
-        Ok(buf)
-    }
-
     /// A later push of the same hash can reset the shared `{key}` partial. The process-unique claim
     /// key is keeping a queued detached commit from reading the wrong bytes.
     pub async fn detach(&self, key: &str) -> Result<Option<String>> {
@@ -300,36 +289,9 @@ impl PartialStore {
         Ok(Some(claim))
     }
 
-    pub async fn discard_token(&self, key: &str) -> Result<()> {
-        remove_if_present(&self.token_path(key)).await
-    }
-
     pub async fn discard(&self, key: &str) -> Result<()> {
         remove_if_present(&self.partial_path(key)).await?;
         remove_if_present(&self.token_path(key)).await
-    }
-
-    pub async fn sum_staged_upload_bytes_with_key_prefix(&self, prefix: &str) -> Result<u64> {
-        let stem = file_stem(prefix);
-        let mut total = 0;
-        let mut entries = tokio::fs::read_dir(&self.root)
-            .await
-            .context("read partial dir")?;
-        while let Some(entry) = entries.next_entry().await.context("partial dir entry")? {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with(&stem) && name.ends_with(".partial") {
-                total += entry
-                    .metadata()
-                    .await
-                    .context("partial entry metadata")?
-                    .len();
-            }
-        }
-
-        Ok(total)
     }
 
     pub async fn gc(&self, ttl: Duration) -> Result<usize> {
@@ -431,7 +393,10 @@ mod tests {
         s.append("abc", "tok", 0, b"hello").await.unwrap();
         s.append("abc", "tok", 5, b" world").await.unwrap();
         assert_eq!(s.received_len("abc", "tok").await.unwrap(), 11);
-        assert_eq!(s.read_all("abc").await.unwrap(), b"hello world");
+        assert_eq!(
+            tokio::fs::read(s.path("abc")).await.unwrap(),
+            b"hello world"
+        );
     }
 
     #[tokio::test]
@@ -447,7 +412,7 @@ mod tests {
         s.append("abc", "old", 0, b"hello").await.unwrap();
         assert_eq!(s.received_len("abc", "new").await.unwrap(), 0);
         s.append("abc", "new", 0, b"x").await.unwrap();
-        assert_eq!(s.read_all("abc").await.unwrap(), b"x");
+        assert_eq!(tokio::fs::read(s.path("abc")).await.unwrap(), b"x");
     }
 
     #[tokio::test]
@@ -471,26 +436,6 @@ mod tests {
         for entry in std::fs::read_dir(d.path()).unwrap() {
             assert!(entry.unwrap().file_type().unwrap().is_file());
         }
-    }
-
-    #[tokio::test]
-    async fn staged_bytes_are_summed_per_key_prefix() {
-        let (_d, s) = store();
-        s.append("user-a/one", "one", 0, b"hello").await.unwrap();
-        s.append("user-a/two", "two", 0, b"abc").await.unwrap();
-        s.append("user-b/one", "one", 0, b"ignored").await.unwrap();
-        assert_eq!(
-            s.sum_staged_upload_bytes_with_key_prefix("user-a/")
-                .await
-                .unwrap(),
-            8
-        );
-        assert_eq!(
-            s.sum_staged_upload_bytes_with_key_prefix("user-c/")
-                .await
-                .unwrap(),
-            0
-        );
     }
 
     #[tokio::test]
@@ -537,7 +482,7 @@ mod tests {
 
         assert_eq!(s.staged_len(&claim).await, 5);
         assert!(s.token(&claim).await.is_none());
-        assert_eq!(s.read_all(&claim).await.unwrap(), b"hello");
+        assert_eq!(tokio::fs::read(s.path(&claim)).await.unwrap(), b"hello");
     }
 
     #[tokio::test]

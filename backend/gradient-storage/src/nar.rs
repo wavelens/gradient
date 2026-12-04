@@ -253,7 +253,7 @@ impl NarStore {
         }
     }
 
-    async fn put_object(&self, path: Path, data: Vec<u8>) -> Result<()> {
+    pub(crate) async fn put_object(&self, path: Path, data: Vec<u8>) -> Result<()> {
         let budget = single_write_budget(data.len());
         bounded(
             self.inner.put(&path, PutPayload::from(data)),
@@ -275,14 +275,14 @@ impl NarStore {
         }
     }
 
-    async fn delete_object(&self, path: &Path) -> Result<()> {
+    pub(crate) async fn delete_object(&self, path: &Path) -> Result<()> {
         match self.inner.delete(path).await {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e).context("delete object"),
         }
     }
 
-    async fn get_stream_object(
+    pub(crate) async fn get_stream_object(
         &self,
         path: &Path,
         offset: Option<u64>,

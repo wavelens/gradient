@@ -722,7 +722,7 @@
     "flag": "nar-partial-ttl-secs",
     "env": "GRADIENT_NAR_PARTIAL_TTL_SECS",
     "type": "u64",
-    "description": "Maximum age in seconds of an unfinished upload staged under\n{file}`<services.gradient.baseDir>`, counted from its last write. Older uploads disappear\nin the next deep GC. Set it to `0` to keep every unfinished upload.",
+    "description": "Maximum age in seconds for unfinished uploads. Use the last write as the start of the age.\nUse this limit for files staged under {file}`<services.gradient.baseDir>` and chunked HTTP\nuploads in NAR storage. The next cleanup can remove uploads older than this. Set the value to\n`0` to keep all unfinished uploads.",
     "default": "86400",
     "values": []
   },
