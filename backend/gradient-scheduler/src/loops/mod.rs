@@ -9,7 +9,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gradient_util::supervision::{ChildCtx, ChildSpec};
+use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
+use gradient_util::supervision::{ChildCtx, ChildSpec, Pass};
 use tracing::info;
 
 use super::Scheduler;
@@ -81,6 +82,14 @@ fn core_child_spec(scheduler: &Arc<Scheduler>) -> ChildSpec {
     }
 }
 
+fn once_per_period<P: Pass>(scheduler: &Scheduler, fleet_pass: FleetPass, pass: P) -> ChildSpec {
+    ChildSpec::pass(OncePerPeriodPass::new(
+        fleet_pass,
+        scheduler.db.clone(),
+        pass,
+    ))
+}
+
 fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
     let metrics = &scheduler.db.config.metrics_args;
     let mut children = vec![
@@ -88,9 +97,13 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
             "scheduler",
             vec![
                 core_child_spec(scheduler),
-                ChildSpec::pass(TriggerDispatch {
-                    db: scheduler.db.clone(),
-                }),
+                once_per_period(
+                    scheduler,
+                    FleetPass::TriggerDispatch,
+                    TriggerDispatch {
+                        db: scheduler.db.clone(),
+                    },
+                ),
                 ChildSpec::pass(EvalDispatch {
                     scheduler: Arc::clone(scheduler),
                 }),
@@ -98,12 +111,20 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
                     scheduler: Arc::clone(scheduler),
                 }),
                 build::child_spec(scheduler),
-                ChildSpec::pass(TransientRetryRequeue {
-                    graph: Arc::clone(&scheduler.graph),
-                }),
-                ChildSpec::pass(NeededOutputRequeue {
-                    graph: Arc::clone(&scheduler.graph),
-                }),
+                once_per_period(
+                    scheduler,
+                    FleetPass::TransientRetryRequeue,
+                    TransientRetryRequeue {
+                        graph: Arc::clone(&scheduler.graph),
+                    },
+                ),
+                once_per_period(
+                    scheduler,
+                    FleetPass::NeededOutputRequeue,
+                    NeededOutputRequeue {
+                        graph: Arc::clone(&scheduler.graph),
+                    },
+                ),
                 ChildSpec::pass(ClusterDispatch {
                     scheduler: Arc::clone(scheduler),
                 }),
@@ -126,18 +147,34 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         ChildSpec::pass(BuildHistoryRefit {
             scheduler: Arc::clone(scheduler),
         }),
-        ChildSpec::pass(EvalCompletionWatchdog {
-            scheduler: Arc::clone(scheduler),
-        }),
-        ChildSpec::pass(StrandedBuildSweep {
-            scheduler: Arc::clone(scheduler),
-        }),
-        ChildSpec::pass(DeadInstanceTermination {
-            scheduler: Arc::clone(scheduler),
-        }),
-        ChildSpec::pass(ClosedWorkerJobRequeuer {
-            scheduler: Arc::clone(scheduler),
-        }),
+        once_per_period(
+            scheduler,
+            FleetPass::EvalCompletionWatchdog,
+            EvalCompletionWatchdog {
+                scheduler: Arc::clone(scheduler),
+            },
+        ),
+        once_per_period(
+            scheduler,
+            FleetPass::StrandedBuildSweep,
+            StrandedBuildSweep {
+                scheduler: Arc::clone(scheduler),
+            },
+        ),
+        once_per_period(
+            scheduler,
+            FleetPass::DeadInstanceTermination,
+            DeadInstanceTermination {
+                scheduler: Arc::clone(scheduler),
+            },
+        ),
+        once_per_period(
+            scheduler,
+            FleetPass::ClosedWorkerJobRequeuer,
+            ClosedWorkerJobRequeuer {
+                scheduler: Arc::clone(scheduler),
+            },
+        ),
         ChildSpec::pass(UnreclaimedJobSweep {
             scheduler: Arc::clone(scheduler),
         }),
@@ -154,21 +191,33 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
     match metrics.graph_consistency_interval_secs {
         0 => {
             info!("graph consistency check disabled (graph_consistency_interval_secs = 0)");
-            children.push(ChildSpec::pass(MissingRuntimeDepsRecheckQueueDrainPass {
-                db: scheduler.db.worker_db.clone(),
-            }));
+            children.push(once_per_period(
+                scheduler,
+                FleetPass::MissingRuntimeDepsRecheckQueueDrain,
+                MissingRuntimeDepsRecheckQueueDrainPass {
+                    db: scheduler.db.worker_db.clone(),
+                },
+            ));
         }
         secs => {
             let period = Duration::from_secs(secs);
-            children.push(ChildSpec::pass(GraphConsistency {
-                graph: Arc::clone(&scheduler.graph),
-                period,
-            }));
-            children.push(ChildSpec::pass(GraphStuckReheal {
-                db: scheduler.db.worker_db.clone(),
-                graph: Arc::clone(&scheduler.graph),
-                period,
-            }));
+            children.push(once_per_period(
+                scheduler,
+                FleetPass::GraphConsistency,
+                GraphConsistency {
+                    graph: Arc::clone(&scheduler.graph),
+                    period,
+                },
+            ));
+            children.push(once_per_period(
+                scheduler,
+                FleetPass::GraphStuckReheal,
+                GraphStuckReheal {
+                    db: scheduler.db.worker_db.clone(),
+                    graph: Arc::clone(&scheduler.graph),
+                    period,
+                },
+            ));
         }
     }
 

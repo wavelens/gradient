@@ -13,6 +13,7 @@ use crate::units::Step;
 use crate::{blobs, deep_gc, evaluations, nar, storage_migrations};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
 use gradient_graph::Graph;
 use gradient_util::supervision::{ChildSpec, Pass, PassError};
 use std::fmt::Debug;
@@ -21,20 +22,32 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::error;
 
+fn once_per_period<P: Pass>(state: &ServerState, fleet_pass: FleetPass, pass: P) -> ChildSpec {
+    ChildSpec::pass(OncePerPeriodPass::new(fleet_pass, state.db(), pass))
+}
+
 pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
     let config = &state.config;
     let secs = |s: std::num::NonZeroU64| Duration::from_secs(s.get());
     vec![
-        ChildSpec::pass(CacheMaintenance {
-            db: state.db(),
-            graph: Arc::clone(&state.graph),
-            period: secs(config.gc.interval_secs),
-        }),
-        ChildSpec::pass(StorageMaintenance {
-            db: state.db(),
-            graph: Arc::clone(&state.graph),
-            period: Duration::from_millis(config.gc.deep_pace_ms.max(1)),
-        }),
+        once_per_period(
+            state,
+            FleetPass::CacheMaintenance,
+            CacheMaintenance {
+                db: state.db(),
+                graph: Arc::clone(&state.graph),
+                period: secs(config.gc.interval_secs),
+            },
+        ),
+        once_per_period(
+            state,
+            FleetPass::StorageMaintenance,
+            StorageMaintenance {
+                db: state.db(),
+                graph: Arc::clone(&state.graph),
+                period: Duration::from_millis(config.gc.deep_pace_ms.max(1)),
+            },
+        ),
         ChildSpec::pass(SignSweep {
             db: state.worker_db.clone(),
             graph: Arc::clone(&state.graph),
@@ -56,12 +69,16 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
                 SignSweepPublishAndSigningGapWithDelayedWake::new(state.shutdown.clone()),
             wake: Arc::clone(&state.wake.run_signature_sweep_now),
         }),
-        ChildSpec::pass(StartedSigningSubscriptionSignatureBackfillPass {
-            db: state.worker_db.clone(),
-            period: secs(config.cache.sign_sweep_interval_secs),
-            wake: Arc::clone(&state.wake.run_signature_backfill_now),
-            signature_sweep_publish_round_database_context: state.db(),
-        }),
+        once_per_period(
+            state,
+            FleetPass::SignatureBackfill,
+            StartedSigningSubscriptionSignatureBackfillPass {
+                db: state.worker_db.clone(),
+                period: secs(config.cache.sign_sweep_interval_secs),
+                wake: Arc::clone(&state.wake.run_signature_backfill_now),
+                signature_sweep_publish_round_database_context: state.db(),
+            },
+        ),
         ChildSpec::pass(PushedStorePathSignaturePlaceholderInsertPass {
             db: state.cache_db.clone(),
             queued: state
@@ -72,17 +89,25 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             period: secs(config.cache.sign_sweep_interval_secs),
             wake: Arc::clone(&state.wake.run_signature_placeholder_insert_now),
         }),
-        ChildSpec::pass(DebugIndex {
-            db: state.worker_db.clone(),
-            nar_storage: state.nar_storage.clone(),
-            period: secs(config.cache.debug_index_interval_secs),
-        }),
-        ChildSpec::pass(EvalCacheSweep {
-            db: state.worker_db.clone(),
-            config: Arc::clone(config),
-            nar_storage: state.nar_storage.clone(),
-            period: secs(config.eval.cache_sweep_interval_secs),
-        }),
+        once_per_period(
+            state,
+            FleetPass::DebugIndex,
+            DebugIndex {
+                db: state.worker_db.clone(),
+                nar_storage: state.nar_storage.clone(),
+                period: secs(config.cache.debug_index_interval_secs),
+            },
+        ),
+        once_per_period(
+            state,
+            FleetPass::EvalCacheSweep,
+            EvalCacheSweep {
+                db: state.worker_db.clone(),
+                config: Arc::clone(config),
+                nar_storage: state.nar_storage.clone(),
+                period: secs(config.eval.cache_sweep_interval_secs),
+            },
+        ),
     ]
 }
 

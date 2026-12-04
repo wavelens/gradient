@@ -271,6 +271,7 @@ pub struct DbMemory {
     pub startable_set: StartableSet,
     pub held_evaluations: HeldEvaluations,
     pub dependency_output_publish_requests: DependencyOutputPublishRequests,
+    pub session_lock_task: crate::fleet_pass::SessionLockTask,
     pub store_path_hashes_awaiting_unsigned_signature_placeholder:
         AlreadyStoredPushCacheQueryStorePathHashesByProject,
 }

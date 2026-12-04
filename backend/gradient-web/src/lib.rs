@@ -66,6 +66,7 @@ use authorization::{RateLimitBucketOwner, WebSocketCredentialRecheckDependencies
 use endpoints::caches::binary_cache_browser_redirect;
 use endpoints::{handle_404, metrics};
 use gradient_core::{InitError, ServerState};
+use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
 use gradient_db::server_instance::LockedServerInstance;
 use gradient_scheduler::Scheduler;
 use gradient_util::supervision::ChildSpec;
@@ -667,18 +668,28 @@ async fn start_background_services(
 ) -> std::io::Result<()> {
     scheduler.start();
     let mut services = vec![
-        ChildSpec::pass(gradient_db::maintenance::retention::Retention::new(
+        ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::Retention,
             state.db(),
+            gradient_db::maintenance::retention::Retention::new(state.db()),
         )),
-        ChildSpec::pass(gradient_db::metrics::rollup::Rollup::new(state.db())),
-        ChildSpec::pass(gradient_db::caches::usage::CacheUsageRecount::new(
+        ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::Rollup,
             state.db(),
+            gradient_db::metrics::rollup::Rollup::new(state.db()),
         )),
-        ChildSpec::pass(
+        ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::CacheUsageRecount,
+            state.db(),
+            gradient_db::caches::usage::CacheUsageRecount::new(state.db()),
+        )),
+        ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::YearlyInstanceRecapSnapshot,
+            state.db(),
             gradient_db::yearly_instance_summary::YearlyInstanceRecapSnapshotCreationJob::new(
                 state.db(),
             ),
-        ),
+        )),
         ChildSpec::pass(gradient_db::metrics::cache_traffic::CacheMetricFlush::new(
             state.db(),
             Arc::clone(&state.memory.cache_traffic),

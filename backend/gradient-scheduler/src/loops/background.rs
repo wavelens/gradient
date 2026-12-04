@@ -234,6 +234,9 @@ impl Pass for UnreclaimedJobSweep {
 
     async fn run(&self) -> Result<(), PassError> {
         self.scheduler.requeue_unreclaimed(Instant::now()).await;
+        self.scheduler
+            .reap_overdue_aborts(ABORT_CONFIRM_GRACE)
+            .await;
         Ok(())
     }
 }
@@ -361,6 +364,7 @@ pub(crate) struct DeadInstanceTermination {
 impl Pass for DeadInstanceTermination {
     const NAME: &'static str = "dead-instance-termination";
     const BUDGET: Duration = super::METRICS_BUDGET;
+    const RUN_AT_START: bool = true;
 
     fn period(&self) -> Duration {
         DEAD_INSTANCE_CHECK_INTERVAL
@@ -420,8 +424,6 @@ impl Pass for ClosedWorkerJobRequeuer {
 }
 
 pub(crate) async fn closed_worker_job_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
-    scheduler.reap_overdue_aborts(ABORT_CONFIRM_GRACE).await;
-
     let keys =
         gradient_db::scheduling::assignment_record::abandon_open_assignments_for_inactive_workers(
             &scheduler.db.worker_db,
