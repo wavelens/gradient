@@ -39,9 +39,10 @@ def write(path, text):
 def evaluations():
     rows = sql(
         "SELECT e.id || ' ' || e.status::text || ' ' || e.flake_generated::text || ' ' || (e.trigger IS NOT NULL)::text"
-        f" FROM evaluation e JOIN task t ON t.id = e.task WHERE t.name = '{TASK}' ORDER BY e.created_at"
+        " || ' ' || encode(c.hash, 'hex')"
+        f" FROM evaluation e JOIN task t ON t.id = e.task JOIN commit c ON c.id = e.commit WHERE t.name = '{TASK}' ORDER BY e.created_at"
     )
-    return [dict(zip(["id", "status", "flake_generated", "triggered"], r.split())) for r in rows.splitlines()]
+    return [dict(zip(["id", "status", "flake_generated", "triggered", "commit"], r.split())) for r in rows.splitlines()]
 
 
 def wait_for_completed_evaluation(count):
@@ -131,7 +132,10 @@ built = sql(f"SELECT count(*) FROM build_job WHERE evaluation = '{first['id']}'"
 assert built != "0", "the evaluation built nothing"
 
 banner("The channel advances to the evaluated commit")
-machine.succeed(f"printf 'machine gradient.local login admin password %s\\n' {token} > /root/netrc")
+view_only_api_key = api("POST", "user/keys", token=token, body={
+    "name": "api_key_name", "permissions": ["viewProject"], "project": PROJECT})
+assert view_only_api_key.startswith("GRAD"), view_only_api_key
+machine.succeed(f"printf 'machine gradient.local login gradient password %s\\n' {view_only_api_key} > /root/netrc")
 NETRC = "NIX_CONFIG='netrc-file = /root/netrc'"
 assert machine.succeed(f"curl -s -o /dev/null -w '%{{http_code}}' {CHANNEL}/nixexprs.tar.xz") == "401"
 with machine.nested("waiting for the channel to advance"):
@@ -144,7 +148,7 @@ redirect = machine.succeed(f"curl -sS --netrc-file /root/netrc -o /dev/null -D -
 assert "302" in redirect.splitlines()[0] and 'rel="immutable"' in redirect, redirect
 
 banner("nix-channel reads the published channel")
-machine.succeed("rm -rf /nix/var/nix/profiles/per-user/root/channels* /root/.nix-channels")
+machine.succeed("HOME=/root nix-channel --remove nixos")
 machine.succeed(f"HOME=/root {NETRC} nix-channel --add {CHANNEL} published_channel_name")
 machine.succeed(f"HOME=/root {NETRC} nix-channel --update published_channel_name")
 content = json.loads(machine.succeed(
@@ -174,6 +178,7 @@ with machine.nested("waiting for the trigger to record the first tarball"):
 machine.succeed("echo 2 > /var/lib/upstream-channel/current")
 second = wait_for_completed_evaluation(2)
 assert second["triggered"] == "true", second
+assert second["commit"] == first["commit"] == commit, (first, second)
 pinned = pins(second["id"]).lower()
 assert pinned.endswith("/nixpkgs-2.tar.xz"), pinned
 

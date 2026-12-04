@@ -67,7 +67,7 @@ Tarball inputs lock to the immutable URL of the current update. Use `nix flake u
 
 ## 4. Private Projects
 
-Public projects don't need a login. Private projects need authentication with HTTP Basic. Any text works for the username. Set the password to an API key with access to the project. Nix can read credentials from a netrc file.
+Public projects don't need a login. Private projects need authentication with HTTP Basic. Any text works for the username. Set the password to an API key with access to the project. Login tokens (JWT) work as password too. Nix tools read credentials from a netrc file.
 
 ```
 # /etc/nix/netrc
@@ -76,11 +76,11 @@ machine gradient.example.com login gradient password <api key>
 
 ## Channel Updates
 
-A channel can move to an evaluation when all these conditions are true.
+Channels advance to the evaluation if all of these conditions are true.
 
 - The evaluation ran on the channel branch, for the task's repository, outside a pull request.
 - The evaluation evaluated the task's own wildcard. A manual run of one attribute does not count.
-- Every build succeeded and the evaluation completed.
+- Every build succeeded and the evaluation completed. Tasks with **Only Evaluate** have no builds and advance on a completed evaluation.
 - The commit is the head of the newest evaluation of the branch and the channel is not on it yet.
 
 A retry of the head evaluation can advance the channel. A retry or manual run with an explicit older commit cannot advance the channel. Channels never move backwards.
@@ -93,16 +93,16 @@ A retry of the head evaluation can advance the channel. A retry or manual run wi
 | `/channel/<project>/<task>/updates/<update>/nixexprs.tar.xz` | Tarball of one update. `410` once retention removed it |
 
 - Tarballs contain one directory `<task>-<short commit>` with the whole repository tree. Generated `flake.nix` and `flake.lock` don't appear in a tarball.
-- A task can store tarballs for the latest 20 updates. Older updates remain in history without a tarball.
+- Tasks keep tarballs for the latest 20 updates. Older updates remain in history without a tarball.
 - A tarball without `default.nix` at the root can work only as a flake input. Task pages show a note for that case.
 
 ## Binaries
 
-The **Binaries** row of the task page can show the substituters and public keys of the project cache. Hosts with these lines in `nix.conf` get prebuilt packages. They don't build them.
+Task pages list the substituters and public keys of the project cache in the **Binaries** row. Hosts with these lines in `nix.conf` get prebuilt packages. They don't build them.
 
 ## Verify Deployment
 
-The channel panel on the task page can show the channel URL. The same panel can show the time since the current update and the latest evaluation of the channel branch. Failed builds leave the channel at the current commit. The panel can also show the number of failed builds.
+Entries in the channel panel include the channel URL, the time since the current update and the latest evaluation of the channel branch. Failed builds leave the channel at the current commit. Counts of failed builds also appear in the channel panel.
 
 ```sh
 gradient task select stable
