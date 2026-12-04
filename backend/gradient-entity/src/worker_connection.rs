@@ -49,6 +49,7 @@ pub struct Model {
     pub server_instance: Option<ServerInstanceId>,
     pub jobs_held_until: Option<NaiveDateTime>,
     pub recheck_access_at: Option<NaiveDateTime>,
+    pub live_state: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

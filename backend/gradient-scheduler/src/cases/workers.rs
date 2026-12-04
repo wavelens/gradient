@@ -2603,6 +2603,62 @@ async fn an_evaluation_abort_reaches_its_eval_job_on_a_worker_of_another_instanc
 }
 
 #[tokio::test]
+async fn fleet_views_count_the_workers_and_running_jobs_of_both_instances() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+    second
+        .request_job(W2, JobKind::Build)
+        .await
+        .expect("W2 gets build:A");
+    case.connect(W1, w_all()).await;
+
+    let fleet_ids = |workers: Vec<gradient_pool::WorkerInfo>| {
+        let mut ids: Vec<String> = workers.into_iter().map(|w| w.id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        fleet_ids(case.scheduler.all_connected_workers().await.expect("fleet")),
+        vec![W1.to_owned()],
+        "the second instance has not written its worker state yet"
+    );
+
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+    assert_eq!(
+        fleet_ids(case.scheduler.all_connected_workers().await.expect("fleet")),
+        vec![W1.to_owned(), W2.to_owned()]
+    );
+    assert_eq!(
+        fleet_ids(
+            second
+                .scheduler
+                .all_connected_workers()
+                .await
+                .expect("fleet")
+        ),
+        vec![W2.to_owned()],
+        "the first instance has not written its worker state yet"
+    );
+    let jobs = case.scheduler.active_jobs_all_instances().await;
+    assert!(
+        matches!(jobs.as_slice(), [job] if job.worker_id == W2),
+        "{jobs:?}"
+    );
+    let (workers, _, active) = case.scheduler.metrics_snapshot().await.expect("metrics");
+    assert_eq!((workers, active), (2, 1));
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_stop_request_reaches_a_job_on_a_worker_of_another_instance() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let second = case.second_instance().await;

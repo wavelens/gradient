@@ -1,0 +1,124 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+//! Other server instances read this state for their fleet views. It can lag behind by up to one write period.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gradient_db::worker_connection::{
+    load_other_instance_connection_states, write_live_state_to_worker_row,
+};
+use gradient_pool::WorkerInfo;
+use gradient_util::supervision::{Pass, PassError};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::Scheduler;
+use crate::jobs::BoardActiveJob;
+
+const WRITE_PERIOD: Duration = Duration::from_secs(5);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WorkerLoadAndJobs {
+    worker: WorkerInfo,
+    active_jobs: Vec<BoardActiveJob>,
+}
+
+pub(crate) struct WorkerConnectionStateWrite {
+    pub(crate) scheduler: Arc<Scheduler>,
+}
+
+impl Pass for WorkerConnectionStateWrite {
+    const NAME: &'static str = "worker-connection-state-write";
+    const BUDGET: Duration = WRITE_PERIOD;
+    const RUN_AT_START: bool = true;
+
+    fn period(&self) -> Duration {
+        WRITE_PERIOD
+    }
+
+    async fn run(&self) -> Result<(), PassError> {
+        self.scheduler
+            .publish_changed_worker_states()
+            .await
+            .map_err(Into::into)
+    }
+}
+
+impl Scheduler {
+    pub async fn publish_changed_worker_states(&self) -> anyhow::Result<()> {
+        let workers = self.board_workers().await?;
+        let mut jobs_by_worker: HashMap<String, Vec<BoardActiveJob>> = HashMap::new();
+        for job in self.board_active_jobs().await {
+            jobs_by_worker
+                .entry(job.worker_id.clone())
+                .or_default()
+                .push(job);
+        }
+        for worker in workers {
+            let worker_id = worker.id.clone();
+            let state = WorkerLoadAndJobs {
+                active_jobs: jobs_by_worker.remove(&worker_id).unwrap_or_default(),
+                worker,
+            };
+            write_live_state_to_worker_row(
+                &self.db.worker_db,
+                &worker_id,
+                self.db.server_instance_id,
+                serde_json::to_value(&state)?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn other_instance_worker_states(&self, local: &[WorkerInfo]) -> Vec<WorkerLoadAndJobs> {
+        let local: HashSet<&str> = local.iter().map(|w| w.id.as_str()).collect();
+        match load_other_instance_connection_states(&self.db.worker_db, self.db.server_instance_id)
+            .await
+        {
+            Ok(states) => states
+                .into_iter()
+                .filter_map(|state| serde_json::from_value::<WorkerLoadAndJobs>(state).ok())
+                .filter(|state| !local.contains(state.worker.id.as_str()))
+                .collect(),
+            Err(e) => {
+                warn!(error = %e, "Failed to load the workers of the other server instances. The fleet views show only the workers of this instance.");
+                Vec::new()
+            }
+        }
+    }
+
+    pub async fn all_connected_workers(&self) -> anyhow::Result<Vec<WorkerInfo>> {
+        let mut workers = self.board_workers().await?;
+        let others = self.other_instance_worker_states(&workers).await;
+        workers.extend(others.into_iter().map(|state| state.worker));
+        Ok(workers)
+    }
+
+    pub async fn active_jobs_all_instances(&self) -> Vec<BoardActiveJob> {
+        let local = self.board_workers().await.unwrap_or_default();
+        let mut jobs = self.board_active_jobs().await;
+        for state in self.other_instance_worker_states(&local).await {
+            jobs.extend(state.active_jobs);
+        }
+        jobs
+    }
+
+    pub async fn metrics_snapshot(&self) -> anyhow::Result<(usize, usize, usize)> {
+        let counts = self.counts().await?;
+        let local = self.board_workers().await?;
+        let others = self.other_instance_worker_states(&local).await;
+        let other_active: usize = others.iter().map(|state| state.active_jobs.len()).sum();
+        Ok((
+            counts.workers + others.len(),
+            counts.pending,
+            counts.active + other_active,
+        ))
+    }
+}

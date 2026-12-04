@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use gradient_types::ids::ProjectId;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The worker serves no project if the `OnlyListedProjects` set is empty. Production code can never
 /// construct `AllProjects`. Scheduler tests use this case.
@@ -43,6 +43,13 @@ impl Serialize for ProjectAccess {
             Self::AllProjects => serializer.serialize_none(),
             Self::OnlyListedProjects(projects) => serializer.serialize_some(projects),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectAccess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Option::<HashSet<ProjectId>>::deserialize(deserializer)?
+            .map_or(Self::AllProjects, Self::OnlyListedProjects))
     }
 }
 
@@ -90,5 +97,20 @@ mod tests {
                 .unwrap(),
             serde_json::json!([listed])
         );
+    }
+
+    #[test]
+    fn project_access_reads_back_what_it_wrote() {
+        for access in [
+            ProjectAccess::AllProjects,
+            ProjectAccess::no_project_access(),
+            ProjectAccess::OnlyListedProjects(HashSet::from([ProjectId::now_v7()])),
+        ] {
+            let json = serde_json::to_value(&access).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ProjectAccess>(json).unwrap(),
+                access
+            );
+        }
     }
 }

@@ -10,7 +10,6 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
 use gradient_entity::store_path_mapping::StorePathMapper;
-use gradient_pool::WorkerInfo;
 use gradient_types::ids::ProjectId;
 use gradient_wire::types::GradientCapabilities;
 use tracing::warn;
@@ -130,9 +129,5 @@ impl Scheduler {
         self.call(|reply| SchedulerMsg::HasIdleEvalOnlyWorker { reply })
             .await
             .unwrap_or(false)
-    }
-
-    pub async fn workers_info(&self) -> Vec<WorkerInfo> {
-        self.board_workers().await.unwrap_or_default()
     }
 }

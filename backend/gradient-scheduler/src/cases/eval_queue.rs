@@ -360,6 +360,31 @@ async fn q08_a_fetch_step_needs_network_and_an_evaluation_step_needs_eval() {
 }
 
 #[tokio::test]
+async fn a_waiting_evaluation_is_queued_again_when_an_eval_worker_connects_to_another_instance() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    case.connect(W1, w_build()).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(waiting_state(&case, e1).await.0, EvaluationStatus::Waiting);
+
+    let second = case.second_instance().await;
+    second.connect(W2, w_all()).await;
+    second
+        .scheduler
+        .publish_changed_worker_states()
+        .await
+        .expect("the second instance writes its worker state");
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::Queued, None)
+    );
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q09_a_queued_evaluation_without_an_eval_worker_waits_until_one_connects() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;

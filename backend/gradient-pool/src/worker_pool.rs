@@ -609,7 +609,7 @@ impl WorkerPool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkerInfo {
     pub id: String,
     pub capabilities: GradientCapabilities,

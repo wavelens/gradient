@@ -17,6 +17,7 @@ pub mod eval;
 pub mod eval_split;
 pub mod exec_job;
 pub mod exec_secrets;
+pub mod fleet_state;
 pub mod import_waits;
 pub mod input_waits;
 pub mod instance;
@@ -284,11 +285,6 @@ impl Scheduler {
 
     pub async fn counts(&self) -> anyhow::Result<Counts> {
         self.call(|reply| SchedulerMsg::Counts { reply }).await
-    }
-
-    pub async fn metrics_snapshot(&self) -> anyhow::Result<(usize, usize, usize)> {
-        let c = self.counts().await?;
-        Ok((c.workers, c.pending, c.active))
     }
 
     pub async fn pending_jobs_snapshot(&self) -> Vec<jobs::PendingJobInfo> {

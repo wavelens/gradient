@@ -765,7 +765,7 @@ pub struct PendingJobInfo {
     pub pname: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BoardActiveJob {
     pub worker_id: String,
     pub project: ProjectId,

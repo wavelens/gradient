@@ -1038,7 +1038,7 @@ pub async fn get_board_workers(
 ) -> WebResult<Json<BaseResponse<Vec<BoardWorker>>>> {
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
     let workers: Vec<_> = scheduler
-        .board_workers()
+        .all_connected_workers()
         .await
         .unwrap_or_default()
         .into_iter()
@@ -1221,8 +1221,8 @@ pub async fn get_board_worker_load(
     Extension(scheduler): Extension<Arc<Scheduler>>,
 ) -> WebResult<Json<BaseResponse<WorkerLoad>>> {
     let scope = MetricsScope::resolve(&state.web_db, &maybe_user).await?;
-    let workers = scheduler.board_workers().await.unwrap_or_default();
-    let jobs = scheduler.board_active_jobs().await;
+    let workers = scheduler.all_connected_workers().await.unwrap_or_default();
+    let jobs = scheduler.active_jobs_all_instances().await;
 
     let visible_workers: Vec<&gradient_pool::WorkerInfo> = workers
         .iter()

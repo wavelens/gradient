@@ -133,8 +133,9 @@ async fn load_full_admin_worker_list(
         .collect();
     let projects = board_projects(db, &project_ids).await?;
     let live = scheduler
-        .workers_info()
+        .all_connected_workers()
         .await
+        .unwrap_or_default()
         .into_iter()
         .map(|worker| (worker.id.clone(), worker))
         .collect();
