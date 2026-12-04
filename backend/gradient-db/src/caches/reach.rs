@@ -163,6 +163,7 @@ mod tests {
                     encrypted_credential: None,
                     credential_scheme: None,
                     http1_only: false,
+                    never_copy_to_cache: false,
                     active: true,
                 },
                 MCacheUpstream {
@@ -178,6 +179,7 @@ mod tests {
                     encrypted_credential: None,
                     credential_scheme: None,
                     http1_only: false,
+                    never_copy_to_cache: false,
                     active: true,
                 },
             ];
@@ -225,6 +227,7 @@ mod tests {
                     encrypted_credential: None,
                     credential_scheme: None,
                     http1_only: false,
+                    never_copy_to_cache: false,
                     active: true,
                 },
                 MCacheUpstream {
@@ -240,6 +243,7 @@ mod tests {
                     encrypted_credential: None,
                     credential_scheme: None,
                     http1_only: false,
+                    never_copy_to_cache: false,
                     active: true,
                 },
             ];

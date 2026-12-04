@@ -49,6 +49,7 @@ pub struct Model {
     pub encrypted_credential: Option<String>,
     pub credential_scheme: Option<UpstreamCredentialScheme>,
     pub http1_only: bool,
+    pub never_copy_to_cache: bool,
     pub active: bool,
 }
 
@@ -67,6 +68,7 @@ impl Default for Model {
             encrypted_credential: None,
             credential_scheme: None,
             http1_only: false,
+            never_copy_to_cache: false,
             active: true,
         }
     }
@@ -153,6 +155,7 @@ mod tests {
             encrypted_credential: None,
             credential_scheme: None,
             http1_only: false,
+            never_copy_to_cache: false,
             active: true,
         }
     }

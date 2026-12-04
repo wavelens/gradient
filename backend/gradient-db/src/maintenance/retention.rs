@@ -17,6 +17,7 @@ use sea_orm::{ConnectionTrait, DbErr};
 use tracing::{debug, warn};
 
 use crate::DbContext;
+use crate::caches::upstream_narinfo::NARINFO_CACHE_LIFETIME;
 use crate::cli_device_authorizations::{
     CLEAR_EXPIRED_CLI_DEVICE_AUTHORIZATION_TOKENS, clear_expired_cli_device_authorization_tokens,
 };
@@ -104,6 +105,12 @@ crate::sql! {
 
     PRUNE_DERIVATION_METRIC = "DELETE FROM derivation_metric WHERE id IN \
         (SELECT id FROM derivation_metric WHERE created_at < $1 LIMIT $2)",
+        params = [Now, Int(PRUNE_BATCH)],
+        tier = Sweep;
+
+    PRUNE_STALE_UPSTREAM_NARINFO_ANSWERS_SQL = "DELETE FROM upstream_narinfo \
+        WHERE (upstream, store_hash) IN \
+        (SELECT upstream, store_hash FROM upstream_narinfo WHERE checked_at < $1 LIMIT $2)",
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
 }
@@ -212,7 +219,20 @@ async fn run_retention(ctx: &DbContext, now: NaiveDateTime) {
         }
     }
 
+    let answer_cutoff = now - chrono::Duration::seconds(NARINFO_CACHE_LIFETIME.as_secs() as i64);
+    if let Err(e) = prune_stale_upstream_narinfo_answers(&ctx.worker_db, answer_cutoff).await {
+        let query = PRUNE_STALE_UPSTREAM_NARINFO_ANSWERS_SQL.name;
+        warn!(error = %e, query, "retention failed");
+    }
+
     debug!("retention pass complete");
+}
+
+pub async fn prune_stale_upstream_narinfo_answers<C: ConnectionTrait>(
+    db: &C,
+    cutoff: NaiveDateTime,
+) -> Result<u64, DbErr> {
+    prune_in_batches(db, &PRUNE_STALE_UPSTREAM_NARINFO_ANSWERS_SQL, cutoff).await
 }
 
 async fn prune_all<C: ConnectionTrait>(db: &C, prunes: &[&Query], cutoff: NaiveDateTime) {
@@ -270,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn each_history_is_pruned_past_its_own_setting() {
         let db = mock_db()
-            .append_exec_results(affected(&[0; 17]))
+            .append_exec_results(affected(&[0; 18]))
             .into_connection();
         let (ctx, pool) = crate::test_ctx::ctx(db).await;
         let now = gradient_types::now();
@@ -307,6 +327,11 @@ mod tests {
             let stmt = deleting(&log, table).unwrap_or_else(|| panic!("{table}: {log:?}"));
             assert_eq!(cutoff(stmt), raw, "{table}");
         }
+        let answers = deleting(&log, "upstream_narinfo").unwrap_or_else(|| panic!("{log:?}"));
+        assert_eq!(
+            cutoff(answers),
+            Value::from(now - chrono::Duration::seconds(NARINFO_CACHE_LIFETIME.as_secs() as i64))
+        );
         let token_sweep = log
             .iter()
             .find(|s| {

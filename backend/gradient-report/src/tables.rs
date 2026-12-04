@@ -723,8 +723,8 @@ pub fn instance_tables() -> &'static [TableSpec] {
         ),
         spec!(
             "cache_upstream",
-            "CREATE TABLE cache_upstream (id TEXT, cache TEXT, display_name TEXT, mode INTEGER, upstream_cache TEXT, url TEXT, public_key TEXT, kind INTEGER, remote_cache_name TEXT, active INTEGER)",
-            "SELECT u.id::text, u.cache::text, u.display_name::text, u.mode::text, u.upstream_cache::text, u.url::text, u.public_key::text, u.kind::text, u.remote_cache_name::text, u.active::int::text FROM cache_upstream u WHERE u.cache IN (SELECT cache FROM project_cache WHERE project = $1)",
+            "CREATE TABLE cache_upstream (id TEXT, cache TEXT, display_name TEXT, mode INTEGER, upstream_cache TEXT, url TEXT, public_key TEXT, kind INTEGER, remote_cache_name TEXT, active INTEGER, never_copy_to_cache INTEGER)",
+            "SELECT u.id::text, u.cache::text, u.display_name::text, u.mode::text, u.upstream_cache::text, u.url::text, u.public_key::text, u.kind::text, u.remote_cache_name::text, u.active::int::text, u.never_copy_to_cache::int::text FROM cache_upstream u WHERE u.cache IN (SELECT cache FROM project_cache WHERE project = $1)",
             "the caches this project subscribes to",
             [
                 "id",
@@ -736,8 +736,16 @@ pub fn instance_tables() -> &'static [TableSpec] {
                 "public_key",
                 "kind",
                 "remote_cache_name",
-                "active"
+                "active",
+                "never_copy_to_cache"
             ]
+        ),
+        spec!(
+            "upstream_narinfo",
+            "CREATE TABLE upstream_narinfo (upstream TEXT, store_hash TEXT, hit INTEGER, checked_at TEXT)",
+            "SELECT n.upstream::text, n.store_hash::text, (n.narinfo IS NOT NULL)::int::text, n.checked_at::text FROM upstream_narinfo n WHERE n.upstream IN (SELECT u.id FROM cache_upstream u WHERE u.cache IN (SELECT cache FROM project_cache WHERE project = $1))",
+            "the stored answers of the upstreams this project's caches use",
+            ["upstream", "store_hash", "hit", "checked_at"]
         ),
         spec!(
             "upstream_metric",
