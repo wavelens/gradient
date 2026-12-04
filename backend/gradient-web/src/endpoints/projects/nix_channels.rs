@@ -83,7 +83,7 @@ fn refuse_managed(channel: &MProjectNixChannel) -> WebResult<()> {
 
 fn validate_channel_url(url: &str, allowlist: &UserUrlDestinationAllowlist) -> WebResult<String> {
     validate_nix_channel_url(url, allowlist)
-        .map(|parsed| parsed.to_string())
+        .map(str::to_owned)
         .map_err(|e| {
             ProjectRefusal::InvalidChannelUrl {
                 reason: e.to_string(),
@@ -162,7 +162,7 @@ pub async fn add_project_channel(
 
     audit
         .write(
-            Action::ChannelAdded,
+            Action::ProjectNixChannelCreated,
             EventOwner::project(project.id),
             serde_json::json!({ "name": channel.name, "url": channel.url }),
         )
@@ -206,7 +206,7 @@ pub async fn update_project_nix_channel_url(
 
     audit
         .write(
-            Action::ChannelUrlChanged,
+            Action::ProjectNixChannelUpdate,
             EventOwner::project(project.id),
             serde_json::json!({ "name": channel.name, "from": previous_url, "to": channel.url }),
         )
@@ -241,7 +241,7 @@ pub async fn delete_project_nix_channel(
 
     audit
         .write(
-            Action::ChannelDeleted,
+            Action::ProjectNixChannelDelete,
             EventOwner::project(project.id),
             serde_json::json!({ "name": channel.name, "url": channel.url }),
         )

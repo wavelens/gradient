@@ -111,6 +111,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
         .all(db)
         .await?;
     let nix_channels = gradient_entity::project_nix_channel::Entity::find()
+        .filter(gradient_entity::project_nix_channel::Column::Managed.eq(true))
         .all(db)
         .await?;
 

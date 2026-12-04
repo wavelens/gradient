@@ -104,14 +104,13 @@ pub async fn delete<C: ConnectionTrait>(
     Ok(result.rows_affected > 0)
 }
 
-pub async fn delete_managed_except<C: ConnectionTrait>(
+pub async fn delete_except_names<C: ConnectionTrait>(
     db: &C,
     project: ProjectId,
     keep: &[String],
 ) -> Result<u64, DbErr> {
     let result = EProjectNixChannel::delete_many()
         .filter(CProjectNixChannel::Project.eq(project))
-        .filter(CProjectNixChannel::Managed.eq(true))
         .filter(CProjectNixChannel::Name.is_not_in(keep.iter().cloned()))
         .exec(db)
         .await?;
@@ -125,8 +124,7 @@ mod tests {
     use gradient_fixtures::rows;
 
     #[tokio::test]
-    async fn upsert_marks_managed_and_delete_managed_except_keeps_declared_and_unmanaged_channels()
-    {
+    async fn upsert_marks_managed_and_delete_except_names_keeps_only_the_named_channels() {
         let db = TestDatabase::create().await;
         let conn = db.connection();
         crate::rows::insert::<EUser, _>(&conn, rows::user())
@@ -154,7 +152,7 @@ mod tests {
             .unwrap();
         let duplicate = insert(&conn, project, "mine", "https://c.example/c", None).await;
 
-        let removed = delete_managed_except(&conn, project, &["nixpkgs".to_owned()])
+        let removed = delete_except_names(&conn, project, &["nixpkgs".to_owned()])
             .await
             .unwrap();
         let names: Vec<String> = list(&conn, project)
@@ -170,10 +168,10 @@ mod tests {
             ("https://new.example/n", true)
         );
         assert!(duplicate.is_err());
-        assert_eq!(removed, 1);
-        assert_eq!(names, ["mine", "nixpkgs"]);
-        assert!(delete(&conn, project, "mine").await.unwrap());
-        assert!(one(&conn, project, "mine").await.unwrap().is_none());
+        assert_eq!(removed, 2);
+        assert_eq!(names, ["nixpkgs"]);
+        assert!(delete(&conn, project, "nixpkgs").await.unwrap());
+        assert!(one(&conn, project, "nixpkgs").await.unwrap().is_none());
         db.finish().await;
     }
 }

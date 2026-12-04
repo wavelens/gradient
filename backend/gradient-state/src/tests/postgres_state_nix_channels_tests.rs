@@ -81,6 +81,47 @@ async fn declared_nix_channels_are_stored_as_managed_and_exported_back() {
 }
 
 #[tokio::test]
+async fn api_created_channels_are_left_out_of_the_export_and_removed_by_the_next_apply() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    rows::admin_role()
+        .into_active_model()
+        .insert(&db)
+        .await
+        .unwrap();
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+    let declared = state_with_channels(json!({ "nixpkgs": " https://example.com " }));
+
+    state.apply(&db, &declared, true).await.unwrap();
+    let project = test_db.rows::<EProject>().await.remove(0);
+    gradient_db::project_nix_channels::insert(
+        &db,
+        project.id,
+        "mine",
+        "https://example.com/mine",
+        None,
+    )
+    .await
+    .unwrap();
+    let exported = crate::export::export_state(&db).await.unwrap();
+    state.apply(&db, &declared, true).await.unwrap();
+    let names: Vec<String> = test_db
+        .rows::<EProjectNixChannel>()
+        .await
+        .into_iter()
+        .map(|channel| channel.name)
+        .collect();
+
+    assert_eq!(
+        exported.projects["acme"].nix_channels,
+        BTreeMap::from([("nixpkgs".to_owned(), "https://example.com".to_owned())])
+    );
+    assert_eq!(names, ["nixpkgs"]);
+    test_db.finish().await;
+}
+
+#[tokio::test]
 async fn a_declared_channel_on_a_private_address_fails_the_apply() {
     let test_db = TestDatabase::create().await;
     let db = test_db.connection();

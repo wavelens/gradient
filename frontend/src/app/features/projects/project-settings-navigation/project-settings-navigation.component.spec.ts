@@ -77,12 +77,22 @@ describe('ProjectSettingsNavigationComponent', () => {
     expect(labels).not.toContain('Secrets');
   });
 
-  it('links Nix channels to a member only while the project has them turned on', async () => {
-    const labels = async (enableNixChannels: boolean) =>
-      (await linkLabels({ permissions: ['viewProject'], role: 'View', enableNixChannels })).map(([label]) => label);
-    expect(await labels(true)).toContain('Nix channels');
-    TestBed.resetTestingModule();
-    expect(await labels(false)).not.toContain('Nix channels');
+  it('links Nix channels after Secrets while the project has them turned on', async () => {
+    expect(await linkLabels({ permissions: ['viewProject', 'manageProjectSettings', 'manageWebhooks'], role: 'Admin', enableNixChannels: true })).toEqual([
+      ['General', '/project/acme/settings'],
+      ['Members', '/project/acme/members'],
+      ['Workers', '/project/acme/workers'],
+      ['Cache subscriptions', '/project/acme/caches'],
+      ['Git host connections', '/project/acme/git-host-connections'],
+      ['Secrets', '/project/acme/secrets'],
+      ['Nix channels', '/project/acme/nix-channels'],
+      ['Event notifications', '/project/acme/webhooks'],
+    ]);
+  });
+
+  it('links Nix channels to a member who can only view while the project has them turned on', async () => {
+    expect((await linkLabels({ permissions: ['viewProject'], role: 'View', enableNixChannels: true })).map(([label]) => label))
+      .toEqual(['General', 'Members', 'Workers', 'Cache subscriptions', 'Git host connections', 'Nix channels']);
   });
 
   it('follows the saved setting passed in by the General page over the resolved project', async () => {

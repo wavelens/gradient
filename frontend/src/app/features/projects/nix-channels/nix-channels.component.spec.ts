@@ -56,7 +56,7 @@ function setup(access: AccessState = admin, project: Partial<ProjectResponse> = 
     list: vi.fn(() => of<ProjectNixChannelSummary[]>(listed)),
     create: vi.fn(() => of(listed[0])),
     updateChannelUrlByName: vi.fn(() => of(listed[0])),
-    remove: vi.fn(() => of(undefined)),
+    remove: vi.fn(() => of(true)),
   };
   const confirm = vi.fn((request: ConfirmRequest): Observable<unknown> => request.action());
   TestBed.configureTestingModule({

@@ -77,7 +77,7 @@ pub fn project_channel_names(current: &OsStr) -> Vec<CompletionCandidate> {
         let Some(project) = selected_project() else {
             return Vec::new();
         };
-        match client.projects().list_nix_channels(&project).await {
+        match client.projects().list_project_nix_channels(&project).await {
             Ok(channels) => matching(channels.into_iter().map(|c| c.name), &prefix),
             Err(_) => Vec::new(),
         }

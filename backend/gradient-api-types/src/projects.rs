@@ -93,6 +93,8 @@ pub struct ProjectSummary {
     pub public: bool,
     pub hide_build_requests: bool,
     pub allow_exec_in_build_requests: bool,
+    #[serde(default)]
+    #[schema(required = true)]
     pub enable_nix_channels: bool,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
@@ -114,6 +116,8 @@ pub struct ProjectResponse {
     pub public: bool,
     pub hide_build_requests: bool,
     pub allow_exec_in_build_requests: bool,
+    #[serde(default)]
+    #[schema(required = true)]
     pub enable_nix_channels: bool,
     pub managed: bool,
     pub owner_team: Option<TeamNameAndDisplayName>,
