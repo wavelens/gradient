@@ -178,6 +178,10 @@ async fn anonymous_build_log_stream_returns_200_and_log_text_for_public_project_
                     derivation_build: shared_build_id(),
                     ..Default::default()
                 }]])
+                .append_query_results([
+                    Vec::<gradient_entity::build_log_chunk::Model>::new(),
+                    Vec::new(),
+                ])
                 .into_connection(),
         )
         .log_storage(Arc::new(logs))
