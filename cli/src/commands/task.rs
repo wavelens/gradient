@@ -21,8 +21,8 @@ use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCompleter;
 use connector::Client;
 use connector::api::{
-    ChangedFilePathFilter, DuplicateTaskRequest, EvaluationStatus, MakeTaskRequest,
-    PatchTaskRequest, TaskDisplayName, TaskName, TriggerConfig,
+    ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS, DuplicateTaskRequest,
+    EvaluationStatus, MakeTaskRequest, PatchTaskRequest, TaskDisplayName, TaskName, TriggerConfig,
 };
 
 #[derive(Subcommand, Debug)]
@@ -357,7 +357,7 @@ pub struct TaskCreateTriggerFlags {
     /// Branch that the triggers evaluate. Default: the default branch of the repository
     #[arg(short, long)]
     branch: Option<String>,
-    /// Triggers to add are `polling`, `cron=<expression>`, `push`, `pr`, or `post-request`. Repeat this flag for multiple triggers. Omit this flag to set one polling trigger on the task.
+    /// Triggers to add are `polling`, `cron=<expression>`, `push`, `pr`, `post-request`, or `nix-channel[=<seconds>]`. Repeat this flag for multiple triggers. Omit this flag to set one polling trigger on the task.
     #[arg(long = "trigger", value_parser = parse_trigger_value)]
     triggers: Vec<CommandLineTrigger>,
     /// Create a task without a default trigger for polling.
@@ -380,20 +380,32 @@ pub enum CommandLineTrigger {
     Push,
     PullRequest,
     PostRequest,
+    NixChannelPolling(u32),
 }
 
 fn parse_trigger_value(value: &str) -> Result<CommandLineTrigger, String> {
+    let unknown_trigger_error = || {
+        format!(
+            "Unknown trigger '{value}'. Accepted values are polling, cron=<expression>, push, pr, post-request, nix-channel[=<seconds>]."
+        )
+    };
     match value.split_once('=') {
         None if value == "polling" => Ok(CommandLineTrigger::Polling),
         None if value == "push" => Ok(CommandLineTrigger::Push),
         None if value == "pr" => Ok(CommandLineTrigger::PullRequest),
         None if value == "post-request" => Ok(CommandLineTrigger::PostRequest),
+        None if value == "nix-channel" => Ok(CommandLineTrigger::NixChannelPolling(
+            DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS,
+        )),
         Some(("cron", expression)) if !expression.trim().is_empty() => {
             Ok(CommandLineTrigger::Cron(expression.trim().to_owned()))
         }
-        _ => Err(format!(
-            "Unknown trigger '{value}'. Accepted values are polling, cron=<expression>, push, pr, post-request."
-        )),
+        Some(("nix-channel", seconds)) => seconds
+            .trim()
+            .parse()
+            .map(CommandLineTrigger::NixChannelPolling)
+            .map_err(|_| unknown_trigger_error()),
+        _ => Err(unknown_trigger_error()),
     }
 }
 
@@ -464,6 +476,12 @@ async fn build_optional_task_create_trigger_configs(
                 branch: branch.clone(),
                 path_filter: path_filter.clone(),
             },
+            CommandLineTrigger::NixChannelPolling(interval_secs) => {
+                TriggerConfig::NixChannelPolling {
+                    interval_secs,
+                    branch: branch.clone(),
+                }
+            }
             CommandLineTrigger::Push | CommandLineTrigger::PullRequest => {
                 if suggestions.is_none() {
                     suggestions = Some(
@@ -911,5 +929,20 @@ mod tests {
                 .unwrap_err()
                 .contains("post-request")
         );
+    }
+
+    #[test]
+    fn parses_nix_channel_trigger_with_and_without_interval() {
+        assert_eq!(
+            parse_trigger_value("nix-channel"),
+            Ok(CommandLineTrigger::NixChannelPolling(
+                DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS
+            ))
+        );
+        assert_eq!(
+            parse_trigger_value("nix-channel=600"),
+            Ok(CommandLineTrigger::NixChannelPolling(600))
+        );
+        assert!(parse_trigger_value("nix-channel=soon").is_err());
     }
 }

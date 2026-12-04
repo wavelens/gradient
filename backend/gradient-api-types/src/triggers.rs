@@ -50,7 +50,20 @@ pub enum TriggerType {
         sea_orm(num_value = 4)
     )]
     PostRequest = 4,
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 5)
+    )]
+    NixChannelPolling = 5,
 }
+
+impl TriggerType {
+    pub fn starts_evaluation_on_evaluated_head(self) -> bool {
+        matches!(self, Self::Time | Self::NixChannelPolling)
+    }
+}
+
+pub const DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS: u32 = 3600;
 
 pub const MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT: usize = 64;
 
@@ -98,6 +111,11 @@ pub enum TriggerConfig {
         branch: Option<String>,
         #[serde(flatten)]
         path_filter: ChangedFilePathFilter,
+    },
+    NixChannelPolling {
+        interval_secs: u32,
+        #[serde(default)]
+        branch: Option<String>,
     },
 }
 
@@ -150,6 +168,7 @@ impl TriggerConfig {
             Self::ReporterPullRequest { .. } => TriggerType::ReporterPullRequest,
             Self::Time { .. } => TriggerType::Time,
             Self::PostRequest { .. } => TriggerType::PostRequest,
+            Self::NixChannelPolling { .. } => TriggerType::NixChannelPolling,
         }
     }
 
@@ -167,7 +186,9 @@ impl TriggerConfig {
 
     pub fn validate(&self) -> Result<(), TriggerConfigError> {
         match self {
-            Self::Polling { interval_secs, .. } if *interval_secs < 10 => {
+            Self::Polling { interval_secs, .. } | Self::NixChannelPolling { interval_secs, .. }
+                if *interval_secs < 10 =>
+            {
                 return Err(TriggerConfigError::PollingIntervalTooSmall);
             }
             Self::Time { cron, .. } => {
@@ -213,7 +234,7 @@ impl TriggerConfig {
             | Self::ReporterPush { path_filter, .. }
             | Self::ReporterPullRequest { path_filter, .. }
             | Self::PostRequest { path_filter, .. } => Some(path_filter),
-            Self::Time { .. } => None,
+            Self::Time { .. } | Self::NixChannelPolling { .. } => None,
         }
     }
 
@@ -233,7 +254,8 @@ impl TriggerConfig {
         match self {
             Self::Polling { branch, .. }
             | Self::Time { branch, .. }
-            | Self::PostRequest { branch, .. } => branch.as_deref(),
+            | Self::PostRequest { branch, .. }
+            | Self::NixChannelPolling { branch, .. } => branch.as_deref(),
             Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. } => {
                 branches
                     .iter()
@@ -261,6 +283,10 @@ impl TriggerConfig {
             Self::PostRequest { path_filter, .. } => Self::PostRequest {
                 branch: Some(branch),
                 path_filter,
+            },
+            Self::NixChannelPolling { interval_secs, .. } => Self::NixChannelPolling {
+                interval_secs,
+                branch: Some(branch),
             },
             Self::ReporterPush {
                 tags,
@@ -293,7 +319,8 @@ impl TriggerConfig {
         match self {
             Self::Polling { branch, .. }
             | Self::Time { branch, .. }
-            | Self::PostRequest { branch, .. } => vec![branch.clone()],
+            | Self::PostRequest { branch, .. }
+            | Self::NixChannelPolling { branch, .. } => vec![branch.clone()],
             Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. } => {
                 let included: Vec<_> = branches
                     .iter()

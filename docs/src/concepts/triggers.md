@@ -10,8 +10,8 @@ Triggers determine when to evaluate a task and which commit to use for that eval
 ```mermaid
 flowchart LR
     hook["Git host webhook"] --> push[Push] & pr[Pull Request]
-    clock["Server clock"] --> polling[Polling] & time["Time (cron)"]
-    push & pr & polling & time --> eval[Evaluation]
+    clock["Server clock"] --> polling[Polling] & time["Time (cron)"] & channel["Nix channel"]
+    push & pr & polling & time & channel --> eval[Evaluation]
 ```
 
 | `type` | UI label | Fires on | Commit already evaluated |
@@ -21,6 +21,7 @@ flowchart LR
 | `reporter_push` | Push (reporter) | A push, a release or a merge queue entry | Skipped |
 | `reporter_pull_request` | Pull Request (reporter) | A pull request event or a `/gradient run` comment | Skipped, except for `/gradient run` |
 | `post_request` | POST request | A POST request to the trigger URL with the trigger secret | Skipped |
+| `nix_channel_polling` | Nix channel | Newer tarballs land in a Nix channel of the project (with Nix channels enabled for the project). | Evaluated again |
 
 A task can have triggers in any combination. Use [declarative state reference](../reference/state.md#trigger-types) to list the options for each type. Use [concurrency table](projects-and-tasks.md#concurrency) to get the branch name of each evaluation.
 

@@ -44,6 +44,7 @@ import {
 } from '@core/models';
 import { CurrentTimeSignal, RelativeTimePipe } from '@shared/text';
 import { links } from '@shared/routing';
+import { injectProject } from '@core/resolvers/project-access.resolver';
 import { TasksService } from '@core/services/tasks.service';
 import { TaskRepositoryStatusCheckSummaryComponent } from '@shared/git-host-connections/task-repository-status-check-summary.component';
 import { dialogFormChangesSinceOpen, splitList } from '@shared/forms';
@@ -90,6 +91,8 @@ const DEFAULT_FORM: TriggerFormState = {
 };
 
 const secondsInOneHour = 3600;
+
+const ALL_TASK_TRIGGER_TYPES = ['polling', 'reporter_push', 'reporter_pull_request', 'time', 'post_request'] as const;
 
 function getPollingIntervalSecondsOrDefault(trigger: TriggerOut): number {
   return (trigger.config as { interval_secs?: number }).interval_secs ?? 300;
@@ -200,8 +203,18 @@ export class TaskTriggersComponent implements OnInit {
   readonly triggerFormChanges = dialogFormChangesSinceOpen(() => this.form);
 
   readonly typeLabel = getCiTriggerTypeLabel;
-  typeOptions: Option<TriggerType>[] = (['polling', 'reporter_push', 'reporter_pull_request', 'time', 'post_request'] as const)
+  private resolvedProject = injectProject();
+  nixChannelsEnabled = computed(() => this.resolvedProject()?.enable_nix_channels ?? false);
+  private readonly triggerTypeOptions: Option<TriggerType>[] = ALL_TASK_TRIGGER_TYPES
     .map((value) => ({ label: getCiTriggerTypeLabel(value), value }));
+  private readonly nixChannelTypeOptions: Option<TriggerType>[] = [
+    ...this.triggerTypeOptions,
+    { label: getCiTriggerTypeLabel('nix_channel_polling'), value: 'nix_channel_polling' },
+  ];
+
+  get typeOptions(): Option<TriggerType>[] {
+    return this.nixChannelsEnabled() || this.form.type === 'nix_channel_polling' ? this.nixChannelTypeOptions : this.triggerTypeOptions;
+  }
 
   ngOnInit(): void {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
@@ -274,6 +287,7 @@ export class TaskTriggersComponent implements OnInit {
   private get formError(): string | null {
     switch (this.form.type) {
       case 'polling':
+      case 'nix_channel_polling':
         return this.intervalError;
       case 'reporter_push':
       case 'reporter_pull_request':
@@ -290,12 +304,19 @@ export class TaskTriggersComponent implements OnInit {
   }
 
   startCreate(type: TriggerType = DEFAULT_FORM.type): void {
-    this.form = { ...DEFAULT_FORM, type };
+    this.form = { ...DEFAULT_FORM };
+    this.selectType(type);
     this.triggerFormChanges.mark();
     this.error.set(null);
     this.submitAttempted.set(false);
     this.editingTrigger.set(null);
     this.showCreateDialog.set(true);
+  }
+
+  selectType(type: TriggerType): void {
+    if (this.form.type === type) return;
+    this.form.type = type;
+    this.form.interval_secs = type === 'nix_channel_polling' ? secondsInOneHour : DEFAULT_FORM.interval_secs;
   }
 
   startEdit(trigger: TriggerOut): void {
@@ -366,6 +387,8 @@ export class TaskTriggersComponent implements OnInit {
         return { type: 'time', cron: this.form.cron.trim(), branch } as TriggerConfig;
       case 'post_request':
         return { type: 'post_request', branch, ...this.buildChangedFilePathFilter() } as TriggerConfig;
+      case 'nix_channel_polling':
+        return { type: 'nix_channel_polling', interval_secs: Number(this.form.interval_secs), branch } as TriggerConfig;
     }
   }
 
@@ -561,6 +584,10 @@ export class TaskTriggersComponent implements OnInit {
       }
       case 'post_request':
         return [...(cfg.branch ? [`branch ${cfg.branch}`] : []), ...getPathFilterSummaryParts(cfg)].join(', ');
+      case 'nix_channel_polling': {
+        const summary = `every ${this.formatSeconds(cfg.interval_secs ?? secondsInOneHour)}`;
+        return cfg.branch ? `${summary}, branch ${cfg.branch}` : summary;
+      }
     }
   }
 

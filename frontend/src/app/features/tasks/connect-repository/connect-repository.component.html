@@ -139,6 +139,11 @@
           <gr-form-field>
             <gr-checkbox inputId="connect-polling" [binary]="true" label="Check for new commits on branches every 5 minutes" [(ngModel)]="form.polling" />
           </gr-form-field>
+          @if (project()?.enable_nix_channels) {
+            <gr-form-field>
+              <gr-checkbox inputId="connect-nix-channel-polling" [binary]="true" label="Check all Nix channels of the project every hour and re-evaluate the branch on a newer tarball in any channel" [(ngModel)]="form.nix_channel_polling" />
+            </gr-form-field>
+          }
           @for (choice of suggestions(); track $index; let i = $index) {
             <gr-form-field>
               <gr-checkbox [inputId]="'connect-suggestion-' + i" [binary]="true" [label]="suggestionLabel(choice.config)"

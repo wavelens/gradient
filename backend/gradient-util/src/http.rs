@@ -327,6 +327,18 @@ impl HttpClientForUserSuppliedUrls {
         )
     }
 
+    pub fn head_request_builder_with_allowlisted_redirects(
+        &self,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, DestinationUrlRejectedError> {
+        self.check_url_against_allowlist_and_build_request_with_optional_credential(
+            &self.negotiated_download,
+            reqwest::Method::HEAD,
+            url,
+            None,
+        )
+    }
+
     pub fn build_allowed_git_server_request(
         &self,
         method: reqwest::Method,

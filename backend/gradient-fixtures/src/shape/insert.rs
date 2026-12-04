@@ -10,9 +10,9 @@ use gradient_entity::{
     derivation_dependency, derivation_feature, derivation_input_source, derivation_metric,
     derivation_output, dispatched_job, dispatched_job_phase, entry_point, eval_cache_store,
     eval_split, evaluation, evaluation_flake_input_override, evaluation_input_update,
-    evaluation_metric, feature, project, project_cache, store_path_content_producer, task,
-    task_action, task_flake_input_override, task_trigger, team, team_project, team_worker, user,
-    worker_registration,
+    evaluation_metric, feature, project, project_cache, project_nix_channel,
+    store_path_content_producer, task, task_action, task_flake_input_override, task_trigger, team,
+    team_project, team_worker, user, worker_registration,
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
@@ -42,6 +42,11 @@ pub(super) async fn all(shape: Shape, db: &DatabaseConnection) {
             .unwrap_or_else(|error| panic!("user::Entity: {error}"));
     }
     insert!(db, project::Entity, shape.projects);
+    insert!(
+        db,
+        project_nix_channel::Entity,
+        shape.project_nix_channel_rows
+    );
     insert!(db, worker_registration::Entity, shape.registrations);
     insert!(db, team::Entity, shape.team_rows);
     insert!(db, team_worker::Entity, shape.team_worker_rows);

@@ -3318,6 +3318,10 @@ export type TriggerConfig = ChangedFilePathFilter & {
   branch?: string | null;
 } & {
   type: "post_request";
+} | {
+  interval_secs: number;
+  branch?: string | null;
+  type: "nix_channel_polling";
 };
 
 export interface TriggerFiringQueuedResponse {
@@ -3339,7 +3343,7 @@ export interface TriggerOut {
   generated_secret?: string | null;
 }
 
-export type TriggerType = "polling" | "reporter_push" | "reporter_pull_request" | "time" | "post_request";
+export type TriggerType = "polling" | "reporter_push" | "reporter_pull_request" | "time" | "post_request" | "nix_channel_polling";
 
 export interface UnmetRequirement {
   architecture: string;

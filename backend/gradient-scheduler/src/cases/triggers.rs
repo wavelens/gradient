@@ -11,16 +11,19 @@ use gradient_db::deliveries::trigger_fire::{
 };
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{self, AbortReason, EvaluationKind, EvaluationStatus};
-use gradient_entity::ids::{CacheId, EvaluationId, TaskTriggerId};
+use gradient_entity::ids::{CacheId, EvaluationId, ProjectNixChannelId, TaskTriggerId};
 use gradient_entity::pending_delivery::{self, PendingDeliveryKind};
 use gradient_entity::task::ConcurrencyPolicy;
 use gradient_entity::task_trigger::TriggerType;
-use gradient_entity::{commit, task};
+use gradient_entity::{channel_trigger_version, commit, task};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::WaitingReason;
 use gradient_types::branch_key;
 use gradient_wire::types::{BuildFailureKind, JobKind};
+use sea_orm::{EntityTrait, IntoActiveModel};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, GitRepo, N, N_OUT, P, P_OUT, S, S_OUT,
@@ -1870,4 +1873,448 @@ async fn undelivered(case: &SchedulerCase) -> Vec<pending_delivery::Model> {
         .into_iter()
         .filter(|d| d.delivered_at.is_none())
         .collect()
+}
+
+#[tokio::test]
+async fn t32_the_first_look_at_a_nix_channel_stores_its_version_and_creates_no_evaluation() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    mock_head_with_etag(&server, "/unstable/nixexprs.tar.xz", "v1").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let case = SchedulerCase::start(polling_trigger_shape(
+        e0,
+        t1,
+        &repo,
+        &c1,
+        EvaluationStatus::Completed,
+        ConcurrencyPolicy::SoftAbort,
+        (ch, &format!("{}/unstable", server.uri())),
+    ))
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(
+        evaluations_besides(&case, &[e0]).await,
+        vec![],
+        "after 1: no new evaluation"
+    );
+    assert_eq!(
+        stored_channel_trigger_versions(&case).await,
+        vec![channel_trigger_version::Model {
+            trigger: t1,
+            channel: ch,
+            final_url: format!("{}/unstable/nixexprs.tar.xz", server.uri()),
+            tarball_etag: Some("v1".into()),
+            last_modified_header: None,
+        }],
+        "after 1: the observed version"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t33_a_newer_nix_channel_tarball_evaluates_the_unchanged_head_once() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    mock_head_with_etag(&server, "/unstable/nixexprs.tar.xz", "v2").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let tarball = format!("{}/unstable/nixexprs.tar.xz", server.uri());
+    let case = SchedulerCase::start_with_then(
+        polling_trigger_shape(
+            e0,
+            t1,
+            &repo,
+            &c1,
+            EvaluationStatus::Completed,
+            ConcurrencyPolicy::SoftAbort,
+            (ch, &format!("{}/unstable", server.uri())),
+        ),
+        |_| {},
+        async |case| insert_observed_channel_version(case, t1, ch, &tarball, "v1").await,
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    let fresh = evaluations_besides(&case, &[e0]).await;
+    let [e1] = fresh.as_slice() else {
+        panic!("after 1: a single new evaluation, got {fresh:?}");
+    };
+    assert_eq!(
+        (e1.trigger, e1.kind, e1.status),
+        (Some(t1), EvaluationKind::Normal, EvaluationStatus::Queued),
+        "after 1: E1"
+    );
+    assert_eq!(commit_of(&case, e1).await, c1, "after 1: E1.commit");
+    assert_eq!(
+        stored_channel_trigger_versions(&case)
+            .await
+            .iter()
+            .map(|v| v.tarball_etag.clone())
+            .collect::<Vec<_>>(),
+        vec![Some("v2".to_owned())],
+        "after 1: the stored version moves to v2"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t34_an_unchanged_nix_channel_creates_no_evaluation() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    mock_head_with_etag(&server, "/unstable/nixexprs.tar.xz", "v1").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let tarball = format!("{}/unstable/nixexprs.tar.xz", server.uri());
+    let case = SchedulerCase::start_with_then(
+        polling_trigger_shape(
+            e0,
+            t1,
+            &repo,
+            &c1,
+            EvaluationStatus::Completed,
+            ConcurrencyPolicy::SoftAbort,
+            (ch, &format!("{}/unstable", server.uri())),
+        ),
+        |_| {},
+        async |case| insert_observed_channel_version(case, t1, ch, &tarball, "v1").await,
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(
+        evaluations_besides(&case, &[e0]).await,
+        vec![],
+        "after 1: no new evaluation"
+    );
+    assert!(
+        case.trigger(t1).await.last_fired_at.is_some_and(is_recent),
+        "after 1: task_trigger(T1).last_fired_at ~now"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t35_a_skipped_nix_channel_evaluation_leaves_the_old_version_stored() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    mock_head_with_etag(&server, "/unstable/nixexprs.tar.xz", "v2").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let tarball = format!("{}/unstable/nixexprs.tar.xz", server.uri());
+    let case = SchedulerCase::start_with_then(
+        polling_trigger_shape(
+            e0,
+            t1,
+            &repo,
+            &c1,
+            EvaluationStatus::Building,
+            ConcurrencyPolicy::Skip,
+            (ch, &format!("{}/unstable", server.uri())),
+        )
+        .startable(A, A_OUT),
+        |_| {},
+        async |case| insert_observed_channel_version(case, t1, ch, &tarball, "v1").await,
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(
+        evaluations_besides(&case, &[e0]).await,
+        vec![],
+        "after 1: no new evaluation"
+    );
+    assert_eq!(
+        stored_channel_trigger_versions(&case)
+            .await
+            .iter()
+            .map(|v| v.tarball_etag.clone())
+            .collect::<Vec<_>>(),
+        vec![Some("v1".to_owned())],
+        "after 1: the stored version stays v1"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t36_a_redirected_nix_channel_stores_the_final_url() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    let release = format!("{}/releases/nixos-123/nixexprs.tar.xz", server.uri());
+    Mock::given(method("HEAD"))
+        .and(path("/unstable/nixexprs.tar.xz"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", release.as_str()))
+        .mount(&server)
+        .await;
+    mock_head_with_etag(&server, "/releases/nixos-123/nixexprs.tar.xz", "v1").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let case = SchedulerCase::start(polling_trigger_shape(
+        e0,
+        t1,
+        &repo,
+        &c1,
+        EvaluationStatus::Completed,
+        ConcurrencyPolicy::SoftAbort,
+        (ch, &format!("{}/unstable", server.uri())),
+    ))
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(
+        stored_channel_trigger_versions(&case)
+            .await
+            .iter()
+            .map(|v| v.final_url.clone())
+            .collect::<Vec<_>>(),
+        vec![release],
+        "after 1: the final URL after the redirect"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t37_a_failing_nix_channel_keeps_its_version_and_another_channel_still_fires() {
+    let (e0, t1, broken, advanced) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("HEAD"))
+        .and(path("/broken/nixexprs.tar.xz"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    mock_head_with_etag(&server, "/advanced/nixexprs.tar.xz", "v2").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let (broken_tarball, advanced_tarball) = (
+        format!("{}/broken/nixexprs.tar.xz", server.uri()),
+        format!("{}/advanced/nixexprs.tar.xz", server.uri()),
+    );
+    let case = SchedulerCase::start_with_then(
+        polling_trigger_shape(
+            e0,
+            t1,
+            &repo,
+            &c1,
+            EvaluationStatus::Completed,
+            ConcurrencyPolicy::SoftAbort,
+            (broken, &format!("{}/broken", server.uri())),
+        )
+        .nix_channel(advanced, "advanced", &format!("{}/advanced", server.uri())),
+        |_| {},
+        async |case| {
+            insert_observed_channel_version(case, t1, broken, &broken_tarball, "v1").await;
+            insert_observed_channel_version(case, t1, advanced, &advanced_tarball, "v1").await;
+        },
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    assert_eq!(
+        evaluations_besides(&case, &[e0]).await.len(),
+        1,
+        "after 1: a single new evaluation"
+    );
+    let mut versions = stored_channel_trigger_versions(&case)
+        .await
+        .into_iter()
+        .map(|v| (v.channel, v.tarball_etag))
+        .collect::<Vec<_>>();
+    versions.sort();
+    let mut expected = vec![
+        (broken, Some("v1".to_owned())),
+        (advanced, Some("v2".to_owned())),
+    ];
+    expected.sort();
+    assert_eq!(versions, expected, "after 1: stored versions");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t38_a_nix_channel_trigger_of_a_project_without_nix_channels_never_fires() {
+    let (e0, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e0)
+            .evaluation_status(EvaluationStatus::Completed)
+            .repository(&repo.url())
+            .commit_hash(&c1)
+            .trigger(
+                t1,
+                TriggerType::NixChannelPolling,
+                polling(60, Some("main")),
+                true,
+                None,
+            ),
+    )
+    .await;
+
+    case.fire_once().await;
+    assert_eq!(firings(&case).await, vec![], "after 1: no firing");
+    assert_eq!(
+        case.trigger(t1).await.last_fired_at,
+        None,
+        "after 1: task_trigger(T1).last_fired_at"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn t39_a_forced_evaluation_is_honored_by_a_nix_channel_trigger_with_unchanged_channels() {
+    let (e0, t1, ch) = (
+        EvaluationId::now_v7(),
+        TaskTriggerId::now_v7(),
+        ProjectNixChannelId::now_v7(),
+    );
+    let server = MockServer::start().await;
+    mock_head_with_etag(&server, "/unstable/nixexprs.tar.xz", "v1").await;
+    let repo = GitRepo::new();
+    let c1 = repo.commit("c1");
+    repo.push("main", &c1);
+    let tarball = format!("{}/unstable/nixexprs.tar.xz", server.uri());
+    let case = SchedulerCase::start_with_then(
+        polling_trigger_shape(
+            e0,
+            t1,
+            &repo,
+            &c1,
+            EvaluationStatus::Completed,
+            ConcurrencyPolicy::SoftAbort,
+            (ch, &format!("{}/unstable", server.uri())),
+        )
+        .task_option(|t| t.force_evaluation = true),
+        |_| {},
+        async |case| insert_observed_channel_version(case, t1, ch, &tarball, "v1").await,
+    )
+    .await;
+
+    case.fire_once().await;
+    case.deliver_trigger_fires().await;
+    let fresh = evaluations_besides(&case, &[e0]).await;
+    let [e1] = fresh.as_slice() else {
+        panic!("after 1: a single new evaluation, got {fresh:?}");
+    };
+    assert_eq!(commit_of(&case, e1).await, c1, "after 1: E1.commit");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+fn polling_trigger_shape(
+    e0: EvaluationId,
+    t1: TaskTriggerId,
+    repo: &GitRepo,
+    commit: &[u8],
+    status: EvaluationStatus,
+    policy: ConcurrencyPolicy,
+    (channel, channel_url): (ProjectNixChannelId, &str),
+) -> Shape {
+    shape()
+        .evaluation(e0)
+        .evaluation_status(status)
+        .repository(&repo.url())
+        .commit_hash(commit)
+        .branch(&branch_key::branch("main"))
+        .last_evaluation(e0)
+        .task_option(|t| t.concurrency = policy)
+        .trigger(
+            t1,
+            TriggerType::NixChannelPolling,
+            polling(60, Some("main")),
+            true,
+            None,
+        )
+        .nix_channel(channel, "unstable", channel_url)
+        .into_cache(CacheId::now_v7())
+        .worker_registration("w-reg")
+}
+
+async fn mock_head_with_etag(server: &MockServer, at: &str, etag: &str) {
+    Mock::given(method("HEAD"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).insert_header("ETag", etag))
+        .mount(server)
+        .await;
+}
+
+async fn stored_channel_trigger_versions(
+    case: &SchedulerCase,
+) -> Vec<channel_trigger_version::Model> {
+    case.db.rows::<channel_trigger_version::Entity>().await
+}
+
+async fn insert_observed_channel_version(
+    case: &SchedulerCase,
+    trigger: TaskTriggerId,
+    channel: ProjectNixChannelId,
+    final_url: &str,
+    etag: &str,
+) {
+    channel_trigger_version::Entity::insert(
+        channel_trigger_version::Model {
+            trigger,
+            channel,
+            final_url: final_url.into(),
+            tarball_etag: Some(etag.into()),
+            last_modified_header: None,
+        }
+        .into_active_model(),
+    )
+    .exec_without_returning(&case.db.connection())
+    .await
+    .expect("the observed channel version inserts");
 }

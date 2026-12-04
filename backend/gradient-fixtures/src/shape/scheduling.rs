@@ -15,8 +15,8 @@ use gradient_entity::ids::{
     BuildAttemptId, CacheUpstreamId, ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId,
     DerivationFeatureId, DerivationMetricId, DispatchedJobId, DispatchedJobPhaseId,
     EvalCacheStoreId, EvaluationFlakeInputOverrideId, EvaluationId, EvaluationInputUpdateId,
-    EvaluationMetricId, FeatureId, FlakeInputOverrideId, ProjectId, TaskActionId, TaskId,
-    TaskTriggerId, UserId,
+    EvaluationMetricId, FeatureId, FlakeInputOverrideId, ProjectId, ProjectNixChannelId,
+    TaskActionId, TaskId, TaskTriggerId, UserId,
 };
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::task_trigger::TriggerType;
@@ -25,7 +25,7 @@ use gradient_entity::{
     derivation, derivation_build, derivation_feature, derivation_metric, dispatched_job,
     dispatched_job_phase, eval_cache_store, eval_split, evaluation,
     evaluation_flake_input_override, evaluation_input_update, evaluation_metric, feature,
-    task_action, task_flake_input_override, task_trigger, worker_registration,
+    project_nix_channel, task_action, task_flake_input_override, task_trigger, worker_registration,
 };
 use gradient_types::{ActionConfig, ActionType, PatchGeneratorKind, PrGranularity, VerifyGate};
 
@@ -127,6 +127,23 @@ impl Shape {
             updated_at: test_date(),
             encrypted_secret: None,
         });
+        self
+    }
+
+    pub fn nix_channel(mut self, id: ProjectNixChannelId, name: &str, url: &str) -> Self {
+        let at = self.current_task();
+        self.projects[at].enable_nix_channels = true;
+        let project = self.projects[at].id;
+        self.project_nix_channel_rows
+            .push(project_nix_channel::Model {
+                id,
+                project,
+                name: name.into(),
+                url: url.into(),
+                managed: false,
+                created_by: None,
+                created_at: test_date(),
+            });
         self
     }
 

@@ -26267,6 +26267,23 @@ components:
               type: string
               enum:
               - post_request
+      - type: object
+        required:
+        - interval_secs
+        - type
+        properties:
+          interval_secs:
+            type: integer
+            format: int32
+            minimum: 0
+          branch:
+            type:
+            - string
+            - 'null'
+          type:
+            type: string
+            enum:
+            - nix_channel_polling
     TriggerFiringQueuedResponse:
       type: object
       required:
@@ -26327,6 +26344,7 @@ components:
       - reporter_pull_request
       - time
       - post_request
+      - nix_channel_polling
     UnmetRequirement:
       type: object
       required:
