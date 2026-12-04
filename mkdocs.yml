@@ -85,6 +85,7 @@ nav:
       - Connect an AI Assistant: guides/mcp.md
       - Monitor Gradient: guides/monitoring.md
       - Back Up and Restore: guides/back-up-and-restore.md
+      - Run Multiple Server Instances: guides/multiple-server-instances.md
       - Tune Evaluation Speed: guides/tune-evaluations.md
       - Set Up Clusters: guides/clusters.md
       - Run Multi-Node Evaluations: guides/multi-node-evaluations.md
