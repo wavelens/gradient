@@ -61,7 +61,13 @@ pub async fn check_evaluation_done(
         crate::exec_jobs::read_exec_jobs_failure_and_abort_flags(db, evaluation_id).await?
     };
 
-    if crate::evaluation_hold_queries::evaluation_hold_exists(db, evaluation_id).await? {
+    if crate::evaluation_hold_queries::other_instance_holds_evaluation(
+        db,
+        evaluation_id,
+        ctx.server_instance_id,
+    )
+    .await?
+    {
         return Ok(());
     }
 

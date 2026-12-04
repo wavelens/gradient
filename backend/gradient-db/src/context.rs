@@ -210,6 +210,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+const HOLD_ROW_DELETE_ATTEMPTS: u32 = 6;
+
 #[derive(Clone, Debug, Default)]
 pub struct HeldEvaluations {
     counts: Arc<Mutex<HashMap<EvaluationId, usize>>>,
@@ -240,19 +242,37 @@ impl Drop for Hold {
             self.db.clone(),
             self.server_instance,
         );
+        let shutdown = self.shutdown.clone();
         self.shutdown.spawn(async move {
-            let _write = held.write_lock.lock().await;
-            if held.is_held_in_memory(evaluation) {
-                return;
-            }
-            if let Err(e) = crate::evaluation_hold_queries::delete_evaluation_hold(
-                &db,
-                evaluation,
-                server_instance,
-            )
-            .await
-            {
-                tracing::warn!(error = %e, %evaluation, "Failed to delete the evaluation hold. No removal before shutdown of this server instance.");
+            let mut retry_delay = std::time::Duration::from_millis(500);
+            for attempt in 1..=HOLD_ROW_DELETE_ATTEMPTS {
+                {
+                    let _write = held.write_lock.lock().await;
+                    if held.is_held_in_memory(evaluation) {
+                        return;
+                    }
+                    match crate::evaluation_hold_queries::delete_evaluation_hold(
+                        &db,
+                        evaluation,
+                        server_instance,
+                    )
+                    .await
+                    {
+                        Ok(()) => return,
+                        Err(e) if attempt == HOLD_ROW_DELETE_ATTEMPTS => {
+                            tracing::warn!(error = %e, %evaluation, "All attempts to remove the evaluation hold failed. Other server instances leave the evaluation open until the shutdown of this instance.");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, %evaluation, attempt, "retrying the evaluation hold delete");
+                        }
+                    }
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(retry_delay) => {}
+                }
+                retry_delay *= 2;
             }
         });
     }
@@ -393,7 +413,12 @@ impl DbContext {
         if self.memory.held_evaluations.is_held_in_memory(evaluation) {
             return Ok(true);
         }
-        crate::evaluation_hold_queries::evaluation_hold_exists(&self.worker_db, evaluation).await
+        crate::evaluation_hold_queries::other_instance_holds_evaluation(
+            &self.worker_db,
+            evaluation,
+            self.server_instance_id,
+        )
+        .await
     }
 
     pub async fn record(&self, event: impl Into<gradient_types::Event>) {
@@ -492,6 +517,29 @@ mod tests {
 
         assert!(held_after_first_drop);
         assert!(!held_after_last_drop);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_hold_row_of_the_own_instance_holds_only_for_the_others() {
+        let db = gradient_fixtures::shape::shape().into_database().await;
+        let (holder, _) = crate::test_ctx::ctx(db.connection()).await;
+        let (other, _) = crate::test_ctx::ctx(db.connection()).await;
+        let evaluation = EvaluationId::now_v7();
+
+        crate::evaluation_hold_queries::insert_evaluation_hold_ignore_existing(
+            &holder.worker_db,
+            evaluation,
+            holder.server_instance_id,
+        )
+        .await
+        .expect("the hold is written");
+        let held_for_holder = holder.is_evaluation_held(evaluation).await.expect("read");
+        let held_for_other = other.is_evaluation_held(evaluation).await.expect("read");
+        drop((holder, other));
+        db.finish().await;
+
+        assert!(!held_for_holder);
+        assert!(held_for_other);
     }
 
     #[tokio::test]
