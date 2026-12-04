@@ -23,7 +23,7 @@ use crate::error_cause_chain_formatting::error_chain;
 
 pub type PassError = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub type PassFuture = Pin<Box<dyn Future<Output = Result<(), PassError>> + Send>>;
-pub type PassFn = Arc<dyn Fn() -> PassFuture + Send + Sync>;
+pub type PassFn = Arc<dyn Fn(PassRunReason) -> PassFuture + Send + Sync>;
 pub type SpawnFuture = Pin<Box<dyn Future<Output = Result<ActorCell, SpawnErr>> + Send>>;
 pub type SpawnFn = Arc<dyn Fn(ChildCtx) -> SpawnFuture + Send + Sync>;
 
@@ -62,6 +62,13 @@ pub struct PeriodicSpec {
     pub(crate) run_at_start: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassRunReason {
+    Start,
+    Timer,
+    Wake,
+}
+
 pub trait Pass: Send + Sync + 'static {
     const NAME: &'static str;
     const BUDGET: Duration;
@@ -74,6 +81,13 @@ pub trait Pass: Send + Sync + 'static {
     }
 
     fn run(&self) -> impl Future<Output = Result<(), PassError>> + Send;
+
+    fn run_with_reason(
+        &self,
+        _reason: PassRunReason,
+    ) -> impl Future<Output = Result<(), PassError>> + Send {
+        self.run()
+    }
 }
 
 #[derive(Clone)]
@@ -100,9 +114,9 @@ impl ChildSpec {
             budget: P::BUDGET,
             wake: pass.wake(),
             run_at_start: P::RUN_AT_START,
-            run: Arc::new(move || {
+            run: Arc::new(move |reason| {
                 let pass = Arc::clone(&pass);
-                Box::pin(async move { pass.run().await })
+                Box::pin(async move { pass.run_with_reason(reason).await })
             }),
         })
     }
@@ -198,7 +212,7 @@ pub async fn run_pass(
     true
 }
 
-async fn wait_for_turn(spec: &PeriodicSpec, cancel: &CancellationToken) -> bool {
+async fn wait_for_turn(spec: &PeriodicSpec, cancel: &CancellationToken) -> Option<PassRunReason> {
     let woken = async {
         match &spec.wake {
             Some(wake) => wake.notified().await,
@@ -206,9 +220,9 @@ async fn wait_for_turn(spec: &PeriodicSpec, cancel: &CancellationToken) -> bool 
         }
     };
     tokio::select! {
-        _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(spec.period) => true,
-        _ = woken => true,
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep(spec.period) => Some(PassRunReason::Timer),
+        _ = woken => Some(PassRunReason::Wake),
     }
 }
 
@@ -216,7 +230,7 @@ pub struct Periodic;
 
 pub enum PeriodicMsg {
     Wait,
-    Tick,
+    Tick(PassRunReason),
 }
 
 pub struct PeriodicArgs {
@@ -235,7 +249,7 @@ impl Actor for Periodic {
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let first = if args.spec.run_at_start {
-            PeriodicMsg::Tick
+            PeriodicMsg::Tick(PassRunReason::Start)
         } else {
             PeriodicMsg::Wait
         };
@@ -250,25 +264,25 @@ impl Actor for Periodic {
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         let spec = &state.spec;
-        let alive = match msg {
-            PeriodicMsg::Wait => wait_for_turn(spec, &state.ctx.cancel).await,
-            PeriodicMsg::Tick => {
-                run_pass(
-                    spec.name,
-                    spec.budget,
-                    &state.ctx.cancel,
-                    &state.ctx.health,
-                    (spec.run)(),
-                )
+        let next = match msg {
+            PeriodicMsg::Wait => wait_for_turn(spec, &state.ctx.cancel)
                 .await
-            }
+                .map(PeriodicMsg::Tick),
+            PeriodicMsg::Tick(reason) => run_pass(
+                spec.name,
+                spec.budget,
+                &state.ctx.cancel,
+                &state.ctx.health,
+                (spec.run)(reason),
+            )
+            .await
+            .then_some(PeriodicMsg::Wait),
         };
-        if !alive {
-            myself.stop(Some("shutdown".into()));
-        } else if matches!(msg, PeriodicMsg::Wait) {
-            let _ = myself.send_message(PeriodicMsg::Tick);
-        } else {
-            let _ = myself.send_message(PeriodicMsg::Wait);
+        match next {
+            Some(next) => {
+                let _ = myself.send_message(next);
+            }
+            None => myself.stop(Some("shutdown".into())),
         }
         Ok(())
     }
@@ -583,7 +597,7 @@ mod tests {
             name,
             period,
             budget,
-            run: Arc::new(move || Box::pin(run())),
+            run: Arc::new(move |_| Box::pin(run())),
             wake,
             run_at_start: false,
         })
@@ -671,6 +685,61 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         shutdown.cancel_and_drain(Duration::from_secs(2)).await;
+    }
+
+    struct ReasonRecorder {
+        reasons: Arc<Mutex<Vec<PassRunReason>>>,
+        wake: Arc<Notify>,
+    }
+
+    impl Pass for ReasonRecorder {
+        const NAME: &'static str = "reasons";
+        const BUDGET: Duration = Duration::from_secs(60);
+        const RUN_AT_START: bool = true;
+
+        fn period(&self) -> Duration {
+            Duration::from_millis(300)
+        }
+
+        fn wake(&self) -> Option<Arc<Notify>> {
+            Some(Arc::clone(&self.wake))
+        }
+
+        async fn run(&self) -> Result<(), PassError> {
+            unreachable!("the supervisor passes the run reason")
+        }
+
+        async fn run_with_reason(&self, reason: PassRunReason) -> Result<(), PassError> {
+            self.reasons.lock().unwrap().push(reason);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn each_run_gets_the_reason_it_started_for() {
+        let shutdown = Shutdown::new();
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new(Notify::new());
+        shutdown
+            .supervise_now(ChildSpec::pass(ReasonRecorder {
+                reasons: Arc::clone(&reasons),
+                wake: Arc::clone(&wake),
+            }))
+            .await
+            .expect("supervise");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown.cancel_and_drain(Duration::from_secs(2)).await;
+
+        assert_eq!(
+            reasons.lock().unwrap()[..3],
+            [
+                PassRunReason::Start,
+                PassRunReason::Wake,
+                PassRunReason::Timer
+            ]
+        );
     }
 
     #[tokio::test]
