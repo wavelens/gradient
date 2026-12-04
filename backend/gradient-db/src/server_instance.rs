@@ -44,6 +44,9 @@ crate::sql! {
 
     LOCK_CONNECTION_CHECK = "SELECT 1 AS alive",
         params = [];
+
+    CURRENT_DATABASE_TIME_SQL = "SELECT now() AT TIME ZONE 'UTC' AS now",
+        params = [];
 }
 
 crate::sql_fn! {
@@ -117,13 +120,17 @@ pub async fn register_server_instance(
         );
     }
 
+    let started_at: NaiveDateTime = query_scalar(AssertSqlSafe(CURRENT_DATABASE_TIME_SQL.text()))
+        .fetch_one(&mut connection)
+        .await
+        .context("Read the start time of the server instance from Postgres.")?;
     let id = ServerInstanceId::now_v7();
     crate::rows::insert::<EServerInstance, _>(
         db,
         MServerInstance {
             id,
             lock_number,
-            started_at: gradient_types::now(),
+            started_at,
             ended_at: None,
             host_name: row.host_name,
             version: row.version,
