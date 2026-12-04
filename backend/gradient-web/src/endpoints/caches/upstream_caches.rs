@@ -562,6 +562,13 @@ pub async fn patch_cache_upstream(
 
     let updated = row.clone().try_into_model()?;
     validate_never_copy_cache_row(&updated)?;
+    if gradient_db::caches::upstream::row_change_ends_holds(
+        &record,
+        Some(&updated),
+        credential_changed,
+    ) {
+        gradient_db::caches::demotion::end_all_upstream_holds(&db, record.id).await?;
+    }
     let tx = db.web_db.inner().begin().await?;
     let transitions = gradient_db::caches::upstream::invalidate_upstream_narinfo(
         &tx,
@@ -644,6 +651,9 @@ pub async fn delete_cache_upstream(
 
     let record = load_upstream(&db.web_db, cache.id, upstream_id).await?;
 
+    if gradient_db::caches::upstream::row_change_ends_holds(&record, None, false) {
+        gradient_db::caches::demotion::end_all_upstream_holds(&db, record.id).await?;
+    }
     let tx = db.web_db.inner().begin().await?;
     let transitions =
         gradient_db::caches::upstream::invalidate_upstream_narinfo(&tx, &record, None, false)
