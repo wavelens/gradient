@@ -83,7 +83,7 @@ pub async fn post_board_job_abort(
                 .abort_build_for_all_evaluations(evaluation.id, shared_build)
                 .await??
         }
-        Some(JobAbort::Worker(job_id)) => scheduler.stop_job(job_id).await?,
+        Some(JobAbort::Worker(job_id)) => scheduler.stop_job(job.id, job_id).await?,
         None => return Err(not_abortable("Abort an exec job on its own page")),
     }
 

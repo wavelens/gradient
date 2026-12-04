@@ -217,7 +217,7 @@ impl Scheduler {
                 for (worker_id, job_id) in canceled.aborted_worker_jobs {
                     tracing::info!(%worker_id, %job_id, %eval_id, "sent AbortJob to worker");
                 }
-                self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+                self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
                     .await;
             }
             Err(e) => {

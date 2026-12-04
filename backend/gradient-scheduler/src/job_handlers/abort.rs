@@ -120,23 +120,27 @@ impl Scheduler {
         Ok(Ok(()))
     }
 
-    pub async fn stop_job(&self, job_id: String) -> anyhow::Result<()> {
+    pub async fn stop_job(
+        &self,
+        assignment: DispatchedJobId,
+        job_id: String,
+    ) -> anyhow::Result<()> {
         let canceled = self
             .call(|reply| SchedulerMsg::CancelJobs {
-                job_ids: vec![job_id.clone()],
+                job_ids: vec![job_id],
                 reply,
             })
             .await?;
-        self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+        self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
             .await;
         if let Some((worker_id, job_id)) = canceled.aborted_worker_jobs.first() {
             info!(%worker_id, %job_id, "sent AbortJob to worker");
             return Ok(());
         }
 
-        gradient_db::scheduling::assignment_record::abandon_open_assignments_for_jobs(
+        gradient_db::scheduling::assignment_record::abandon_open_assignment(
             &self.db.worker_db,
-            &[job_id],
+            assignment,
         )
         .await?;
         Ok(())
@@ -239,32 +243,33 @@ impl Scheduler {
 
     /// A later report from the worker is finding no job and changing nothing.
     pub async fn reap_overdue_aborts(&self, grace: Duration) -> Vec<String> {
-        let reaped = self
+        let reaped: Vec<(String, DispatchedJobId)> = self
             .call(|reply| SchedulerMsg::ReapOverdueAborts { grace, reply })
             .await
             .unwrap_or_default();
         if reaped.is_empty() {
-            return reaped;
+            return Vec::new();
         }
         self.abort_dropped_dispatches(&reaped).await;
+        let reaped: Vec<String> = reaped.into_iter().map(|(job_id, _)| job_id).collect();
         warn!(jobs = ?reaped, grace_secs = grace.as_secs(), "worker never confirmed the abort; job dropped");
         reaped
     }
 
-    pub(crate) async fn abort_dropped_dispatches(&self, job_ids: &[String]) {
-        if job_ids.is_empty() {
+    pub(crate) async fn abort_dropped_dispatches(&self, dropped: &[(String, DispatchedJobId)]) {
+        if dropped.is_empty() {
             return;
         }
-        if let Err(e) =
-            gradient_db::scheduling::assignment_record::abandon_open_assignments_for_jobs(
-                &self.db.worker_db,
-                job_ids,
-            )
-            .await
+        let assignments: Vec<DispatchedJobId> = dropped.iter().map(|(_, id)| *id).collect();
+        if let Err(e) = gradient_db::scheduling::assignment_record::abandon_open_assignments(
+            &self.db.worker_db,
+            &assignments,
+        )
+        .await
         {
             warn!(error = %e, "failed to close the dispatch rows of dropped jobs");
         }
-        for job_id in job_ids {
+        for (job_id, _) in dropped {
             if self.cluster.book.attempt_of(job_id).await.is_none() {
                 continue;
             }
@@ -290,7 +295,7 @@ impl Scheduler {
             })
             .await
             .unwrap_or_default();
-        self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+        self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
             .await;
         canceled.aborted_worker_jobs
     }

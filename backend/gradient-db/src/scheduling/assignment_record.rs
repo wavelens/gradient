@@ -322,17 +322,6 @@ crate::sql_fn! {
 
 const LOST_DISPATCH_CLOSE_CHUNK: u64 = 1_000;
 
-pub async fn abandon_open_assignments_for_jobs<C: ConnectionTrait>(
-    db: &C,
-    job_keys: &[String],
-) -> Result<u64, DbErr> {
-    if job_keys.is_empty() {
-        return Ok(0);
-    }
-
-    abandon_open(db, Some(CDispatchedJob::JobId.is_in(job_keys.to_vec()))).await
-}
-
 pub async fn abandon_open_assignment<C: ConnectionTrait>(
     db: &C,
     assignment_id: DispatchedJobId,
@@ -605,9 +594,12 @@ mod tests {
 
         let first = claimed(&db, evaluation, queued, None).await;
         let while_open = claimed(&db, evaluation, queued, None).await;
-        abandon_open_assignments_for_jobs(&db.connection(), &[build_job_key(queued)])
-            .await
-            .expect("the assignment closes");
+        abandon_open(
+            &db.connection(),
+            Some(CDispatchedJob::JobId.eq(build_job_key(queued))),
+        )
+        .await
+        .expect("the assignment closes");
         let after_close = claimed(&db, evaluation, queued, None).await;
         let finished = claimed(&db, evaluation, done, None).await;
         let passthrough_of_available = claimed(&db, evaluation, available, None).await;
@@ -816,29 +808,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abandon_open_assignments_by_job_keys_single_id_and_id_list_closes_only_matching_open_rows_as_abandoned()
+    async fn abandon_open_assignments_by_single_id_and_id_list_closes_only_matching_open_rows_as_abandoned()
      {
         let now = gradient_types::now();
         let long_ago = now - chrono::Duration::hours(2);
-        let ids: Vec<DispatchedJobId> = (0..8).map(|_| DispatchedJobId::now_v7()).collect();
-        let [
-            other_worker,
-            finished,
-            by_build_key,
-            by_eval_key,
-            kept,
-            single,
-            listed_a,
-            listed_b,
-        ] = ids[..]
-        else {
+        let ids: Vec<DispatchedJobId> = (0..6).map(|_| DispatchedJobId::now_v7()).collect();
+        let [other_worker, finished, kept, single, listed_a, listed_b] = ids[..] else {
             unreachable!()
         };
         let specs = [
             (other_worker, "w2", "k3"),
             (finished, "w1", "k4"),
-            (by_build_key, "w3", "build:k5"),
-            (by_eval_key, "w3", "eval:k6"),
             (kept, "w3", "k7"),
             (single, "w3", "k8"),
             (listed_a, "w3", "k9"),
@@ -858,15 +838,9 @@ mod tests {
         let db = seed.into_database().await;
         let conn = db.connection();
 
-        let by_keys = abandon_open_assignments_for_jobs(
-            &conn,
-            &["build:k5".to_owned(), "eval:k6".to_owned(), "k4".to_owned()],
-        )
-        .await;
         let by_id = abandon_open_assignment(&conn, single).await;
         let by_list = abandon_open_assignments(&conn, &[listed_a, listed_b, finished]).await;
         let by_empty_list = abandon_open_assignments(&conn, &[]).await;
-        let by_empty_keys = abandon_open_assignments_for_jobs(&conn, &[]).await;
 
         let rows: HashMap<_, _> = db
             .rows::<EDispatchedJob>()
@@ -875,15 +849,13 @@ mod tests {
             .map(|row| (row.id, (row.finished_at.is_some(), row.outcome)))
             .collect();
         db.finish().await;
-        assert_eq!(by_keys.expect("update"), 2);
         assert_eq!(by_id.expect("update"), 1);
         let mut by_list = by_list.expect("update");
         by_list.sort();
         assert_eq!(by_list, ["k10", "k9"]);
         assert!(by_empty_list.expect("no-op").is_empty());
-        assert_eq!(by_empty_keys.expect("no-op"), 0);
         let abandoned = (true, Some(DispatchedJobOutcome::Abandoned));
-        for id in [by_build_key, by_eval_key, single, listed_a, listed_b] {
+        for id in [single, listed_a, listed_b] {
             assert_eq!(rows[&id], abandoned);
         }
         for id in [other_worker, kept] {
