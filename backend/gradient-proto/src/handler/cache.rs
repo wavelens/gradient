@@ -12,7 +12,7 @@ use gradient_core::{WorkerJob, WorkerJobPolicy};
 use gradient_db::CacheDb;
 use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
 use gradient_storage::NarStore;
-use gradient_types::ids::{CacheId, CachedPathId, ProjectId};
+use gradient_types::ids::{CacheId, CacheUpstreamId, CachedPathId, ProjectId};
 use gradient_types::*;
 use gradient_wire::transport::{
     Transport, external_arity_ok, may_consult_upstream_caches, pull_transport,
@@ -249,18 +249,56 @@ async fn extend_with_upstream_results(
         return;
     }
 
+    let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
+    let batch = probe_upstreams_and_record_metrics(
+        handles,
+        endpoints,
+        mapper,
+        parse_requested_store_paths(uncached_pairs),
+    )
+    .await;
+    result.extend(batch.found.into_iter().map(|(hash, found)| {
+        restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
+    }));
+}
+
+fn requested_store_paths_by_hash(uncached_pairs: &[(String, String)]) -> HashMap<&str, &str> {
+    uncached_pairs
+        .iter()
+        .map(|(hash, path)| (hash.as_str(), path.as_str()))
+        .collect()
+}
+
+fn parse_requested_store_paths(uncached_pairs: &[(String, String)]) -> Vec<StorePath> {
+    uncached_pairs
+        .iter()
+        .filter_map(|(_, path)| StorePath::parse_stored(path).ok())
+        .collect()
+}
+
+fn restore_requested_path(
+    requested_store_paths_by_hash: &HashMap<&str, &str>,
+    hash: &str,
+    found: gradient_wire::types::CachedPath,
+) -> gradient_wire::types::CachedPath {
+    gradient_wire::types::CachedPath {
+        path: requested_store_paths_by_hash
+            .get(hash)
+            .map_or(found.path.clone(), |p| (*p).to_owned()),
+        ..found
+    }
+}
+
+async fn probe_upstreams_and_record_metrics(
+    handles: &SessionHandles,
+    endpoints: Vec<gradient_db::caches::upstream::UpstreamEndpoint>,
+    mapper: &StorePathMapper,
+    targets: Vec<StorePath>,
+) -> gradient_core::upstream::BatchProbe {
+    let db = &handles.cache_db;
     let id_to_url: HashMap<_, String> = endpoints
         .iter()
         .map(|e| (e.id, e.url.to_string()))
-        .collect();
-
-    let requested: HashMap<&str, &str> = uncached_pairs
-        .iter()
-        .map(|(hash, path)| (hash.as_str(), path.as_str()))
-        .collect();
-    let targets = uncached_pairs
-        .iter()
-        .filter_map(|(_, path)| StorePath::parse_stored(path).ok())
         .collect();
     let batch = gradient_core::upstream::probe_batch_cached(
         db,
@@ -271,15 +309,6 @@ async fn extend_with_upstream_results(
         targets,
     )
     .await;
-
-    result.extend(batch.found.into_iter().map(|(hash, found)| {
-        gradient_wire::types::CachedPath {
-            path: requested
-                .get(hash.as_str())
-                .map_or(found.path.path.clone(), |p| (*p).to_owned()),
-            ..found.path
-        }
-    }));
 
     let mut by_url: HashMap<String, gradient_db::caches::upstream::UpstreamAccum> = HashMap::new();
     for (id, accum) in &batch.stats {
@@ -299,6 +328,212 @@ async fn extend_with_upstream_results(
         gradient_db::caches::upstream::upsert_upstream_metrics(db, bucket, &by_url).await
     {
         warn!(error = %e, "failed to flush upstream metrics");
+    }
+
+    batch
+}
+
+async fn pull_upstream_nar_urls(
+    handles: &SessionHandles,
+    allowed: AllowedUpstreams<'_>,
+    mapper: &StorePathMapper,
+    uncached_pairs: &[(String, String)],
+    result: &mut Vec<gradient_wire::types::CachedPath>,
+) {
+    let hashes: Vec<String> = uncached_pairs.iter().map(|(h, _)| h.clone()).collect();
+    let held = match gradient_db::caches::upstream::held_outputs_for_store_hashes(
+        &handles.cache_db,
+        &hashes,
+    )
+    .await
+    {
+        Ok(held) => held,
+        Err(e) => {
+            warn!(error = %e, "Lookup of never-copy hold for CacheQuery failed");
+            return;
+        }
+    };
+    let mut held_hashes_by_upstream: HashMap<CacheUpstreamId, HashSet<&str>> = HashMap::new();
+    for (hash, upstream) in &held {
+        held_hashes_by_upstream
+            .entry(*upstream)
+            .or_default()
+            .insert(hash.as_str());
+    }
+
+    let requested_store_paths_by_hash = requested_store_paths_by_hash(uncached_pairs);
+    for (upstream, held_hashes) in held_hashes_by_upstream {
+        let endpoints = match gradient_db::caches::upstream::upstream_endpoints_by_ids(
+            &handles.cache_db,
+            &[upstream],
+        )
+        .await
+        {
+            Ok(eps) => eps
+                .into_iter()
+                .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
+                .collect::<Vec<_>>(),
+            Err(e) => {
+                warn!(%upstream, error = %e, "CacheQuery upstream lookup failed");
+                continue;
+            }
+        };
+        if endpoints.is_empty() {
+            continue;
+        }
+
+        let answered_paths: HashSet<String> = result.iter().map(|c| c.path.clone()).collect();
+        let unanswered_queries: Vec<(String, String)> = uncached_pairs
+            .iter()
+            .filter(|(h, p)| held_hashes.contains(h.as_str()) && !answered_paths.contains(p))
+            .cloned()
+            .collect();
+        let batch = probe_upstreams_and_record_metrics(
+            handles,
+            endpoints,
+            mapper,
+            parse_requested_store_paths(&unanswered_queries),
+        )
+        .await;
+        result.extend(batch.found.into_iter().map(|(hash, found)| {
+            restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
+        }));
+
+        let missed: Vec<String> = batch.missed.into_iter().collect();
+        if missed.is_empty() {
+            continue;
+        }
+        if let Err(e) =
+            gradient_db::caches::demotion::end_upstream_hold(&handles.db, upstream, Some(&missed))
+                .await
+        {
+            warn!(%upstream, error = %e, "failed to end the hold of a missing never-copy output");
+        }
+    }
+}
+
+async fn extend_with_upstream_cache_hits(
+    handles: &SessionHandles,
+    allowed: AllowedUpstreams<'_>,
+    project_id: ProjectId,
+    mapper: &StorePathMapper,
+    uncached_pairs: &[(String, String)],
+    mode: gradient_wire::types::QueryMode,
+    result: &mut Vec<gradient_wire::types::CachedPath>,
+) {
+    use gradient_wire::types::QueryMode;
+
+    let requested_non_derivation_paths: Vec<(String, String)> = uncached_pairs
+        .iter()
+        .filter(|(_, path)| !path.ends_with(".drv"))
+        .cloned()
+        .collect();
+    if requested_non_derivation_paths.is_empty() {
+        return;
+    }
+
+    match mode {
+        QueryMode::Pull => {
+            pull_upstream_nar_urls(
+                handles,
+                allowed,
+                mapper,
+                &requested_non_derivation_paths,
+                result,
+            )
+            .await
+        }
+        QueryMode::Push => {
+            probe_never_copy_upstream(
+                handles,
+                allowed,
+                project_id,
+                mapper,
+                &requested_non_derivation_paths,
+                result,
+            )
+            .await
+        }
+        QueryMode::Normal => {}
+    }
+}
+
+async fn probe_never_copy_upstream(
+    handles: &SessionHandles,
+    allowed: AllowedUpstreams<'_>,
+    project_id: ProjectId,
+    mapper: &StorePathMapper,
+    requested_non_derivation_paths: &[(String, String)],
+    result: &mut [gradient_wire::types::CachedPath],
+) {
+    const UPSTREAM_WINDOW_MINUTES: i64 = 60;
+
+    let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
+        &handles.cache_db,
+        project_id,
+        UPSTREAM_WINDOW_MINUTES,
+    )
+    .await
+    {
+        Ok(eps) => eps
+            .into_iter()
+            .filter(|e| e.never_copy_to_cache && allowed.allow(e.public_key.as_deref()))
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            warn!(%project_id, error = %e, "CacheQuery upstream lookup failed");
+            return;
+        }
+    };
+    if endpoints.is_empty() {
+        return;
+    }
+
+    let batch = probe_upstreams_and_record_metrics(
+        handles,
+        endpoints,
+        mapper,
+        parse_requested_store_paths(requested_non_derivation_paths),
+    )
+    .await;
+    let upstream_never_copy_paths: Vec<(String, CacheUpstreamId, String)> = batch
+        .found
+        .into_iter()
+        .filter_map(|(hash, found)| {
+            let url = found.path.url?;
+            Some((
+                hash,
+                found.verified_by,
+                url.as_full_url_with_access_credential_query().to_owned(),
+            ))
+        })
+        .collect();
+    if upstream_never_copy_paths.is_empty() {
+        return;
+    }
+
+    let never_copy_store_hashes: HashSet<String> =
+        match gradient_db::caches::upstream::write_never_copy_outputs(
+            &handles.db,
+            &upstream_never_copy_paths,
+        )
+        .await
+        {
+            Ok(held) => held.into_iter().collect(),
+            Err(e) => {
+                warn!(%project_id, error = %e, "failed to record never-copy upstream outputs");
+                return;
+            }
+        };
+    let requested_store_paths_by_hash =
+        requested_store_paths_by_hash(requested_non_derivation_paths);
+    let upstream_cached_paths: HashSet<&str> = never_copy_store_hashes
+        .iter()
+        .filter_map(|hash| requested_store_paths_by_hash.get(hash.as_str()).copied())
+        .collect();
+    for entry in result.iter_mut() {
+        if upstream_cached_paths.contains(entry.path.as_str()) {
+            entry.cached = true;
+        }
     }
 }
 
@@ -452,10 +687,6 @@ async fn query(
         }
     }
 
-    if !may_consult_upstream_caches(mode, external) {
-        return Ok(result);
-    }
-
     let uncached_pairs: Vec<(String, String)> = hash_path_pairs
         .iter()
         .filter(|(hash, _)| !trusted.contains_key(*hash))
@@ -469,6 +700,24 @@ async fn query(
         worker,
         policy: &*handles.worker_job_policy,
     };
+    if !may_consult_upstream_caches(mode, external) {
+        if matches!(mode, QueryMode::Pull | QueryMode::Push)
+            && let Some(mapper) = project_mapper(&handles.db, project_id).await
+        {
+            extend_with_upstream_cache_hits(
+                handles,
+                allowed,
+                project_id,
+                &mapper,
+                &uncached_pairs,
+                mode,
+                &mut result,
+            )
+            .await;
+        }
+        return Ok(result);
+    }
+
     if let Some(mapper) = project_mapper(&handles.db, project_id).await {
         extend_with_upstream_results(
             handles,
@@ -938,6 +1187,415 @@ mod tests {
         assert!(answer.is_empty(), "{answer:?}");
         drop((handles, state));
         db.finish().await;
+    }
+
+    const HELD_OUT: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+    const FRESH_OUT: &str = "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0";
+
+    fn held_path() -> String {
+        format!("/nix/store/{HELD_OUT}-held")
+    }
+
+    fn fresh_path() -> String {
+        format!("/nix/store/{FRESH_OUT}-fresh")
+    }
+
+    async fn upstream_serving_held_narinfo() -> (wiremock::MockServer, String) {
+        let server = wiremock::MockServer::start().await;
+        let (body, key) = signed_narinfo_with_public_key(&held_path());
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/{HELD_OUT}.narinfo")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        (server, key)
+    }
+
+    async fn upstream_never_asked() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .expect(0)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    struct SeededUpstream<'a> {
+        id: CacheUpstreamId,
+        url: &'a str,
+        key: &'a str,
+        never_copy_to_cache: bool,
+    }
+
+    async fn database_with_outputs(
+        held_by: Option<CacheUpstreamId>,
+        upstreams: &[SeededUpstream<'_>],
+    ) -> gradient_fixtures::database::TestDatabase {
+        use gradient_entity::cache_upstream::CacheUpstreamKind;
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+        use gradient_fixtures::shape::shape;
+
+        let mut seed = shape()
+            .evaluation(gradient_types::ids::EvaluationId::now_v7())
+            .derivation(&format!("{}-held.drv", "h".repeat(32)))
+            .output(HELD_OUT);
+        if let Some(upstream) = held_by {
+            seed = seed.cache_available().verified_by(upstream);
+        }
+        seed = seed
+            .derivation(&format!("{}-fresh.drv", "f".repeat(32)))
+            .output(FRESH_OUT)
+            .into_cache(CacheId::now_v7());
+        for upstream in upstreams {
+            seed = seed.upstream(
+                upstream.id,
+                upstream.url,
+                upstream.key,
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            );
+            if upstream.never_copy_to_cache {
+                seed = seed.never_copy_to_cache();
+            }
+        }
+        seed.into_database().await
+    }
+
+    fn state_allowing_loopback_upstreams(
+        db: &gradient_fixtures::database::TestDatabase,
+        policy: Option<Arc<dyn WorkerJobPolicy>>,
+    ) -> Arc<ServerState> {
+        let mut state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .config(|c| {
+                c.outbound.allowed_non_public_network_targets =
+                    vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()]
+            });
+        if let Some(policy) = policy {
+            state = state.worker_job_policy(policy);
+        }
+        state.build()
+    }
+
+    async fn ask(
+        handles: &SessionHandles,
+        worker: &str,
+        project: ProjectId,
+        paths: &[String],
+        mode: QueryMode,
+    ) -> Vec<gradient_wire::types::CachedPath> {
+        let sizes = vec![Some(1); paths.len()];
+        query(
+            handles,
+            worker,
+            CacheQueryJob::for_test_project(project),
+            paths,
+            if matches!(mode, QueryMode::Push) {
+                &sizes
+            } else {
+                &[]
+            },
+            mode,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn output_hold(
+        db: &gradient_fixtures::database::TestDatabase,
+        hash: &str,
+    ) -> (Option<String>, Option<CacheUpstreamId>) {
+        let output = db
+            .rows::<gradient_entity::derivation_output::Entity>()
+            .await
+            .into_iter()
+            .find(|o| o.hash.as_deref() == Some(hash))
+            .expect("the output exists");
+        (output.external_url, output.verified_by_upstream)
+    }
+
+    #[tokio::test]
+    async fn pull_falls_back_to_the_upstream_holding_a_missing_input() {
+        let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let unused = upstream_never_asked().await;
+        let db = database_with_outputs(
+            Some(never_copy),
+            &[
+                SeededUpstream {
+                    id: never_copy,
+                    url: &server.uri(),
+                    key: &key,
+                    never_copy_to_cache: true,
+                },
+                SeededUpstream {
+                    id: normal,
+                    url: &unused.uri(),
+                    key: &key,
+                    never_copy_to_cache: false,
+                },
+            ],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+
+        assert!(
+            answer.len() == 1
+                && answer[0].cached
+                && answer[0].path == held_path()
+                && answer[0].url.as_ref().is_some_and(|url| url
+                    .as_full_url_with_access_credential_query()
+                    .starts_with(&server.uri())),
+            "{answer:?}"
+        );
+        drop((handles, state));
+        db.finish().await;
+        unused.verify().await;
+    }
+
+    #[tokio::test]
+    async fn pull_uses_the_holding_upstream_even_if_the_project_does_not_list_it() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let db = database_with_outputs(
+            Some(never_copy),
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        db.execute("DELETE FROM project_cache").await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+
+        assert!(
+            answer.len() == 1 && answer[0].cached && answer[0].url.is_some(),
+            "{answer:?}"
+        );
+        drop((handles, state));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pull_does_not_ask_normal_upstreams() {
+        let normal = CacheUpstreamId::now_v7();
+        let unused = upstream_never_asked().await;
+        let (_, key) = signed_narinfo_with_public_key(&held_path());
+        let db = database_with_outputs(
+            Some(normal),
+            &[SeededUpstream {
+                id: normal,
+                url: &unused.uri(),
+                key: &key,
+                never_copy_to_cache: false,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+
+        assert!(answer.is_empty(), "{answer:?}");
+        drop((handles, state));
+        db.finish().await;
+        unused.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_pull_miss_clears_the_hold() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let server = wiremock::MockServer::start().await;
+        let (_, key) = signed_narinfo_with_public_key(&held_path());
+        let db = database_with_outputs(
+            Some(never_copy),
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = ask(&handles, "worker", project, &[held_path()], QueryMode::Pull).await;
+
+        let hold = output_hold(&db, HELD_OUT).await;
+        let answers = db
+            .texts(&format!(
+                "SELECT store_hash FROM upstream_narinfo WHERE store_hash = '{HELD_OUT}'"
+            ))
+            .await;
+        drop((handles, state));
+        db.finish().await;
+        assert!(answer.is_empty(), "{answer:?}");
+        assert_eq!(hold, (None, None));
+        assert!(answers.is_empty(), "{answers:?}");
+    }
+
+    #[tokio::test]
+    async fn push_reports_cached_only_for_paths_a_never_copy_upstream_holds() {
+        let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
+        let (server, key) = upstream_serving_held_narinfo().await;
+        let unused = upstream_never_asked().await;
+        let db = database_with_outputs(
+            None,
+            &[
+                SeededUpstream {
+                    id: never_copy,
+                    url: &server.uri(),
+                    key: &key,
+                    never_copy_to_cache: true,
+                },
+                SeededUpstream {
+                    id: normal,
+                    url: &unused.uri(),
+                    key: &key,
+                    never_copy_to_cache: false,
+                },
+            ],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+
+        let answer = ask(
+            &handles,
+            "worker",
+            project,
+            &[held_path(), fresh_path()],
+            QueryMode::Push,
+        )
+        .await;
+
+        let cached: Vec<(String, bool)> = answer
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.cached))
+            .collect();
+        let hold = output_hold(&db, HELD_OUT).await;
+        let placeholders = state
+            .memory
+            .db
+            .store_path_hashes_awaiting_unsigned_signature_placeholder
+            .take_queued_store_path_hashes(project);
+        drop((handles, state));
+        db.finish().await;
+        unused.verify().await;
+        assert_eq!(cached, vec![(held_path(), true), (fresh_path(), false)]);
+        assert!(
+            hold.0
+                .as_deref()
+                .is_some_and(|url| url.starts_with(&server.uri()))
+                && hold.1 == Some(never_copy),
+            "{hold:?}"
+        );
+        assert!(placeholders.is_empty(), "{placeholders:?}");
+    }
+
+    #[tokio::test]
+    async fn push_never_answers_drv_paths_from_an_upstream() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let server = upstream_never_asked().await;
+        let (_, key) = signed_narinfo_with_public_key(&held_path());
+        let db = database_with_outputs(
+            None,
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(&db, None);
+        let handles = SessionHandles::from_state(&state);
+        let drv = format!("/nix/store/{HELD_OUT}-held.drv");
+
+        let answer = ask(
+            &handles,
+            "worker",
+            project,
+            std::slice::from_ref(&drv),
+            QueryMode::Push,
+        )
+        .await;
+
+        drop((handles, state));
+        db.finish().await;
+        server.verify().await;
+        assert!(
+            answer.len() == 1 && answer[0].path == drv && !answer[0].cached,
+            "{answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restricted_worker_gets_no_never_copy_url_its_policy_refuses() {
+        let never_copy = CacheUpstreamId::now_v7();
+        let server = upstream_never_asked().await;
+        let (_, key) = signed_narinfo_with_public_key(&held_path());
+        let db = database_with_outputs(
+            Some(never_copy),
+            &[SeededUpstream {
+                id: never_copy,
+                url: &server.uri(),
+                key: &key,
+                never_copy_to_cache: true,
+            }],
+        )
+        .await;
+        let project = fixture_project_id(&db).await;
+        let state = state_allowing_loopback_upstreams(
+            &db,
+            Some(Arc::new(TrustedUpstreamOnly("other-1:key".to_owned()))),
+        );
+        let handles = SessionHandles::from_state(&state);
+
+        let pulled = ask(
+            &handles,
+            "restricted",
+            project,
+            &[held_path()],
+            QueryMode::Pull,
+        )
+        .await;
+        let pushed = ask(
+            &handles,
+            "restricted",
+            project,
+            &[held_path()],
+            QueryMode::Push,
+        )
+        .await;
+
+        let hold = output_hold(&db, HELD_OUT).await;
+        drop((handles, state));
+        db.finish().await;
+        server.verify().await;
+        assert!(pulled.is_empty(), "{pulled:?}");
+        assert!(pushed.len() == 1 && !pushed[0].cached, "{pushed:?}");
+        assert_eq!(hold.1, Some(never_copy));
     }
 
     #[tokio::test]
