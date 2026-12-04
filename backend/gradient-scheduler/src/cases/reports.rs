@@ -3754,8 +3754,7 @@ async fn r23_the_completion_watchdog_drives_an_evaluation_whose_eval_row_closed_
 }
 
 #[tokio::test]
-async fn r24_the_stranded_build_sweep_requeues_an_abandoned_building_build_and_skips_a_tracked_one()
-{
+async fn r24_stranded_build_sweep_requeues_closed_dispatch_and_reattached_worker_building_builds() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let seed = shape()
         .one(e1, A, A_OUT)
@@ -3799,26 +3798,28 @@ async fn r24_the_stranded_build_sweep_requeues_an_abandoned_building_build_and_s
     );
     assert_eq!(
         case.sb(B).await.status,
-        BuildStatus::Building,
+        BuildStatus::Queued,
         "after 1: sb(B).status"
     );
     assert_eq!(
-        case.attempt_outcomes(B).await,
-        vec![AttemptOutcome::Running],
+        case.attempt_outcomes_with_reasons(B).await,
+        vec![(
+            AttemptOutcome::Aborted,
+            Some(AttemptFailureReason::WorkerLost)
+        )],
         "after 1: att(B)"
     );
     case.check("step 1").await;
 
     case.resync_startable_set().await;
     assert!(case.pending(&a).await, "after 2: pending(build:A)");
-    assert!(!case.pending(&b).await, "after 2: pending(build:B)");
     case.check("step 2").await;
 
     case.finish().await;
 }
 
 #[tokio::test]
-async fn r25_the_abandoned_dispatch_sweep_closes_only_old_untracked_rows() {
+async fn r25_closed_worker_job_pass_closes_unconnected_dispatch_rows_keeps_connected_row_open() {
     let seed = shape()
         .one(EvaluationId::now_v7(), A, A_OUT)
         .build_status(BuildStatus::Building)
@@ -3846,23 +3847,18 @@ async fn r25_the_abandoned_dispatch_sweep_closes_only_old_untracked_rows() {
     case.report_building(W1, &c).await;
     case.check("step 1").await;
 
-    case.abandoned_dispatch_sweep().await;
-    let closed = case.assignments(&a).await;
-    assert!(
-        matches!(
-            closed.as_slice(),
-            [row] if row.outcome == Some(DispatchedJobOutcome::Abandoned)
-                && row.finished_at.is_some_and(is_recent)
-        ),
-        "after 2: dj(build:A) == [{{Abandoned, finished_at ~now}}], got {closed:?}"
-    );
-    let open: Vec<_> = case
-        .assignments(&b)
-        .await
-        .into_iter()
-        .map(|row| row.finished_at)
-        .collect();
-    assert_eq!(open, vec![None], "after 2: dj(build:B) == [{{open}}]");
+    case.run_closed_worker_job_pass().await;
+    for (key, path) in [(&a, "A"), (&b, "B")] {
+        let closed = case.assignments(key).await;
+        assert!(
+            matches!(
+                closed.as_slice(),
+                [row] if row.outcome == Some(DispatchedJobOutcome::Abandoned)
+                    && row.finished_at.is_some_and(is_recent)
+            ),
+            "after 2: dj(build:{path}) == [{{Abandoned, finished_at ~now}}], got {closed:?}"
+        );
+    }
     assert_eq!(
         case.assignment_outcomes(&c).await,
         vec![(a3, None)],
@@ -3870,12 +3866,15 @@ async fn r25_the_abandoned_dispatch_sweep_closes_only_old_untracked_rows() {
     );
     assert_eq!(
         (case.sb(A).await.status, case.sb(B).await.status),
-        (BuildStatus::Building, BuildStatus::Building),
+        (BuildStatus::Queued, BuildStatus::Queued),
         "after 2: sb(A).status, sb(B).status"
     );
     assert_eq!(
-        case.attempt_outcomes(A).await,
-        vec![AttemptOutcome::Running],
+        case.attempt_outcomes_with_reasons(A).await,
+        vec![(
+            AttemptOutcome::Aborted,
+            Some(AttemptFailureReason::WorkerLost)
+        )],
         "after 2: att(A)"
     );
     case.check("step 2").await;

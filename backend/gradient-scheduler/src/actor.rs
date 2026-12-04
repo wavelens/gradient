@@ -454,7 +454,6 @@ pub enum SchedulerMsg {
 pub struct CoreArgs {
     pub policy: Arc<dyn ScoringPolicy>,
     pub job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
-    pub kept: Vec<(String, AwaitingReclaim)>,
 }
 
 pub struct SchedulerCore {
@@ -1205,8 +1204,7 @@ impl Actor for CoreActor {
         _myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
-        let mut tracker = JobTracker::new();
-        tracker.hold_again(args.kept);
+        let tracker = JobTracker::new();
         Ok(SchedulerCore {
             pool: WorkerPool::with_job_policy(args.job_policy),
             tracker,

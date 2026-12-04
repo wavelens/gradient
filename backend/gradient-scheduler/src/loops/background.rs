@@ -5,7 +5,7 @@
  */
 
 use gradient_types::events::worker;
-use std::collections::HashSet;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,8 @@ use gradient_db::WorkerDb;
 use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_graph::{ConsistencyCheckDemotionFailed, Graph, RequeueScope, Transition};
-use gradient_types::ids::DispatchedJobId;
-use gradient_types::{DerivationBuildId, EvaluationId, RuntimeConfig};
+
+use gradient_types::{EvaluationId, RuntimeConfig};
 use gradient_util::supervision::{Pass, PassError};
 use gradient_wire::types::BuildFailureKind;
 use tracing::{debug, info, warn};
@@ -28,9 +28,7 @@ const LIVENESS_POLLS_PER_DEADLINE: u64 = 3;
 /// transition is then never mistaken for a dropped one.
 const LOST_COMPLETION_GRACE_SECS: i64 = 900;
 
-const ABANDONED_ASSIGNMENT_GRACE_SECS: i64 = 1800;
-
-const ABANDONED_ASSIGNMENT_SWEEP_LIMIT: u64 = 10_000;
+const DEAD_INSTANCE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 const ABORT_CONFIRM_GRACE: Duration = Duration::from_secs(300);
 
@@ -356,84 +354,97 @@ pub(crate) async fn worker_sample_pass(scheduler: &Scheduler) -> anyhow::Result<
     Ok(())
 }
 
-fn plan_abandoned_reap(
-    stale: &[(DispatchedJobId, Option<String>)],
-    untracked: &HashSet<String>,
-) -> Vec<DispatchedJobId> {
-    stale
-        .iter()
-        .filter(|(_, key)| match key {
-            Some(key) => untracked.contains(key),
-            None => true,
-        })
-        .map(|(id, _)| *id)
-        .collect()
-}
-
-pub(crate) struct AbandonedDispatchSweep {
+pub(crate) struct DeadInstanceTermination {
     pub(crate) scheduler: Arc<Scheduler>,
 }
 
-impl Pass for AbandonedDispatchSweep {
-    const NAME: &'static str = "abandoned-dispatch-sweep";
-    const BUDGET: Duration = super::CONSISTENCY_BUDGET;
+impl Pass for DeadInstanceTermination {
+    const NAME: &'static str = "dead-instance-termination";
+    const BUDGET: Duration = super::METRICS_BUDGET;
 
     fn period(&self) -> Duration {
-        super::EVAL_WATCHDOG_TICK
+        DEAD_INSTANCE_CHECK_INTERVAL
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        abandoned_assignment_pass(&self.scheduler)
+        dead_instance_pass(&self.scheduler)
             .await
             .map_err(Into::into)
     }
 }
 
-pub(crate) async fn abandoned_assignment_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
-    use gradient_entity::dispatched_job::{Column as CDispatchedJob, Entity as EDispatchedJob};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+pub(crate) async fn dead_instance_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
+    let grace = Duration::from_secs(scheduler.db.config.proto.assignment_reclaim_grace_secs);
+    let ended =
+        gradient_db::maintenance::recovery::end_dead_instances(&scheduler.db.worker_db, grace)
+            .await?;
+    for process in ended {
+        warn!(
+            server_instance = ?process.server_instance,
+            connections_closed = process.connections_closed,
+            cluster_attempts_closed = process.clusters.attempts_closed,
+            clusters_requeued = process.clusters.clusters_requeued,
+            clusters_aborted = process.clusters.clusters_aborted,
+            "ended a server instance whose process stopped"
+        );
+        crate::build::requeue_closed_keys(
+            &scheduler.db,
+            &scheduler.graph,
+            &process.clusters.job_keys_to_requeue,
+            &Default::default(),
+            gradient_graph::OrphanCause::ClusterAttemptEnded,
+        )
+        .await;
+        scheduler.build_kick.kick();
+    }
+    Ok(())
+}
 
+pub(crate) struct ClosedWorkerJobRequeuer {
+    pub(crate) scheduler: Arc<Scheduler>,
+}
+
+impl Pass for ClosedWorkerJobRequeuer {
+    const NAME: &'static str = "closed-worker-job-requeuer";
+    const BUDGET: Duration = super::CONSISTENCY_BUDGET;
+
+    fn period(&self) -> Duration {
+        UNRECLAIMED_JOB_SWEEP_PERIOD
+    }
+
+    async fn run(&self) -> Result<(), PassError> {
+        closed_worker_job_pass(&self.scheduler)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+pub(crate) async fn closed_worker_job_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
     scheduler.reap_overdue_aborts(ABORT_CONFIRM_GRACE).await;
 
-    let cutoff = gradient_types::now() - chrono::Duration::seconds(ABANDONED_ASSIGNMENT_GRACE_SECS);
-    let stale: Vec<(DispatchedJobId, Option<String>)> = EDispatchedJob::find()
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(CDispatchedJob::DispatchedAt.lt(cutoff))
-        .select_only()
-        .column(CDispatchedJob::Id)
-        .column(CDispatchedJob::JobId)
-        .limit(ABANDONED_ASSIGNMENT_SWEEP_LIMIT)
-        .into_tuple()
-        .all(&scheduler.db.worker_db)
+    let keys =
+        gradient_db::scheduling::assignment_record::abandon_open_assignments_for_inactive_workers(
+            &scheduler.db.worker_db,
+        )
         .await?;
-
-    if stale.is_empty() {
-        debug!("abandoned dispatch sweep clean");
+    if keys.is_empty() {
+        debug!("closed worker job sweep clean");
         return Ok(());
     }
-
-    let untracked: HashSet<String> = scheduler
-        .untracked(stale.iter().filter_map(|(_, k)| k.clone()).collect())
-        .await
-        .into_iter()
-        .collect();
-
-    let reap = plan_abandoned_reap(&stale, &untracked);
-    if reap.is_empty() {
-        return Ok(());
-    }
-
-    let reaped = gradient_db::scheduling::assignment_record::abandon_open_assignments(
-        &scheduler.db.worker_db,
-        &reap,
-    )
-    .await?;
 
     warn!(
-        rows = reaped,
-        grace_secs = ABANDONED_ASSIGNMENT_GRACE_SECS,
-        "closed dispatch rows whose job will never report"
+        rows = keys.len(),
+        "closed dispatch rows of workers that did not reconnect in time, re-queuing their jobs"
     );
+    crate::build::requeue_closed_keys(
+        &scheduler.db,
+        &scheduler.graph,
+        &keys,
+        &Default::default(),
+        gradient_graph::OrphanCause::WorkerLost,
+    )
+    .await;
+    scheduler.build_kick.kick();
     Ok(())
 }
 
@@ -443,15 +454,8 @@ pub(super) enum EvalRepair {
     Fail,
 }
 
-/// The tracker, not the database, is deciding what is still in flight. `untracked` is claiming
-/// every id during a core outage. A repair pass is then doing nothing instead of racing a returning
-/// scheduler.
-fn plan_eval_repairs(
-    lost: &[LostCompletion],
-    untracked: &HashSet<String>,
-) -> Vec<(EvaluationId, EvalRepair)> {
+fn plan_eval_repairs(lost: &[LostCompletion]) -> Vec<(EvaluationId, EvalRepair)> {
     lost.iter()
-        .filter(|l| untracked.contains(&crate::jobs::eval_job_key(l.evaluation, 0)))
         .filter_map(|l| {
             let repair = match l.outcome {
                 DispatchedJobOutcome::Completed => EvalRepair::Complete,
@@ -493,18 +497,8 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
         return Ok(());
     }
 
-    let untracked: HashSet<String> = scheduler
-        .untracked(
-            lost.iter()
-                .map(|l| crate::jobs::eval_job_key(l.evaluation, 0))
-                .collect(),
-        )
-        .await
-        .into_iter()
-        .collect();
-
     let mut repaired = 0;
-    for (evaluation, repair) in plan_eval_repairs(&lost, &untracked) {
+    for (evaluation, repair) in plan_eval_repairs(&lost) {
         warn!(
             evaluation_id = %evaluation,
             ?repair,
@@ -542,17 +536,6 @@ pub(crate) async fn eval_completion_watchdog_pass(scheduler: &Scheduler) -> anyh
     Ok(())
 }
 
-fn plan_stranded_requeue(
-    stranded: &[DerivationBuildId],
-    untracked: &HashSet<String>,
-) -> Vec<DerivationBuildId> {
-    stranded
-        .iter()
-        .copied()
-        .filter(|a| untracked.contains(&crate::jobs::build_job_key(*a)))
-        .collect()
-}
-
 pub(crate) struct StrandedBuildSweep {
     pub(crate) scheduler: Arc<Scheduler>,
 }
@@ -583,30 +566,15 @@ pub(crate) async fn stranded_build_pass(scheduler: &Scheduler) -> anyhow::Result
         return Ok(());
     }
 
-    let untracked: HashSet<String> = scheduler
-        .untracked(
-            stranded
-                .iter()
-                .map(|a| crate::jobs::build_job_key(*a))
-                .collect(),
-        )
-        .await
-        .into_iter()
-        .collect();
-    let shared_builds = plan_stranded_requeue(&stranded, &untracked);
-    if shared_builds.is_empty() {
-        return Ok(());
-    }
-
     warn!(
-        shared_builds = shared_builds.len(),
+        shared_builds = stranded.len(),
         grace_secs = LOST_COMPLETION_GRACE_SECS,
         "shared builds stranded in Building behind an abandoned dispatch - re-queuing"
     );
     scheduler
         .graph
         .transition(Transition::OrphanedBuilds {
-            shared_builds,
+            shared_builds: stranded,
             cause: gradient_graph::OrphanCause::WorkerLost,
             observed_peak_ram_mb: Default::default(),
         })
@@ -626,88 +594,20 @@ mod tests {
         }
     }
 
-    fn row(key: Option<&str>) -> (DispatchedJobId, Option<String>) {
-        (DispatchedJobId::now_v7(), key.map(str::to_owned))
-    }
-
     #[test]
-    fn abandoned_rows_are_reaped_only_when_untracked() {
-        let gone = row(Some("build:worker-vanished"));
-        let untracked = HashSet::from(["build:worker-vanished".to_string()]);
-        assert_eq!(
-            plan_abandoned_reap(std::slice::from_ref(&gone), &untracked),
-            vec![gone.0]
-        );
-
-        let legacy = row(None);
-        assert_eq!(
-            plan_abandoned_reap(std::slice::from_ref(&legacy), &HashSet::new()),
-            vec![legacy.0]
-        );
-    }
-
-    #[test]
-    fn tracked_rows_are_kept_through_a_scheduler_outage() {
-        let tracked = row(Some("build:still-going"));
-        assert!(plan_abandoned_reap(&[tracked], &HashSet::new()).is_empty());
-
-        let rows = vec![row(Some("build:a")), row(Some("eval:b"))];
-        assert!(plan_abandoned_reap(&rows, &HashSet::new()).is_empty());
-    }
-
-    #[test]
-    fn stranded_shared_builds_are_requeued_only_when_untracked() {
-        let shared_build = DerivationBuildId::now_v7();
-        assert!(plan_stranded_requeue(&[shared_build], &HashSet::new()).is_empty());
-
-        let untracked = HashSet::from([crate::jobs::build_job_key(shared_build)]);
-        assert_eq!(
-            plan_stranded_requeue(&[shared_build], &untracked),
-            vec![shared_build]
-        );
-    }
-
-    #[test]
-    fn eval_repairs_map_each_outcome_to_the_lost_transition() {
+    fn eval_repairs_map_each_outcome_to_the_lost_transition_and_skip_abandoned_rows() {
         let rows = vec![
             lost(DispatchedJobOutcome::Completed),
             lost(DispatchedJobOutcome::Failed),
+            lost(DispatchedJobOutcome::Abandoned),
         ];
-        let untracked = rows
-            .iter()
-            .map(|l| crate::jobs::eval_job_key(l.evaluation, 0))
-            .collect();
 
         assert_eq!(
-            plan_eval_repairs(&rows, &untracked),
+            plan_eval_repairs(&rows),
             vec![
                 (rows[0].evaluation, EvalRepair::Complete),
                 (rows[1].evaluation, EvalRepair::Fail),
             ]
         );
-    }
-
-    #[test]
-    fn eval_repairs_skip_tracked_abandoned_and_core_outage_rows() {
-        let tracked = lost(DispatchedJobOutcome::Completed);
-        let stranded = lost(DispatchedJobOutcome::Completed);
-        let untracked = HashSet::from([crate::jobs::eval_job_key(stranded.evaluation, 0)]);
-        assert_eq!(
-            plan_eval_repairs(&[tracked, stranded], &untracked),
-            vec![(stranded.evaluation, EvalRepair::Complete)]
-        );
-
-        let abandoned = vec![lost(DispatchedJobOutcome::Abandoned)];
-        let untracked: HashSet<String> = abandoned
-            .iter()
-            .map(|l| crate::jobs::eval_job_key(l.evaluation, 0))
-            .collect();
-        assert!(plan_eval_repairs(&abandoned, &untracked).is_empty());
-
-        let outage = vec![
-            lost(DispatchedJobOutcome::Completed),
-            lost(DispatchedJobOutcome::Failed),
-        ];
-        assert!(plan_eval_repairs(&outage, &HashSet::new()).is_empty());
     }
 }

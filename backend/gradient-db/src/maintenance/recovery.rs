@@ -4,410 +4,286 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::scheduling::assignment_record::{
-    abandon_open_cluster_assignments, build_job_key_sql, eval_job_key_sql,
-    no_open_assignment_predicate, open_assignment_keys,
+use std::time::Duration;
+
+use crate::advisory_locks::LIVE_SERVER_LOCK_CLASS;
+use crate::scheduling::cluster::{ClusterRecovery, close_ended_server_attempts};
+use crate::server_instance::liveness_advisory_lock_is_held;
+use crate::worker_connection::close_open_connections;
+use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
+use gradient_entity::worker_connection::{Column as CWorkerConnection, ConnectionCloseReason};
+use gradient_types::ServerInstanceId;
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter,
+    QuerySelect, TransactionTrait,
 };
-use crate::sql::StatusWrite;
-use gradient_entity::build::BuildStatus;
-use gradient_entity::build_attempt::AttemptOutcome;
-use gradient_entity::evaluation::EvaluationStatus;
-use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 
-use gradient_types::*;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeptAssignment {
-    pub assignment_id: DispatchedJobId,
-    pub worker_id: String,
-    pub job_key: String,
-}
-
-#[derive(Debug, Default)]
-pub struct RecoveryReport {
-    pub kept: Vec<KeptAssignment>,
-    pub attempts_aborted: u64,
-    pub builds_requeued: u64,
-    pub builds_unpromoted: u64,
-    pub evals_requeued: u64,
-    pub cluster_attempts_closed: u64,
-    pub kept_attempt_members: Vec<crate::scheduling::cluster::KeptAttemptMember>,
-    pub clusters_requeued: u64,
-    pub clusters_aborted: u64,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EndedServerProcess {
+    pub server_instance: Option<ServerInstanceId>,
     pub connections_closed: u64,
-}
-
-fn requeue_mid_flight_sql() -> String {
-    format!(
-        "UPDATE derivation_build SET status = {queued}, \
-         updated_at = (now() AT TIME ZONE 'UTC') \
-         WHERE status = {building} AND {unassigned} RETURNING derivation",
-        queued = crate::sql::status::to(BuildStatus::REQUEUE_MID_FLIGHT),
-        building = crate::sql::status::from(BuildStatus::REQUEUE_MID_FLIGHT),
-        unassigned = no_open_assignment_predicate(&build_job_key_sql("derivation_build.id")),
-    )
+    pub clusters: ClusterRecovery,
 }
 
 crate::sql_fn! {
-    REQUEUE_MID_FLIGHT = requeue_mid_flight_sql,
-        params = [],
-        tier = Sweep,
-        status_write = StatusWrite::build(BuildStatus::REQUEUE_MID_FLIGHT);
+    TRY_SERVER_PROCESS_LIVENESS_LOCK_SQL = || format!(
+        "SELECT pg_try_advisory_xact_lock({LIVE_SERVER_LOCK_CLASS}, $1::int4) AS locked"
+    ),
+        params = [Int(1)],
+        tier = Hot;
 }
 
-pub async fn recover_interrupted_work<C: ConnectionTrait>(
-    conn: &C,
-) -> Result<RecoveryReport, DbErr> {
-    // Rows of multi-node attempts that cannot be reclaimed close before the cluster recovery below.
-    // Rows of reclaimable multi-node attempts hold their work until workers report again or the end
-    // of reclaim grace. So do all other open rows.
-    let reclaimable = crate::scheduling::cluster::list_reclaimable_cluster_attempts(conn).await?;
-    abandon_open_cluster_assignments(conn, &reclaimable).await?;
-    let mut report = RecoveryReport {
-        kept: kept_assignments(conn).await?,
-        ..Default::default()
-    };
-
-    let now = now();
-    let res = gradient_entity::build_attempt::Entity::update_many()
-        .col_expr(
-            gradient_entity::build_attempt::Column::Outcome,
-            Expr::value(AttemptOutcome::Aborted),
-        )
-        .col_expr(
-            gradient_entity::build_attempt::Column::BuildFinishedAt,
-            Expr::value(now),
-        )
-        .filter(gradient_entity::build_attempt::Column::Outcome.eq(AttemptOutcome::Running))
-        .filter(Expr::cust(no_open_assignment_predicate(
-            &build_job_key_sql("\"build_attempt\".\"derivation_build\""),
-        )))
-        .exec(conn)
-        .await?;
-    report.attempts_aborted = res.rows_affected;
-
-    // The requeue is evaluating no gate, and nothing downstream is re-checking a `Queued` row.
-    // It must settle the rows from its own `RETURNING`.
-    // Their dependencies can have regressed while the server was down.
-    let requeued = crate::graph::promotion::returned_derivations(
-        conn.query_all_raw(REQUEUE_MID_FLIGHT.stmt()).await?,
-    );
-    report.builds_requeued = requeued.len() as u64;
-    report.builds_unpromoted = crate::graph::can_start::unpromote_ungated(conn, &requeued)
-        .await?
-        .len() as u64;
-    crate::task_board::dep_counts::bump_graph_version_for_derivations(conn, &requeued).await?;
-
-    report.evals_requeued = requeue_interrupted_evals(conn).await?;
-
-    let clusters = crate::scheduling::cluster::recover_cluster_attempts(conn, &reclaimable).await?;
-    report.cluster_attempts_closed = clusters.attempts_closed;
-    report.clusters_requeued = clusters.clusters_requeued;
-    report.clusters_aborted = clusters.clusters_aborted;
-    if !reclaimable.is_empty() {
-        report.kept_attempt_members =
-            crate::scheduling::cluster::list_open_multi_node_members(conn)
-                .await?
-                .into_iter()
-                .filter(|member| reclaimable.contains(&member.attempt))
-                .collect();
-    }
-
-    report.connections_closed = gradient_entity::worker_connection::Entity::update_many()
-        .col_expr(
-            gradient_entity::worker_connection::Column::DisconnectedAt,
-            Expr::value(now),
-        )
-        .filter(gradient_entity::worker_connection::Column::DisconnectedAt.is_null())
-        .exec(conn)
-        .await?
-        .rows_affected;
-
-    Ok(report)
+fn jobs_held_until(reclaim_grace: Duration) -> Result<Expr, DbErr> {
+    let grace =
+        chrono::TimeDelta::from_std(reclaim_grace).map_err(|e| DbErr::Custom(e.to_string()))?;
+    Ok(Expr::value(gradient_types::now() + grace))
 }
 
-async fn kept_assignments<C: ConnectionTrait>(conn: &C) -> Result<Vec<KeptAssignment>, DbErr> {
-    Ok(open_assignment_keys(conn)
-        .await?
-        .into_iter()
-        .map(|(assignment_id, job_key, worker_id)| KeptAssignment {
-            assignment_id,
-            worker_id,
-            job_key,
-        })
-        .collect())
-}
-
-async fn requeue_interrupted_evals<C: ConnectionTrait>(conn: &C) -> Result<u64, DbErr> {
-    let ids: Vec<EvaluationId> = EEvaluation::find()
+pub async fn end_dead_instances<C>(
+    db: &C,
+    reclaim_grace: Duration,
+) -> Result<Vec<EndedServerProcess>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction> + ConnectionTrait,
+{
+    let mut ended: Vec<EndedServerProcess> =
+        close_connections_without_server_instance(db, reclaim_grace)
+            .await?
+            .into_iter()
+            .collect();
+    let candidates: Vec<(ServerInstanceId, i32)> = EServerInstance::find()
         .select_only()
-        .column(CEvaluation::Id)
-        .filter(
-            CEvaluation::Status.is_in(EvaluationStatus::REQUEUE_INTERRUPTED.from.iter().copied()),
-        )
-        .filter(Expr::cust(no_open_assignment_predicate(&eval_job_key_sql(
-            "\"evaluation\".\"id\"",
-        ))))
+        .column(CServerInstance::Id)
+        .column(CServerInstance::LockNumber)
+        .filter(CServerInstance::EndedAt.is_null())
+        .filter(Expr::cust(format!(
+            "NOT {}",
+            liveness_advisory_lock_is_held("\"server_instance\".\"lock_number\"")
+        )))
         .into_tuple()
-        .all(conn)
+        .all(db)
         .await?;
-    if ids.is_empty() {
-        return Ok(0);
+    for (id, lock_number) in candidates {
+        if let Some(process) = end_dead_instance(db, id, lock_number, reclaim_grace).await? {
+            ended.push(process);
+        }
     }
 
-    let now = now();
-    let res = crate::status::evaluation_change(EvaluationStatus::REQUEUE_INTERRUPTED)
-        .col_expr(
-            CEvaluation::WaitingReason,
-            Expr::value(None::<serde_json::Value>),
-        )
-        .col_expr(CEvaluation::UpdatedAt, Expr::value(now))
-        .col_expr(
-            CEvaluation::GraphVersion,
-            Expr::col(CEvaluation::GraphVersion).add(1),
-        )
-        .filter(CEvaluation::Id.is_in(ids.clone()))
-        .exec(conn)
-        .await?;
+    Ok(ended)
+}
 
-    let subjects: Vec<uuid::Uuid> = ids.iter().map(|e| e.into_inner()).collect();
-    crate::status::record_phase_events(
-        conn,
-        crate::status::PhaseSubjectKind::Evaluation,
-        &subjects,
-        i16::from(EvaluationStatus::Queued),
-        now,
+pub async fn end_dead_instance<C>(
+    db: &C,
+    server_instance: ServerInstanceId,
+    lock_number: i32,
+    reclaim_grace: Duration,
+) -> Result<Option<EndedServerProcess>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    let locked = txn
+        .query_one_raw(TRY_SERVER_PROCESS_LIVENESS_LOCK_SQL.bind([lock_number.into()]))
+        .await?
+        .map(|r| r.try_get::<bool>("", "locked"))
+        .transpose()?
+        .unwrap_or(false);
+    let ended = locked
+        && EServerInstance::update_many()
+            .col_expr(CServerInstance::EndedAt, Expr::value(gradient_types::now()))
+            .filter(CServerInstance::Id.eq(server_instance))
+            .filter(CServerInstance::EndedAt.is_null())
+            .exec(&txn)
+            .await?
+            .rows_affected
+            == 1;
+    if !ended {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+
+    // All cleanup steps for ended server instances run here, in the same transaction as the
+    // `ended_at` write. Later steps add the outbox rows that the instance claimed, its evaluation
+    // holds and the rows of the cross-instance event feed.
+    let ended =
+        close_instance_connections_and_attempts(&txn, server_instance, reclaim_grace).await?;
+    txn.commit().await?;
+
+    Ok(Some(ended))
+}
+
+pub async fn close_instance_connections_and_attempts<C: ConnectionTrait>(
+    db: &C,
+    server_instance: ServerInstanceId,
+    reclaim_grace: Duration,
+) -> Result<EndedServerProcess, DbErr> {
+    let connections_closed = close_open_connections(
+        db,
+        CWorkerConnection::ServerInstance.eq(server_instance),
+        ConnectionCloseReason::ServerEnded,
+        jobs_held_until(reclaim_grace)?,
     )
     .await?;
+    let clusters = close_ended_server_attempts(db, Some(server_instance)).await?;
 
-    Ok(res.rows_affected)
+    Ok(EndedServerProcess {
+        server_instance: Some(server_instance),
+        connections_closed,
+        clusters,
+    })
+}
+
+async fn close_connections_without_server_instance<C>(
+    db: &C,
+    reclaim_grace: Duration,
+) -> Result<Option<EndedServerProcess>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    let connections_closed = close_open_connections(
+        &txn,
+        CWorkerConnection::ServerInstance.is_null(),
+        ConnectionCloseReason::ServerEnded,
+        jobs_held_until(reclaim_grace)?,
+    )
+    .await?;
+    let clusters = close_ended_server_attempts(&txn, None).await?;
+    txn.commit().await?;
+
+    let ended = EndedServerProcess {
+        server_instance: None,
+        connections_closed,
+        clusters,
+    };
+    Ok((ended != EndedServerProcess::default()).then_some(ended))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_fixtures::mock::mock_db;
+    use crate::server_instance::{ServerInstanceRow, register_server_instance};
+    use gradient_entity::ids::WorkerConnectionId;
+    use gradient_entity::server_instance::Model as MServerInstance;
+    use gradient_entity::worker_connection::{
+        Entity as EWorkerConnection, Model as MWorkerConnection,
+    };
+    use gradient_fixtures::shape::shape;
+    use gradient_util::shutdown::Shutdown;
 
-    use gradient_entity::ids::EvaluationId;
-    use sea_orm::{DatabaseConnection, MockExecResult, Value};
-    use std::collections::BTreeMap;
+    const GRACE: Duration = Duration::from_secs(600);
 
-    type Row = BTreeMap<String, Value>;
-
-    fn derivation_row(derivation: DerivationId) -> Row {
-        BTreeMap::from([(
-            "derivation".to_owned(),
-            Value::from(derivation.into_inner()),
-        )])
-    }
-
-    fn unpromoted_row(derivation: DerivationId) -> Row {
-        BTreeMap::from([
-            (
-                "derivation".to_owned(),
-                Value::from(derivation.into_inner()),
-            ),
-            (
-                "from_status".to_owned(),
-                Value::from(crate::sql::status::build(BuildStatus::Queued)),
-            ),
-            (
-                "to_status".to_owned(),
-                Value::from(crate::sql::status::build(BuildStatus::Created)),
-            ),
-        ])
-    }
-
-    fn kept_row(kept: &KeptAssignment) -> Row {
-        BTreeMap::from([
-            (
-                "id".to_owned(),
-                Value::from(kept.assignment_id.into_inner()),
-            ),
-            ("job_id".to_owned(), Value::from(kept.job_key.clone())),
-            ("worker_id".to_owned(), Value::from(kept.worker_id.clone())),
-        ])
-    }
-
-    fn eval_row() -> Row {
-        BTreeMap::from([(
-            "id".to_owned(),
-            Value::from(EvaluationId::now_v7().into_inner()),
-        )])
-    }
-
-    fn affected(rows_affected: u64) -> MockExecResult {
-        MockExecResult {
-            last_insert_id: 0,
-            rows_affected,
+    fn identity(storage: &str) -> ServerInstanceRow {
+        ServerInstanceRow {
+            host_name: "host".into(),
+            version: "test".into(),
+            storage_identity: storage.into(),
+            secrets_fingerprint: "fingerprint".into(),
         }
     }
 
-    fn idle_db(kept: Vec<Row>) -> DatabaseConnection {
-        mock_db()
-            .append_query_results([Vec::<Row>::new()])
-            .append_exec_results([affected(0), affected(0)])
-            .append_query_results([kept])
-            .append_query_results([Vec::<Row>::new()])
-            .append_query_results([Vec::<Row>::new()])
-            .append_exec_results([0, 0, 0, 0].map(affected))
-            .append_query_results([Vec::<Row>::new()])
-            .append_exec_results([affected(0)])
-            .into_connection()
-    }
-
-    async fn recovered_sql(db: DatabaseConnection) -> Vec<String> {
-        recover_interrupted_work(&db).await.unwrap();
-
-        db.into_transaction_log()
-            .iter()
-            .flat_map(|t| t.statements())
-            .map(|s| s.sql.clone())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn all_operations_populate_report() {
-        let mid_flight = DerivationId::now_v7();
-        let db = mock_db()
-            .append_query_results([Vec::<Row>::new()])
-            .append_exec_results([affected(1), affected(3)])
-            .append_query_results([Vec::<Row>::new()])
-            .append_query_results([vec![
-                derivation_row(mid_flight),
-                derivation_row(DerivationId::now_v7()),
-            ]])
-            .append_query_results([vec![unpromoted_row(mid_flight)]])
-            .append_exec_results([affected(1)])
-            .append_query_results([vec![eval_row()]])
-            .append_exec_results([affected(1)])
-            .append_query_results([crate::test_ctx::inserted_phase_event()])
-            .append_exec_results([1, 0, 0, 1].map(affected))
-            .append_query_results([Vec::<Row>::new()])
-            .append_exec_results([affected(0)])
-            .into_connection();
-
-        let report = recover_interrupted_work(&db).await.unwrap();
-
-        assert_eq!(report.attempts_aborted, 3);
-        assert_eq!(report.builds_requeued, 2);
-        assert_eq!(report.builds_unpromoted, 1);
-        assert_eq!(report.evals_requeued, 1);
-        assert_eq!(report.cluster_attempts_closed, 1);
-        assert_eq!(report.clusters_requeued, 1);
-        assert_eq!(report.clusters_aborted, 0);
-
-        let log = db.into_transaction_log();
-        let eval_updates: Vec<_> = log
-            .iter()
-            .flat_map(|t| t.statements())
-            .filter(|s| s.sql.starts_with("UPDATE \"evaluation\""))
-            .collect();
-        assert_eq!(eval_updates.len(), 1, "{eval_updates:?}");
-        assert_eq!(
-            eval_updates[0].values.as_ref().map(|v| v.0[0].clone()),
-            Some(Value::Int(Some(i32::from(EvaluationStatus::Queued)))),
-            "an interrupted evaluation is queued again, not aborted"
-        );
+    async fn open_connection(
+        conn: &impl ConnectionTrait,
+        worker: &str,
+        server_instance: Option<ServerInstanceId>,
+    ) -> WorkerConnectionId {
+        crate::rows::insert::<EWorkerConnection, _>(
+            conn,
+            MWorkerConnection {
+                id: WorkerConnectionId::now_v7(),
+                worker_id: worker.into(),
+                connected_at: gradient_types::now(),
+                capabilities: serde_json::json!({}),
+                server_instance,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the connection is written")
+        .id
     }
 
     #[tokio::test]
-    async fn open_assignments_are_kept_and_cluster_ones_close() {
-        let kept = KeptAssignment {
-            assignment_id: DispatchedJobId::now_v7(),
-            worker_id: "w1".into(),
-            job_key: format!("build:{}", DerivationBuildId::now_v7()),
-        };
-        let db = idle_db(vec![kept_row(&kept)]);
-
-        let report = recover_interrupted_work(&db).await.unwrap();
-
-        assert_eq!(report.kept, vec![kept]);
-        let sql: Vec<String> = db
-            .into_transaction_log()
-            .iter()
-            .flat_map(|t| t.statements())
-            .map(|s| s.sql.clone())
-            .collect();
-        let closes: Vec<_> = sql
-            .iter()
-            .filter(|s| s.starts_with("UPDATE \"dispatched_job\""))
-            .collect();
-        assert_eq!(closes.len(), 1, "{sql:?}");
-        assert!(closes[0].contains("cluster_attempt IS NOT NULL"), "{sql:?}");
-        let close = sql
-            .iter()
-            .position(|s| s.starts_with("UPDATE \"dispatched_job\""))
-            .unwrap();
-        let select = sql
-            .iter()
-            .position(|s| s.starts_with("SELECT") && s.contains("FROM \"dispatched_job\""))
-            .expect("recovery reads the open rows it keeps");
-        assert!(close < select, "{sql:?}");
-    }
-
-    #[tokio::test]
-    async fn only_builds_without_an_open_assignment_are_requeued() {
-        let sql = recovered_sql(idle_db(Vec::new())).await;
-
-        let requeue = sql
-            .iter()
-            .find(|s| s.contains("UPDATE derivation_build SET status"))
-            .expect("recovery requeues the mid-flight shared builds");
-        assert!(
-            requeue.contains(&no_open_assignment_predicate(&build_job_key_sql(
-                "derivation_build.id"
-            ))),
-            "{requeue}"
-        );
-        let attempts = sql
-            .iter()
-            .find(|s| s.starts_with("UPDATE \"build_attempt\""))
-            .expect("recovery aborts running attempts");
-        assert!(
-            attempts.contains(&no_open_assignment_predicate(&build_job_key_sql(
-                "\"build_attempt\".\"derivation_build\""
-            ))),
-            "{attempts}"
-        );
-        let evals = sql
-            .iter()
-            .find(|s| s.starts_with("SELECT \"evaluation\""))
-            .expect("recovery reads the interrupted evaluations");
-        assert!(
-            evals.contains(&no_open_assignment_predicate(&eval_job_key_sql(
-                "\"evaluation\".\"id\""
-            ))),
-            "{evals}"
-        );
-    }
-
-    #[tokio::test]
-    async fn clusters_recover_after_the_evaluations_they_hold() {
-        let sql = recovered_sql(idle_db(Vec::new())).await;
-
-        let evals = sql
-            .iter()
-            .position(|s| s.contains("FROM \"evaluation\""))
-            .expect("4a");
-        let clusters = sql
-            .iter()
-            .position(|s| s.starts_with("UPDATE \"cluster_job\""))
-            .expect("step 5");
-        assert!(evals < clusters, "{sql:?}");
-    }
-
-    #[tokio::test]
-    async fn nothing_is_reported_without_interrupted_work() {
-        let report = recover_interrupted_work(&idle_db(Vec::new()))
+    async fn only_an_instance_whose_lock_is_free_ends_with_its_own_connections() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let shutdown = Shutdown::new();
+        let live = register_server_instance(&conn, identity("s3:bucket"), &shutdown)
             .await
-            .unwrap();
+            .expect("the instance registers");
+        let refused = register_server_instance(&conn, identity("local:other"), &shutdown).await;
+        let dead = crate::rows::insert::<EServerInstance, _>(
+            &conn,
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_000,
+                started_at: gradient_types::now(),
+                ended_at: None,
+                host_name: "host".into(),
+                version: "test".into(),
+                storage_identity: "local:other".into(),
+                secrets_fingerprint: "fingerprint".into(),
+            },
+        )
+        .await
+        .expect("the dead instance is written")
+        .id;
+        let on_live = open_connection(&conn, "w1", Some(live.id())).await;
+        let on_dead = open_connection(&conn, "w2", Some(dead)).await;
+        let unowned = open_connection(&conn, "w3", None).await;
 
-        assert!(report.kept.is_empty());
-        assert_eq!(report.attempts_aborted, 0);
-        assert_eq!(report.builds_requeued, 0);
-        assert_eq!(report.builds_unpromoted, 0);
-        assert_eq!(report.evals_requeued, 0);
+        let ended = end_dead_instances(&conn, GRACE)
+            .await
+            .expect("the pass runs");
+        let again = end_dead_instances(&conn, GRACE)
+            .await
+            .expect("the pass runs");
+        let rows = |id| {
+            let db = &db;
+            async move {
+                db.find::<EWorkerConnection>(id)
+                    .await
+                    .expect("the connection")
+            }
+        };
+        let (live_row, dead_row, unowned_row) = (
+            rows(on_live).await,
+            rows(on_dead).await,
+            rows(unowned).await,
+        );
+        let instances = db.rows::<EServerInstance>().await;
+        let released = live.release_lock_and_end_instance(&conn, GRACE).await;
+        let live_ended = db
+            .find::<EServerInstance>(live.id())
+            .await
+            .expect("the instance")
+            .ended_at;
+        shutdown.cancel();
+        db.finish().await;
+
+        assert!(refused.is_err(), "a different storage refuses to start");
+        assert_eq!(
+            ended
+                .iter()
+                .map(|e| (e.server_instance, e.connections_closed))
+                .collect::<Vec<_>>(),
+            [(None, 1), (Some(dead), 1)]
+        );
+        assert!(again.is_empty());
+        assert!(live_row.disconnected_at.is_none());
+        for row in [&dead_row, &unowned_row] {
+            assert!(row.disconnected_at.is_some());
+            assert_eq!(row.reason, Some(ConnectionCloseReason::ServerEnded));
+            assert!(row.jobs_held_until > row.disconnected_at);
+        }
+        let ended_ids: Vec<_> = instances
+            .iter()
+            .filter(|i| i.ended_at.is_some())
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ended_ids, [dead]);
+        assert!(released.expect("the release runs").is_some());
+        assert!(live_ended.is_some());
     }
 }

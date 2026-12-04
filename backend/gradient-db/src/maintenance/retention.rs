@@ -60,12 +60,12 @@ crate::sql! {
         tier = Sweep;
 
     PRUNE_WORKER_CONNECTION = "DELETE FROM worker_connection WHERE id IN \
-        (SELECT c.id FROM worker_connection c \
-         WHERE c.disconnected_at < $1 \
-            OR (c.disconnected_at IS NULL AND c.connected_at < $1 \
-                AND EXISTS (SELECT 1 FROM worker_connection n \
-                            WHERE n.worker_id = c.worker_id AND n.connected_at > c.connected_at)) \
-         LIMIT $2)",
+        (SELECT id FROM worker_connection WHERE disconnected_at < $1 LIMIT $2)",
+        params = [Now, Int(PRUNE_BATCH)],
+        tier = Sweep;
+
+    PRUNE_SERVER_INSTANCE = "DELETE FROM server_instance WHERE id IN \
+        (SELECT id FROM server_instance WHERE ended_at < $1 LIMIT $2)",
         params = [Now, Int(PRUNE_BATCH)],
         tier = Sweep;
 
@@ -159,6 +159,7 @@ static HISTORIES: &[&Query] = &[
     &PRUNE_DISPATCHED_JOB,
     &PRUNE_PENDING_DELIVERY,
     &PRUNE_WORKER_CONNECTION,
+    &PRUNE_SERVER_INSTANCE,
     &PRUNE_WEBHOOK_DELIVERY,
     &PRUNE_TASK_ACTION_DELIVERY,
     &PRUNE_SESSION,
@@ -443,7 +444,7 @@ mod tests {
         for (worker, connected_at, disconnected_at) in [
             ("w1", old, Some(old)),
             ("w2", old, Some(fresh)),
-            ("w3", old, None),
+            ("w3", old, Some(old)),
             ("w3", fresh, None),
             ("w4", old, None),
         ] {
@@ -457,7 +458,7 @@ mod tests {
                     connected_at,
                     disconnected_at,
                     capabilities: serde_json::json!({}),
-                    reason: None,
+                    ..Default::default()
                 },
             )
             .await

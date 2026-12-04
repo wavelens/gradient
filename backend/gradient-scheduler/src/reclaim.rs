@@ -5,7 +5,6 @@
  */
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
 use gradient_db::exec_jobs::dispatch::started as started_exec_jobs;
 use gradient_db::lookup::by_ids;
@@ -13,21 +12,13 @@ use gradient_db::scheduling::assignment_record::{
     abandon_open_assignments, assignment_rows, eval_of_key, exec_job_of_key,
     move_open_jobs_to_connection, shared_build_of_key,
 };
-use gradient_db::scheduling::cluster::{
-    KeptAttemptMember, list_open_multi_node_members, resolve_cluster_attempt,
-};
-use gradient_entity::cluster_attempt::ClusterAttemptOutcome;
-use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_graph::OrphanCause;
 use gradient_types::*;
-use gradient_wire::types::ClusterPeer;
 use tracing::warn;
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
-use crate::cluster::{AttemptMember, AttemptState, ExecCluster, PendingCluster};
-use crate::job_handlers::exec_status::lose_open_attempt;
 use crate::jobs::{
     AwaitingReclaim, HeldReclaim, PendingJob, Reattached, RefusedAndRevokedReattachedJobs,
 };
@@ -339,103 +330,6 @@ impl Scheduler {
             .await
             .unwrap_or_default();
         self.requeue_held(unlisted).await;
-    }
-}
-
-fn awaiting_job(
-    job_key: String,
-    worker: String,
-    assignment_id: DispatchedJobId,
-    deadline: Instant,
-) -> (String, AwaitingReclaim) {
-    let held = AwaitingReclaim {
-        worker,
-        assignment_id,
-        job: None,
-        deadline,
-        observed_peak_ram_mb: None,
-        cluster_attempt_id: None,
-    };
-    (job_key, held)
-}
-
-fn group_members_by_attempt(
-    rows: Vec<KeptAttemptMember>,
-) -> HashMap<ClusterAttemptId, Vec<KeptAttemptMember>> {
-    let mut attempts: HashMap<ClusterAttemptId, Vec<KeptAttemptMember>> = HashMap::new();
-    for row in rows {
-        attempts.entry(row.attempt).or_default().push(row);
-    }
-    attempts
-}
-
-fn held_members(
-    attempt: ClusterAttemptId,
-    members: Vec<KeptAttemptMember>,
-    jobs: Vec<PendingJob>,
-    deadline: Instant,
-) -> Vec<(String, AwaitingReclaim)> {
-    members
-        .into_iter()
-        .zip(jobs)
-        .map(|(m, job)| {
-            let (key, mut held) = awaiting_job(m.job_id, m.worker_id, m.assignment_id, deadline);
-            held.job = Some(job);
-            held.cluster_attempt_id = Some(attempt);
-            (key, held)
-        })
-        .collect()
-}
-
-fn rebuild_attempt_state(members: &[KeptAttemptMember], jobs: &[PendingJob]) -> AttemptState {
-    let cluster = members[0].cluster_job;
-    let mut roster: Vec<ClusterPeer> = members
-        .iter()
-        .map(|m| ClusterPeer {
-            role: m.role.clone(),
-            index: m.node_index as u32,
-            worker: m.worker_id.clone(),
-            zone: None,
-            endpoint: m.guest_address.clone(),
-        })
-        .collect();
-    roster.sort_by_key(|peer| peer.index);
-    AttemptState {
-        cluster,
-        parked: PendingCluster {
-            id: cluster,
-            same_zone: false,
-            queued_at: now(),
-            startable_since: None,
-            expected: 0,
-            members: Vec::new(),
-            not_before: None,
-        },
-        members: members
-            .iter()
-            .map(|m| AttemptMember {
-                job_id: m.job_id.clone(),
-                assignment_id: m.assignment_id,
-                worker: m.worker_id.clone(),
-                role: m.role.clone(),
-                index: m.node_index as u32,
-                primary: m.primary,
-                accepted: true,
-                report: None,
-                settled: false,
-            })
-            .collect(),
-        roster,
-        deadline: Instant::now(),
-        started: true,
-        all_accepted: true,
-        verdict: None,
-        resolving: false,
-        resolution: None,
-        resolved_at: None,
-        split: false,
-        planned: false,
-        exec: ExecCluster::of(jobs),
     }
 }
 

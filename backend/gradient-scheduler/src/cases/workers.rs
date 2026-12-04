@@ -14,6 +14,7 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
+use gradient_entity::worker_connection::ConnectionCloseReason;
 use gradient_entity::worker_sample::WorkerSampleState;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::ProjectAccess;
@@ -1935,10 +1936,20 @@ async fn w33_a_server_restart_keeps_a_running_build_for_its_worker() {
         "after 3: the reattached job builds A"
     );
     assert_eq!(reclaimed.unknown, vec![], "after 3: reclaimed.unknown");
+    let open_connection = case
+        .connections(W1)
+        .await
+        .into_iter()
+        .find(|row| row.disconnected_at.is_none())
+        .map(|row| row.id);
+    let (mut rows, attempts, build) = before;
+    for row in &mut rows {
+        row.worker_connection = open_connection;
+    }
     assert_eq!(
         state_of(&case, A).await,
-        before,
-        "after 3: row, attempt and build unchanged"
+        (rows, attempts, build),
+        "after 3: row moved to the new connection, attempt and build unchanged"
     );
     case.check("step 3").await;
 
@@ -1966,8 +1977,8 @@ async fn w34_a_restart_requeues_what_nobody_reclaims_after_the_grace() {
     let (a, a1) = building_on_w1(&case).await;
 
     case.restart_server().await;
-    case.requeue_unreclaimed_after(Duration::from_secs(600))
-        .await;
+    case.expire_job_holds().await;
+    case.run_closed_worker_job_pass().await;
     assert_eq!(
         closes(&case.assignments(&a).await),
         vec![(a1, Some(DispatchedJobOutcome::Abandoned))],
@@ -2128,8 +2139,8 @@ async fn w38_a_restarted_core_still_requeues_a_held_build_after_the_grace() {
     case.disconnect(W1).await;
 
     case.respawn_core().await;
-    case.requeue_unreclaimed_after(Duration::from_secs(600))
-        .await;
+    case.expire_job_holds().await;
+    case.run_closed_worker_job_pass().await;
     assert_eq!(
         closes(&case.assignments(&a).await),
         vec![(a1, Some(DispatchedJobOutcome::Abandoned))],
@@ -2257,6 +2268,118 @@ fn reattached_keys(reclaimed: &Reclaimed) -> Vec<(String, DispatchedJobId)> {
         .iter()
         .map(|job| (job.job_id.clone(), job.assignment_id))
         .collect()
+}
+
+#[tokio::test]
+async fn w49_a_worker_moved_to_another_instance_closes_its_first_instance_row() {
+    let case = SchedulerCase::start(shape()).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_all()).await;
+
+    second.connect(W1, w_all()).await;
+    let rows = case.connections(W1).await;
+    let [first, moved] = rows.as_slice() else {
+        panic!("after 1: worker_connection(W1) has 2 rows, got {rows:?}");
+    };
+    assert_eq!(
+        (
+            first.server_instance,
+            first.disconnected_at.is_some(),
+            first.reason
+        ),
+        (
+            Some(case.scheduler.db.server_instance_id),
+            true,
+            Some(ConnectionCloseReason::Moved)
+        ),
+        "after 1: the row on the first instance"
+    );
+    assert_eq!(
+        (moved.server_instance, moved.disconnected_at),
+        (Some(second.scheduler.db.server_instance_id), None),
+        "after 1: the row on the second instance"
+    );
+    second.check("step 1").await;
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w50_stopped_instance_build_requeued_after_hold() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT).one(
+        EvaluationId::now_v7(),
+        B,
+        B_OUT,
+    ))
+    .await;
+    let second = case.second_instance().await;
+    case.connect(W2, w_build()).await;
+    case.admit_startable_moves().await;
+    let first_build = case
+        .request_job(W2, JobKind::Build)
+        .await
+        .expect("after 1: W2 gets a build on the first instance");
+    second.connect_reclaiming(W1, w_build()).await;
+    second.resync_startable_set().await;
+    let second_build = second
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("after 1: W1 gets a build on the second instance");
+    let (kept, lost) = (
+        first_build.job_id().to_owned(),
+        second_build.job_id().to_owned(),
+    );
+    drain_signals(&case, &[W2]);
+    drain_signals(&second, &[W1]);
+
+    second.write_stopped_instance_unlocked().await;
+    case.run_dead_instance_pass().await;
+    let rows = case.connections(W1).await;
+    assert!(
+        matches!(rows.as_slice(), [row]
+            if row.reason == Some(ConnectionCloseReason::ServerEnded) && row.jobs_held_until.is_some()),
+        "after 2: the W1 row of the stopped instance closes and holds its jobs, got {rows:?}"
+    );
+    assert!(
+        case.connections(W2)
+            .await
+            .iter()
+            .all(|row| row.disconnected_at.is_none()),
+        "after 2: the W2 row of the running instance stays open"
+    );
+    case.run_closed_worker_job_pass().await;
+    assert_eq!(
+        closes(&case.assignments(&lost).await),
+        vec![(second_build.assignment_id(), None)],
+        "after 2: the held row stays open"
+    );
+
+    case.expire_job_holds().await;
+    case.run_closed_worker_job_pass().await;
+    assert_eq!(
+        closes(&case.assignments(&lost).await),
+        vec![(
+            second_build.assignment_id(),
+            Some(DispatchedJobOutcome::Abandoned)
+        )],
+        "after 3: the row of the stopped instance closes"
+    );
+    assert_eq!(
+        closes(&case.assignments(&kept).await),
+        vec![(first_build.assignment_id(), None)],
+        "after 3: the row of the running instance stays open"
+    );
+    let lost_path = if lost == case.key(A).await { A } else { B };
+    assert_eq!(
+        case.sb(lost_path).await.status,
+        BuildStatus::Queued,
+        "after 3: the build of the stopped instance is queued again"
+    );
+    case.check("step 3").await;
+
+    second.finish().await;
+    case.finish().await;
 }
 
 async fn building_on_w1(case: &SchedulerCase) -> (String, DispatchedJobId) {

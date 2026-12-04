@@ -5,6 +5,7 @@
  */
 
 use super::membership::{abort_dead_queued_clusters, dead_member_of_cluster};
+use crate::scheduling::assignment_record::abandon_open_returning_keys;
 use gradient_entity::cluster_attempt::{
     ClusterAttemptOutcome, Column as CClusterAttempt, Entity as EClusterAttempt,
 };
@@ -12,11 +13,12 @@ use gradient_entity::cluster_job::{
     ClusterJobStatus, Column as CClusterJob, Entity as EClusterJob,
 };
 use gradient_entity::cluster_member::{Column as CClusterMember, Entity as EClusterMember};
-use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, ClusterMemberId, DispatchedJobId};
+use gradient_entity::dispatched_job::Column as CDispatchedJob;
+use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, ClusterMemberId, ServerInstanceId};
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, DeleteMany, EntityTrait, ExprTrait, FromQueryResult,
-    QueryFilter, QuerySelect,
+    ColumnTrait, ConnectionTrait, DbErr, DeleteMany, EntityTrait, ExprTrait, QueryFilter,
+    QuerySelect,
 };
 
 pub const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -152,90 +154,57 @@ pub struct ClusterRecovery {
     pub attempts_closed: u64,
     pub clusters_requeued: u64,
     pub clusters_aborted: u64,
+    pub job_keys_to_requeue: Vec<String>,
 }
 
-const EVERY_MEMBER_RUNS_ITS_VM: &str = r#"NOT EXISTS (
-SELECT 1 FROM cluster_member m
-WHERE m.cluster_job = "cluster_attempt"."cluster_job"
-  AND NOT EXISTS (
-    SELECT 1 FROM dispatched_job d
-    JOIN exec_job_attempt ea ON ea.assignment_id = d.id
-    WHERE d.cluster_attempt = "cluster_attempt"."id" AND d.finished_at IS NULL
-      AND ea.ended_at IS NULL AND ea.exec_job = m.exec_job))"#;
+fn attempt_owned_by(server_instance: Option<ServerInstanceId>) -> Expr {
+    let rows = "SELECT 1 FROM dispatched_job dj \
+         LEFT JOIN worker_connection wc ON wc.id = dj.worker_connection \
+         WHERE dj.cluster_attempt = \"cluster_attempt\".\"id\"";
+    match server_instance {
+        Some(id) => Expr::cust_with_values(
+            format!("EXISTS ({rows} AND wc.server_instance = $1)"),
+            [sea_orm::Value::from(id.into_inner())],
+        ),
+        None => Expr::cust(format!("EXISTS ({rows} AND wc.server_instance IS NULL)")),
+    }
+}
 
-pub async fn list_reclaimable_cluster_attempts<C: ConnectionTrait>(
+pub async fn close_ended_server_attempts<C: ConnectionTrait>(
     conn: &C,
-) -> Result<Vec<ClusterAttemptId>, DbErr> {
-    let running_without_dead_member = Query::select()
-        .column(CClusterJob::Id)
-        .from(EClusterJob)
-        .and_where(
-            Expr::col((EClusterJob, CClusterJob::Status)).eq(i16::from(ClusterJobStatus::Running)),
-        )
-        .and_where(Expr::exists(dead_member_of_cluster()).not())
-        .to_owned();
-
-    EClusterAttempt::find()
+    server_instance: Option<ServerInstanceId>,
+) -> Result<ClusterRecovery, DbErr> {
+    let attempts: Vec<(ClusterAttemptId, ClusterJobId)> = EClusterAttempt::find()
         .select_only()
         .column(CClusterAttempt::Id)
+        .column(CClusterAttempt::ClusterJob)
         .filter(CClusterAttempt::FinishedAt.is_null())
-        .filter(CClusterAttempt::StartedAt.is_not_null())
-        .filter(CClusterAttempt::ClusterJob.in_subquery(running_without_dead_member))
-        .filter(Expr::cust(EVERY_MEMBER_RUNS_ITS_VM))
+        .filter(attempt_owned_by(server_instance))
         .into_tuple()
         .all(conn)
-        .await
-}
+        .await?;
+    if attempts.is_empty() {
+        return Ok(ClusterRecovery::default());
+    }
+    let (attempts, clusters): (Vec<ClusterAttemptId>, Vec<ClusterJobId>) =
+        attempts.into_iter().unzip();
 
-crate::sql! {
-    OPEN_MULTI_NODE_MEMBERS = r#"
-SELECT d.id AS assignment_id, d.job_id, d.worker_id, a.id AS attempt, a.cluster_job,
-       m.role, m."primary", j.node_index, ea.guest_address
-FROM dispatched_job d
-JOIN cluster_attempt a ON a.id = d.cluster_attempt
-JOIN exec_job_attempt ea ON ea.assignment_id = d.id
-JOIN exec_job j ON j.id = ea.exec_job
-JOIN cluster_member m ON m.cluster_job = a.cluster_job AND m.exec_job = j.id
-WHERE d.finished_at IS NULL AND d.job_id IS NOT NULL AND ea.ended_at IS NULL
-  AND a.finished_at IS NULL AND a.started_at IS NOT NULL"#,
-        params = [],
-        tier = Sweep;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
-pub struct KeptAttemptMember {
-    pub assignment_id: DispatchedJobId,
-    pub job_id: String,
-    pub worker_id: String,
-    pub attempt: ClusterAttemptId,
-    pub cluster_job: ClusterJobId,
-    pub role: String,
-    pub primary: bool,
-    pub node_index: i16,
-    pub guest_address: Option<String>,
-}
-
-pub async fn list_open_multi_node_members<C: ConnectionTrait>(
-    conn: &C,
-) -> Result<Vec<KeptAttemptMember>, DbErr> {
-    KeptAttemptMember::find_by_statement(OPEN_MULTI_NODE_MEMBERS.stmt())
-        .all(conn)
-        .await
-}
-
-pub async fn recover_cluster_attempts<C: ConnectionTrait>(
-    conn: &C,
-    kept: &[ClusterAttemptId],
-) -> Result<ClusterRecovery, DbErr> {
+    let job_keys_to_requeue = abandon_open_returning_keys(
+        conn,
+        CDispatchedJob::ClusterAttempt.is_in(attempts.iter().copied()),
+    )
+    .await?;
     let unstarted =
-        close_open_attempts(conn, true, kept, ClusterAttemptOutcome::PrepareFailed).await?;
-    let started = close_open_attempts(conn, false, kept, ClusterAttemptOutcome::Aborted).await?;
+        close_open_attempts(conn, &attempts, true, ClusterAttemptOutcome::PrepareFailed).await?;
+    let started =
+        close_open_attempts(conn, &attempts, false, ClusterAttemptOutcome::Aborted).await?;
     let aborted = EClusterJob::update_many()
         .col_expr(
             CClusterJob::Status,
             Expr::value(i16::from(ClusterJobStatus::Aborted)),
         )
         .col_expr(CClusterJob::UpdatedAt, Expr::value(gradient_types::now()))
+        .filter(CClusterJob::Id.is_in(clusters.iter().copied()))
         .filter(CClusterJob::Status.eq(ClusterJobStatus::Running))
         .filter(Expr::exists(dead_member_of_cluster()))
         .exec(conn)
@@ -248,6 +217,7 @@ pub async fn recover_cluster_attempts<C: ConnectionTrait>(
         )
         .col_expr(CClusterJob::AttemptsOutsideBudget, counted_outside_budget())
         .col_expr(CClusterJob::UpdatedAt, Expr::value(gradient_types::now()))
+        .filter(CClusterJob::Id.is_in(clusters.iter().copied()))
         .filter(CClusterJob::Status.eq(ClusterJobStatus::Running))
         .filter(
             CClusterJob::Id.not_in_subquery(
@@ -267,13 +237,14 @@ pub async fn recover_cluster_attempts<C: ConnectionTrait>(
         attempts_closed: unstarted + started,
         clusters_requeued: requeued,
         clusters_aborted: aborted + dead_queued,
+        job_keys_to_requeue,
     })
 }
 
 async fn close_open_attempts<C: ConnectionTrait>(
     conn: &C,
+    attempts: &[ClusterAttemptId],
     unstarted: bool,
-    kept: &[ClusterAttemptId],
     outcome: ClusterAttemptOutcome,
 ) -> Result<u64, DbErr> {
     let started = if unstarted {
@@ -287,9 +258,9 @@ async fn close_open_attempts<C: ConnectionTrait>(
             Expr::value(gradient_types::now()),
         )
         .col_expr(CClusterAttempt::Outcome, Expr::value(i16::from(outcome)))
+        .filter(CClusterAttempt::Id.is_in(attempts.iter().copied()))
         .filter(CClusterAttempt::FinishedAt.is_null())
         .filter(started)
-        .filter(CClusterAttempt::Id.is_not_in(kept.iter().copied()))
         .exec(conn)
         .await?;
 
@@ -370,17 +341,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_recovery_closes_open_attempts_requeues_running_and_aborts_dead_member() {
+    async fn an_ended_server_closes_only_its_own_attempts_requeues_running_and_aborts_dead_member()
+    {
         use gradient_entity::evaluation::EvaluationStatus;
+        use gradient_entity::ids::{ServerInstanceId, WorkerConnectionId};
 
         let now = gradient_types::now();
-        let (alive, dead_running, dead_queued, idle) = (
+        let (alive, dead_running, dead_queued, idle, other) = (
+            ClusterJobId::now_v7(),
             ClusterJobId::now_v7(),
             ClusterJobId::now_v7(),
             ClusterJobId::now_v7(),
             ClusterJobId::now_v7(),
         );
-        let (started, unstarted, finished) = (
+        let (started, unstarted, finished, elsewhere) = (
+            ClusterAttemptId::now_v7(),
             ClusterAttemptId::now_v7(),
             ClusterAttemptId::now_v7(),
             ClusterAttemptId::now_v7(),
@@ -409,10 +384,46 @@ mod tests {
                 Some(now),
                 Some(ClusterAttemptOutcome::Failed),
             )
+            .evaluation(EvaluationId::now_v7())
+            .cluster(other, true, 3, ClusterJobStatus::Running, 1, now)
+            .evaluation_member_of(other, "server", true, None)
+            .cluster_attempt(other, elsewhere, Some(now), None, None)
             .into_database()
             .await;
+        let (ended, live) = (ServerInstanceId::now_v7(), ServerInstanceId::now_v7());
+        for (instance, attempts) in [(ended, vec![started, unstarted]), (live, vec![elsewhere])] {
+            let connection = WorkerConnectionId::now_v7();
+            crate::rows::insert::<gradient_entity::worker_connection::Entity, _>(
+                &db.connection(),
+                gradient_entity::worker_connection::Model {
+                    id: connection,
+                    worker_id: format!("w-{instance}"),
+                    connected_at: now,
+                    capabilities: serde_json::json!({}),
+                    server_instance: Some(instance),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the connection is written");
+            for attempt in attempts {
+                db.execute(&format!(
+                    "UPDATE dispatched_job SET worker_connection = '{connection}' \
+                     WHERE cluster_attempt = '{attempt}'"
+                ))
+                .await;
+            }
+        }
 
-        let recovered = recover_cluster_attempts(&db.connection(), &[])
+        let mut expected_keys: Vec<String> = db
+            .rows::<gradient_entity::dispatched_job::Entity>()
+            .await
+            .into_iter()
+            .filter(|r| matches!(r.cluster_attempt, Some(a) if a == started || a == unstarted))
+            .filter_map(|r| r.job_id)
+            .collect();
+        expected_keys.sort();
+        let recovered = close_ended_server_attempts(&db.connection(), Some(ended))
             .await
             .expect("recover");
 
@@ -434,15 +445,20 @@ mod tests {
             status(dead_running).await,
             status(dead_queued).await,
             status(idle).await,
+            status(other).await,
         ];
         db.finish().await;
+        let mut keys = recovered.job_keys_to_requeue.clone();
+        keys.sort();
+        assert_eq!(expected_keys.len(), 2);
+        assert_eq!(keys, expected_keys);
         assert_eq!(
-            recovered,
-            ClusterRecovery {
-                attempts_closed: 2,
-                clusters_requeued: 1,
-                clusters_aborted: 2,
-            }
+            (
+                recovered.attempts_closed,
+                recovered.clusters_requeued,
+                recovered.clusters_aborted
+            ),
+            (2, 1, 2)
         );
         assert_eq!(
             statuses,
@@ -451,6 +467,7 @@ mod tests {
                 (ClusterJobStatus::Aborted, 0),
                 (ClusterJobStatus::Aborted, 0),
                 (ClusterJobStatus::Queued, 0),
+                (ClusterJobStatus::Running, 0),
             ]
         );
         assert_eq!(outcomes[&started], Some(ClusterAttemptOutcome::Aborted));
@@ -459,6 +476,7 @@ mod tests {
             Some(ClusterAttemptOutcome::PrepareFailed)
         );
         assert_eq!(outcomes[&finished], Some(ClusterAttemptOutcome::Failed));
+        assert_eq!(outcomes[&elsewhere], None);
     }
 
     #[tokio::test]
