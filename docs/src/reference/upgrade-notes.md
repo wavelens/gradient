@@ -9,6 +9,13 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ## 2.2
 
+### Multiple Server Instances
+
+- Multiple server instances can share one database. Refer to [Run Multiple Server Instances](../guides/multiple-server-instances.md).
+- Stop all servers from the previous release before the first start of 2.2. Then start 2.2 on all hosts.
+- New servers wait at startup as long as workers of the previous release still send metric samples. The wait can last up to 4 times `metrics.workerSampleIntervalSecs`, 60 seconds by default. New samples during that time can cause startup to fail with an error.
+- Draining can affect every server instance on the database. The database can keep the flag across restarts. Draining can remain on until superusers choose **Disable Draining**.
+
 ### PostgreSQL 19
 
 - PostgreSQL 19 or later is the minimum for Gradient. The server cannot start on PostgreSQL 18.

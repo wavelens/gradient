@@ -78,7 +78,6 @@ Changes to `evaluation.graph_version` can invalidate the per-entry-point status 
 | `emit_transition_effects` | Evaluations of every moved shared build |
 | Imported batch | Its own evaluation, plus every evaluation holding a derivation whose edge set grew |
 | Adoption (repair pass, consistency check, evaluation GC) | The adopting evaluations |
-| Startup recovery | Evaluations of re-queued and aborted shared builds (no emitter in recovery) |
 
 - `task_board::entry_point_dep_counts` can walk one page of entry points. Each walk stores rows in `entry_point_dep_count` with the `dep_counts_computed_at` timestamp and the `entry_point.dep_counts_version` value.
 - A read can trigger a refresh only when the version has moved and the stored rows predate `DEP_COUNTS_REFRESH_SECS` (120 s).
@@ -140,7 +139,7 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Session end without reclaim (cluster members other than multi-node exec nodes, server-dialed sessions, protocol below 42, grace `0`) | `Abandoned` |
 | Revoked project access for a worker (`abort_project_jobs_on_worker`), limited to that worker's jobs in the project | `Abandoned` |
 | Registration without reclaim (server-dialed session, protocol below 42): rows assigned before the process started | `Abandoned` |
-| Startup recovery (`abandon_open_cluster_assignments`), limited to cluster attempts the server does not keep | `Abandoned` |
+| End of a cluster attempt of a stopped server instance (`close_ended_server_attempts` in `dead-instance-termination`) | `Abandoned` |
 | Overdue abort reap, `abandoned-dispatch-sweep` | `Abandoned` |
 
 - `Abandoned` and `Failed` differ. The build can have succeeded before the server lost contact. These rows stay out of the board's failure rates and of history-based scoring.

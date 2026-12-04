@@ -153,7 +153,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Worker | Performs a full handshake, then sends `RunningJobs` with the assignment of each running job, an empty list included |
 | Worker | Sends the queued reports first. Replays each buffered log next to the job loop, from the offset already sent |
 | Worker | The worker can send its store summary and then one `RequestJob` for each kind |
-| Server | Runs `recover_interrupted_work` before the first session. Assignments outside cluster attempts stay open. Their builds remain `Building` |
+| Server | Keeps assignments outside cluster attempts open after a server stop. Their builds remain `Building`. The [dead-instance pass](../scheduler/waiting-and-recovery.md#recovery-after-a-server-stop) of another server instance closes the worker connections of the stopped instance |
 | Server | Keeps the open assignments of a disconnected worker for `proto.assignmentReclaimGraceSecs` (600 s). The grace of a worker lost by a running server ends with its remaining `maxLifetime` at the latest |
 | Server | Reattaches every listed assignment that is still open and belongs to this worker. Sends `AbortJob` for every other listed one |
 | Server | Re-queues at once every open assignment of the worker absent from `RunningJobs`, as a [lost worker](jobs.md#abort-and-lost-workers) |
@@ -169,7 +169,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 
 - `SIGTERM` shut down every server session at the same time.
 - Workers keep their running jobs and list them in `RunningJobs` after the reconnect.
-- [Startup recovery](../scheduler/waiting-and-recovery.md#startup-recovery) can re-queue the interrupted work without an open assignment on the next start.
+- The [dead-instance pass](../scheduler/waiting-and-recovery.md#recovery-after-a-server-stop) of another server instance and the `orphaned-dispatch-requeue` backstop can re-queue interrupted work without an open assignment.
 - Workers reconnect after the server is back.
 - A `Draining` message from the server can terminate the session. The worker process stay alive.
 
