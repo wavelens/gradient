@@ -9,7 +9,7 @@
       name = "gate-blocker";
       system = "@system@";
       builder = "/bin/sh";
-      args = [ "-c" "read line < /run/sandboxPipeDir/gate && echo \"$line\" > $out" ];
+      args = [ "-c" "echo before the gate && read line < /run/sandboxPipeDir/gate && echo \"$line\" > $out && echo after the gate" ];
     };
   };
 }
