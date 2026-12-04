@@ -5,6 +5,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gradient_db::exec_jobs::dispatch::started as started_exec_jobs;
 use gradient_db::lookup::by_ids;
@@ -14,13 +15,21 @@ use gradient_db::scheduling::assignment_record::{
     open_single_assignments_of_disconnected_workers, open_single_assignments_of_worker,
     shared_build_of_key,
 };
+use gradient_db::scheduling::cluster::{
+    KeptAttemptMember, list_open_multi_node_members, resolve_cluster_attempt,
+};
+use gradient_entity::cluster_attempt::ClusterAttemptOutcome;
+use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_graph::OrphanCause;
 use gradient_types::*;
+use gradient_wire::types::ClusterPeer;
 use tracing::{info, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
+use crate::cluster::{AttemptMember, AttemptState, ExecCluster, PendingCluster};
+use crate::job_handlers::exec_status::lose_open_attempt;
 use crate::jobs::{
     AwaitingReclaim, HeldReclaim, PendingJob, Reattached, RefusedAndRevokedReattachedJobs,
 };
@@ -45,16 +54,31 @@ struct SettledRows {
 }
 
 impl Scheduler {
-    pub fn expect_reclaims(&self, kept: Vec<KeptAssignment>) {
-        self.expected_reclaims.lock().extend(kept);
+    pub async fn expect_reclaims(
+        &self,
+        kept: Vec<KeptAssignment>,
+        kept_attempt_members: Vec<KeptAttemptMember>,
+    ) {
+        let deadline = self.reclaim_deadline();
+        let mut held: Vec<(String, AwaitingReclaim)> = kept
+            .into_iter()
+            .map(|k| awaiting_job(k.job_key, k.worker_id, k.assignment_id, deadline))
+            .collect();
+        held.extend(
+            self.restore_open_attempts(kept_attempt_members, deadline)
+                .await,
+        );
+        self.expected_reclaims.lock().extend(held);
     }
 
-    pub(crate) async fn held_for_new_core(&self) -> Vec<KeptAssignment> {
+    pub(crate) async fn held_for_new_core(&self) -> Vec<(String, AwaitingReclaim)> {
         let mut kept = std::mem::take(&mut *self.expected_reclaims.lock());
         let respawn = self.core.borrow().is_some();
         if !respawn {
             return kept;
         }
+        let deadline = self.reclaim_deadline();
+        kept.extend(self.reclaim_undecided_attempts(deadline).await);
         let rows = match open_single_assignments_of_disconnected_workers(&self.db.worker_db).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -62,17 +86,130 @@ impl Scheduler {
                 return kept;
             }
         };
-        let known: HashSet<DispatchedJobId> = kept.iter().map(|k| k.assignment_id).collect();
+        let known: HashSet<DispatchedJobId> = kept.iter().map(|(_, k)| k.assignment_id).collect();
         kept.extend(
             rows.into_iter()
                 .filter(|(id, _, _)| !known.contains(id))
-                .map(|(assignment_id, job_key, worker_id)| KeptAssignment {
-                    assignment_id,
-                    worker_id,
-                    job_key,
+                .map(|(assignment_id, job_key, worker_id)| {
+                    awaiting_job(job_key, worker_id, assignment_id, deadline)
                 }),
         );
         kept
+    }
+
+    fn reclaim_deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs)
+    }
+
+    async fn restore_open_attempts(
+        &self,
+        rows: Vec<KeptAttemptMember>,
+        deadline: Instant,
+    ) -> Vec<(String, AwaitingReclaim)> {
+        let attempts = group_members_by_attempt(rows);
+        let loaded = match self.load_open_attempt_jobs(&attempts).await {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                warn!(error = %e, "loading the running multi-node jobs failed");
+                for (attempt, members) in &attempts {
+                    self.close_unrecoverable_multinode_attempt(*attempt, members)
+                        .await;
+                }
+                return Vec::new();
+            }
+        };
+        let mut held = Vec::new();
+        for (attempt, members, jobs) in loaded {
+            self.cluster
+                .book
+                .open(attempt, rebuild_attempt_state(&members, &jobs))
+                .await;
+            held.extend(held_members(attempt, members, jobs, deadline));
+        }
+        held
+    }
+
+    async fn reclaim_undecided_attempts(
+        &self,
+        deadline: Instant,
+    ) -> Vec<(String, AwaitingReclaim)> {
+        let undecided = self.cluster.book.unsettled_multi_node_attempts().await;
+        if undecided.is_empty() {
+            return Vec::new();
+        }
+        let rows = match list_open_multi_node_members(&self.db.worker_db).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "reading the running multi-node jobs failed");
+                return Vec::new();
+            }
+        };
+        let attempts = group_members_by_attempt(
+            rows.into_iter()
+                .filter(|row| undecided.contains(&row.attempt))
+                .collect(),
+        );
+        match self.load_open_attempt_jobs(&attempts).await {
+            Ok(loaded) => loaded
+                .into_iter()
+                .flat_map(|(attempt, members, jobs)| held_members(attempt, members, jobs, deadline))
+                .collect(),
+            Err(e) => {
+                warn!(error = %e, "loading the running multi-node jobs failed");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn load_open_attempt_jobs(
+        &self,
+        attempts: &HashMap<ClusterAttemptId, Vec<KeptAttemptMember>>,
+    ) -> anyhow::Result<Vec<(ClusterAttemptId, Vec<KeptAttemptMember>, Vec<PendingJob>)>> {
+        let exec_ids: Vec<ExecJobId> = attempts
+            .values()
+            .flatten()
+            .filter_map(|row| exec_job_of_key(&row.job_id))
+            .collect();
+        let mut jobs = self.pending_jobs_of_exec_jobs(&exec_ids).await?;
+        let mut loaded = Vec::new();
+        for (attempt, members) in attempts {
+            let member_jobs: Option<Vec<PendingJob>> =
+                members.iter().map(|m| jobs.remove(&m.job_id)).collect();
+            match member_jobs {
+                Some(member_jobs) => loaded.push((*attempt, members.clone(), member_jobs)),
+                None => {
+                    self.close_unrecoverable_multinode_attempt(*attempt, members)
+                        .await
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    async fn close_unrecoverable_multinode_attempt(
+        &self,
+        attempt: ClusterAttemptId,
+        members: &[KeptAttemptMember],
+    ) {
+        warn!(%attempt, "re-queuing a running multi-node job whose members the scheduler cannot load");
+        let Some(cluster) = members.first().map(|m| m.cluster_job) else {
+            return;
+        };
+        if let Err(e) = resolve_cluster_attempt(
+            &self.db.worker_db,
+            cluster,
+            attempt,
+            ClusterAttemptOutcome::Aborted,
+            gradient_db::scheduling::cluster::Requeue::OutsideBudget,
+            ClusterJobStatus::Failed,
+        )
+        .await
+        {
+            warn!(error = %e, %attempt, "closing the multi-node attempt failed");
+        }
+        for exec_job in members.iter().filter_map(|m| exec_job_of_key(&m.job_id)) {
+            lose_open_attempt(&self.db, &self.graph, exec_job).await;
+        }
     }
 
     pub async fn reclaim_assignments(
@@ -197,20 +334,35 @@ impl Scheduler {
                 .into_iter()
                 .map(|(key, job)| (key, PendingJob::Eval(job))),
         );
+        row_jobs
+            .live
+            .extend(exec_ids.iter().map(|id| crate::jobs::exec_job_key(*id)));
+        row_jobs
+            .jobs
+            .extend(self.pending_jobs_of_exec_jobs(&exec_ids).await?);
+        Ok(row_jobs)
+    }
+
+    async fn pending_jobs_of_exec_jobs(
+        &self,
+        exec_ids: &[ExecJobId],
+    ) -> anyhow::Result<HashMap<String, PendingJob>> {
         let api_url = &self.db.config.server.serve_url;
         let closures = crate::loops::ProgramClosures::default();
-        for row in started_exec_jobs(&self.db.worker_db, &exec_ids).await? {
-            let key = crate::jobs::exec_job_key(row.job.id);
-            row_jobs.live.insert(key.clone());
+        let mut jobs = HashMap::new();
+        for row in started_exec_jobs(&self.db.worker_db, exec_ids).await? {
             let mapper = self.resolve_project_store_path_mapping(row.project).await;
             if let Some(job) =
                 crate::loops::pending_exec_job(&row, api_url, &closures, mapper.as_ref())
                     .filter(|job| job.assignment.is_some())
             {
-                row_jobs.jobs.insert(key, PendingJob::Exec(Box::new(job)));
+                jobs.insert(
+                    crate::jobs::exec_job_key(row.job.id),
+                    PendingJob::Exec(Box::new(job)),
+                );
             }
         }
-        Ok(row_jobs)
+        Ok(jobs)
     }
 
     async fn abandon_finished(
@@ -263,7 +415,16 @@ impl Scheduler {
     }
 
     async fn requeue_revoked(&self, worker_id: &str, revoked: &[(String, PendingJob)]) {
-        let jobs: Vec<PendingJob> = revoked.iter().map(|(_, job)| job.clone()).collect();
+        let mut members = Vec::new();
+        let mut jobs = Vec::new();
+        for (key, job) in revoked {
+            if self.cluster.book.attempt_of(key).await.is_some() {
+                members.push((key.clone(), job.clone()));
+            } else {
+                jobs.push(job.clone());
+            }
+        }
+        self.report_lost_members(members).await;
         self.requeue_revoked_jobs(worker_id, &jobs).await;
     }
 
@@ -314,6 +475,103 @@ impl Scheduler {
         )
         .await;
         self.build_kick.kick();
+    }
+}
+
+fn awaiting_job(
+    job_key: String,
+    worker: String,
+    assignment_id: DispatchedJobId,
+    deadline: Instant,
+) -> (String, AwaitingReclaim) {
+    let held = AwaitingReclaim {
+        worker,
+        assignment_id,
+        job: None,
+        deadline,
+        observed_peak_ram_mb: None,
+        cluster_attempt_id: None,
+    };
+    (job_key, held)
+}
+
+fn group_members_by_attempt(
+    rows: Vec<KeptAttemptMember>,
+) -> HashMap<ClusterAttemptId, Vec<KeptAttemptMember>> {
+    let mut attempts: HashMap<ClusterAttemptId, Vec<KeptAttemptMember>> = HashMap::new();
+    for row in rows {
+        attempts.entry(row.attempt).or_default().push(row);
+    }
+    attempts
+}
+
+fn held_members(
+    attempt: ClusterAttemptId,
+    members: Vec<KeptAttemptMember>,
+    jobs: Vec<PendingJob>,
+    deadline: Instant,
+) -> Vec<(String, AwaitingReclaim)> {
+    members
+        .into_iter()
+        .zip(jobs)
+        .map(|(m, job)| {
+            let (key, mut held) = awaiting_job(m.job_id, m.worker_id, m.assignment_id, deadline);
+            held.job = Some(job);
+            held.cluster_attempt_id = Some(attempt);
+            (key, held)
+        })
+        .collect()
+}
+
+fn rebuild_attempt_state(members: &[KeptAttemptMember], jobs: &[PendingJob]) -> AttemptState {
+    let cluster = members[0].cluster_job;
+    let mut roster: Vec<ClusterPeer> = members
+        .iter()
+        .map(|m| ClusterPeer {
+            role: m.role.clone(),
+            index: m.node_index as u32,
+            worker: m.worker_id.clone(),
+            zone: None,
+            endpoint: m.guest_address.clone(),
+        })
+        .collect();
+    roster.sort_by_key(|peer| peer.index);
+    AttemptState {
+        cluster,
+        parked: PendingCluster {
+            id: cluster,
+            same_zone: false,
+            queued_at: now(),
+            startable_since: None,
+            expected: 0,
+            members: Vec::new(),
+            not_before: None,
+        },
+        members: members
+            .iter()
+            .map(|m| AttemptMember {
+                job_id: m.job_id.clone(),
+                assignment_id: m.assignment_id,
+                worker: m.worker_id.clone(),
+                role: m.role.clone(),
+                index: m.node_index as u32,
+                primary: m.primary,
+                accepted: true,
+                report: None,
+                settled: false,
+            })
+            .collect(),
+        roster,
+        deadline: Instant::now(),
+        started: true,
+        all_accepted: true,
+        verdict: None,
+        resolving: false,
+        resolution: None,
+        resolved_at: None,
+        split: false,
+        planned: false,
+        exec: ExecCluster::of(jobs),
     }
 }
 

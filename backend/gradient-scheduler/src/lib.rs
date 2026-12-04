@@ -50,7 +50,6 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_db::maintenance::recovery::KeptAssignment;
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
@@ -99,7 +98,7 @@ pub struct Scheduler {
     pub(crate) unplaceable_exec_jobs: unplaceable_exec_jobs::UnplaceableExecJobs,
     pub(crate) last_path_filter_skipped_comparison_by_trigger_id:
         trigger_firing::PathFilterSkippedComparisonsByTriggerId,
-    expected_reclaims: Arc<gradient_util::sync::Mutex<Vec<KeptAssignment>>>,
+    expected_reclaims: Arc<gradient_util::sync::Mutex<Vec<(String, crate::jobs::AwaitingReclaim)>>>,
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
 }
@@ -150,9 +149,6 @@ impl Scheduler {
             policy: Arc::clone(&self.scoring.policy),
             job_policy: Arc::clone(&self.job_policy),
             kept: self.held_for_new_core().await,
-            reclaim_grace: std::time::Duration::from_secs(
-                self.db.config.proto.assignment_reclaim_grace_secs,
-            ),
         };
         let (actor, _) = match parent {
             Some(parent) => Actor::spawn_linked(None, CoreActor, args, parent).await?,
@@ -217,10 +213,12 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::CancelJobs { job_ids, reply })
             .await
         {
-            Ok(running) => {
-                for (worker_id, job_id) in running {
+            Ok(canceled) => {
+                for (worker_id, job_id) in canceled.aborted_worker_jobs {
                     tracing::info!(%worker_id, %job_id, %eval_id, "sent AbortJob to worker");
                 }
+                self.abort_dropped_dispatches(&canceled.removed_member_job_keys)
+                    .await;
             }
             Err(e) => {
                 tracing::warn!(error = %e, %eval_id, "cancelling jobs did not reach the scheduler");

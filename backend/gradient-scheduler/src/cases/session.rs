@@ -728,7 +728,9 @@ impl SchedulerCase {
             .expect("the scheduler core stops");
         lock(&self.connected_workers).clear();
         let report = self.startup_recovery().await;
-        self.scheduler.expect_reclaims(report.kept);
+        self.scheduler
+            .expect_reclaims(report.kept, report.kept_attempt_members)
+            .await;
         let new = self
             .scheduler
             .spawn_core(None)

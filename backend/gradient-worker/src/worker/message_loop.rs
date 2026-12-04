@@ -999,7 +999,11 @@ impl MessageLoopState {
         self.channels.open(&attempt, me, roster);
         let exec_member = held.address.and_then(|address| {
             let inbox = self.channels.take(&attempt)?;
-            Some(ClusterStart { inbox, address })
+            Some(ClusterStart {
+                attempt_id: attempt.clone(),
+                inbox,
+                address,
+            })
         });
         self.spawn_job(
             held.job_id,

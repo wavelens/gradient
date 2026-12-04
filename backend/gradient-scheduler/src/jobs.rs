@@ -963,6 +963,7 @@ pub struct AwaitingReclaim {
     pub job: Option<PendingJob>,
     pub deadline: Instant,
     pub observed_peak_ram_mb: Option<u64>,
+    pub cluster_attempt_id: Option<ClusterAttemptId>,
 }
 
 #[derive(Debug, Default)]
@@ -2049,12 +2050,18 @@ impl JobTracker {
         worker_id: &str,
         deadline: Instant,
         observed_peak_ram_mb: &HashMap<String, u64>,
+        held_attempts: &HashSet<ClusterAttemptId>,
     ) -> Disconnected {
         self.waiting_builds.remove(worker_id);
         let held: Vec<String> = self
             .active
             .iter()
-            .filter(|(_, a)| a.worker == worker_id && a.cluster.is_none() && a.aborted_at.is_none())
+            .filter(|(_, a)| {
+                a.worker == worker_id
+                    && a.aborted_at.is_none()
+                    && a.cluster
+                        .is_none_or(|attempt| held_attempts.contains(&attempt))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for job_id in held {
@@ -2070,6 +2077,7 @@ impl JobTracker {
                     job: Some(active.job),
                     deadline,
                     observed_peak_ram_mb,
+                    cluster_attempt_id: active.cluster,
                 },
             );
         }
@@ -2120,9 +2128,12 @@ impl JobTracker {
                 continue;
             };
             match held.job {
-                Some(job) => taken
-                    .reattached
-                    .push(Reattached::single(key, *assignment_id, job)),
+                Some(job) => taken.reattached.push(Reattached {
+                    job_id: key,
+                    assignment_id: *assignment_id,
+                    job,
+                    cluster: held.cluster_attempt_id,
+                }),
                 None => {
                     taken.unresolved.push(*assignment_id);
                     taken.seeded.push((key, held));
@@ -2130,6 +2141,32 @@ impl JobTracker {
             }
         }
         taken
+    }
+
+    pub fn take_finished_job(&mut self, worker_id: &str, job_id: &str) -> Option<PendingJob> {
+        let held = self.awaiting_reclaim.get(job_id)?;
+        if held.worker != worker_id || held.cluster_attempt_id.is_none() {
+            return None;
+        }
+        self.awaiting_reclaim.remove(job_id)?.job
+    }
+
+    pub fn take_held_multi_node_keys(
+        &mut self,
+        matches: impl Fn(&str, Option<&PendingJob>) -> bool,
+    ) -> Vec<String> {
+        let keys: Vec<String> = self
+            .awaiting_reclaim
+            .iter()
+            .filter(|(key, held)| {
+                held.cluster_attempt_id.is_some() && matches(key, held.job.as_ref())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.awaiting_reclaim.remove(key);
+        }
+        keys
     }
 
     pub fn hold_again(&mut self, held: Vec<(String, AwaitingReclaim)>) {
@@ -4571,7 +4608,12 @@ mod tests {
         held_on_w1(&mut tracker, "build:a", eval_job(ProjectId::now_v7()));
         let t0 = Instant::now();
 
-        let gone = tracker.hold_for_reclaim("w1", t0 + Duration::from_secs(600), &HashMap::new());
+        let gone = tracker.hold_for_reclaim(
+            "w1",
+            t0 + Duration::from_secs(600),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
 
         assert!(gone.requeued.is_empty() && gone.requeued_keys.is_empty());
         assert!(tracker.contains_job("build:a"));
@@ -4593,21 +4635,28 @@ mod tests {
     }
 
     #[test]
-    fn a_held_cluster_member_is_lost_at_once() {
+    fn only_a_member_of_a_held_attempt_waits_for_its_worker() {
         let peer = ProjectId::now_v7();
-        let attempt = ClusterAttemptId::now_v7();
+        let (preparing, running) = (ClusterAttemptId::now_v7(), ClusterAttemptId::now_v7());
         let mut tracker = JobTracker::new();
-        tracker.activate_members(
-            attempt,
-            vec![(
-                "w1".into(),
-                "m1".into(),
-                DispatchedJobId::now_v7(),
-                eval_job(peer),
-            )],
-        );
+        for (attempt, key) in [(preparing, "m1"), (running, "m2")] {
+            tracker.activate_members(
+                attempt,
+                vec![(
+                    "w1".into(),
+                    key.into(),
+                    DispatchedJobId::now_v7(),
+                    eval_job(peer),
+                )],
+            );
+        }
 
-        let gone = tracker.hold_for_reclaim("w1", Instant::now(), &HashMap::new());
+        let gone = tracker.hold_for_reclaim(
+            "w1",
+            Instant::now(),
+            &HashMap::new(),
+            &HashSet::from([running]),
+        );
 
         assert_eq!(
             gone.cluster_members
@@ -4617,6 +4666,9 @@ mod tests {
             vec!["m1"]
         );
         assert!(!tracker.contains_job("m1"));
+        assert!(tracker.take_finished_job("w2", "m2").is_none());
+        assert!(tracker.take_finished_job("w1", "m2").is_some());
+        assert!(!tracker.contains_job("m2"));
     }
 
     #[test]
@@ -4634,8 +4686,8 @@ mod tests {
             ),
         );
         let deadline = Instant::now() + Duration::from_secs(600);
-        tracker.hold_for_reclaim("w1", deadline, &HashMap::new());
-        tracker.hold_for_reclaim("w2", deadline, &HashMap::new());
+        tracker.hold_for_reclaim("w1", deadline, &HashMap::new(), &HashSet::new());
+        tracker.hold_for_reclaim("w2", deadline, &HashMap::new(), &HashSet::new());
 
         let unlisted = tracker.take_unlisted("w1", &HashSet::from([listed]));
 

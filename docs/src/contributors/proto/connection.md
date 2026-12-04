@@ -159,7 +159,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Server | Re-queues at once every open assignment of the worker absent from `RunningJobs`, as a [lost worker](jobs.md#abort-and-lost-workers) |
 | Server | Drops every report whose `assignment_id` does not match the live dispatch of that job in the scheduler core |
 
-- Cluster members and aborted jobs stay out of `RunningJobs`. Cluster members abort at the end of the session.
+- Aborted jobs and cluster members other than multi-node exec nodes stay out of `RunningJobs`. Those cluster members abort at the end of the session.
 - `RunningJobs` can also list a job with its final `JobCompleted` or `JobFailed` still in the queue.
 - Jobs of a server-dialed session end with the session. Such sessions never reclaim jobs.
 - Workers empty `job-logs/` at process start. No job can outlive a worker process restart.
