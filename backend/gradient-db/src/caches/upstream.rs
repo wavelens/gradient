@@ -10,7 +10,7 @@ use gradient_entity::cache_upstream::{
     CacheUpstreamKind, Column as CCacheUpstream, Entity as ECacheUpstream, Model as MCacheUpstream,
 };
 use gradient_entity::derivation_output::{
-    Column as CDerivationOutput, Entity as EDerivationOutput, Model as MDerivationOutput,
+    Column as CDerivationOutput, Entity as EDerivationOutput,
 };
 use gradient_entity::project_cache::{
     CacheSubscriptionMode, Column as CProjectCache, Entity as EProjectCache,
@@ -176,23 +176,6 @@ fn upstream_endpoints_sql(window_minutes: i64) -> String {
             "oc.project = $1 AND oc.mode <> 2 AND {SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE}"
         ),
     )
-}
-
-pub async fn find_build_outputs_by_hashes_with_nar_urls_from_upstream_caches_workers_may_use<
-    C: ConnectionTrait,
->(
-    db: &C,
-    hashes: Vec<String>,
-) -> Result<Vec<MDerivationOutput>, DbErr> {
-    EDerivationOutput::find()
-        .filter(CDerivationOutput::Hash.is_in(hashes))
-        .filter(CDerivationOutput::ExternalUrl.is_not_null())
-        .filter(Expr::cust(format!(
-            "\"derivation_output\".\"verified_by_upstream\" IN \
-             (SELECT cu.id FROM cache_upstream cu WHERE {SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE})"
-        )))
-        .all(db)
-        .await
 }
 
 pub async fn clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_upstream<
@@ -604,92 +587,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_workers_get_persisted_nar_urls_only_from_active_external_credential_free_upstream_caches()
-     {
-        use gradient_entity::cache_upstream::{
-            ActiveModel as ACacheUpstream, UpstreamCredentialScheme,
-        };
-        use gradient_fixtures::shape::shape;
-        use gradient_types::ids::EvaluationId;
-        use sea_orm::ActiveValue::Set;
-
-        let upstreams = [
-            (
-                "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
-                CacheUpstreamId::now_v7(),
-                true,
-            ),
-            (
-                "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
-                CacheUpstreamId::now_v7(),
-                true,
-            ),
-            (
-                "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
-                CacheUpstreamId::now_v7(),
-                false,
-            ),
-        ];
-        let [open, private, _] = upstreams.map(|(_, id, _)| id);
-        let mut builder = shape().evaluation(EvaluationId::now_v7());
-        for (hash, upstream, _) in upstreams {
-            builder = builder
-                .derivation(&format!("{hash}-x.drv"))
-                .cache_available()
-                .output(hash)
-                .verified_by(upstream);
-        }
-        builder = builder
-            .derivation("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh-orphan.drv")
-            .cache_available()
-            .output("d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3")
-            .into_cache(CacheId::now_v7());
-        for (hash, upstream, active) in upstreams {
-            builder = builder.upstream(
-                upstream,
-                &format!("https://{hash}.example"),
-                "upstream.example-1:key",
-                CacheUpstreamKind::Http,
-                CacheSubscriptionMode::ReadOnly,
-                active,
-            );
-        }
-        let db = builder.into_database().await;
-        let connection = db.connection();
-        crate::rows::update::<ECacheUpstream, _>(
-            &connection,
-            ACacheUpstream {
-                id: Set(private),
-                encrypted_credential: Set(Some("c2VjcmV0LWNpcGhlcnRleHQ=".into())),
-                credential_scheme: Set(Some(UpstreamCredentialScheme::Basic)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let all_hashes: Vec<String> = upstreams
-            .iter()
-            .map(|(hash, _, _)| hash.to_string())
-            .chain(["d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3".to_owned()])
-            .collect();
-
-        let offered =
-            find_build_outputs_by_hashes_with_nar_urls_from_upstream_caches_workers_may_use(
-                &connection,
-                all_hashes,
-            )
-            .await
-            .unwrap();
-
-        let offered: Vec<_> = offered
-            .into_iter()
-            .map(|o| o.verified_by_upstream)
-            .collect();
-        assert_eq!(offered, [Some(open)]);
-        db.finish().await;
-    }
-
-    #[tokio::test]
     async fn deleting_upstream_cache_clears_persisted_nar_urls() {
         use gradient_fixtures::shape::shape;
         use gradient_types::ids::EvaluationId;
@@ -752,19 +649,6 @@ mod tests {
                 .await
                 .unwrap();
         assert!(counted_as_available.is_empty(), "{counted_as_available:?}");
-        let offered =
-            find_build_outputs_by_hashes_with_nar_urls_from_upstream_caches_workers_may_use(
-                &connection,
-                [
-                    BUILD_OUTPUT_HASH_WHOSE_UPSTREAM_CACHE_IS_DELETED_BY_SINGLE_DELETE_PATH,
-                    BUILD_OUTPUT_HASH_OF_REMOVED_UPSTREAM_CACHE,
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-            )
-            .await
-            .unwrap();
-        assert!(offered.is_empty(), "{offered:?}");
         db.finish().await;
     }
 }

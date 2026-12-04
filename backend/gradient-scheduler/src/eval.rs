@@ -93,7 +93,8 @@ impl EvaluationUpstreams {
             .map(|e| (e.id, e.url.to_string()))
             .collect();
 
-        let batch = gradient_core::upstream::probe_batch(
+        let batch = gradient_core::upstream::probe_batch_cached(
+            db,
             http,
             endpoints,
             Arc::clone(upstream_query),

@@ -596,7 +596,7 @@ pub struct BatchProbe {
     pub stats: HashMap<CacheUpstreamId, UpstreamAccum>,
 }
 
-pub async fn probe_batch(
+async fn probe_batch(
     http: &HttpClientForUserSuppliedUrls,
     mut endpoints: Vec<UpstreamEndpoint>,
     pool: Arc<Semaphore>,

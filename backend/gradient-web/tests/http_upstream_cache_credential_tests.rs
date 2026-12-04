@@ -623,6 +623,65 @@ async fn patch_upstream_cache_url_or_credential_clears_persisted_nar_download_ur
 }
 
 #[tokio::test]
+async fn changing_url_or_key_forgets_stored_narinfo_answers() {
+    use gradient_db::caches::upstream_narinfo::{
+        StoredNarinfoAnswer, store_upstream_narinfo_answers,
+    };
+
+    let setup = Setup::new().await;
+    setup
+        .add_id(http_upstream("plain", "https://127.0.0.1:1/", Value::Null))
+        .await;
+    let upstream = setup.stored_one().await.id;
+    let remember = || async {
+        store_upstream_narinfo_answers(
+            &setup.connection,
+            &[StoredNarinfoAnswer {
+                upstream,
+                store_hash: "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4".into(),
+                narinfo: None,
+            }],
+        )
+        .await
+        .expect("test step succeeds");
+    };
+    let remembered = || async {
+        setup
+            .db
+            .rows::<gradient_entity::upstream_narinfo::Entity>()
+            .await
+            .len()
+    };
+
+    remember().await;
+    setup
+        .patch(&upstream.to_string(), json!({"display_name": "renamed"}))
+        .await
+        .assert_status_ok();
+    assert_eq!(remembered().await, 1, "a rename keeps them");
+
+    setup
+        .patch(
+            &upstream.to_string(),
+            json!({"public_key": "other-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="}),
+        )
+        .await
+        .assert_status_ok();
+    assert_eq!(remembered().await, 0, "a new public key");
+
+    remember().await;
+    setup
+        .patch(
+            &upstream.to_string(),
+            json!({"url": "https://127.0.0.1:1/other"}),
+        )
+        .await
+        .assert_status_ok();
+    assert_eq!(remembered().await, 0, "a new URL");
+    setup.db.finish().await;
+}
+
+#[tokio::test]
 async fn adding_upstream_cache_beyond_per_cache_limit_is_refused_with_403_and_no_row_is_stored() {
     let setup = Setup::new().await;
     for _ in 0..gradient_db::caches::upstream::MAX_UPSTREAM_CACHE_COUNT {
