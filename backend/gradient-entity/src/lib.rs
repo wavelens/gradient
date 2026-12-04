@@ -64,6 +64,7 @@ pub mod evaluation;
 pub mod evaluation_attr_cost;
 pub mod evaluation_channel_pin;
 pub mod evaluation_flake_input_override;
+pub mod evaluation_hold;
 pub mod evaluation_input_update;
 pub mod evaluation_message;
 pub mod evaluation_metric;

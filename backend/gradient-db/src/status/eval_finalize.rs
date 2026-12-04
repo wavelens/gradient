@@ -20,7 +20,7 @@ pub async fn check_evaluation_done(
     ctx: &DbContext,
     evaluation_id: EvaluationId,
 ) -> Result<(), DbErr> {
-    if ctx.memory.held_evaluations.holds(evaluation_id).await {
+    if ctx.memory.held_evaluations.is_held_in_memory(evaluation_id) {
         return Ok(());
     }
 
@@ -60,6 +60,10 @@ pub async fn check_evaluation_done(
     } else {
         crate::exec_jobs::read_exec_jobs_failure_and_abort_flags(db, evaluation_id).await?
     };
+
+    if crate::evaluation_hold_queries::evaluation_hold_exists(db, evaluation_id).await? {
+        return Ok(());
+    }
 
     let eval_errors = eval_error_count(ctx, evaluation_id).await?;
     let target = if shared_builds.failed || exec_jobs.failed || eval_errors > 0 {
@@ -137,7 +141,7 @@ pub async fn finalize_evals_for_derivations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gradient_fixtures::mock::{empty_db, mock_db, statements};
+    use gradient_fixtures::mock::{mock_db, statements};
     use sea_orm::{MockExecResult, Value};
     use std::collections::BTreeMap;
 
@@ -181,6 +185,7 @@ mod tests {
             .append_query_results([flag("open", false)])
             .append_query_results([shared_builds])
             .append_query_results([exec_jobs])
+            .append_query_results([Vec::<MEvaluationMessage>::new()])
             .append_query_results([Vec::<MEvaluationMessage>::new()])
             .append_exec_results(vec![exec(1); 3])
             .append_query_results([vec![eval.clone()]])
@@ -274,6 +279,7 @@ mod tests {
                 false, false,
             )])
             .append_query_results([Vec::<MEvaluationMessage>::new()])
+            .append_query_results([Vec::<MEvaluationMessage>::new()])
             .append_exec_results(vec![
                 MockExecResult {
                     last_insert_id: 0,
@@ -348,15 +354,26 @@ mod tests {
     #[tokio::test]
     async fn a_held_evaluation_stays_open() {
         let eval = building();
-        let db = empty_db();
+        let db = mock_db()
+            .append_exec_results([exec(1), exec(1)])
+            .into_connection();
 
         let (ctx, pool) = crate::test_ctx::ctx(db).await;
-        let _hold = ctx.memory.held_evaluations.hold(eval.id).await;
+        let hold = ctx.hold_evaluation(eval.id).await.unwrap();
         check_evaluation_done(&ctx, eval.id).await.unwrap();
-        drop(ctx);
+        drop(hold);
+        crate::test_ctx::settle(ctx).await;
 
         let log = statements(pool.into_transaction_log());
-        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log[0].contains(r#"INSERT INTO \"evaluation_hold\""#),
+            "{log:?}"
+        );
+        assert!(
+            log[1].contains(r#"DELETE FROM \"evaluation_hold\""#),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -385,6 +402,7 @@ mod tests {
             .append_query_results([flag("open", false)])
             .append_query_results([flag("open", false)])
             .append_query_results([mock_database_row_with_failed_and_aborted_bools(true, false)])
+            .append_query_results([Vec::<MEvaluationMessage>::new()])
             .append_query_results([Vec::<MEvaluationMessage>::new()])
             .append_exec_results(vec![
                 MockExecResult {

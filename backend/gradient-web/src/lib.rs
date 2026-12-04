@@ -796,6 +796,7 @@ pub async fn serve_web(
             connections_closed = ended.connections_closed,
             cluster_attempts_closed = ended.clusters.attempts_closed,
             pending_deliveries_made_due = ended.pending_deliveries_made_due,
+            evaluation_holds_released = ended.evaluation_holds_released,
             "ended server instance"
         );
     }

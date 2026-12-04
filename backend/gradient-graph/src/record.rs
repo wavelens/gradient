@@ -1338,8 +1338,15 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
         .one(&ctx.worker_db)
         .await
         .context("fetch evaluation")?;
-    let held = ctx.memory.held_evaluations.holds(evaluation_id).await
-        || continues_its_evaluation(ctx, batch).await?;
+    let held = match evaluation.as_ref().map(|e| e.status) {
+        Some(EvaluationStatus::Building | EvaluationStatus::Waiting) => {
+            ctx.is_evaluation_held(evaluation_id)
+                .await
+                .context("check the holds on the evaluation")?
+                || continues_its_evaluation(ctx, batch).await?
+        }
+        _ => false,
+    };
     match evaluation {
         Some(e) if !accepts_batches(e.status, held) => {
             warn!(%evaluation_id, status = ?e.status, "batch for an evaluation that is not streaming; dropped as stale");
