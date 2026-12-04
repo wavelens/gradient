@@ -10,6 +10,10 @@ def merged_journal():
     return sorted(rows, key=lambda e: e["at_us"])
 
 
+def upstream_access_log_line_count():
+    return int(server.succeed("cat /var/log/nginx/never-copy-upstream.log 2>/dev/null | wc -l").strip())
+
+
 def pct(xs, q):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(round((len(xs) - 1) * q)))] if xs else 0
@@ -144,6 +148,59 @@ only_build("twins", "app1")
 only_build("twins", "app2")
 assert_clean()
 latency_report("twins")
+
+SUBSTITUTED, COMPLETED = 7, 3
+lib_store_hash = out_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]
+lib_drv_hash = drv_of("upstream-never-copy", "lib").split("/")[-1].split("-")[0]
+lib_derivation_build_ids_sql = (
+    "SELECT db.id FROM derivation_build db JOIN derivation d ON d.id = db.derivation "
+    f"WHERE d.hash = '{lib_drv_hash}'"
+)
+lib_upstream_holds_output_sql = (
+    "SELECT count(*) FROM derivation_output o JOIN cache_upstream u ON u.id = o.verified_by_upstream "
+    f"WHERE o.hash = '{lib_store_hash}' AND o.external_url IS NOT NULL AND u.never_copy_to_cache"
+)
+e = phase("upstream-never-copy")
+wait_evaluation(e, "Completed")
+assert builds_of("upstream-never-copy", "lib") == []
+[(builder, _)] = builds_of("upstream-never-copy", "app")
+lib_build_statuses = sql(f"SELECT string_agg(status::text, ',') FROM derivation_build WHERE id IN ({lib_derivation_build_ids_sql})")
+assert lib_build_statuses == str(SUBSTITUTED), lib_build_statuses
+attempts = sql(f"SELECT count(*) FROM build_attempt WHERE derivation_build IN ({lib_derivation_build_ids_sql})")
+assert attempts == "0", f"lib has {attempts} attempts"
+assert sql(f"SELECT count(*) FROM cached_path WHERE hash = '{lib_store_hash}'") == "0", "a never-copy path entered the cache"
+assert sql(lib_upstream_holds_output_sql) == "1", "the never-copy upstream does not hold lib"
+assert uploaded(out_of("upstream-never-copy", "app"))
+assert any(
+    entry["op"] == "add_to_store_nar" and out_of("upstream-never-copy", "lib") in entry["paths"]
+    for entry in daemon(builder, "journal")
+), "app built without fetching lib"
+server.succeed("grep -q 'GET /never-copy-upstream/nar/' /var/log/nginx/never-copy-upstream.log")
+assert_clean()
+latency_report("upstream-never-copy")
+
+banner("never-copy answer reuse")
+upstream_request_count_before_second_eval = upstream_access_log_line_count()
+wait_evaluation(evaluate("upstream-never-copy"), "Completed")
+assert all(daemon(w, "builds") == [] for w in WORKER_NODES), "an unchanged commit rebuilt something"
+assert upstream_access_log_line_count() == upstream_request_count_before_second_eval, "a stored narinfo answer was asked again"
+assert_clean()
+
+banner("never-copy upstream lost a path")
+server.succeed(f"rm /var/lib/never-copy-upstream/{lib_store_hash}.narinfo && rm -r /var/lib/never-copy-upstream/nar")
+sql(f"UPDATE upstream_narinfo SET checked_at = now() - interval '2 hours' WHERE store_hash = '{lib_store_hash}'")
+for w in WORKER_NODES:
+    daemon(w, "forget", {"node": "upstream-never-copy/lib"})
+e = phase("never-copy-held-consumer")
+wait_evaluation(e, "Completed")
+only_build("never-copy-held-consumer", "tool")
+only_build("never-copy-held-consumer", "lib")
+assert sql(lib_upstream_holds_output_sql) == "0", "the never-copy upstream still holds a path it lost"
+assert uploaded(out_of("never-copy-held-consumer", "lib")), "a lost never-copy path was not copied after the rebuild"
+lib_build_statuses = sql(f"SELECT string_agg(status::text, ',') FROM derivation_build WHERE id IN ({lib_derivation_build_ids_sql})")
+assert lib_build_statuses == str(COMPLETED), lib_build_statuses
+assert_clean()
+latency_report("never-copy-held-consumer")
 
 banner("unchanged commit")
 wait_evaluation(evaluate("chain-3"), "Completed")
