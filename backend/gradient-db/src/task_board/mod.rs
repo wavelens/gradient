@@ -8,7 +8,6 @@ pub mod dep_counts;
 
 use crate::fetch_in_chunks;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::evaluation;
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::ids::{EntryPointId, EvaluationId, TaskId};
 use gradient_util::latest::Latest;
@@ -68,30 +67,26 @@ pub async fn build_status_counts_by_evaluation<C: ConnectionTrait>(
 pub async fn cached_build_status_counts<C: ConnectionTrait>(
     db: &C,
     cache: &BuildStatusCountsCache,
-    evaluations: &[evaluation::Model],
+    evaluations_with_graph_version: &[(EvaluationId, i64)],
 ) -> Result<HashMap<EvaluationId, BuildStatusCounts>, DbErr> {
     let now = Instant::now();
-    let mut out = HashMap::with_capacity(evaluations.len());
+    let mut out = HashMap::with_capacity(evaluations_with_graph_version.len());
     let mut stale = Vec::new();
-    for evaluation in evaluations {
-        match cache.get(&evaluation.id, now) {
-            Some((version, counts)) if version == evaluation.graph_version => {
-                out.insert(evaluation.id, counts);
+    for &(id, graph_version) in evaluations_with_graph_version {
+        match cache.get(&id, now) {
+            Some((version, counts)) if version == graph_version => {
+                out.insert(id, counts);
             }
-            _ => stale.push(evaluation),
+            _ => stale.push((id, graph_version)),
         }
     }
 
-    let stale_ids: Vec<EvaluationId> = stale.iter().map(|e| e.id).collect();
+    let stale_ids: Vec<EvaluationId> = stale.iter().map(|(id, _)| *id).collect();
     let mut counted = build_status_counts_by_evaluation(db, &stale_ids).await?;
-    for evaluation in stale {
-        let counts = counted.remove(&evaluation.id).unwrap_or_default();
-        cache.set(
-            evaluation.id,
-            (evaluation.graph_version, counts.clone()),
-            now,
-        );
-        out.insert(evaluation.id, counts);
+    for (id, graph_version) in stale {
+        let counts = counted.remove(&id).unwrap_or_default();
+        cache.set(id, (graph_version, counts.clone()), now);
+        out.insert(id, counts);
     }
 
     Ok(out)
@@ -301,11 +296,7 @@ mod tests {
     #[tokio::test]
     async fn counts_are_reread_only_after_the_graph_version_moves() {
         let id = EvaluationId::now_v7();
-        let at = |graph_version| evaluation::Model {
-            id,
-            graph_version,
-            ..Default::default()
-        };
+        let at = |graph_version: i64| (id, graph_version);
         let db = mock_db()
             .append_query_results([vec![counted(id, BuildStatus::Queued, 3)]])
             .append_query_results([vec![counted(id, BuildStatus::Completed, 3)]])

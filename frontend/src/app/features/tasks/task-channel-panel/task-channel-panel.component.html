@@ -34,7 +34,12 @@
           <a class="mono" [routerLink]="links.task(project(), task().name, latest.id)" [title]="latest.commit">commit {{ commitLabel(latest.commit) }}</a>
           <gr-eval-status-badge [status]="latest.status" />
           @if (channelStayedOnOldCommit()) {
-            <span class="held-back">channel held back</span>
+            <span class="held-back" data-testid="channel-held-back">
+              @if (latest.failed_builds) {
+                {{ latest.failed_builds }} of {{ latest.total_builds }} builds failed,
+              }
+              channel held back
+            </span>
           }
         </dd>
       }

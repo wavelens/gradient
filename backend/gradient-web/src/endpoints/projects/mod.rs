@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+pub mod channels;
 pub mod management;
 pub mod nix_channels;
 pub mod project_git_https_credentials;

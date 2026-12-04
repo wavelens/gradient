@@ -101,7 +101,10 @@ pub(super) async fn evaluations_to_summaries(
     let status_counts = gradient_db::task_board::cached_build_status_counts(
         db,
         &memory.build_status_counts,
-        &evaluations,
+        &evaluations
+            .iter()
+            .map(|evaluation| (evaluation.id, evaluation.graph_version))
+            .collect::<Vec<_>>(),
     )
     .await?;
     let message_counts = gradient_db::task_board::evaluation_message_counts(db, &eval_ids).await?;

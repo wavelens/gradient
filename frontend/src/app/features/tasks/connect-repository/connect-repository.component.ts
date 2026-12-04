@@ -170,6 +170,7 @@ export class ConnectRepositoryComponent implements OnInit {
   };
   protected readonly taskKindOptions = taskKindOptions;
   showsTaskKindChoice = computed(() => this.project()?.enable_nix_channels ?? false);
+  channelBranchEdited = false;
   private autofilledDisplayName = '';
   attempted = signal(false);
   creating = signal(false);
@@ -210,6 +211,10 @@ export class ConnectRepositoryComponent implements OnInit {
   get channelBranchError(): string | null {
     if (!this.publishesChannel() || this.form.channel_branch.trim()) return null;
     return this.attempted() ? 'Enter the branch for the channel.' : null;
+  }
+
+  onBranchChange(branch: string): void {
+    if (!this.channelBranchEdited) this.form.channel_branch = branch.trim();
   }
 
   private publishesChannel(): boolean {
@@ -256,6 +261,7 @@ export class ConnectRepositoryComponent implements OnInit {
       kind: saved.form.kind === 'build_and_publish_channel' ? 'build_and_publish_channel' : 'build_only',
       channel_branch: saved.form.channel_branch ?? '',
     };
+    this.channelBranchEdited = this.form.channel_branch !== this.form.branch.trim();
     this.autofilledDisplayName = repositoryName(saved.form.repository) === saved.form.display_name ? saved.form.display_name : '';
     const savedStepIndex = STEPS.findIndex((s) => s.id === saved.step);
     if (savedStepIndex >= 1) this.loadConnections(saved.selectedConnectionId);

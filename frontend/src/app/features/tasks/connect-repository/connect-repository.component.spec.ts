@@ -167,6 +167,26 @@ describe('ConnectRepositoryComponent', () => {
       comp.createTaskWithTriggersAndOpenTask();
       expect(createTask).toHaveBeenCalledWith('acme', expect.objectContaining({ kind: 'build_and_publish_channel', channel_branch: 'stable' }));
     });
+
+    it('fills the channel branch from the branch until the user edits it', async () => {
+      const { fixture, el } = renderWithNixChannels(true);
+      const comp = fixture.componentInstance;
+      kindOption(el, 'Build and publish channel')?.click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      const type = async (selector: string, value: string) => {
+        const input = el.querySelector<HTMLInputElement>(selector)!;
+        input.value = value;
+        input.dispatchEvent(new Event('input'));
+        fixture.detectChanges();
+        await fixture.whenStable();
+      };
+      await type('#connect-branch', ' release ');
+      expect(comp.form.channel_branch).toBe('release');
+      await type('#connect-channel-branch', 'stable');
+      await type('#connect-branch', 'dev');
+      expect(comp.form.channel_branch).toBe('stable');
+    });
   });
 
   it('shows the reason of a failed access test and still lets the user continue', () => {

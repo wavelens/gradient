@@ -8134,6 +8134,44 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/projects/{project}/channels:
+    get:
+      tags:
+      - projects
+      summary: List the channels of a project
+      description: |-
+        All tasks in a project that publish Nix channels, sorted by name. Each entry lists the channel URL, the current update and the latest evaluation of the channel branch. That evaluation includes its status and build counts.
+
+        **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
+      operationId: getProjectChannels
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Channels of the project
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
   /api/v1/projects/{project}/git-host-connections:
     get:
       tags:
@@ -11506,7 +11544,7 @@ paths:
       - tasks
       summary: Get the channel of a task
       description: |-
-        Channel URL, current update, newest evaluation of the channel branch with its status, the newest 50 updates and the last failure to publish an update. Tasks that do not publish a channel answer 404.
+        Channel URL, current update, channel branch's latest evaluation (status, build counts), latest 50 updates, last publish failure. Tasks that don't publish a channel return 404.
 
         **Access:** Anyone for public projects, members with the `viewProject` permission otherwise.
       operationId: getTaskChannel
@@ -18461,6 +18499,8 @@ components:
       - commit
       - status
       - created_at
+      - total_builds
+      - failed_builds
       properties:
         id:
           $ref: '#/components/schemas/EvaluationId'
@@ -18471,6 +18511,36 @@ components:
         created_at:
           type: string
           format: date-time
+        total_builds:
+          type: integer
+          format: int64
+        failed_builds:
+          type: integer
+          format: int64
+    ChannelSummary:
+      type: object
+      required:
+      - name
+      - display_name
+      - channel_branch
+      - url
+      properties:
+        name:
+          type: string
+        display_name:
+          type: string
+        channel_branch:
+          type: string
+        url:
+          type: string
+        current_update:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelUpdate'
+          - type: 'null'
+        latest_evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/ChannelBranchEvaluation'
+          - type: 'null'
     ChannelUpdate:
       type: object
       required:
