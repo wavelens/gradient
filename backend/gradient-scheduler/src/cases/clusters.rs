@@ -1447,6 +1447,58 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
     case.finish().await;
 }
 
+#[tokio::test]
+async fn second_instance_reports_reconnected_dispatch_row_unknown() {
+    let (c, e1, e2) = cluster_ids();
+    let case = SchedulerCase::start(shape().cl2(c, e1, e2, A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_all()).await;
+    case.connect(W2, w_all()).await;
+    case.assign_queued_evals().await;
+    case.admit_startable_moves().await;
+    case.idle(W1, JobKind::Flake).await;
+    case.idle(W2, JobKind::Build).await;
+    case.plan_clusters().await;
+    let rows = case.assignments(&eval_key(e1)).await;
+    let [eval_row] = rows.as_slice() else {
+        panic!("dj(eval:E1) has a single row, got {rows:?}");
+    };
+
+    second.connect_reclaiming(W1, w_all()).await;
+    let reclaimed = second.reclaim(W1, &[eval_row.id]).await;
+
+    assert!(
+        reclaimed.reattached.is_empty()
+            && reclaimed
+                .unknown
+                .iter()
+                .map(|(id, _)| *id)
+                .eq([eval_row.id]),
+        "the member row is unknown to the second instance, got {reclaimed:?}"
+    );
+    let after_reclaim = case.assignments(&eval_key(e1)).await;
+    assert_eq!(
+        after_reclaim
+            .iter()
+            .map(|row| (row.id, row.worker_connection, row.finished_at))
+            .collect::<Vec<_>>(),
+        vec![(eval_row.id, eval_row.worker_connection, None)],
+        "the member row stays on the connection of the first instance"
+    );
+
+    case.disconnect(W1).await;
+
+    assert!(
+        case.assignments(&eval_key(e1))
+            .await
+            .iter()
+            .all(|row| row.finished_at.is_some()),
+        "the disconnect on the first instance closes the member row"
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
 fn split_of_three(
     cluster: ClusterJobId,
     evaluation: EvaluationId,

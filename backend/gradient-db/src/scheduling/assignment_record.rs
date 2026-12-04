@@ -16,7 +16,8 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::exec_job::ExecJobStatus;
 use gradient_entity::fleet_settings::{Column as CFleetSettings, Entity as EFleetSettings};
 use gradient_entity::ids::{
-    DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, WorkerConnectionId,
+    DerivationBuildId, DispatchedJobId, EvaluationId, ExecJobId, ProjectId, ServerInstanceId,
+    WorkerConnectionId,
 };
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
@@ -366,6 +367,36 @@ where
     .await
 }
 
+pub async fn abandon_open_except_taken_over<C>(
+    db: &C,
+    assignments: &[DispatchedJobId],
+    own: ServerInstanceId,
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    if assignments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let on_open_connection_of_other_instance = Expr::cust_with_values(
+        r#"EXISTS (SELECT 1 FROM worker_connection wc WHERE wc.id = "dispatched_job"."worker_connection" AND wc.disconnected_at IS NULL AND wc.server_instance IS DISTINCT FROM $1)"#,
+        [Value::from(own.into_inner())],
+    );
+    let left_for_a_reclaim_elsewhere = CDispatchedJob::ClusterAttempt
+        .is_null()
+        .and(Expr::cust(connection_is_open_sql()).not())
+        .and(Expr::cust(worker_reconnected_sql()));
+    abandon_open_locked(
+        db,
+        id_is_any(assignments)
+            .and(on_open_connection_of_other_instance.not())
+            .and(left_for_a_reclaim_elsewhere.not()),
+        None,
+    )
+    .await
+}
+
 pub async fn abandon_open_assignments_for_inactive_workers<C>(db: &C) -> Result<Vec<String>, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
@@ -449,6 +480,7 @@ pub async fn move_open_jobs_to_connection<C: ConnectionTrait>(
         .from(EDispatchedJob)
         .and_where(id_is_any(listed))
         .and_where(CDispatchedJob::WorkerId.eq(worker_id))
+        .and_where(CDispatchedJob::ClusterAttempt.is_null())
         .and_where(CDispatchedJob::FinishedAt.is_null())
         .order_by(CDispatchedJob::Id, sea_orm::Order::Asc)
         .lock(LockType::NoKeyUpdate)

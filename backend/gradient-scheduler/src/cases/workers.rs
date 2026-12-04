@@ -2096,6 +2096,33 @@ async fn w35_a_held_build_of_a_worker_back_on_another_instance_outlives_the_grac
 }
 
 #[tokio::test]
+async fn a_late_revoke_leaves_a_build_another_instance_reclaimed() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    let second = case.second_instance().await;
+    case.connect_reclaiming(W1, w_all()).await;
+    let (a, a1) = building_on_w1(&case).await;
+    case.disconnect(W1).await;
+    second.connect_reclaiming(W1, w_all()).await;
+    let reclaimed = second.reclaim(W1, &[a1]).await;
+
+    case.scheduler.requeue_revoked_jobs(W1, &[a1]).await;
+
+    assert_eq!(reattached_keys(&reclaimed), vec![(a.clone(), a1)]);
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, None)],
+        "dj(build:A) stays open on the second instance"
+    );
+    assert_eq!(case.sb(A).await.status, BuildStatus::Building);
+    assert!(!case.pending(&a).await, "pending(build:A)");
+    case.check("after the revoke").await;
+    second.check("after the revoke").await;
+
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn w36_an_open_row_the_reconnecting_worker_does_not_list_is_requeued() {
     let seed = shape()
         .one(EvaluationId::now_v7(), A, A_OUT)

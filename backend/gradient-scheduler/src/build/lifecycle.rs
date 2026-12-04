@@ -6,7 +6,7 @@
 
 use gradient_db::lookup::by_id;
 use gradient_db::scheduling::assignment_record::{
-    abandon_open_assignments, eval_of_key, exec_job_of_key, shared_build_of_key,
+    abandon_open_except_taken_over, eval_of_key, exec_job_of_key, shared_build_of_key,
 };
 use gradient_db::status::{
     EvaluationFailure, update_evaluation_status, update_evaluation_status_with_error,
@@ -66,7 +66,13 @@ pub(crate) async fn close_dispatch_rows_and_requeue_jobs(
     observed_peak_ram_mb: &std::collections::HashMap<String, u64>,
     cause: gradient_graph::OrphanCause,
 ) {
-    let keys = match abandon_open_assignments(&db.worker_db, dispatch_rows).await {
+    let keys = match abandon_open_except_taken_over(
+        &db.worker_db,
+        dispatch_rows,
+        db.server_instance_id,
+    )
+    .await
+    {
         Ok(keys) => keys,
         Err(e) => {
             warn!(error = %e, "Failed to close dispatch rows for orphaned jobs. Those jobs stay out of the queue until a recovery pass can close the rows.");
