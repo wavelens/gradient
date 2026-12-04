@@ -112,6 +112,12 @@ pub async fn forget_upstream_narinfo_answers<C: ConnectionTrait>(
     Ok(())
 }
 
+/// The stored answers use the upstream store hash as the key. That hash is the graph hash after
+/// outbound mapping through the project's mapping of store paths. This function and
+/// `forget_narinfo_answers_for_upstream_and_store_hashes` take a graph hash as an argument,
+/// because their callers have no project for mapping. They forget the correct rows only for the
+/// identity mapping. Another mapping leaves the answers in place until they expire after
+/// `NARINFO_CACHE_LIFETIME`.
 pub async fn forget_upstream_narinfo_answers_for_store_hashes<C: ConnectionTrait>(
     db: &C,
     store_hashes: &[String],
