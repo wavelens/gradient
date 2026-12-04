@@ -1696,9 +1696,15 @@ async fn substitute_available(
             ..
         } => {
             freshly_present.extend_from_slice(incomplete_build_ids);
+            let trusted_cached_outputs: Vec<(DerivationId, String)> = outputs
+                .iter()
+                .filter(|o| stored_here(o))
+                .map(|o| (o.derivation, o.name.clone()))
+                .collect();
             gradient_db::graph::promotion::substitute_cache_available_shared_builds(
                 db,
                 shared_builds,
+                &trusted_cached_outputs,
             )
             .await
             .context("substitute shared builds that need no job for outputs")?

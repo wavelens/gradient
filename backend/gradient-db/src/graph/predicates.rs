@@ -165,10 +165,17 @@ pub fn sql_condition_for_derivation_output_without_cached_path(output: &str) -> 
 
 pub fn sql_condition_for_output_without_cache_or_upstream_hold(output: &str) -> String {
     format!(
-        "({without_cached_path} AND NOT ({output}.external_url IS NOT NULL AND EXISTS \
-         (SELECT 1 FROM cache_upstream cu WHERE cu.id = {output}.verified_by_upstream \
-          AND cu.never_copy_to_cache AND cu.active)))",
+        "({without_cached_path} AND NOT {held})",
         without_cached_path = sql_condition_for_derivation_output_without_cached_path(output),
+        held = sql_condition_for_external_output_from_never_copy_upstream(output),
+    )
+}
+
+pub fn sql_condition_for_external_output_from_never_copy_upstream(output: &str) -> String {
+    format!(
+        "({output}.external_url IS NOT NULL AND EXISTS \
+         (SELECT 1 FROM cache_upstream cu WHERE cu.id = {output}.verified_by_upstream \
+          AND cu.never_copy_to_cache AND cu.active))"
     )
 }
 

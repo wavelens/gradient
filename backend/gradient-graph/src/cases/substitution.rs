@@ -581,6 +581,56 @@ async fn r3_a_producer_whose_only_stored_output_variant_was_built_by_another_pro
 }
 
 #[tokio::test]
+async fn r3_normal_upstream_hit_on_output_built_by_another_project_keeps_substitute_job() {
+    let (other, e1) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(other)
+            .cached_path(B_OUT, "b")
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(B_OUT)
+            .depends_on(C)
+            .derivation(C)
+            .walked()
+            .job()
+            .drv_cached()
+            .output(C_OUT)
+            .build_status(BuildStatus::Skipped),
+    )
+    .await;
+
+    case.upstream_hits(&[(B_OUT, narinfo(&[(B_OUT, "b")]))])
+        .await;
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.cache_available, b.substituted),
+        (BuildStatus::Queued, true, false),
+        "After 1: sb(B) status, cache_available, substituted"
+    );
+    assert!(
+        case.assigned(e1, B, true).await.is_some(),
+        "After 1: a worker claims the Substitute job for B"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn s12_a_missing_output_needed_while_the_fetch_result_is_pending_turns_its_producer_after_the_result()
  {
     let e1 = EvaluationId::now_v7();
