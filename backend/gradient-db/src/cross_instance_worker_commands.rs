@@ -13,7 +13,7 @@ use gradient_entity::dispatched_job::{
 use gradient_entity::drained_worker::{
     Column as CDrainedWorker, Entity as EDrainedWorker, Model as MDrainedWorker,
 };
-use gradient_entity::ids::{EvaluationId, ServerInstanceId};
+use gradient_entity::ids::{DispatchedJobId, EvaluationId, ServerInstanceId, WorkerConnectionId};
 use gradient_entity::worker_connection::{
     Column as CWorkerConnection, Entity as EWorkerConnection,
 };
@@ -82,21 +82,40 @@ pub async fn request_abort_on_other_instance_dispatches<C: ConnectionTrait>(
     request_abort(db, scope, server_instance).await
 }
 
-pub async fn clear_abort_requests_for_local_dispatches<C: ConnectionTrait>(
+pub async fn list_open_abort_requests_for_local_dispatches<C: ConnectionTrait>(
     db: &C,
     server_instance: ServerInstanceId,
-) -> Result<Vec<String>, DbErr> {
-    let cleared = EDispatchedJob::update_many()
+) -> Result<Vec<(DispatchedJobId, Option<String>, NaiveDateTime)>, DbErr> {
+    EDispatchedJob::find()
+        .select_only()
+        .columns([
+            CDispatchedJob::Id,
+            CDispatchedJob::JobId,
+            CDispatchedJob::AbortRequestedAt,
+        ])
+        .filter(CDispatchedJob::AbortRequestedAt.is_not_null())
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .filter(on_open_connection_of(server_instance))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+pub async fn clear_abort_request_if_time_matches<C: ConnectionTrait>(
+    db: &C,
+    dispatch: DispatchedJobId,
+    requested_at: NaiveDateTime,
+) -> Result<(), DbErr> {
+    EDispatchedJob::update_many()
         .col_expr(
             CDispatchedJob::AbortRequestedAt,
             Expr::value(Option::<NaiveDateTime>::None),
         )
-        .filter(CDispatchedJob::AbortRequestedAt.is_not_null())
-        .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(on_open_connection_of(server_instance))
-        .exec_with_returning(db)
+        .filter(CDispatchedJob::Id.eq(dispatch))
+        .filter(CDispatchedJob::AbortRequestedAt.eq(requested_at))
+        .exec(db)
         .await?;
-    Ok(cleared.into_iter().filter_map(|row| row.job_id).collect())
+    Ok(())
 }
 
 pub async fn request_access_recheck<C: ConnectionTrait>(
@@ -117,21 +136,40 @@ pub async fn request_access_recheck<C: ConnectionTrait>(
         .rows_affected)
 }
 
-pub async fn clear_recheck_access_return_worker_ids<C: ConnectionTrait>(
+pub async fn list_open_access_recheck_requests<C: ConnectionTrait>(
     db: &C,
     server_instance: ServerInstanceId,
-) -> Result<Vec<String>, DbErr> {
-    let cleared = EWorkerConnection::update_many()
+) -> Result<Vec<(WorkerConnectionId, String, NaiveDateTime)>, DbErr> {
+    EWorkerConnection::find()
+        .select_only()
+        .columns([
+            CWorkerConnection::Id,
+            CWorkerConnection::WorkerId,
+            CWorkerConnection::RecheckAccessAt,
+        ])
+        .filter(CWorkerConnection::RecheckAccessAt.is_not_null())
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.eq(server_instance))
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+pub async fn clear_access_recheck_if_requested_time_matches<C: ConnectionTrait>(
+    db: &C,
+    connection: WorkerConnectionId,
+    requested_at: NaiveDateTime,
+) -> Result<(), DbErr> {
+    EWorkerConnection::update_many()
         .col_expr(
             CWorkerConnection::RecheckAccessAt,
             Expr::value(Option::<NaiveDateTime>::None),
         )
-        .filter(CWorkerConnection::RecheckAccessAt.is_not_null())
-        .filter(CWorkerConnection::DisconnectedAt.is_null())
-        .filter(CWorkerConnection::ServerInstance.eq(server_instance))
-        .exec_with_returning(db)
+        .filter(CWorkerConnection::Id.eq(connection))
+        .filter(CWorkerConnection::RecheckAccessAt.eq(requested_at))
+        .exec(db)
         .await?;
-    Ok(cleared.into_iter().map(|row| row.worker_id).collect())
+    Ok(())
 }
 
 pub async fn insert_drained_worker_if_absent<C: ConnectionTrait>(
