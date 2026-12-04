@@ -5,10 +5,12 @@
  */
 
 use super::TriggerError;
+use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_types::*;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
+    QueryFilter,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,10 +62,7 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
         return Ok(InputUpdateOutcome::NotConfigured);
     }
 
-    if gradient_db::evaluations::branch::newest_on_branch(db, task.id, task_branch_key)
-        .await?
-        .is_some_and(|newest| newest.flake_generated)
-    {
+    if !can_start_flake_lock_update(db, task, task_branch_key, &base_commit_hash).await? {
         return Ok(InputUpdateOutcome::NotConfigured);
     }
 
@@ -127,6 +126,31 @@ pub async fn maybe_trigger_input_update<C: ConnectionTrait>(
     }
 
     Ok(InputUpdateOutcome::Started(created))
+}
+
+async fn can_start_flake_lock_update<C: ConnectionTrait>(
+    db: &C,
+    task: &MTask,
+    task_branch_key: &str,
+    head_commit_hash: &[u8],
+) -> Result<bool, DbErr> {
+    let newest =
+        gradient_db::evaluations::branch::newest_on_branch(db, task.id, task_branch_key).await?;
+    if newest.as_ref().is_some_and(|newest| newest.flake_generated) {
+        return Ok(false);
+    }
+    if !by_id::<EProject, _>(db, task.project)
+        .await?
+        .is_some_and(|project| project.enable_nix_channels)
+    {
+        return Ok(true);
+    }
+    let Some(newest) = newest.filter(|newest| newest.flake_source.is_some()) else {
+        return Ok(false);
+    };
+    Ok(by_id::<ECommit, _>(db, newest.commit)
+        .await?
+        .is_some_and(|commit| commit.hash == head_commit_hash))
 }
 
 /// The commit is blank because the PR commit does not exist until the branch is force-pushed.
