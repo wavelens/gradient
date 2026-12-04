@@ -47,10 +47,10 @@ const AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS: &[Action] = &[
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccessRecheckRequest {}
+pub struct MissedEventsNotice {}
 
-impl EventKind for AccessRecheckRequest {
-    const NAME: &'static str = "access.recheck_requested";
+impl EventKind for MissedEventsNotice {
+    const NAME: &'static str = "access.missed_events";
     const DURABLE: bool = false;
     const SENT_TO_OTHER_INSTANCES: bool = false;
 }
@@ -96,7 +96,7 @@ pub async fn wait_until_access_check_fails<AccessCheck>(
 fn audit_event_can_change_stream_access(event: &Event, caller: Option<UserId>) -> bool {
     let audited = match event {
         Event::Audit(audited) => audited,
-        Event::AccessRecheckRequest(_) => return true,
+        Event::MissedEventsNotice(_) => return true,
         _ => return false,
     };
     if AUDIT_ACTIONS_THAT_CHANGE_SHARED_RESOURCE_ACCESS.contains(&audited.action) {
@@ -171,7 +171,7 @@ mod tests {
         let wait = wait_until_access_check_fails(bus.subscribe(), None, || async { false });
         tokio::pin!(wait);
 
-        bus.publish(AccessRecheckRequest {});
+        bus.publish(MissedEventsNotice {});
         assert!(timeout(Duration::from_secs(5), &mut wait).await.is_ok());
     }
 }

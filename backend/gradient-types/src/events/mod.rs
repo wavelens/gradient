@@ -223,6 +223,7 @@ events! {
     GraphRequeued(graph::Requeued),
     GraphDemoted(graph::Demoted),
     GraphCollected(graph::Collected),
+    GraphStartableSetChanged(graph::StartableSetChanged),
     WorkerConnected(worker::Connected),
     WorkerDisconnected(worker::Disconnected),
     WorkerJobDispatched(worker::JobDispatched),
@@ -238,7 +239,7 @@ events! {
     Audit(audit::Audited),
     WebhookPing(webhook::Ping),
     VmStateChanged(vm::StateChanged),
-    AccessRecheckRequest(access_recheck::AccessRecheckRequest),
+    MissedEventsNotice(access_recheck::MissedEventsNotice),
 }
 
 #[cfg(test)]
@@ -325,11 +326,16 @@ mod tests {
                 active: 0,
             }
             .into(),
-            access_recheck::AccessRecheckRequest {}.into(),
+            access_recheck::MissedEventsNotice {}.into(),
         ];
         let shared: Vec<Event> = vec![
             build::Reported::default().into(),
             cache::Changed {}.into(),
+            graph::StartableSetChanged {
+                entered: vec![crate::ids::DerivationId::now_v7()],
+                left: vec![crate::ids::DerivationId::now_v7()],
+            }
+            .into(),
             audit::Audited {
                 action: audit::Action::ApiKeyRevoke,
                 user: Some(crate::ids::UserId::now_v7()),

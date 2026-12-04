@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use crate::assign_mode::decide_build_spec_kind;
 use crate::count::clamp_to_u32;
-use gradient_db::scheduling::startable_set::StartableMoves;
+use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
@@ -147,21 +147,10 @@ impl BuildKick {
     }
 }
 
-fn changes_startable_builds(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::GraphRecorded(_)
-            | Event::GraphTransitioned(_)
-            | Event::GraphRequeued(_)
-            | Event::GraphDemoted(_)
-            | Event::GraphCollected(_)
-            | Event::BuildStatusChanged(_)
-    )
-}
-
-pub(crate) async fn reload_builds_on_remote_events(
+pub(crate) async fn apply_remote_build_events(
     mut events: EventRx,
     build_kick: BuildKick,
+    startable_set: StartableSet,
     shutdown: Shutdown,
 ) {
     loop {
@@ -169,12 +158,25 @@ pub(crate) async fn reload_builds_on_remote_events(
             () = shutdown.cancelled() => return,
             received = events.recv() => received,
         };
-        match received {
-            Ok(envelope)
-                if envelope.publisher_instance_id.is_none()
-                    || !changes_startable_builds(&envelope.event) => {}
-            Ok(_) | Err(RecvError::Lagged(_)) => build_kick.request_startable_reload(),
+        let envelope = match received {
+            Ok(envelope) => envelope,
+            Err(RecvError::Lagged(_)) => {
+                build_kick.request_startable_reload();
+                continue;
+            }
             Err(RecvError::Closed) => return,
+        };
+        match &envelope.event {
+            Event::GraphStartableSetChanged(changed)
+                if envelope.publisher_instance_id.is_some() =>
+            {
+                startable_set.record_received_moves(StartableMoves {
+                    entered: changed.entered.iter().copied().collect(),
+                    left: changed.left.iter().copied().collect(),
+                });
+            }
+            Event::MissedEventsNotice(_) => build_kick.request_startable_reload(),
+            _ => {}
         }
     }
 }
@@ -1265,68 +1267,92 @@ mod priority_tests {
 #[cfg(test)]
 mod remote_event_tests {
     use super::*;
+    use gradient_types::events::access_recheck::MissedEventsNotice;
+    use gradient_types::events::graph::StartableSetChanged;
     use gradient_types::events::{Envelope, EventBus, cache};
     use std::time::Duration;
 
-    fn default_build_status_change_event() -> Event {
-        Event::BuildStatusChanged(gradient_types::events::build::StatusChanged {
-            build_id: Default::default(),
-            derivation_build: Default::default(),
-            evaluation_id: Default::default(),
-            status: 0,
-        })
+    struct Receiver {
+        bus: EventBus,
+        build_kick: BuildKick,
+        startable_set: StartableSet,
+        shutdown: Shutdown,
     }
 
-    async fn publish_event_and_take_reload_request(
-        bus: &EventBus,
-        build_kick: &BuildKick,
-        event: Envelope,
-    ) -> bool {
-        bus.publish_envelope(Arc::new(event));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        build_kick.builds_changed.swap(false, Ordering::Relaxed)
+    impl Receiver {
+        fn start() -> Self {
+            let receiver = Self {
+                bus: EventBus::default(),
+                build_kick: BuildKick::default(),
+                startable_set: StartableSet::default(),
+                shutdown: Shutdown::new(),
+            };
+            receiver.shutdown.spawn(apply_remote_build_events(
+                receiver.bus.subscribe(),
+                receiver.build_kick.clone(),
+                receiver.startable_set.clone(),
+                receiver.shutdown.clone(),
+            ));
+            receiver
+        }
+
+        async fn deliver(&self, event: Event, publisher: Option<ServerInstanceId>) {
+            self.bus.publish_envelope(Arc::new(Envelope {
+                publisher_instance_id: publisher,
+                ..Envelope::now(event)
+            }));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        fn take_reload_request(&self) -> bool {
+            self.build_kick
+                .builds_changed
+                .swap(false, Ordering::Relaxed)
+        }
+    }
+
+    fn moved(entered: DerivationId, left: DerivationId) -> Event {
+        StartableSetChanged {
+            entered: vec![entered],
+            left: vec![left],
+        }
+        .into()
     }
 
     #[tokio::test]
-    async fn only_graph_changes_from_another_instance_request_a_startable_reload() {
-        let bus = EventBus::default();
-        let build_kick = BuildKick::default();
-        let shutdown = Shutdown::new();
-        shutdown.spawn(reload_builds_on_remote_events(
-            bus.subscribe(),
-            build_kick.clone(),
-            shutdown.clone(),
-        ));
+    async fn moves_of_another_instance_reach_the_set_and_only_a_missed_event_reloads_it_whole() {
+        let receiver = Receiver::start();
         let remote = Some(ServerInstanceId::now_v7());
+        let (entered, left) = (DerivationId::now_v7(), DerivationId::now_v7());
 
-        let local_change = publish_event_and_take_reload_request(
-            &bus,
-            &build_kick,
-            Envelope::now(default_build_status_change_event()),
-        )
-        .await;
-        let remote_cache_change = publish_event_and_take_reload_request(
-            &bus,
-            &build_kick,
-            Envelope {
-                publisher_instance_id: remote,
-                ..Envelope::now(cache::Changed {}.into())
-            },
-        )
-        .await;
-        let remote_change = publish_event_and_take_reload_request(
-            &bus,
-            &build_kick,
-            Envelope {
-                publisher_instance_id: remote,
-                ..Envelope::now(default_build_status_change_event())
-            },
-        )
-        .await;
-        shutdown.cancel();
+        receiver
+            .deliver(moved(DerivationId::now_v7(), left), None)
+            .await;
+        receiver.deliver(cache::Changed {}.into(), remote).await;
+        let local_or_unrelated = (
+            receiver.startable_set.take(),
+            receiver.take_reload_request(),
+        );
+        receiver.deliver(moved(entered, left), remote).await;
+        let remote_moves = (
+            receiver.startable_set.take(),
+            receiver.take_reload_request(),
+        );
+        receiver.deliver(MissedEventsNotice {}.into(), None).await;
+        let missed = receiver.take_reload_request();
+        receiver.shutdown.cancel();
 
-        assert!(!local_change);
-        assert!(!remote_cache_change);
-        assert!(remote_change);
+        assert_eq!(local_or_unrelated, (StartableMoves::default(), false));
+        assert_eq!(
+            remote_moves,
+            (
+                StartableMoves {
+                    entered: HashSet::from([entered]),
+                    left: HashSet::from([left]),
+                },
+                false
+            )
+        );
+        assert!(missed);
     }
 }

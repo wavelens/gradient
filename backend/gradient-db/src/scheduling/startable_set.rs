@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gradient_entity::build::BuildStatus;
 use gradient_types::DerivationId;
+use gradient_types::events::EventBus;
+use gradient_types::events::graph::StartableSetChanged;
 
 use crate::status::TransitionChange;
 
@@ -57,6 +59,7 @@ pub struct StartableSet {
     published: Arc<Mutex<StartableMoves>>,
     staged: Option<Arc<Mutex<StartableMoves>>>,
     waker: Arc<OnceLock<Waker>>,
+    move_event_bus: Arc<OnceLock<EventBus>>,
 }
 
 impl std::fmt::Debug for StartableSet {
@@ -70,6 +73,18 @@ impl std::fmt::Debug for StartableSet {
 impl StartableSet {
     pub fn on_move(&self, waker: impl Fn() + Send + Sync + 'static) {
         let _ = self.waker.set(Box::new(waker));
+    }
+
+    pub fn set_move_event_bus(&self, bus: EventBus) {
+        let _ = self.move_event_bus.set(bus);
+    }
+
+    pub fn record_received_moves(&self, moves: StartableMoves) {
+        if moves.is_empty() {
+            return;
+        }
+        lock(&self.published).absorb(moves);
+        self.wake();
     }
 
     pub fn record(&self, changes: &[TransitionChange]) {
@@ -104,20 +119,32 @@ impl StartableSet {
         };
 
         let moves = std::mem::take(&mut *lock(staged));
-        if !moves.is_empty() {
-            lock(&self.published).absorb(moves);
-            self.wake();
-        }
+        self.commit(moves);
     }
 
     fn update(&self, f: impl FnOnce(&mut StartableMoves)) {
         match &self.staged {
             Some(staged) => f(&mut lock(staged)),
             None => {
-                f(&mut lock(&self.published));
-                self.wake();
+                let mut moves = StartableMoves::default();
+                f(&mut moves);
+                self.commit(moves);
             }
         }
+    }
+
+    fn commit(&self, moves: StartableMoves) {
+        if moves.is_empty() {
+            return;
+        }
+        if let Some(bus) = self.move_event_bus.get() {
+            bus.publish(StartableSetChanged {
+                entered: moves.entered.iter().copied().collect(),
+                left: moves.left.iter().copied().collect(),
+            });
+        }
+        lock(&self.published).absorb(moves);
+        self.wake();
     }
 
     fn wake(&self) {
@@ -215,6 +242,46 @@ mod tests {
         rolled_back.record(&[change(d, BuildStatus::Created, BuildStatus::Queued)]);
         drop(rolled_back);
         assert!(set.take().is_empty());
+    }
+
+    #[test]
+    fn only_committed_local_moves_reach_the_other_instances() {
+        let set = StartableSet::default();
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        set.set_move_event_bus(bus);
+        let (committed, rolled_back, received) = (
+            DerivationId::now_v7(),
+            DerivationId::now_v7(),
+            DerivationId::now_v7(),
+        );
+
+        let tx = set.staged();
+        tx.record(&[change(committed, BuildStatus::Created, BuildStatus::Queued)]);
+        tx.publish();
+        set.staged().record(&[change(
+            rolled_back,
+            BuildStatus::Created,
+            BuildStatus::Queued,
+        )]);
+        set.record_received_moves(StartableMoves {
+            entered: HashSet::from([received]),
+            left: HashSet::new(),
+        });
+
+        let announced: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|envelope| envelope.event.clone())
+            .collect();
+        assert_eq!(
+            announced,
+            [gradient_types::Event::GraphStartableSetChanged(
+                StartableSetChanged {
+                    entered: vec![committed],
+                    left: Vec::new(),
+                }
+            )]
+        );
+        assert_eq!(set.take().entered, HashSet::from([committed, received]));
     }
 
     #[test]
