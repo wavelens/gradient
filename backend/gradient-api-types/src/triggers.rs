@@ -238,7 +238,7 @@ impl TriggerConfig {
                 branches
                     .iter()
                     .map(String::as_str)
-                    .find(|b| !b.contains(['*', '?', '[']))
+                    .find(|b| !b.starts_with('!') && !b.contains(['*', '?', '[']))
             }
         }
     }
@@ -294,13 +294,18 @@ impl TriggerConfig {
             Self::Polling { branch, .. }
             | Self::Time { branch, .. }
             | Self::PostRequest { branch, .. } => vec![branch.clone()],
-            Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. }
-                if branches.is_empty() =>
-            {
-                vec![Some("*".to_owned())]
-            }
             Self::ReporterPush { branches, .. } | Self::ReporterPullRequest { branches, .. } => {
-                branches.iter().cloned().map(Some).collect()
+                let included: Vec<_> = branches
+                    .iter()
+                    .filter(|b| !b.starts_with('!'))
+                    .cloned()
+                    .map(Some)
+                    .collect();
+                if included.is_empty() {
+                    vec![Some("*".to_owned())]
+                } else {
+                    included
+                }
             }
         }
     }

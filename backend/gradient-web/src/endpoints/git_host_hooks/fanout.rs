@@ -799,12 +799,12 @@ fn pr_action_matches(actions: &[String], action: &str) -> bool {
 }
 
 fn glob_matches(globs: &[String], name: &str) -> bool {
-    if globs.is_empty() {
-        return true;
+    let covers = |glob: &str| gradient_types::wildcard::segment_covers(glob, name);
+    if globs.iter().filter_map(|g| g.strip_prefix('!')).any(covers) {
+        return false;
     }
-    globs
-        .iter()
-        .any(|g| gradient_types::wildcard::segment_covers(g, name))
+    let mut included = globs.iter().filter(|g| !g.starts_with('!')).peekable();
+    included.peek().is_none() || included.any(|g| covers(g))
 }
 
 pub(super) async fn project_name_for(db: &WebDb, project_id: ProjectId) -> Option<String> {
@@ -1274,6 +1274,21 @@ mod tests {
         assert!(glob_matches(&["re*se/*.x".to_string()], "release/v1.x"));
         assert!(!glob_matches(&["re*se/*.x".to_string()], "release/v1.y"));
         assert!(glob_matches(&["*-hotfix".to_string()], "-hotfix"));
+    }
+
+    #[test]
+    fn exclusion_patterns_skip_matching_names() {
+        let all_but_main = vec!["!main".to_string()];
+        assert!(!glob_matches(&all_but_main, "main"));
+        assert!(glob_matches(&all_but_main, "develop"));
+        assert!(glob_matches(&all_but_main, "feature/main"));
+
+        let releases_without_rc = vec!["!release/*-rc*".to_string(), "release/*".to_string()];
+        assert!(glob_matches(&releases_without_rc, "release/1.0"));
+        assert!(!glob_matches(&releases_without_rc, "release/1.0-rc1"));
+        assert!(!glob_matches(&releases_without_rc, "develop"));
+
+        assert!(!glob_matches(&["*".to_string(), "!*".to_string()], "main"));
     }
 
     #[test]

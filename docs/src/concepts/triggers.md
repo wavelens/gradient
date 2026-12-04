@@ -86,7 +86,8 @@ Push triggers need a connection to a Git host that can receive events. Select th
 | Release | `releases_only` is on | `tags` against the tag of the release |
 | GitHub merge queue entry | `releases_only` is off | `branches` against the target branch of the queue |
 
-- **Patterns**: `*` can match any text, and `/` can appear inside that match. All other characters match only themselves.
+- **Patterns**: `*` can match any text. `/` can appear in that match. Other characters match only themselves.
+- **Exclusions**: Patterns that start with `!` exclude matching names, regardless of list position. A filter with only exclusions can match every other name, so `[ "!main" ]` can fire on pushes to every branch except `main`.
 - **Empty Filter**: An empty `branches` or `tags` list can match everything. Triggers with no filter fire on every branch push and every tag push.
 - **Releases Only**: Triggers ignore normal pushes and merge queue entries. Nothing can start on a tag push with no release.
 - **Skip Markers**: Valid only on pushes to branches and tags.
