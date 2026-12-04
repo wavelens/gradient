@@ -233,6 +233,13 @@ impl Scheduler {
                 scheduler.build_kick.kick();
             }
         });
+        self.db
+            .shutdown
+            .spawn(loops::reload_builds_on_remote_events(
+                self.db.events.subscribe(),
+                self.build_kick.clone(),
+                self.db.shutdown.clone(),
+            ));
         loops::start_assign_loops(Arc::clone(self));
     }
 
