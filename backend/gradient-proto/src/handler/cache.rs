@@ -910,6 +910,7 @@ mod tests {
             )
             .into_database()
             .await;
+        insert_upstream_narinfo(&db, &[(unreachable, A_OUT, None)]).await;
         let output = &db
             .rows::<gradient_entity::derivation_output::Entity>()
             .await[0];
