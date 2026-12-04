@@ -33,15 +33,21 @@ crate::sql! {
 pub enum NotifyChannel {
     PendingDelivery,
     FleetSettings,
+    InstanceEventBatch,
 }
 
 impl NotifyChannel {
-    pub const ALL: [Self; 2] = [Self::PendingDelivery, Self::FleetSettings];
+    pub const ALL: [Self; 3] = [
+        Self::PendingDelivery,
+        Self::FleetSettings,
+        Self::InstanceEventBatch,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::PendingDelivery => "pending_delivery",
             Self::FleetSettings => "fleet_settings",
+            Self::InstanceEventBatch => "instance_event_batch",
         }
     }
 
