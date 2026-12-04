@@ -4880,3 +4880,61 @@ async fn test_report_omitting_input_with_unparsable_hash_modulo_fails_evaluation
 
     case.finish().await;
 }
+
+#[tokio::test]
+async fn ending_hold_on_never_copy_upstream_leaves_dependents_unfetchable_and_scheduler_invariants_consistent()
+ {
+    use gradient_entity::cache_upstream::CacheUpstreamKind;
+    use gradient_entity::ids::CacheUpstreamId;
+    use gradient_entity::project_cache::CacheSubscriptionMode;
+
+    let e1 = EvaluationId::now_v7();
+    let upstream = CacheUpstreamId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e1)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                upstream,
+                "https://never-copy.invalid",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .never_copy_to_cache()
+            .derivation(B)
+            .walked()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Substituted)
+            .cache_available()
+            .verified_by(upstream)
+            .attempt(AttemptOutcome::Substituted, None)
+            .derivation(A)
+            .walked()
+            .drv_cached()
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT)
+            .build_status(BuildStatus::Completed)
+            .cached_output(A)
+            .runtime_depends_on(B),
+    )
+    .await;
+    let before = (case.sb(B).await.fetchable, case.sb(A).await.fetchable);
+    case.check("step 1").await;
+
+    gradient_db::caches::demotion::end_upstream_hold(&case.ctx, upstream, None)
+        .await
+        .unwrap();
+    case.check("step 2").await;
+
+    assert_eq!(before, (true, true), "before: fetchable(B, A)");
+    assert_eq!(
+        (case.sb(B).await.fetchable, case.sb(A).await.fetchable),
+        (false, false),
+        "after 2: fetchable(B, A)"
+    );
+    case.finish().await;
+}

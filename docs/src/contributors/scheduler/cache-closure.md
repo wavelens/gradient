@@ -64,10 +64,11 @@ Runtime dependencies live in `derivation_dependency` alongside build dependencie
 | `demote_cached_output` (`gradient-db/src/caches/demotion.rs`) | Self-heal, operator invalidation, a cache dropping its last claim, a NAR missing from storage |
 | `GcRequest::UnusedCacheClaims` (`gradient-graph/src/gc.rs`) | Stale-path eviction |
 | `GcRequest::Paths` (`gradient-graph/src/gc.rs`) | Zombie purge |
+| `end_cache_hold` (`gradient-db/src/caches/demotion.rs`) | Deletion, deactivation, re-copy setting, or new URL, public key, or credentials on a never-copy upstream cache. |
 
 - **One cache's claim:** `Demotion::CacheClaim` can remove only the `cached_path_signature` row of that cache. The retire can follow only after the last signing cache is gone.
-- **Graph writer only:** all callers operate inside the graph writer. The GC scans take place on the pool and hand the deletes to the graph writer.
-- **Lock order:** `cached_path` rows (by hash), then `derivation_build` rows (by `derivation`), with advisory keys ahead of rows. Always write the cache availability flag (`cache_available`) before the retire in `demote_cached_output`. Always take both lock passes first. Details are in [Shared Builds](shared-builds.md#counter-locking).
+- **Graph writer only:** All callers run inside the graph writer. `end_cache_hold` is the exception. The Web API and state provisioning reach `end_cache_hold` through `invalidate_upstream_narinfo` in the same transaction that can modify or delete the upstream cache. GC scans run on the pool and hand removal work to the graph writer.
+- **Lock order:** `cached_path` rows (hash order), then `derivation_build` rows (`derivation` order) and finally `derivation_output` rows. Advisory keys come before rows. Always write the flag for cache availability (`cache_available`) before the retirement of `demote_cached_output`. Always acquire both lock passes first. Details are in [Shared Builds](shared-builds.md#counter-locking).
 
 ## Consistency Check
 

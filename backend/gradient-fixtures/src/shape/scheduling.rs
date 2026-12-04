@@ -375,6 +375,14 @@ impl Shape {
         self
     }
 
+    pub fn never_copy_to_cache(mut self) -> Self {
+        self.upstreams
+            .last_mut()
+            .expect("add an upstream first")
+            .never_copy_to_cache = true;
+        self
+    }
+
     pub fn verified_by(mut self, upstream: CacheUpstreamId) -> Self {
         let derivation = self.derivations[self.current_derivation()].id;
         self.outputs

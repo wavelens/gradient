@@ -459,7 +459,6 @@ pub async fn retire_outputs(
     }
 }
 
-/// Callers read this before they clear anything that can make outputs present, such as an upstream hold. That clear can remove completeness and runtime dependents then become incomplete.
 pub struct RetireOutputs {
     cached_path_ids: Vec<CachedPathId>,
     owners: Vec<DerivationId>,
@@ -467,6 +466,9 @@ pub struct RetireOutputs {
     was_complete: BTreeSet<DerivationId>,
 }
 
+/// Callers read this before they clear anything that can make outputs present, such as an
+/// upstream hold. That clear can remove completeness and runtime dependents then become
+/// incomplete.
 pub async fn read_output_completeness(
     txn: &DatabaseTransaction,
     content: &StoreContentToRetire,
@@ -479,26 +481,36 @@ pub async fn read_output_completeness(
     txn.execute_raw(LOCK_CACHED_PATHS.bind([hashes.clone().into()]))
         .await?;
     let cached_path_ids = content.cached_path_ids(txn).await?;
-    let graph_hashes = &content
+    let graph_hashes = content
         .store_hashes_without_cached_path_after_retire(txn)
         .await?;
+
+    Ok(Some(RetireOutputs {
+        cached_path_ids,
+        ..read_output_completeness_without_cached_paths(txn, &graph_hashes).await?
+    }))
+}
+
+pub async fn read_output_completeness_without_cached_paths(
+    txn: &DatabaseTransaction,
+    graph_hashes: &[String],
+) -> Result<RetireOutputs, DbErr> {
     let owners =
         crate::graph::walk_completeness::mark_derivations_not_walked_for_store_path_hashes(
             txn,
             graph_hashes,
         )
         .await?;
-
     let gone = crate::graph::reachability::producers_of_hashes(txn, graph_hashes).await?;
     let was_complete: BTreeSet<DerivationId> =
         complete_among(txn, &gone).await?.into_iter().collect();
 
-    Ok(Some(RetireOutputs {
-        cached_path_ids,
+    Ok(RetireOutputs {
+        cached_path_ids: Vec::new(),
         owners,
         gone,
         was_complete,
-    }))
+    })
 }
 
 impl RetireOutputs {
