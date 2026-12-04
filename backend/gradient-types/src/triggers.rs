@@ -166,7 +166,12 @@ mod tests {
     #[test]
     fn trigger_branch_skips_glob_patterns() {
         let cfg = TriggerConfig::ReporterPush {
-            branches: vec!["release/*".into(), "feat-[ab]".into(), "develop".into()],
+            branches: vec![
+                "release/*".into(),
+                "!main".into(),
+                "feat-[ab]".into(),
+                "develop".into(),
+            ],
             tags: vec![],
             releases_only: false,
             include_flake_inputs: false,
@@ -184,6 +189,22 @@ mod tests {
             path_filter: ChangedFilePathFilter::default(),
         };
         assert_eq!(cfg.trigger_branch(), None);
+    }
+
+    #[test]
+    fn exclusion_only_branches_track_the_default_branch_and_show_any_branch() {
+        let cfg = TriggerConfig::ReporterPush {
+            branches: vec!["!main".into()],
+            tags: vec![],
+            releases_only: false,
+            include_flake_inputs: false,
+            path_filter: ChangedFilePathFilter::default(),
+        };
+        assert_eq!(cfg.trigger_branch(), None);
+        assert_eq!(
+            cfg.branch_names_or_patterns_for_task_header(),
+            vec![Some("*".to_owned())]
+        );
     }
 
     #[test]

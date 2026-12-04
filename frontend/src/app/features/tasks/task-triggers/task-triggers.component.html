@@ -257,7 +257,7 @@
   }
 
   @if (form.type === 'reporter_push' || form.type === 'reporter_pull_request') {
-    <gr-form-field label="Branches" for="trig-branches" hint="Comma-separated list. Leave blank to match any branch.">
+    <gr-form-field label="Branches" for="trig-branches" hint="Comma-separated list. Prefix with ! to exclude. Leave blank to match any branch.">
       <input
         grInput
         id="trig-branches"
@@ -269,7 +269,7 @@
   }
 
   @if (form.type === 'reporter_push') {
-    <gr-form-field label="Tags" for="trig-tags" hint="Comma-separated tag patterns. Leave blank to match any tag.">
+    <gr-form-field label="Tags" for="trig-tags" hint="Comma-separated tag patterns. Prefix with ! to exclude. Leave blank to match any tag.">
       <input
         grInput
         id="trig-tags"
