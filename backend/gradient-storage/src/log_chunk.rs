@@ -19,14 +19,21 @@ pub struct LogChunkDesc {
 }
 
 pub fn chunk_log(log: &str, target_bytes: usize) -> Vec<LogChunkDesc> {
+    chunk_log_from(log, target_bytes, 0, 0, SgrState::default())
+}
+
+pub fn chunk_log_from(
+    log: &str,
+    target_bytes: usize,
+    mut byte_start: u64,
+    mut line_start: u64,
+    mut state: SgrState,
+) -> Vec<LogChunkDesc> {
     let target = target_bytes.max(1);
     let mut chunks: Vec<LogChunkDesc> = Vec::new();
-    let mut state = SgrState::default();
 
     let mut cur = String::new();
     let mut cur_lines: u32 = 0;
-    let mut byte_start: u64 = 0;
-    let mut line_start: u64 = 0;
     let mut prefix = state.to_prefix();
 
     for line in log.split_inclusive('\n') {
@@ -138,35 +145,24 @@ pub async fn read_chunks_from(
     Ok((text, end))
 }
 
-pub async fn compress_and_store_chunks(
-    storage: &dyn LogStorage,
-    log_key: BuildAttemptId,
-    log: &str,
-    target_bytes: usize,
-) -> Result<Vec<StoredChunkDesc>> {
-    storage.delete_chunks(log_key).await.ok();
-    let mut out = Vec::new();
-    for (index, c) in chunk_log(log, target_bytes).into_iter().enumerate() {
-        let compressed = zstd::stream::encode_all(c.text.as_bytes(), LOG_CHUNK_ZSTD_LEVEL)?;
-        storage
-            .write_chunk(
-                log_key,
-                u32::try_from(index).context("index log chunk")?,
-                &compressed,
-            )
-            .await?;
-        out.push(StoredChunkDesc {
-            byte_len: u32::try_from(c.text.len()).context("measure log chunk")?,
-            compressed_size: u32::try_from(compressed.len())
-                .context("measure compressed log chunk")?,
-            text: c.text,
-            byte_start: c.byte_start,
-            line_start: c.line_start,
-            line_count: c.line_count,
-            color_prefix: c.color_prefix,
-        });
-    }
-    Ok(out)
+pub fn compress_chunks(chunks: Vec<LogChunkDesc>) -> Result<Vec<(StoredChunkDesc, Vec<u8>)>> {
+    chunks
+        .into_iter()
+        .map(|c| {
+            let compressed = zstd::stream::encode_all(c.text.as_bytes(), LOG_CHUNK_ZSTD_LEVEL)?;
+            let desc = StoredChunkDesc {
+                byte_len: u32::try_from(c.text.len()).context("measure log chunk")?,
+                compressed_size: u32::try_from(compressed.len())
+                    .context("measure compressed log chunk")?,
+                text: c.text,
+                byte_start: c.byte_start,
+                line_start: c.line_start,
+                line_count: c.line_count,
+                color_prefix: c.color_prefix,
+            };
+            Ok((desc, compressed))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -226,21 +222,35 @@ mod tests {
         assert_eq!(text, format!("first\n{}third\n", super::MISSING_CHUNK_LINE));
     }
 
-    #[tokio::test]
-    async fn finalize_writes_compressed_chunks_and_descs() {
-        use crate::log::{FileLogStorage, LogStorage};
-        use gradient_types::ids::BuildAttemptId;
-        let dir = tempfile::tempdir().unwrap();
-        let storage = FileLogStorage::new(dir.path()).await.unwrap();
-        let id = BuildAttemptId::new(uuid::Uuid::now_v7());
-        let log = "line one\nline two\nline three\n";
-        let descs = super::compress_and_store_chunks(&storage, id, log, 12)
-            .await
-            .unwrap();
-        assert!(descs.len() >= 2);
-        let raw = storage.read_chunk(id, 0).await.unwrap();
-        let decompressed = zstd::stream::decode_all(&raw[..]).unwrap();
-        assert_eq!(String::from_utf8(decompressed).unwrap(), descs[0].text);
+    #[test]
+    fn chunk_from_start_offset_after_stored_part() {
+        let chunks = super::chunk_log_from(
+            "line one
+line two
+",
+            9,
+            40,
+            3,
+            crate::sgr::SgrState::default(),
+        );
+        let stored = super::compress_chunks(chunks).unwrap();
+        let (desc, compressed) = &stored[1];
+        assert_eq!(
+            (
+                stored.len(),
+                desc.byte_start,
+                desc.line_start,
+                zstd::stream::decode_all(&compressed[..]).unwrap(),
+            ),
+            (
+                2,
+                49,
+                4,
+                b"line two
+"
+                .to_vec()
+            ),
+        );
     }
 
     #[tokio::test]

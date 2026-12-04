@@ -199,6 +199,7 @@ impl Actor for SessionActor {
             &handles.db.shutdown,
             handles.db.worker_db.clone(),
             Arc::clone(&handles.db.storage.log_storage),
+            handles.db.config.log.chunk_bytes.get(),
         );
 
         Ok(SessionState {
