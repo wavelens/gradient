@@ -64,6 +64,7 @@ fn build_project_summary_from_row_teams_progress_and_caller(
         public: project.public,
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
+        enable_nix_channels: project.enable_nix_channels,
         managed: project.managed,
         created_by: project.created_by,
         created_at: project.created_at,
@@ -111,6 +112,7 @@ fn build_project_response_api_body_from_project_owner_team_names_caller_role_and
         public: project.public,
         hide_build_requests: project.hide_build_requests,
         allow_exec_in_build_requests: project.allow_exec_in_build_requests,
+        enable_nix_channels: project.enable_nix_channels,
         managed: project.managed,
         created_by: project.created_by,
         created_at: project.created_at,
@@ -504,6 +506,7 @@ pub async fn patch_project(
             "allow_exec_in_build_requests",
             body.allow_exec_in_build_requests.is_some(),
         ),
+        ("enable_nix_channels", body.enable_nix_channels.is_some()),
     ]);
     let project_id = project.id;
     let mut aproject: AProject = project.into();
@@ -529,6 +532,7 @@ pub async fn patch_project(
 
     crate::patch_field!(aproject, body, hide_build_requests);
     crate::patch_field!(aproject, body, allow_exec_in_build_requests);
+    crate::patch_field!(aproject, body, enable_nix_channels);
 
     if let Some(owner_team) = owner_team {
         aproject.owner_team = Set(owner_team);

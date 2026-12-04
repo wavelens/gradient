@@ -8,6 +8,7 @@ use super::helpers::{EntityLookup, ErrorCollector};
 use crate::config::StateProject;
 use gradient_types::https_git_url_host::normalize_bare_https_git_host;
 use gradient_types::input::check_index_name;
+use gradient_types::nix_channel::validate_nix_channel_name;
 use std::collections::HashSet;
 
 pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
@@ -68,6 +69,18 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
         }
 
         validate_project_https_git_credentials(project, errors);
+        validate_project_nix_channel_names(project, errors);
+    }
+}
+
+fn validate_project_nix_channel_names(project: &StateProject, errors: &mut ErrorCollector) {
+    for name in project.nix_channels.keys() {
+        if let Err(error) = validate_nix_channel_name(name) {
+            errors.push(
+                format!("projects.{}.nix_channels.{name}", project.name),
+                error.to_string(),
+            );
+        }
     }
 }
 

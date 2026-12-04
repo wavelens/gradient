@@ -93,6 +93,7 @@ impl<'a> StateApplicator<'a> {
                 project.hide_build_requests = Set(state_project.hide_build_requests);
                 project.allow_exec_in_build_requests =
                     Set(state_project.allow_exec_in_build_requests);
+                project.enable_nix_channels = Set(state_project.enable_nix_channels);
                 project.managed = Set(true);
                 project.owner_team = Set(owner_team);
                 project.update(self.db).await?;
@@ -114,6 +115,7 @@ impl<'a> StateApplicator<'a> {
                     public: state_project.public,
                     hide_build_requests: state_project.hide_build_requests,
                     allow_exec_in_build_requests: state_project.allow_exec_in_build_requests,
+                    enable_nix_channels: state_project.enable_nix_channels,
                     created_by: created_by_id,
                     created_at: now,
                     managed: true,

@@ -162,6 +162,14 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                     projects::secrets::delete_project_secret
                 ))
                 .routes(routes!(projects::secrets::get_project_sops_recipient))
+                .routes(routes!(
+                    projects::nix_channels::list_project_channels,
+                    projects::nix_channels::add_project_channel
+                ))
+                .routes(routes!(
+                    projects::nix_channels::update_project_nix_channel_url,
+                    projects::nix_channels::delete_project_nix_channel
+                ))
                 .routes(routes!(projects::settings::get_project_subscribe))
                 .routes(routes!(projects::settings::get_subscribable_caches))
                 .routes(routes!(projects::readiness::get_project_readiness))

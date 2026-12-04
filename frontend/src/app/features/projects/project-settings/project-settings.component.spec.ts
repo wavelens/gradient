@@ -37,6 +37,7 @@ function projectFor(access: AccessState): ProjectResponse {
     public: false,
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
+    enable_nix_channels: false,
     managed: access.managed,
     created_by: 'u1',
     created_at: '2026-01-01T00:00:00',
@@ -181,6 +182,15 @@ describe('ProjectSettingsComponent - validation and unsaved edits', () => {
     expect(writes.updateProject).toHaveBeenCalledWith('acme', { display_name: 'Renamed' });
     expect(writes.setPublic).not.toHaveBeenCalled();
     expect(writes.setPrivate).not.toHaveBeenCalled();
+  });
+
+  it('sends enable_nix_channels when the Nix channels checkbox changed', async () => {
+    const fixture = setup(admin);
+    const writes = spyOnWrites();
+    await settled(fixture);
+    fixture.componentInstance.formData = { ...fixture.componentInstance.formData, enable_nix_channels: true };
+    fixture.componentInstance.saveSettings();
+    expect(writes.updateProject).toHaveBeenCalledWith('acme', { enable_nix_channels: true });
   });
 
   it('changes only the visibility when only the visibility changed', async () => {

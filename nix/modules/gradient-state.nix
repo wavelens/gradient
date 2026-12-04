@@ -239,6 +239,23 @@
         '';
       };
 
+      enable_nix_channels = mkOption {
+        type = types.bool;
+        default = false;
+        description = ''
+          Whether the project can use Nix channels. Off by default. Projects keep their previous behavior if the setting is off. Channel lists have no effect.
+        '';
+      };
+
+      nix_channels = mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        example = { nixpkgs = "https://channels.nixos.org/nixos-unstable"; };
+        description = ''
+          Nix channels for a project. The channel name is the key. Each value is a channel URL, for example a channel on channels.nixos.org or a direct link to a tarball. Names follow Nix identifier rules. Nix reserves `self`. Use http or https for the URL. Keep credentials out of it. Point it to a host on the server allowlist. The next state application removes channels that don't exist in this attribute set. Channels added through the API stay as they are.
+        '';
+      };
+
       created_by = mkOption {
         type = types.str;
         description = "User name of the project's creator.";

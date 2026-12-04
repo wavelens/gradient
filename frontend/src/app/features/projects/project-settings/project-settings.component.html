@@ -5,7 +5,7 @@
 -->
 
 <gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="General">
-<app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
+<app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" [nixChannelsEnabledOverride]="project()?.enable_nix_channels" />
 @if (project()) {
   <app-settings-access-state-badge slot="after-title" [access]="access()" kind="project" showReadOnlyNote />
 }
@@ -71,6 +71,16 @@
         [binary]="true"
         [appManagedDisable]="access()"
         label="Allow exec jobs in build requests"
+      />
+    </gr-form-field>
+
+    <gr-form-field>
+      <gr-checkbox
+        inputId="enable-nix-channels"
+        [(ngModel)]="formData.enable_nix_channels"
+        [binary]="true"
+        [appManagedDisable]="access()"
+        label="Enable Nix channels"
       />
     </gr-form-field>
 

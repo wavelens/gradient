@@ -39,7 +39,7 @@ const every: UrlTree[] = [
   links.register(),
   links.projects(),
   links.project('p'),
-  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'webhooks', 'caches'] as const)
+  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
   links.workerMetrics('p', 'w'),
   links.subscribeToCache('p', 'c'),

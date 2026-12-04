@@ -28,6 +28,7 @@ pub struct Model {
     pub created_at: NaiveDateTime,
     pub managed: bool,
     pub owner_team: Option<TeamId>,
+    pub enable_nix_channels: bool,
 }
 
 impl std::fmt::Debug for Model {
@@ -48,6 +49,7 @@ impl std::fmt::Debug for Model {
             .field("created_by", &self.created_by)
             .field("created_at", &self.created_at)
             .field("owner_team", &self.owner_team)
+            .field("enable_nix_channels", &self.enable_nix_channels)
             .finish()
     }
 }

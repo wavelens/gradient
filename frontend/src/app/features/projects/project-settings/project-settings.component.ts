@@ -47,6 +47,7 @@ interface ProjectForm {
   public: boolean;
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
+  enable_nix_channels: boolean;
 }
 
 @Component({
@@ -146,6 +147,7 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
     public: false,
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
+    enable_nix_channels: false,
   };
   private savedForm: ProjectForm = { ...this.formData };
   readonly unsaved = unsavedChanges(() => this.formData, 'Project Settings');
@@ -192,6 +194,7 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
           public: project.public,
           hide_build_requests: project.hide_build_requests,
           allow_exec_in_build_requests: project.allow_exec_in_build_requests,
+          enable_nix_channels: project.enable_nix_channels,
         };
         this.savedForm = { ...this.formData };
         this.unsaved.mark();

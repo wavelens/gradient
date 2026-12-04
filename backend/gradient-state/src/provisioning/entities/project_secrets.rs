@@ -86,6 +86,8 @@ mod tests {
             public: false,
             hide_build_requests: false,
             allow_exec_in_build_requests: false,
+            enable_nix_channels: false,
+            nix_channels: BTreeMap::new(),
             created_by: "alice".into(),
             members: vec![],
             teams: vec![],

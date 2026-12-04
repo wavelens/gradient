@@ -49,6 +49,7 @@ function buildProjectSummaryWithNameAndOwnerTeam(name: string, team: string | nu
     public: false,
     hide_build_requests: false,
     allow_exec_in_build_requests: false,
+    enable_nix_channels: false,
     managed: false,
     owner_team: team ? { name: team, display_name: team } : null,
     created_by: 'user-1',

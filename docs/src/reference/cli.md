@@ -124,7 +124,7 @@ gradient account switch work
 | `gradient project create` | `--name <NAME>`, `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>` | Create a project. Fields left empty open in `$EDITOR` |
 | `gradient project show` | - | Display the currently selected project |
 | `gradient project list` | - | List all projects owned by the current user |
-| `gradient project edit` | `--new-name <NEW_NAME>`, `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>` | Change details of the selected project |
+| `gradient project edit` | `--new-name <NEW_NAME>`, `--display-name <DISPLAY_NAME>`, `--description <DESCRIPTION>`, `--enable-nix-channels <BOOL>` | Edit details of the selected project. Use `--enable-nix-channels true` to turn on Nix channels for the project. |
 | `gradient project delete` | `--yes` | Remove the selected project |
 | `gradient project user list` | - | Show all project members |
 | `gradient project user add <USER> [ROLE]` | - | Grant a user access to the project |
@@ -138,6 +138,10 @@ gradient account switch work
 | `gradient project secret show <NAME>` | - | Show who last set a secret and when. |
 | `gradient project secret set <NAME>` | `--value <VALUE>` | Create or replace a secret. The command can read from piped stdin or a hidden prompt when `--value` is absent. |
 | `gradient project secret delete <NAME>` | - | Delete secret |
+| `gradient project channel list` | - | List the Nix channels of the selected project with their URLs. |
+| `gradient project channel add <NAME> <URL>` | - | Add a Nix channel. The name works in lookup paths like `<nixpkgs>`. The project needs Nix channels turned on. |
+| `gradient project channel update <NAME> <URL>` | - | Change the URL of a Nix channel. |
+| `gradient project channel remove <NAME>` | - | Remove a Nix channel. Channels from the declarative state stay. |
 | `gradient project show-sops-recipient` | - | Print the SOPS recipient to encrypt the repository's sops files for |
 | `gradient project make-public` | - | Allow users to view selected projects without login. |
 | `gradient project make-project-private` | - | Restrict selected projects to their members |

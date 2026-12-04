@@ -53,6 +53,7 @@ pub(super) async fn apply_state_to_database(
     app.apply_project_secrets(&config.projects).await?;
     app.apply_project_git_https_credentials(&config.projects)
         .await?;
+    app.apply_project_nix_channels(&config.projects).await?;
     app.apply_roles(&config.roles).await?;
     app.apply_project_members(&config.projects).await?;
     // Create connections to Git hosts before tasks. Tasks and `open_pr` actions look up a connection by name when they apply state (#332).

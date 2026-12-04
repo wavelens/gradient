@@ -445,6 +445,7 @@ mod tests {
             public: false,
             hide_build_requests: false,
             allow_exec_in_build_requests: false,
+            enable_nix_channels: false,
             created_by: gradient_types::ids::UserId::nil(),
             created_at: gradient_types::now(),
             managed: false,
