@@ -53,9 +53,13 @@ crate::sql! {
         "DELETE FROM instance_event_batch WHERE server_instance = $1::uuid",
         params = [NewUuid];
 
-    LATEST_BATCH_NUMBERS =
+    SELECT_MAX_BATCH_NUMBER_BEFORE_START =
         "SELECT server_instance, max(sequence_number) AS sequence_number FROM instance_event_batch \
-         WHERE server_instance <> $1::uuid GROUP BY server_instance",
+         WHERE server_instance <> $1::uuid \
+           AND created_at < COALESCE( \
+               (SELECT started_at FROM server_instance WHERE id = $1::uuid), \
+               now() AT TIME ZONE 'UTC') \
+         GROUP BY server_instance",
         params = [NewUuid];
 
     UNREAD_EVENT_BATCHES =
@@ -148,7 +152,7 @@ async fn relay_instance_events(ctx: DbContext, wake: Arc<Notify>) {
     let mut read_failed = false;
     loop {
         let read = match &mut highest_read_batch_by_instance {
-            None => load_latest_batch_numbers(&ctx.worker_db, own)
+            None => highest_batch_numbers_before_start(&ctx.worker_db, own)
                 .await
                 .map(|latest| {
                     highest_read_batch_by_instance = Some(latest);
@@ -217,11 +221,11 @@ pub async fn delete_event_batches_for_instance<C: ConnectionTrait>(
         .rows_affected())
 }
 
-async fn load_latest_batch_numbers<C: ConnectionTrait>(
+async fn highest_batch_numbers_before_start<C: ConnectionTrait>(
     db: &C,
     own: ServerInstanceId,
 ) -> Result<HashMap<ServerInstanceId, i64>, DbErr> {
-    db.query_all_raw(LATEST_BATCH_NUMBERS.bind([Value::from(own.into_inner())]))
+    db.query_all_raw(SELECT_MAX_BATCH_NUMBER_BEFORE_START.bind([Value::from(own.into_inner())]))
         .await?
         .into_iter()
         .map(|row| {
@@ -518,7 +522,7 @@ pub(crate) mod tests {
         insert_event_batch(&conn, writer, 1, &make_one_event_batch(1))
             .await
             .expect("the batch is written");
-        let mut highest = load_latest_batch_numbers(&conn, reader)
+        let mut highest = highest_batch_numbers_before_start(&conn, reader)
             .await
             .expect("the latest numbers are read");
         insert_event_batch(&conn, writer, 3, &make_one_event_batch(3))
@@ -534,6 +538,54 @@ pub(crate) mod tests {
         assert!(skipped);
         assert_eq!(delivered.event, progress_with_bytes_done(3));
         assert!(nothing_else);
+    }
+
+    #[tokio::test]
+    async fn a_reader_receives_the_batches_written_after_its_instance_started() {
+        let db = shape().into_database().await;
+        let conn = db.connection();
+        let bus = EventBus::default();
+        let mut on_bus = bus.subscribe();
+        let reader = ServerInstanceId::now_v7();
+        let writer = ServerInstanceId::now_v7();
+        crate::rows::insert::<gradient_entity::server_instance::Entity, _>(
+            &conn,
+            gradient_entity::server_instance::Model {
+                id: reader,
+                lock_number: 1,
+                started_at: gradient_types::now() - chrono::Duration::minutes(1),
+                ended_at: None,
+                host_name: "reader".into(),
+                version: "test".into(),
+                storage_identity: "local:test".into(),
+                secrets_fingerprint: "test".into(),
+            },
+        )
+        .await
+        .expect("the reader instance is registered");
+
+        insert_event_batch(
+            &conn,
+            writer,
+            1,
+            &[PublishedEvent {
+                at: Utc::now(),
+                event: progress_with_bytes_done(1),
+            }],
+        )
+        .await
+        .expect("the batch is written");
+        let mut highest = highest_batch_numbers_before_start(&conn, reader)
+            .await
+            .expect("the batch numbers are read");
+        let skipped = publish_new_batches(&conn, &bus, reader, &mut highest)
+            .await
+            .expect("the batches are read");
+        let delivered = on_bus.try_recv().expect("the batch arrives");
+        db.finish().await;
+
+        assert!(!skipped);
+        assert_eq!(delivered.event, progress_with_bytes_done(1));
     }
 
     fn source_before_test_module(source: &str) -> &str {
