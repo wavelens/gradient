@@ -33,6 +33,10 @@ crate::sql! {
 
     FORGET_UPSTREAM_NARINFO_ANSWERS = "DELETE FROM upstream_narinfo WHERE upstream = $1",
         params = [NewUuid];
+
+    FORGET_UPSTREAM_NARINFO_ANSWERS_BY_STORE_HASHES = "DELETE FROM upstream_narinfo \
+        WHERE store_hash = ANY($1::text[])",
+        params = [CachedPathHashes(64)];
 }
 
 pub async fn fresh_upstream_narinfo_answers<C: ConnectionTrait>(
@@ -101,6 +105,21 @@ pub async fn forget_upstream_narinfo_answers<C: ConnectionTrait>(
 ) -> Result<(), DbErr> {
     db.execute_raw(FORGET_UPSTREAM_NARINFO_ANSWERS.bind([upstream.into_inner().into()]))
         .await?;
+    Ok(())
+}
+
+pub async fn forget_upstream_narinfo_answers_for_store_hashes<C: ConnectionTrait>(
+    db: &C,
+    store_hashes: &[String],
+) -> Result<(), DbErr> {
+    if store_hashes.is_empty() {
+        return Ok(());
+    }
+
+    db.execute_raw(
+        FORGET_UPSTREAM_NARINFO_ANSWERS_BY_STORE_HASHES.bind([store_hashes.to_vec().into()]),
+    )
+    .await?;
     Ok(())
 }
 

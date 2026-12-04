@@ -474,6 +474,8 @@ pub async fn patch_cache_upstream(
     let stored_url = record.url.clone().unwrap_or_default();
     let stored_public_key = record.public_key.clone();
     let has_stored_credential = record.encrypted_credential.is_some();
+    let never_copy_to_cache = record.never_copy_to_cache;
+    let stored_active = record.active;
     let mut row = record.into_active_model();
     let mut should_clear_stored_nar_download_urls = false;
 
@@ -552,7 +554,15 @@ pub async fn patch_cache_upstream(
         row.mode = Set(mode);
     }
 
+    let output_presence_changed = never_copy_to_cache
+        && (body.active.is_some_and(|active| active != stored_active)
+            || should_clear_stored_nar_download_urls);
+
     let tx = db.web_db.inner().begin().await?;
+    if output_presence_changed {
+        gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(&tx, upstream_id)
+            .await?;
+    }
     gradient_db::rows::update::<ECacheUpstream, _>(&tx, row).await?;
     if should_clear_stored_nar_download_urls {
         gradient_db::caches::upstream::clear_nar_url_and_upstream_reference_for_build_outputs_verified_by_upstream(&tx, upstream_id)
@@ -632,7 +642,13 @@ pub async fn delete_cache_upstream(
 
     let record = load_upstream(&db.web_db, cache.id, upstream_id).await?;
 
-    gradient_db::rows::delete::<ECacheUpstream, _>(&db.web_db, record).await?;
+    let tx = db.web_db.inner().begin().await?;
+    if record.never_copy_to_cache {
+        gradient_db::caches::upstream::insert_runtime_dep_recheck_for_upstream(&tx, upstream_id)
+            .await?;
+    }
+    gradient_db::rows::delete::<ECacheUpstream, _>(&tx, record).await?;
+    tx.commit().await?;
 
     Ok(ok_json("Upstream removed".to_string()))
 }

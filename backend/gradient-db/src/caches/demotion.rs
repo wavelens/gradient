@@ -156,16 +156,15 @@ pub async fn demote_cached_output(
         return Ok(DemotedDerivationsAndUnreferencedObjectKeys::default());
     }
 
-    let mut producers = Vec::with_capacity(outputs.len());
-    for o in outputs {
-        if o.hash
-            .as_ref()
-            .is_some_and(|hash| graph_hashes.contains(hash))
-        {
-            producers.push(o.derivation);
-            demoted_output(o).update(db).await?;
-        }
-    }
+    let demoted: Vec<_> = outputs
+        .into_iter()
+        .filter(|o| {
+            o.hash
+                .as_ref()
+                .is_some_and(|hash| graph_hashes.contains(hash))
+        })
+        .collect();
+    let producers: Vec<DerivationId> = demoted.iter().map(|o| o.derivation).collect();
 
     let txn = db.begin().await?;
     crate::graph::runtime_can_start::lock_cached_paths(&txn, &hashes).await?;
@@ -181,7 +180,19 @@ pub async fn demote_cached_output(
             .await?;
     }
 
-    let mut retired = crate::graph::runtime_can_start::retire_outputs(&txn, content).await?;
+    let retire = crate::graph::runtime_can_start::read_output_completeness(&txn, content).await?;
+    for o in demoted {
+        demoted_output(o).update(&txn).await?;
+    }
+    crate::caches::upstream_narinfo::forget_upstream_narinfo_answers_for_store_hashes(
+        &txn,
+        &graph_hashes,
+    )
+    .await?;
+    let mut retired = match retire {
+        Some(retire) => retire.retire_outputs(&txn).await?,
+        None => crate::graph::runtime_can_start::Retired::default(),
+    };
     retired
         .transitions
         .extend(crate::graph::needed_outputs::forget_unneeded_outputs(&txn, &producers).await?);
@@ -199,6 +210,36 @@ pub async fn demote_cached_output(
         unreferenced_cached_path_object_storage_keys: retired
             .unreferenced_cached_path_object_storage_keys,
     })
+}
+
+crate::sql! {
+    END_UPSTREAM_HOLD_SQL = "WITH ended AS ( \
+             UPDATE derivation_output SET external_url = NULL, verified_by_upstream = NULL \
+             WHERE verified_by_upstream = $1 AND hash = ANY($2::text[]) \
+             RETURNING derivation), \
+         forgotten AS ( \
+             DELETE FROM upstream_narinfo WHERE upstream = $1 AND store_hash = ANY($2::text[])) \
+         INSERT INTO derivation_build_pending_missing_runtime_deps_recheck (derivation) \
+         SELECT DISTINCT derivation FROM ended",
+        params = [NewUuid, CachedPathHashes(64)];
+}
+
+pub async fn end_upstream_hold<C: ConnectionTrait>(
+    db: &C,
+    upstream: gradient_types::CacheUpstreamId,
+    store_hashes: &[String],
+) -> Result<u64, sea_orm::DbErr> {
+    if store_hashes.is_empty() {
+        return Ok(0);
+    }
+
+    Ok(db
+        .execute_raw(
+            END_UPSTREAM_HOLD_SQL
+                .bind([upstream.into_inner().into(), store_hashes.to_vec().into()]),
+        )
+        .await?
+        .rows_affected())
 }
 
 /// The parents keep their cached outputs. Their next walk names the orphan producer below
@@ -285,13 +326,20 @@ fn successful_build_attempt_outcome_numbers_sql_list() -> String {
     )
 }
 
-/// Stored and needed outputs of completed builds make up the query result. Their reference closures
-/// contain the outputs themselves and hold a store path with no stored copy and no pending build.
-/// That closure can also contain a path that no build produced, such as a source path or an
-/// upstream path. A rebuild can upload that path again from the worker store. A failed worker
-/// prefetch can point at it. Cover all start closures in one recursive walk and expand a shared
-/// path once. Follow reference edges back to the start outputs on a second walk, but only for a
-/// path with no stored copy and no pending build.
+/// The stored outputs of a finished build and the outputs it needs make up the query result. Their
+/// reference closure can include the outputs themselves and store paths with no stored copy and no
+/// pending build. That closure can also contain paths that no build produced, such as source paths
+/// and upstream paths. A rebuild can upload such a path from the worker store again. A failed
+/// worker prefetch can point at it. A single recursive walk can cover all starting closures and
+/// expand each shared path once. A second walk can follow reference edges back to the starting
+/// outputs, but only for paths with no stored copy and no pending build.
+///
+/// Outputs held by an active never-copy upstream count as stored. Their references belong to the
+/// upstream, so the walk can stop at that output and treat it as a leaf. The sweep can demote the
+/// build once the hold ends. The build can go through substitution from the upstream again if that
+/// path still exists upstream. Otherwise the build can run again and upload the output. Two
+/// attempts still cap the demotion. A build with two successful attempts, the latest within 24
+/// hours, doesn't get demoted again.
 fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sql() -> String {
     use gradient_entity::evaluation::EvaluationStatus;
 
@@ -341,6 +389,8 @@ fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sq
     store_path_hashes_without_stored_copy_or_pending_build AS MATERIALIZED (
         SELECT reached.hash FROM all_reachable_store_paths reached
         WHERE NOT EXISTS (SELECT 1 FROM cached_path cp WHERE cp.hash = reached.hash)
+          AND NOT EXISTS (SELECT 1 FROM derivation_output held
+                          WHERE held.hash = reached.hash AND NOT {without_cache_or_hold})
           AND NOT EXISTS (SELECT 1 FROM derivation_output producer_output
                           JOIN derivation_build producer ON producer.derivation = producer_output.derivation
                           WHERE producer_output.hash = reached.hash AND {pending})
@@ -374,6 +424,8 @@ fn store_path_hashes_of_needed_outputs_without_stored_copy_oldest_first_limit_sq
         token_hash =
             crate::store_path_content_variant_trust::STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION,
         pending = crate::graph::predicates::blocks_evaluation_predicate("producer"),
+        without_cache_or_hold =
+            crate::graph::predicates::sql_condition_for_output_without_cache_or_upstream_hold("held"),
         open = crate::graph::predicates::open_predicate("p"),
         builder = crate::graph::predicates::builder_predicate("p", "pw"),
         live = crate::graph::predicates::derivation_build_has_build_job_not_aborted_and_evaluation_not_finished_sql_predicate("p"),
@@ -1395,5 +1447,331 @@ mod tests {
             ),
             (1, 1, 5, 4)
         );
+    }
+
+    const UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH: &str = "66666666666666666666666666666666";
+    const HELD_BUILD_RUNTIME_DEPENDENT_OUTPUT_HASH: &str = "55555555555555555555555555555555";
+
+    fn held_build() -> String {
+        format!("{}-held.drv", "h".repeat(32))
+    }
+
+    fn runtime_dependent() -> String {
+        format!("{}-runtime-dependent.drv", "r".repeat(32))
+    }
+
+    fn parent() -> String {
+        format!("{}-parent.drv", "p".repeat(32))
+    }
+
+    async fn seed_held_output_demotion() -> (
+        gradient_fixtures::database::TestDatabase,
+        gradient_types::ids::CacheUpstreamId,
+    ) {
+        use gradient_entity::build_attempt::AttemptOutcome;
+        use gradient_entity::cache_upstream::CacheUpstreamKind;
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+        use gradient_fixtures::shape::shape;
+        use gradient_types::ids::{CacheId, CacheUpstreamId, EvaluationId};
+
+        let upstream = CacheUpstreamId::now_v7();
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                upstream,
+                "https://never-copy.example",
+                "never-copy-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .derivation(&held_build())
+            .output(UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH)
+            .build_status(BuildStatus::Substituted)
+            .cache_available()
+            .verified_by(upstream)
+            .attempt(AttemptOutcome::Substituted, None)
+            .attempt(AttemptOutcome::Substituted, None)
+            .derivation(&runtime_dependent())
+            .output(HELD_BUILD_RUNTIME_DEPENDENT_OUTPUT_HASH)
+            .build_status(BuildStatus::Completed)
+            .cached_path(
+                HELD_BUILD_RUNTIME_DEPENDENT_OUTPUT_HASH,
+                "runtime-dependent",
+            )
+            .runtime_depends_on(&held_build())
+            .derivation(&parent())
+            .depends_on(&held_build())
+            .walked()
+            .probed()
+            .entry_point("parent")
+            .shared_build_option(|b| b.wanted = true)
+            .job()
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "UPDATE cache_upstream SET never_copy_to_cache = true WHERE id = '{upstream}'"
+        ))
+        .await;
+
+        (db, upstream)
+    }
+
+    async fn list_pending_runtime_dep_recheck_ids(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> Vec<String> {
+        db.texts(
+            "SELECT DISTINCT derivation::text FROM derivation_build_pending_missing_runtime_deps_recheck ORDER BY 1",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_sweep_leaves_a_never_copy_substituted_build_alone() {
+        let (db, _upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+
+        let demoted = demote_completed_builds_missing_needed_stored_output_copies(
+            &ctx,
+            MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS,
+        )
+        .await
+        .unwrap();
+
+        drop(ctx);
+        let status = db.shared_build(&held_build()).await.status;
+        db.finish().await;
+        assert_eq!((demoted, status), (Vec::new(), BuildStatus::Substituted));
+    }
+
+    #[tokio::test]
+    async fn turning_never_copy_off_lets_the_sweep_demote_the_substituted_build() {
+        let (db, upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+        crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        let fetchable_before = db.shared_build(&runtime_dependent()).await.fetchable;
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+
+        let queued = crate::caches::upstream::insert_runtime_dep_recheck_for_upstream(
+            &db.connection(),
+            upstream,
+        )
+        .await
+        .unwrap();
+        db.execute(&format!(
+            "UPDATE cache_upstream SET never_copy_to_cache = false WHERE id = '{upstream}'"
+        ))
+        .await;
+        let queue = list_pending_runtime_dep_recheck_ids(&db).await;
+        crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        let fetchable_after_recheck = db.shared_build(&runtime_dependent()).await.fetchable;
+
+        let demoted = demote_completed_builds_missing_needed_stored_output_copies(
+            &ctx,
+            MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS,
+        )
+        .await
+        .unwrap();
+        let held = db.shared_build(&held_build()).await;
+        let parent_blocking_deps = db.shared_build(&parent()).await.blocking_deps;
+
+        db.execute(&format!(
+            "UPDATE derivation_build SET status = {substituted} WHERE id = '{id}'; \
+             UPDATE build_attempt SET build_finished_at = now() AT TIME ZONE 'UTC' \
+             WHERE derivation_build = '{id}'",
+            substituted = crate::sql::status::build_in(&[BuildStatus::Substituted]),
+            id = held.id,
+        ))
+        .await;
+        let demoted_again = demote_completed_builds_missing_needed_stored_output_copies(
+            &ctx,
+            MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS,
+        )
+        .await
+        .unwrap();
+
+        drop(ctx);
+        let held_id = db.id_of(&held_build()).await;
+        db.finish().await;
+        assert_eq!(
+            (queued, queue, fetchable_before, fetchable_after_recheck),
+            (1, vec![held_id.to_string()], true, false)
+        );
+        assert_eq!(demoted, vec![held_id]);
+        assert!(!BuildStatus::TERMINAL_SUCCESS.contains(&held.status));
+        assert!(parent_blocking_deps > 0);
+        assert!(
+            demoted_again.is_empty(),
+            "two successful attempts within 24 hours stop a second demotion"
+        );
+    }
+
+    #[tokio::test]
+    async fn demotion_reads_completeness_before_clearing_the_hold() {
+        let (db, _upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+        crate::graph::consistency::graph_consistency_report(&ctx)
+            .await
+            .unwrap();
+        let before = db.shared_build(&runtime_dependent()).await;
+
+        demote_cached_output(
+            &ctx,
+            &StoreContentToRetire::StoreHashesWithGraphOutput(vec![
+                UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned(),
+            ]),
+            DemoteWhen::Always,
+            false,
+        )
+        .await
+        .unwrap();
+
+        drop(ctx);
+        let after = db.shared_build(&runtime_dependent()).await;
+        db.finish().await;
+        assert_eq!(
+            (
+                before.fetchable,
+                after.fetchable,
+                after.missing_runtime_deps
+            ),
+            (true, false, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn demotion_forgets_stored_answers_of_demoted_hashes() {
+        use crate::caches::upstream_narinfo::{
+            StoredNarinfoAnswer, store_upstream_narinfo_answers,
+        };
+
+        let (db, upstream) = seed_held_output_demotion().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+        let other = "4".repeat(32);
+        store_upstream_narinfo_answers(
+            &db.connection(),
+            &[
+                StoredNarinfoAnswer {
+                    upstream,
+                    store_hash: UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned(),
+                    narinfo: Some("StorePath: x".to_owned()),
+                },
+                StoredNarinfoAnswer {
+                    upstream,
+                    store_hash: other.clone(),
+                    narinfo: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        demote_cached_output(
+            &ctx,
+            &StoreContentToRetire::StoreHashesWithGraphOutput(vec![
+                UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned(),
+            ]),
+            DemoteWhen::Always,
+            false,
+        )
+        .await
+        .unwrap();
+
+        drop(ctx);
+        let kept = db.texts("SELECT store_hash FROM upstream_narinfo").await;
+        db.finish().await;
+        assert_eq!(kept, vec![other]);
+    }
+
+    #[tokio::test]
+    async fn ending_an_upstream_hold_clears_the_output_forgets_its_answers_and_queues_a_recheck() {
+        use crate::caches::upstream_narinfo::{
+            StoredNarinfoAnswer, store_upstream_narinfo_answers,
+        };
+        use gradient_entity::derivation_output::{Column as CDO, Entity as EDO};
+
+        let (db, upstream) = seed_held_output_demotion().await;
+        let other_answer = "4".repeat(32);
+        db.execute(&format!(
+            "UPDATE derivation_output SET external_url = 'https://never-copy.example/nar/x.nar', \
+             verified_by_upstream = '{upstream}' WHERE hash = '{HELD_BUILD_RUNTIME_DEPENDENT_OUTPUT_HASH}'"
+        ))
+        .await;
+        store_upstream_narinfo_answers(
+            &db.connection(),
+            &[
+                StoredNarinfoAnswer {
+                    upstream,
+                    store_hash: UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned(),
+                    narinfo: Some("StorePath: x".to_owned()),
+                },
+                StoredNarinfoAnswer {
+                    upstream,
+                    store_hash: other_answer.clone(),
+                    narinfo: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        db.execute("DELETE FROM derivation_build_pending_missing_runtime_deps_recheck")
+            .await;
+
+        let queued = end_upstream_hold(
+            &db.connection(),
+            upstream,
+            &[UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned()],
+        )
+        .await
+        .unwrap();
+
+        let holds: Vec<(Option<String>, bool, bool)> = EDO::find()
+            .filter(CDO::Hash.is_not_null())
+            .all(&db.connection())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| {
+                (
+                    o.hash,
+                    o.external_url.is_some(),
+                    o.verified_by_upstream.is_some(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let answers = db.texts("SELECT store_hash FROM upstream_narinfo").await;
+        let queue = list_pending_runtime_dep_recheck_ids(&db).await;
+        let held_id = db.id_of(&held_build()).await;
+        db.finish().await;
+        assert_eq!(queued, 1);
+        assert_eq!(
+            holds,
+            vec![
+                (
+                    Some(HELD_BUILD_RUNTIME_DEPENDENT_OUTPUT_HASH.to_owned()),
+                    true,
+                    true
+                ),
+                (
+                    Some(UPSTREAM_ONLY_OUTPUT_STORE_PATH_HASH.to_owned()),
+                    false,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(answers, vec![other_answer]);
+        assert_eq!(queue, vec![held_id.to_string()]);
     }
 }
