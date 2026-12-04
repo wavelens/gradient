@@ -8,7 +8,7 @@ use super::DeepGcReport;
 use anyhow::{Context, Result};
 use gradient_db::chunked_upload_queries::{delete_stale_uploads, get_chunked_upload_try_ids};
 use gradient_db::open_multipart_upload_queries::{
-    delete_multipart_upload_record, list_unfinishable_uploads,
+    delete_multipart_upload_record, list_abandoned_multipart_uploads,
 };
 use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::Graph;
@@ -364,7 +364,7 @@ async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> 
         .delete_expired_temporary_nar_uploads()
         .await
         .context("clean up temporary NAR uploads")?;
-    report.stale_partials_removed += abort_orphaned_multipart_uploads(db).await?;
+    report.stale_partials_removed += abort_abandoned_multipart_uploads(db).await?;
     let ttl = std::time::Duration::from_secs(db.config.nar.partial_ttl_secs);
     if ttl.is_zero() {
         return Ok(());
@@ -389,10 +389,10 @@ async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> 
     Ok(())
 }
 
-async fn abort_orphaned_multipart_uploads(db: &DbContext) -> Result<u64> {
+async fn abort_abandoned_multipart_uploads(db: &DbContext) -> Result<u64> {
     let nar_storage = &db.storage.nar_storage;
     let mut removed = 0;
-    for upload in list_unfinishable_uploads(&db.worker_db, 100)
+    for upload in list_abandoned_multipart_uploads(&db.worker_db, 100)
         .await
         .context("list abandoned multipart uploads")?
     {
@@ -912,7 +912,7 @@ mod tests {
                 .unwrap();
         }
 
-        let removed = abort_orphaned_multipart_uploads(&state.db())
+        let removed = abort_abandoned_multipart_uploads(&state.db())
             .await
             .unwrap_or_else(|e| panic!("{e:#}"));
         db.connection()
@@ -922,7 +922,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let left = list_unfinishable_uploads(&db.connection(), 10)
+        let left = list_abandoned_multipart_uploads(&db.connection(), 10)
             .await
             .unwrap();
 

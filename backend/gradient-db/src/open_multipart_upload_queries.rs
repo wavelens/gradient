@@ -26,7 +26,7 @@ crate::sql! {
         "DELETE FROM multipart_upload WHERE temporary_nar_storage_key = $1::text",
         params = [Text("key")];
 
-    LIST_ABANDONED_UPLOADS =
+    LIST_ABANDONED_MULTIPART_UPLOADS =
         "SELECT upload.temporary_nar_storage_key, upload.upload_id \
          FROM multipart_upload AS upload \
          LEFT JOIN worker_connection AS connection ON connection.id = upload.worker_connection \
@@ -68,12 +68,12 @@ pub async fn delete_multipart_upload_record<C: ConnectionTrait>(
     .map(drop)
 }
 
-pub async fn list_unfinishable_uploads<C: ConnectionTrait>(
+pub async fn list_abandoned_multipart_uploads<C: ConnectionTrait>(
     db: &C,
     limit: u64,
 ) -> Result<Vec<AbandonedMultipartUpload>, DbErr> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    db.query_all_raw(LIST_ABANDONED_UPLOADS.bind([limit.into()]))
+    db.query_all_raw(LIST_ABANDONED_MULTIPART_UPLOADS.bind([limit.into()]))
         .await?
         .iter()
         .map(|row| {
