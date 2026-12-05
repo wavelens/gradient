@@ -5,9 +5,10 @@
  */
 
 use std::num::NonZeroU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gradient_db::exec_jobs::reads::latest_running_of_task;
+use gradient_db::scheduling::cluster::TakeOverOutcome;
 use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::exec_job::{self, ExecJobStatus};
 use gradient_entity::ids::{ClusterJobId, DispatchedJobId, EvaluationId};
@@ -26,6 +27,7 @@ use super::{
     SchedulerCase, SlotKind, failure, remove_jobs_available_for_requested_kinds_signals, w_exec,
 };
 use crate::GuestChannelRefusal;
+use crate::cluster::ReconnectedWorkerNode;
 use crate::jobs::exec_job_key;
 use crate::test_jobs::allow_all;
 
@@ -1089,6 +1091,96 @@ async fn a_node_report_held_until_the_take_over_settles_the_restarted_pair_compl
         let rows = second.assignments(&node.key).await;
         assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
     }
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn nodes_aborted_during_the_take_over_restart_the_pair_instead_of_aborting_it() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let attempt = case
+        .scheduler
+        .cluster
+        .book
+        .attempt_of(&started[0].key)
+        .await
+        .expect("the pair runs in an attempt");
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+    let late = &started[1];
+    second
+        .connect_reclaiming(late.worker, w_exec(pair_inventory()).zone(ZONE))
+        .await;
+    let connection = second
+        .scheduler
+        .current_worker_connection_id(late.worker)
+        .expect("W2 is connected");
+    second.scheduler.cluster.held_attempts.record_attempt_row(
+        attempt,
+        late.assignment,
+        ReconnectedWorkerNode {
+            worker: late.worker.to_owned(),
+            connection,
+            job_key: late.key.clone(),
+        },
+        Instant::now(),
+    );
+
+    let moved = second
+        .scheduler
+        .move_reconnected_attempt(attempt)
+        .await
+        .expect("the move runs");
+    assert!(matches!(moved, TakeOverOutcome::Moved(_)), "{moved:?}");
+    second
+        .scheduler
+        .retry_take_overs_abort_expired_nodes(Instant::now() + Duration::from_secs(3600))
+        .await;
+    assert!(
+        second
+            .scheduler
+            .apply_attempt_move(attempt, moved, None)
+            .await
+            .is_empty()
+    );
+
+    for node in &started {
+        let signals = second.signals(node.worker);
+        assert!(
+            aborts_cluster_job(signals.clone(), &node.key),
+            "{signals:?}"
+        );
+        assert!(
+            !signals.contains(&SessionSignal::TakeOverCluster {
+                job_id: node.key.clone()
+            }),
+            "{signals:?}"
+        );
+        second
+            .fail(
+                node.worker,
+                &node.key,
+                node.assignment,
+                failure(BuildFailureKind::Aborted),
+            )
+            .await;
+    }
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
+    );
+    for node in &started {
+        let rows = second.assignments(&node.key).await;
+        assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
+    }
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Queued, 0)
+    );
     second.finish().await;
     case.finish().await;
 }

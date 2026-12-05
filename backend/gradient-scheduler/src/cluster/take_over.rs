@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_db::scheduling::cluster::{
-    ClusterRecovery, HeldAttemptNode, ReconnectedNode, TakeOverOutcome,
+    CloseDispatchRowsOutcome, ClusterRecovery, HeldAttemptNode, ReconnectedNode, TakeOverOutcome,
     close_held_dispatches_for_reconnecting_workers, reassign_held_dispatches,
 };
 use gradient_graph::OrphanCause;
@@ -116,9 +116,17 @@ impl Scheduler {
         attempt: ClusterAttemptId,
         reclaiming: Option<&str>,
     ) -> Vec<Reattached> {
-        let Some(reported) = self.cluster.held_attempts.reported_node_rows(attempt) else {
-            return Vec::new();
-        };
+        match self.move_reconnected_attempt(attempt).await {
+            Some(outcome) => self.apply_attempt_move(attempt, outcome, reclaiming).await,
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) async fn move_reconnected_attempt(
+        &self,
+        attempt: ClusterAttemptId,
+    ) -> Option<TakeOverOutcome<PendingJob>> {
+        let reported = self.cluster.held_attempts.reported_node_rows(attempt)?;
         let current: Vec<(DispatchedJobId, ReconnectedWorkerNode)> = {
             let connections = self.worker_connection_ids.lock();
             reported
@@ -134,7 +142,7 @@ impl Scheduler {
             Ok(loaded) => loaded,
             Err(e) => {
                 warn!(error = %e, %attempt, "This server failed to load the node job of a multi-node job. The next sweep retries.");
-                return Vec::new();
+                return None;
             }
         };
         let current: HashMap<DispatchedJobId, ReconnectedNode<PendingJob>> = current
@@ -147,30 +155,45 @@ impl Scheduler {
                 (id, reconnected)
             })
             .collect();
-        let outcome = reassign_held_dispatches(
+        reassign_held_dispatches(
             &self.db.worker_db,
             attempt,
             self.db.server_instance_id,
             current,
         )
-        .await;
+        .await
+        .inspect_err(|e| warn!(error = %e, %attempt, "This server failed to move the multi-node job. The next sweep can try again."))
+        .ok()
+    }
+
+    pub(crate) async fn apply_attempt_move(
+        &self,
+        attempt: ClusterAttemptId,
+        outcome: TakeOverOutcome<PendingJob>,
+        reclaiming: Option<&str>,
+    ) -> Vec<Reattached> {
         match outcome {
-            Ok(TakeOverOutcome::Waiting) => Vec::new(),
-            Err(e) => {
-                warn!(error = %e, %attempt, "This server failed to move the multi-node job. The next sweep can try again.");
-                Vec::new()
-            }
-            Ok(TakeOverOutcome::AlreadyClosed) => {
+            TakeOverOutcome::Waiting => Vec::new(),
+            TakeOverOutcome::AlreadyClosed => {
                 self.abort_reconnected_nodes(attempt).await;
                 Vec::new()
             }
-            Ok(TakeOverOutcome::Closed(recovery)) => {
+            TakeOverOutcome::Closed(recovery) => {
                 self.requeue_closed_attempt(attempt, recovery).await;
                 Vec::new()
             }
-            Ok(TakeOverOutcome::Moved(nodes)) => {
-                self.cluster.held_attempts.take_reported_rows(attempt);
-                self.restore_attempt_nodes(attempt, nodes, reclaiming).await
+            TakeOverOutcome::Moved(nodes) => {
+                if self
+                    .cluster
+                    .held_attempts
+                    .take_reported_rows(attempt)
+                    .is_some()
+                {
+                    self.restore_attempt_nodes(attempt, nodes, reclaiming).await
+                } else {
+                    self.reopen_attempt_for_retry(attempt, nodes).await;
+                    Vec::new()
+                }
             }
         }
     }
@@ -186,8 +209,13 @@ impl Scheduler {
 
     pub async fn abort_reconnecting_attempt(&self, attempt: ClusterAttemptId) {
         match close_held_dispatches_for_reconnecting_workers(&self.db.worker_db, attempt).await {
-            Ok(Some(recovery)) => self.requeue_closed_attempt(attempt, recovery).await,
-            Ok(None) => self.abort_reconnected_nodes(attempt).await,
+            Ok(CloseDispatchRowsOutcome::Closed(recovery)) => {
+                self.requeue_closed_attempt(attempt, recovery).await
+            }
+            Ok(CloseDispatchRowsOutcome::AlreadyClosed) => {
+                self.abort_reconnected_nodes(attempt).await
+            }
+            Ok(CloseDispatchRowsOutcome::OwnedByLiveInstance) => {}
             Err(e) => {
                 warn!(error = %e, %attempt, "The database rejected a close request for a multi-node job. The server aborted the nodes anyway. Dispatch rows stay open until the end of reclaim grace.");
                 self.abort_reconnected_nodes(attempt).await;
@@ -237,6 +265,30 @@ impl Scheduler {
             job: node.job,
         }])
         .await;
+    }
+
+    /// The server aborted the nodes during the move of the attempt to this server (the wait timed
+    /// out or the close of the attempt failed). All nodes report lost, so the job can retry and not
+    /// end as aborted on an abort report from a node.
+    async fn reopen_attempt_for_retry(
+        &self,
+        attempt: ClusterAttemptId,
+        nodes: Vec<(HeldAttemptNode, PendingJob)>,
+    ) {
+        self.cluster
+            .book
+            .open(attempt, attempt_state_from_node_rows(&nodes))
+            .await;
+        let lost = nodes
+            .into_iter()
+            .map(|(node, job)| LostMember {
+                attempt,
+                assignment_id: node.assignment_id,
+                key: node.job_id,
+                job,
+            })
+            .collect();
+        self.report_lost_members(lost).await;
     }
 
     async fn restore_attempt_nodes(
