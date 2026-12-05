@@ -5,6 +5,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use gradient_db::exec_jobs::dispatch::started as started_exec_jobs;
 use gradient_db::lookup::by_ids;
@@ -28,7 +29,14 @@ use crate::jobs::{
 pub struct Reclaimed {
     pub reattached: Vec<Reattached>,
     pub unknown: Vec<(DispatchedJobId, Option<String>)>,
-    pub jobs_waiting_for_nodes: Vec<String>,
+    pub jobs_waiting_for_nodes: Vec<JobWaitingForNodes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobWaitingForNodes {
+    pub job_id: String,
+    pub attempt: ClusterAttemptId,
+    pub deadline: Instant,
 }
 
 #[derive(Default)]
@@ -112,7 +120,8 @@ impl Scheduler {
         }));
         for attempt in waiting_attempts {
             let own = self.take_over_held_attempt(attempt, Some(worker_id)).await;
-            jobs_waiting_for_nodes.retain(|key| !own.iter().any(|job| &job.job_id == key));
+            jobs_waiting_for_nodes
+                .retain(|waiting| !own.iter().any(|job| job.job_id == waiting.job_id));
             reattached.extend(own);
         }
         Reclaimed {
@@ -145,7 +154,7 @@ impl Scheduler {
         worker_id: &str,
         held: HeldReclaim,
         unknown: Vec<(DispatchedJobId, Option<String>)>,
-        jobs_waiting_for_nodes: Vec<String>,
+        jobs_waiting_for_nodes: Vec<JobWaitingForNodes>,
         error: anyhow::Error,
     ) -> Reclaimed {
         warn!(error = %error, %worker_id, "reclaim left the listed rows to the reclaim grace");
@@ -205,7 +214,7 @@ impl Scheduler {
         unmoved: Vec<(DispatchedJobId, Option<MDispatchedJob>)>,
     ) -> (
         HashSet<ClusterAttemptId>,
-        Vec<String>,
+        Vec<JobWaitingForNodes>,
         Vec<(DispatchedJobId, Option<String>)>,
     ) {
         let deadline = self.held_jobs_wait_deadline();
@@ -229,10 +238,15 @@ impl Scheduler {
                         connection,
                         job_key: key.to_owned(),
                     };
-                    self.cluster
+                    let deadline = self
+                        .cluster
                         .held_attempts
                         .record_attempt_row(attempt, id, node, deadline);
-                    keys.push(key.to_owned());
+                    keys.push(JobWaitingForNodes {
+                        job_id: key.to_owned(),
+                        attempt,
+                        deadline,
+                    });
                     attempt
                 }
                 _ => {

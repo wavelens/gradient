@@ -6,10 +6,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gradient_types::events::{build, evaluation};
-use gradient_types::ids::{DerivationBuildId, DispatchedJobId, EvaluationId, ProjectId, TaskId};
+use gradient_types::ids::{
+    ClusterAttemptId, DerivationBuildId, DispatchedJobId, EvaluationId, ProjectId, TaskId,
+};
 use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
 };
@@ -19,6 +21,7 @@ use tracing::{Instrument as _, debug, debug_span, info, trace, warn};
 
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
+use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
     BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobKind, JobUpdateKind,
@@ -61,9 +64,11 @@ pub(crate) struct ActiveJob {
 }
 
 const MAX_HELD_BUILD_LOG_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
+const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 
-#[derive(Default)]
-struct PendingJobMessages {
+struct WaitingJob {
+    attempt: ClusterAttemptId,
+    deadline: Instant,
     messages: Vec<ClientMessage>,
     log_bytes: usize,
 }
@@ -72,15 +77,44 @@ struct PendingJobMessages {
 pub(crate) struct ActiveJobs(
     Arc<gradient_util::sync::Mutex<HashMap<String, ActiveJob>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, ProjectId>>>,
-    Arc<gradient_util::sync::Mutex<HashMap<String, PendingJobMessages>>>,
+    Arc<gradient_util::sync::Mutex<HashMap<String, WaitingJob>>>,
 );
 
 impl ActiveJobs {
-    pub(crate) fn mark_waiting_for_takeover(&self, job_ids: &[String]) {
+    pub(crate) fn mark_waiting_for_takeover(&self, jobs: &[JobWaitingForNodes]) {
         let mut waiting = self.2.lock();
-        for job_id in job_ids {
-            waiting.entry(job_id.clone()).or_default();
+        for job in jobs {
+            let deadline = job.deadline + TAKEOVER_DEADLINE_FALLBACK_DELAY;
+            let wait = waiting
+                .entry(job.job_id.clone())
+                .or_insert_with(|| WaitingJob {
+                    attempt: job.attempt,
+                    deadline,
+                    messages: Vec::new(),
+                    log_bytes: 0,
+                });
+            wait.attempt = job.attempt;
+            wait.deadline = deadline;
         }
+    }
+
+    fn remove_matching_takeover_waits(
+        &self,
+        ends: impl Fn(&WaitingJob) -> bool,
+    ) -> Vec<(String, Vec<ClientMessage>)> {
+        let mut waiting = self.2.lock();
+        let ended: Vec<String> = waiting
+            .iter()
+            .filter(|(_, wait)| ends(wait))
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        ended
+            .into_iter()
+            .filter_map(|job_id| {
+                let wait = waiting.remove(&job_id)?;
+                Some((job_id, wait.messages))
+            })
+            .collect()
     }
 
     pub(crate) fn keep_report_for_takeover(&self, msg: ClientMessage) -> Option<ClientMessage> {
@@ -1132,6 +1166,7 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         tracing::Span::current().record("job_id", assignment.job_id());
+        self.end_takeover_wait(assignment.job_id()).await;
         let Some(mapper) = project_mapper(&self.handles.db, assignment.project_id).await else {
             return self.fail_unmappable(assignment.job_id()).await;
         };
@@ -1266,6 +1301,31 @@ impl<'a> InboundContext<'a> {
             }
         }
         true
+    }
+
+    pub(super) async fn end_takeover_wait(&self, job_id: &str) {
+        let held = self.active.stop_takeover_wait(job_id);
+        if !held.is_empty() {
+            debug!(peer_id = %self.peer_id, %job_id, held = held.len(), "messages of a job no longer waiting for its take-over discarded");
+        }
+    }
+
+    pub(super) async fn abort_cluster_attempt(&self, attempt: ClusterAttemptId) {
+        for (job_id, held) in self
+            .active
+            .remove_matching_takeover_waits(|wait| wait.attempt == attempt)
+        {
+            debug!(peer_id = %self.peer_id, %job_id, %attempt, held = held.len(), "messages of an aborted cluster node discarded");
+        }
+    }
+
+    pub(super) async fn expire_takeover_waits(&self, now: Instant) {
+        for (job_id, held) in self
+            .active
+            .remove_matching_takeover_waits(|wait| wait.deadline <= now)
+        {
+            warn!(peer_id = %self.peer_id, %job_id, held = held.len(), "The wait for a take-over expired. Kept messages dropped.");
+        }
     }
 
     async fn abort_unknown(&self, unknown: Vec<(DispatchedJobId, Option<String>)>) -> bool {
@@ -3161,11 +3221,23 @@ mod exec_report_tests {
         let node = Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending);
         session
             .active
-            .mark_waiting_for_takeover(std::slice::from_ref(&node.job_id));
+            .mark_waiting_for_takeover(&[JobWaitingForNodes {
+                job_id: node.job_id.clone(),
+                attempt: ClusterAttemptId::now_v7(),
+                deadline: Instant::now(),
+            }]);
         let reports = Reports::default();
         session.job_events =
             JobEvents::spawn(&state.shutdown, "w1", ReportRecorder(Arc::clone(&reports)));
         (session, node, reports)
+    }
+
+    fn waits_for_takeover(active: &ActiveJobs, node: &Reattached) -> bool {
+        active.2.lock().contains_key(&node.job_id)
+    }
+
+    fn attempt_of_wait(active: &ActiveJobs, node: &Reattached) -> ClusterAttemptId {
+        active.2.lock()[&node.job_id].attempt
     }
 
     async fn move_dispatch_to_session(scheduler: &Scheduler, node: &Reattached) {
@@ -3239,14 +3311,45 @@ mod exec_report_tests {
                 .await
         );
         assert!(
-            ctx.active
-                .keep_report_for_takeover(completed(&node))
-                .is_some(),
+            !waits_for_takeover(ctx.active, &node),
             "the job no longer waits for a take-over"
         );
         session.job_events.finish().await;
 
         assert!(reports.lock().is_empty(), "{:?}", reports.lock());
+    }
+
+    #[tokio::test]
+    async fn a_node_stops_waiting_for_its_take_over_once_its_cluster_attempt_is_aborted() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        assert!(ctx.handle(completed(&node), uploads).await);
+        ctx.abort_cluster_attempt(ClusterAttemptId::now_v7()).await;
+        assert!(waits_for_takeover(ctx.active, &node), "another attempt");
+        ctx.abort_cluster_attempt(attempt_of_wait(ctx.active, &node))
+            .await;
+        assert!(!waits_for_takeover(ctx.active, &node));
+        session.job_events.finish().await;
+
+        assert!(reports.lock().is_empty(), "{:?}", reports.lock());
+    }
+
+    #[tokio::test]
+    async fn a_node_stops_waiting_for_its_take_over_after_the_deadline_of_the_scheduler() {
+        let state = test_state(empty_db());
+        let (mut session, node, _reports) = session_with_node_waiting_for_takeover(&state).await;
+
+        let (ctx, _uploads) = session.split();
+        ctx.expire_takeover_waits(Instant::now()).await;
+        assert!(
+            waits_for_takeover(ctx.active, &node),
+            "the scheduler sends the take-over or the abort first"
+        );
+        ctx.expire_takeover_waits(Instant::now() + TAKEOVER_DEADLINE_FALLBACK_DELAY)
+            .await;
+        assert!(!waits_for_takeover(ctx.active, &node));
     }
 }
 

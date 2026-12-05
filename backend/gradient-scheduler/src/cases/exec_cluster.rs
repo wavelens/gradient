@@ -969,7 +969,14 @@ async fn reclaim_waiting_node(case: &SchedulerCase, node: &StartedNode) {
         "{} keeps its node until the other node reconnects, got {reclaimed:?}",
         node.worker
     );
-    assert_eq!(reclaimed.jobs_waiting_for_nodes, vec![node.key.clone()]);
+    assert_eq!(
+        reclaimed
+            .jobs_waiting_for_nodes
+            .iter()
+            .map(|waiting| &waiting.job_id)
+            .collect::<Vec<_>>(),
+        vec![&node.key]
+    );
 }
 
 async fn open_rows_on(case: &SchedulerCase, started: &[StartedNode]) -> Vec<bool> {
