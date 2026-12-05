@@ -261,9 +261,15 @@ enum MultiNodeAttemptStatus {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectedNode<T> {
+    pub connection: WorkerConnectionId,
+    pub loaded_job: Option<T>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum TakeOverOutcome {
-    Moved(Vec<HeldAttemptNode>),
+pub enum TakeOverOutcome<T> {
+    Moved(Vec<(HeldAttemptNode, T)>),
     Waiting,
     Closed(ClusterRecovery),
     AlreadyClosed,
@@ -417,12 +423,12 @@ async fn any_worker_on_other_instance<C: ConnectionTrait>(
     Ok(elsewhere > 0)
 }
 
-pub async fn reassign_held_dispatches<C>(
+pub async fn reassign_held_dispatches<C, T>(
     db: &C,
     attempt: ClusterAttemptId,
     own: ServerInstanceId,
-    reported: &HashMap<DispatchedJobId, WorkerConnectionId>,
-) -> Result<TakeOverOutcome, DbErr>
+    mut reported: HashMap<DispatchedJobId, ReconnectedNode<T>>,
+) -> Result<TakeOverOutcome<T>, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
@@ -458,7 +464,7 @@ where
         .select_only()
         .column(CWorkerConnection::Id)
         .column(CWorkerConnection::WorkerId)
-        .filter(CWorkerConnection::Id.is_in(reported.values().copied()))
+        .filter(CWorkerConnection::Id.is_in(reported.values().map(|node| node.connection)))
         .filter(CWorkerConnection::DisconnectedAt.is_null())
         .filter(CWorkerConnection::ServerInstance.eq(own))
         .into_tuple()
@@ -470,26 +476,37 @@ where
         && nodes.iter().all(|node| {
             reported
                 .get(&node.assignment_id)
-                .and_then(|connection| targets.get(connection))
+                .and_then(|reconnected| targets.get(&reconnected.connection))
                 == Some(&node.worker_id)
         });
     if !every_node_reported_on_open_connection {
         txn.rollback().await?;
         return Ok(TakeOverOutcome::Waiting);
     }
-    for node in &nodes {
+    let loaded: Option<Vec<(HeldAttemptNode, WorkerConnectionId, T)>> = nodes
+        .into_iter()
+        .map(|node| {
+            let reconnected = reported.remove(&node.assignment_id)?;
+            Some((node, reconnected.connection, reconnected.loaded_job?))
+        })
+        .collect();
+    let Some(loaded) = loaded else {
+        let recovery = close_attempts_for_requeue(&txn, vec![(attempt, cluster)]).await?;
+        txn.commit().await?;
+        return Ok(TakeOverOutcome::Closed(recovery));
+    };
+    let mut moved = Vec::with_capacity(loaded.len());
+    for (node, connection, job) in loaded {
         EDispatchedJob::update_many()
-            .col_expr(
-                CDispatchedJob::WorkerConnection,
-                Expr::value(reported[&node.assignment_id]),
-            )
+            .col_expr(CDispatchedJob::WorkerConnection, Expr::value(connection))
             .filter(CDispatchedJob::Id.eq(node.assignment_id))
             .exec(&txn)
             .await?;
+        moved.push((node, job));
     }
     txn.commit().await?;
 
-    Ok(TakeOverOutcome::Moved(nodes))
+    Ok(TakeOverOutcome::Moved(moved))
 }
 
 pub async fn close_expired_attempts_and_requeue_cluster<C>(db: &C) -> Result<ClusterRecovery, DbErr>
