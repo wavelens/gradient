@@ -28,6 +28,7 @@ use crate::jobs::{
 pub struct Reclaimed {
     pub reattached: Vec<Reattached>,
     pub unknown: Vec<(DispatchedJobId, Option<String>)>,
+    pub jobs_waiting_for_nodes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -53,7 +54,7 @@ impl Scheduler {
         let (listed, unmoved) = self
             .move_dispatch_rows(worker_id, without_repeats(listed), connection)
             .await;
-        let (waiting_attempts, mut unknown) = self
+        let (waiting_attempts, mut jobs_waiting_for_nodes, mut unknown) = self
             .mark_takeover_waiting(worker_id, connection, unmoved)
             .await;
         let mut held = self.reclaim_held(worker_id, &listed).await;
@@ -63,13 +64,21 @@ impl Scheduler {
             .await;
         let rows = match assignment_rows(&self.db.worker_db, &held.unresolved).await {
             Ok(rows) => rows,
-            Err(e) => return self.keep_holding(worker_id, held, unknown, e.into()).await,
+            Err(e) => {
+                return self
+                    .keep_holding(worker_id, held, unknown, jobs_waiting_for_nodes, e.into())
+                    .await;
+            }
         };
         let (rows, unresolved_unknown) = classify_listed(worker_id, &held.unresolved, rows);
         unknown.extend(unresolved_unknown);
         let row_jobs = match self.pending_jobs_of_rows(&rows).await {
             Ok(row_jobs) => row_jobs,
-            Err(e) => return self.keep_holding(worker_id, held, unknown, e).await,
+            Err(e) => {
+                return self
+                    .keep_holding(worker_id, held, unknown, jobs_waiting_for_nodes, e)
+                    .await;
+            }
         };
         let settled = settle_rows(rows, row_jobs);
         unknown.extend(self.abandon_finished(settled.finished).await);
@@ -102,11 +111,14 @@ impl Scheduler {
                 && !job_keys_taken_back_from_worker.contains(&job.job_id)
         }));
         for attempt in waiting_attempts {
-            reattached.extend(self.take_over_held_attempt(attempt, Some(worker_id)).await);
+            let own = self.take_over_held_attempt(attempt, Some(worker_id)).await;
+            jobs_waiting_for_nodes.retain(|key| !own.iter().any(|job| &job.job_id == key));
+            reattached.extend(own);
         }
         Reclaimed {
             reattached,
             unknown,
+            jobs_waiting_for_nodes,
         }
     }
 
@@ -133,6 +145,7 @@ impl Scheduler {
         worker_id: &str,
         held: HeldReclaim,
         unknown: Vec<(DispatchedJobId, Option<String>)>,
+        jobs_waiting_for_nodes: Vec<String>,
         error: anyhow::Error,
     ) -> Reclaimed {
         warn!(error = %error, %worker_id, "reclaim left the listed rows to the reclaim grace");
@@ -141,6 +154,7 @@ impl Scheduler {
         Reclaimed {
             reattached: held.reattached,
             unknown,
+            jobs_waiting_for_nodes,
         }
     }
 
@@ -191,10 +205,12 @@ impl Scheduler {
         unmoved: Vec<(DispatchedJobId, Option<MDispatchedJob>)>,
     ) -> (
         HashSet<ClusterAttemptId>,
+        Vec<String>,
         Vec<(DispatchedJobId, Option<String>)>,
     ) {
         let deadline = self.held_jobs_wait_deadline();
         let mut waiting = HashSet::new();
+        let mut keys = Vec::new();
         let mut unknown = Vec::new();
         for (id, row) in unmoved {
             let Some(row) = row else {
@@ -216,6 +232,7 @@ impl Scheduler {
                     self.cluster
                         .held_attempts
                         .record_attempt_row(attempt, id, node, deadline);
+                    keys.push(key.to_owned());
                     attempt
                 }
                 _ => {
@@ -225,7 +242,7 @@ impl Scheduler {
             };
             waiting.insert(attempt);
         }
-        (waiting, unknown)
+        (waiting, keys, unknown)
     }
 
     async fn pending_jobs_of_rows(&self, rows: &[MDispatchedJob]) -> anyhow::Result<RowJobs> {

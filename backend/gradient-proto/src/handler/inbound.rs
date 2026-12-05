@@ -60,13 +60,68 @@ pub(crate) struct ActiveJob {
     pub input_closure_set: StorePathInputClosureHashes,
 }
 
+const MAX_HELD_BUILD_LOG_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingJobMessages {
+    messages: Vec<ClientMessage>,
+    log_bytes: usize,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ActiveJobs(
     Arc<gradient_util::sync::Mutex<HashMap<String, ActiveJob>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, ProjectId>>>,
+    Arc<gradient_util::sync::Mutex<HashMap<String, PendingJobMessages>>>,
 );
 
 impl ActiveJobs {
+    pub(crate) fn mark_waiting_for_takeover(&self, job_ids: &[String]) {
+        let mut waiting = self.2.lock();
+        for job_id in job_ids {
+            waiting.entry(job_id.clone()).or_default();
+        }
+    }
+
+    pub(crate) fn keep_report_for_takeover(&self, msg: ClientMessage) -> Option<ClientMessage> {
+        let job_id = match &msg {
+            ClientMessage::JobUpdate { job_id, .. }
+            | ClientMessage::JobCompleted { job_id, .. }
+            | ClientMessage::JobFailed { job_id, .. }
+            | ClientMessage::BuildProgress { job_id, .. }
+            | ClientMessage::EvalProgress { job_id, .. }
+            | ClientMessage::LogChunk { job_id, .. }
+            | ClientMessage::JobPhase { job_id, .. }
+            | ClientMessage::ExecMetrics { job_id, .. }
+            | ClientMessage::VmState {
+                job_id: Some(job_id),
+                ..
+            } => job_id,
+            _ => return Some(msg),
+        };
+        let mut waiting = self.2.lock();
+        let Some(pending) = waiting.get_mut(job_id) else {
+            return Some(msg);
+        };
+        if let ClientMessage::LogChunk { data, .. } = &msg {
+            if pending.log_bytes + data.len() > MAX_HELD_BUILD_LOG_BYTES_PER_JOB {
+                debug!(%job_id, bytes = data.len(), "log chunk dropped: the held log of a job waiting for its take-over is full");
+                return None;
+            }
+            pending.log_bytes += data.len();
+        }
+        pending.messages.push(msg);
+        None
+    }
+
+    pub(crate) fn stop_takeover_wait(&self, job_id: &str) -> Vec<ClientMessage> {
+        self.2
+            .lock()
+            .remove(job_id)
+            .map(|pending| pending.messages)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn insert_fetch(&self, fetch_id: String, project: ProjectId) {
         self.1.lock().insert(fetch_id, project);
     }
@@ -263,6 +318,7 @@ impl From<HashMap<String, ActiveJob>> for ActiveJobs {
         Self(
             Arc::new(gradient_util::sync::Mutex::new(jobs)),
             Arc::default(),
+            Arc::default(),
         )
     }
 }
@@ -284,6 +340,9 @@ pub(super) struct InboundContext<'a> {
 impl<'a> InboundContext<'a> {
     pub async fn handle(&mut self, msg: ClientMessage, uploads: &mut UploadSession) -> bool {
         trace!(variant = msg.variant_name(), "received client message");
+        let Some(msg) = self.active.keep_report_for_takeover(msg) else {
+            return true;
+        };
         let Some((msg, mapper)) = self.admit(msg).await else {
             return true;
         };
@@ -1183,9 +1242,30 @@ impl<'a> InboundContext<'a> {
             .scheduler
             .reclaim_assignments(self.peer_id, listed)
             .await;
-        info!(peer_id = %self.peer_id, reattached = reclaimed.reattached.len(), unknown = reclaimed.unknown.len(), "RunningJobs");
+        info!(peer_id = %self.peer_id, reattached = reclaimed.reattached.len(), unknown = reclaimed.unknown.len(), waiting = reclaimed.jobs_waiting_for_nodes.len(), "RunningJobs");
         self.active.reattach(&reclaimed.reattached);
+        self.active
+            .mark_waiting_for_takeover(&reclaimed.jobs_waiting_for_nodes);
         self.abort_unknown(reclaimed.unknown).await
+    }
+
+    pub(super) async fn attach_taken_over_cluster(
+        &mut self,
+        job_id: &str,
+        taken_over: Option<Reattached>,
+        uploads: &mut UploadSession,
+    ) -> bool {
+        let held = self.active.stop_takeover_wait(job_id);
+        let Some(job) = taken_over else {
+            return true;
+        };
+        self.active.reattach(&[job]);
+        for msg in held {
+            if !self.handle(msg, uploads).await {
+                return false;
+            }
+        }
+        true
     }
 
     async fn abort_unknown(&self, unknown: Vec<(DispatchedJobId, Option<String>)>) -> bool {
@@ -3055,6 +3135,118 @@ mod exec_report_tests {
         session.job_events.finish().await;
 
         assert_eq!(*recorded.lock(), vec![("epoch-3".to_owned(), 2)]);
+    }
+
+    type Reports = Arc<gradient_util::sync::Mutex<Vec<String>>>;
+
+    struct ReportRecorder(Reports);
+
+    impl ApplyJobEvent for ReportRecorder {
+        async fn apply(&self, event: JobEvent) {
+            match event {
+                JobEvent::Phase { name, .. } => self.0.lock().push(format!("phase {name}")),
+                JobEvent::Completed { assignment_id, .. } => {
+                    self.0.lock().push(format!("completed {assignment_id}"))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn session_with_node_waiting_for_takeover(
+        state: &Arc<gradient_core::ServerState>,
+    ) -> (TestSession, Reattached, Reports) {
+        let (mut session, _sent, _admitted) = TestSession::new(state).await;
+        let pending = pending_exec(ExecJobAttemptId::now_v7());
+        let node = Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending);
+        session
+            .active
+            .mark_waiting_for_takeover(std::slice::from_ref(&node.job_id));
+        let reports = Reports::default();
+        session.job_events =
+            JobEvents::spawn(&state.shutdown, "w1", ReportRecorder(Arc::clone(&reports)));
+        (session, node, reports)
+    }
+
+    async fn move_dispatch_to_session(scheduler: &Scheduler, node: &Reattached) {
+        let (port, _signals) = tokio::sync::mpsc::unbounded_channel();
+        scheduler
+            .reattach_worker(
+                "w1",
+                gradient_wire::types::GradientCapabilities {
+                    exec: true,
+                    ..Default::default()
+                },
+                ProjectAccess::OnlyListedProjects(HashSet::from([node.job.project_id()])),
+                Arc::new(port),
+                vec![node.clone()],
+                gradient_scheduler::ConnectionFacts {
+                    reclaims_jobs: true,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
+            )
+            .await
+            .expect("the worker registers");
+    }
+
+    fn completed(node: &Reattached) -> ClientMessage {
+        ClientMessage::JobCompleted {
+            job_id: node.job_id.clone(),
+            assignment_id: node.assignment_id.to_string(),
+            spans: Vec::new(),
+            elapsed_ms: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_of_a_node_waiting_for_its_take_over_are_replayed_once_taken_over() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        assert!(
+            ctx.handle(phase(&node.job_id, "epoch-1", vec![1]), uploads)
+                .await
+        );
+        assert!(ctx.handle(completed(&node), uploads).await);
+        move_dispatch_to_session(ctx.scheduler, &node).await;
+        assert!(
+            ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
+                .await
+        );
+        session.job_events.finish().await;
+
+        assert_eq!(
+            *reports.lock(),
+            vec![
+                "phase epoch-1".to_owned(),
+                format!("completed {}", node.assignment_id)
+            ]
+        );
+        assert!(session.active.assignment_id(&node.job_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_of_a_node_whose_take_over_fails_are_discarded() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        assert!(ctx.handle(completed(&node), uploads).await);
+        move_dispatch_to_session(ctx.scheduler, &node).await;
+        assert!(
+            ctx.attach_taken_over_cluster(&node.job_id, None, uploads)
+                .await
+        );
+        assert!(
+            ctx.active
+                .keep_report_for_takeover(completed(&node))
+                .is_some(),
+            "the job no longer waits for a take-over"
+        );
+        session.job_events.finish().await;
+
+        assert!(reports.lock().is_empty(), "{:?}", reports.lock());
     }
 }
 
