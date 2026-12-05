@@ -980,6 +980,7 @@ pub struct HeldReclaim {
     pub unresolved: Vec<DispatchedJobId>,
     pub seeded: Vec<(String, AwaitingReclaim)>,
     pub revoked: Vec<(String, DispatchedJobId)>,
+    pub revoked_cluster_members: Vec<LostMember>,
 }
 
 #[derive(Debug, Default)]
