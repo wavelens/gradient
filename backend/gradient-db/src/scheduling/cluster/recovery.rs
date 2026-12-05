@@ -930,4 +930,129 @@ mod tests {
         assert_eq!(plain_row.dissolve_after, None);
         db.finish().await;
     }
+
+    #[tokio::test]
+    async fn an_expired_hold_on_an_ended_server_closes_the_attempt_and_requeues_outside_budget() {
+        use gradient_entity::dispatched_job::{DispatchedJobOutcome, Entity as EDispatched};
+        use gradient_entity::ids::{ServerInstanceId, WorkerConnectionId};
+
+        let now = gradient_types::now();
+        let (expired, held) = (ClusterJobId::now_v7(), ClusterJobId::now_v7());
+        let (expired_attempt, held_attempt) =
+            (ClusterAttemptId::now_v7(), ClusterAttemptId::now_v7());
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .cluster(expired, true, 3, ClusterJobStatus::Running, 1, now)
+            .evaluation_member_of(expired, "server", true, None)
+            .cluster_attempt(expired, expired_attempt, Some(now), None, None)
+            .evaluation(EvaluationId::now_v7())
+            .cluster(held, true, 3, ClusterJobStatus::Running, 1, now)
+            .evaluation_member_of(held, "server", true, None)
+            .cluster_attempt(held, held_attempt, Some(now), None, None)
+            .into_database()
+            .await;
+        let ended = ServerInstanceId::now_v7();
+        crate::rows::insert::<gradient_entity::server_instance::Entity, _>(
+            &db.connection(),
+            gradient_entity::server_instance::Model {
+                id: ended,
+                started_at: now - chrono::Duration::hours(2),
+                ended_at: Some(now - chrono::Duration::hours(1)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the server instance is written");
+        for (attempt, held_until) in [
+            (expired_attempt, now - chrono::Duration::minutes(1)),
+            (held_attempt, now + chrono::Duration::hours(1)),
+        ] {
+            let connection = WorkerConnectionId::now_v7();
+            crate::rows::insert::<gradient_entity::worker_connection::Entity, _>(
+                &db.connection(),
+                gradient_entity::worker_connection::Model {
+                    id: connection,
+                    worker_id: format!("w-{attempt}"),
+                    connected_at: now - chrono::Duration::hours(2),
+                    disconnected_at: Some(now - chrono::Duration::hours(1)),
+                    jobs_held_until: Some(held_until),
+                    capabilities: serde_json::json!({}),
+                    server_instance: Some(ended),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the connection is written");
+            db.execute(&format!(
+                "UPDATE dispatched_job SET worker_connection = '{connection}' \
+                 WHERE cluster_attempt = '{attempt}'"
+            ))
+            .await;
+        }
+        let rows_of = |attempt| {
+            let db = &db;
+            async move {
+                db.rows::<EDispatched>()
+                    .await
+                    .into_iter()
+                    .filter(|r| r.cluster_attempt == Some(attempt))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let expected_keys: Vec<String> = rows_of(expired_attempt)
+            .await
+            .into_iter()
+            .filter_map(|r| r.job_id)
+            .collect();
+
+        let recovered = close_expired_attempts_and_requeue_cluster(&db.connection())
+            .await
+            .expect("recover");
+
+        let (expired_rows, held_rows) =
+            (rows_of(expired_attempt).await, rows_of(held_attempt).await);
+        let attempts: std::collections::HashMap<_, _> = db
+            .rows::<EClusterAttempt>()
+            .await
+            .into_iter()
+            .map(|a| (a.id, (a.finished_at.is_some(), a.outcome)))
+            .collect();
+        let expired_row = db.find::<EClusterJob>(expired).await.expect("the cluster");
+        let held_row = db.find::<EClusterJob>(held).await.expect("the cluster");
+        db.finish().await;
+        assert!(!expected_keys.is_empty());
+        assert_eq!(recovered.job_keys_to_requeue, expected_keys);
+        assert_eq!(
+            (
+                recovered.attempts_closed,
+                recovered.clusters_requeued,
+                recovered.clusters_aborted
+            ),
+            (1, 1, 0)
+        );
+        assert!(
+            expired_rows
+                .iter()
+                .all(|r| r.finished_at.is_some()
+                    && r.outcome == Some(DispatchedJobOutcome::Abandoned)),
+            "{expired_rows:?}"
+        );
+        assert_eq!(
+            attempts[&expired_attempt],
+            (true, Some(ClusterAttemptOutcome::Aborted))
+        );
+        assert_eq!(
+            (expired_row.status, expired_row.attempts_outside_budget),
+            (ClusterJobStatus::Queued, 1)
+        );
+        assert!(
+            held_rows.iter().all(|r| r.finished_at.is_none()),
+            "{held_rows:?}"
+        );
+        assert_eq!(attempts[&held_attempt], (false, None));
+        assert_eq!(
+            (held_row.status, held_row.attempts_outside_budget),
+            (ClusterJobStatus::Running, 0)
+        );
+    }
 }
