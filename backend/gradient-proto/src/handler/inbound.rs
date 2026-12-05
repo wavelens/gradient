@@ -46,7 +46,7 @@ use super::eval_split::{
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_request};
-use super::refusal::refuse;
+use super::refusal::{refuse, refuse_waiting_requests};
 use super::socket::{ProtoWriter, send_error, send_job_with_credentials, send_server_msg};
 use super::store_paths::{inbound_or_refuse, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
@@ -65,6 +65,8 @@ pub(crate) struct ActiveJob {
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
+const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
+    "the node job stopped waiting for its take-over after a server restart";
 
 pub(crate) struct WaitingJob {
     attempt: ClusterAttemptId,
@@ -134,20 +136,8 @@ impl ActiveJobs {
         msg: ClientMessage,
         frame_size: usize,
     ) -> TakeOverWaitOffer {
-        let job_id = match &msg {
-            ClientMessage::JobUpdate { job_id, .. }
-            | ClientMessage::JobCompleted { job_id, .. }
-            | ClientMessage::JobFailed { job_id, .. }
-            | ClientMessage::BuildProgress { job_id, .. }
-            | ClientMessage::EvalProgress { job_id, .. }
-            | ClientMessage::LogChunk { job_id, .. }
-            | ClientMessage::JobPhase { job_id, .. }
-            | ClientMessage::ExecMetrics { job_id, .. }
-            | ClientMessage::VmState {
-                job_id: Some(job_id),
-                ..
-            } => job_id.clone(),
-            _ => return TakeOverWaitOffer::NotWaiting(msg),
+        let Some(job_id) = msg.job_id().map(str::to_owned) else {
+            return TakeOverWaitOffer::NotWaiting(msg);
         };
         let mut waiting = self.2.lock();
         let Some(wait) = waiting
@@ -172,6 +162,13 @@ impl ActiveJobs {
 
     pub(crate) fn stop_takeover_wait(&self, job_id: &str) -> Option<WaitingJob> {
         self.2.lock().remove(job_id)
+    }
+
+    fn keeps_messages_for_replay(&self, job_id: &str) -> bool {
+        self.2
+            .lock()
+            .get(job_id)
+            .is_some_and(|wait| !wait.messages_over_budget)
     }
 
     pub(crate) fn insert_fetch(&self, fetch_id: String, project: ProjectId) {
@@ -405,6 +402,7 @@ impl<'a> InboundContext<'a> {
                 messages,
             } => {
                 warn!(peer_id = %self.peer_id, %job_id, %attempt, held = messages.len(), "Messages that a worker sent for a node job exceeded the amount that the server can hold during the wait of that job for takeover. The server can abort the node.");
+                self.refuse_kept_messages(&job_id, messages).await;
                 self.scheduler.abort_reconnecting_attempt(attempt).await;
                 true
             }
@@ -681,7 +679,7 @@ impl<'a> InboundContext<'a> {
             }
             msg @ (ClientMessage::CacheQuery { .. }
             | ClientMessage::QueryKnownDerivations { .. }) => {
-                self.rpc().serve(msg);
+                self.rpc().spawn_query_answer(msg);
                 true
             }
             ClientMessage::ImportRequest {
@@ -1328,6 +1326,9 @@ impl<'a> InboundContext<'a> {
     ) -> bool {
         let wait = self.active.stop_takeover_wait(job_id);
         let Some(job) = taken_over else {
+            if let Some(wait) = wait {
+                self.refuse_kept_messages(job_id, wait.messages).await;
+            }
             return true;
         };
         if wait.as_ref().is_some_and(|wait| wait.messages_over_budget) {
@@ -1348,32 +1349,35 @@ impl<'a> InboundContext<'a> {
     }
 
     pub(super) async fn end_takeover_wait(&self, job_id: &str) {
-        let held = self
-            .active
-            .stop_takeover_wait(job_id)
-            .map(|wait| wait.messages)
-            .unwrap_or_default();
-        if !held.is_empty() {
-            debug!(peer_id = %self.peer_id, %job_id, held = held.len(), "messages of a job no longer waiting for its take-over discarded");
+        if let Some(wait) = self.active.stop_takeover_wait(job_id) {
+            self.refuse_kept_messages(job_id, wait.messages).await;
         }
     }
 
     pub(super) async fn abort_cluster_attempt(&self, attempt: ClusterAttemptId) {
-        for (job_id, held) in self
+        for (job_id, kept) in self
             .active
             .remove_matching_takeover_waits(|wait| wait.attempt == attempt)
         {
-            debug!(peer_id = %self.peer_id, %job_id, %attempt, held = held.len(), "messages of an aborted cluster node discarded");
+            self.refuse_kept_messages(&job_id, kept).await;
         }
     }
 
     pub(super) async fn expire_takeover_waits(&self, now: Instant) {
-        for (job_id, held) in self
+        for (job_id, kept) in self
             .active
             .remove_matching_takeover_waits(|wait| wait.deadline <= now)
         {
-            warn!(peer_id = %self.peer_id, %job_id, held = held.len(), "The wait for a take-over expired. Kept messages dropped.");
+            warn!(peer_id = %self.peer_id, %job_id, held = kept.len(), "The wait for a handoff of a node job hit its deadline. The server rejected the requests that it held and discarded the reports that it held.");
+            self.refuse_kept_messages(&job_id, kept).await;
         }
+    }
+
+    async fn refuse_kept_messages(&self, job_id: &str, kept: Vec<ClientMessage>) {
+        if !kept.is_empty() {
+            debug!(peer_id = %self.peer_id, %job_id, kept = kept.len(), "messages of a job no longer waiting for its take-over discarded");
+        }
+        refuse_waiting_requests(self.writer, &kept, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL).await;
     }
 
     async fn abort_unknown(&self, unknown: Vec<(DispatchedJobId, Option<String>)>) -> bool {
@@ -1594,18 +1598,27 @@ impl RpcContext {
     }
 
     pub(super) fn serve(&self, msg: ClientMessage) -> Option<ClientMessage> {
-        if !matches!(
+        let is_query = matches!(
             msg,
             ClientMessage::CacheQuery { .. } | ClientMessage::QueryKnownDerivations { .. }
-        ) {
+        );
+        if !is_query
+            || self
+                .active
+                .keeps_messages_for_replay(msg.job_id().unwrap_or_default())
+        {
             return Some(msg);
         }
+        self.spawn_query_answer(msg);
+        None
+    }
+
+    fn spawn_query_answer(&self, msg: ClientMessage) {
         let rpc = self.clone();
         self.handles
             .db
             .shutdown
             .spawn(async move { rpc.answer(msg).await });
-        None
     }
 
     async fn answer(&self, msg: ClientMessage) {
@@ -3442,6 +3455,109 @@ mod exec_report_tests {
             active.offer_message_to_takeover(phase("node", "p", Vec::new()), 0),
             TakeOverWaitOffer::NotWaiting(_)
         ));
+    }
+
+    fn upload_request(node: &Reattached) -> ClientMessage {
+        ClientMessage::UploadRequest {
+            job_id: node.job_id.clone(),
+            request_id: 7,
+            object: gradient_wire::types::UploadObject::EvalCache {
+                fingerprint: "f".into(),
+            },
+            size: 1,
+        }
+    }
+
+    fn cache_query(node: &Reattached) -> ClientMessage {
+        ClientMessage::CacheQuery {
+            job_id: node.job_id.clone(),
+            query_id: "q1".into(),
+            paths: Vec::new(),
+            nar_sizes: Vec::new(),
+            mode: gradient_wire::types::QueryMode::Normal,
+            external: false,
+        }
+    }
+
+    fn upload_rejection(reply: ServerMessage) -> String {
+        match reply {
+            ServerMessage::UploadCommitted {
+                request_id: 7,
+                outcome: gradient_wire::types::UploadOutcome::Rejected { reason },
+            } => reason,
+            other => panic!("expected a rejected upload, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_of_a_node_waiting_for_its_take_over_are_answered_once_taken_over() {
+        let state = test_state(empty_db());
+        let (mut session, node, _reports, mut sent) =
+            session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        assert!(
+            ctx.handle_frame_with_size(upload_request(&node), 0, uploads)
+                .await
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "the request waits for the take-over"
+        );
+        move_dispatch_to_session(ctx.scheduler, &node).await;
+        assert!(
+            ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
+                .await
+        );
+
+        let reason = upload_rejection(decode(sent.try_recv().expect("an answer")));
+        assert!(
+            !reason.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL)
+                && !reason.contains("does not resolve to a project"),
+            "the job's own path answers: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_of_a_node_whose_wait_for_its_take_over_ends_are_refused() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports, mut sent) =
+            session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        let query = cache_query(&node);
+        let query = ctx.rpc().serve(query).expect("the session keeps the query");
+        assert!(ctx.handle_frame_with_size(query, 0, uploads).await);
+        assert!(
+            ctx.handle_frame_with_size(upload_request(&node), 0, uploads)
+                .await
+        );
+        assert!(
+            ctx.handle_frame_with_size(completed(&node), 0, uploads)
+                .await
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "the requests wait for the take-over"
+        );
+        ctx.abort_cluster_attempt(attempt_of_wait(ctx.active, &node))
+            .await;
+        session.job_events.finish().await;
+
+        match decode(sent.try_recv().expect("a refused query")) {
+            ServerMessage::CacheError { query_id, message } => {
+                assert_eq!(query_id, "q1");
+                assert!(message.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL));
+            }
+            other => panic!("expected a refused query, got {other:?}"),
+        }
+        let reason = upload_rejection(decode(sent.try_recv().expect("a refused upload")));
+        assert!(
+            reason.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL),
+            "{reason}"
+        );
+        assert!(sent.try_recv().is_err(), "reports get no reply");
+        assert!(reports.lock().is_empty(), "{:?}", reports.lock());
     }
 
     #[tokio::test]

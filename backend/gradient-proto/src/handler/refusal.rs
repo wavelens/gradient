@@ -69,6 +69,31 @@ pub(super) async fn refuse(writer: &ProtoWriter, msg: &ClientMessage, reason: &s
     }
 }
 
+pub(super) async fn refuse_waiting_requests(
+    writer: &ProtoWriter,
+    msgs: &[ClientMessage],
+    reason: &str,
+) {
+    for msg in msgs.iter().filter(|msg| expects_reply(msg)) {
+        refuse(writer, msg, reason).await;
+    }
+}
+
+fn expects_reply(msg: &ClientMessage) -> bool {
+    matches!(
+        msg,
+        ClientMessage::CacheQuery { .. }
+            | ClientMessage::QueryKnownDerivations { .. }
+            | ClientMessage::NarRequest { .. }
+            | ClientMessage::NarRequestResume { .. }
+            | ClientMessage::UploadRequest { .. }
+            | ClientMessage::UploadFinished { .. }
+            | ClientMessage::EvalCachePull { .. }
+            | ClientMessage::ImportRequest { .. }
+            | ClientMessage::InputRequest { .. }
+    )
+}
+
 fn nar_unavailable(job_id: &str, store_path: &str, reason: &str) -> ServerMessage {
     ServerMessage::NarUnavailable {
         job_id: job_id.to_owned(),
