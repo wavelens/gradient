@@ -62,4 +62,4 @@ pub struct StartableSetChanged {
     pub entered: Vec<DerivationId>,
     pub left: Vec<DerivationId>,
 }
-firehose!(StartableSetChanged, "graph.ready_set_changed");
+firehose!(StartableSetChanged, names::GRAPH_STARTABLE_SET_CHANGED);
