@@ -479,12 +479,16 @@ pub async fn move_open_jobs_to_connection<C: ConnectionTrait>(
         return Ok(Vec::new());
     }
 
+    let not_cluster_or_same_instance = CDispatchedJob::ClusterAttempt.is_null().or(Expr::cust_with_values(
+        r#"EXISTS (SELECT 1 FROM worker_connection sent JOIN worker_connection new ON new.server_instance = sent.server_instance WHERE sent.id = "dispatched_job"."worker_connection" AND new.id = $1)"#,
+        [Value::from(connection.into_inner())],
+    ));
     let locked_in_id_order = Query::select()
         .column(CDispatchedJob::Id)
         .from(EDispatchedJob)
         .and_where(id_is_any(listed))
         .and_where(CDispatchedJob::WorkerId.eq(worker_id))
-        .and_where(CDispatchedJob::ClusterAttempt.is_null())
+        .and_where(not_cluster_or_same_instance)
         .and_where(CDispatchedJob::FinishedAt.is_null())
         .order_by(CDispatchedJob::Id, sea_orm::Order::Asc)
         .lock(LockType::NoKeyUpdate)

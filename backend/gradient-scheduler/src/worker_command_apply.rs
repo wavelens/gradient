@@ -75,10 +75,12 @@ impl Scheduler {
             .iter()
             .filter_map(|(_, job_id, _)| job_id.clone())
             .collect();
-        let running = self
+        let canceled = self
             .call(|reply| SchedulerMsg::CancelJobs { job_ids, reply })
             .await?;
-        for (worker_id, job_id) in running {
+        self.abort_dropped_dispatches(&canceled.removed_member_dispatches)
+            .await;
+        for (worker_id, job_id) in canceled.aborted_worker_jobs {
             info!(%worker_id, %job_id, "sent AbortJob to worker");
         }
         let mut outcome = Ok(());

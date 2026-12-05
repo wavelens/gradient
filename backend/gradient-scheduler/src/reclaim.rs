@@ -55,6 +55,8 @@ impl Scheduler {
         let mut held = self.reclaim_held(worker_id, &listed).await;
         self.requeue_revoked(worker_id, &std::mem::take(&mut held.revoked))
             .await;
+        self.report_lost_members(std::mem::take(&mut held.revoked_cluster_members))
+            .await;
         let rows = match assignment_rows(&self.db.worker_db, &held.unresolved).await {
             Ok(rows) => rows,
             Err(e) => return self.keep_holding(worker_id, held, unknown, e.into()).await,

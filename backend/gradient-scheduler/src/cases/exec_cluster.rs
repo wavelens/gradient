@@ -961,40 +961,20 @@ async fn a_node_not_reclaimed_within_the_grace_restarts_the_pair() {
 }
 
 #[tokio::test]
-async fn a_running_pair_survives_a_server_restart() {
+async fn a_restart_of_a_pair_requeues_both_nodes_and_reclaim_returns_none() {
     let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
     let started = running_reclaiming_pair(&case).await;
-    let running = statuses(&case).await;
-    let book = &case.scheduler.cluster.book;
-    let attempt = book
-        .attempt_of(&started[0].key)
-        .await
-        .expect("the pair runs in one attempt");
-    let before = book.take(attempt).await.expect("the open attempt");
 
     case.restart_server().await;
-    for node in &started {
-        assert_eq!(reclaim_node(&case, node).await, Some(attempt));
-    }
-    case.requeue_unreclaimed_after(Duration::from_secs(3600))
-        .await;
 
-    assert_eq!(statuses(&case).await, running);
-    let rebuilt = book.take(attempt).await.expect("the attempt is rebuilt");
-    let without_zone = |roster: &[ClusterPeer]| {
-        roster
-            .iter()
-            .map(|peer| (peer.index, peer.worker.clone(), peer.endpoint.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(without_zone(&rebuilt.roster), without_zone(&before.roster));
-    assert!(rebuilt.started && rebuilt.exec.is_some());
-    book.open(attempt, rebuilt).await;
-    let row = case.cluster(cluster).await;
     assert_eq!(
-        (row.status, row.attempts_outside_budget),
-        (ClusterJobStatus::Running, 0)
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
     );
+    for node in &started {
+        reclaim_dropped_node(&case, node).await;
+    }
+    assert_eq!(case.cluster(cluster).await.status, ClusterJobStatus::Queued);
     case.finish().await;
 }
 

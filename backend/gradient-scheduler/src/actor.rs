@@ -1283,10 +1283,31 @@ impl Actor for CoreActor {
                 reply,
             } => {
                 let mut taken = core.tracker.take_reclaimable(&worker, &listed);
-                taken.revoked = core.restore(&worker, taken.reattached.clone());
-                taken
+                let revoked = core.restore(&worker, taken.reattached.clone());
+                let (revoked_reattached, reattached): (Vec<_>, Vec<_>) = taken
                     .reattached
-                    .retain(|job| !taken.revoked.iter().any(|(id, _)| *id == job.job_id));
+                    .into_iter()
+                    .partition(|job| revoked.iter().any(|(id, _)| *id == job.job_id));
+                taken.reattached = reattached;
+                let members: Vec<Reattached> = revoked_reattached
+                    .into_iter()
+                    .filter(|job| job.cluster.is_some())
+                    .collect();
+                taken.revoked = revoked
+                    .into_iter()
+                    .filter(|(id, _)| !members.iter().any(|job| job.job_id == *id))
+                    .collect();
+                taken.revoked_cluster_members = members
+                    .into_iter()
+                    .filter_map(|job| {
+                        Some(crate::jobs::LostMember {
+                            attempt: job.cluster?,
+                            assignment_id: job.assignment_id,
+                            key: job.job_id,
+                            job: job.job,
+                        })
+                    })
+                    .collect();
                 let _ = reply.send(taken);
             }
             SchedulerMsg::RestoreReclaimed {
@@ -1650,9 +1671,9 @@ impl Actor for CoreActor {
                 };
                 let canceled = CanceledJobs {
                     aborted_worker_jobs: core.abort_running(|_, job| aborted.contains(job)),
-                    removed_member_dispatches: core.tracker.remove_disconnected_worker_nodes(|_, job| {
-                        job.is_some_and(|job| aborted.contains(job))
-                    }),
+                    removed_member_dispatches: core.tracker.remove_disconnected_worker_nodes(
+                        |_, job| job.is_some_and(|job| aborted.contains(job)),
+                    ),
                 };
                 core.tracker.remove_waiting_jobs(&aborted);
                 let _ = reply.send(canceled);

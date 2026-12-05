@@ -20,7 +20,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::Scheduler;
 use crate::actor::{Registered, Registration, SchedulerMsg, WorkerCapabilities, WorkerMetrics};
 use crate::build;
-use crate::jobs::{AwaitingReclaim, reclaim_grace};
+use crate::jobs::{AwaitingReclaim, LostMember, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::cross_instance_worker_commands::{
@@ -503,15 +503,7 @@ impl Scheduler {
                 warn!(error = %e, %worker_id, "Could not close the job rows for the disconnected worker. A sweep for lost jobs can close them later and requeue them.");
             }
         }
-        for lost in gone.cluster_members {
-            let report = crate::cluster::MemberReport::Lost {
-                job: lost.job,
-                assignment_id: lost.assignment_id,
-            };
-            if let Err(e) = self.on_cluster_member_closed(&lost.key, report).await {
-                warn!(error = %e, %worker_id, key = %lost.key, "settling a lost cluster member failed");
-            }
-        }
+        self.report_lost_members(gone.cluster_members).await;
     }
 
     fn reclaim_grace_of(&self, worker_id: &str) -> Duration {
@@ -538,7 +530,14 @@ impl Scheduler {
             .partition(|(_, held)| held.cluster_attempt_id.is_some());
         let members = members
             .into_iter()
-            .filter_map(|(key, held)| Some((key, held.job?)))
+            .filter_map(|(key, held)| {
+                Some(LostMember {
+                    attempt: held.cluster_attempt_id?,
+                    assignment_id: held.assignment_id,
+                    key,
+                    job: held.job?,
+                })
+            })
             .collect();
         self.report_lost_members(members).await;
         if held.is_empty() {
@@ -586,11 +585,14 @@ impl Scheduler {
         self.build_kick.kick();
     }
 
-    pub(crate) async fn report_lost_members(&self, members: Vec<(String, PendingJob)>) {
-        for (key, job) in members {
-            let report = crate::cluster::MemberReport::Lost { job };
-            if let Err(e) = self.on_cluster_member_closed(&key, report).await {
-                warn!(error = %e, %key, "settling a lost cluster member failed");
+    pub(crate) async fn report_lost_members(&self, members: Vec<LostMember>) {
+        for lost in members {
+            let report = crate::cluster::MemberReport::Lost {
+                job: lost.job,
+                assignment_id: lost.assignment_id,
+            };
+            if let Err(e) = self.on_cluster_member_closed(&lost.key, report).await {
+                warn!(error = %e, key = %lost.key, "settling a lost cluster member failed");
             }
         }
     }
