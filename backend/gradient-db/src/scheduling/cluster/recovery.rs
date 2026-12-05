@@ -275,6 +275,13 @@ pub enum TakeOverOutcome<T> {
     AlreadyClosed,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CloseDispatchRowsOutcome {
+    Closed(ClusterRecovery),
+    AlreadyClosed,
+    OwnedByLiveInstance,
+}
+
 async fn lock_open_dispatches(
     txn: &DatabaseTransaction,
     attempt: ClusterAttemptId,
@@ -512,20 +519,26 @@ where
 pub async fn close_held_dispatches_for_reconnecting_workers<C>(
     db: &C,
     attempt: ClusterAttemptId,
-) -> Result<Option<ClusterRecovery>, DbErr>
+) -> Result<CloseDispatchRowsOutcome, DbErr>
 where
     C: TransactionTrait<Transaction = DatabaseTransaction>,
 {
     let txn = db.begin().await?;
     lock_open_dispatches(&txn, attempt).await?;
-    let MultiNodeAttemptStatus::Held { cluster, .. } = read_attempt_status(&txn, attempt).await?
-    else {
-        txn.rollback().await?;
-        return Ok(None);
+    let cluster = match read_attempt_status(&txn, attempt).await? {
+        MultiNodeAttemptStatus::Held { cluster, .. } => cluster,
+        MultiNodeAttemptStatus::Closed => {
+            txn.rollback().await?;
+            return Ok(CloseDispatchRowsOutcome::AlreadyClosed);
+        }
+        MultiNodeAttemptStatus::OwnedByLiveInstance => {
+            txn.rollback().await?;
+            return Ok(CloseDispatchRowsOutcome::OwnedByLiveInstance);
+        }
     };
     let recovery = close_attempts_for_requeue(&txn, vec![(attempt, cluster)]).await?;
     txn.commit().await?;
-    Ok(Some(recovery))
+    Ok(CloseDispatchRowsOutcome::Closed(recovery))
 }
 
 pub async fn close_expired_attempts_and_requeue_cluster<C>(db: &C) -> Result<ClusterRecovery, DbErr>
