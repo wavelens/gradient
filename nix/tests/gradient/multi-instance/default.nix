@@ -243,18 +243,20 @@ assert import ../../harness/contract.nix { inherit lib; topology = topo; workers
           };
         };
 
-        systemd.services.fake-gitea-api = {
-          wantedBy = [ "multi-user.target" ];
-          serviceConfig = {
-            ExecStart = "${lib.getExe pkgs.python3} ${./fake_gitea.py} 3001 /var/lib/fake-gitea-api/statuses.jsonl";
-            StateDirectory = "fake-gitea-api";
+        systemd = {
+          services.fake-gitea-api = {
+            wantedBy = [ "multi-user.target" ];
+            serviceConfig = {
+              ExecStart = "${lib.getExe pkgs.python3} ${./fake_gitea.py} 3001 /var/lib/fake-gitea-api/statuses.jsonl";
+              StateDirectory = "fake-gitea-api";
+            };
           };
-        };
 
-        systemd.tmpfiles.rules = [
-          "d /var/lib/git 0755 git git"
-          "L+ /srv/flake.nix - - - - ${flake}"
-        ];
+          tmpfiles.rules = [
+            "d /var/lib/git 0755 git git"
+            "L+ /srv/flake.nix - - - - ${flake}"
+          ];
+        };
       };
 
       instance1 = instanceModule;
