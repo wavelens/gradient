@@ -35,6 +35,7 @@ fn project_ssh_host_key_row_for_host_port_and_public_key(
         public_key: public_key.into(),
         learned_at: test_date(),
         changed_at: None,
+        different_key_fingerprint: None,
     }
 }
 

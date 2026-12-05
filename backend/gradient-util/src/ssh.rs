@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use russh::keys::{Algorithm, EcdsaCurve};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
 use russh::{Preferred, cipher, compression, kex, mac};
 use std::borrow::Cow;
 
@@ -49,3 +49,9 @@ pub const ALGORITHMS: Preferred = Preferred {
     mac: Cow::Borrowed(MACS),
     compression: Cow::Borrowed(&[compression::NONE]),
 };
+
+pub fn public_key_fingerprint(openssh_public_key: &str) -> Option<String> {
+    PublicKey::from_openssh(openssh_public_key.trim())
+        .ok()
+        .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
+}

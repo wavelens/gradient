@@ -60,6 +60,7 @@ mod tests {
             public_key: Set(public_key.into()),
             learned_at: Set(gradient_types::now()),
             changed_at: Set(None),
+            different_key_fingerprint: Set(None),
         }
     }
 
