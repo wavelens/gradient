@@ -244,7 +244,7 @@ impl Scheduler {
             .await
     }
 
-    fn held_jobs_wait_deadline(&self) -> Instant {
+    pub(crate) fn held_jobs_wait_deadline(&self) -> Instant {
         Instant::now() + Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs)
     }
 
@@ -522,6 +522,7 @@ impl Scheduler {
             .await
             .unwrap_or_default();
         self.requeue_held(unreclaimed).await;
+        self.retry_take_overs_abort_expired_nodes(now).await;
     }
 
     pub(crate) async fn requeue_held(&self, held: Vec<(String, AwaitingReclaim)>) {

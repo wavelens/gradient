@@ -159,7 +159,8 @@ The single-job rules above don't apply to multi-node jobs. `exec_verdict` can de
 - `Restart` counts in `cluster_job.attempts_outside_budget` and never against `retry_budget`.
 - A requeue after a server stop doesn't count against the budget.
 - Nodes of a started job wait for a worker after a lost connection. A node back on the same server instance within the grace period can continue. The fate of a node lost after the grace period is `Retry`.
-- Stopped server instances end open multi-node attempts. All nodes return to `Queued` from the last phase.
+- Nodes of a stopped server instance wait for the grace period. Every node worker back on one server instance can continue the attempt there.
+- Nodes back on different server instances return all nodes to `Queued` from the last phase. A grace period without every node back has the same effect.
 - Late reports from survivors after a server stop change nothing.
 - Only node 0 can activate `gradient/continue.json`, once every node completed.
 

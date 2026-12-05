@@ -91,7 +91,7 @@ Running a pass at startup won't restore the work of a stopped server. Background
 
 | Pass | Period | Effect |
 |---|---|---|
-| `dead-instance-termination` (`end_dead_instances` in `gradient-db/src/maintenance/recovery.rs`) | 5 s and once at startup | End of each server instance whose liveness lock stayed free for 6 s. Close of its worker connections with `ServerEnded`, with their jobs held for `proto.assignmentReclaimGraceSecs`. Close of its open [cluster attempts](clusters.md) and a requeue of their member jobs. Release of its pending deliveries, event batches and evaluation holds |
+| `dead-instance-termination` (`end_dead_instances` in `gradient-db/src/maintenance/recovery.rs`) | 5 s and once at startup | End of each server instance whose liveness lock stayed free for 6 s. Close of its worker connections with `ServerEnded`, with their jobs held for `proto.assignmentReclaimGraceSecs`. Close of its open [cluster attempts](clusters.md) that can't wait for their node workers and a requeue of their member jobs. Close of held attempts after the hold ended. Release of its pending deliveries, event batches and evaluation holds |
 | `closed-worker-job-requeuer` (`abandon_open_assignments_for_inactive_workers`) | 10 s | Close of open dispatch rows outside cluster attempts after their worker connection closed and the hold ended without a reconnect. Requeue of their jobs as a lost worker |
 | `orphaned-dispatch-requeue` (`orphaned_dispatch_pass`) | 60 s | Backstop for a lost requeue. Requeue of shared builds still in `Building` state whose latest dispatch row closed as `Abandoned` over 900 s ago. Requeue of exec jobs with stale open attempts |
 

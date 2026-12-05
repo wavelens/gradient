@@ -244,9 +244,13 @@ Exec clusters swap the verdict above for `exec_verdict`. Checks run in table ord
 - Nodes of a launched multi-node exec job wait for their worker after connection loss. The wait time is `proto.assignmentReclaimGraceSecs`, the same grace period as for a single job.
 - Workers back on the same server instance within the grace period reattach their nodes. The attempt can continue with no requeue and no retry.
 - Nodes with no reuse within the grace period count as lost. The server can assign a Retry verdict to a lost node. An interruption of a waiting node can lead to an Abort verdict.
-- The server instance that started the attempt is the only one with the roster. Nodes back on a different server instance receive `AbortJob` and count as lost after the grace period.
-- Stopped server instances end open cluster attempts. The `dead-instance-termination` path (`close_ended_server_attempts`) can requeue all nodes from the last phase with `attempts_outside_budget + 1`. Requeues of this kind never count toward `retry_budget`.
-- Survivor reports after a server stop change nothing.
+- A stopped server instance can leave started attempts open. The `dead-instance-termination` path can hold those dispatch rows until `worker_connection.jobs_held_until`.
+- Node workers keep that attempt when they returned to the same server instance within the grace period. The same instance can move all dispatch rows of the attempt to the new connection in one transaction (`reassign_held_dispatches`). That instance can also rebuild the roster from the database.
+- Nodes that returned to a different server instance end that attempt. The instance that detected a split can requeue all nodes of the last phase at `attempts_outside_budget + 1`. That instance can also send `AbortJob` to its nodes.
+- Expired holds terminate the attempt in the same way. The `dead-instance-termination` path can close those attempts (`close_expired_attempts_and_requeue_cluster`).
+- Attempts that didn't start, attempts with an ended member and attempts with a member without an open VM attempt end immediately (`close_ended_server_attempts`).
+- Requeues after a server stop never count toward `retry_budget`.
+- Late survivor reports for closed attempts change nothing.
 
 ## Related
 

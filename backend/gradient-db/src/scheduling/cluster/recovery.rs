@@ -13,13 +13,23 @@ use gradient_entity::cluster_job::{
     ClusterJobStatus, Column as CClusterJob, Entity as EClusterJob,
 };
 use gradient_entity::cluster_member::{Column as CClusterMember, Entity as EClusterMember};
-use gradient_entity::dispatched_job::Column as CDispatchedJob;
-use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, ClusterMemberId, ServerInstanceId};
-use sea_orm::sea_query::{Expr, Query};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, DeleteMany, EntityTrait, ExprTrait, QueryFilter,
-    QuerySelect,
+use gradient_entity::dispatched_job::{Column as CDispatchedJob, Entity as EDispatchedJob};
+use gradient_entity::exec_job::{Column as CExecJob, Entity as EExecJob};
+use gradient_entity::exec_job_attempt::{Column as CExecJobAttempt, Entity as EExecJobAttempt};
+use gradient_entity::ids::{
+    ClusterAttemptId, ClusterJobId, ClusterMemberId, DispatchedJobId, ExecJobId, ServerInstanceId,
+    WorkerConnectionId,
 };
+use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
+use gradient_entity::worker_connection::{
+    Column as CWorkerConnection, Entity as EWorkerConnection,
+};
+use sea_orm::sea_query::{Expr, LockType, Query};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, DeleteMany, EntityTrait, ExprTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+};
+use std::collections::{HashMap, HashSet};
 
 pub const SPLIT_PLACE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -170,6 +180,46 @@ fn attempt_owned_by(server_instance: Option<ServerInstanceId>) -> Expr {
     }
 }
 
+const EVERY_MEMBER_RUNS_ITS_VM: &str = r#"NOT EXISTS (
+SELECT 1 FROM cluster_member m
+WHERE m.cluster_job = "cluster_attempt"."cluster_job"
+  AND NOT EXISTS (
+    SELECT 1 FROM dispatched_job d
+    JOIN exec_job_attempt ea ON ea.assignment_id = d.id
+    WHERE d.cluster_attempt = "cluster_attempt"."id" AND d.finished_at IS NULL
+      AND ea.ended_at IS NULL AND ea.exec_job = m.exec_job))"#;
+
+fn can_wait_for_workers() -> Expr {
+    let running_without_dead_member = Query::select()
+        .column(CClusterJob::Id)
+        .from(EClusterJob)
+        .and_where(
+            Expr::col((EClusterJob, CClusterJob::Status)).eq(i16::from(ClusterJobStatus::Running)),
+        )
+        .and_where(Expr::exists(dead_member_of_cluster()).not())
+        .to_owned();
+
+    Expr::col((EClusterAttempt, CClusterAttempt::StartedAt))
+        .is_not_null()
+        .and(
+            Expr::col((EClusterAttempt, CClusterAttempt::ClusterJob))
+                .in_subquery(running_without_dead_member),
+        )
+        .and(Expr::cust(EVERY_MEMBER_RUNS_ITS_VM))
+}
+
+fn expired_hold_dispatch_on_stopped_instance() -> Expr {
+    Expr::cust(
+        "EXISTS (SELECT 1 FROM dispatched_job dj \
+         JOIN worker_connection wc ON wc.id = dj.worker_connection \
+         LEFT JOIN server_instance si ON si.id = wc.server_instance \
+         WHERE dj.cluster_attempt = \"cluster_attempt\".\"id\" AND dj.finished_at IS NULL \
+         AND wc.disconnected_at IS NOT NULL \
+         AND (wc.jobs_held_until IS NULL OR wc.jobs_held_until <= (now() AT TIME ZONE 'UTC')) \
+         AND (wc.server_instance IS NULL OR si.ended_at IS NOT NULL))",
+    )
+}
+
 pub async fn close_ended_server_attempts<C: ConnectionTrait>(
     conn: &C,
     server_instance: Option<ServerInstanceId>,
@@ -180,9 +230,308 @@ pub async fn close_ended_server_attempts<C: ConnectionTrait>(
         .column(CClusterAttempt::ClusterJob)
         .filter(CClusterAttempt::FinishedAt.is_null())
         .filter(attempt_owned_by(server_instance))
+        .filter(can_wait_for_workers().not())
         .into_tuple()
         .all(conn)
         .await?;
+
+    close_attempts_for_requeue(conn, attempts).await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldAttemptNode {
+    pub assignment_id: DispatchedJobId,
+    pub job_id: String,
+    pub worker_id: String,
+    pub cluster_job: ClusterJobId,
+    pub role: String,
+    pub primary: bool,
+    pub node_index: i16,
+    pub guest_address: Option<String>,
+}
+
+enum MultiNodeAttemptStatus {
+    Closed,
+    OwnedByLiveInstance,
+    Held {
+        cluster: ClusterJobId,
+        nodes: Vec<HeldAttemptNode>,
+        hold_expired: bool,
+        can_wait: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TakeOverOutcome {
+    Moved(Vec<HeldAttemptNode>),
+    Waiting,
+    Closed(ClusterRecovery),
+    AlreadyClosed,
+}
+
+async fn lock_open_dispatches(
+    txn: &DatabaseTransaction,
+    attempt: ClusterAttemptId,
+) -> Result<(), DbErr> {
+    EDispatchedJob::find()
+        .select_only()
+        .column(CDispatchedJob::Id)
+        .filter(CDispatchedJob::ClusterAttempt.eq(attempt))
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .order_by_asc(CDispatchedJob::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<DispatchedJobId>()
+        .all(txn)
+        .await?;
+    Ok(())
+}
+
+async fn read_attempt_status<C: ConnectionTrait>(
+    conn: &C,
+    attempt: ClusterAttemptId,
+) -> Result<MultiNodeAttemptStatus, DbErr> {
+    let Some(open) = EClusterAttempt::find_by_id(attempt)
+        .filter(CClusterAttempt::FinishedAt.is_null())
+        .one(conn)
+        .await?
+    else {
+        return Ok(MultiNodeAttemptStatus::Closed);
+    };
+    let rows = EDispatchedJob::find()
+        .filter(CDispatchedJob::ClusterAttempt.eq(attempt))
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .all(conn)
+        .await?;
+    if rows.is_empty() {
+        return Ok(MultiNodeAttemptStatus::Closed);
+    }
+    let connections: HashMap<WorkerConnectionId, _> = EWorkerConnection::find()
+        .filter(CWorkerConnection::Id.is_in(rows.iter().filter_map(|r| r.worker_connection)))
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect();
+    let stopped: HashSet<ServerInstanceId> = EServerInstance::find()
+        .select_only()
+        .column(CServerInstance::Id)
+        .filter(CServerInstance::Id.is_in(connections.values().filter_map(|c| c.server_instance)))
+        .filter(CServerInstance::EndedAt.is_not_null())
+        .into_tuple()
+        .all(conn)
+        .await?
+        .into_iter()
+        .collect();
+    let now = gradient_types::now();
+    let mut hold_expired = false;
+    for row in &rows {
+        let Some(connection) = row.worker_connection.and_then(|id| connections.get(&id)) else {
+            hold_expired = true;
+            continue;
+        };
+        let on_live_instance = connection
+            .server_instance
+            .is_some_and(|id| !stopped.contains(&id));
+        if connection.disconnected_at.is_none() || on_live_instance {
+            return Ok(MultiNodeAttemptStatus::OwnedByLiveInstance);
+        }
+        hold_expired |= connection.jobs_held_until.is_none_or(|until| until <= now);
+    }
+
+    let can_wait = EClusterAttempt::find_by_id(attempt)
+        .filter(can_wait_for_workers())
+        .count(conn)
+        .await?
+        > 0;
+    let row_ids: Vec<DispatchedJobId> = rows.iter().map(|r| r.id).collect();
+    let vms: HashMap<DispatchedJobId, _> = EExecJobAttempt::find()
+        .filter(CExecJobAttempt::AssignmentId.is_in(row_ids))
+        .filter(CExecJobAttempt::EndedAt.is_null())
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|vm| (vm.assignment_id, vm))
+        .collect();
+    let node_indexes: HashMap<ExecJobId, i16> = EExecJob::find()
+        .select_only()
+        .column(CExecJob::Id)
+        .column(CExecJob::NodeIndex)
+        .filter(CExecJob::Id.is_in(vms.values().map(|vm| vm.exec_job)))
+        .into_tuple()
+        .all(conn)
+        .await?
+        .into_iter()
+        .collect();
+    let members: HashMap<ExecJobId, (String, bool)> = EClusterMember::find()
+        .filter(CClusterMember::ClusterJob.eq(open.cluster_job))
+        .all(conn)
+        .await?
+        .into_iter()
+        .filter_map(|m| Some((m.exec_job?, (m.role, m.primary))))
+        .collect();
+    let nodes = rows
+        .into_iter()
+        .filter_map(|row| {
+            let vm = vms.get(&row.id)?;
+            let (role, primary) = members.get(&vm.exec_job)?;
+            Some(HeldAttemptNode {
+                assignment_id: row.id,
+                job_id: row.job_id?,
+                worker_id: row.worker_id,
+                cluster_job: open.cluster_job,
+                role: role.clone(),
+                primary: *primary,
+                node_index: *node_indexes.get(&vm.exec_job)?,
+                guest_address: vm.guest_address.clone(),
+            })
+        })
+        .collect();
+
+    Ok(MultiNodeAttemptStatus::Held {
+        cluster: open.cluster_job,
+        nodes,
+        hold_expired,
+        can_wait,
+    })
+}
+
+async fn any_worker_on_other_instance<C: ConnectionTrait>(
+    conn: &C,
+    workers: &[String],
+    own: ServerInstanceId,
+) -> Result<bool, DbErr> {
+    if workers.is_empty() {
+        return Ok(false);
+    }
+
+    let elsewhere = EWorkerConnection::find()
+        .filter(CWorkerConnection::WorkerId.is_in(workers.iter().cloned()))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(
+            CWorkerConnection::ServerInstance
+                .ne(own)
+                .or(CWorkerConnection::ServerInstance.is_null()),
+        )
+        .count(conn)
+        .await?;
+    Ok(elsewhere > 0)
+}
+
+pub async fn reassign_held_dispatches<C>(
+    db: &C,
+    attempt: ClusterAttemptId,
+    own: ServerInstanceId,
+    reported: &HashMap<DispatchedJobId, WorkerConnectionId>,
+) -> Result<TakeOverOutcome, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    let txn = db.begin().await?;
+    lock_open_dispatches(&txn, attempt).await?;
+    let (cluster, nodes, hold_expired, can_wait) = match read_attempt_status(&txn, attempt).await? {
+        MultiNodeAttemptStatus::Closed => {
+            txn.rollback().await?;
+            return Ok(TakeOverOutcome::AlreadyClosed);
+        }
+        MultiNodeAttemptStatus::OwnedByLiveInstance => {
+            txn.rollback().await?;
+            return Ok(TakeOverOutcome::Waiting);
+        }
+        MultiNodeAttemptStatus::Held {
+            cluster,
+            nodes,
+            hold_expired,
+            can_wait,
+        } => (cluster, nodes, hold_expired, can_wait),
+    };
+    let unreported: Vec<String> = nodes
+        .iter()
+        .filter(|node| !reported.contains_key(&node.assignment_id))
+        .map(|node| node.worker_id.clone())
+        .collect();
+    if hold_expired || !can_wait || any_worker_on_other_instance(&txn, &unreported, own).await? {
+        let recovery = close_attempts_for_requeue(&txn, vec![(attempt, cluster)]).await?;
+        txn.commit().await?;
+        return Ok(TakeOverOutcome::Closed(recovery));
+    }
+    let targets: HashMap<WorkerConnectionId, String> = EWorkerConnection::find()
+        .select_only()
+        .column(CWorkerConnection::Id)
+        .column(CWorkerConnection::WorkerId)
+        .filter(CWorkerConnection::Id.is_in(reported.values().copied()))
+        .filter(CWorkerConnection::DisconnectedAt.is_null())
+        .filter(CWorkerConnection::ServerInstance.eq(own))
+        .into_tuple()
+        .all(&txn)
+        .await?
+        .into_iter()
+        .collect();
+    let every_node_reported_on_open_connection = unreported.is_empty()
+        && nodes.iter().all(|node| {
+            reported
+                .get(&node.assignment_id)
+                .and_then(|connection| targets.get(connection))
+                == Some(&node.worker_id)
+        });
+    if !every_node_reported_on_open_connection {
+        txn.rollback().await?;
+        return Ok(TakeOverOutcome::Waiting);
+    }
+    for node in &nodes {
+        EDispatchedJob::update_many()
+            .col_expr(
+                CDispatchedJob::WorkerConnection,
+                Expr::value(reported[&node.assignment_id]),
+            )
+            .filter(CDispatchedJob::Id.eq(node.assignment_id))
+            .exec(&txn)
+            .await?;
+    }
+    txn.commit().await?;
+
+    Ok(TakeOverOutcome::Moved(nodes))
+}
+
+pub async fn close_expired_attempts_and_requeue_cluster<C>(db: &C) -> Result<ClusterRecovery, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction> + ConnectionTrait,
+{
+    let candidates: Vec<ClusterAttemptId> = EClusterAttempt::find()
+        .select_only()
+        .column(CClusterAttempt::Id)
+        .filter(CClusterAttempt::FinishedAt.is_null())
+        .filter(expired_hold_dispatch_on_stopped_instance())
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut closed = ClusterRecovery::default();
+    for attempt in candidates {
+        let txn = db.begin().await?;
+        lock_open_dispatches(&txn, attempt).await?;
+        let recovery = match read_attempt_status(&txn, attempt).await? {
+            MultiNodeAttemptStatus::Held {
+                cluster,
+                hold_expired: true,
+                ..
+            } => close_attempts_for_requeue(&txn, vec![(attempt, cluster)]).await?,
+            _ => ClusterRecovery::default(),
+        };
+        txn.commit().await?;
+        closed.attempts_closed += recovery.attempts_closed;
+        closed.clusters_requeued += recovery.clusters_requeued;
+        closed.clusters_aborted += recovery.clusters_aborted;
+        closed
+            .job_keys_to_requeue
+            .extend(recovery.job_keys_to_requeue);
+    }
+
+    Ok(closed)
+}
+
+async fn close_attempts_for_requeue<C: ConnectionTrait>(
+    conn: &C,
+    attempts: Vec<(ClusterAttemptId, ClusterJobId)>,
+) -> Result<ClusterRecovery, DbErr> {
     if attempts.is_empty() {
         return Ok(ClusterRecovery::default());
     }

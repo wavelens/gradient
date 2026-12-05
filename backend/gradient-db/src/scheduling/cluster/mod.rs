@@ -16,7 +16,8 @@ pub use claim::{
 };
 pub use membership::{MemberOf, abort_dead_queued_clusters, cluster_membership};
 pub use recovery::{
-    ClusterRecovery, Requeue, SPLIT_PLACE_TIMEOUT, close_ended_server_attempts,
+    ClusterRecovery, HeldAttemptNode, Requeue, SPLIT_PLACE_TIMEOUT, TakeOverOutcome,
+    close_ended_server_attempts, close_expired_attempts_and_requeue_cluster,
     dissolve_split_cluster, dissolve_unplaced_clusters, drop_split_companions, finish_cluster_job,
-    requeue_cluster_job,
+    reassign_held_dispatches, requeue_cluster_job,
 };

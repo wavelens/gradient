@@ -140,7 +140,7 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Session end without reclaim (cluster members other than multi-node exec nodes, server-dialed sessions, protocol below 42, grace `0`) | `Abandoned` |
 | Revoked project access for a worker (`abort_project_jobs_on_worker`), limited to that worker's jobs in the project | `Abandoned` |
 | Registration without reclaim (server-dialed session, protocol below 42): rows assigned before the process started | `Abandoned` |
-| End of a cluster attempt of a stopped server instance (`close_ended_server_attempts` in `dead-instance-termination`) | `Abandoned` |
+| End of a cluster attempt of a stopped server instance (`close_ended_server_attempts` and `close_expired_attempts_and_requeue_cluster` in `dead-instance-termination`), or nodes back on different server instances (`reassign_held_dispatches`) | `Abandoned` |
 | Worker connection closed past its hold without a reconnect (`closed-worker-job-requeuer`) | `Abandoned` |
 | Overdue abort reap (`unreclaimed-job-sweep`) | `Abandoned` |
 

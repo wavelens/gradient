@@ -406,6 +406,24 @@ pub(crate) async fn dead_instance_pass(
         .await;
         scheduler.build_kick.kick();
     }
+    let expired = gradient_db::scheduling::cluster::close_expired_attempts_and_requeue_cluster(
+        &scheduler.db.worker_db,
+    )
+    .await?;
+    if expired.attempts_closed > 0 {
+        crate::build::requeue_closed_keys(
+            &scheduler.db,
+            &scheduler.graph,
+            &expired.job_keys_to_requeue,
+            &Default::default(),
+            gradient_graph::OrphanCause::ClusterAttemptEnded,
+        )
+        .await;
+        scheduler.build_kick.kick();
+    }
+    scheduler
+        .retry_take_overs_abort_expired_nodes(Instant::now())
+        .await;
     Ok(())
 }
 

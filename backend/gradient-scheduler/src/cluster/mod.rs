@@ -16,6 +16,7 @@ mod recovery;
 mod reservation;
 mod settlement;
 mod slots;
+mod take_over;
 
 pub use book::{ClusterBook, ClusterMember, PendingCluster};
 pub use coordinator::*;
@@ -28,6 +29,7 @@ pub use prepared::{PreparedMember, PreparedMembers};
 pub use reservation::*;
 pub use settlement::*;
 pub use slots::{ClusterSnapshot, IDLE_SLOT_TTL, IdleSlots, Slot, SlotKind};
+pub use take_over::{AttemptReconnectWait, HeldAttempts, ReconnectedWorkerNode, TakenOverJobs};
 
 use std::sync::Arc;
 
@@ -40,6 +42,8 @@ pub struct ClusterAttempts {
     pub(crate) wake: Arc<Notify>,
     pub(crate) reservation_timeout_skip_until_by_cluster:
         Arc<gradient_util::sync::Mutex<ReservationTimeoutSkipUntilByCluster>>,
+    pub(crate) held_attempts: HeldAttempts,
+    pub taken_over: TakenOverJobs,
 }
 
 #[derive(Debug, Clone)]
