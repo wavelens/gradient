@@ -116,9 +116,10 @@ Scheduler loops live in `backend/gradient-scheduler/src/loops/background.rs`. A 
 
 | Pass | Every | Target | Action |
 |---|---|---|---|
-| `eval-completion-watchdog` | 60 s | Evaluation in `EvaluatingFlake`/`EvaluatingDerivation` whose newest eval assignment closed over 900 s ago, with the evaluation unwritten for 900 s | Re-sending `EvalStreamCompleted` after `Completed`, `EvalFailed` after `Failed`. Requeuing the evaluation after `Abandoned`: parked in `Waiting`, or failed once out of attempts |
+| `eval-completion-watchdog` | 60 s | Evaluation in `EvaluatingFlake`/`EvaluatingDerivation` whose newest eval assignment closed over 900 s ago, or in `Fetching` with that assignment closed `Abandoned`. The evaluation stayed unwritten for 900 s | Re-sending `EvalStreamCompleted` after `Completed`, `EvalFailed` after `Failed`. Requeuing the evaluation after `Abandoned`: parked in `Waiting` only without an open eval assignment, or failed once out of attempts |
 | `orphaned-dispatch-requeue` | 60 s | A shared build in `Building` or a running exec job with open attempts where the latest assignment closed `Abandoned` at least 900 seconds ago. There are also no writes to the shared build for 900 seconds. | Sending `OrphanedBuilds` for shared builds, moving only rows still `Building`. Ending the open exec attempt `Lost` and requeuing its job |
-| `abandoned-dispatch-sweep` | 60 s | Open `dispatched_job` row older than 1800 s | Reaping aborts unconfirmed after 300 s first, then closing the row `Abandoned` |
+| `closed-worker-job-requeuer` | 10 s | Open `dispatched_job` row outside a cluster attempt whose worker connection closed, with the hold over and no reconnect | Closing the row `Abandoned`, then requeuing the job as a lost worker |
+| `unreclaimed-job-sweep` | 10 s | Job of an abort that the worker did not confirm within 300 s | Closing the row `Abandoned` and dropping the job |
 | `graph-stuck-reheal` | Consistency check interval | `Waiting` evaluations with reason `GraphStuck` | Sending `Repair { Unstick }` |
 
 - The graph writer can hold a queued transition for up to 900 s. A re-send that races such a transition does no harm.
@@ -140,7 +141,8 @@ A `dispatched_job` row records that a job went out. `claim_assignment` writes th
 | Revoked project access for a worker (`abort_project_jobs_on_worker`), limited to that worker's jobs in the project | `Abandoned` |
 | Registration without reclaim (server-dialed session, protocol below 42): rows assigned before the process started | `Abandoned` |
 | End of a cluster attempt of a stopped server instance (`close_ended_server_attempts` in `dead-instance-termination`) | `Abandoned` |
-| Overdue abort reap, `abandoned-dispatch-sweep` | `Abandoned` |
+| Worker connection closed past its hold without a reconnect (`closed-worker-job-requeuer`) | `Abandoned` |
+| Overdue abort reap (`unreclaimed-job-sweep`) | `Abandoned` |
 
 - `Abandoned` and `Failed` differ. The build can have succeeded before the server lost contact. These rows stay out of the board's failure rates and of history-based scoring.
 

@@ -51,12 +51,12 @@ root
 │   └── upstream-probe                   1 s tick, woken by each probe request: upstream cache lookups for newly wanted shared builds and their dependencies
 ├── sessions                             supervisor: one actor per worker connection
 ├── worker-sample, instance-metrics      metrics collection passes
-├── unreclaimed-job-sweep                every 10 s: requeue jobs of disconnected workers that outlived the reclaim grace
+├── unreclaimed-job-sweep                every 10 s: requeue jobs of disconnected workers that outlive the grace period before reclaim and discard aborts that no worker acknowledged within 300 seconds
+├── closed-worker-job-requeuer           every 10 s: requeue jobs whose worker connection closed and stayed closed past its hold
 ├── worker-liveness, graph-consistency,
 │   graph-stuck-reheal                   absent when disabled
 ├── eval-completion-watchdog,
-│   orphaned-dispatch-requeue,
-│   abandoned-dispatch-sweep             every 60 s
+│   orphaned-dispatch-requeue            every 60 s
 ├── cache-maintenance, sign-sweep,
 │   signature-backfill, debug-index,
 │   eval-cache-sweep,
