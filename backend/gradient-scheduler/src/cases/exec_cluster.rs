@@ -1052,13 +1052,8 @@ async fn a_running_pair_is_aborted_when_nodes_reconnect_to_different_servers() {
     reclaim_waiting_node(&second, &started[0]).await;
     reclaim_waiting_node(&third, &started[1]).await;
 
-    let aborted = |signals: Vec<SessionSignal>, key: &str| {
-        signals
-            .iter()
-            .any(|signal| matches!(signal, SessionSignal::Abort { job_id, .. } if job_id == key))
-    };
     assert!(
-        aborted(third.signals(started[1].worker), &started[1].key),
+        aborts_cluster_job(third.signals(started[1].worker), &started[1].key),
         "the third instance aborts W2's node"
     );
     assert_eq!(
@@ -1072,10 +1067,61 @@ async fn a_running_pair_is_aborted_when_nodes_reconnect_to_different_servers() {
     );
     second.requeue_unreclaimed_after(Duration::ZERO).await;
     assert!(
-        aborted(second.signals(started[0].worker), &started[0].key),
+        aborts_cluster_job(second.signals(started[0].worker), &started[0].key),
         "the second instance aborts W1's node"
     );
     third.finish().await;
+    second.finish().await;
+    case.finish().await;
+}
+
+fn aborts_cluster_job(signals: Vec<SessionSignal>, key: &str) -> bool {
+    signals
+        .iter()
+        .any(|signal| matches!(signal, SessionSignal::Abort { job_id, .. } if job_id == key))
+}
+
+#[tokio::test]
+async fn a_take_over_with_an_unloadable_node_job_closes_every_dispatch_row() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+    case.db
+        .execute(&format!(
+            "UPDATE exec_job SET status = 0 WHERE id = '{}'",
+            node_rows(&case).await[started[1].node].id
+        ))
+        .await;
+
+    second
+        .connect_reclaiming(started[1].worker, w_exec(pair_inventory()).zone(ZONE))
+        .await;
+    let reclaimed = second
+        .reclaim(started[1].worker, &[started[1].assignment])
+        .await;
+
+    assert!(reclaimed.reattached.is_empty(), "got {reclaimed:?}");
+    for node in &started {
+        assert!(
+            aborts_cluster_job(second.signals(node.worker), &node.key),
+            "{} is aborted",
+            node.worker
+        );
+        let rows = second.assignments(&node.key).await;
+        assert!(
+            rows.iter().all(|row| row.finished_at.is_some()),
+            "no open dispatch row blocks {}: {rows:?}",
+            node.key
+        );
+    }
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Queued, 1)
+    );
     second.finish().await;
     case.finish().await;
 }
