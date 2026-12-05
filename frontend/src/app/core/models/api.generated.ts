@@ -1632,6 +1632,7 @@ export interface GitSshHostKeyResponse {
   public_key: string;
   learned_at: string;
   changed_at?: string | null;
+  different_key_fingerprint?: string | null;
 }
 
 export interface GiteaOAuthAppConfig {

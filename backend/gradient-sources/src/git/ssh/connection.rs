@@ -17,7 +17,7 @@ use gradient_util::http::HttpClientForUserSuppliedUrls;
 use gradient_wire::messages::{GitServerSshHostKey, GitSshHostKeyObservation};
 use russh::ChannelStream;
 use russh::client::{self, Handle, Msg};
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -60,6 +60,7 @@ impl client::Handler for ProjectSshHostKeyTrustOnFirstUse {
                     GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
                         host: self.host.clone(),
                         port: self.port,
+                        server_key_fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
                     },
                 );
                 Ok(false)
@@ -170,6 +171,7 @@ async fn connect_and_record_changed_host_key_if_saved_algorithm_is_unsupported(
     let observation = GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
         host: verifier.host.clone(),
         port: verifier.port,
+        server_key_fingerprint: String::new(),
     };
     let credentials = verifier.credentials.clone();
     client::connect_stream(config, allowlisted_tcp_stream, verifier)

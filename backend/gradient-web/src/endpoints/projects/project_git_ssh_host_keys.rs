@@ -31,6 +31,7 @@ pub struct GitSshHostKeyResponse {
     pub public_key: String,
     pub learned_at: chrono::NaiveDateTime,
     pub changed_at: Option<chrono::NaiveDateTime>,
+    pub different_key_fingerprint: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -63,6 +64,7 @@ fn project_git_ssh_host_key_row_to_response(row: MProjectSshHostKey) -> GitSshHo
         public_key: row.public_key,
         learned_at: row.learned_at,
         changed_at: row.changed_at,
+        different_key_fingerprint: row.different_key_fingerprint,
     }
 }
 
@@ -125,7 +127,7 @@ pub async fn list_project_git_ssh_host_keys(
     operation_id = "saveProjectSshHostKey",
     tag = "projects",
     summary = "Save host keys for Git",
-    description = "Save the host key for a host and port. Replace the previous key and clear the changed mark. Accept only Ed25519 and ECDSA keys. Grant the `manageSshKey` permission (`manageSshKey`) for the project.",
+    description = "Save the host key for the host and port. Replace the previous key and clear the changed mark. Keep the learned date for an unchanged key. Repeated saves of the same key clear the warning. Accept only Ed25519 and ECDSA keys. Grant `manageSshKey` permission (`manageSshKey`) on the project.",
     params(ProjectPath),
     request_body = SaveHostKeyRequestBody,
     responses((status = OK, description = "Host keys saved", body = GitSshHostKeyResponse), WebError)

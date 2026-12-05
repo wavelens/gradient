@@ -21,6 +21,8 @@ pub struct Model {
     pub public_key: String,
     pub learned_at: NaiveDateTime,
     pub changed_at: Option<NaiveDateTime>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub different_key_fingerprint: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

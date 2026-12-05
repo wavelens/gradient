@@ -1075,6 +1075,7 @@ fn ssh_host_key_observations_round_trip_at_version_63() {
             GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
                 host: "git.example.org".into(),
                 port: 22,
+                server_key_fingerprint: String::new(),
             },
         ],
     };
@@ -1086,6 +1087,27 @@ fn ssh_host_key_observations_round_trip_at_version_63() {
         to_bytes(&msg, since - 1),
         Err(EncodeError::NewerThanPeer { .. })
     ));
+}
+
+#[test]
+fn refused_host_key_fingerprint_reaches_peers_from_version_72_and_is_empty_before() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::GitSshHostKeyObservation;
+
+    let refused =
+        |server_key_fingerprint: &str| GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
+            host: "git.example.org".into(),
+            port: 22,
+            server_key_fingerprint: server_key_fingerprint.into(),
+        };
+    let observation = refused("SHA256:presented");
+    let decode = |version| {
+        from_bytes::<GitSshHostKeyObservation>(to_bytes(&observation, version).unwrap(), version)
+            .unwrap()
+    };
+
+    assert_eq!(decode(72), observation);
+    assert_eq!(decode(71), refused(""));
 }
 
 #[test]

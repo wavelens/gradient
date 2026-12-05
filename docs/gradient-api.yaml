@@ -9480,7 +9480,7 @@ paths:
       tags:
       - projects
       summary: Save host keys for Git
-      description: Save the host key for a host and port. Replace the previous key and clear the changed mark. Accept only Ed25519 and ECDSA keys. Grant the `manageSshKey` permission (`manageSshKey`) for the project.
+      description: Save the host key for the host and port. Replace the previous key and clear the changed mark. Keep the learned date for an unchanged key. Repeated saves of the same key clear the warning. Accept only Ed25519 and ECDSA keys. Grant `manageSshKey` permission (`manageSshKey`) on the project.
       operationId: saveProjectSshHostKey
       parameters:
       - name: project
@@ -21651,6 +21651,10 @@ components:
           - string
           - 'null'
           format: date-time
+        different_key_fingerprint:
+          type:
+          - string
+          - 'null'
     GiteaOAuthAppConfig:
       type: object
       required:

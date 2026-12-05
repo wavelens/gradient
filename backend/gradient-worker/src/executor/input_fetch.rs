@@ -538,7 +538,7 @@ async fn write_known_hosts_and_build_nix_fetch_ssh_command(
         .context("Write the known_hosts file")?;
 
     let ssh_command = format!(
-        "{binpath_ssh} -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -E {}",
+        "{binpath_ssh} -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile={} -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=accept-new -o HashKnownHosts=no -o FingerprintHash=sha256 -E {}",
         key_path.display(),
         known_hosts.display(),
         log.display()
@@ -611,14 +611,30 @@ fn find_host_keys_added_by_ssh(
 }
 
 fn find_refused_changed_host_keys_in_ssh_log(log: &str) -> Vec<GitSshHostKeyObservation> {
-    log.lines()
-        .filter_map(|line| {
-            let (_, rest) = line.split_once("Host key for ")?;
-            let (spec, _) = rest.split_once(" has changed")?;
-            let (host, port) = parse_ssh_host_spec_to_lowercase_host_and_port(spec)?;
-            Some(GitSshHostKeyObservation::HostKeyMismatchConnectionRefused { host, port })
-        })
-        .collect()
+    let mut lines = log.lines();
+    let mut server_key_fingerprint = String::new();
+    let mut observations = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.contains("key sent by the remote host is") {
+            server_key_fingerprint = lines
+                .next()
+                .map(|fingerprint| fingerprint.trim().trim_end_matches('.').to_owned())
+                .unwrap_or_default();
+            continue;
+        }
+        let refused = line
+            .split_once("Host key for ")
+            .and_then(|(_, rest)| rest.split_once(" has changed"))
+            .and_then(|(spec, _)| parse_ssh_host_spec_to_lowercase_host_and_port(spec));
+        if let Some((host, port)) = refused {
+            observations.push(GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
+                host,
+                port,
+                server_key_fingerprint: std::mem::take(&mut server_key_fingerprint),
+            });
+        }
+    }
+    observations
 }
 
 type Totals = (u64, Option<u64>);
@@ -1222,7 +1238,7 @@ mod tests {
     async fn a_changed_host_key_in_the_ssh_log_is_reported() {
         let downloader = FakeDownloader {
             ssh_log_text_before_host_key_failure: Some(
-                "Host key for [git.example.org]:2222 has changed and you have requested strict checking.\nHost key verification failed.\n".into(),
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nThe fingerprint for the ED25519 key sent by the remote host is\nSHA256:i8ura74walQMkFdUOvo9HrRzgZv/EYW7wUMVIuVdJPY.\nPlease contact your system administrator.\nHost key for [git.example.org]:2222 has changed and you have requested strict checking.\nHost key verification failed.\n".into(),
             ),
             ..FakeDownloader::answering(FETCHED)
         };
@@ -1239,6 +1255,7 @@ mod tests {
             vec![GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
                 host: "git.example.org".into(),
                 port: 2222,
+                server_key_fingerprint: "SHA256:i8ura74walQMkFdUOvo9HrRzgZv/EYW7wUMVIuVdJPY".into(),
             }]
         );
     }

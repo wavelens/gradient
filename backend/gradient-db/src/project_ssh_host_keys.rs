@@ -8,6 +8,7 @@ use crate::get_or_insert::{
     StoredRowWithInsertStatus, insert_row_or_return_stored_row_on_conflict,
 };
 use gradient_types::*;
+use gradient_util::ssh::public_key_fingerprint;
 use gradient_wire::types::{GitServerSshHostKey, GitSshHostKeyObservation};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
@@ -64,9 +65,16 @@ pub async fn upsert<C: ConnectionTrait>(
             OnConflict::columns(host_columns())
                 .update_columns([
                     CProjectSshHostKey::PublicKey,
-                    CProjectSshHostKey::LearnedAt,
                     CProjectSshHostKey::ChangedAt,
+                    CProjectSshHostKey::DifferentKeyFingerprint,
                 ])
+                .value(
+                    CProjectSshHostKey::LearnedAt,
+                    Expr::cust(
+                        "CASE WHEN project_ssh_host_key.public_key = excluded.public_key \
+                         THEN project_ssh_host_key.learned_at ELSE excluded.learned_at END",
+                    ),
+                )
                 .to_owned(),
         )
         .exec_with_returning(db)
@@ -96,8 +104,22 @@ pub async fn apply_project_ssh_host_key_observations<C: ConnectionTrait>(
             GitSshHostKeyObservation::UnknownHostKeyAcceptedForSaving { key } => {
                 save_learned_key(db, project, key).await?
             }
-            GitSshHostKeyObservation::HostKeyMismatchConnectionRefused { host, port } => {
-                mark_changed(db, project, host, *port).await?
+            GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
+                host,
+                port,
+                server_key_fingerprint,
+            } => {
+                let saved = EProjectSshHostKey::find()
+                    .filter(CProjectSshHostKey::Project.eq(project))
+                    .filter(CProjectSshHostKey::Host.eq(host.to_lowercase()))
+                    .filter(CProjectSshHostKey::Port.eq(i32::from(*port)))
+                    .one(db)
+                    .await?;
+                if let Some(saved) = saved {
+                    let fingerprint =
+                        Some(server_key_fingerprint.clone()).filter(|f| !f.is_empty());
+                    record_host_key_change(db, saved, fingerprint).await?
+                }
             }
         }
     }
@@ -119,25 +141,32 @@ async fn save_learned_key<C: ConnectionTrait>(
     )
     .await?;
     if !was_inserted && stored_row.public_key != key.public_key {
-        mark_changed(db, project, &key.host, key.port).await?;
+        record_host_key_change(db, stored_row, public_key_fingerprint(&key.public_key)).await?;
     }
     Ok(())
 }
 
-async fn mark_changed<C: ConnectionTrait>(
+async fn record_host_key_change<C: ConnectionTrait>(
     db: &C,
-    project: ProjectId,
-    host: &str,
-    port: u16,
+    saved: MProjectSshHostKey,
+    different_key_fingerprint: Option<String>,
 ) -> Result<(), DbErr> {
+    if different_key_fingerprint.is_some()
+        && different_key_fingerprint == public_key_fingerprint(&saved.public_key)
+    {
+        return Ok(());
+    }
     EProjectSshHostKey::update_many()
         .col_expr(
             CProjectSshHostKey::ChangedAt,
             Expr::value(gradient_types::now()),
         )
-        .filter(CProjectSshHostKey::Project.eq(project))
-        .filter(CProjectSshHostKey::Host.eq(host.to_lowercase()))
-        .filter(CProjectSshHostKey::Port.eq(i32::from(port)))
+        .col_expr(
+            CProjectSshHostKey::DifferentKeyFingerprint,
+            Expr::value(different_key_fingerprint),
+        )
+        .filter(CProjectSshHostKey::Id.eq(saved.id))
+        .filter(CProjectSshHostKey::PublicKey.eq(saved.public_key))
         .exec(db)
         .await?;
     Ok(())
@@ -152,6 +181,7 @@ fn new_row(project: ProjectId, host: &str, port: u16, public_key: &str) -> AProj
         public_key: Set(public_key.to_owned()),
         learned_at: Set(gradient_types::now()),
         changed_at: Set(None),
+        different_key_fingerprint: Set(None),
     }
 }
 
@@ -167,13 +197,15 @@ fn host_columns() -> [CProjectSshHostKey; 3] {
 mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
-    use gradient_fixtures::mock::mock_db;
     use gradient_fixtures::shape::shape;
     use gradient_wire::types::{GitServerSshHostKey, GitSshHostKeyObservation};
-    use sea_orm::MockExecResult;
 
-    const SAVED_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISAVED";
-    const NEW_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINEW";
+    const SAVED_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDUo90h0LDavbS+RikI+cshulBrY78bsuZ5oQ9XFW0GN";
+    const SAVED_KEY_FINGERPRINT: &str = "SHA256:A2R1Xj1A6jvvx+dLeaa6zW/cUamzkNWKfHbccJrAyy8";
+    const NEW_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJo+2BUDopdWeyfscYKwp1t9mDlaIDODN+WTlRufPClk";
+    const NEW_KEY_FINGERPRINT: &str = "SHA256:Z5MJfL3KJf6TyQDG0T0GhgFGK7jNmUyOIm9T76lyvZA";
 
     fn learned(host: &str, public_key: &str) -> GitSshHostKeyObservation {
         GitSshHostKeyObservation::UnknownHostKeyAcceptedForSaving {
@@ -185,28 +217,12 @@ mod tests {
         }
     }
 
-    fn saved_row(project: ProjectId) -> MProjectSshHostKey {
-        MProjectSshHostKey {
-            id: ProjectSshHostKeyId::now_v7(),
-            project,
-            host: "git.elektrat.de".into(),
+    fn refused(host: &str, server_key_fingerprint: &str) -> GitSshHostKeyObservation {
+        GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
+            host: host.into(),
             port: 22,
-            public_key: SAVED_KEY.into(),
-            ..Default::default()
+            server_key_fingerprint: server_key_fingerprint.into(),
         }
-    }
-
-    fn all_sql(db: sea_orm::DatabaseConnection) -> Vec<(String, String)> {
-        db.into_transaction_log()
-            .iter()
-            .flat_map(|t| t.statements())
-            .map(|s| {
-                (
-                    s.sql.clone(),
-                    format!("{:?}", s.values.as_ref().map(|v| &v.0)),
-                )
-            })
-            .collect()
     }
 
     async fn create_test_database_with_project() -> (TestDatabase, ProjectId) {
@@ -216,24 +232,22 @@ mod tests {
         (db, project)
     }
 
+    async fn apply(
+        conn: &sea_orm::DatabaseConnection,
+        project: ProjectId,
+        observation: GitSshHostKeyObservation,
+    ) {
+        apply_project_ssh_host_key_observations(conn, project, &[observation])
+            .await
+            .expect("apply");
+    }
+
     #[tokio::test]
     async fn a_learned_key_is_inserted_without_overwriting_a_saved_one() {
         let (db, project) = create_test_database_with_project().await;
         let conn = db.connection();
-        apply_project_ssh_host_key_observations(
-            &conn,
-            project,
-            &[learned("git.elektrat.de", SAVED_KEY)],
-        )
-        .await
-        .expect("apply");
-        apply_project_ssh_host_key_observations(
-            &conn,
-            project,
-            &[learned("git.elektrat.de", NEW_KEY)],
-        )
-        .await
-        .expect("apply");
+        apply(&conn, project, learned("git.elektrat.de", SAVED_KEY)).await;
+        apply(&conn, project, learned("git.elektrat.de", NEW_KEY)).await;
 
         let rows = list(&conn, project).await.expect("list");
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -242,24 +256,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_learned_key_conflicting_with_a_saved_one_marks_the_host_changed() {
+    async fn a_learned_key_conflicting_with_a_saved_one_records_its_fingerprint() {
         let (db, project) = create_test_database_with_project().await;
         let conn = db.connection();
         upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
             .await
             .expect("upsert");
 
-        apply_project_ssh_host_key_observations(
-            &conn,
-            project,
-            &[learned("git.elektrat.de", NEW_KEY)],
-        )
-        .await
-        .expect("apply");
+        apply(&conn, project, learned("git.elektrat.de", NEW_KEY)).await;
 
         let rows = list(&conn, project).await.expect("list");
         assert_eq!(rows[0].public_key, SAVED_KEY);
         assert!(rows[0].changed_at.is_some(), "{rows:?}");
+        assert_eq!(
+            rows[0].different_key_fingerprint.as_deref(),
+            Some(NEW_KEY_FINGERPRINT)
+        );
         db.finish().await;
     }
 
@@ -271,13 +283,7 @@ mod tests {
             .await
             .expect("upsert");
 
-        apply_project_ssh_host_key_observations(
-            &conn,
-            project,
-            &[learned("git.elektrat.de", SAVED_KEY)],
-        )
-        .await
-        .expect("apply");
+        apply(&conn, project, learned("git.elektrat.de", SAVED_KEY)).await;
 
         assert_eq!(list(&conn, project).await.expect("list"), vec![saved]);
         db.finish().await;
@@ -287,13 +293,7 @@ mod tests {
     async fn hosts_are_saved_lowercase() {
         let (db, project) = create_test_database_with_project().await;
         let conn = db.connection();
-        apply_project_ssh_host_key_observations(
-            &conn,
-            project,
-            &[learned("Git.Elektrat.DE", NEW_KEY)],
-        )
-        .await
-        .expect("apply");
+        apply(&conn, project, learned("Git.Elektrat.DE", NEW_KEY)).await;
 
         let rows = list(&conn, project).await.expect("list");
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -302,54 +302,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_changed_host_is_flagged() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection();
-        apply_project_ssh_host_key_observations(
-            &db,
-            project,
-            &[GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
-                host: "GIT.elektrat.de".into(),
-                port: 2222,
-            }],
-        )
-        .await
-        .expect("apply");
-
-        let sql = all_sql(db);
-        assert!(sql[0].0.starts_with("UPDATE"), "{sql:?}");
-        assert!(sql[0].0.contains(r#""changed_at""#), "{sql:?}");
-        assert!(sql[0].1.contains("git.elektrat.de"), "{sql:?}");
-    }
-
-    #[tokio::test]
-    async fn saving_a_key_clears_the_changed_flag() {
-        let project = ProjectId::now_v7();
-        let db = mock_db()
-            .append_query_results([vec![saved_row(project)]])
-            .into_connection();
-        upsert(&db, project, "Git.Elektrat.de", 22, NEW_KEY)
+    async fn a_refused_connection_flags_the_host_with_the_server_key_fingerprint() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
             .await
             .expect("upsert");
 
-        let sql = all_sql(db);
-        assert!(
-            sql[0]
-                .0
-                .contains(r#"ON CONFLICT ("project", "host", "port") DO UPDATE"#),
-            "{sql:?}"
+        apply(
+            &conn,
+            project,
+            refused("GIT.elektrat.de", NEW_KEY_FINGERPRINT),
+        )
+        .await;
+
+        let rows = list(&conn, project).await.expect("list");
+        assert!(rows[0].changed_at.is_some(), "{rows:?}");
+        assert_eq!(
+            rows[0].different_key_fingerprint.as_deref(),
+            Some(NEW_KEY_FINGERPRINT)
         );
-        assert!(
-            sql[0]
-                .0
-                .contains(r#""changed_at" = "excluded"."changed_at""#),
-            "{sql:?}"
-        );
-        assert!(sql[0].1.contains("git.elektrat.de"), "{sql:?}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_from_an_older_worker_flags_the_host_without_a_fingerprint() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+
+        apply(&conn, project, refused("git.elektrat.de", "")).await;
+
+        let rows = list(&conn, project).await.expect("list");
+        assert!(rows[0].changed_at.is_some(), "{rows:?}");
+        assert_eq!(rows[0].different_key_fingerprint, None);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_the_key_that_is_saved_now_is_ignored() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let saved = upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+
+        apply(
+            &conn,
+            project,
+            refused("git.elektrat.de", SAVED_KEY_FINGERPRINT),
+        )
+        .await;
+
+        assert_eq!(list(&conn, project).await.expect("list"), vec![saved]);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn saving_the_same_key_clears_the_flag_and_keeps_the_learned_date() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let saved = upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+        apply(
+            &conn,
+            project,
+            refused("git.elektrat.de", NEW_KEY_FINGERPRINT),
+        )
+        .await;
+
+        let dismissed = upsert(&conn, project, "Git.Elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+
+        assert_eq!(dismissed, saved);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn saving_a_new_key_clears_the_flag_and_renews_the_learned_date() {
+        let (db, project) = create_test_database_with_project().await;
+        let conn = db.connection();
+        let saved = upsert(&conn, project, "git.elektrat.de", 22, SAVED_KEY)
+            .await
+            .expect("upsert");
+        apply(
+            &conn,
+            project,
+            refused("git.elektrat.de", NEW_KEY_FINGERPRINT),
+        )
+        .await;
+
+        let trusted = upsert(&conn, project, "git.elektrat.de", 22, NEW_KEY)
+            .await
+            .expect("upsert");
+
+        assert_eq!(trusted.id, saved.id);
+        assert_eq!(trusted.public_key, NEW_KEY);
+        assert!(trusted.learned_at > saved.learned_at, "{trusted:?}");
+        assert_eq!(trusted.changed_at, None);
+        assert_eq!(trusted.different_key_fingerprint, None);
+        db.finish().await;
     }
 }

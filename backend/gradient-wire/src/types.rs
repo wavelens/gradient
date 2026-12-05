@@ -823,8 +823,15 @@ pub struct GitServerSshHostKey {
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]
 pub enum GitSshHostKeyObservation {
-    UnknownHostKeyAcceptedForSaving { key: GitServerSshHostKey },
-    HostKeyMismatchConnectionRefused { host: String, port: u16 },
+    UnknownHostKeyAcceptedForSaving {
+        key: GitServerSshHostKey,
+    },
+    HostKeyMismatchConnectionRefused {
+        host: String,
+        port: u16,
+        #[proto(72, default)]
+        server_key_fingerprint: String,
+    },
 }
 
 #[derive(Proto, Debug, Clone, PartialEq, Eq)]

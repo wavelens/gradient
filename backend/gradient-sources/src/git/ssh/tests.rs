@@ -319,7 +319,11 @@ async fn a_different_host_key_is_refused_and_reported_as_changed() {
     let (dir, _) = create_temp_git_repository_with_two_commits_on_main();
     let client_pem = ed25519_pem();
     let host_key = generate_random_ssh_host_private_key(Algorithm::Ed25519);
-    let port = serve_git_over_ssh(decode(&client_pem).public_key().clone(), vec![host_key]).await;
+    let port = serve_git_over_ssh(
+        decode(&client_pem).public_key().clone(),
+        vec![host_key.clone()],
+    )
+    .await;
     let ssh_url: gradient_types::RepositoryUrl =
         format!("ssh://git@127.0.0.1:{port}{}", dir.path().display())
             .parse()
@@ -352,6 +356,10 @@ async fn a_different_host_key_is_refused_and_reported_as_changed() {
         vec![GitSshHostKeyObservation::HostKeyMismatchConnectionRefused {
             host: "127.0.0.1".into(),
             port,
+            server_key_fingerprint: host_key
+                .public_key()
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string(),
         }]
     );
 }
