@@ -110,7 +110,7 @@ When a member reports `JobCompleted` or `JobFailed`, its job can be released. Th
 | Abort | An evaluation abort reached a member | `Aborted` | `Aborted` | Survivors end `Aborted` |
 
 - Reports that arrive while the attempt is being settled follow the decided verdict.
-- A member with an open attempt count as tracked, so `abandoned-dispatch-sweep` and the evaluation watchdog skip them.
+- Members with an open attempt count as tracked. The `closed-worker-job-requeuer` pass and the evaluation watchdog leave their rows to the attempt verdict.
 - `cluster_job.retry_budget` can hold the count of automatic retries after the first start. A requeue needs `attempts - attempts_outside_budget <= retry_budget`. This budget is separate from the per-evaluation assignment budget. A user retry of a build disregard it.
 - Members lost with their worker, or reaped after an unconfirmed abort, report into the same verdict.
 
