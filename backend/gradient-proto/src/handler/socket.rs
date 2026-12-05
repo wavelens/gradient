@@ -615,10 +615,8 @@ mod tests {
         allows_project_credentials_and_privileged_actions: bool,
         server_secrets: &[&str],
     ) -> Assignment {
-        use super::super::inbound::fixture::pending_exec;
-        use gradient_entity::dispatched_job::DispatchedJobKind;
-        use gradient_scheduler::jobs::AssignmentRecord;
-        use gradient_types::ids::{DispatchedJobId, EvaluationId, ExecJobAttemptId};
+        use super::super::inbound::fixture::{job_assignment, pending_exec};
+        use gradient_types::ids::ExecJobAttemptId;
 
         let mut pending = pending_exec(ExecJobAttemptId::now_v7());
         if let PendingJob::Exec(exec) = &mut pending {
@@ -630,33 +628,7 @@ mod tests {
             exec.requirement.server_secrets =
                 server_secrets.iter().map(|s| s.to_string()).collect();
         }
-        let now = gradient_types::now();
-        Assignment {
-            job,
-            ram_need: Default::default(),
-            project_id: ProjectId::now_v7(),
-            assignment_record: AssignmentRecord {
-                job_id: "exec:1".into(),
-                assignment_id: DispatchedJobId::now_v7(),
-                kind: DispatchedJobKind::Exec,
-                derivation_build: None,
-                evaluation_id: EvaluationId::now_v7(),
-                project: ProjectId::now_v7(),
-                task: None,
-                score: 0.0,
-                queued_at: now,
-                ready_at: now,
-                score_breakdown: serde_json::Value::Null,
-                worker_context: serde_json::Value::Null,
-                job_context: serde_json::Value::Null,
-                instance_context: serde_json::Value::Null,
-                substitute: false,
-                output_names: vec![],
-                choice: None,
-                exec: None,
-            },
-            pending,
-        }
+        job_assignment("exec:1", job, pending)
     }
 
     async fn register_worker_with_secrets(scheduler: &Scheduler) -> impl Sized {
