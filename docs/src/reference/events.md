@@ -39,7 +39,7 @@ All three payloads use one JSON structure: websocket messages, webhook bodies, a
 | `worker.demand` | yes, team webhooks only | waiting evaluations that need a system, feature, network, secrets or eval worker missing from the connected workers. Delivered once per team granting its workers to the project |
 | account activity | yes, instance webhooks only | `login.success`, `api_key.create`, `session.revoke` |
 | `build.status_changed`, `build.progress`, `evaluation.progress`, `evaluation.activity` | no | each build job transition, build transfer progress, fetch and eval progress |
-| `graph.*` | no | `graph.recorded`, `graph.demoted`, `graph.collected` |
+| `graph.*` | no | `graph.recorded`, `graph.demoted`, `graph.collected`, `graph.startable_set_changed` |
 | `worker.*` | no | `worker.connected`, `worker.job_dispatched`, `worker.queue_depth` |
 | `vm.state` | no | a worker's VM became `warm`, `running` or `stopped`, with the exec job it ran |
 | `proto.client.*`, `proto.server.*` | no | message type, worker, job id and size, never the payload |

@@ -57,6 +57,7 @@ pub const GRAPH_TRANSITIONED: &str = "graph.transitioned";
 pub const GRAPH_REQUEUED: &str = "graph.requeued";
 pub const GRAPH_DEMOTED: &str = "graph.demoted";
 pub const GRAPH_COLLECTED: &str = "graph.collected";
+pub const GRAPH_STARTABLE_SET_CHANGED: &str = "graph.startable_set_changed";
 
 pub const GC_SWEPT: &str = "gc.swept";
 pub const GC_DEEP_FINISHED: &str = "gc.deep_finished";

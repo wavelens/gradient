@@ -55,12 +55,13 @@ impl EventKind for MissedEventsNotice {
     const SENT_TO_OTHER_INSTANCES: bool = false;
 }
 
-/// Access checks run every 60 seconds. They also run right after audit events that can change
-/// caller access. The first no-access result can stop the wait. Events about shared resources such
-/// as projects and caches trigger a recheck of all callers. Events about a user account trigger a
-/// recheck of only the callers signed in as that user. These events never recheck a caller with no
-/// account (`None`). Servers send a recheck request after a possible miss of events from other
-/// server instances. All callers get a recheck from that request.
+/// Access checks run every 60 seconds. Access checks also run right after audit events that can
+/// change caller access. A caller can stop waiting at the first no-access result. Events about
+/// shared resources such as projects or caches trigger a recheck of all callers. Events about user
+/// accounts trigger a recheck only for callers that sign in as that user. These events never
+/// trigger a recheck for callers without an account (`None`). The server can publish
+/// `MissedEventsNotice` after events from other server instances go missing. Those notices recheck
+/// all callers.
 pub async fn wait_until_access_check_fails<AccessCheck>(
     mut audit_events: EventRx,
     caller: Option<UserId>,
