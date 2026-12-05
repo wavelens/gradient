@@ -969,6 +969,7 @@ async fn reclaim_waiting_node(case: &SchedulerCase, node: &StartedNode) {
         "{} keeps its node until the other node reconnects, got {reclaimed:?}",
         node.worker
     );
+    assert_eq!(reclaimed.jobs_waiting_for_nodes, vec![node.key.clone()]);
 }
 
 async fn open_rows_on(case: &SchedulerCase, started: &[StartedNode]) -> Vec<bool> {
@@ -1036,6 +1037,51 @@ async fn a_running_pair_survives_a_server_restart() {
         statuses(&case).await,
         vec![(ExecJobStatus::Queued, 0), (ExecJobStatus::Queued, 0)]
     );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_node_report_held_until_the_take_over_settles_the_restarted_pair_completed() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+    reclaim_node(&second, &started[1]).await;
+    assert!(
+        second
+            .signals(started[0].worker)
+            .contains(&SessionSignal::TakeOverCluster {
+                job_id: started[0].key.clone()
+            }),
+        "W1's session replays its held report after this signal"
+    );
+
+    for node in &started {
+        second
+            .complete(node.worker, &node.key, node.assignment, Vec::new(), 0)
+            .await;
+    }
+
+    assert_eq!(
+        statuses(&case)
+            .await
+            .into_iter()
+            .map(|(status, _)| status)
+            .collect::<Vec<_>>(),
+        vec![ExecJobStatus::Completed, ExecJobStatus::Completed]
+    );
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Completed, 0)
+    );
+    for node in &started {
+        let rows = second.assignments(&node.key).await;
+        assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
+    }
     second.finish().await;
     case.finish().await;
 }

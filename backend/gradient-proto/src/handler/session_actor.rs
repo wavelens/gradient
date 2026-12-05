@@ -299,6 +299,7 @@ impl Actor for SessionActor {
             }
             SessionMsg::Signal(SessionSignal::Abort { job_id, reason }) => {
                 info!(peer_id = %st.peer_id, %job_id, %reason, "sending AbortJob to worker");
+                st.active.stop_takeover_wait(&job_id);
                 {
                     let (mut ctx, uploads) = split_uploads(st);
                     ctx.forget_uploads(&job_id, uploads).await;
@@ -486,8 +487,13 @@ impl Actor for SessionActor {
                 }
             }
             SessionMsg::Signal(SessionSignal::TakeOverCluster { job_id }) => {
-                if let Some(job) = st.scheduler.cluster.taken_over.take(&job_id).await {
-                    st.active.reattach(&[job]);
+                let taken_over = st.scheduler.cluster.taken_over.take(&job_id).await;
+                let (mut ctx, uploads) = split_uploads(st);
+                if !ctx
+                    .attach_taken_over_cluster(&job_id, taken_over, uploads)
+                    .await
+                {
+                    myself.stop(Some("peer closed".into()));
                 }
             }
             SessionMsg::Signal(SessionSignal::Close { reason }) => {
