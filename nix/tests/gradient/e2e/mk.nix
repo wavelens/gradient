@@ -2778,6 +2778,12 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
             f"{CURL} -sf -X PUT -H 'Authorization: Bearer {token}' "
             f"{API}/user/stars/{star}"
         )
+    staged = server.succeed(
+        f"printf gate | {CURL} -sf -X PUT -H 'Authorization: Bearer {token}' "
+        "-H 'Content-Type: application/octet-stream' --data-binary @- "
+        f"'{API}/caches/main/nars/{'0' * 32}/chunk?offset=0' | {JQ} -r '.message.received'"
+    ).strip()
+    assert staged == "4", f"the unfinished chunked upload stays staged: {staged}"
     for node, unit in fleet_units():
         node.succeed(f"systemctl stop {unit}.service")
     server.succeed("systemctl stop gradient-server.service")
@@ -2861,6 +2867,12 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "WHERE (s.name = 'kvm' AND get_byte(uuid_send(d.id), 15) % 10 = 0) "
         "OR (s.name = 'big-parallel' AND get_byte(uuid_send(d.id), 15) % 25 = 0) "
         "ON CONFLICT (derivation, feature) DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO multipart_upload "
+        "(temporary_nar_storage_key, upload_id, worker_connection, lease_expires_at, created_at) "
+        "SELECT 'gate/' || id, 'gate-' || id, id, coalesce(disconnected_at, connected_at), connected_at "
+        "FROM worker_connection;"
     )
 
     print(server.succeed(
