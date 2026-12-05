@@ -52,16 +52,16 @@ impl HeldAttempts {
         assignment_id: DispatchedJobId,
         node: ReconnectedWorkerNode,
         deadline: Instant,
-    ) {
-        self.0
-            .lock()
+    ) -> Instant {
+        let mut waits = self.0.lock();
+        let wait = waits
             .entry(attempt)
             .or_insert_with(|| AttemptReconnectWait {
                 deadline,
                 reported: HashMap::new(),
-            })
-            .reported
-            .insert(assignment_id, node);
+            });
+        wait.reported.insert(assignment_id, node);
+        wait.deadline
     }
 
     pub fn reported_node_rows(

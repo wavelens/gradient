@@ -272,6 +272,7 @@ impl Actor for SessionActor {
             SessionMsg::SweepUploads => {
                 let (mut ctx, uploads) = split_uploads(st);
                 ctx.sweep_uploads(uploads).await;
+                ctx.expire_takeover_waits(std::time::Instant::now()).await;
             }
             SessionMsg::Signal(SessionSignal::JobsAvailableForRequestedKinds {
                 requested_job_kinds_with_new_work,
@@ -299,9 +300,9 @@ impl Actor for SessionActor {
             }
             SessionMsg::Signal(SessionSignal::Abort { job_id, reason }) => {
                 info!(peer_id = %st.peer_id, %job_id, %reason, "sending AbortJob to worker");
-                st.active.stop_takeover_wait(&job_id);
                 {
                     let (mut ctx, uploads) = split_uploads(st);
+                    ctx.end_takeover_wait(&job_id).await;
                     ctx.forget_uploads(&job_id, uploads).await;
                 }
                 if send_server_msg(&st.writer, &ServerMessage::AbortJob { job_id, reason })
@@ -429,6 +430,7 @@ impl Actor for SessionActor {
                 if let Ok(id) = attempt.parse() {
                     let members = st.active.remove_attempt(id);
                     let (mut ctx, uploads) = split_uploads(st);
+                    ctx.abort_cluster_attempt(id).await;
                     for job_id in &members {
                         ctx.forget_uploads(job_id, uploads).await;
                     }
