@@ -424,6 +424,80 @@ describe('ProjectSettingsComponent - confirmed actions', () => {
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ consequence: expect.stringContaining('SHA256:new') }));
     expect(saveHostKey).toHaveBeenCalledWith('acme', { host: 'git.example.com', port: 22, public_key: 'ssh-ed25519 AAAB' });
   });
+
+  it('offers to dismiss the warning when the server sends the saved key again', async () => {
+    const fixture = setup(admin);
+    await settled(fixture);
+    const refusedKey: GitSshHostKeyResponse = {
+      id: 'k1',
+      host: 'git.example.com',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:saved',
+      public_key: 'ssh-ed25519 AAAA',
+      learned_at: '2026-01-01T00:00:00',
+      changed_at: '2026-02-01T00:00:00',
+      different_key_fingerprint: 'SHA256:refused',
+    };
+    const saveHostKey = vi.fn(() => of(undefined));
+    Object.assign(TestBed.inject(ProjectsService), {
+      listSSHHostKeys: () => of([refusedKey]),
+      scanSavedHostKey: vi.fn(() => of({ public_key: 'ssh-ed25519 AAAA', fingerprint: 'SHA256:saved' })),
+      saveHostKey,
+    });
+    fixture.componentInstance.loadSSHHostKeys();
+    await settled(fixture);
+    expect((fixture.nativeElement as HTMLElement).querySelector('gr-message-banner')?.textContent).toContain('SHA256:refused');
+
+    fixture.componentInstance.scanHostConfirmFingerprintAndSave(refusedKey);
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ confirmLabel: 'Dismiss' }));
+    expect(saveHostKey).toHaveBeenCalledWith('acme', { host: 'git.example.com', port: 22, public_key: 'ssh-ed25519 AAAA' });
+    expect(notify.success).toHaveBeenCalledWith('Host key warning dismissed');
+  });
+
+  it('tells that the current key is the one a fetch refused', async () => {
+    const fixture = setup(admin);
+    await settled(fixture);
+    Object.assign(TestBed.inject(ProjectsService), {
+      scanSavedHostKey: vi.fn(() => of({ public_key: 'ssh-ed25519 AAAB', fingerprint: 'SHA256:refused' })),
+      saveHostKey: vi.fn(() => of(undefined)),
+    });
+    fixture.componentInstance.scanHostConfirmFingerprintAndSave({
+      id: 'k1',
+      host: 'git.example.com',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:saved',
+      public_key: 'ssh-ed25519 AAAA',
+      learned_at: '2026-01-01T00:00:00',
+      changed_at: '2026-02-01T00:00:00',
+      different_key_fingerprint: 'SHA256:refused',
+    });
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ confirmLabel: 'Trust', consequence: expect.stringContaining('refused this key earlier') }));
+  });
+
+  it('names both other fingerprints when the server sends a key that is neither saved nor refused', async () => {
+    const fixture = setup(admin);
+    await settled(fixture);
+    Object.assign(TestBed.inject(ProjectsService), {
+      scanSavedHostKey: vi.fn(() => of({ public_key: 'ssh-ed25519 AAAC', fingerprint: 'SHA256:third' })),
+      saveHostKey: vi.fn(() => of(undefined)),
+    });
+    fixture.componentInstance.scanHostConfirmFingerprintAndSave({
+      id: 'k1',
+      host: 'git.example.com',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:saved',
+      public_key: 'ssh-ed25519 AAAA',
+      learned_at: '2026-01-01T00:00:00',
+      changed_at: '2026-02-01T00:00:00',
+      different_key_fingerprint: 'SHA256:refused',
+    });
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({ confirmLabel: 'Trust', consequence: expect.stringMatching(/SHA256:third.*SHA256:refused/) }),
+    );
+  });
 });
 
 describe('ProjectSettingsComponent - HTTPS credentials for Git', () => {
