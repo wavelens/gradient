@@ -84,6 +84,22 @@ pub async fn update_evaluation_status(
     update_status_with(ctx, evaluation, status, |update| update).await
 }
 
+pub async fn set_evaluation_waiting_without_open_dispatch(
+    ctx: &DbContext,
+    evaluation: MEvaluation,
+    waiting_reason: serde_json::Value,
+) -> Result<MEvaluation, DbErr> {
+    let no_open_dispatch = crate::scheduling::assignment_record::no_open_assignment_predicate(
+        &crate::scheduling::assignment_record::eval_job_key_sql(r#""evaluation"."id""#),
+    );
+    update_status_with(ctx, evaluation, EvaluationStatus::Waiting, |update| {
+        update
+            .col_expr(CEvaluation::WaitingReason, Expr::value(waiting_reason))
+            .filter(Expr::cust(no_open_dispatch))
+    })
+    .await
+}
+
 pub async fn mark_evaluation_aborted(
     ctx: &DbContext,
     evaluation: MEvaluation,
@@ -380,6 +396,48 @@ mod tests {
 
         assert_eq!(returned.status, EvaluationStatus::Completed);
         assert!(db.error_messages(evaluation).await.is_empty());
+        drop(ctx);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn waiting_is_set_only_without_an_open_eval_dispatch() {
+        let (redispatched, orphaned) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(redispatched)
+            .evaluation_status(EvaluationStatus::Fetching)
+            .eval_assignment()
+            .evaluation(orphaned)
+            .evaluation_status(EvaluationStatus::Fetching)
+            .eval_assignment()
+            .assignment_option(|a| {
+                a.finished_at = Some(gradient_types::now());
+                a.outcome = Some(gradient_entity::dispatched_job::DispatchedJobOutcome::Abandoned);
+            })
+            .into_database()
+            .await;
+        let (ctx, _pool) = crate::test_ctx::ctx(db.connection()).await;
+        let reason = serde_json::json!({"kind": "eval_workers"});
+
+        let mut statuses = Vec::new();
+        for evaluation in [redispatched, orphaned] {
+            let row = db
+                .find::<EEvaluation>(evaluation)
+                .await
+                .expect("the evaluation exists");
+            let returned = set_evaluation_waiting_without_open_dispatch(&ctx, row, reason.clone())
+                .await
+                .expect("the update runs");
+            statuses.push((returned.status, returned.waiting_reason));
+        }
+
+        assert_eq!(
+            statuses,
+            vec![
+                (EvaluationStatus::Fetching, None),
+                (EvaluationStatus::Waiting, Some(reason)),
+            ]
+        );
         drop(ctx);
         db.finish().await;
     }
