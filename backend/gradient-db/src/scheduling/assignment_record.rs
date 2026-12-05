@@ -445,13 +445,16 @@ where
     Ok(keys)
 }
 
-pub async fn abandon_unreported_jobs<C: ConnectionTrait>(
+pub async fn abandon_unreported_jobs<C>(
     db: &C,
     worker_id: &str,
     listed: &[DispatchedJobId],
     connection: WorkerConnectionId,
-) -> Result<Vec<String>, DbErr> {
-    abandon_open_returning_keys(
+) -> Result<Vec<String>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    abandon_open_locked(
         db,
         CDispatchedJob::WorkerId
             .eq(worker_id)
@@ -461,6 +464,7 @@ pub async fn abandon_unreported_jobs<C: ConnectionTrait>(
                 r#""dispatched_job"."worker_connection" IS DISTINCT FROM $1"#,
                 [Value::from(connection.into_inner())],
             )),
+        None,
     )
     .await
 }
