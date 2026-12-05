@@ -14,7 +14,8 @@ use std::time::Instant;
 
 use gradient_db::scheduling::assignment_record::exec_job_of_key;
 use gradient_db::scheduling::cluster::{
-    HeldAttemptNode, ReconnectedNode, TakeOverOutcome, reassign_held_dispatches,
+    ClusterRecovery, HeldAttemptNode, ReconnectedNode, TakeOverOutcome,
+    close_held_dispatches_for_reconnecting_workers, reassign_held_dispatches,
 };
 use gradient_graph::OrphanCause;
 use gradient_pool::session_port::SessionSignal;
@@ -164,16 +165,7 @@ impl Scheduler {
                 Vec::new()
             }
             Ok(TakeOverOutcome::Closed(recovery)) => {
-                crate::build::requeue_closed_keys(
-                    &self.db,
-                    &self.graph,
-                    &recovery.job_keys_to_requeue,
-                    &Default::default(),
-                    OrphanCause::ClusterAttemptEnded,
-                )
-                .await;
-                self.build_kick.kick();
-                self.abort_reconnected_nodes(attempt).await;
+                self.requeue_closed_attempt(attempt, recovery).await;
                 Vec::new()
             }
             Ok(TakeOverOutcome::Moved(nodes)) => {
@@ -192,11 +184,59 @@ impl Scheduler {
             .await;
     }
 
+    pub async fn abort_reconnecting_attempt(&self, attempt: ClusterAttemptId) {
+        match close_held_dispatches_for_reconnecting_workers(&self.db.worker_db, attempt).await {
+            Ok(Some(recovery)) => self.requeue_closed_attempt(attempt, recovery).await,
+            Ok(None) => self.abort_reconnected_nodes(attempt).await,
+            Err(e) => {
+                warn!(error = %e, %attempt, "The database rejected a close request for a multi-node job. The server aborted the nodes anyway. Dispatch rows stay open until the end of reclaim grace.");
+                self.abort_reconnected_nodes(attempt).await;
+            }
+        }
+    }
+
+    async fn requeue_closed_attempt(&self, attempt: ClusterAttemptId, recovery: ClusterRecovery) {
+        crate::build::requeue_closed_keys(
+            &self.db,
+            &self.graph,
+            &recovery.job_keys_to_requeue,
+            &Default::default(),
+            OrphanCause::ClusterAttemptEnded,
+        )
+        .await;
+        self.build_kick.kick();
+        self.abort_reconnected_nodes(attempt).await;
+    }
+
     async fn abort_reconnected_nodes(&self, attempt: ClusterAttemptId) {
         let Some(wait) = self.cluster.held_attempts.take_reported_rows(attempt) else {
             return;
         };
         self.signal_workers(abort_signals(wait)).await;
+    }
+
+    pub async fn release_lost_member(&self, worker_id: &str, node: Reattached) {
+        let Some(attempt) = node.cluster else {
+            return;
+        };
+        let released = self
+            .call(|reply| SchedulerMsg::Release {
+                worker: worker_id.to_owned(),
+                job_id: node.job_id.clone(),
+                job_succeeded: false,
+                reply,
+            })
+            .await;
+        if let Err(e) = released {
+            warn!(error = %e, job_id = %node.job_id, "This server failed to release a lost multi-node job's node from its worker.");
+        }
+        self.report_lost_members(vec![LostMember {
+            attempt,
+            assignment_id: node.assignment_id,
+            key: node.job_id,
+            job: node.job,
+        }])
+        .await;
     }
 
     async fn restore_attempt_nodes(

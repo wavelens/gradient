@@ -52,7 +52,11 @@ const WORKER_SESSION_UPLOAD_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const FAILED_AUTHORIZATION_RECHECKS_BEFORE_CLOSE: u32 = 3;
 
 pub enum SessionMsg {
-    Frame(ClientMessage, RpcReplyPort<bool>),
+    Frame {
+        msg: ClientMessage,
+        frame_size: usize,
+        reply: RpcReplyPort<bool>,
+    },
     Signal(SessionSignal),
     Reattach,
     ReaderClosed,
@@ -227,21 +231,33 @@ impl Actor for SessionActor {
         st: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         match msg {
-            SessionMsg::Frame(ClientMessage::ReauthRequest, reply) => {
+            SessionMsg::Frame {
+                msg: ClientMessage::ReauthRequest,
+                reply,
+                ..
+            } => {
                 let keep = answer_reauth_request(st).await;
                 let _ = reply.send(keep);
                 if !keep {
                     myself.stop(Some("authorization withdrawn".into()));
                 }
             }
-            SessionMsg::Frame(ClientMessage::AuthResponse { tokens }, reply) => {
+            SessionMsg::Frame {
+                msg: ClientMessage::AuthResponse { tokens },
+                reply,
+                ..
+            } => {
                 let keep = record_auth_response(st, tokens).await;
                 let _ = reply.send(keep);
                 if !keep {
                     myself.stop(Some("authorization withdrawn".into()));
                 }
             }
-            SessionMsg::Frame(msg, reply) => {
+            SessionMsg::Frame {
+                msg,
+                frame_size,
+                reply,
+            } => {
                 let keep = {
                     let mut ctx = InboundContext {
                         writer: &st.writer,
@@ -257,7 +273,8 @@ impl Actor for SessionActor {
                             .worker_store_path_bloom_filter_chunk_collector,
                     };
 
-                    ctx.handle(msg, &mut st.uploads).await
+                    ctx.handle_frame_with_size(msg, frame_size, &mut st.uploads)
+                        .await
                 };
                 let _ = reply.send(keep);
 
@@ -612,7 +629,12 @@ async fn read_loop(
                 stamp();
                 let Some(msg) = serve(inbound) else { continue };
                 let (reply, answered) = oneshot::channel();
-                if session.send_message(SessionMsg::Frame(msg, reply.into())).is_err() {
+                let frame = SessionMsg::Frame {
+                    msg,
+                    frame_size: len,
+                    reply: reply.into(),
+                };
+                if session.send_message(frame).is_err() {
                     return;
                 }
                 let bytes = len + size_of::<SessionMsg>();
@@ -926,7 +948,7 @@ pub(in crate::handler) mod tests {
             msg: Self::Msg,
             _st: &mut Self::State,
         ) -> Result<(), ActorProcessingErr> {
-            if let SessionMsg::Frame(_, reply) = msg {
+            if let SessionMsg::Frame { reply, .. } = msg {
                 let _ = reply.send(false);
             }
 
@@ -956,7 +978,7 @@ pub(in crate::handler) mod tests {
             (received, held): &mut Self::State,
         ) -> Result<(), ActorProcessingErr> {
             match msg {
-                SessionMsg::Frame(_, reply) => {
+                SessionMsg::Frame { reply, .. } => {
                     *held = Some(reply);
                     received.notify_one();
                 }
@@ -993,7 +1015,7 @@ pub(in crate::handler) mod tests {
             msg: Self::Msg,
             graph_caught_up: &mut Self::State,
         ) -> Result<(), ActorProcessingErr> {
-            if let SessionMsg::Frame(_, reply) = msg {
+            if let SessionMsg::Frame { reply, .. } = msg {
                 let _ = graph_caught_up.wait_for(|caught_up| *caught_up).await;
                 let _ = reply.send(false);
             }

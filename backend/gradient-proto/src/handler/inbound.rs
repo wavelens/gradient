@@ -63,14 +63,25 @@ pub(crate) struct ActiveJob {
     pub input_closure_set: StorePathInputClosureHashes,
 }
 
-const MAX_HELD_BUILD_LOG_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
+const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
 
-struct WaitingJob {
+pub(crate) struct WaitingJob {
     attempt: ClusterAttemptId,
     deadline: Instant,
     messages: Vec<ClientMessage>,
-    log_bytes: usize,
+    total_message_bytes: usize,
+    messages_over_budget: bool,
+}
+
+pub(crate) enum TakeOverWaitOffer {
+    NotWaiting(ClientMessage),
+    StoredForReplay,
+    ByteBudgetExceeded {
+        job_id: String,
+        attempt: ClusterAttemptId,
+        messages: Vec<ClientMessage>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -91,7 +102,8 @@ impl ActiveJobs {
                     attempt: job.attempt,
                     deadline,
                     messages: Vec::new(),
-                    log_bytes: 0,
+                    total_message_bytes: 0,
+                    messages_over_budget: false,
                 });
             wait.attempt = job.attempt;
             wait.deadline = deadline;
@@ -117,7 +129,11 @@ impl ActiveJobs {
             .collect()
     }
 
-    pub(crate) fn keep_report_for_takeover(&self, msg: ClientMessage) -> Option<ClientMessage> {
+    pub(crate) fn offer_message_to_takeover(
+        &self,
+        msg: ClientMessage,
+        frame_size: usize,
+    ) -> TakeOverWaitOffer {
         let job_id = match &msg {
             ClientMessage::JobUpdate { job_id, .. }
             | ClientMessage::JobCompleted { job_id, .. }
@@ -130,30 +146,32 @@ impl ActiveJobs {
             | ClientMessage::VmState {
                 job_id: Some(job_id),
                 ..
-            } => job_id,
-            _ => return Some(msg),
+            } => job_id.clone(),
+            _ => return TakeOverWaitOffer::NotWaiting(msg),
         };
         let mut waiting = self.2.lock();
-        let Some(pending) = waiting.get_mut(job_id) else {
-            return Some(msg);
+        let Some(wait) = waiting
+            .get_mut(&job_id)
+            .filter(|wait| !wait.messages_over_budget)
+        else {
+            return TakeOverWaitOffer::NotWaiting(msg);
         };
-        if let ClientMessage::LogChunk { data, .. } = &msg {
-            if pending.log_bytes + data.len() > MAX_HELD_BUILD_LOG_BYTES_PER_JOB {
-                debug!(%job_id, bytes = data.len(), "log chunk dropped: the held log of a job waiting for its take-over is full");
-                return None;
-            }
-            pending.log_bytes += data.len();
+        wait.messages.push(msg);
+        wait.total_message_bytes += frame_size + size_of::<ClientMessage>();
+        if wait.total_message_bytes <= MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB {
+            return TakeOverWaitOffer::StoredForReplay;
         }
-        pending.messages.push(msg);
-        None
+        wait.messages_over_budget = true;
+        wait.total_message_bytes = 0;
+        TakeOverWaitOffer::ByteBudgetExceeded {
+            job_id,
+            attempt: wait.attempt,
+            messages: std::mem::take(&mut wait.messages),
+        }
     }
 
-    pub(crate) fn stop_takeover_wait(&self, job_id: &str) -> Vec<ClientMessage> {
-        self.2
-            .lock()
-            .remove(job_id)
-            .map(|pending| pending.messages)
-            .unwrap_or_default()
+    pub(crate) fn stop_takeover_wait(&self, job_id: &str) -> Option<WaitingJob> {
+        self.2.lock().remove(job_id)
     }
 
     pub(crate) fn insert_fetch(&self, fetch_id: String, project: ProjectId) {
@@ -372,11 +390,29 @@ pub(super) struct InboundContext<'a> {
 }
 
 impl<'a> InboundContext<'a> {
+    pub async fn handle_frame_with_size(
+        &mut self,
+        msg: ClientMessage,
+        frame_size: usize,
+        uploads: &mut UploadSession,
+    ) -> bool {
+        match self.active.offer_message_to_takeover(msg, frame_size) {
+            TakeOverWaitOffer::NotWaiting(msg) => self.handle(msg, uploads).await,
+            TakeOverWaitOffer::StoredForReplay => true,
+            TakeOverWaitOffer::ByteBudgetExceeded {
+                job_id,
+                attempt,
+                messages,
+            } => {
+                warn!(peer_id = %self.peer_id, %job_id, %attempt, held = messages.len(), "Messages that a worker sent for a node job exceeded the amount that the server can hold during the wait of that job for takeover. The server can abort the node.");
+                self.scheduler.abort_reconnecting_attempt(attempt).await;
+                true
+            }
+        }
+    }
+
     pub async fn handle(&mut self, msg: ClientMessage, uploads: &mut UploadSession) -> bool {
         trace!(variant = msg.variant_name(), "received client message");
-        let Some(msg) = self.active.keep_report_for_takeover(msg) else {
-            return true;
-        };
         let Some((msg, mapper)) = self.admit(msg).await else {
             return true;
         };
@@ -1290,12 +1326,20 @@ impl<'a> InboundContext<'a> {
         taken_over: Option<Reattached>,
         uploads: &mut UploadSession,
     ) -> bool {
-        let held = self.active.stop_takeover_wait(job_id);
+        let wait = self.active.stop_takeover_wait(job_id);
         let Some(job) = taken_over else {
             return true;
         };
+        if wait.as_ref().is_some_and(|wait| wait.messages_over_budget) {
+            self.scheduler.release_lost_member(self.peer_id, job).await;
+            let abort = ServerMessage::AbortJob {
+                job_id: job_id.to_owned(),
+                reason: "The worker sent more messages for this node job than the server can keep during that job's wait for takeover after a server restart.".into(),
+            };
+            return send_server_msg(self.writer, &abort).await.is_ok();
+        }
         self.active.reattach(&[job]);
-        for msg in held {
+        for msg in wait.map(|wait| wait.messages).unwrap_or_default() {
             if !self.handle(msg, uploads).await {
                 return false;
             }
@@ -1304,7 +1348,11 @@ impl<'a> InboundContext<'a> {
     }
 
     pub(super) async fn end_takeover_wait(&self, job_id: &str) {
-        let held = self.active.stop_takeover_wait(job_id);
+        let held = self
+            .active
+            .stop_takeover_wait(job_id)
+            .map(|wait| wait.messages)
+            .unwrap_or_default();
         if !held.is_empty() {
             debug!(peer_id = %self.peer_id, %job_id, held = held.len(), "messages of a job no longer waiting for its take-over discarded");
         }
@@ -3117,7 +3165,7 @@ mod running_jobs_tests {
 
 #[cfg(test)]
 mod exec_report_tests {
-    use super::fixture::{TestSession, pending_exec};
+    use super::fixture::{TestSession, decode, pending_exec};
     use super::*;
     use crate::handler::job_events::{ApplyJobEvent, JobEvent};
     use gradient_fixtures::mock::empty_db;
@@ -3215,8 +3263,13 @@ mod exec_report_tests {
 
     async fn session_with_node_waiting_for_takeover(
         state: &Arc<gradient_core::ServerState>,
-    ) -> (TestSession, Reattached, Reports) {
-        let (mut session, _sent, _admitted) = TestSession::new(state).await;
+    ) -> (
+        TestSession,
+        Reattached,
+        Reports,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        let (mut session, sent, _admitted) = TestSession::new(state).await;
         let pending = pending_exec(ExecJobAttemptId::now_v7());
         let node = Reattached::single(pending.job_key(), DispatchedJobId::now_v7(), pending);
         session
@@ -3229,7 +3282,7 @@ mod exec_report_tests {
         let reports = Reports::default();
         session.job_events =
             JobEvents::spawn(&state.shutdown, "w1", ReportRecorder(Arc::clone(&reports)));
-        (session, node, reports)
+        (session, node, reports, sent)
     }
 
     fn waits_for_takeover(active: &ActiveJobs, node: &Reattached) -> bool {
@@ -3273,14 +3326,18 @@ mod exec_report_tests {
     #[tokio::test]
     async fn reports_of_a_node_waiting_for_its_take_over_are_replayed_once_taken_over() {
         let state = test_state(empty_db());
-        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+        let (mut session, node, reports, _sent) =
+            session_with_node_waiting_for_takeover(&state).await;
 
         let (mut ctx, uploads) = session.split();
         assert!(
-            ctx.handle(phase(&node.job_id, "epoch-1", vec![1]), uploads)
+            ctx.handle_frame_with_size(phase(&node.job_id, "epoch-1", vec![1]), 0, uploads)
                 .await
         );
-        assert!(ctx.handle(completed(&node), uploads).await);
+        assert!(
+            ctx.handle_frame_with_size(completed(&node), 0, uploads)
+                .await
+        );
         move_dispatch_to_session(ctx.scheduler, &node).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
@@ -3301,10 +3358,14 @@ mod exec_report_tests {
     #[tokio::test]
     async fn reports_of_a_node_whose_take_over_fails_are_discarded() {
         let state = test_state(empty_db());
-        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+        let (mut session, node, reports, _sent) =
+            session_with_node_waiting_for_takeover(&state).await;
 
         let (mut ctx, uploads) = session.split();
-        assert!(ctx.handle(completed(&node), uploads).await);
+        assert!(
+            ctx.handle_frame_with_size(completed(&node), 0, uploads)
+                .await
+        );
         move_dispatch_to_session(ctx.scheduler, &node).await;
         assert!(
             ctx.attach_taken_over_cluster(&node.job_id, None, uploads)
@@ -3322,10 +3383,14 @@ mod exec_report_tests {
     #[tokio::test]
     async fn a_node_stops_waiting_for_its_take_over_once_its_cluster_attempt_is_aborted() {
         let state = test_state(empty_db());
-        let (mut session, node, reports) = session_with_node_waiting_for_takeover(&state).await;
+        let (mut session, node, reports, _sent) =
+            session_with_node_waiting_for_takeover(&state).await;
 
         let (mut ctx, uploads) = session.split();
-        assert!(ctx.handle(completed(&node), uploads).await);
+        assert!(
+            ctx.handle_frame_with_size(completed(&node), 0, uploads)
+                .await
+        );
         ctx.abort_cluster_attempt(ClusterAttemptId::now_v7()).await;
         assert!(waits_for_takeover(ctx.active, &node), "another attempt");
         ctx.abort_cluster_attempt(attempt_of_wait(ctx.active, &node))
@@ -3339,7 +3404,8 @@ mod exec_report_tests {
     #[tokio::test]
     async fn a_node_stops_waiting_for_its_take_over_after_the_deadline_of_the_scheduler() {
         let state = test_state(empty_db());
-        let (mut session, node, _reports) = session_with_node_waiting_for_takeover(&state).await;
+        let (mut session, node, _reports, _sent) =
+            session_with_node_waiting_for_takeover(&state).await;
 
         let (ctx, _uploads) = session.split();
         ctx.expire_takeover_waits(Instant::now()).await;
@@ -3350,6 +3416,64 @@ mod exec_report_tests {
         ctx.expire_takeover_waits(Instant::now() + TAKEOVER_DEADLINE_FALLBACK_DELAY)
             .await;
         assert!(!waits_for_takeover(ctx.active, &node));
+    }
+
+    #[test]
+    fn empty_frames_of_a_waiting_node_still_use_up_its_message_budget() {
+        let active = ActiveJobs::default();
+        active.mark_waiting_for_takeover(&[JobWaitingForNodes {
+            job_id: "node".into(),
+            attempt: ClusterAttemptId::now_v7(),
+            deadline: Instant::now(),
+        }]);
+        let within_budget = MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB / size_of::<ClientMessage>();
+
+        for _ in 0..within_budget {
+            assert!(matches!(
+                active.offer_message_to_takeover(phase("node", "p", Vec::new()), 0),
+                TakeOverWaitOffer::StoredForReplay
+            ));
+        }
+        assert!(matches!(
+            active.offer_message_to_takeover(phase("node", "p", Vec::new()), 0),
+            TakeOverWaitOffer::ByteBudgetExceeded { messages, .. } if messages.len() == within_budget + 1
+        ));
+        assert!(matches!(
+            active.offer_message_to_takeover(phase("node", "p", Vec::new()), 0),
+            TakeOverWaitOffer::NotWaiting(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_node_over_its_message_budget_is_aborted_instead_of_taken_over() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports, mut sent) =
+            session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        assert!(
+            ctx.handle_frame_with_size(
+                completed(&node),
+                MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB,
+                uploads
+            )
+            .await
+        );
+        assert!(sent.try_recv().is_err(), "the scheduler sends the abort");
+        move_dispatch_to_session(ctx.scheduler, &node).await;
+        assert!(
+            ctx.attach_taken_over_cluster(&node.job_id, Some(node.clone()), uploads)
+                .await
+        );
+        assert!(!ctx.active.contains(&node.job_id));
+        assert!(!waits_for_takeover(ctx.active, &node));
+        session.job_events.finish().await;
+
+        assert!(reports.lock().is_empty(), "{:?}", reports.lock());
+        match decode(sent.try_recv().expect("an abort")) {
+            ServerMessage::AbortJob { job_id, .. } => assert_eq!(job_id, node.job_id),
+            other => panic!("expected an abort, got {other:?}"),
+        }
     }
 }
 
