@@ -31,8 +31,8 @@ use crate::endpoints::evals::types::evaluation_message_response_from_message_row
 use crate::endpoints::evals::types::new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration;
 use crate::endpoints::tasks::EvaluationTriggerSummary;
 use gradient_api_types::NixChannelPin;
+use gradient_db::evaluation_channel_pins;
 use gradient_entity::build::BuildStatus;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 #[utoipa::path(
     get,
@@ -168,10 +168,7 @@ pub async fn get_evaluation(
         }
         None => None,
     };
-    let pinned_channel_versions = EEvaluationChannelPin::find()
-        .filter(CEvaluationChannelPin::Evaluation.eq(evaluation.id))
-        .order_by_asc(CEvaluationChannelPin::Name)
-        .all(&state.web_db)
+    let pinned_channel_versions = evaluation_channel_pins::list(&state.web_db, evaluation.id)
         .await?
         .into_iter()
         .map(|pin| NixChannelPin {
