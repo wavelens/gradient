@@ -1128,6 +1128,45 @@ async fn a_running_pair_is_aborted_when_nodes_reconnect_to_different_servers() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn a_waiting_node_over_its_message_budget_requeues_the_restarted_pair() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let attempt = case
+        .scheduler
+        .cluster
+        .book
+        .attempt_of(&started[0].key)
+        .await
+        .expect("the pair runs in an attempt");
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+
+    second.scheduler.abort_reconnecting_attempt(attempt).await;
+
+    assert!(
+        aborts_cluster_job(second.signals(started[0].worker), &started[0].key),
+        "W1's waiting node is aborted"
+    );
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
+    );
+    for node in &started {
+        let rows = second.assignments(&node.key).await;
+        assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
+    }
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Queued, 1)
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
 fn aborts_cluster_job(signals: Vec<SessionSignal>, key: &str) -> bool {
     signals
         .iter()
