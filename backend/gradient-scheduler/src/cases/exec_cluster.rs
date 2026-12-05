@@ -1186,6 +1186,48 @@ async fn nodes_aborted_during_the_take_over_restart_the_pair_instead_of_aborting
 }
 
 #[tokio::test]
+async fn a_taken_over_node_released_as_lost_restarts_the_pair() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+    let attempt = reclaim_node(&second, &started[1]).await;
+    let taken_over = second
+        .scheduler
+        .cluster
+        .taken_over
+        .take(&started[0].key)
+        .await
+        .expect("W1's node waits for its session");
+    assert_eq!(taken_over.cluster, attempt);
+    second.signals(started[1].worker);
+
+    second
+        .scheduler
+        .release_lost_member(started[0].worker, taken_over)
+        .await;
+
+    assert!(
+        aborts_cluster(second.signals(started[1].worker)),
+        "the surviving node on W2 is aborted"
+    );
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
+    );
+    for node in &started {
+        let rows = second.assignments(&node.key).await;
+        assert!(rows.iter().all(|row| row.finished_at.is_some()), "{rows:?}");
+    }
+    let row = case.cluster(cluster).await;
+    assert_eq!(row.status, ClusterJobStatus::Queued);
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_running_pair_is_aborted_when_nodes_reconnect_to_different_servers() {
     let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
     let started = running_reclaiming_pair(&case).await;

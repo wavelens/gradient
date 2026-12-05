@@ -2165,6 +2165,40 @@ pub(in crate::handler) mod fixture {
         }))
     }
 
+    pub(in crate::handler) fn job_assignment(
+        job_id: &str,
+        job: gradient_wire::types::Job,
+        pending: PendingJob,
+    ) -> Assignment {
+        let now = gradient_types::now();
+        Assignment {
+            job,
+            ram_need: Default::default(),
+            project_id: ProjectId::now_v7(),
+            assignment_record: gradient_scheduler::jobs::AssignmentRecord {
+                job_id: job_id.into(),
+                assignment_id: DispatchedJobId::now_v7(),
+                kind: gradient_entity::dispatched_job::DispatchedJobKind::Exec,
+                derivation_build: None,
+                evaluation_id: EvaluationId::now_v7(),
+                project: ProjectId::now_v7(),
+                task: None,
+                score: 0.0,
+                queued_at: now,
+                ready_at: now,
+                score_breakdown: serde_json::Value::Null,
+                worker_context: serde_json::Value::Null,
+                job_context: serde_json::Value::Null,
+                instance_context: serde_json::Value::Null,
+                substitute: false,
+                output_names: vec![],
+                choice: None,
+                exec: None,
+            },
+            pending,
+        }
+    }
+
     pub(in crate::handler) struct TestSession {
         pub writer: ProtoWriter,
         pub handles: SessionHandles,
@@ -3178,7 +3212,7 @@ mod running_jobs_tests {
 
 #[cfg(test)]
 mod exec_report_tests {
-    use super::fixture::{TestSession, decode, pending_exec};
+    use super::fixture::{TestSession, decode, job_assignment, pending_exec};
     use super::*;
     use crate::handler::job_events::{ApplyJobEvent, JobEvent};
     use gradient_fixtures::mock::empty_db;
@@ -3590,6 +3624,45 @@ mod exec_report_tests {
             ServerMessage::AbortJob { job_id, .. } => assert_eq!(job_id, node.job_id),
             other => panic!("expected an abort, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_assignment_of_the_same_job_ends_the_wait_for_its_take_over() {
+        let state = test_state(empty_db());
+        let (mut session, node, reports, mut sent) =
+            session_with_node_waiting_for_takeover(&state).await;
+
+        let (mut ctx, uploads) = session.split();
+        let query = ctx
+            .rpc()
+            .serve(cache_query(&node))
+            .expect("the session keeps the query");
+        assert!(ctx.handle_frame_with_size(query, 0, uploads).await);
+        assert!(
+            ctx.handle_frame_with_size(completed(&node), 0, uploads)
+                .await
+        );
+        let job = gradient_wire::types::Job::Build(gradient_wire::types::BuildJob {
+            build: Default::default(),
+            requirement: Default::default(),
+        });
+        ctx.hand_out(
+            job_assignment(&node.job_id, job, node.job.clone()),
+            None,
+            uploads,
+        )
+        .await;
+        assert!(!waits_for_takeover(ctx.active, &node));
+        session.job_events.finish().await;
+
+        match decode(sent.try_recv().expect("a refused query")) {
+            ServerMessage::CacheError { query_id, message } => {
+                assert_eq!(query_id, "q1");
+                assert!(message.contains(NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL));
+            }
+            other => panic!("expected a refused query, got {other:?}"),
+        }
+        assert!(reports.lock().is_empty(), "{:?}", reports.lock());
     }
 }
 
