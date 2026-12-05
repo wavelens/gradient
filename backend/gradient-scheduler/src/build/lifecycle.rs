@@ -9,7 +9,8 @@ use gradient_db::scheduling::assignment_record::{
     abandon_open_except_taken_over, eval_of_key, exec_job_of_key, shared_build_of_key,
 };
 use gradient_db::status::{
-    EvaluationFailure, update_evaluation_status, update_evaluation_status_with_error,
+    EvaluationFailure, set_evaluation_waiting_without_open_dispatch,
+    update_evaluation_status_with_error,
 };
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::EvaluationStatus;
@@ -19,7 +20,6 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{info, warn};
 
 use crate::jobs::PendingJob;
-use crate::waiting_state::persist_waiting_reason;
 
 /// A healthy evaluation is spending exactly one dispatch, and each disconnect is costing another.
 /// An evaluation killing every worker it touches would be re-dispatched forever without this
@@ -161,15 +161,9 @@ pub(crate) async fn requeue_closed_keys(
 }
 
 pub(crate) async fn park_orphaned_eval(db: &DbContext, eval: MEvaluation) {
-    persist_waiting_reason(
-        &db.worker_db,
-        eval.id,
-        &eval.waiting_reason,
-        Some(&WaitingReason::eval_workers(EvalCapability::Eval, 0)),
-    )
-    .await;
     let evaluation_id = eval.id;
-    if let Err(e) = update_evaluation_status(db, eval, EvaluationStatus::Waiting).await {
+    let waiting = WaitingReason::eval_workers(EvalCapability::Eval, 0).to_json();
+    if let Err(e) = set_evaluation_waiting_without_open_dispatch(db, eval, waiting).await {
         warn!(error = %e, %evaluation_id, "failed to park the orphaned evaluation");
     }
 }
