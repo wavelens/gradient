@@ -485,6 +485,11 @@ impl Actor for SessionActor {
                     myself.stop(Some("write failed".into()));
                 }
             }
+            SessionMsg::Signal(SessionSignal::TakeOverCluster { job_id }) => {
+                if let Some(job) = st.scheduler.cluster.taken_over.take(&job_id).await {
+                    st.active.reattach(&[job]);
+                }
+            }
             SessionMsg::Signal(SessionSignal::Close { reason }) => {
                 warn!(peer_id = %st.peer_id, %reason, "closing session at the scheduler's request");
                 myself.stop(Some(reason));

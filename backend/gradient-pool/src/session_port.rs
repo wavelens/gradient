@@ -31,6 +31,9 @@ pub enum SessionSignal {
     ClusterAssign {
         job_id: String,
     },
+    TakeOverCluster {
+        job_id: String,
+    },
     StartCluster {
         attempt: String,
         roster: Vec<ClusterPeer>,

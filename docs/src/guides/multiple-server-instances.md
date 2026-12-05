@@ -107,6 +107,7 @@ The remaining server instances take over afterwards.
 
 - Failed server instances receive an end time. Worker connections of those instances close.
 - Workers reconnect to another server instance through the load balancer. Running builds continue there and complete on the first attempt.
+- A multi-node exec job can continue if all node workers reconnect to the same server instance within the grace period. Node workers on different server instances restart the job. This restart won't use up retries.
 - Jobs of workers that stay disconnected longer than [`proto.assignmentReclaimGraceSecs`](../reference/configuration.md) go back to the queue.
 - Remaining server instances send the pending deliveries of the failed instance (commit status, for example).
 

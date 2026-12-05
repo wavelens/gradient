@@ -19,6 +19,7 @@ use tracing::warn;
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
+use crate::cluster::ReconnectedWorkerNode;
 use crate::jobs::{
     AwaitingReclaim, HeldReclaim, PendingJob, Reattached, RefusedAndRevokedReattachedJobs,
 };
@@ -49,8 +50,11 @@ impl Scheduler {
         listed: Vec<DispatchedJobId>,
     ) -> Reclaimed {
         let connection = self.worker_connection_ids.lock().get(worker_id).copied();
-        let (listed, mut unknown) = self
+        let (listed, unmoved) = self
             .move_dispatch_rows(worker_id, without_repeats(listed), connection)
+            .await;
+        let (waiting_attempts, mut unknown) = self
+            .mark_takeover_waiting(worker_id, connection, unmoved)
             .await;
         let mut held = self.reclaim_held(worker_id, &listed).await;
         self.requeue_revoked(worker_id, &std::mem::take(&mut held.revoked))
@@ -97,6 +101,9 @@ impl Scheduler {
             !refused_ids.contains(&job.assignment_id)
                 && !job_keys_taken_back_from_worker.contains(&job.job_id)
         }));
+        for attempt in waiting_attempts {
+            reattached.extend(self.take_over_held_attempt(attempt, Some(worker_id)).await);
+        }
         Reclaimed {
             reattached,
             unknown,
@@ -142,7 +149,10 @@ impl Scheduler {
         worker_id: &str,
         listed: Vec<DispatchedJobId>,
         connection: Option<WorkerConnectionId>,
-    ) -> (Vec<DispatchedJobId>, Vec<(DispatchedJobId, Option<String>)>) {
+    ) -> (
+        Vec<DispatchedJobId>,
+        Vec<(DispatchedJobId, Option<MDispatchedJob>)>,
+    ) {
         let moved = match connection {
             Some(connection) => {
                 move_open_jobs_to_connection(&self.db.worker_db, worker_id, &listed, connection)
@@ -160,18 +170,62 @@ impl Scheduler {
         if unmoved.is_empty() {
             return (moved, Vec::new());
         }
-        let mut keys: HashMap<DispatchedJobId, Option<String>> =
+        let mut rows: HashMap<DispatchedJobId, MDispatchedJob> =
             assignment_rows(&self.db.worker_db, &unmoved)
                 .await
                 .unwrap_or_default()
                 .into_iter()
-                .map(|row| (row.id, row.job_id))
+                .map(|row| (row.id, row))
                 .collect();
-        let unknown = unmoved
+        let unmoved = unmoved
             .into_iter()
-            .map(|id| (id, keys.remove(&id).flatten()))
+            .map(|id| (id, rows.remove(&id)))
             .collect();
-        (moved, unknown)
+        (moved, unmoved)
+    }
+
+    async fn mark_takeover_waiting(
+        &self,
+        worker_id: &str,
+        connection: Option<WorkerConnectionId>,
+        unmoved: Vec<(DispatchedJobId, Option<MDispatchedJob>)>,
+    ) -> (
+        HashSet<ClusterAttemptId>,
+        Vec<(DispatchedJobId, Option<String>)>,
+    ) {
+        let deadline = self.held_jobs_wait_deadline();
+        let mut waiting = HashSet::new();
+        let mut unknown = Vec::new();
+        for (id, row) in unmoved {
+            let Some(row) = row else {
+                unknown.push((id, None));
+                continue;
+            };
+            let attempt = match (row.cluster_attempt, connection, row.job_id.as_deref()) {
+                (Some(attempt), Some(connection), Some(key))
+                    if row.finished_at.is_none()
+                        && row.worker_id == worker_id
+                        && exec_job_of_key(key).is_some()
+                        && self.cluster.book.cluster_of(attempt).await.is_none() =>
+                {
+                    let node = ReconnectedWorkerNode {
+                        worker: worker_id.to_owned(),
+                        connection,
+                        job_key: key.to_owned(),
+                    };
+                    self.cluster
+                        .held_attempts
+                        .record_attempt_row(attempt, id, node, deadline);
+                    attempt
+                }
+                _ => {
+                    unknown.push((id, row.job_id));
+                    continue;
+                }
+            };
+            waiting.insert(attempt);
+        }
+        (waiting, unknown)
     }
 
     async fn pending_jobs_of_rows(&self, rows: &[MDispatchedJob]) -> anyhow::Result<RowJobs> {
@@ -221,7 +275,7 @@ impl Scheduler {
         Ok(row_jobs)
     }
 
-    async fn pending_jobs_of_exec_jobs(
+    pub(crate) async fn pending_jobs_of_exec_jobs(
         &self,
         exec_ids: &[ExecJobId],
     ) -> anyhow::Result<HashMap<String, PendingJob>> {

@@ -960,21 +960,123 @@ async fn a_node_not_reclaimed_within_the_grace_restarts_the_pair() {
     case.finish().await;
 }
 
+async fn reclaim_waiting_node(case: &SchedulerCase, node: &StartedNode) {
+    case.connect_reclaiming(node.worker, w_exec(pair_inventory()).zone(ZONE))
+        .await;
+    let reclaimed = case.reclaim(node.worker, &[node.assignment]).await;
+    assert!(
+        reclaimed.reattached.is_empty() && reclaimed.unknown.is_empty(),
+        "{} keeps its node until the other node reconnects, got {reclaimed:?}",
+        node.worker
+    );
+}
+
+async fn open_rows_on(case: &SchedulerCase, started: &[StartedNode]) -> Vec<bool> {
+    let mut on_instance = Vec::new();
+    for node in started {
+        let connection = case.scheduler.current_worker_connection_id(node.worker);
+        let rows = case.assignments(&node.key).await;
+        on_instance.push(
+            rows.iter()
+                .any(|row| row.finished_at.is_none() && row.worker_connection == connection),
+        );
+    }
+    on_instance
+}
+
 #[tokio::test]
-async fn a_restart_of_a_pair_requeues_both_nodes_and_reclaim_returns_none() {
+async fn a_running_pair_survives_a_server_restart() {
     let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
     let started = running_reclaiming_pair(&case).await;
+    let running = statuses(&case).await;
+    let attempt = case
+        .scheduler
+        .cluster
+        .book
+        .attempt_of(&started[0].key)
+        .await;
+    let second = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
 
-    case.restart_server().await;
+    reclaim_waiting_node(&second, &started[0]).await;
+    second.run_dead_instance_pass().await;
+    assert_eq!(statuses(&case).await, running, "the pair waits for W2");
+    assert_eq!(reclaim_node(&second, &started[1]).await, attempt);
 
+    assert!(
+        second
+            .signals(started[0].worker)
+            .contains(&SessionSignal::TakeOverCluster {
+                job_id: started[0].key.clone()
+            }),
+        "W1's session takes its node back"
+    );
+    assert_eq!(statuses(&case).await, running);
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Running, 0)
+    );
+    assert_eq!(open_rows_on(&second, &started).await, vec![true, true]);
+
+    let failed = &started[1];
+    second
+        .fail(
+            failed.worker,
+            &failed.key,
+            failed.assignment,
+            failure(BuildFailureKind::Permanent),
+        )
+        .await;
+    assert!(
+        aborts_cluster(second.signals(started[0].worker)),
+        "the restored attempt aborts W1's node"
+    );
+    assert_eq!(
+        statuses(&case).await,
+        vec![(ExecJobStatus::Queued, 0), (ExecJobStatus::Queued, 0)]
+    );
+    second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_running_pair_is_aborted_when_nodes_reconnect_to_different_servers() {
+    let (case, cluster) = with_queued_cluster(pair_spec(1, false)).await;
+    let started = running_reclaiming_pair(&case).await;
+    let second = case.second_instance().await;
+    let third = case.second_instance().await;
+    case.write_stopped_instance_unlocked().await;
+    second.run_dead_instance_pass().await;
+
+    reclaim_waiting_node(&second, &started[0]).await;
+    reclaim_waiting_node(&third, &started[1]).await;
+
+    let aborted = |signals: Vec<SessionSignal>, key: &str| {
+        signals
+            .iter()
+            .any(|signal| matches!(signal, SessionSignal::Abort { job_id, .. } if job_id == key))
+    };
+    assert!(
+        aborted(third.signals(started[1].worker), &started[1].key),
+        "the third instance aborts W2's node"
+    );
     assert_eq!(
         statuses(&case).await,
         vec![(ExecJobStatus::Queued, 1), (ExecJobStatus::Queued, 1)]
     );
-    for node in &started {
-        reclaim_dropped_node(&case, node).await;
-    }
-    assert_eq!(case.cluster(cluster).await.status, ClusterJobStatus::Queued);
+    let row = case.cluster(cluster).await;
+    assert_eq!(
+        (row.status, row.attempts_outside_budget),
+        (ClusterJobStatus::Queued, 1)
+    );
+    second.requeue_unreclaimed_after(Duration::ZERO).await;
+    assert!(
+        aborted(second.signals(started[0].worker), &started[0].key),
+        "the second instance aborts W1's node"
+    );
+    third.finish().await;
+    second.finish().await;
     case.finish().await;
 }
 
