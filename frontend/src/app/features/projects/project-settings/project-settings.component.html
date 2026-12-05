@@ -157,7 +157,13 @@
               <code>{{ key.fingerprint }}</code>
               Learned <span [title]="key.learned_at | serverDate">{{ key.learned_at | relativeTime }}</span>
               @if (key.changed_at) {
-                <gr-message-banner type="warning">The Git server sent a different key. Fetches fail until someone can confirm the new key.</gr-message-banner>
+                <gr-message-banner type="warning">
+                  @if (key.different_key_fingerprint) {
+                    A fetch received key <code>{{ key.different_key_fingerprint }}</code> on {{ key.changed_at | serverDate }} and refused that key. Check the current key from the server.
+                  } @else {
+                    A fetch received a different key and refused it on {{ key.changed_at | serverDate }}. Check the key that the server has now.
+                  }
+                </gr-message-banner>
               }
             </span>
             @if (sshKeyAccess().canEdit) {

@@ -8,7 +8,7 @@ import { Component, OnInit, computed, inject, signal, ChangeDetectionStrategy } 
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
-import { Observable, concat, finalize, switchMap, toArray } from 'rxjs';
+import { Observable, concat, finalize, map, switchMap, toArray } from 'rxjs';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -33,7 +33,7 @@ import {
 import { LabelHelpComponent, formatEntityLabel } from '@shared/ui';
 import { RelativeTimePipe, ServerTimestampToLocalDateTimePipe } from '@shared/text';
 import { AccessService, ManagedDisableDirective, ServerConfigurationManagedLockButtonComponent, SettingsAccessStateBadgeComponent, requestIfProjectMember, isViewerProjectMember, injectSaveSettingsWithPrivateToPublicConfirmation } from '@shared/access';
-import { ConfirmService } from '@shared/confirm';
+import { ConfirmRequest, ConfirmService } from '@shared/confirm';
 import { RenameUrlNameComponent, maxDisplayNameCharacterCount, nameAvailability, unsavedChanges } from '@shared/forms';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { GitHttpsCredentialResponse, GitSshHostKeyResponse, PatchProjectRequest, ProjectResponse, accessTo } from '@core/models';
@@ -48,6 +48,40 @@ interface ProjectForm {
   hide_build_requests: boolean;
   allow_exec_in_build_requests: boolean;
   enable_nix_channels: boolean;
+}
+
+function getChangedHostKeyDialogText(
+  key: GitSshHostKeyResponse,
+  current: string,
+): Pick<ConfirmRequest, 'title' | 'consequence' | 'confirmLabel'> & { success: string } {
+  const refused = key.different_key_fingerprint;
+  if (current === key.fingerprint) {
+    return {
+      title: 'Dismiss host key warning',
+      consequence: refused
+        ? `The saved key can now come from the Git server again. Fingerprint: ${current}. Another machine behind the same name can send the refused key ${refused} for a short time, for example after a DNS change. An attacker on the network path can send that key too. Choose Dismiss to keep the saved key and clear the warning.`
+        : `The Git server does send the stored key again. The fingerprint is ${current}. Select Dismiss to keep the stored key and clear the warning.`,
+      confirmLabel: 'Dismiss',
+      success: 'Host key warning dismissed',
+    };
+  }
+  const trust = { title: 'Trust new host key', confirmLabel: 'Trust', success: 'Host key saved' };
+  if (refused && current === refused) {
+    return {
+      ...trust,
+      consequence: `A fetch refused this key earlier. The Git server can now provide it. Fingerprint: ${current}. Compare the fingerprint to the public value of the Git host. Fetches for this project trust only this key from now on.`,
+    };
+  }
+  if (refused) {
+    return {
+      ...trust,
+      consequence: `The Git server sent a third key. Its fingerprint is ${current}. The fingerprint does not match the saved key or the refused key ${refused}. Compare the fingerprint with the public value from the Git host. Fetches for this project trust only this key from now on.`,
+    };
+  }
+  return {
+    ...trust,
+    consequence: `The Git server's current key, with fingerprint ${current}. Compare the fingerprint with the value that the Git host publishes. Fetches for this project trust only this key from now on.`,
+  };
 }
 
 @Component({
@@ -337,25 +371,26 @@ export class ProjectSettingsComponent implements OnInit, CanComponentDeactivate 
       .scanSavedHostKey(this.projectName, key.id)
       .pipe(
         finalize(() => this.hostKeyIdBeingScanned.set(null)),
-        switchMap((scanned) =>
-          this.confirm.confirm({
-            title: 'Trust new host key',
-            target: `${key.host}:${key.port}`,
-            consequence: `The Git server's current key, with fingerprint ${scanned.fingerprint}. Compare the fingerprint with the value that the Git host publishes. Fetches for this project trust only this key from now on.`,
-            confirmLabel: 'Trust',
-            failure: 'Failed to save the host key.',
-            action: () =>
-              this.projectsService.saveHostKey(this.projectName, {
-                host: key.host,
-                port: key.port,
-                public_key: scanned.public_key,
-              }),
-          }),
-        ),
+        switchMap((scanned) => {
+          const { success, ...dialog } = getChangedHostKeyDialogText(key, scanned.fingerprint);
+          return this.confirm
+            .confirm({
+              ...dialog,
+              target: `${key.host}:${key.port}`,
+              failure: 'Failed to save the host key.',
+              action: () =>
+                this.projectsService.saveHostKey(this.projectName, {
+                  host: key.host,
+                  port: key.port,
+                  public_key: scanned.public_key,
+                }),
+            })
+            .pipe(map(() => success));
+        }),
       )
       .subscribe({
-        next: () => {
-          this.notify.success('Host key saved');
+        next: (success) => {
+          this.notify.success(success);
           this.loadSSHHostKeys();
         },
         error: (error: unknown) => this.notify.failure('Reading the host key from the Git server failed', error),
