@@ -10,9 +10,8 @@ use tracing::warn;
 
 use super::socket::{ProtoWriter, send_server_msg};
 
-pub(super) fn refusal(msg: &ClientMessage, reason: &str) -> Vec<ServerMessage> {
-    let message = format!("{} refused: {reason}", msg.variant_name());
-    match msg {
+fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<Vec<ServerMessage>> {
+    let replies = match msg {
         ClientMessage::CacheQuery { query_id, .. }
         | ClientMessage::QueryKnownDerivations { query_id, .. } => {
             vec![ServerMessage::CacheError {
@@ -56,17 +55,50 @@ pub(super) fn refusal(msg: &ClientMessage, reason: &str) -> Vec<ServerMessage> {
             request_id: request_id.clone(),
             outcome: InputOutcome::Failed { message },
         }],
-        _ => vec![ServerMessage::Error { code: 400, message }],
-    }
+        ClientMessage::InitConnection { .. }
+        | ClientMessage::AuthResponse { .. }
+        | ClientMessage::ReauthRequest
+        | ClientMessage::Reject { .. }
+        | ClientMessage::WorkerCapabilities { .. }
+        | ClientMessage::WorkerMetrics { .. }
+        | ClientMessage::AssignJobResponse { .. }
+        | ClientMessage::JobUpdate { .. }
+        | ClientMessage::JobCompleted { .. }
+        | ClientMessage::JobFailed { .. }
+        | ClientMessage::Draining
+        | ClientMessage::BuildProgress { .. }
+        | ClientMessage::EvalProgress { .. }
+        | ClientMessage::LogChunk { .. }
+        | ClientMessage::RequestJob { .. }
+        | ClientMessage::ClusterSignal { .. }
+        | ClientMessage::EvalMessage { .. }
+        | ClientMessage::UploadChunk { .. }
+        | ClientMessage::UploadCancel { .. }
+        | ClientMessage::InputFetched { .. }
+        | ClientMessage::InputFetchProgress { .. }
+        | ClientMessage::EvalSourceReady { .. }
+        | ClientMessage::EvalShardsPlanned { .. }
+        | ClientMessage::EvalShardRequest { .. }
+        | ClientMessage::RunningJobs { .. }
+        | ClientMessage::JobPhase { .. }
+        | ClientMessage::GuestChannelData { .. }
+        | ClientMessage::CloseGuestChannel { .. }
+        | ClientMessage::VmState { .. }
+        | ClientMessage::SshHostKeyObservations { .. }
+        | ClientMessage::WorkerLocalStoreBloomFilterChunk { .. }
+        | ClientMessage::ExecMetrics { .. } => return None,
+    };
+    Some(replies)
+}
+
+pub(super) fn refusal(msg: &ClientMessage, reason: &str) -> Vec<ServerMessage> {
+    let message = format_refusal(msg, reason);
+    refusal_for_waiting_request(msg, message.clone())
+        .unwrap_or_else(|| vec![ServerMessage::Error { code: 400, message }])
 }
 
 pub(super) async fn refuse(writer: &ProtoWriter, msg: &ClientMessage, reason: &str) {
-    warn!(variant = msg.variant_name(), job_id = msg.job_id(), %reason, "message refused");
-    for reply in refusal(msg, reason) {
-        if send_server_msg(writer, &reply).await.is_err() {
-            return;
-        }
-    }
+    send_refusal_messages(writer, msg, reason, refusal(msg, reason)).await;
 }
 
 pub(super) async fn refuse_waiting_requests(
@@ -74,24 +106,29 @@ pub(super) async fn refuse_waiting_requests(
     msgs: &[ClientMessage],
     reason: &str,
 ) {
-    for msg in msgs.iter().filter(|msg| expects_reply(msg)) {
-        refuse(writer, msg, reason).await;
+    for msg in msgs {
+        if let Some(replies) = refusal_for_waiting_request(msg, format_refusal(msg, reason)) {
+            send_refusal_messages(writer, msg, reason, replies).await;
+        }
     }
 }
 
-fn expects_reply(msg: &ClientMessage) -> bool {
-    matches!(
-        msg,
-        ClientMessage::CacheQuery { .. }
-            | ClientMessage::QueryKnownDerivations { .. }
-            | ClientMessage::NarRequest { .. }
-            | ClientMessage::NarRequestResume { .. }
-            | ClientMessage::UploadRequest { .. }
-            | ClientMessage::UploadFinished { .. }
-            | ClientMessage::EvalCachePull { .. }
-            | ClientMessage::ImportRequest { .. }
-            | ClientMessage::InputRequest { .. }
-    )
+fn format_refusal(msg: &ClientMessage, reason: &str) -> String {
+    format!("{} refused: {reason}", msg.variant_name())
+}
+
+async fn send_refusal_messages(
+    writer: &ProtoWriter,
+    msg: &ClientMessage,
+    reason: &str,
+    replies: Vec<ServerMessage>,
+) {
+    warn!(variant = msg.variant_name(), job_id = msg.job_id(), %reason, "message refused");
+    for reply in replies {
+        if send_server_msg(writer, &reply).await.is_err() {
+            return;
+        }
+    }
 }
 
 fn nar_unavailable(job_id: &str, store_path: &str, reason: &str) -> ServerMessage {
