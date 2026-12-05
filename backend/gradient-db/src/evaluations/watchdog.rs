@@ -28,12 +28,15 @@ fn lost_eval_completions_sql(grace_secs: i64) -> String {
            WHERE evaluation_id = ev.id AND kind = {eval_kind} \
            ORDER BY dispatched_at DESC LIMIT 1 \
          ) dj ON TRUE \
-         WHERE ev.status IN ({evaluating}) \
+         WHERE (ev.status IN ({evaluating}) \
+                OR (ev.status = {fetching} AND dj.outcome = {abandoned})) \
            AND dj.finished_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs}) \
            AND dj.outcome IS NOT NULL \
            AND ev.updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => {grace_secs})",
         eval_kind = i16::from(DispatchedJobKind::Eval),
         evaluating = crate::sql::status::eval_in(&EvaluationStatus::EVALUATING),
+        fetching = i32::from(EvaluationStatus::Fetching),
+        abandoned = i16::from(DispatchedJobOutcome::Abandoned),
     )
 }
 
@@ -65,4 +68,86 @@ pub async fn lost_eval_completions<C: ConnectionTrait>(
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gradient_fixtures::shape::shape;
+
+    #[tokio::test]
+    async fn an_abandoned_dispatch_counts_while_fetching_and_a_finished_dispatch_only_while_evaluating()
+     {
+        let long_ago = gradient_types::now() - chrono::Duration::hours(1);
+        let ids: Vec<EvaluationId> = (0..4).map(|_| EvaluationId::now_v7()).collect();
+        let [
+            fetching_abandoned,
+            fetching_completed,
+            evaluating_abandoned,
+            evaluating_failed,
+        ] = ids[..]
+        else {
+            unreachable!()
+        };
+        let cases = [
+            (
+                fetching_abandoned,
+                EvaluationStatus::Fetching,
+                DispatchedJobOutcome::Abandoned,
+            ),
+            (
+                fetching_completed,
+                EvaluationStatus::Fetching,
+                DispatchedJobOutcome::Completed,
+            ),
+            (
+                evaluating_abandoned,
+                EvaluationStatus::EvaluatingFlake,
+                DispatchedJobOutcome::Abandoned,
+            ),
+            (
+                evaluating_failed,
+                EvaluationStatus::EvaluatingDerivation,
+                DispatchedJobOutcome::Failed,
+            ),
+        ];
+        let db = cases
+            .into_iter()
+            .fold(shape(), |shape, (evaluation, status, outcome)| {
+                shape
+                    .evaluation(evaluation)
+                    .evaluation_status(status)
+                    .updated_at(long_ago)
+                    .eval_assignment()
+                    .assignment_option(|a| {
+                        a.finished_at = Some(long_ago);
+                        a.outcome = Some(outcome);
+                    })
+            })
+            .into_database()
+            .await;
+
+        let mut lost = lost_eval_completions(&db.connection(), 900)
+            .await
+            .expect("the watchdog query runs");
+
+        db.finish().await;
+        lost.sort_by_key(|l| l.evaluation);
+        let mut expected = vec![
+            LostCompletion {
+                evaluation: fetching_abandoned,
+                outcome: DispatchedJobOutcome::Abandoned,
+            },
+            LostCompletion {
+                evaluation: evaluating_abandoned,
+                outcome: DispatchedJobOutcome::Abandoned,
+            },
+            LostCompletion {
+                evaluation: evaluating_failed,
+                outcome: DispatchedJobOutcome::Failed,
+            },
+        ];
+        expected.sort_by_key(|l| l.evaluation);
+        assert_eq!(lost, expected);
+    }
 }
