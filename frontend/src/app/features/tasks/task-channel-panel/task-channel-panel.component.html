@@ -5,13 +5,16 @@
 -->
 
 @if (channel(); as c) {
-  <section class="channel-panel" aria-label="Channel">
+  <section class="channel-panel" aria-labelledby="channel-panel-title">
+    <header class="channel-header">
+      <h3 id="channel-panel-title">Nix channel <span class="mono">{{ task().name }}</span></h3>
+      <span class="text-secondary">from branch <span class="mono">{{ c.channel_branch }}</span></span>
+    </header>
+
     <dl class="channel-facts">
-      <dt>Channel</dt>
+      <dt>URL</dt>
       <dd>
-        <span class="mono">{{ task().name }}</span>
         <gr-copy-field inline [value]="c.url" copyLabel="Copy channel URL" />
-        <span class="text-secondary">branch <span class="mono">{{ c.channel_branch }}</span></span>
       </dd>
 
       <dt>Advanced</dt>
