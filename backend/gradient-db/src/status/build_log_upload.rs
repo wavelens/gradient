@@ -22,7 +22,7 @@ use sea_orm::{
 use tokio::sync::OwnedMutexGuard;
 
 const STORE_INTERVAL: Duration = Duration::from_secs(10);
-const MAX_STORE_INTERVAL: Duration = Duration::from_secs(120);
+const MAX_STORE_INTERVAL: Duration = Duration::from_secs(30);
 const CHUNK_INDEX_RETRY_COUNT: usize = 3;
 
 #[derive(Clone)]
