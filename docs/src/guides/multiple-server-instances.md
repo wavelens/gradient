@@ -114,6 +114,7 @@ The remaining server instances take over afterwards.
 
 - [Draining](../ui/administration.md) applies to all server instances. Restarts don't reset it.
 - Rate limits and per-IP connection limits have separate counts for each server instance. Two server instances allow twice as many requests as one.
+- Build logs reach the database every 10 to 30 seconds. Other server instances can show a live build log up to 30 seconds late. A killed server instance can lose the last 30 seconds of log of its running builds.
 
 ## Verify Deployment
 
