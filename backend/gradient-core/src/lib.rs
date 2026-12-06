@@ -33,9 +33,11 @@ use gradient_db::{
     CacheDb, DbMemory, Wakeups, WebDb, WorkerDb,
     connection::{connect_cache_db, connect_db, connect_web_db},
 };
+use gradient_entity::StorePathMapping;
 use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
 use gradient_notify::EmailService;
 use gradient_state::load_and_apply_state;
+use gradient_storage::nix_store::{GcRootSymlinkDirectory, NixDaemonStore};
 use gradient_storage::{FileLogStorage, S3LogStorage};
 use gradient_storage::{HotNarCache, NarStore};
 use gradient_types::*;
@@ -144,6 +146,7 @@ pub fn build_http_client_for_user_supplied_urls_from_runtime_config_and_set_as_p
 
 async fn load_and_check_secret_files_and_external_endpoints_before_database(
     cli: &Cli,
+    store_path_mapping: &dyn StorePathMapping,
 ) -> Result<ValidatedStartupSettings, InitError> {
     let crypt_key = gradient_types::input::load_secret_bytes(&cli.secrets.crypt_file)
         .map_err(InitError::EncryptionKeyFile)?;
@@ -167,25 +170,29 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
             let s3 = cli.s3_config().ok_or(InitError::StorageSettings(
                 StorageSettingsError::S3KindWithoutBucket,
             ))?;
-            create_s3_nar_store(&s3).await?
+            create_s3_nar_store(&s3)
+                .await?
+                .with_hot_cache(HotNarCache::new(
+                    cli.nar.hot_cache_bytes,
+                    cli.nar.small_bytes,
+                ))
         }
         NarStoreKind::File => {
             let store = NarStore::local(&cli.server.base_dir)
                 .map_err(|e| InitError::LocalStorage(e.to_string()))?;
             tracing::info!(path = %cli.server.base_dir.display(), "NAR storage: local");
-            store
+            store.with_hot_cache(HotNarCache::new(
+                cli.nar.hot_cache_bytes,
+                cli.nar.small_bytes,
+            ))
         }
         NarStoreKind::NixStore => {
-            return Err(InitError::NixStoreStorage(
-                "The nix-store backend is not available yet.".to_owned(),
-            ));
+            let config = cli.nix_store_config().ok_or_else(|| {
+                InitError::NixStoreStorage("nix-store NAR storage settings are missing.".to_owned())
+            })?;
+            open_nix_store(&config, &cli.server.base_dir, store_path_mapping).await?
         }
     };
-
-    let nar_storage = nar_storage.with_hot_cache(HotNarCache::new(
-        cli.nar.hot_cache_bytes,
-        cli.nar.small_bytes,
-    ));
 
     let log_storage: Arc<dyn gradient_storage::LogStorage> = match cli.nar_store_kind() {
         NarStoreKind::S3 => {
@@ -250,6 +257,49 @@ async fn create_s3_nar_store(s3: &S3Config) -> Result<NarStore, InitError> {
         access_key_id = ?s3.access_key_id.as_deref(),
         secret_loaded = secret.is_some(),
         "NAR storage: S3",
+    );
+    Ok(store)
+}
+
+async fn open_nix_store(
+    config: &NixStoreConfig,
+    base_dir: &std::path::Path,
+    store_path_mapping: &dyn StorePathMapping,
+) -> Result<NarStore, InitError> {
+    if !store_path_mapping.preserves_hashes() {
+        return Err(InitError::NixStoreStorage(
+            "The nix-store NAR storage keeps store paths under their original hash. Mappings of store paths that rewrite the hash cannot run together with this storage.".to_owned(),
+        ));
+    }
+
+    let daemon = async {
+        let daemon = NixDaemonStore::connect(&config.daemon_socket, config.daemon_max_connections)?;
+        daemon.ping().await?;
+        anyhow::Ok(daemon)
+    }
+    .await
+    .map_err(|e| {
+        InitError::NixStoreStorage(format!(
+            "nix-daemon at {} unreachable: {e:#}",
+            config.daemon_socket.display()
+        ))
+    })?;
+    let roots = GcRootSymlinkDirectory::open(&config.gcroots_dir, &config.store_dir)
+        .map_err(|e| InitError::NixStoreStorage(format!("{e:#}")))?;
+    let store = NarStore::nix_store(
+        base_dir,
+        daemon,
+        roots,
+        &config.store_dir,
+        config.nar_zstd_level,
+    )
+    .map_err(|e| InitError::NixStoreStorage(format!("{e:#}")))?;
+
+    tracing::info!(
+        daemon_socket = %config.daemon_socket.display(),
+        gcroots_dir = %config.gcroots_dir.display(),
+        store_dir = %config.store_dir.display(),
+        "NAR storage: nix-store",
     );
     Ok(store)
 }
@@ -374,7 +424,11 @@ pub async fn init_state(
         email,
         nar_storage,
         log_storage,
-    } = load_and_check_secret_files_and_external_endpoints_before_database(&cli).await?;
+    } = load_and_check_secret_files_and_external_endpoints_before_database(
+        &cli,
+        extensions.store_path_mapping.as_ref(),
+    )
+    .await?;
 
     let db = connect_db(&cli).await.map_err(InitError::Database)?;
     let web_db = connect_web_db(&cli).await.map_err(InitError::WebDatabase)?;
@@ -651,6 +705,48 @@ mod tests {
             cli.s3.bucket = Some("bucket".into());
             cli.s3.prefix = "gradient/".into();
             assert_eq!(storage_identity(&cli, HOST), "s3:aws/bucket/gradient/");
+        }
+
+        fn nix_store_config_for_test(tmp: &tempfile::TempDir) -> gradient_types::NixStoreConfig {
+            let mut cli = gradient_test_support::cli::test_cli();
+            cli.storage.backend = NarStoreKind::NixStore;
+            gradient_types::NixStoreConfig {
+                daemon_socket: tmp.path().join("daemon.sock"),
+                gcroots_dir: tmp.path().join("gcroots"),
+                store_dir: tmp.path().join("store"),
+                ..cli.nix_store_config().expect("nix-store kind")
+            }
+        }
+
+        #[tokio::test]
+        async fn nix_store_kind_refuses_hash_rewriting_mapping() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let result = open_nix_store(
+                &nix_store_config_for_test(&tmp),
+                tmp.path(),
+                &gradient_entity::RotatedHashMapping,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(InitError::NixStoreStorage(_))),
+                "{result:?}"
+            );
+            assert!(!tmp.path().join("gcroots").exists());
+        }
+
+        #[tokio::test]
+        async fn nix_store_kind_refuses_unreachable_daemon() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let result = open_nix_store(
+                &nix_store_config_for_test(&tmp),
+                tmp.path(),
+                &gradient_entity::IdentityMapping,
+            )
+            .await;
+            let Err(InitError::NixStoreStorage(message)) = result else {
+                panic!("{result:?}");
+            };
+            assert!(message.contains("daemon.sock"), "{message}");
         }
 
         #[tokio::test]

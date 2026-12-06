@@ -333,11 +333,12 @@ mod tests {
         resume_from: u64,
         client_token: Option<&str>,
     ) -> (Result<u64, PassthroughError>, Vec<ServerMessage>) {
-        serve_within(store, store_path, resume_from, client_token, limits()).await
+        serve_within(store, HASH, store_path, resume_from, client_token, limits()).await
     }
 
     async fn serve_within(
         store: &NarStore,
+        key: &str,
         store_path: &str,
         resume_from: u64,
         client_token: Option<&str>,
@@ -347,7 +348,7 @@ mod tests {
         let req = PassthroughRequest {
             job_id: "build:1",
             store_path,
-            key: HASH,
+            key,
             resume_from,
             client_token,
         };
@@ -427,7 +428,7 @@ mod tests {
             chunk_bytes: 1000,
             ..limits()
         };
-        let (_, frames) = serve_within(&store, PATH, 0, None, small).await;
+        let (_, frames) = serve_within(&store, HASH, PATH, 0, None, small).await;
         let pushes: Vec<(usize, bool)> = frames
             .iter()
             .filter_map(|m| match m {
@@ -455,16 +456,35 @@ mod tests {
         assert_eq!(first_push_offset(&past_end), 0);
     }
 
-    async fn stored_without_known_size(len: usize) -> (TempDir, NarStore) {
-        let (dir, store) = stored(len).await;
-        (dir, store.with_unknown_stream_size())
+    async fn send_nar_from_offset(
+        resume_from: u64,
+    ) -> (Result<u64, PassthroughError>, Vec<ServerMessage>, Vec<u8>) {
+        let tmp = TempDir::new().expect("tempdir");
+        let (store, _server) = crate::nix_store::start_mock_nix_daemon_store(&tmp).await;
+        let (metadata, nar) =
+            crate::nix_store::add_single_file_nar_to_host_store_with_gc_root(&store, '1').await;
+        let key = format!("/nix/store/{}", metadata.path);
+        let (result, frames) = serve_within(&store, &key, PATH, resume_from, None, limits()).await;
+        (result, frames, nar.to_vec())
+    }
+
+    fn concat_nar_push_chunks(frames: &[ServerMessage]) -> Vec<u8> {
+        frames
+            .iter()
+            .filter_map(|m| match m {
+                ServerMessage::NarPush { data, .. } => Some(data.to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 
     #[tokio::test]
     async fn send_nar_skips_header_for_unknown_size() {
-        let (_dir, store) = stored_without_known_size(1000).await;
-        let (result, frames) = serve(&store, PATH, 0, None).await;
-        assert_eq!(result.expect("served"), 1000);
+        let (result, frames, nar) = send_nar_from_offset(0).await;
+        let pushed = concat_nar_push_chunks(&frames);
+        assert_eq!(result.expect("served"), pushed.len() as u64);
+        assert_eq!(zstd::decode_all(pushed.as_slice()).expect("zstd"), nar);
         assert!(matches!(
             &frames[0],
             ServerMessage::NarPush { offset: 0, .. }
@@ -479,10 +499,11 @@ mod tests {
 
     #[tokio::test]
     async fn send_nar_restarts_resume_for_unknown_size() {
-        let (_dir, store) = stored_without_known_size(8192).await;
-        let (result, frames) = serve(&store, PATH, 4096, None).await;
-        assert_eq!(result.expect("served"), 8192);
+        let (result, frames, nar) = send_nar_from_offset(4096).await;
+        let pushed = concat_nar_push_chunks(&frames);
+        assert_eq!(result.expect("served"), pushed.len() as u64);
         assert_eq!(first_push_offset(&frames), 0);
+        assert_eq!(zstd::decode_all(pushed.as_slice()).expect("zstd"), nar);
     }
 
     #[tokio::test]
@@ -507,7 +528,7 @@ mod tests {
             open: Duration::from_millis(50),
             ..limits()
         };
-        let (result, frames) = serve_within(&store, PATH, 0, None, short).await;
+        let (result, frames) = serve_within(&store, HASH, PATH, 0, None, short).await;
         assert!(
             matches!(result, Err(PassthroughError::Aborted(_))),
             "{result:?}"

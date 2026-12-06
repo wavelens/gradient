@@ -9,7 +9,6 @@ use gradient_entity::cached_path::{Entity as ECachedPath, Model as MCachedPath};
 use gradient_entity::ids::{CacheId, CachedPathId};
 use gradient_storage::NarStore;
 use gradient_storage::debug_info::scan_build_ids;
-use gradient_storage::nar_extract::nar_reader_from_stream;
 use sea_orm::{ConnectionTrait, DbErr, EntityTrait, Value};
 use tracing::debug;
 
@@ -88,8 +87,8 @@ pub async fn index_cached_path<C: ConnectionTrait>(
         return Ok(0);
     };
 
-    let entries = match nar_storage.get_stream(&key).await? {
-        Some((_, stream)) => scan_build_ids(nar_reader_from_stream(stream)).await?,
+    let entries = match nar_storage.open_uncompressed(&key).await? {
+        Some(reader) => scan_build_ids(reader).await?,
         None => {
             debug!(%key, "debug index: NAR object absent; marking scanned");
             Vec::new()

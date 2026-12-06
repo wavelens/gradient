@@ -186,66 +186,10 @@ impl Drop for DaemonConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nix_store::{
+        make_single_file_nar_with_metadata, start_mock_daemon, store_path_from_hash_char,
+    };
     use gradient_daemon::mock::MockBackend;
-    use gradient_daemon::mock::nar::{NarFile, encode};
-    use gradient_daemon::mock::spec::{DaemonConfig, Dist, Timing};
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use tokio::task::JoinSet;
-
-    async fn start_mock_daemon(
-        tmp: &tempfile::TempDir,
-    ) -> (
-        Arc<MockBackend>,
-        NixDaemonStore,
-        JoinSet<anyhow::Result<()>>,
-    ) {
-        let config = DaemonConfig {
-            worker: "worker".into(),
-            timing: Timing {
-                seed: 1,
-                scale: 1.0,
-                build_ms: Dist::Fixed { ms: 0.0 },
-                chunk_ms: Dist::Fixed { ms: 0.0 },
-                chunk_bytes: 65536,
-            },
-            derivations: BTreeMap::new(),
-        };
-        let backend = MockBackend::new(config, tmp.path().join("store"), None, None)
-            .await
-            .expect("mock backend");
-        let socket = tmp.path().join("daemon.sock");
-        let listener = gradient_daemon::server::bind(&socket).await.expect("bind");
-        let mut server = JoinSet::new();
-        server.spawn(gradient_daemon::server::serve(backend.clone(), listener));
-        let store = NixDaemonStore::connect(&socket, 2).expect("connect");
-        (backend, store, server)
-    }
-
-    fn store_path_from_hash_char(hash_char: char, name: &str) -> StorePath {
-        StorePath::from_base_path(&format!("{}-{name}", hash_char.to_string().repeat(32)))
-            .expect("store path")
-    }
-
-    fn make_single_file_nar_with_metadata(
-        path: StorePath,
-        references: Vec<StorePath>,
-    ) -> (NarPathMetadata, bytes::Bytes) {
-        let file = NarFile {
-            contents: path.to_string().into_bytes(),
-            executable: false,
-        };
-        let nar = encode(&BTreeMap::from([(String::new(), file)]));
-        let metadata = NarPathMetadata {
-            path,
-            nar_hash: NarHash::digest(&nar),
-            nar_size: nar.len() as u64,
-            references,
-            deriver: None,
-            ca: None,
-        };
-        (metadata, nar)
-    }
 
     fn connection_ids_for_operation(backend: &MockBackend, op: &str) -> Vec<u64> {
         backend

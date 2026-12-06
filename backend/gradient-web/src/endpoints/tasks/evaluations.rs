@@ -44,9 +44,7 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_scheduler::Scheduler;
 use gradient_sources::get_commit_info;
 use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{
-    ExtractError, Extracted, extract_path_from_reader, nar_reader_from_stream,
-};
+use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
 use gradient_types::branch_key;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
@@ -921,8 +919,8 @@ async fn serve_hydra_artifact(
             .map(str::to_owned)
             .unwrap_or_else(|| product.path.trim_start_matches('/').to_owned());
 
-        let (_size, stream) = match nar_storage
-            .get_stream(&variant.nar_object_storage_key)
+        let reader = match nar_storage
+            .open_uncompressed(&variant.nar_object_storage_key)
             .await
         {
             Ok(Some(s)) => s,
@@ -933,7 +931,7 @@ async fn serve_hydra_artifact(
             }
         };
 
-        match extract_path_from_reader(nar_reader_from_stream(stream), &rel).await {
+        match extract_path_from_reader(reader, &rel).await {
             Ok(Extracted::File { contents, .. }) => {
                 return Ok(Some(
                     (

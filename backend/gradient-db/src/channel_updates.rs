@@ -10,7 +10,6 @@ use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::pending_delivery::PendingDeliveryKind;
 use gradient_storage::channel_tarball::write_tarball_from_nar;
 use gradient_storage::channel_tarball_key;
-use gradient_storage::nar_extract::nar_reader_from_stream;
 use gradient_types::*;
 use sea_orm::sea_query::{LockType, OnConflict};
 use sea_orm::{
@@ -324,13 +323,11 @@ pub async fn open_trusted_source_nar(
     let variant = variants.get(hash).ok_or_else(|| {
         anyhow!("the server storage has no trusted copy of the evaluation source {source} yet")
     })?;
-    let (_, stream) = ctx
-        .storage
+    ctx.storage
         .nar_storage
-        .get_stream(&variant.nar_object_storage_key)
+        .open_uncompressed(&variant.nar_object_storage_key)
         .await?
-        .ok_or_else(|| anyhow!("stored object for evaluation source {source} doesn't exist"))?;
-    Ok(nar_reader_from_stream(stream))
+        .ok_or_else(|| anyhow!("stored object for evaluation source {source} doesn't exist"))
 }
 
 /// Move the channel of the task to evaluation on approval from the advance rule. Build a tarball from the stored source NAR. Upload the tarball. Insert the `channel_update` row under the task's lock. Two runs for the same evaluation add one row. The pending delivery queue can retry errors.

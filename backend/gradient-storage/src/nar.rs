@@ -11,22 +11,29 @@ use crate::digest::{
     VerifyError, verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use crate::eval_cache_segment::{CheckedEvalCacheFingerprint, eval_cache_segment_prefix};
+use crate::nar_extract::nar_reader_from_stream;
+use crate::nix_store::{
+    GcRootSymlinkDirectory, HostNixStore, NarObjectLocation, NixDaemonStore, store_path_nar_reader,
+};
 use crate::timed::{OpGuard, TimedStore, watch_stream};
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_util::telemetry::{GAUGES, STATS};
 use gradient_wire::constants::{
     BULK_CHUNK_SIZE, MULTIPART_NAR_BYTES, PRESIGN_TTL, WRITE_STALL_TIMEOUT,
 };
+use harmonia_store_path::StorePath;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutPayload, path::Path};
 pub use object_store::{MultipartUpload, WriteMultipart};
 use std::io::SeekFrom;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt as _, AsyncSeekExt as _, BufReader};
 
 #[derive(Clone, Copy, Debug)]
 pub struct S3Timeouts {
@@ -87,6 +94,14 @@ impl object_store::client::HttpConnector for SharedHttpConnector {
     }
 }
 
+fn create_local_store(base_path: &std::path::Path) -> Result<Arc<dyn ObjectStore>> {
+    std::fs::create_dir_all(base_path)
+        .with_context(|| format!("create NAR storage directory: {}", base_path.display()))?;
+    let store = object_store::local::LocalFileSystem::new_with_prefix(base_path)
+        .context("create local NAR storage")?;
+    Ok(Arc::new(TimedStore::new(Arc::new(store), &STATS, &GAUGES)))
+}
+
 async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
     let Some(parent) = file.parent() else {
         return Ok(());
@@ -101,13 +116,47 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
 }
 
 #[derive(Clone)]
+enum ObjectOrHostStore {
+    Object {
+        inner: Arc<dyn ObjectStore>,
+        local_base: Option<PathBuf>,
+        s3_signer: Option<Arc<object_store::aws::AmazonS3>>,
+    },
+    Host {
+        local: Arc<dyn ObjectStore>,
+        local_base: PathBuf,
+        host: HostNixStore,
+    },
+}
+
+impl ObjectOrHostStore {
+    fn file_store(&self) -> &Arc<dyn ObjectStore> {
+        match self {
+            Self::Object { inner, .. } => inner,
+            Self::Host { local, .. } => local,
+        }
+    }
+
+    fn local_base(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Object { local_base, .. } => local_base.as_deref(),
+            Self::Host { local_base, .. } => Some(local_base),
+        }
+    }
+
+    fn s3_signer(&self) -> Option<&Arc<object_store::aws::AmazonS3>> {
+        match self {
+            Self::Object { s3_signer, .. } => s3_signer.as_ref(),
+            Self::Host { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct NarStore {
-    inner: Arc<dyn ObjectStore>,
+    object_or_host: ObjectOrHostStore,
     prefix: String,
-    local_base: Option<PathBuf>,
-    s3_signer: Option<Arc<object_store::aws::AmazonS3>>,
     hot: Arc<HotNarCache>,
-    unknown_stream_size: bool,
 }
 
 pub(crate) const MIN_WRITE_THROUGHPUT_BYTES_PER_SEC: u64 = 256 * 1024;
@@ -133,7 +182,7 @@ where
 
 impl NarStore {
     pub fn inner(&self) -> Arc<dyn ObjectStore> {
-        Arc::clone(&self.inner)
+        Arc::clone(self.object_or_host.file_store())
     }
 
     pub fn prefix(&self) -> &str {
@@ -145,18 +194,14 @@ impl NarStore {
 impl NarStore {
     pub fn over(inner: Arc<dyn ObjectStore>) -> Self {
         Self {
-            inner,
+            object_or_host: ObjectOrHostStore::Object {
+                inner,
+                local_base: None,
+                s3_signer: None,
+            },
             prefix: String::new(),
-            local_base: None,
-            s3_signer: None,
             hot: Arc::new(HotNarCache::disabled()),
-            unknown_stream_size: false,
         }
-    }
-
-    pub fn with_unknown_stream_size(mut self) -> Self {
-        self.unknown_stream_size = true;
-        self
     }
 }
 
@@ -168,18 +213,63 @@ pub struct DiskSpace {
 
 impl NarStore {
     pub fn local(base_path: &std::path::Path) -> Result<Self> {
-        std::fs::create_dir_all(base_path)
-            .with_context(|| format!("create NAR storage directory: {}", base_path.display()))?;
-        let store = object_store::local::LocalFileSystem::new_with_prefix(base_path)
-            .context("create local NAR storage")?;
         Ok(Self {
-            inner: Arc::new(TimedStore::new(Arc::new(store), &STATS, &GAUGES)),
+            object_or_host: ObjectOrHostStore::Object {
+                inner: create_local_store(base_path)?,
+                local_base: Some(base_path.to_path_buf()),
+                s3_signer: None,
+            },
             prefix: String::new(),
-            local_base: Some(base_path.to_path_buf()),
-            s3_signer: None,
             hot: Arc::new(HotNarCache::disabled()),
-            unknown_stream_size: false,
         })
+    }
+
+    pub fn nix_store(
+        base_dir: &std::path::Path,
+        daemon: NixDaemonStore,
+        roots: GcRootSymlinkDirectory,
+        store_dir: &std::path::Path,
+        zstd_level: i32,
+    ) -> Result<Self> {
+        Ok(Self {
+            object_or_host: ObjectOrHostStore::Host {
+                local: create_local_store(base_dir)?,
+                local_base: base_dir.to_path_buf(),
+                host: HostNixStore {
+                    daemon,
+                    roots,
+                    store_dir: store_dir.to_path_buf(),
+                    zstd_level,
+                },
+            },
+            prefix: String::new(),
+            hot: Arc::new(HotNarCache::disabled()),
+        })
+    }
+
+    pub fn kind(&self) -> NarStoreKind {
+        match &self.object_or_host {
+            ObjectOrHostStore::Object {
+                s3_signer: Some(_), ..
+            } => NarStoreKind::S3,
+            ObjectOrHostStore::Object { .. } => NarStoreKind::File,
+            ObjectOrHostStore::Host { .. } => NarStoreKind::NixStore,
+        }
+    }
+
+    pub fn host_store(&self) -> Option<&HostNixStore> {
+        match &self.object_or_host {
+            ObjectOrHostStore::Host { host, .. } => Some(host),
+            ObjectOrHostStore::Object { .. } => None,
+        }
+    }
+
+    fn host_store_and_path_for_key(&self, key: &str) -> Option<(&HostNixStore, StorePath)> {
+        let host = self.host_store()?;
+        match NarObjectLocation::parse(key) {
+            NarObjectLocation::StorePath(path) => Some((host, path)),
+            NarObjectLocation::ZstdFile(_) => None,
+        }
     }
 
     #[allow(
@@ -232,16 +322,17 @@ impl NarStore {
         let store = Arc::new(store);
 
         Ok(Self {
-            inner: Arc::new(TimedStore::new(
-                Arc::clone(&store) as Arc<dyn ObjectStore>,
-                &STATS,
-                &GAUGES,
-            )),
+            object_or_host: ObjectOrHostStore::Object {
+                inner: Arc::new(TimedStore::new(
+                    Arc::clone(&store) as Arc<dyn ObjectStore>,
+                    &STATS,
+                    &GAUGES,
+                )),
+                local_base: None,
+                s3_signer: Some(store),
+            },
             prefix: crate::layout::normalize_prefix(prefix),
-            local_base: None,
-            s3_signer: Some(store),
             hot: Arc::new(HotNarCache::disabled()),
-            unknown_stream_size: false,
         })
     }
 
@@ -255,7 +346,7 @@ impl NarStore {
     }
 
     async fn head_object(&self, path: &Path) -> Result<Option<object_store::ObjectMeta>> {
-        match self.inner.head(path).await {
+        match self.object_or_host.file_store().head(path).await {
             Ok(meta) => Ok(Some(meta)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e).context("head object"),
@@ -265,7 +356,9 @@ impl NarStore {
     pub(crate) async fn put_object(&self, path: Path, data: Vec<u8>) -> Result<()> {
         let budget = single_write_budget(data.len());
         bounded(
-            self.inner.put(&path, PutPayload::from(data)),
+            self.object_or_host
+                .file_store()
+                .put(&path, PutPayload::from(data)),
             budget,
             "Failed to upload object",
         )
@@ -274,7 +367,7 @@ impl NarStore {
     }
 
     async fn get_object(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        match self.inner.get(path).await {
+        match self.object_or_host.file_store().get(path).await {
             Ok(result) => {
                 let bytes = result.bytes().await.context("read object bytes")?;
                 Ok(Some(bytes.to_vec()))
@@ -285,7 +378,7 @@ impl NarStore {
     }
 
     pub(crate) async fn delete_object(&self, path: &Path) -> Result<()> {
-        match self.inner.delete(path).await {
+        match self.object_or_host.file_store().delete(path).await {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e).context("delete object"),
         }
@@ -298,7 +391,7 @@ impl NarStore {
     ) -> Result<Option<(u64, BoxStream<'static, Result<Bytes>>)>> {
         use object_store::{GetOptions, GetRange};
 
-        if let Some(base) = &self.local_base {
+        if let Some(base) = self.object_or_host.local_base() {
             let guard = OpGuard::start(&STATS, "get");
             let opened = local_stream(base.join(path.as_ref()), offset.unwrap_or(0)).await;
 
@@ -308,7 +401,7 @@ impl NarStore {
         }
 
         let Some(offset) = offset else {
-            return match self.inner.get(path).await {
+            return match self.object_or_host.file_store().get(path).await {
                 Ok(result) => {
                     let size = result.meta.size;
                     let stream = result
@@ -336,7 +429,7 @@ impl NarStore {
             range: Some(GetRange::Offset(offset)),
             ..Default::default()
         };
-        match self.inner.get_opts(path, opts).await {
+        match self.object_or_host.file_store().get_opts(path, opts).await {
             Ok(result) => {
                 let stream = result
                     .into_stream()
@@ -357,7 +450,7 @@ impl NarStore {
     ) -> Result<Option<gradient_wire::types::UrlWithSecretQuery>> {
         use object_store::signer::Signer as _;
 
-        let Some(signer) = &self.s3_signer else {
+        let Some(signer) = self.object_or_host.s3_signer() else {
             return Ok(None);
         };
 
@@ -371,7 +464,7 @@ impl NarStore {
 
     pub async fn ping(&self) -> Result<()> {
         let probe = Path::from(format!("{}__gradient_ping__", self.prefix));
-        match self.inner.head(&probe).await {
+        match self.object_or_host.file_store().head(&probe).await {
             Ok(_)
             | Err(object_store::Error::NotFound { .. })
             | Err(object_store::Error::PermissionDenied { .. }) => Ok(()),
@@ -384,6 +477,9 @@ impl NarStore {
     }
 
     pub async fn exists(&self, hash: &str) -> Result<bool> {
+        if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
+            return host.store_path_has_gc_root_and_is_valid(&path).await;
+        }
         Ok(self.head_object(&self.object_path(hash)).await?.is_some())
     }
 
@@ -432,7 +528,8 @@ impl NarStore {
         const READ_CHUNK: usize = 256 * 1024;
 
         let multipart = self
-            .inner
+            .object_or_host
+            .file_store()
             .put_multipart(&object)
             .await
             .context("initiate multipart upload")?;
@@ -472,7 +569,7 @@ impl NarStore {
     }
 
     async fn adopt_into(&self, object: Path, staged: &std::path::Path) -> Result<()> {
-        if let Some(base) = &self.local_base {
+        if let Some(base) = self.object_or_host.local_base() {
             let dest = base.join(object.as_ref());
             if let Some(parent) = dest.parent() {
                 tokio::fs::create_dir_all(parent)
@@ -513,18 +610,28 @@ impl NarStore {
 
     pub async fn delete(&self, hash: &str) -> Result<()> {
         self.hot.invalidate(hash);
+        if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
+            return host.roots.remove(&path).map(drop);
+        }
         self.delete_object(&self.object_path(hash)).await
     }
 
     pub fn local_base(&self) -> Option<&std::path::Path> {
-        self.local_base.as_deref()
+        self.object_or_host.local_base()
     }
 
     pub fn local_disk_total_and_free_bytes(&self) -> Result<Option<DiskSpace>> {
-        let Some(base) = &self.local_base else {
-            return Ok(None);
+        let base = match &self.object_or_host {
+            ObjectOrHostStore::Host { host, .. } => host.store_dir.as_path(),
+            ObjectOrHostStore::Object {
+                local_base: Some(base),
+                ..
+            } => base.as_path(),
+            ObjectOrHostStore::Object {
+                local_base: None, ..
+            } => return Ok(None),
         };
-        let stats = nix::sys::statvfs::statvfs(base.as_path())
+        let stats = nix::sys::statvfs::statvfs(base)
             .with_context(|| format!("statvfs of NAR storage: {}", base.display()))?;
         let block = stats.fragment_size();
         Ok(Some(DiskSpace {
@@ -534,7 +641,7 @@ impl NarStore {
     }
 
     pub fn presigner_available(&self) -> bool {
-        self.s3_signer.is_some()
+        self.object_or_host.s3_signer().is_some()
     }
 
     pub fn with_hot_cache(mut self, hot: HotNarCache) -> Self {
@@ -602,7 +709,7 @@ impl NarStore {
 
     async fn move_storage_object_to_key(&self, from: &Path, to: &Path, size: u64) -> Result<()> {
         // An S3 copy request can copy objects up to 5 GiB. Larger objects move through a stream.
-        if self.s3_signer.is_some() && size > S3_COPY_OBJECT_MAX_SIZE_BYTES {
+        if self.object_or_host.s3_signer().is_some() && size > S3_COPY_OBJECT_MAX_SIZE_BYTES {
             let (_, stream) = self
                 .get_stream_object(from, None)
                 .await?
@@ -613,7 +720,8 @@ impl NarStore {
             self.put_reader_at(to.clone(), reader).await?;
             self.delete_object(from).await
         } else {
-            self.inner
+            self.object_or_host
+                .file_store()
                 .rename(from, to)
                 .await
                 .context("Move object in storage")
@@ -718,7 +826,7 @@ impl NarStore {
     pub async fn delete_expired_temporary_nar_uploads(&self) -> Result<u64> {
         let now = std::time::SystemTime::now();
         let prefix = Path::from(format!("{}{TEMPORARY_NAR_UPLOADS}", self.prefix));
-        let mut listing = self.inner.list(Some(&prefix));
+        let mut listing = self.object_or_host.file_store().list(Some(&prefix));
         let mut removed = 0;
         while let Some(item) = listing.next().await {
             let meta = item.context("list temporary NAR uploads")?;
@@ -738,7 +846,7 @@ impl NarStore {
         hash: &str,
         nar_size: u64,
     ) -> Result<Option<StorageTarget>> {
-        let Some(s3) = &self.s3_signer else {
+        let Some(s3) = self.object_or_host.s3_signer() else {
             return Ok(None);
         };
         let upload = self.temporary_upload_object_path_for_store_path_hash(hash);
@@ -755,8 +863,8 @@ impl NarStore {
         receipt: &gradient_wire::types::CompletedMultipart,
     ) -> Result<()> {
         let s3 = self
-            .s3_signer
-            .as_ref()
+            .object_or_host
+            .s3_signer()
             .context("multipart upload reported to a store without S3")?;
         crate::multipart::complete(s3, &STATS, &Path::from(temporary_nar_storage_key), receipt)
             .await
@@ -767,7 +875,7 @@ impl NarStore {
         temporary_nar_storage_key: &str,
         upload_id: &str,
     ) -> Result<()> {
-        match &self.s3_signer {
+        match self.object_or_host.s3_signer() {
             Some(s3) => {
                 crate::multipart::abort(s3, &Path::from(temporary_nar_storage_key), upload_id).await
             }
@@ -814,7 +922,8 @@ impl NarStore {
     }
 
     pub async fn copy_eval_cache(&self, from_key: &str, to_key: &str) -> Result<()> {
-        self.inner
+        self.object_or_host
+            .file_store()
             .copy(
                 &self.eval_cache_path(from_key),
                 &self.eval_cache_path(to_key),
@@ -898,7 +1007,7 @@ impl NarStore {
 
     pub async fn delete_exec_outputs(&self, job: uuid::Uuid) -> Result<()> {
         let listed = Path::from(format!("{}{EXEC_OUTPUTS_DIR}/{job}", self.prefix));
-        let mut stream = self.inner.list(Some(&listed));
+        let mut stream = self.object_or_host.file_store().list(Some(&listed));
         while let Some(item) = stream.next().await {
             let meta = item.context("list exec outputs")?;
             self.delete_object(&meta.location).await?;
@@ -908,7 +1017,7 @@ impl NarStore {
 
     pub async fn list_exec_output_jobs(&self) -> Result<Vec<uuid::Uuid>> {
         let listed = Path::from(format!("{}{EXEC_OUTPUTS_DIR}", self.prefix));
-        let mut stream = self.inner.list(Some(&listed));
+        let mut stream = self.object_or_host.file_store().list(Some(&listed));
         let mut jobs = std::collections::BTreeSet::new();
         while let Some(item) = stream.next().await {
             let location = item.context("list exec outputs")?.location.to_string();
@@ -942,7 +1051,7 @@ impl NarStore {
 
     pub async fn list_channel_tarballs(&self) -> Result<Vec<(String, i64)>> {
         let listed = Path::from(format!("{}{CHANNEL_TARBALLS_DIR}", self.prefix));
-        let mut stream = self.inner.list(Some(&listed));
+        let mut stream = self.object_or_host.file_store().list(Some(&listed));
         let mut tarballs = Vec::new();
         while let Some(item) = stream.next().await {
             let meta = item.context("list channel tarballs")?;
@@ -971,7 +1080,7 @@ impl NarStore {
     /// `cached_path`.
     pub async fn list_shard(&self, shard: &str) -> Result<Vec<(String, i64)>> {
         let prefix = Path::from(format!("{}nars/{shard}", self.prefix));
-        let mut stream = self.inner.list(Some(&prefix));
+        let mut stream = self.object_or_host.file_store().list(Some(&prefix));
         let mut hashes = Vec::new();
         while let Some(item) = stream.next().await {
             let meta = item.context("list NAR store")?;
@@ -982,6 +1091,9 @@ impl NarStore {
             {
                 hashes.push((format!("{shard}{stem}"), meta.last_modified.timestamp()));
             }
+        }
+        if let Some(host) = self.host_store() {
+            hashes.extend(host.list_gc_roots_in_prefix(shard).await?);
         }
         Ok(hashes)
     }
@@ -1005,7 +1117,7 @@ impl NarStore {
         prefix: &str,
     ) -> Result<Vec<(String, u64)>> {
         let listed = self.eval_cache_path(prefix);
-        let mut stream = self.inner.list(Some(&listed));
+        let mut stream = self.object_or_host.file_store().list(Some(&listed));
         let mut segments = Vec::new();
         while let Some(item) = stream.next().await {
             let meta = item.context("list eval cache segments")?;
@@ -1023,7 +1135,7 @@ impl NarStore {
         &self,
     ) -> Result<Vec<(String, i64)>> {
         let listed = self.eval_cache_path("eval-cache-segments");
-        let mut stream = self.inner.list(Some(&listed));
+        let mut stream = self.object_or_host.file_store().list(Some(&listed));
         let mut segments = Vec::new();
         while let Some(item) = stream.next().await {
             let meta = item.context("list eval cache segments")?;
@@ -1055,7 +1167,7 @@ impl NarStore {
 
     pub async fn list_blobs(&self) -> Result<Vec<(uuid::Uuid, [u8; 32], i64)>> {
         let prefix = Path::from(format!("{}build-request-blobs", self.prefix));
-        let mut stream = self.inner.list(Some(&prefix));
+        let mut stream = self.object_or_host.file_store().list(Some(&prefix));
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
             let meta = item.context("list build-request-blobs")?;
@@ -1125,13 +1237,8 @@ async fn local_stream(
 
 impl std::fmt::Debug for NarStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let backend = if self.local_base.is_some() {
-            "local"
-        } else {
-            "s3"
-        };
         f.debug_struct("NarStore")
-            .field("backend", &backend)
+            .field("kind", &self.kind())
             .finish()
     }
 }
@@ -1164,6 +1271,13 @@ async fn collect(mut stream: BoxStream<'static, Result<Bytes>>, size: u64) -> Re
 
 impl NarStore {
     pub async fn open(&self, hash: &str, offset: u64) -> Result<Option<NarSource>> {
+        if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
+            return Ok(host.path_exists(&path).await?.then(|| NarSource::Stream {
+                size: None,
+                stream: host.zstd_nar_stream(&path),
+            }));
+        }
+
         if let Some(bytes) = self.hot.get(hash) {
             return Ok(Some(NarSource::Hot(bytes)));
         }
@@ -1171,10 +1285,6 @@ impl NarStore {
         let Some((size, stream)) = self.get_stream_from(hash, offset).await? else {
             return Ok(None);
         };
-
-        if self.unknown_stream_size {
-            return Ok(Some(NarSource::Stream { size: None, stream }));
-        }
 
         if offset == 0 && self.hot.admits(size) {
             let bytes = self.hot.get_or_load(hash, collect(stream, size)).await?;
@@ -1185,6 +1295,32 @@ impl NarStore {
             size: Some(size),
             stream,
         }))
+    }
+
+    pub async fn open_uncompressed(
+        &self,
+        hash: &str,
+    ) -> Result<Option<Pin<Box<dyn AsyncBufRead + Send>>>> {
+        if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
+            return Ok(host.path_exists(&path).await?.then(|| {
+                Box::pin(store_path_nar_reader(&host.store_dir, &path))
+                    as Pin<Box<dyn AsyncBufRead + Send>>
+            }));
+        }
+
+        let stream = match self.hot.get(hash) {
+            Some(bytes) => futures::stream::once(async move { Ok(bytes) }).boxed(),
+            None => match self
+                .get_stream_object(&self.object_path(hash), None)
+                .await?
+            {
+                Some((_, stream)) => stream,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(Box::pin(BufReader::new(nar_reader_from_stream(
+            stream,
+        )))))
     }
 }
 
@@ -2114,6 +2250,209 @@ mod tests {
             format!("{err:#}").contains("wedged write"),
             "error must name the operation: {err:#}"
         );
+    }
+
+    mod host {
+        use super::*;
+        use crate::nix_store::{
+            add_single_file_nar_to_host_store_with_gc_root, make_single_file_nar_with_metadata,
+            start_mock_nix_daemon_store, store_path_from_hash_char,
+        };
+
+        fn store_path_storage_key(path: &harmonia_store_path::StorePath) -> String {
+            format!("/nix/store/{path}")
+        }
+
+        async fn read_uncompressed_nar(store: &NarStore, key: &str) -> Option<Vec<u8>> {
+            let mut reader = store.open_uncompressed(key).await.expect("open")?;
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.expect("read");
+            Some(out)
+        }
+
+        #[tokio::test]
+        async fn host_open_serves_zstd_file_unchanged() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let key = format!("11{}", "a".repeat(30));
+            let payload: Vec<u8> = (0..=u8::MAX).cycle().take(4096).collect();
+            store.put(&key, payload.clone()).await.unwrap();
+
+            let source = store.open(&key, 0).await.unwrap().expect("present");
+
+            assert_eq!(source.size(), Some(payload.len() as u64));
+            assert_eq!(collect_source(source).await, payload);
+        }
+
+        #[tokio::test]
+        async fn host_open_streams_store_path_without_size() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let (metadata, nar) = add_single_file_nar_to_host_store_with_gc_root(&store, '1').await;
+
+            let source = store
+                .open(&store_path_storage_key(&metadata.path), 0)
+                .await
+                .unwrap()
+                .expect("present");
+
+            assert_eq!(source.size(), None);
+            let compressed = collect_source(source).await;
+            assert_eq!(zstd::decode_all(compressed.as_slice()).unwrap(), nar);
+            let missing = store_path_from_hash_char('2', "missing");
+            assert!(
+                store
+                    .open(&store_path_storage_key(&missing), 0)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        #[tokio::test]
+        async fn host_exists_requires_symlink_and_valid_path() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let host = store.host_store().expect("host store");
+            let (metadata, nar) =
+                make_single_file_nar_with_metadata(store_path_from_hash_char('1', "a"), vec![]);
+            let key = store_path_storage_key(&metadata.path);
+
+            host.roots.add(&metadata.path).unwrap();
+            assert!(!store.exists(&key).await.unwrap());
+
+            let mut connection = host.daemon.connection().await.unwrap();
+            connection.add_nar(&metadata, &nar[..]).await.unwrap();
+            drop(connection);
+            assert!(store.exists(&key).await.unwrap());
+
+            host.roots.remove(&metadata.path).unwrap();
+            assert!(!store.exists(&key).await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn host_delete_store_key_removes_only_symlink() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let host = store.host_store().expect("host store");
+            let (metadata, _) = add_single_file_nar_to_host_store_with_gc_root(&store, '1').await;
+            let file_key = format!("11{}", "b".repeat(30));
+            store.put(&file_key, b"zstd".to_vec()).await.unwrap();
+
+            store
+                .delete(&store_path_storage_key(&metadata.path))
+                .await
+                .unwrap();
+
+            assert!(!host.roots.contains(&metadata.path));
+            assert!(
+                host.daemon
+                    .valid_paths(std::slice::from_ref(&metadata.path))
+                    .await
+                    .unwrap()
+                    .contains(&metadata.path)
+            );
+            assert!(host.store_dir.join(metadata.path.to_string()).exists());
+            assert!(store.exists(&file_key).await.unwrap());
+
+            store.delete(&file_key).await.unwrap();
+            assert!(!store.exists(&file_key).await.unwrap());
+        }
+
+        #[tokio::test]
+        async fn host_upload_target_is_passthrough() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+
+            assert_eq!(store.kind(), NarStoreKind::NixStore);
+            assert!(!store.presigner_available());
+            for object in [
+                ObjectKey::Nar("a".repeat(32)),
+                ObjectKey::EvalCache("eval-cache/c/fp".into()),
+            ] {
+                assert_eq!(
+                    store
+                        .upload_target(&object, 10 * 1024 * 1024 * 1024)
+                        .await
+                        .unwrap(),
+                    StorageTarget::Passthrough
+                );
+            }
+            assert!(store.local_disk_total_and_free_bytes().unwrap().is_some());
+        }
+
+        #[tokio::test]
+        async fn host_list_shard_merges_zstd_files_and_root_symlinks() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let (metadata, _) = add_single_file_nar_to_host_store_with_gc_root(&store, '1').await;
+            let file_key = format!("11{}", "b".repeat(30));
+            store.put(&file_key, b"zstd".to_vec()).await.unwrap();
+
+            let mut listed: Vec<String> = store
+                .list_shard("11")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            listed.sort();
+
+            assert_eq!(
+                listed,
+                vec![store_path_storage_key(&metadata.path), file_key]
+            );
+            assert!(store.list_shard("22").await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn open_uncompressed_matches_for_both_locations() {
+            let tmp = TempDir::new().unwrap();
+            let (store, _server) = start_mock_nix_daemon_store(&tmp).await;
+            let (metadata, nar) = add_single_file_nar_to_host_store_with_gc_root(&store, '1').await;
+            let file_key = format!("11{}", "c".repeat(30));
+            store
+                .put(&file_key, zstd::encode_all(&nar[..], 3).unwrap())
+                .await
+                .unwrap();
+            let (_object_dir, object_store) = local_store();
+            object_store
+                .put(&file_key, zstd::encode_all(&nar[..], 3).unwrap())
+                .await
+                .unwrap();
+
+            for (store, key) in [
+                (&store, store_path_storage_key(&metadata.path)),
+                (&store, file_key.clone()),
+                (&object_store, file_key.clone()),
+            ] {
+                assert_eq!(
+                    read_uncompressed_nar(store, &key).await.as_deref(),
+                    Some(&nar[..])
+                );
+            }
+            let missing = store_path_storage_key(&store_path_from_hash_char('2', "missing"));
+            assert!(read_uncompressed_nar(&store, &missing).await.is_none());
+            assert!(
+                read_uncompressed_nar(&object_store, "nothing")
+                    .await
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn object_location_parses_store_keys_only() {
+            let path = store_path_from_hash_char('1', "a");
+            assert!(matches!(
+                NarObjectLocation::parse(&store_path_storage_key(&path)),
+                NarObjectLocation::StorePath(parsed) if parsed == path
+            ));
+            let file_key = format!("11{}", "a".repeat(30));
+            assert!(matches!(
+                NarObjectLocation::parse(&file_key),
+                NarObjectLocation::ZstdFile(key) if key == file_key
+            ));
+        }
     }
 
     #[test]

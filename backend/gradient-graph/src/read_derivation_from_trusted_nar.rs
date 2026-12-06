@@ -7,8 +7,7 @@
 use futures::StreamExt as _;
 use gradient_db::store_path_content_variant_reader_choice::trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash;
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
-use gradient_storage::nar_extract::nar_reader_from_stream;
-use gradient_storage::{NarSource, NarStore};
+use gradient_storage::NarStore;
 use gradient_types::*;
 use gradient_util::nar::single_file_nar_frame;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
@@ -290,16 +289,15 @@ async fn read_trusted_derivation_nar(
     nar_storage: &NarStore,
     nar_object_storage_key: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(source) = nar_storage.open(nar_object_storage_key, 0).await? else {
+    let Some(reader) = nar_storage
+        .open_uncompressed(nar_object_storage_key)
+        .await?
+    else {
         return Ok(None);
-    };
-    let stream = match source {
-        NarSource::Hot(bytes) => futures::stream::once(async move { Ok(bytes) }).boxed(),
-        NarSource::Stream { stream, .. } => stream,
     };
 
     let mut nar = Vec::new();
-    nar_reader_from_stream(stream)
+    reader
         .take(MAX_DRV_FILE_BYTES_READ_INTO_MEMORY + 1)
         .read_to_end(&mut nar)
         .await?;

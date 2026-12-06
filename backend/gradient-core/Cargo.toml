@@ -63,6 +63,7 @@ tar               = { workspace = true }
 
 [dev-dependencies]
 harmonia-file-nar = { workspace = true, features = ["test"] }
+gradient-entity = { workspace = true, features = ["testing"] }
 gradient-fixtures = { workspace = true }
 gradient-test-support = { workspace = true }
 tracing-subscriber = { workspace = true }
