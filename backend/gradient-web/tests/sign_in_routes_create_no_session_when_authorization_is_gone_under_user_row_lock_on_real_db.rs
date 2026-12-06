@@ -17,34 +17,25 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use axum_test::TestResponse;
 use gradient_core::{AuthorizeRequest, CodeExchange, ExternalIdentity, LoginProvider};
 use gradient_entity::{cli_device_authorization, session, user};
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::rows;
+use gradient_test_support::fakes::oidc_provider::{
+    FAKE_ID_TOKEN_SUBJECT, OIDC_CALLBACK_PATH_WITH_QUERY, enable_fake_oidc,
+    signed_oidc_csrf_cookie_header, start_fake_openid_connect_server,
+};
 use gradient_test_support::state::{TEST_JWT_SECRET, TestState};
 use gradient_test_support::web::bearer;
-use gradient_types::cli::OidcArgs;
 use gradient_types::ids::{CliDeviceAuthorizationId, SessionId};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use jsonwebtoken::{EncodingKey, Header, encode};
 use sea_orm::{ActiveValue::Set, EntityTrait, TransactionTrait};
 use serde_json::{Value, json};
 use url::Url;
-use uuid::Uuid;
 
 const PROVIDER_ISSUER: &str = "https://provider.example.com";
-const SUBJECT: &str = "42";
-const OIDC_CLIENT_ID: &str = "test-client";
-const OIDC_NONCE: &str = "test-nonce";
-const ED25519_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIPLZC3Vj7rLv/HiDPacoLLTGMvDER9WhbA5mY11Xz1yU
------END PRIVATE KEY-----
-";
-const ED25519_PUBLIC_KEY_BASE64URL: &str = "b5NvI6C0jOd_5yHnQ1NFNG7nGhehEpZZ2-iJ33SWkOM";
 
 #[derive(Debug)]
 struct FixedExternalIdentityLoginProvider;
@@ -73,7 +64,7 @@ impl LoginProvider for FixedExternalIdentityLoginProvider {
     ) -> anyhow::Result<ExternalIdentity> {
         Ok(ExternalIdentity {
             issuer: PROVIDER_ISSUER.into(),
-            subject: SUBJECT.into(),
+            subject: FAKE_ID_TOKEN_SUBJECT.into(),
             username: "testuser".into(),
             email: Some("test@example.com".into()),
             name: None,
@@ -138,66 +129,10 @@ async fn insert_account_with_user_identity_and_return_account(
     let account = gradient_db::rows::insert::<user::Entity, _>(&db, rows::user())
         .await
         .unwrap();
-    gradient_db::user_identities::insert(&db, account.id, issuer, SUBJECT)
+    gradient_db::user_identities::insert(&db, account.id, issuer, FAKE_ID_TOKEN_SUBJECT)
         .await
         .unwrap();
     account
-}
-
-async fn oidc_discovery(State(base): State<String>) -> Json<Value> {
-    Json(json!({
-        "issuer": base,
-        "authorization_endpoint": format!("{base}/authorize"),
-        "token_endpoint": format!("{base}/token"),
-        "jwks_uri": format!("{base}/jwks"),
-        "id_token_signing_alg_values_supported": ["EdDSA"],
-    }))
-}
-
-async fn oidc_token(State(base): State<String>) -> Json<Value> {
-    let now = chrono::Utc::now().timestamp();
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("test-key".into());
-    let id_token = encode(
-        &header,
-        &json!({
-            "iss": base,
-            "sub": SUBJECT,
-            "aud": OIDC_CLIENT_ID,
-            "iat": now,
-            "exp": now + 600,
-            "nonce": OIDC_NONCE,
-            "preferred_username": "testuser",
-        }),
-        &EncodingKey::from_ed_pem(ED25519_PRIVATE_KEY_PEM.as_bytes()).unwrap(),
-    )
-    .unwrap();
-    Json(json!({ "access_token": "access", "token_type": "Bearer", "id_token": id_token }))
-}
-
-async fn oidc_jwks() -> Json<Value> {
-    Json(json!({
-        "keys": [{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": ED25519_PUBLIC_KEY_BASE64URL,
-            "kid": "test-key",
-            "alg": "EdDSA",
-            "use": "sig",
-        }]
-    }))
-}
-
-async fn start_fake_openid_connect_identity_provider_server() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/.well-known/openid-configuration", get(oidc_discovery))
-        .route("/token", post(oidc_token))
-        .route("/jwks", get(oidc_jwks))
-        .with_state(base.clone());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    base
 }
 
 fn signed_cookie(name: &str, claims: Value) -> HeaderValue {
@@ -260,7 +195,7 @@ async fn sign_in_with_password_returns_401_and_inserts_no_session_when_password_
 #[tokio::test(flavor = "multi_thread")]
 async fn oidc_callback_answers_401_and_inserts_no_session_row_when_identity_link_is_deleted_after_sign_in_commit_before_session_creation()
  {
-    let base = start_fake_openid_connect_identity_provider_server().await;
+    let base = start_fake_openid_connect_server().await;
     let test_db = TestDatabase::create().await;
     insert_account_with_user_identity_and_return_account(&test_db, &base).await;
     install_deferred_constraint_trigger_that_deletes_identity_links_after_account_update_commit(
@@ -268,40 +203,14 @@ async fn oidc_callback_answers_401_and_inserts_no_session_row_when_identity_link
     )
     .await;
 
-    let client_secret =
-        std::env::temp_dir().join(format!("gradient-oidc-secret-{}", Uuid::now_v7()));
-    std::fs::write(&client_secret, "test-client-secret").unwrap();
-    let discovery_url = base.clone();
     let server = TestState::new()
         .web_db(test_db.connection())
-        .cli(move |cli| {
-            cli.oidc = OidcArgs {
-                enable: true,
-                required: false,
-                client_id: Some(OIDC_CLIENT_ID.into()),
-                client_secret_file: Some(client_secret.to_string_lossy().into_owned()),
-                discovery_url: Some(discovery_url),
-                ..Default::default()
-            };
-        })
+        .cli(|cli| enable_fake_oidc(cli, base))
         .server();
-    let now = chrono::Utc::now().timestamp();
 
     let response = server
-        .get("/api/v1/auth/oidc/callback?code=abc&state=test-state")
-        .add_header(
-            header::COOKIE,
-            signed_cookie(
-                "oidc_csrf",
-                json!({
-                    "exp": now + 600,
-                    "iat": now,
-                    "state": "test-state",
-                    "nonce": OIDC_NONCE,
-                    "pkce_verifier": "verifier",
-                }),
-            ),
-        )
+        .get(OIDC_CALLBACK_PATH_WITH_QUERY)
+        .add_header(header::COOKIE, signed_oidc_csrf_cookie_header())
         .await;
 
     response.assert_status(StatusCode::UNAUTHORIZED);

@@ -37,6 +37,7 @@ gradient-proto = { workspace = true }
 gradient-web = { workspace = true }
 
 anyhow              = { workspace = true }
+axum                = { workspace = true, features = ["http1", "json", "tokio"] }
 async-trait         = { workspace = true }
 bytes               = { workspace = true }
 chrono              = { workspace = true }
@@ -49,8 +50,9 @@ harmonia-store-path       = { workspace = true }
 harmonia-utils-hash       = { workspace = true }
 sea-orm             = { workspace = true }
 serde               = { workspace = true }
+serde_json          = { workspace = true }
 tempfile            = { workspace = true }
-tokio               = { workspace = true, features = ["macros", "sync", "time"] }
+tokio               = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tokio-tungstenite   = { workspace = true }
 uuid                = { workspace = true }
 zstd                = { workspace = true }

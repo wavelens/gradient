@@ -6,7 +6,7 @@
 
 use crate::audit::Audit;
 use crate::authorization::{
-    clear_jwt_token_cookie, cookie_value,
+    EXTERNAL_LOGIN_IS_REMEMBERED, clear_jwt_token_cookie, cookie_value,
     create_session_and_token_with_locked_authorization_recheck,
     credential_insert_error_to_http_error, jwt_cookie, oidc_login_create, oidc_login_verify,
     renew_session_expiry_and_sign_token, session_claims, update_last_login,
@@ -506,7 +506,7 @@ async fn create_oidc_login_session_and_token_with_login_success_audit_log(
         jwt_secret,
         user,
         identity_link,
-        false,
+        EXTERNAL_LOGIN_IS_REMEMBERED,
         false,
         audit.info(),
     )
@@ -632,7 +632,7 @@ pub async fn get_oidc_callback(
     )
     .await?;
 
-    let session_cookie = jwt_cookie(&token, false, use_tls);
+    let session_cookie = jwt_cookie(&token, EXTERNAL_LOGIN_IS_REMEMBERED, use_tls);
     let clear_csrf = csrf_clear_cookie(OIDC_CSRF_COOKIE, use_tls);
 
     Response::builder()

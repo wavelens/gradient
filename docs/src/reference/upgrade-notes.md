@@ -56,6 +56,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - The pull request API and `gradient pr open` still need an active `open_pr` action on the task.
 - Repository pages reject deletion of the task connection and selection of a connection without Reports status, for a task with an active `open_pr` action.
 
+### Session Lifetime
+
+- Sign-ins through OIDC or a login provider now count as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
+- Before, these sessions ended after 24 hours without use or when the browser closed.
+
 ## 2.1
 
 ### Storage Backlog Limit

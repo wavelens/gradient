@@ -109,6 +109,8 @@ pub fn session_claims(jwt_secret: &SecretString, headers: &HeaderMap) -> Option<
     verify_claims(jwt_secret, extract_bearer_or_cookie(headers)?).ok()
 }
 
+pub const EXTERNAL_LOGIN_IS_REMEMBERED: bool = true;
+
 pub fn jwt_cookie(token: &str, remember_me: bool, use_tls: bool) -> String {
     let secure = if use_tls { "; Secure" } else { "" };
     let base = format!("jwt_token={token}; HttpOnly{secure}; SameSite=Strict; Path=/");
