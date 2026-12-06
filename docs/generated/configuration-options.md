@@ -189,6 +189,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `nar.smallBytes` | unsigned int | `1048576` | `GRADIENT_NAR_SMALL_BYTES` | Size in bytes up to which NAR downloads come from the server itself instead of a presigned S3 URL. NARs up to this size also stay in the in-memory cache. Uploads do not depend on this value. |
 | `nar.storageOpenTimeoutSecs` | positive int | `60` | `GRADIENT_NAR_STORAGE_OPEN_TIMEOUT_SECS` | Seconds to wait for a NAR object stream from storage (for example an S3 GET) before answering the worker with `NarAbort`. Workers retry after a `NarAbort`. |
 
+## `nixStore`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `nixStore.daemonMaxConnections` | unsigned int | `8` | `GRADIENT_NIX_STORE_DAEMON_MAX_CONNECTIONS` | Maximum number of open connections to the Nix daemon. |
+| `nixStore.daemonSocket` | path | `"/nix/var/nix/daemon-socket/socket"` | `GRADIENT_NIX_STORE_DAEMON_SOCKET` | Unix socket of the Nix daemon. Use this socket to add a store path to `/nix/store`. |
+| `nixStore.gcrootsDir` | path | `"/nix/var/nix/gcroots/gradient-server"` | `GRADIENT_NIX_STORE_GCROOTS_DIR` | Directory for symlinks that serve as garbage collector roots for store paths cached in `/nix/store`. Place this directory inside `/nix/var/nix/gcroots/`. |
+| `nixStore.narZstdLevel` | int | `1` | `GRADIENT_NIX_STORE_NAR_ZSTD_LEVEL` | The compression level of zstd (-7 to 9) for NAR files served by the server from `/nix/store`. |
+
 ## `oidc`
 
 | Option | Type | Default | Env | Description |
@@ -275,8 +284,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `s3.accessKeyId` | null or string | `null` | `GRADIENT_S3_ACCESS_KEY_ID` | AWS access key ID. Set it to `null` to use instance credentials or the environment. |
-| `s3.bucket` | string | `""` | `GRADIENT_S3_BUCKET` | Name of the S3 bucket. The bucket must not have versioning, object lock or replication enabled. Object overwrites happen in place, and old versions stay in the bucket. Versioned buckets thus keep an unreclaimable copy per upload. |
-| `s3.enable` | bool | `false` | - | Whether to enable storing NARs in S3. |
+| `s3.bucket` | null or string | `null` | `GRADIENT_S3_BUCKET` | Name of the S3 bucket. The bucket must not have versioning, object lock or replication enabled. Object overwrites happen in place, and old versions stay in the bucket. Versioned buckets thus keep an unreclaimable copy per upload. |
 | `s3.endpoint` | null or string | `null` | `GRADIENT_S3_ENDPOINT` | Endpoint of an S3-compatible service such as MinIO or Cloudflare R2. Set it to `null` to use AWS. |
 | `s3.maxRetries` | unsigned int | `3` | `GRADIENT_S3_MAX_RETRIES` | Retries of a failed S3 request. |
 | `s3.prefix` | string | `""` | `GRADIENT_S3_PREFIX` | Key prefix inside the bucket, such as `gradient/`. Leave it empty to store at the bucket root. |
@@ -328,6 +336,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `ssh.listenAddresses` | list of string | `[ "::" ]` | `GRADIENT_SSH_LISTEN_ADDRESSES` | IP addresses for the SSH server to listen on. IPv6 addresses also accept IPv4 clients. The default `::` thus means listening on every address of both families. |
 | `ssh.openFirewall` | bool | `false` | - | Whether to enable the SSH port in the firewall. |
 | `ssh.port` | port | `2222` | `GRADIENT_SSH_PORT` | Port for the SSH server to listen on. |
+
+## `storage`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `storage.backend` | one of `file` `s3` `nix-store` | `"file"` | `GRADIENT_STORAGE_BACKEND` | Backends for NAR files. `file` can store NAR files under `baseDir`. `s3` can store NAR files in buckets of `s3.bucket`. `nix-store` can save store paths on the host's `/nix/store`. Garbage collector roots in `nixStore.gcrootsDir` keep those paths on that host. |
 
 ## `upload`
 

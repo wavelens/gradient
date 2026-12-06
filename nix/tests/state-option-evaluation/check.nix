@@ -53,6 +53,20 @@ let
     let messages = failedAssertionMessages state;
     in builtins.length messages == 1 && lib.all (part: lib.hasInfix part (builtins.head messages)) expected;
 
+  environmentForConfig = groupSwitches: (import ../../modules/options.nix {
+    inherit lib groupSwitches;
+    specs = [{
+      group = "s3";
+      field = "bucket";
+      flag = "s3-bucket";
+      env = "GRADIENT_S3_BUCKET";
+      type = "Option<String>";
+      description = "";
+      default = null;
+      values = [ ];
+    }];
+  }).environment;
+
   taskWithWildcard = wildcard: {
     tasks.web = {
       project = "acme";
@@ -78,4 +92,17 @@ assert (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; c
 assert (first_task_trigger_config_by_trigger { type = "polling"; }).config == { };
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; config.branches = "*"; }).config;
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_push"; config.branche = [ "main" ]; }).config;
+assert environmentForConfig { s3 = cfg: cfg.storage.backend == "s3"; } { storage.backend = "s3"; s3.bucket = "b"; }
+  == { GRADIENT_S3_BUCKET = "b"; };
+assert environmentForConfig { s3 = cfg: cfg.storage.backend == "s3"; } { storage.backend = "file"; s3.bucket = "b"; } == { };
+assert environmentForConfig { s3 = [ "s3" "on" ]; } { s3 = { on = true; bucket = "b"; }; } == { GRADIENT_S3_BUCKET = "b"; };
+assert environmentForConfig { s3 = [ "s3" "on" ]; } { s3 = { on = false; bucket = "b"; }; } == { };
+assert lib.any (a: !a.assertion && lib.hasInfix "storage.backend = \"s3\"" a.message) (lib.evalModules {
+  modules = [
+    "${pkgs.path}/nixos/modules/misc/assertions.nix"
+    ../../modules/gradient-state.nix
+    ../../modules/renamed-options.nix
+    { services.gradient.s3.enable = true; }
+  ];
+}).config.assertions;
 pkgs.runCommand "state-option-evaluation-check" { } "touch $out"

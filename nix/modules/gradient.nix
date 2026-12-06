@@ -9,7 +9,11 @@
   serverOptions = import ./options.nix {
     inherit lib;
     specs = builtins.fromJSON (builtins.readFile ../../backend/gradient-types/options.json);
-    enabledGroups = [ "oidc" "scim" "email" "s3" "github_app" "gitea_app" "ssh" ];
+    enabledGroups = [ "oidc" "scim" "email" "github_app" "gitea_app" "ssh" ];
+    groupSwitches = {
+      s3 = cfg: cfg.storage.backend == "s3";
+      nix_store = cfg: cfg.storage.backend == "nix-store";
+    };
     withoutEnvironment = [ [ "credentialsDir" ] [ "database" "url" ] [ "state" "file" ] [ "state" "validate" ] [ "state" "delete" ] ];
 
     examples = {
@@ -40,7 +44,6 @@
       [ "email" "from" "address" ]
       [ "oidc" "clientId" ]
       [ "oidc" "discoveryUrl" ]
-      [ "s3" "bucket" ]
       [ "githubApp" "id" ]
       [ "giteaApp" "instanceBaseUrl" ]
       [ "giteaApp" "clientId" ]
@@ -569,17 +572,6 @@ in {
       };
 
       s3 = {
-        enable = lib.mkEnableOption "storing NARs in S3";
-        bucket = lib.mkOption {
-          type = lib.types.str;
-          default = "";
-          description = ''
-            Name of the S3 bucket. The bucket must not have versioning, object lock or replication
-            enabled. Object overwrites happen in place, and old versions stay in the bucket.
-            Versioned buckets thus keep an unreclaimable copy per upload.
-          '';
-        };
-
         secretAccessKeyFile = lib.mkOption {
           type = lib.types.nullOr lib.types.path;
           default = null;
@@ -705,7 +697,7 @@ in {
               "gradient_scim_token:${cfg.scim.tokenFile}"
             ] ++ lib.optionals cfg.email.enable [
               "gradient_email_smtp_password:${cfg.email.smtp.passwordFile}"
-            ] ++ lib.optionals (cfg.s3.enable && cfg.s3.secretAccessKeyFile != null) [
+            ] ++ lib.optionals (cfg.storage.backend == "s3" && cfg.s3.secretAccessKeyFile != null) [
               "gradient_s3_secret_access_key:${cfg.s3.secretAccessKeyFile}"
             ] ++ lib.optionals cfg.githubApp.enable [
               "gradient_github_app_private_key:${cfg.githubApp.privateKeyFile}"
@@ -727,7 +719,6 @@ in {
           };
 
           environment = {
-            NIX_REMOTE = "daemon";
             XDG_CACHE_HOME = "${cfg.baseDir}/www/.cache";
             GRADIENT_SECRETS_CRYPT_FILE = "%d/gradient_crypt_secret";
             GRADIENT_SECRETS_JWT_FILE = "%d/gradient_jwt_secret";
@@ -735,13 +726,15 @@ in {
             GRADIENT_STATE_DELETE = lib.boolToString cfg.state.delete;
             GRADIENT_CREDENTIALS_DIR = "%d";
             GRADIENT_DATABASE_URL_FILE = "%d/gradient_database_url";
+          } // lib.optionalAttrs (cfg.storage.backend == "nix-store") {
+            NIX_REMOTE = "daemon";
           } // lib.optionalAttrs cfg.oidc.enable {
             GRADIENT_OIDC_CLIENT_SECRET_FILE = "%d/gradient_oidc_client_secret";
           } // lib.optionalAttrs cfg.scim.enable {
             GRADIENT_SCIM_TOKEN_FILE = "%d/gradient_scim_token";
           } // lib.optionalAttrs cfg.email.enable {
             GRADIENT_EMAIL_SMTP_PASSWORD_FILE = "%d/gradient_email_smtp_password";
-          } // lib.optionalAttrs (cfg.s3.enable && cfg.s3.secretAccessKeyFile != null) {
+          } // lib.optionalAttrs (cfg.storage.backend == "s3" && cfg.s3.secretAccessKeyFile != null) {
             GRADIENT_S3_SECRET_ACCESS_KEY_FILE = "%d/gradient_s3_secret_access_key";
           } // lib.optionalAttrs cfg.githubApp.enable {
             GRADIENT_GITHUB_APP_PRIVATE_KEY_FILE = "%d/gradient_github_app_private_key";

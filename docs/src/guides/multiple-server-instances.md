@@ -46,8 +46,8 @@ All server instances need the same S3 bucket, the same secret files and the same
 ```nix
 # configuration.nix of every server instance
 services.gradient = {
+  storage.backend = "s3";
   s3 = {
-    enable = true;
     bucket = "gradient";
     endpoint = "https://s3.example.com";
     accessKeyId = "GK...";

@@ -7,11 +7,12 @@
 use super::Cli;
 use super::cli::{
     BuildArgs, CacheArgs, DatabaseArgs, EvalArgs, ExecArgs, GcArgs, GradientCiArgs, HttpArgs,
-    LogArgs, MetricsArgs, NarArgs, OutboundConnectionArgs, PermissionsArgs, ProtoArgs,
-    PullRequestsArgs, RegistrationArgs, SchedulerArgs, SecretsArgs, SentryArgs, ServerArgs,
-    SshArgs, StateArgs, UploadArgs,
+    LogArgs, MetricsArgs, NarArgs, NarStoreKind, OutboundConnectionArgs, PermissionsArgs,
+    ProtoArgs, PullRequestsArgs, RegistrationArgs, SchedulerArgs, SecretsArgs, SentryArgs,
+    ServerArgs, SshArgs, StateArgs, UploadArgs,
 };
 use ipnet::IpNet;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
@@ -82,7 +83,72 @@ pub struct S3Config {
     pub retry_timeout: std::time::Duration,
 }
 
+const GC_ROOTS_DIRECTORY: &str = "/nix/var/nix/gcroots";
+const NIX_STORE_DIR: &str = "/nix/store";
+
+#[derive(Debug, Clone)]
+pub struct NixStoreConfig {
+    pub daemon_socket: PathBuf,
+    pub gcroots_dir: PathBuf,
+    pub nar_zstd_level: i32,
+    pub daemon_max_connections: usize,
+    pub store_dir: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageSettingsError {
+    #[error(
+        "A value exists for `s3.bucket`, but `storage.backend` isn't `\"s3\"`. Set `storage.backend = \"s3\"` to store NAR files in S3, or remove `s3.bucket`."
+    )]
+    S3BucketWithoutS3Kind,
+    #[error("`storage.backend` is `\"s3\"`, but `s3.bucket` has no value.")]
+    S3KindWithoutBucket,
+    #[error(
+        "`nixStore.gcrootsDir` is `{0}` and must be inside `/nix/var/nix/gcroots/`. The Nix garbage collector ignores roots outside that directory."
+    )]
+    GcRootsOutsideCollectorTree(String),
+}
+
 impl Cli {
+    pub fn nar_store_kind(&self) -> NarStoreKind {
+        self.storage.backend
+    }
+
+    pub fn validate_storage(&self) -> Result<(), StorageSettingsError> {
+        match (self.nar_store_kind(), self.s3.bucket.is_some()) {
+            (NarStoreKind::S3, false) => Err(StorageSettingsError::S3KindWithoutBucket),
+            (NarStoreKind::File | NarStoreKind::NixStore, true) => {
+                Err(StorageSettingsError::S3BucketWithoutS3Kind)
+            }
+            (NarStoreKind::NixStore, false) => {
+                let gcroots_dir = &self.nix_store.gcroots_dir;
+                let inside_collector_tree = gcroots_dir.starts_with(GC_ROOTS_DIRECTORY)
+                    && gcroots_dir != Path::new(GC_ROOTS_DIRECTORY)
+                    && gcroots_dir
+                        .components()
+                        .all(|component| component != Component::ParentDir);
+                if inside_collector_tree {
+                    Ok(())
+                } else {
+                    Err(StorageSettingsError::GcRootsOutsideCollectorTree(
+                        gcroots_dir.display().to_string(),
+                    ))
+                }
+            }
+            (NarStoreKind::File, false) | (NarStoreKind::S3, true) => Ok(()),
+        }
+    }
+
+    pub fn nix_store_config(&self) -> Option<NixStoreConfig> {
+        (self.nar_store_kind() == NarStoreKind::NixStore).then(|| NixStoreConfig {
+            daemon_socket: self.nix_store.daemon_socket.clone(),
+            gcroots_dir: self.nix_store.gcroots_dir.clone(),
+            nar_zstd_level: self.nix_store.nar_zstd_level,
+            daemon_max_connections: self.nix_store.daemon_max_connections,
+            store_dir: PathBuf::from(NIX_STORE_DIR),
+        })
+    }
+
     pub fn oidc_config(&self) -> Option<OidcConfig> {
         if !self.oidc.enable {
             return None;
@@ -145,6 +211,9 @@ impl Cli {
     }
 
     pub fn s3_config(&self) -> Option<S3Config> {
+        if self.nar_store_kind() != NarStoreKind::S3 {
+            return None;
+        }
         self.s3.bucket.as_ref().map(|bucket| S3Config {
             bucket: bucket.clone(),
             region: self.s3.region.clone(),
@@ -353,15 +422,122 @@ mod tests {
     }
 
     #[test]
-    fn s3_config_needs_a_bucket_and_fills_defaults() {
+    fn s3_config_needs_s3_kind_and_a_bucket_and_fills_defaults() {
         assert!(base_cli().s3_config().is_none());
 
         let mut cli = base_cli();
         cli.s3.bucket = Some("my-bucket".into());
+        assert!(cli.s3_config().is_none(), "bucket without the s3 kind");
+
+        cli.storage.backend = NarStoreKind::S3;
         let config = cli.s3_config().expect("configured");
         assert_eq!(config.bucket, "my-bucket");
         assert_eq!(config.region, "us-east-1");
         assert!(config.endpoint.is_none());
+    }
+
+    mod storage {
+        use super::*;
+
+        #[test]
+        fn refuses_s3_bucket_with_file_kind() {
+            let mut cli = base_cli();
+            cli.s3.bucket = Some("b".into());
+            assert_eq!(cli.nar_store_kind(), NarStoreKind::File);
+            let error = cli.validate_storage().unwrap_err();
+            assert!(
+                matches!(error, StorageSettingsError::S3BucketWithoutS3Kind),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains(r#"storage.backend = "s3""#),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn refuses_s3_kind_without_bucket() {
+            let mut cli = base_cli();
+            cli.storage.backend = NarStoreKind::S3;
+            assert!(matches!(
+                cli.validate_storage(),
+                Err(StorageSettingsError::S3KindWithoutBucket)
+            ));
+
+            cli.s3.bucket = Some("b".into());
+            assert!(cli.validate_storage().is_ok());
+        }
+
+        #[test]
+        fn refuses_gcroots_outside_gcroots_tree() {
+            let mut cli = base_cli();
+            cli.storage.backend = NarStoreKind::NixStore;
+            assert!(cli.validate_storage().is_ok(), "the default gcroots dir");
+
+            for outside in [
+                "/var/lib/x",
+                "/nix/var/nix/gcroots",
+                "/nix/var/nix/gcroots/../x",
+            ] {
+                cli.nix_store.gcroots_dir = outside.into();
+                assert!(
+                    matches!(
+                        cli.validate_storage(),
+                        Err(StorageSettingsError::GcRootsOutsideCollectorTree(_))
+                    ),
+                    "{outside}"
+                );
+            }
+        }
+
+        #[test]
+        fn nix_store_config_only_for_nix_store_kind() {
+            let mut cli = base_cli();
+            assert!(cli.nix_store_config().is_none());
+
+            cli.storage.backend = NarStoreKind::NixStore;
+            let config = cli.nix_store_config().expect("configured");
+            assert_eq!(config.nar_zstd_level, 1);
+            assert_eq!(config.daemon_max_connections, 8);
+            assert_eq!(config.store_dir, std::path::Path::new("/nix/store"));
+            assert_eq!(
+                config.daemon_socket,
+                std::path::Path::new("/nix/var/nix/daemon-socket/socket")
+            );
+        }
+
+        #[test]
+        fn refuses_zstd_level_out_of_range() {
+            use crate::cli::{NixStoreArgs, StorageKindArgs};
+            use clap::{Args, FromArgMatches};
+            let command = StorageKindArgs::augment_args(NixStoreArgs::augment_args(
+                clap::Command::new("gradient-server"),
+            ))
+            .mut_args(|arg| arg.env(None));
+            let parse = |level: &str| {
+                command.clone().try_get_matches_from([
+                    "gradient-server",
+                    "--storage-backend",
+                    "nix-store",
+                    "--nix-store-nar-zstd-level",
+                    level,
+                ])
+            };
+            assert!(parse("10").is_err());
+            assert!(parse("-8").is_err());
+            let matches = parse("-7").expect("in range");
+            let storage = StorageKindArgs::from_arg_matches(&matches).expect("parsed");
+            let nix_store = NixStoreArgs::from_arg_matches(&matches).expect("parsed");
+            assert_eq!(storage.backend, NarStoreKind::NixStore);
+            assert_eq!(nix_store.nar_zstd_level, -7);
+        }
+
+        #[test]
+        fn kind_displays_as_its_flag_value() {
+            assert_eq!(NarStoreKind::File.to_string(), "file");
+            assert_eq!(NarStoreKind::S3.to_string(), "s3");
+            assert_eq!(NarStoreKind::NixStore.to_string(), "nix-store");
+        }
     }
 
     #[test]

@@ -1514,6 +1514,60 @@
     "values": []
   },
   {
+    "group": "storage",
+    "field": "backend",
+    "flag": "storage-backend",
+    "env": "GRADIENT_STORAGE_BACKEND",
+    "type": "NarStoreKind",
+    "description": "Backends for NAR files. `file` can store NAR files under\n{option}`services.gradient.baseDir`. `s3` can store NAR files in buckets of\n{option}`services.gradient.s3.bucket`. `nix-store` can save store paths on the host's\n`/nix/store`. Garbage collector roots in {option}`services.gradient.nixStore.gcrootsDir`\nkeep those paths on that host.",
+    "default": "file",
+    "values": [
+      "file",
+      "s3",
+      "nix-store"
+    ]
+  },
+  {
+    "group": "nix_store",
+    "field": "daemon_socket",
+    "flag": "nix-store-daemon-socket",
+    "env": "GRADIENT_NIX_STORE_DAEMON_SOCKET",
+    "type": "PathBuf",
+    "description": "Unix socket of the Nix daemon. Use this socket to add a store path to `/nix/store`.",
+    "default": "/nix/var/nix/daemon-socket/socket",
+    "values": []
+  },
+  {
+    "group": "nix_store",
+    "field": "gcroots_dir",
+    "flag": "nix-store-gcroots-dir",
+    "env": "GRADIENT_NIX_STORE_GCROOTS_DIR",
+    "type": "PathBuf",
+    "description": "Directory for symlinks that serve as garbage collector roots for store paths cached in\n`/nix/store`. Place this directory inside `/nix/var/nix/gcroots/`.",
+    "default": "/nix/var/nix/gcroots/gradient-server",
+    "values": []
+  },
+  {
+    "group": "nix_store",
+    "field": "nar_zstd_level",
+    "flag": "nix-store-nar-zstd-level",
+    "env": "GRADIENT_NIX_STORE_NAR_ZSTD_LEVEL",
+    "type": "i32",
+    "description": "The compression level of zstd (-7 to 9) for NAR files served by the server from\n`/nix/store`.",
+    "default": "1",
+    "values": []
+  },
+  {
+    "group": "nix_store",
+    "field": "daemon_max_connections",
+    "flag": "nix-store-daemon-max-connections",
+    "env": "GRADIENT_NIX_STORE_DAEMON_MAX_CONNECTIONS",
+    "type": "usize",
+    "description": "Maximum number of open connections to the Nix daemon.",
+    "default": "8",
+    "values": []
+  },
+  {
     "group": "github_app",
     "field": "id",
     "flag": "github-app-id",
