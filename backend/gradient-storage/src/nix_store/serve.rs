@@ -15,6 +15,8 @@ use std::path::Path;
 use tokio::io::AsyncBufRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 
+const CHUNK_BUFFER_SIZE: usize = 64 * 1024;
+
 pub fn store_path_nar_reader(
     store_dir: &Path,
     path: &StorePath,
@@ -27,10 +29,13 @@ pub fn store_path_to_zstd_nar(
     path: &StorePath,
     zstd_level: i32,
 ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-    ReaderStream::new(ZstdEncoder::with_quality(
-        store_path_nar_reader(store_dir, path),
-        Level::Precise(zstd_level),
-    ))
+    ReaderStream::with_capacity(
+        ZstdEncoder::with_quality(
+            store_path_nar_reader(store_dir, path),
+            Level::Precise(zstd_level),
+        ),
+        CHUNK_BUFFER_SIZE,
+    )
 }
 
 #[cfg(test)]
@@ -38,7 +43,7 @@ mod tests {
     use super::*;
     use async_compression::tokio::bufread::ZstdDecoder;
     use futures::{StreamExt as _, TryStreamExt as _};
-    use harmonia_utils_hash::Sha256;
+    use harmonia_utils_hash::{HashFormat as _, Sha256};
     use std::os::unix::fs::PermissionsExt as _;
     use tokio::io::{AsyncReadExt as _, BufReader};
 
@@ -90,7 +95,10 @@ mod tests {
         let actual = decompressed(store.path(), 1).await;
 
         assert_eq!(actual, expected);
-        assert_eq!(Sha256::digest(&actual), Sha256::digest(&expected));
+        assert_eq!(
+            Sha256::digest(&actual).as_sri().to_string(),
+            "sha256-PyNtGUkdjDau82ArLnT/mZYELGAFwaceqQ5hR4NTA5c="
+        );
     }
 
     #[tokio::test]
