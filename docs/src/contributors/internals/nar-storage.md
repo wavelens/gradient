@@ -13,6 +13,7 @@ flowchart LR
     w -->|passthrough /proto| srv[Server]
     cli[nix copy] -->|REST upload| srv
     srv -->|adopt / put| store[(NAR store)]
+    store -.->|"nix-store: import"| hoststore[("host /nix/store")]
     store --- db[(cached_path)]
     gc[Deep GC] -.->|check| store
     gc -.-> db
@@ -54,6 +55,27 @@ Stored paths keep one `cached_path` row per stored content. Storage keys are uni
     - No object versioning, object lock or replication. Object lock and replication force versioning.
     - Versioned buckets retain a copy of every deleted NAR. No S3 GC can reclaim those copies.
     - Set an `AbortIncompleteMultipartUpload` lifecycle rule as a fallback (for example, 7 days). NARs larger than 256 MiB use multipart upload. Allowed multipart uploads each get a `multipart_upload` row until commit or abort. Deep GC can abort uploads in the `partials` pass once worker connections close and job holds end.
+
+## Nix Store Backend
+
+`nix-store` backend can hold imported paths in the host `/nix/store` (`gradient-storage/src/nix_store/`). Staged NARs, build logs and BLOBs remain in a file backend under `baseDir`. `NarObjectLocation::parse` can distinguish two key forms.
+
+| Key | Location |
+|---|---|
+| `<store-path hash>-<SHA-256 of the compressed file>` | Staged zstd file under `${baseDir}/nars/`, before the import |
+| `/nix/store/<hash>-<name>` | Imported path in the host store. `file_hash` and `file_size` are NULL |
+
+- **Queue:** The graph writer is responsible for one `nar_awaiting_store_path` row for each new `cached_path` row with a staged key (`gradient-graph/src/nar.rs`).
+- **Import Loop:** `StagedNarImportLoop` (`gradient-cache/src/nar/staged_import.rs`). The `nar-import` pass can run every 5 seconds, only for this backend. This pass can order due rows by reference order, add each NAR through the daemon, then add the root. `CachedNarAddedToStore` can set the key to the store path and delete the queue row.
+- **Waiting:** Rows with missing references in the host store. `fetch_and_import_missing_references` can fetch them from the upstream cache of that cache with only a temporary root. Failed imports trigger a retry with exponential backoff up to 60 minutes. Newly imported references make all rows that wait on them due again.
+- **Blocked:** `next_attempt_at IS NULL` with `last_error`. The causes are invalid metadata, a missing staged file and another variant of the path in the host store.
+- **Variants:** A host store can hold only one content per store path. The same NAR hash can make an existing path a root with no transfer. A different NAR hash can block that row.
+- **Backfill:** The first pass after startup can call `backfill_nar_awaiting_store_path` and queue all rows with a staged key. This step is for the switch from `file` to `nix-store`.
+- **Delivery:** Function `store_path_to_zstd_nar` can stream a path as a NAR. The same function can compress that stream on the fly with zstd through `nixStore.narZstdLevel`. No `Content-Length` tag in the response. Narinfo files contain `Compression: zstd`, but no `FileHash` or `FileSize`.
+- **Sizes:** The cache size is `coalesce(file_size, nar_size)`. The input to upload admission on this backend is the NAR size (`gradient-db/src/caches/capacity.rs`).
+- **Roots:** The `GcRootSymlinkDirectory` type can store one symlink per path in `{gcrootsDir}/{hash[..2]}/{hash}-{name}`. Path roots disappear with the last `cached_path` row for that path.
+- **Deep GC:** One `nars/<xx>` unit can recreate missing roots for valid paths and retire rows whose paths left the host store. Blocked rows in that shard go back to the queue after their paths disappear from the host store.
+- **Startup Checks:** The server does startup checks for daemon reachability, `gcrootsDir` in `/nix/var/nix/gcroots/`, store path mapping without hash rewriting and the backend switch rule in `server_instance.storage_identity` (`gradient-core/src/lib.rs`).
 
 ## Build Logs
 

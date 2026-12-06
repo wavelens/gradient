@@ -95,7 +95,52 @@ The server loads these files as systemd credentials. Leave ownership with root.
 
     Point this option at a file with a connection URL, for example `postgresql://gradient:<password>@db.example.com/gradient`.
 
-## 4. Reverse Proxy and TLS
+## 4. Deciding the Storage Method
+
+Gradient can hold cached store paths in one of three storage backends. Use `services.gradient.storage.backend` to select the backend.
+
+| Setup | Recommended Backend | Value |
+|---|---|---|
+| Small setups and setups outside a VM | [Nix Store backend](../guides/store-nars-in-the-nix-store.md) | `nix-store` |
+| Medium setups | File backend (default) | `file` |
+| Production setups | [S3 backend](../reference/configuration.md#s3) | `s3` |
+
+=== "Nix Store"
+
+    ```nix
+    services.gradient.storage.backend = "nix-store";
+    ```
+
+    The store paths live in `/nix/store` on the host. GC roots keep them. Nix trusted users include the system user `gradient`. See [Store NARs in the Nix Store](../guides/store-nars-in-the-nix-store.md) for host exposure, disk usage and backups.
+
+=== "File"
+
+    ```nix
+    services.gradient.storage.backend = "file";
+    ```
+
+    NAR files stay zstd-compressed under `baseDir`, `/var/lib/gradient` by default. This backend is the default and needs no setting.
+
+=== "S3"
+
+    ```nix
+    services.gradient.storage.backend = "s3";
+    services.gradient.s3 = {
+      bucket = "gradient-nars";
+      region = "eu-central-1";
+      endpoint = "https://s3.example.com"; # (1)!
+      accessKeyId = "GRADIENTEXAMPLE";
+      secretAccessKeyFile = "/var/lib/gradient-secrets/s3-secret";
+    };
+    ```
+
+    1.  Omit `endpoint` for AWS. Set the endpoint of an S3-compatible service such as MinIO or Garage.
+
+    NAR files and completed build logs go to a bucket. Object versioning, object lock and replication stay disabled on that bucket. All settings sit in [s3 options](../reference/configuration.md#s3).
+
+Choose a backend before the first build. The server can reject a later switch while paths stay in the cache. The only exception is a switch from `file` to `nix-store` on the same host and `baseDir`.
+
+## 5. Reverse Proxy and TLS
 
 The server will handle the API, the worker protocol and the cache. A reverse proxy in front will deliver the web frontend and TLS. The server listens on `127.0.0.1:3000`, and `services.gradient.port` can change the port.
 
@@ -143,7 +188,7 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
 !!! warning
     Set `services.gradient.useTls = false` only for plain HTTP end to end. With an HTTPS proxy in the chain, browsers will drop the session cookie and login will fail.
 
-## 5. Workers
+## 6. Workers
 
 - Server host: `services.gradient.worker.enable = true`, as in the [Quick Start](quick-start.md#3-enable-gradient).
 - Other machines: [Add a Remote Worker](../guides/remote-worker.md).
@@ -174,6 +219,7 @@ The server will handle the API, the worker protocol and the cache. A reverse pro
 - [First Project](first-project.md) walks through the first user, project and build
 - [Add a Remote Worker](../guides/remote-worker.md) covers build machines outside the server host
 - [Back Up and Restore](../guides/back-up-and-restore.md) for the database, the secret files and the state directory
+- [Store NARs in the Nix Store](../guides/store-nars-in-the-nix-store.md) for the `nix-store` backend
 - [Configuration](../reference/configuration.md) lists all server and worker options
 - The [options search](https://wavelens.github.io/gradient-search) indexes every NixOS option
 
