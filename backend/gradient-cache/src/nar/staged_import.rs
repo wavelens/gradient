@@ -23,7 +23,8 @@ use gradient_entity::nar_awaiting_store_path::{
 };
 use gradient_graph::{CachedNarAddedToStore, Graph};
 use gradient_storage::nix_store::{
-    DaemonConnection, HostNixStore, NarPathMetadata, decompress_nar, parse_nar_path_metadata,
+    DaemonConnection, HostNixStore, NarPathMetadata, NixDaemonStore, decompress_nar,
+    parse_nar_path_metadata,
 };
 use gradient_util::supervision::{Pass, PassError};
 use harmonia_store_path::StorePath;
@@ -73,6 +74,15 @@ JOIN (SELECT cached_path_id FROM due_import LIMIT $3) batch ON batch.cached_path
          ON CONFLICT DO NOTHING",
         params = [Now],
         tier = Sweep;
+
+    RESET_WAITING_NAR_IMPORT_RETRY_SQL = "UPDATE nar_awaiting_store_path q \
+         SET next_attempt_at = $1, attempts = 0, last_error = NULL \
+         FROM cached_path dependent \
+         WHERE dependent.id = q.cached_path_id AND q.next_attempt_at > $1 \
+           AND EXISTS (SELECT 1 FROM unnest(string_to_array(dependent.\"references\", ' ')) AS reference(token) \
+                       WHERE left(regexp_replace(reference.token, '^.*/', ''), 32) = ANY($2::text[]))",
+        params = [Now, CachedPathHashes(64)],
+        tier = Sweep;
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +116,32 @@ struct MissingReferenceDownload {
 }
 
 type WaitingImport = (QueuedNarImport, Vec<StorePath>);
+
+struct ImportPassState {
+    connection: DaemonConnection,
+    valid: HashSet<StorePath>,
+    unrooted_store_paths: HashSet<StorePath>,
+    made_valid_paths: HashSet<StorePath>,
+}
+
+impl ImportPassState {
+    async fn reconnect_and_register_temp_gc_roots(
+        &mut self,
+        daemon: &NixDaemonStore,
+    ) -> Result<()> {
+        self.connection = daemon.connection().await?;
+        for path in &self.unrooted_store_paths {
+            self.connection.add_temp_root(path).await?;
+        }
+        let unrooted: Vec<StorePath> = self.unrooted_store_paths.iter().cloned().collect();
+        let still_valid = self.connection.valid_paths(&unrooted).await?;
+        for path in unrooted.iter().filter(|path| !still_valid.contains(*path)) {
+            self.valid.remove(path);
+            self.unrooted_store_paths.remove(path);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct StagedNarImportLoop {
     db: DbContext,
@@ -161,36 +197,29 @@ impl StagedNarImportLoop {
             })
             .cloned()
             .collect();
-        let mut valid = connection
+        let valid = connection
             .valid_paths(&paths.into_iter().collect::<Vec<_>>())
             .await?;
+        let mut state = ImportPassState {
+            connection,
+            valid,
+            unrooted_store_paths: HashSet::new(),
+            made_valid_paths: HashSet::new(),
+        };
         let mut retry_later = Vec::new();
         let mut waiting = self
-            .import_queued_nars(
-                host,
-                &mut connection,
-                pending,
-                &mut valid,
-                &mut counts,
-                &mut retry_later,
-            )
+            .import_queued_nars(host, &mut state, pending, &mut counts, &mut retry_later)
             .await?;
         if !waiting.is_empty() {
-            self.fetch_unprovided_references(&mut connection, &waiting, &mut valid)
+            self.fetch_unprovided_references(&mut state, &waiting)
                 .await?;
             let pending = waiting.into_iter().map(|(import, _)| import).collect();
             waiting = self
-                .import_queued_nars(
-                    host,
-                    &mut connection,
-                    pending,
-                    &mut valid,
-                    &mut counts,
-                    &mut retry_later,
-                )
+                .import_queued_nars(host, &mut state, pending, &mut counts, &mut retry_later)
                 .await?;
         }
         counts.waiting = waiting.len() + retry_later.len();
+        mark_nar_imports_due(db, &state.made_valid_paths).await?;
         self.schedule_next_attempts(waiting, retry_later).await?;
 
         if counts.imported > 0 {
@@ -207,15 +236,29 @@ impl StagedNarImportLoop {
     async fn import_queued_nars(
         &self,
         host: &HostNixStore,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         imports: Vec<QueuedNarImport>,
-        valid: &mut HashSet<StorePath>,
         counts: &mut ImportPassCounts,
         retry_later: &mut Vec<(QueuedNarImport, String)>,
     ) -> Result<Vec<WaitingImport>> {
         let mut waiting = Vec::new();
         for import in imports {
-            match self.import_nar(host, connection, &import, valid).await? {
+            let outcome = match self.import_nar(host, state, &import).await {
+                Ok(outcome) => outcome,
+                Err(import_error) => {
+                    let failure = format!("{import_error:#}");
+                    error!(
+                        cached_path = %import.cached_path.id,
+                        error = failure,
+                        "Import of a queued NAR into the Nix store does not succeed. Later attempts retry the import."
+                    );
+                    state
+                        .reconnect_and_register_temp_gc_roots(&host.daemon)
+                        .await?;
+                    ImportOutcome::RetryLater(failure)
+                }
+            };
+            match outcome {
                 ImportOutcome::Imported => counts.imported += 1,
                 ImportOutcome::Blocked(reason) => {
                     block_import_permanently(&self.db.worker_db, import.cached_path.id, &reason)
@@ -232,17 +275,18 @@ impl StagedNarImportLoop {
     async fn import_nar(
         &self,
         host: &HostNixStore,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         import: &QueuedNarImport,
-        valid: &mut HashSet<StorePath>,
     ) -> Result<ImportOutcome> {
         let metadata = &import.metadata;
         let path = &metadata.path;
-        if valid.contains(path) {
-            match connection.path_nar_hash(path).await? {
+        if state.valid.contains(path) {
+            match state.connection.path_nar_hash(path).await? {
                 Some(nar_hash) if nar_hash == metadata.nar_hash => {
-                    connection.root_existing(path, &host.roots).await?;
+                    state.connection.root_existing(path, &host.roots).await?;
+                    state.unrooted_store_paths.remove(path);
                     self.cached_path_added_to_store(import).await?;
+                    state.made_valid_paths.insert(path.clone());
                     return Ok(ImportOutcome::Imported);
                 }
                 Some(_) => {
@@ -252,7 +296,7 @@ impl StagedNarImportLoop {
                     ));
                 }
                 None => {
-                    valid.remove(path);
+                    state.valid.remove(path);
                 }
             }
         }
@@ -260,7 +304,7 @@ impl StagedNarImportLoop {
         let missing: Vec<StorePath> = metadata
             .references
             .iter()
-            .filter(|reference| *reference != path && !valid.contains(*reference))
+            .filter(|reference| *reference != path && !state.valid.contains(*reference))
             .cloned()
             .collect();
         if !missing.is_empty() {
@@ -273,24 +317,19 @@ impl StagedNarImportLoop {
                 "Storage has no staged NAR file {key}."
             )));
         };
-        if let Err(add_error) = connection.add_nar(metadata, nar).await {
-            error!(
-                cached_path = %import.cached_path.id,
-                error = format!("{add_error:#}"),
-                "The nix daemon refused to import the queued NAR."
-            );
-            *connection = host.daemon.connection().await?;
-            return Ok(ImportOutcome::RetryLater(format!("{add_error:#}")));
-        }
-        valid.insert(path.clone());
-        if connection.path_nar_hash(path).await? != Some(metadata.nar_hash) {
+        state.connection.add_nar(metadata, nar).await?;
+        state.valid.insert(path.clone());
+        state.unrooted_store_paths.insert(path.clone());
+        if state.connection.path_nar_hash(path).await? != Some(metadata.nar_hash) {
             return Ok(ImportOutcome::Blocked(
                 "Another writer added a different variant of this store path to the Nix store while the import ran."
                     .into(),
             ));
         }
         host.roots.add(path)?;
+        state.unrooted_store_paths.remove(path);
         self.cached_path_added_to_store(import).await?;
+        state.made_valid_paths.insert(path.clone());
         Ok(ImportOutcome::Imported)
     }
 
@@ -307,9 +346,8 @@ impl StagedNarImportLoop {
 
     async fn fetch_unprovided_references(
         &self,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         waiting: &[WaitingImport],
-        valid: &mut HashSet<StorePath>,
     ) -> Result<()> {
         let db = &self.db.worker_db;
         let awaited = load_next_retry_times(db, &missing_hashes(waiting)).await?;
@@ -325,7 +363,7 @@ impl StagedNarImportLoop {
             let unprovided: Vec<StorePath> = missing
                 .iter()
                 .filter(|path| {
-                    !valid.contains(*path) && !awaited.contains_key(&path.hash().to_string())
+                    !state.valid.contains(*path) && !awaited.contains_key(&path.hash().to_string())
                 })
                 .cloned()
                 .collect();
@@ -333,16 +371,17 @@ impl StagedNarImportLoop {
                 continue;
             }
             let fetched = self
-                .fetch_and_import_missing_references(connection, &unprovided, upstreams)
+                .fetch_and_import_missing_references(state, &unprovided, upstreams)
                 .await?;
-            valid.extend(fetched);
+            state.valid.extend(fetched.iter().cloned());
+            state.made_valid_paths.extend(fetched);
         }
         Ok(())
     }
 
-    pub(crate) async fn fetch_and_import_missing_references(
+    async fn fetch_and_import_missing_references(
         &self,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         missing: &[StorePath],
         upstreams: &[MCacheUpstream],
     ) -> Result<HashSet<StorePath>> {
@@ -355,9 +394,9 @@ impl StagedNarImportLoop {
             return Ok(HashSet::new());
         }
         let downloads = self
-            .collect_missing_narinfo(connection, missing, &endpoints.probes)
+            .collect_missing_narinfo(&mut state.connection, missing, &endpoints.probes)
             .await?;
-        self.import_nars_and_references(host, connection, downloads, &endpoints.sources)
+        self.import_nars_and_references(host, state, downloads, &endpoints.sources)
             .await
     }
 
@@ -438,7 +477,7 @@ impl StagedNarImportLoop {
     async fn import_nars_and_references(
         &self,
         host: &HostNixStore,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         mut downloads: HashMap<StorePath, MissingReferenceDownload>,
         sources: &[UpstreamSource],
     ) -> Result<HashSet<StorePath>> {
@@ -448,7 +487,7 @@ impl StagedNarImportLoop {
             .filter(|reference| !downloads.contains_key(*reference))
             .cloned()
             .collect();
-        let mut present = connection.valid_paths(&outside).await?;
+        let mut present = state.connection.valid_paths(&outside).await?;
         let mut imported = HashSet::new();
         loop {
             let ready: Vec<StorePath> = downloads
@@ -470,7 +509,7 @@ impl StagedNarImportLoop {
                     continue;
                 };
                 if self
-                    .import_nar_from_cache(host, connection, &download, sources)
+                    .import_nar_from_cache(host, state, &download, sources)
                     .await?
                 {
                     present.insert(path.clone());
@@ -483,7 +522,7 @@ impl StagedNarImportLoop {
     async fn import_nar_from_cache(
         &self,
         host: &HostNixStore,
-        connection: &mut DaemonConnection,
+        state: &mut ImportPassState,
         download: &MissingReferenceDownload,
         sources: &[UpstreamSource],
     ) -> Result<bool> {
@@ -513,7 +552,7 @@ impl StagedNarImportLoop {
         };
         let body = object.body.map_err(std::io::Error::other).boxed();
         let added = match decompress_nar(&info.compression, body) {
-            Ok(nar) => connection.add_nar(&download.metadata, nar).await,
+            Ok(nar) => state.connection.add_nar(&download.metadata, nar).await,
             Err(decompress_error) => Err(decompress_error),
         };
         if let Err(add_error) = added {
@@ -523,9 +562,12 @@ impl StagedNarImportLoop {
                 error = format!("{add_error:#}"),
                 "Can't add a reference from an upstream cache to the Nix store."
             );
-            *connection = host.daemon.connection().await?;
+            state
+                .reconnect_and_register_temp_gc_roots(&host.daemon)
+                .await?;
             return Ok(false);
         }
+        state.unrooted_store_paths.insert(path.clone());
         Ok(true)
     }
 
@@ -741,6 +783,11 @@ async fn block_import_permanently(
     cached_path: CachedPathId,
     reason: &str,
 ) -> Result<()> {
+    warn!(
+        cached_path = %cached_path,
+        reason,
+        "The queued NAR stays staged. The NAR doesn't enter the Nix store until an administrator resolves the reason."
+    );
     ENarAwaiting::update_many()
         .col_expr(
             CNarAwaiting::NextAttemptAt,
@@ -783,9 +830,23 @@ async fn postpone_import(
 ) -> Result<()> {
     ENarAwaiting::update_many()
         .col_expr(CNarAwaiting::NextAttemptAt, Expr::value(until))
+        .col_expr(CNarAwaiting::LastError, Expr::value(Option::<String>::None))
         .filter(CNarAwaiting::CachedPathId.eq(cached_path))
         .exec(db)
         .await?;
+    Ok(())
+}
+
+async fn mark_nar_imports_due(db: &WorkerDb, paths: &HashSet<StorePath>) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let hashes: Vec<String> = paths.iter().map(|path| path.hash().to_string()).collect();
+    db.execute_raw(
+        RESET_WAITING_NAR_IMPORT_RETRY_SQL
+            .bind([Value::from(gradient_types::now()), hashes.into()]),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1473,16 +1534,22 @@ mod tests {
         let setup = ImportLoopTestSetup::start().await;
         let staged = make_single_file_nar_with_metadata(make_test_store_path(15, "zstd"), vec![]);
         let imported = make_single_file_nar_with_metadata(make_test_store_path(16, "host"), vec![]);
+        let blocked = make_single_file_nar_with_metadata(make_test_store_path(17, "held"), vec![]);
         let staged_id = setup
             .insert_cached_nar_and_queued_import(setup.cache, &staged.0, &staged.1, earlier(10))
             .await;
         let imported_id = setup
             .insert_cached_nar_and_queued_import(setup.cache, &imported.0, &imported.1, earlier(10))
             .await;
+        let blocked_id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &blocked.0, &blocked.1, earlier(10))
+            .await;
         setup
             .db
             .execute(&format!(
-                "DELETE FROM nar_awaiting_store_path; \
+                "DELETE FROM nar_awaiting_store_path WHERE cached_path_id <> '{blocked_id}'; \
+                 UPDATE nar_awaiting_store_path SET next_attempt_at = NULL, attempts = 3, \
+                 last_error = 'held' WHERE cached_path_id = '{blocked_id}'; \
                  UPDATE cached_path SET nar_object_storage_key = '{}' WHERE id = '{imported_id}';",
                 full_path(&imported.0.path)
             ))
@@ -1498,9 +1565,256 @@ mod tests {
 
         assert_eq!((added, added_again), (1, 0));
         let queued = setup.read_queued_nar_imports().await;
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].cached_path_id, staged_id);
-        assert_eq!(queued[0].attempts, 0);
+        assert_eq!(queued.len(), 2);
+        let added_row = queued
+            .iter()
+            .find(|row| row.cached_path_id == staged_id)
+            .expect("staged row queued");
+        assert_eq!(added_row.attempts, 0);
+        let blocked_row = queued
+            .iter()
+            .find(|row| row.cached_path_id == blocked_id)
+            .expect("blocked row kept");
+        assert_eq!(
+            (
+                blocked_row.next_attempt_at,
+                blocked_row.attempts,
+                blocked_row.last_error.as_deref()
+            ),
+            (None, 3, Some("held"))
+        );
+        setup.finish().await;
+    }
+
+    fn journal_connections(setup: &ImportLoopTestSetup, op: &str, path: &StorePath) -> Vec<u64> {
+        let full = full_path(path);
+        setup
+            .backend
+            .0
+            .journal
+            .since(0)
+            .into_iter()
+            .filter(|entry| entry.op == op && entry.paths.contains(&full))
+            .map(|entry| entry.conn)
+            .collect()
+    }
+
+    async fn read_queued_nar_import(
+        setup: &ImportLoopTestSetup,
+        id: CachedPathId,
+    ) -> nar_awaiting_store_path::Model {
+        setup
+            .read_queued_nar_imports()
+            .await
+            .into_iter()
+            .find(|row| row.cached_path_id == id)
+            .expect("queued import exists")
+    }
+
+    #[tokio::test]
+    async fn imports_dependent_on_the_pass_after_its_late_reference() {
+        let setup = ImportLoopTestSetup::start().await;
+        let reference =
+            make_single_file_nar_with_metadata(make_test_store_path(18, "late"), vec![]);
+        let dependent = make_single_file_nar_with_metadata(
+            make_test_store_path(19, "early"),
+            vec![reference.0.path.clone()],
+        );
+        let dependent_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &dependent.0,
+                &dependent.1,
+                earlier(20),
+            )
+            .await;
+        setup.import_loop.run_once().await.expect("first pass");
+        assert_eq!(
+            read_queued_nar_import(&setup, dependent_id).await.attempts,
+            1
+        );
+
+        setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &reference.0,
+                &reference.1,
+                earlier(10),
+            )
+            .await;
+        let counts = setup.import_loop.run_once().await.expect("reference pass");
+
+        assert_eq!(counts.imported, 1);
+        let woken = read_queued_nar_import(&setup, dependent_id).await;
+        assert_eq!((woken.attempts, woken.last_error), (0, None));
+        assert!(woken.next_attempt_at.expect("due") <= gradient_types::now());
+
+        let counts = setup.import_loop.run_once().await.expect("dependent pass");
+
+        assert_eq!(counts.imported, 1);
+        assert!(setup.read_queued_nar_imports().await.is_empty());
+        assert_eq!(
+            setup
+                .read_cached_path_by_id(dependent_id)
+                .await
+                .nar_object_storage_key,
+            full_path(&dependent.0.path)
+        );
+        setup.finish().await;
+    }
+
+    #[tokio::test]
+    async fn postpones_dependent_until_its_queued_reference_is_due() {
+        let setup = ImportLoopTestSetup::start().await;
+        let reference =
+            make_single_file_nar_with_metadata(make_test_store_path(20, "later"), vec![]);
+        let dependent = make_single_file_nar_with_metadata(
+            make_test_store_path(21, "waits"),
+            vec![reference.0.path.clone()],
+        );
+        let reference_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &reference.0,
+                &reference.1,
+                earlier(-600),
+            )
+            .await;
+        let dependent_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &dependent.0,
+                &dependent.1,
+                earlier(10),
+            )
+            .await;
+        setup
+            .db
+            .execute(&format!(
+                "UPDATE nar_awaiting_store_path SET last_error = 'stale' \
+                 WHERE cached_path_id = '{dependent_id}';"
+            ))
+            .await;
+
+        let counts = setup.import_loop.run_once().await.expect("pass");
+
+        assert_eq!(counts.waiting, 1);
+        let reference_row = read_queued_nar_import(&setup, reference_id).await;
+        let dependent_row = read_queued_nar_import(&setup, dependent_id).await;
+        assert_eq!(dependent_row.attempts, 0);
+        assert_eq!(dependent_row.last_error, None);
+        assert_eq!(dependent_row.next_attempt_at, reference_row.next_attempt_at);
+        setup.finish().await;
+    }
+
+    #[tokio::test]
+    async fn contains_failure_of_one_queued_import_and_imports_the_rest() {
+        let setup = ImportLoopTestSetup::start().await;
+        let unrootable =
+            make_single_file_nar_with_metadata(make_test_store_path(22, "unrootable"), vec![]);
+        let healthy =
+            make_single_file_nar_with_metadata(make_test_store_path(23, "healthy"), vec![]);
+        setup
+            .add_nar_to_host_store(&unrootable.0, &unrootable.1, false)
+            .await;
+        let hash = unrootable.0.path.hash().to_string();
+        let blocking_directory = setup
+            ._tmp
+            .path()
+            .join("gcroots")
+            .join(&hash[..2])
+            .join(unrootable.0.path.to_string());
+        std::fs::create_dir_all(blocking_directory.join("occupied")).expect("directory created");
+        let unrootable_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &unrootable.0,
+                &unrootable.1,
+                earlier(20),
+            )
+            .await;
+        let healthy_id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &healthy.0, &healthy.1, earlier(10))
+            .await;
+
+        let before = gradient_types::now();
+        let counts = setup.import_loop.run_once().await.expect("pass");
+
+        assert_eq!((counts.imported, counts.waiting), (1, 1));
+        assert_eq!(
+            setup
+                .read_cached_path_by_id(healthy_id)
+                .await
+                .nar_object_storage_key,
+            full_path(&healthy.0.path)
+        );
+        let failed = read_queued_nar_import(&setup, unrootable_id).await;
+        assert_eq!(failed.attempts, 1);
+        assert!(failed.last_error.is_some());
+        assert!(failed.next_attempt_at.expect("retried later") > before);
+        setup.finish().await;
+    }
+
+    #[tokio::test]
+    async fn keeps_temp_roots_of_fetched_references_after_a_failed_add() {
+        let setup = ImportLoopTestSetup::start().await;
+        let keypair = ed25519_compact::KeyPair::generate();
+        let server = wiremock::MockServer::start().await;
+        let fetched = make_single_file_nar_with_metadata(make_test_store_path(24, "dep"), vec![]);
+        let corrupt = make_single_file_nar_with_contents_and_metadata(
+            make_test_store_path(25, "corrupt"),
+            vec![fetched.0.path.clone()],
+            b"expected".to_vec(),
+        );
+        let other_contents = make_single_file_nar_with_contents_and_metadata(
+            make_test_store_path(25, "corrupt"),
+            vec![fetched.0.path.clone()],
+            b"different".to_vec(),
+        );
+        let healthy = make_single_file_nar_with_metadata(
+            make_test_store_path(26, "healthy"),
+            vec![fetched.0.path.clone()],
+        );
+        serve_path(&server, &fetched.0, &fetched.1, &keypair, "token").await;
+        setup
+            .insert_active_upstream_cache(
+                setup.cache,
+                &server.uri(),
+                &upstream_public_key(&keypair),
+                Some("token"),
+            )
+            .await;
+        let corrupt_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &corrupt.0,
+                &other_contents.1,
+                earlier(20),
+            )
+            .await;
+        let healthy_id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &healthy.0, &healthy.1, earlier(10))
+            .await;
+
+        let counts = setup.import_loop.run_once().await.expect("pass");
+
+        assert_eq!((counts.imported, counts.waiting), (1, 1));
+        assert_eq!(read_queued_nar_import(&setup, corrupt_id).await.attempts, 1);
+        assert_eq!(
+            setup
+                .read_cached_path_by_id(healthy_id)
+                .await
+                .nar_object_storage_key,
+            full_path(&healthy.0.path)
+        );
+        let fetch_connection = journal_connections(&setup, "add_to_store_nar", &fetched.0.path);
+        let healthy_connection = journal_connections(&setup, "add_to_store_nar", &healthy.0.path);
+        assert_eq!(fetch_connection.len(), 1);
+        assert_ne!(fetch_connection, healthy_connection);
+        assert!(
+            journal_connections(&setup, "add_temp_root", &fetched.0.path)
+                .contains(&healthy_connection[0])
+        );
         setup.finish().await;
     }
 }

@@ -186,18 +186,22 @@ impl DaemonConnection {
             .map_err(|e| anyhow!("the nix daemon refused to add {}: {e}", info.path))
     }
 
-    pub async fn root_existing(
-        &mut self,
-        path: &StorePath,
-        roots: &GcRootSymlinkDirectory,
-    ) -> Result<()> {
+    pub async fn add_temp_root(&mut self, path: &StorePath) -> Result<()> {
         self.has_temp_root = true;
         self.pooled_connection_mut()
             .execute(|client| client.add_temp_root(path))
             .await
             .map_err(|e| {
                 anyhow!("The nix daemon can't protect {path} from garbage collection: {e}")
-            })?;
+            })
+    }
+
+    pub async fn root_existing(
+        &mut self,
+        path: &StorePath,
+        roots: &GcRootSymlinkDirectory,
+    ) -> Result<()> {
+        self.add_temp_root(path).await?;
         if self
             .valid_paths(std::slice::from_ref(path))
             .await?
