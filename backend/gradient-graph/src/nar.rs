@@ -646,7 +646,7 @@ fn new_row(
         hash: hash.to_owned(),
         nar_object_storage_key: key,
         package: package.to_owned(),
-        file_hash: facts.file_hash().to_owned(),
+        file_hash: Some(facts.file_hash().to_owned()),
         file_size: Some(facts.file_size() as i64),
         nar_size: facts.nar_size() as i64,
         nar_hash: facts.nar_hash().to_owned(),

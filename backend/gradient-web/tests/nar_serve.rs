@@ -61,7 +61,7 @@ fn served(hash: &str) -> gradient_entity::cached_path::Model {
         hash: hash.into(),
         nar_object_storage_key: hash.into(),
         package: "hello".into(),
-        file_hash: format!("sha256:{FILE_HASH_NIX32}"),
+        file_hash: Some(format!("sha256:{FILE_HASH_NIX32}")),
         created_at: test_date(),
         ..Default::default()
     }
@@ -286,7 +286,7 @@ async fn insert_signed_path_with_object_storage_key(
         hash: hash.into(),
         nar_object_storage_key: object_key.into(),
         package: "system-shutdown".into(),
-        file_hash: file_hash.into(),
+        file_hash: Some(file_hash.into()),
         file_size: Some(79),
         nar_size: 96,
         nar_hash: file_hash.into(),

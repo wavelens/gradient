@@ -45,7 +45,7 @@ fn observations_sql() -> String {
 
         SELECT x.kind, NULL::int, x.value
         FROM (
-            SELECT COALESCE(SUM(file_size), 0)::bigint AS bytes,
+            SELECT COALESCE(SUM(COALESCE(file_size, nar_size)), 0)::bigint AS bytes,
                    COALESCE(SUM(nar_size), 0)::bigint AS nar_bytes,
                    COUNT(*)::bigint AS packages
             FROM cached_path

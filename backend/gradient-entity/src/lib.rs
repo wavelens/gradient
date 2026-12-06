@@ -136,6 +136,7 @@ pub mod exec_job_phase;
 pub mod exec_job_pull_request;
 pub mod exec_job_token;
 pub mod metric_rollup;
+pub mod nar_awaiting_store_path;
 pub mod phase_event;
 pub mod server_instance;
 pub mod webhook;

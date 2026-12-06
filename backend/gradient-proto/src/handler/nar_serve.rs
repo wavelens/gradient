@@ -206,7 +206,7 @@ mod serve_nar_tests {
         MCachedPath {
             hash: HASH.into(),
             nar_object_storage_key: OBJECT_KEY.into(),
-            file_hash: "sha256:x".into(),
+            file_hash: Some("sha256:x".into()),
             created_at: gradient_types::now() - chrono::Duration::days(1),
             ..Default::default()
         }

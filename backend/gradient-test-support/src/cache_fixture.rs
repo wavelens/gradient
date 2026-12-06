@@ -61,7 +61,9 @@ pub async fn public_cache_with_narinfo() -> Arc<ServerState> {
         id: cached_path_id(),
         hash: FIXTURE_PATH_HASH.into(),
         package: "hello".into(),
-        file_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        file_hash: Some(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
         file_size: Some(12345),
         nar_size: 67890,
         nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),
@@ -302,7 +304,9 @@ fn cached_path_row_fixture() -> gradient_entity::cached_path::Model {
         id: cached_path_id(),
         hash: FIXTURE_PATH_HASH.into(),
         package: "hello".into(),
-        file_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        file_hash: Some(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
         file_size: Some(12345),
         nar_size: 67890,
         nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),

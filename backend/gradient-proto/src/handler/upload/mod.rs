@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gradient_db::DbContext;
-use gradient_db::caches::capacity::FreeBytesForUploads;
+use gradient_db::caches::capacity::{FreeBytesForUploads, admission_bytes};
 use gradient_db::open_multipart_upload_queries::{
     delete_multipart_upload_record, record_nar_upload_grant,
 };
@@ -532,7 +532,7 @@ impl InboundContext<'_> {
                 &db.worker_db,
                 project,
                 db.config.cache.max_storage_gb,
-                size,
+                admission_bytes(db.config.nar_store_kind, size, size),
             )
             .await;
         match admitted {
@@ -716,7 +716,7 @@ mod tests {
         let stored = MCachedPath {
             hash: "h".repeat(32),
             nar_object_storage_key: "h".repeat(32),
-            file_hash: "sha256:stored".into(),
+            file_hash: Some("sha256:stored".into()),
             nar_hash: "sha256:stored-nar".into(),
             nar_size: 1,
             server_computed_hashes_and_sizes: true,

@@ -110,7 +110,11 @@ async fn n01_committing_the_output_of_a_completed_leaf_makes_it_fetchable_and_qu
         .await;
 
     let path = case.cached_path(B_OUT).await;
-    assert_eq!(path.file_hash, facts.file_hash(), "after 1: file_hash");
+    assert_eq!(
+        path.file_hash.as_deref(),
+        Some(facts.file_hash()),
+        "after 1: file_hash"
+    );
     let references = Some(format!("{B_OUT}-b"));
     assert_eq!(path.references, references, "after 1: references");
     let signatures = case.signatures(B_OUT).await;

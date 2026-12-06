@@ -20,7 +20,7 @@ pub struct Model {
     pub hash: String,
     pub nar_object_storage_key: String,
     pub package: String,
-    pub file_hash: String,
+    pub file_hash: Option<String>,
     pub file_size: Option<i64>,
     pub nar_size: i64,
     pub nar_hash: String,

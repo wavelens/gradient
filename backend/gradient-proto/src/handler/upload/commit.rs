@@ -946,7 +946,7 @@ mod tests {
         let stored = gradient_types::MCachedPath {
             hash: hash.clone(),
             nar_object_storage_key: hash.clone(),
-            file_hash: "sha256:stored".into(),
+            file_hash: Some("sha256:stored".into()),
             ..Default::default()
         };
         let state = test_state(
@@ -1081,7 +1081,7 @@ mod tests {
         let stored = gradient_types::MCachedPath {
             hash: hash.clone(),
             nar_object_storage_key: hash.clone(),
-            file_hash: "sha256:stored".into(),
+            file_hash: Some("sha256:stored".into()),
             ..Default::default()
         };
         let state = test_state(

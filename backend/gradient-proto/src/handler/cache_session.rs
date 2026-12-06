@@ -315,7 +315,7 @@ mod tests {
         let stored = gradient_entity::cached_path::Model {
             hash: EXAMPLE_STORED_HASH.into(),
             nar_object_storage_key: EXAMPLE_STORED_HASH.into(),
-            file_hash: "sha256:f".into(),
+            file_hash: Some("sha256:f".into()),
             ..Default::default()
         };
         let cache_db = gradient_fixtures::mock::mock_db()

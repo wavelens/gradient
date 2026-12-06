@@ -83,6 +83,47 @@ async fn a_cache_narinfo_shows_only_the_content_variant_that_cache_serves() {
     readers.db.finish().await;
 }
 
+#[tokio::test]
+async fn narinfo_omits_file_hash_and_size_when_unknown() {
+    use gradient_fixtures::store_path_content_variants::{
+        SHARED, two_variants_of_one_hash_and_one_untrusted_hash,
+    };
+
+    let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+    readers
+        .db
+        .execute(
+            "UPDATE cache SET public = true, active = true; \
+             UPDATE cached_path SET file_hash = NULL, file_size = NULL",
+        )
+        .await;
+    let state = TestState::new()
+        .web_db(readers.db.connection())
+        .worker_db(readers.db.connection())
+        .cache_db(readers.db.connection())
+        .build();
+    let server = TestServer::new(create_router(state).expect("router"));
+
+    let response = server
+        .get(&format!(
+            "/cache/cache-{}/{SHARED}.narinfo",
+            readers.cache_two.into_inner().simple()
+        ))
+        .await;
+
+    response.assert_status_ok();
+    let body = response.text();
+    assert!(
+        !body.contains("FileHash:")
+            && !body.contains("FileSize:")
+            && body.contains("Compression: zstd\n")
+            && body.contains("NarSize: "),
+        "{body}"
+    );
+    drop(server);
+    readers.db.finish().await;
+}
+
 fn mock_database_for_narinfo_tests_with_public_cache_deriver_and_signature_rows(
     deriver: String,
 ) -> sea_orm::DatabaseConnection {
@@ -105,7 +146,9 @@ fn mock_database_for_narinfo_tests_with_public_cache_deriver_and_signature_rows(
         hash: FIXTURE_HASH.into(),
         nar_object_storage_key: FIXTURE_HASH.into(),
         package: "hello".into(),
-        file_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        file_hash: Some(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
         file_size: Some(12345),
         nar_size: 67890,
         nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),
@@ -218,7 +261,9 @@ async fn narinfo_returns_404_when_signature_null() {
         hash: FIXTURE_HASH.into(),
         nar_object_storage_key: FIXTURE_HASH.into(),
         package: "hello".into(),
-        file_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        file_hash: Some(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
         file_size: Some(12345),
         nar_size: 67890,
         nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),
@@ -270,7 +315,9 @@ async fn a_narinfo_names_the_path_the_client_asked_for() {
         hash: stored.into(),
         nar_object_storage_key: stored.into(),
         package: "hello".into(),
-        file_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        file_hash: Some(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
         file_size: Some(12345),
         nar_size: 67890,
         nar_hash: "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into(),

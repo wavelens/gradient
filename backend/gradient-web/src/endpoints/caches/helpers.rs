@@ -103,11 +103,10 @@ pub(super) async fn get_nar_by_hash(
         return Err(CacheRefusal::SignaturePending.into());
     }
 
-    let file_hash = normalize_nar_hash(&cached_path_row.file_hash);
+    let file_hash = cached_path_row.file_hash.as_deref().map(normalize_nar_hash);
     let file_size = cached_path_row
         .file_size
-        .and_then(|size| u64::try_from(size).ok())
-        .ok_or(CacheRefusal::NotRecorded("FileSize"))?;
+        .and_then(|size| u64::try_from(size).ok());
     let nar_hash = normalize_nar_hash(&cached_path_row.nar_hash);
     let nar_size = u64::try_from(cached_path_row.nar_size)
         .map_err(|_| CacheRefusal::NotRecorded("NarSize"))?;
@@ -126,8 +125,8 @@ pub(super) async fn get_nar_by_hash(
             original_text(mapper, cached_path_row.hash.clone())
         ),
         compression: "zstd".to_string(),
-        file_hash: Some(file_hash),
-        file_size: Some(file_size),
+        file_hash,
+        file_size,
         nar_hash,
         nar_size,
         references: references
