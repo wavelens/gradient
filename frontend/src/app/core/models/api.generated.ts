@@ -98,6 +98,8 @@ export type AddUpstreamRequest = {
 };
 
 export interface AdminStorageResponse {
+  backend: NarStoreKind;
+  nix_store?: NixStoreImportStatus | null;
   disk_total_bytes?: number | null;
   disk_free_bytes?: number | null;
   caches: CacheStorageSummary[];
@@ -2102,6 +2104,8 @@ export interface NarStats {
   oldest_fetched_at?: string | null;
 }
 
+export type NarStoreKind = "file" | "s3" | "nix-store";
+
 export interface NarSummary {
   hash: string;
   store_path: string;
@@ -2160,6 +2164,13 @@ export interface NixPathInfo {
 export interface NixRealisation {
   outPath: string;
   signatures: string[];
+}
+
+export interface NixStoreImportStatus {
+  waiting: number;
+  blocked: number;
+  oldest_waiting_since?: string | null;
+  latest_error?: string | null;
 }
 
 export type NoticeId = string;

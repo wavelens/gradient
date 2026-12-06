@@ -95,8 +95,43 @@ pub struct DeepGarbageCollectionStats {
     pub orphan_logs_removed: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[cfg_attr(
+    feature = "server-only-sea-orm-and-trait-derives",
+    derive(clap::ValueEnum)
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum NarStoreKind {
+    File,
+    S3,
+    NixStore,
+}
+
+impl std::fmt::Display for NarStoreKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::File => "file",
+            Self::S3 => "s3",
+            Self::NixStore => "nix-store",
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
+pub struct NixStoreImportStatus {
+    pub waiting: u64,
+    pub blocked: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_waiting_since: Option<NaiveDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_error: Option<String>,
+}
+
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 pub struct AdminStorageResponse {
+    pub backend: NarStoreKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_store: Option<NixStoreImportStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

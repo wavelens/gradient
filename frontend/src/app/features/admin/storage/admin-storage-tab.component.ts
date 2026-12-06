@@ -33,6 +33,26 @@ export function getCacheStorageLimitLabel(maxStorageGb: number): string {
           <span class="label">Free Disk Space</span>
           <span>{{ bytes(s.disk_free_bytes) }} of {{ bytes(s.disk_total_bytes) }}</span>
         </div>
+        <div class="tile backend">
+          <span class="label">Storage Backend</span>
+          <span>{{ s.backend }}</span>
+        </div>
+        @if (s.nix_store; as imports) {
+          <div class="tile waiting">
+            <span class="label">NARs Waiting For Import</span>
+            <span>{{ imports.waiting }}</span>
+            @if (imports.oldest_waiting_since) {
+              <span class="label">since {{ imports.oldest_waiting_since | serverDate }}</span>
+            }
+          </div>
+          <div class="tile blocked">
+            <span class="label">NARs Blocked</span>
+            <span [class.bad]="imports.blocked > 0">{{ imports.blocked }}</span>
+            @if (imports.latest_error) {
+              <span class="label bad latest-error">{{ imports.latest_error }}</span>
+            }
+          </div>
+        }
       </div>
 
       <h2>GC</h2>

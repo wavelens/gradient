@@ -849,7 +849,7 @@ paths:
       tags:
       - admin
       summary: Get storage usage
-      description: Get storage usage for an instance. The response fields report the total disk capacity and free space of the local NAR store. These values don't exist for S3 storage. Other fields give the size and package count of each cache, the bytes in the cache for each project and each task, the oldest evaluation for each task, and the result of the last completed deep GC. Numbers come from a computation at request time. Store paths that multiple tasks build count once per task and once per project. The request needs `superuser`.
+      description: Get storage usage for an instance. The response fields report the total disk capacity and free space of the local NAR store. These values don't exist for S3 storage. Other fields give the size and package count of each cache, the bytes in the cache for each project and each task, the oldest evaluation for each task, and the result of the last completed deep GC. Numbers come from a computation at request time. Store paths that multiple tasks build count once per task and once per project. Response fields also cover the name of the NAR storage backend. Fields for the nix-store backend cover four values. One is the count of uploaded NAR files that wait for import into the host Nix store. Others are the count of blocked NAR files, the oldest wait time and the latest import error. The request needs `superuser`.
       operationId: getStorage
       responses:
         '200':
@@ -17533,10 +17533,17 @@ components:
     AdminStorageResponse:
       type: object
       required:
+      - backend
       - caches
       - projects
       - tasks
       properties:
+        backend:
+          $ref: '#/components/schemas/NarStoreKind'
+        nix_store:
+          oneOf:
+          - $ref: '#/components/schemas/NixStoreImportStatus'
+          - type: 'null'
         disk_total_bytes:
           type:
           - integer
@@ -23474,6 +23481,12 @@ components:
           - string
           - 'null'
           format: date-time
+    NarStoreKind:
+      type: string
+      enum:
+      - file
+      - s3
+      - nix-store
     NarSummary:
       type: object
       required:
@@ -23650,6 +23663,29 @@ components:
           type: array
           items:
             type: string
+    NixStoreImportStatus:
+      type: object
+      required:
+      - waiting
+      - blocked
+      properties:
+        waiting:
+          type: integer
+          format: int64
+          minimum: 0
+        blocked:
+          type: integer
+          format: int64
+          minimum: 0
+        oldest_waiting_since:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        latest_error:
+          type:
+          - string
+          - 'null'
     NoticeId:
       type: string
       format: uuid
