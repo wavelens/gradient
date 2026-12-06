@@ -73,12 +73,28 @@ pub async fn nar(
     )
     .await?;
 
-    super::super::stats::record_nar_traffic(&state.memory.cache_traffic, ctx.cache.id, size as i64);
-    state.events.publish(NarFetched {
-        cache: ctx.cache.id,
-        hash: original_text(&mapper, effective_hash.clone()),
-        size,
-    });
+    let cache_id = ctx.cache.id;
+    let original_hash = original_text(&mapper, effective_hash.clone());
+    let served_state = Arc::clone(&state);
+    let record_served = move |size: u64| {
+        super::super::stats::record_nar_traffic(
+            &served_state.memory.cache_traffic,
+            cache_id,
+            size as i64,
+        );
+        served_state.events.publish(NarFetched {
+            cache: cache_id,
+            hash: original_hash,
+            size,
+        });
+    };
+    let stream = match size {
+        Some(size) => {
+            record_served(size);
+            stream
+        }
+        None => super::helpers::counted_stream(stream, record_served),
+    };
     spawn_fetch_stamp(
         &state.shutdown,
         &state.worker_db,
@@ -86,12 +102,14 @@ pub async fn nar(
         effective_hash,
     );
 
-    Response::builder()
-        .header(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-nix-nar"),
-        )
-        .header(header::CONTENT_LENGTH, size)
+    let mut response = Response::builder().header(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-nix-nar"),
+    );
+    if let Some(size) = size {
+        response = response.header(header::CONTENT_LENGTH, size);
+    }
+    response
         .body(Body::from_stream(stream))
         .context("build response")
         .map_err(Into::into)
