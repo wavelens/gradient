@@ -25,12 +25,17 @@ use gradient_util::nix_hash::is_nix32_hash;
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockType, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tracing::{debug, trace, warn};
 
-use crate::messages::{NarCommit, NarCommitContent, NarCommitted, StoredContentProducer};
+use crate::messages::{
+    CachedNarAddedToStore, NarCommit, NarCommitContent, NarCommitted, StoredContentProducer,
+};
+use gradient_entity::nar_awaiting_store_path;
+use gradient_storage::nix_store::NarObjectLocation;
+use std::slice::from_ref;
 
 /// The commit must run inside the graph writer's transaction only.
 /// A pooled handle would release the presence row lock with its statement and race the retires.
@@ -54,6 +59,7 @@ pub(crate) async fn commit(
         gradient_db::graph::reachability::lock_producers_of_hashes(txn, &[sp.hash().to_owned()])
             .await?;
     let upserted = upsert_cached_path(db, sp.hash(), sp.name(), c, existing_object_keys).await?;
+    queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, from_ref(&upserted)).await?;
     let (created, was_backed) = (upserted.created, upserted.was_backed);
     let references = upserted.committed_store_path_references();
 
@@ -154,6 +160,7 @@ pub(crate) async fn commit_batch(
     let recounted =
         gradient_db::graph::reachability::lock_producers_of_hashes(txn, &hashes).await?;
     let upserted = upsert_cached_paths(db, commits, &paths, existing_object_keys).await?;
+    queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, &upserted).await?;
     let references: Vec<Vec<String>> = upserted
         .iter()
         .map(Upserted::committed_store_path_references)
@@ -210,6 +217,78 @@ pub(crate) async fn commit_batch(
             signed,
         })
         .collect())
+}
+
+async fn queue_cached_paths_for_store_import(
+    db: &WorkerDb,
+    kind: NarStoreKind,
+    upserted: &[Upserted],
+) -> anyhow::Result<()> {
+    if kind != NarStoreKind::NixStore {
+        return Ok(());
+    }
+    let rows: Vec<nar_awaiting_store_path::ActiveModel> = upserted
+        .iter()
+        .filter(|u| u.created)
+        .filter(|u| {
+            matches!(
+                NarObjectLocation::parse(&u.row.nar_object_storage_key),
+                NarObjectLocation::ZstdFile(_)
+            )
+        })
+        .map(|u| {
+            nar_awaiting_store_path::Model {
+                cached_path_id: u.row.id,
+                attempts: 0,
+                last_error: None,
+                next_attempt_at: Some(now()),
+                created_at: now(),
+            }
+            .into_active_model()
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    nar_awaiting_store_path::Entity::insert_many(rows)
+        .exec_without_returning(db)
+        .await?;
+
+    Ok(())
+}
+
+pub(crate) async fn apply_cached_nar_added_to_store(
+    scoped: &DbContext,
+    added: &CachedNarAddedToStore,
+) -> anyhow::Result<Option<String>> {
+    let db = &scoped.worker_db;
+    let removed = nar_awaiting_store_path::Entity::delete_by_id(added.cached_path_id)
+        .exec(db)
+        .await?;
+    if removed.rows_affected == 0 {
+        return Ok(None);
+    }
+    let Some(row) = ECachedPath::find_by_id(added.cached_path_id)
+        .lock(LockType::NoKeyUpdate)
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+
+    let old_key = row.nar_object_storage_key.clone();
+    let mut updated = row.into_active_model();
+    updated.nar_object_storage_key = Set(added.store_path.clone());
+    updated.file_hash = Set(None);
+    updated.file_size = Set(None);
+    updated.update(db).await?;
+
+    let still_referenced = ECachedPath::find()
+        .filter(CCachedPath::NarObjectStorageKey.eq(old_key.as_str()))
+        .count(db)
+        .await?;
+
+    Ok((still_referenced == 0).then_some(old_key))
 }
 
 async fn upsert_cached_paths(

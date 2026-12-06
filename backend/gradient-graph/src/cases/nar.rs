@@ -863,6 +863,127 @@ async fn a_commit_stores_the_content_address_of_its_path() {
     case.finish().await;
 }
 
+fn upload_commit(hash: &str, name: &str) -> NarCommit {
+    NarCommit {
+        producer: StoredContentProducer::Upload {
+            caches: Vec::new(),
+            user: None,
+            api_key: None,
+            channel: CacheUploadChannel::RestHttpApiUpload,
+        },
+        ..nar(hash, name)
+    }
+}
+
+async fn awaiting_rows(case: &Case) -> Vec<gradient_entity::nar_awaiting_store_path::Model> {
+    gradient_entity::nar_awaiting_store_path::Entity::find()
+        .all(&case.ctx.worker_db)
+        .await
+        .expect("the awaiting rows are read")
+}
+
+#[tokio::test]
+async fn nix_store_commit_creates_awaiting_row() {
+    let case =
+        Case::start_with_nar_store_kind(shape(), gradient_types::NarStoreKind::NixStore).await;
+
+    let committed = case.commit_nar(upload_commit(SOURCE, "source")).await;
+
+    let awaiting = awaiting_rows(&case).await;
+    assert_eq!(awaiting.len(), 1);
+    assert_eq!(awaiting[0].cached_path_id, committed.cached_path);
+    assert_eq!(awaiting[0].attempts, 0);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn file_kind_commit_creates_no_awaiting_row() {
+    let case = Case::start(shape()).await;
+
+    case.commit_nar(upload_commit(SOURCE, "source")).await;
+
+    assert!(awaiting_rows(&case).await.is_empty());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn nix_store_commit_of_a_reused_variant_creates_no_second_awaiting_row() {
+    let case =
+        Case::start_with_nar_store_kind(shape(), gradient_types::NarStoreKind::NixStore).await;
+
+    case.commit_nar(upload_commit(SOURCE, "source")).await;
+    case.commit_nar(upload_commit(SOURCE, "source")).await;
+
+    assert_eq!(awaiting_rows(&case).await.len(), 1);
+    case.finish().await;
+}
+
+fn added_to_store(
+    committed: &crate::messages::NarCommitted,
+    hash: &str,
+    name: &str,
+) -> crate::messages::CachedNarAddedToStore {
+    crate::messages::CachedNarAddedToStore {
+        cached_path_id: committed.cached_path,
+        store_path: format!("/nix/store/{hash}-{name}"),
+    }
+}
+
+#[tokio::test]
+async fn added_to_store_clears_file_fields_and_returns_old_key() {
+    let case =
+        Case::start_with_nar_store_kind(shape(), gradient_types::NarStoreKind::NixStore).await;
+    let committed = case.commit_nar(upload_commit(SOURCE, "source")).await;
+    let message = added_to_store(&committed, SOURCE, "source");
+
+    let freed = case
+        .graph
+        .send_cached_nar_added_to_store(message.clone())
+        .await
+        .expect("the import is recorded");
+
+    assert_eq!(freed, Some(committed.nar_object_storage_key));
+    let row = case.cached_path(SOURCE).await;
+    assert_eq!(row.nar_object_storage_key, message.store_path);
+    assert_eq!(row.file_hash, None);
+    assert_eq!(row.file_size, None);
+    assert!(awaiting_rows(&case).await.is_empty());
+
+    let again = case
+        .graph
+        .send_cached_nar_added_to_store(message)
+        .await
+        .expect("a repeated message is accepted");
+    assert_eq!(again, None);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn added_to_store_keeps_key_shared_by_other_row() {
+    let case =
+        Case::start_with_nar_store_kind(shape(), gradient_types::NarStoreKind::NixStore).await;
+    let first = case.commit_nar(upload_commit(SOURCE, "source")).await;
+    let second = case.commit_nar(upload_commit(F_OUT, "f")).await;
+    cached_path::Entity::update_many()
+        .col_expr(
+            cached_path::Column::NarObjectStorageKey,
+            sea_orm::sea_query::Expr::value(first.nar_object_storage_key.clone()),
+        )
+        .filter(cached_path::Column::Id.eq(second.cached_path))
+        .exec(&case.ctx.worker_db)
+        .await
+        .expect("the second row shares the key");
+
+    let freed = case
+        .graph
+        .send_cached_nar_added_to_store(added_to_store(&first, SOURCE, "source"))
+        .await
+        .expect("the import is recorded");
+
+    assert_eq!(freed, None);
+    case.finish().await;
+}
+
 fn never_copy_upstream_graph(
     e1: EvaluationId,
     never_copy: gradient_entity::ids::CacheUpstreamId,

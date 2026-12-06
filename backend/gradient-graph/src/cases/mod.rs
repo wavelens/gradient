@@ -109,6 +109,16 @@ impl Case {
         case
     }
 
+    pub async fn start_with_nar_store_kind(
+        shape: Shape,
+        kind: gradient_types::NarStoreKind,
+    ) -> Self {
+        let (case, report) =
+            Self::start_configured(shape, None, |config| config.nar_store_kind = kind).await;
+        assert_eq!(report.total(), 0, "drift after the seed: {report:?}");
+        case
+    }
+
     pub async fn start_without_exec_jobs(shape: Shape) -> Self {
         let (case, report) =
             Self::start_configured(shape, None, |config| config.exec.enable = false).await;

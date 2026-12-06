@@ -268,6 +268,18 @@ impl Graph {
         Ok(committed)
     }
 
+    pub async fn send_cached_nar_added_to_store(
+        &self,
+        added: CachedNarAddedToStore,
+    ) -> anyhow::Result<Option<String>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(None);
+        }
+        self.call(|reply| GraphMsg::CachedNarAddedToStore(added, reply))
+            .await
+    }
+
     pub async fn transition(&self, transition: Transition) -> anyhow::Result<TransitionReport> {
         #[cfg(feature = "stub")]
         if self.stub {

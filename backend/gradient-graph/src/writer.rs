@@ -23,8 +23,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted, RecordBatch,
-    RecordReport, RequeueScope, Transition, TransitionReport, UpstreamHit,
+    CachedNarAddedToStore, DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted,
+    RecordBatch, RecordReport, RequeueScope, Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
 use crate::{claims, demote, gc, nar, requeue, transition};
@@ -128,6 +128,7 @@ pub enum GraphMsg {
     UpstreamHits(HashMap<String, UpstreamHit>, Reply<()>),
     UpstreamProbed(Vec<DerivationId>, Reply<()>),
     CommitNar(NarCommit, Reply<NarCommitted>),
+    CachedNarAddedToStore(CachedNarAddedToStore, Reply<Option<String>>),
     Transition(Transition, Reply<TransitionReport>),
     Requeue(RequeueScope, Reply<u64>),
     Demote(Demotion, Reply<DemoteReport>),
@@ -274,6 +275,17 @@ fn handle_graph_message(
             GraphMsg::CommitNar(commit, reply) => {
                 st.nars.push((commit, reply));
                 queue_flush(&myself, st).await;
+            }
+            GraphMsg::CachedNarAddedToStore(added, reply) => {
+                flush(&myself, st).await;
+                let added = &added;
+                let limits = GraphWriterTransactionLimits::for_message_kind("nar_added_to_store");
+                let result = transact(&st.ctx, limits, move |scoped| async move {
+                    nar::apply_cached_nar_added_to_store(&scoped, added).await
+                })
+                .await;
+                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+                let _ = reply.send(result);
             }
             GraphMsg::Transition(t, reply) => {
                 flush(&myself, st).await;
