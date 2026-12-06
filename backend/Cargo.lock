@@ -3382,6 +3382,7 @@ version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "axum-test",
  "bytes",
  "chrono",
@@ -3412,6 +3413,7 @@ dependencies = [
  "jsonwebtoken",
  "sea-orm",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",

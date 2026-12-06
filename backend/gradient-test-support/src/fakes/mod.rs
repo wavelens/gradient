@@ -10,5 +10,6 @@ pub mod drv_reader;
 pub mod email;
 pub mod job_reporter;
 pub mod nix_store;
+pub mod oidc_provider;
 pub mod store_fixture;
 pub mod worker_store;

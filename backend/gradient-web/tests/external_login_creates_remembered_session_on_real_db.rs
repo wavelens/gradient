@@ -1,0 +1,150 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test scaffolding: a fixture helper that cannot build its value should fail the test loudly"
+)]
+#![allow(clippy::disallowed_methods, reason = "test harness server")]
+
+use std::sync::Arc;
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum_test::TestResponse;
+use gradient_core::{AuthorizeRequest, CodeExchange, ExternalIdentity, LoginProvider};
+use gradient_entity::{session, user};
+use gradient_fixtures::database::TestDatabase;
+use gradient_fixtures::rows;
+use gradient_test_support::fakes::oidc_provider::{
+    FAKE_ID_TOKEN_SUBJECT, OIDC_CALLBACK_PATH_WITH_QUERY, enable_fake_oidc,
+    signed_oidc_csrf_cookie_header, start_fake_openid_connect_server,
+};
+use gradient_test_support::state::{TEST_JWT_SECRET, TestState};
+use jsonwebtoken::{EncodingKey, Header, encode};
+use serde_json::json;
+use url::Url;
+
+const PROVIDER_ISSUER: &str = "https://provider.example.com";
+
+#[derive(Debug)]
+struct FixedExternalIdentityLoginProvider;
+
+#[async_trait::async_trait]
+impl LoginProvider for FixedExternalIdentityLoginProvider {
+    fn id(&self) -> &str {
+        "example"
+    }
+    fn label(&self) -> &str {
+        "Example"
+    }
+    fn issuer(&self) -> &str {
+        PROVIDER_ISSUER
+    }
+    fn replaces_password_login(&self) -> bool {
+        false
+    }
+    fn authorize_url(&self, _: AuthorizeRequest<'_>) -> anyhow::Result<Url> {
+        unimplemented!()
+    }
+    async fn identity(
+        &self,
+        _: &reqwest::Client,
+        _: CodeExchange<'_>,
+    ) -> anyhow::Result<ExternalIdentity> {
+        Ok(ExternalIdentity {
+            issuer: PROVIDER_ISSUER.into(),
+            subject: FAKE_ID_TOKEN_SUBJECT.into(),
+            username: "testuser".into(),
+            email: Some("test@example.com".into()),
+            name: None,
+            groups: None,
+            refresh_profile: false,
+        })
+    }
+}
+
+fn login_csrf_cookie() -> HeaderValue {
+    let now = chrono::Utc::now().timestamp();
+    let jwt = encode(
+        &Header::default(),
+        &json!({
+            "exp": now + 600,
+            "iat": now,
+            "provider": "example",
+            "state": "s",
+            "pkce_verifier": "v",
+            "purpose": { "kind": "login" },
+        }),
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    HeaderValue::from_str(&format!("login_csrf={jwt}")).unwrap()
+}
+
+async fn insert_account_linked_to(test_db: &TestDatabase, issuer: &str) {
+    let db = test_db.connection();
+    let account = gradient_db::rows::insert::<user::Entity, _>(&db, rows::user())
+        .await
+        .unwrap();
+    gradient_db::user_identities::insert(&db, account.id, issuer, FAKE_ID_TOKEN_SUBJECT)
+        .await
+        .unwrap();
+}
+
+async fn assert_one_remembered_session_with_persistent_cookie(
+    test_db: &TestDatabase,
+    response: &TestResponse,
+) {
+    response.assert_status(StatusCode::FOUND);
+    let session_cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|cookie| cookie.to_str().unwrap().to_owned())
+        .find(|cookie| cookie.starts_with("jwt_token="))
+        .expect("sign-in set no session cookie");
+    assert!(session_cookie.contains("Max-Age=2592000"));
+    let sessions = test_db.rows::<session::Entity>().await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].remember_me);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_callback_sets_persistent_session_cookie_and_stores_remembered_session_row() {
+    let base = start_fake_openid_connect_server().await;
+    let test_db = TestDatabase::create().await;
+    insert_account_linked_to(&test_db, &base).await;
+    let server = TestState::new()
+        .web_db(test_db.connection())
+        .cli(|cli| enable_fake_oidc(cli, base))
+        .server();
+
+    let response = server
+        .get(OIDC_CALLBACK_PATH_WITH_QUERY)
+        .add_header(header::COOKIE, signed_oidc_csrf_cookie_header())
+        .await;
+
+    assert_one_remembered_session_with_persistent_cookie(&test_db, &response).await;
+    test_db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_callback_sets_persistent_session_cookie_and_stores_remembered_session_row() {
+    let test_db = TestDatabase::create().await;
+    insert_account_linked_to(&test_db, PROVIDER_ISSUER).await;
+    let server = TestState::new()
+        .web_db(test_db.connection())
+        .login_provider(Arc::new(FixedExternalIdentityLoginProvider))
+        .server();
+
+    let response = server
+        .get("/api/v1/auth/providers/example/callback?code=abc&state=s")
+        .add_header(header::COOKIE, login_csrf_cookie())
+        .await;
+
+    assert_one_remembered_session_with_persistent_cookie(&test_db, &response).await;
+    test_db.finish().await;
+}

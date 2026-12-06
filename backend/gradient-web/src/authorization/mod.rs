@@ -27,7 +27,7 @@ pub use self::identity_connect::{ConnectRefusal, can_disconnect, connect_identit
 pub(crate) use self::job_scope::reject_job_token_without_project_credentials_or_privileged_actions;
 pub use self::job_scope::{JobScopeRefusal, job_mask};
 pub use self::jwt::{
-    Cliams, DownloadClaims, clear_jwt_token_cookie, cookie_value,
+    Cliams, DownloadClaims, EXTERNAL_LOGIN_IS_REMEMBERED, clear_jwt_token_cookie, cookie_value,
     create_session_and_token_with_locked_authorization_recheck, decode_download_token, decode_jwt,
     encode_download_token, generate_api_key, hash_api_key, jwt_cookie,
     renew_session_expiry_and_sign_token, session_claims,

@@ -7,9 +7,10 @@
 use super::auth::{csrf_clear_cookie, csrf_set_cookie};
 use crate::audit::Audit;
 use crate::authorization::{
-    ConnectRefusal, PasswordLogin, ProviderCallback, ProviderPurpose, can_disconnect,
-    connect_identity, cookie_value, create_session_and_token_with_locked_authorization_recheck,
-    jwt_cookie, provider_authorize, provider_callback, session_claims, sign_in_external,
+    ConnectRefusal, EXTERNAL_LOGIN_IS_REMEMBERED, PasswordLogin, ProviderCallback, ProviderPurpose,
+    can_disconnect, connect_identity, cookie_value,
+    create_session_and_token_with_locked_authorization_recheck, jwt_cookie, provider_authorize,
+    provider_callback, session_claims, sign_in_external,
 };
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
@@ -196,7 +197,10 @@ pub async fn get_provider_callback(
         .header("Location", location)
         .header("Set-Cookie", csrf_clear_cookie(LOGIN_CSRF_COOKIE, use_tls));
     if let Some(token) = session_token {
-        response = response.header("Set-Cookie", jwt_cookie(&token, false, use_tls));
+        response = response.header(
+            "Set-Cookie",
+            jwt_cookie(&token, EXTERNAL_LOGIN_IS_REMEMBERED, use_tls),
+        );
     }
     response
         .body(Body::empty())
@@ -235,7 +239,7 @@ async fn sign_in(
         jwt_secret,
         user.id,
         identity_link,
-        false,
+        EXTERNAL_LOGIN_IS_REMEMBERED,
         false,
         audit.info(),
     )
