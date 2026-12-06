@@ -32,6 +32,7 @@ export * from './load-state/load-state.component';
 export * from './loading-spinner/loading-spinner.component';
 export * from './logo/logo.component';
 export * from './menu/menu.component';
+export * from './menu/menu-button.component';
 export * from './name-field/name-field.component';
 export * from './nav-card/nav-card.component';
 export * from './next-option-index-for-key';

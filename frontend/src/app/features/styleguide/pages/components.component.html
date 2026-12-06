@@ -136,6 +136,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <h2>Overlays</h2>
 <button grButton label="Open menu" icon="more_vert" severity="secondary" (click)="menu.toggle($event)"></button>
 <gr-menu #menu [model]="menuItems" />
+<gr-menu-button [items]="menuItems" label="More actions" />
 
 <button grButton label="Open popover" severity="secondary" (click)="popover.toggle($event)"></button>
 <gr-popover #popover><p>Popover body</p></gr-popover>

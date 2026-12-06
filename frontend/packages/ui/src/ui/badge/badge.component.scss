@@ -18,6 +18,17 @@
   letter-spacing: 0.02em;
   text-transform: uppercase;
   white-space: nowrap;
+  max-width: 100%;
+
+  .badge__label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+
+    ::ng-deep > gr-icon {
+      margin-inline-end: $spacing-xs;
+      vertical-align: middle;
+    }
+  }
 
   &.is-neutral {
     background: var(--gr-surface-hover);
