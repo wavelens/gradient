@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Architecture
 
-Gradient is a Rust server, a Rust worker, an Angular frontend and a Rust CLI. The database and the NAR store belong to the server. The server has no connection to a Nix daemon. Workers perform every store operation.
+Four parts make up Gradient. These parts are a Rust server, a Rust worker, an Angular frontend and a Rust CLI. The database and the NAR store belong to the server. The server can talk to the Nix daemon only through the `nix-store` storage backend. All other store operations run on the worker.
 
 ```mermaid
 flowchart LR
@@ -18,8 +18,9 @@ flowchart LR
     end
     worker[gradient-worker] <-->|/proto| proto
     actors --> pg[(PostgreSQL)]
-    actors --> store[("NAR store, file or S3")]
+    actors --> store[("NAR store, file, S3 or nix-store")]
     worker --> daemon[nix-daemon]
+    store -.->|"nix-store only"| hostdaemon[host nix-daemon]
 ```
 
 ## Binaries
@@ -122,7 +123,7 @@ The workspace root is `gradient-server`. All backend crates live under `backend/
 | | `state` | Declarative state DTOs and apply |
 | | `notify` | Email through `EmailSender` |
 | | `report` | Diagnostic report extractor |
-| Storage and Nix | `storage` | NAR and log storage (file or S3), upload admission, partial transfers, passthrough, hot cache |
+| Storage and Nix | `storage` | NAR and log storage (files, S3, or Nix store on the host), client of the Nix daemon and GC roots, intake of uploads, partial transfers, passthrough, hot cache |
 | | `sources` | Store paths, the daemon pool, git and SSH sources, cache keys, the `flake.lock` updater |
 | | `derivation` | `.drv` parsing |
 | | `eval` | Flake evaluator, used by the worker and `gradient eval` |

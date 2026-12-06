@@ -129,6 +129,13 @@ NAR files and completed build logs go to an S3 bucket with `services.gradient.st
 - Keep `/var/lib/gradient` in `paths`. Logs for builds in progress and the SSH host key stay there.
 - Copy the bucket to a second bucket. Use `rclone sync`, for example. Object versioning isn't a substitute for that copy. Use a bucket without object versioning for Gradient.
 
+## Nix Store Storage
+
+Cached paths live in the host `/nix/store` with `services.gradient.storage.backend = "nix-store"`.
+
+- Keep `/var/lib/gradient` in `paths`. Staged uploads, build logs and host keys for SSH stay there.
+- Back up rooted paths with a snapshot of `/nix` or `nix copy`. See [Store NARs in the Nix Store](store-nars-in-the-nix-store.md#backup).
+
 ## Standalone
 
 The database, secrets and state directory of a [standalone](../get-started/standalone.md) instance all live in one place.
