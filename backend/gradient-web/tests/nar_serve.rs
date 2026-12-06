@@ -120,6 +120,45 @@ async fn nar_serve_streams_stored_blob_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn nar_route_streams_chunked_when_size_unknown() {
+    let cli = test_cli();
+    let db = mock_db()
+        .append_query_results([vec![cache_row()]])
+        .append_query_results([vec![served(STORE_HASH)]])
+        .into_connection();
+    let nar_storage = NarStore::local(&cli.server.base_dir)
+        .expect("create test NarStore")
+        .with_unknown_stream_size();
+    let data = blob();
+    nar_storage
+        .put(STORE_HASH, data.clone())
+        .await
+        .expect("seed NAR blob");
+    let state = TestState::new().web_db(db).nar_storage(nar_storage).build();
+    let traffic = state.memory.cache_traffic.clone();
+
+    let router = gradient_web::create_router(state)
+        .expect("router")
+        .layer(MockConnectInfo(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        ));
+    let resp = TestServer::new(router)
+        .get(&format!("/cache/test-cache/nar/{STORE_HASH}.nar.zst"))
+        .await;
+
+    resp.assert_status_ok();
+    assert!(
+        resp.maybe_header("content-length").is_none(),
+        "an unknown size must not claim a Content-Length",
+    );
+    assert_eq!(resp.as_bytes().as_ref(), data.as_slice());
+    let recorded = traffic.take();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].2.bytes, data.len() as i64);
+    assert_eq!(recorded[0].2.nars, 1);
+}
+
+#[tokio::test]
 async fn nar_serve_answers_from_the_hot_cache_on_the_second_request() {
     let cli = test_cli();
     let db = mock_db()

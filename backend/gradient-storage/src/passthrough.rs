@@ -142,10 +142,13 @@ pub async fn send_nar(
 
     // The stored object is immutable per key, so key and size make the pull token. A worker
     // holding an outdated token restarts from 0.
-    let server_token = format!("{key}-{size}");
-    let token_mismatch = client_token.is_some_and(|t| t != server_token);
+    let server_token = size.map(|size| format!("{key}-{size}"));
+    let restart = match (size, &server_token) {
+        (Some(size), Some(token)) => resume_from > size || client_token.is_some_and(|t| t != token),
+        _ => resume_from > 0,
+    };
     let mut start = resume_from;
-    if resume_from > size || token_mismatch {
+    if restart {
         match open(0).await {
             Ok(Ok(Some(s))) => {
                 source = s;
@@ -162,17 +165,19 @@ pub async fn send_nar(
         }
     }
 
-    send_server_msg(
-        writer,
-        &ServerMessage::NarStreamHeader {
-            job_id: job_id.to_owned(),
-            store_path: store_path.to_owned(),
-            total_bytes: size,
-            stream_token: server_token,
-        },
-    )
-    .await
-    .ok();
+    if let (Some(total_bytes), Some(stream_token)) = (size, server_token) {
+        send_server_msg(
+            writer,
+            &ServerMessage::NarStreamHeader {
+                job_id: job_id.to_owned(),
+                store_path: store_path.to_owned(),
+                total_bytes,
+                stream_token,
+            },
+        )
+        .await
+        .ok();
+    }
 
     let mut stream = match source {
         NarSource::Hot(bytes) => {
@@ -448,6 +453,36 @@ mod tests {
 
         let (_, past_end) = serve(&store, PATH, 1001, None).await;
         assert_eq!(first_push_offset(&past_end), 0);
+    }
+
+    async fn stored_without_known_size(len: usize) -> (TempDir, NarStore) {
+        let (dir, store) = stored(len).await;
+        (dir, store.with_unknown_stream_size())
+    }
+
+    #[tokio::test]
+    async fn send_nar_skips_header_for_unknown_size() {
+        let (_dir, store) = stored_without_known_size(1000).await;
+        let (result, frames) = serve(&store, PATH, 0, None).await;
+        assert_eq!(result.expect("served"), 1000);
+        assert!(matches!(
+            &frames[0],
+            ServerMessage::NarPush { offset: 0, .. }
+        ));
+        assert!(
+            !frames
+                .iter()
+                .any(|m| matches!(m, ServerMessage::NarStreamHeader { .. })),
+            "{frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_nar_restarts_resume_for_unknown_size() {
+        let (_dir, store) = stored_without_known_size(8192).await;
+        let (result, frames) = serve(&store, PATH, 4096, None).await;
+        assert_eq!(result.expect("served"), 8192);
+        assert_eq!(first_push_offset(&frames), 0);
     }
 
     #[tokio::test]

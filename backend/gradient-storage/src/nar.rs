@@ -107,6 +107,7 @@ pub struct NarStore {
     local_base: Option<PathBuf>,
     s3_signer: Option<Arc<object_store::aws::AmazonS3>>,
     hot: Arc<HotNarCache>,
+    unknown_stream_size: bool,
 }
 
 pub(crate) const MIN_WRITE_THROUGHPUT_BYTES_PER_SEC: u64 = 256 * 1024;
@@ -149,7 +150,13 @@ impl NarStore {
             local_base: None,
             s3_signer: None,
             hot: Arc::new(HotNarCache::disabled()),
+            unknown_stream_size: false,
         }
+    }
+
+    pub fn with_unknown_stream_size(mut self) -> Self {
+        self.unknown_stream_size = true;
+        self
     }
 }
 
@@ -171,6 +178,7 @@ impl NarStore {
             local_base: Some(base_path.to_path_buf()),
             s3_signer: None,
             hot: Arc::new(HotNarCache::disabled()),
+            unknown_stream_size: false,
         })
     }
 
@@ -233,6 +241,7 @@ impl NarStore {
             local_base: None,
             s3_signer: Some(store),
             hot: Arc::new(HotNarCache::disabled()),
+            unknown_stream_size: false,
         })
     }
 
@@ -1130,15 +1139,15 @@ impl std::fmt::Debug for NarStore {
 pub enum NarSource {
     Hot(Bytes),
     Stream {
-        size: u64,
+        size: Option<u64>,
         stream: BoxStream<'static, Result<Bytes>>,
     },
 }
 
 impl NarSource {
-    pub fn size(&self) -> u64 {
+    pub fn size(&self) -> Option<u64> {
         match self {
-            NarSource::Hot(bytes) => bytes.len() as u64,
+            NarSource::Hot(bytes) => Some(bytes.len() as u64),
             NarSource::Stream { size, .. } => *size,
         }
     }
@@ -1163,12 +1172,19 @@ impl NarStore {
             return Ok(None);
         };
 
+        if self.unknown_stream_size {
+            return Ok(Some(NarSource::Stream { size: None, stream }));
+        }
+
         if offset == 0 && self.hot.admits(size) {
             let bytes = self.hot.get_or_load(hash, collect(stream, size)).await?;
             return Ok(Some(NarSource::Hot(bytes)));
         }
 
-        Ok(Some(NarSource::Stream { size, stream }))
+        Ok(Some(NarSource::Stream {
+            size: Some(size),
+            stream,
+        }))
     }
 }
 
@@ -1551,7 +1567,9 @@ mod tests {
             .await
             .expect("open")
             .expect("present");
-        assert!(matches!(source, NarSource::Stream { size, .. } if size == payload.len() as u64));
+        assert!(
+            matches!(source, NarSource::Stream { size, .. } if size == Some(payload.len() as u64))
+        );
         assert_eq!(collect_source(source).await, payload);
         assert_eq!(store.hot().stats().entries, 0);
     }
@@ -1567,7 +1585,7 @@ mod tests {
             .await
             .expect("open")
             .expect("present");
-        assert_eq!(source.size(), payload.len() as u64);
+        assert_eq!(source.size(), Some(payload.len() as u64));
         assert_eq!(collect_source(source).await, payload[100..]);
     }
 

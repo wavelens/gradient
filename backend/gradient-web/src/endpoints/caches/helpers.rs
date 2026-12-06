@@ -189,12 +189,61 @@ impl JsonFlag {
     }
 }
 
+struct CountedStream<F: FnOnce(u64)> {
+    inner: BoxStream<'static, anyhow::Result<Bytes>>,
+    sent: u64,
+    on_end: Option<F>,
+}
+
+impl<F: FnOnce(u64)> CountedStream<F> {
+    fn report(&mut self) {
+        if let Some(on_end) = self.on_end.take() {
+            on_end(self.sent);
+        }
+    }
+}
+
+impl<F: FnOnce(u64) + Unpin> futures::Stream for CountedStream<F> {
+    type Item = anyhow::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let polled = self.inner.poll_next_unpin(cx);
+        match &polled {
+            std::task::Poll::Ready(Some(Ok(bytes))) => self.sent += bytes.len() as u64,
+            std::task::Poll::Ready(_) => self.report(),
+            std::task::Poll::Pending => {}
+        }
+        polled
+    }
+}
+
+impl<F: FnOnce(u64)> Drop for CountedStream<F> {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+pub fn counted_stream(
+    stream: BoxStream<'static, anyhow::Result<Bytes>>,
+    on_end: impl FnOnce(u64) + Send + Unpin + 'static,
+) -> BoxStream<'static, anyhow::Result<Bytes>> {
+    CountedStream {
+        inner: stream,
+        sent: 0,
+        on_end: Some(on_end),
+    }
+    .boxed()
+}
+
 pub async fn fetch_nar_stream(
     db: &WebDb,
     nar_storage: &NarStore,
     cache: CacheId,
     stored_hash: &str,
-) -> WebResult<(u64, BoxStream<'static, anyhow::Result<Bytes>>)> {
+) -> WebResult<(Option<u64>, BoxStream<'static, anyhow::Result<Bytes>>)> {
     let cached_path_row_for_served_content_variant =
         content_variant_served_by_cache(db, cache, stored_hash)
             .await?
@@ -211,7 +260,7 @@ pub async fn fetch_nar_stream(
         NarSource::Hot(bytes) => {
             let size = bytes.len() as u64;
             (
-                size,
+                Some(size),
                 futures::stream::once(async move { Ok(bytes) }).boxed(),
             )
         }

@@ -102,6 +102,7 @@ hmac              = { workspace = true }
 gradient-fixtures = { workspace = true }
 gradient-test-support = { workspace = true }
 gradient-util     = { workspace = true, features = ["test-functions"] }
+gradient-storage = { workspace = true, features = ["testing"] }
 tokio-test   = { workspace = true }
 tonic        = { workspace = true, features = ["transport"] }
 tokio-tungstenite = { workspace = true }
