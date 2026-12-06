@@ -13,6 +13,7 @@ use crate::endpoints::webhooks::WebhookMount;
 use crate::endpoints::{self, admin, *};
 use crate::scim;
 use axum::routing::get;
+use gradient_api_types::NoticeScope;
 use gradient_core::ServerState;
 use gradient_proto::proto_router;
 use gradient_types::RuntimeConfig;
@@ -384,6 +385,7 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 ))
                 .routes(routes!(events::firehose_ws))
                 .routes(routes!(events::get_catalog))
+                .routes(routes!(notices::handlers::list_visible_server_notices))
                 .nest(
                     "/tasks/{project}/{task}/flake-inputs",
                     tasks::flake_inputs::router(),
@@ -400,6 +402,14 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 .nest(
                     "/caches/{cache}/webhooks",
                     webhooks::router(WebhookMount::Cache),
+                )
+                .nest(
+                    "/projects/{project}/notices",
+                    notices::router(NoticeScope::Project),
+                )
+                .nest(
+                    "/caches/{cache}/notices",
+                    notices::router(NoticeScope::Cache),
                 )
                 .nest(
                     "/teams/{team}/webhooks",
@@ -461,6 +471,7 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
             OpenApiRouter::new()
                 .routes(routes!(user::get))
                 .routes(routes!(projects::management::get_project))
+                .routes(routes!(notices::handlers::list_visible_project_notices))
                 .routes(routes!(membership::endpoints::project::list_members))
                 .routes(routes!(tasks::management::get))
                 .routes(routes!(tasks::management::get_task))
@@ -507,6 +518,7 @@ pub(crate) fn optional_api() -> OpenApiRouter<Arc<ServerState>> {
                 .routes(routes!(exec_jobs::query::list_evaluation_exec_jobs))
                 .routes(routes!(commits::get_commit))
                 .routes(routes!(caches::management::get_cache))
+                .routes(routes!(notices::handlers::list_visible_cache_notices))
                 .routes(routes!(caches::keys::get_cache_public_key))
                 .routes(routes!(
                     caches::keys::get_cache_public_keys_with_retirement_dates

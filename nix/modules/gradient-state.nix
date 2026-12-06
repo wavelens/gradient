@@ -1072,7 +1072,7 @@
         description = ''
           Cache permissions granted by the role: `viewCache`, `readStore`, `writeStore`,
           `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`,
-          `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks` or `deleteCache`.
+          `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`.
         '';
       };
     };
@@ -1372,7 +1372,7 @@
         default = [ ];
         example = [ "readStore" ];
         description = ''
-          A key can receive cache permissions `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks` or `deleteCache`. The key can get these permissions on every cache where the owner of the key has a role. The role of the owner in that cache can limit those permissions. Only keys with `project = null` can have cache permissions.
+          A key can receive cache permissions `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. The key can get these permissions on every cache where the owner of the key has a role. The role of the owner in that cache can limit those permissions. Only keys with `project = null` can have cache permissions.
         '';
       };
 

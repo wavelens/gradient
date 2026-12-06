@@ -15,6 +15,7 @@ pub mod tasks;
 pub mod workers;
 
 use crate::endpoints::git_host_connections;
+use crate::endpoints::notices;
 use crate::endpoints::webhooks::{self, WebhookMount};
 use crate::error::{WebResult, require_superuser};
 use crate::permissions::superuser_permission_for_http_method;
@@ -22,6 +23,7 @@ use axum::Extension;
 use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
+use gradient_api_types::NoticeScope;
 use gradient_core::ServerState;
 use gradient_types::MUser;
 use std::sync::Arc;
@@ -81,5 +83,6 @@ pub fn admin_router() -> OpenApiRouter<Arc<ServerState>> {
         ))
         .routes(routes!(workers::get_worker, workers::update_worker))
         .nest("/webhooks", webhooks::router(WebhookMount::Instance))
+        .nest("/notices", notices::router(NoticeScope::Server))
         .route_layer(from_fn(superuser_only))
 }

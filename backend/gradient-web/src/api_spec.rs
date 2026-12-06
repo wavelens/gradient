@@ -35,6 +35,7 @@ const JSON: &str = "application/json";
         (name = "general", description = "Health check and server configuration"),
         (name = "board", description = "Job Board - metric queries, live assigned jobs, workers, scoring, and expensive builds"),
         (name = "webhooks", description = "Project, cache and instance webhooks for durable events"),
+        (name = "notices", description = "Notices at the top of the dashboard, project pages and cache pages, shown within an optional time window"),
         (name = "auth", description = "Authentication - login, register, OAuth/OIDC"),
         (name = "user", description = "Current user profile, API keys, and settings"),
         (name = "dashboard", description = "Personal dashboard - the viewer's task table, stat tiles and activity heatmap"),

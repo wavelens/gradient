@@ -59,6 +59,7 @@ pub mod lookup;
 pub mod maintenance;
 pub mod memberships;
 pub mod metrics;
+pub mod notices;
 pub mod notifications;
 pub mod open_multipart_upload_queries;
 pub mod pool;
