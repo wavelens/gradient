@@ -29,12 +29,15 @@ validate-formats = false
 [[operations]]
 include-operation-id = [
   "createCache",
+  "createCacheNotice",
   "createCacheWebhook",
   "createGithubAppManifest",
   "createInstanceGitHostConnection",
   "createInstanceWebhook",
   "createProject",
+  "createProjectNotice",
   "createProjectWebhook",
+  "createServerNotice",
   "createTask",
   "createTaskAction",
   "createTeam",
@@ -51,9 +54,12 @@ include-operation-id = [
   "putUserSeenVersion",
   "registerProjectWorker",
   "revokeTeamInvitation",
+  "updateCacheNotice",
   "updateCacheWebhook",
   "updateInstanceWebhook",
+  "updateProjectNotice",
   "updateProjectWebhook",
+  "updateServerNotice",
   "updateTeamWebhook",
 ]
 checks.positive_data_acceptance.enabled = false
