@@ -117,12 +117,9 @@ async fn owned_notice(
         .or_not_found(Resource::Notice)
 }
 
-async fn visible(state: &ServerState, filter: NoticeOwner) -> NoticeList {
-    let rows =
-        gradient_db::notices::visible_notices(&state.web_db, filter, gradient_types::now()).await?;
-    Ok(ok_json(
-        notice_rows_to_responses(&state.web_db, rows).await?,
-    ))
+async fn visible(db: &impl ConnectionTrait, filter: NoticeOwner) -> NoticeList {
+    let rows = gradient_db::notices::visible_notices(db, filter, gradient_types::now()).await?;
+    Ok(ok_json(notice_rows_to_responses(db, rows).await?))
 }
 
 #[utoipa::path(
@@ -281,7 +278,7 @@ pub async fn delete_notice(
     responses((status = OK, description = "Shown server notices", body = Vec<NoticeResponse>), WebError)
 )]
 pub async fn list_visible_server_notices(State(state): ApiState) -> NoticeList {
-    visible(&state, NoticeOwner::Server).await
+    visible(&state.web_db, NoticeOwner::Server).await
 }
 
 #[utoipa::path(
@@ -298,7 +295,7 @@ pub async fn list_visible_project_notices(
     State(state): ApiState,
     ProjectScope { project, .. }: ProjectScope<Readable>,
 ) -> NoticeList {
-    visible(&state, NoticeOwner::Project(project.id)).await
+    visible(&state.web_db, NoticeOwner::Project(project.id)).await
 }
 
 #[utoipa::path(
@@ -315,5 +312,5 @@ pub async fn list_visible_cache_notices(
     State(state): ApiState,
     CacheScope { cache, .. }: CacheScope<Readable>,
 ) -> NoticeList {
-    visible(&state, NoticeOwner::Cache(cache.id)).await
+    visible(&state.web_db, NoticeOwner::Cache(cache.id)).await
 }
