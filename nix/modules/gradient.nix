@@ -598,6 +598,9 @@ in {
       assertion = cfg.s3.bucket != null -> cfg.storage.backend == "s3";
       message = "services.gradient.s3.bucket has a value, but services.gradient.storage.backend is \"${cfg.storage.backend}\". Set services.gradient.storage.backend = \"s3\" to keep NAR files in S3, or remove services.gradient.s3.bucket.";
     } {
+      assertion = cfg.storage.backend == "nix-store" -> lib.hasPrefix "/nix/var/nix/gcroots/" (toString cfg.nixStore.gcrootsDir);
+      message = "services.gradient.nixStore.gcrootsDir is \"${toString cfg.nixStore.gcrootsDir}\". Put this directory under /nix/var/nix/gcroots/. Otherwise the garbage collector for Nix can ignore roots in that directory and remove cached store paths.";
+    } {
       assertion = cfg.proto.federate -> cfg.proto.discoverable;
       message = "proto.federate requires proto.discoverable to be enabled";
     } {
@@ -609,12 +612,19 @@ in {
     }];
 
     networking.firewall.allowedTCPPorts = lib.mkIf (cfg.ssh.enable && cfg.ssh.openFirewall) [ cfg.ssh.port ];
+    nix.settings.trusted-users = lib.mkIf (cfg.storage.backend == "nix-store") [ "gradient" ];
     systemd = {
-      tmpfiles.settings."10-gradient-trace" = lib.mkIf (cfg.log.traceDir != null) {
-        ${cfg.log.traceDir}.d = {
-          user = "gradient";
-          group = "gradient";
-          mode = "0750";
+      tmpfiles = {
+        rules = lib.mkIf (cfg.storage.backend == "nix-store") [
+          "d ${toString cfg.nixStore.gcrootsDir} 0755 gradient gradient -"
+        ];
+
+        settings."10-gradient-trace" = lib.mkIf (cfg.log.traceDir != null) {
+          ${cfg.log.traceDir}.d = {
+            user = "gradient";
+            group = "gradient";
+            mode = "0750";
+          };
         };
       };
 
@@ -653,7 +663,9 @@ in {
             "network.target"
             "systemd-tmpfiles-setup.service"
           ] ++ lib.optional cfg.postgres.enable "postgresql.target"
-            ++ lib.optional localWorker "gradient-local-worker-token.service";
+            ++ lib.optional localWorker "gradient-local-worker-token.service"
+            ++ lib.optional (cfg.storage.backend == "nix-store") "nix-daemon.socket";
+          wants = lib.optional (cfg.storage.backend == "nix-store") "nix-daemon.socket";
           requires = lib.optional localWorker "gradient-local-worker-token.service";
 
           serviceConfig = {
@@ -678,7 +690,8 @@ in {
             ProtectKernelTunables = true;
             ProtectProc = "invisible";
             ProtectSystem = "strict";
-            ReadWritePaths = [ cfg.baseDir ] ++ lib.optional (cfg.log.traceDir != null) cfg.log.traceDir;
+            ReadWritePaths = [ cfg.baseDir ] ++ lib.optional (cfg.log.traceDir != null) cfg.log.traceDir
+              ++ lib.optional (cfg.storage.backend == "nix-store") cfg.nixStore.gcrootsDir;
             Restart = "on-failure";
             RestartSec = 10;
             LimitNOFILE = 65535;
