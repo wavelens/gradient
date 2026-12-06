@@ -41,7 +41,7 @@ const labels = (root: HTMLElement) => Array.from(root.querySelectorAll('.side-na
 describe('BinaryCacheSettingsNavigationComponent', () => {
   it('links subscriptions with the pending count and event notifications for a cache admin', async () => {
     const root = await render(true);
-    expect(labels(root)).toEqual(['General', 'Members', 'Upstream caches', 'Subscriptions', 'Event notifications']);
+    expect(labels(root)).toEqual(['General', 'Members', 'Upstream caches', 'Subscriptions', 'Event notifications', 'Notices']);
     expect(root.querySelector('gr-badge')?.textContent?.trim()).toBe('2 Pending');
   });
 

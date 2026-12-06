@@ -26,6 +26,36 @@
 
   &__content {
     flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  &--with-heading {
+    align-items: flex-start;
+  }
+
+  &__heading {
+    display: block;
+    font-weight: 600;
+  }
+
+  &__close {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    margin: calc(-1 * $spacing-xs) calc(-1 * $spacing-xs) calc(-1 * $spacing-xs) 0;
+    padding: 0;
+    border: 0;
+    border-radius: $border-radius-sm;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+
+    &:hover { background: color-mix(in srgb, currentcolor 12%, transparent); }
+    &:focus-visible { outline: 2px solid currentcolor; outline-offset: 1px; }
   }
 
   &--error {

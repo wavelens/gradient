@@ -19,7 +19,7 @@ import {
   LoadStateComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
-import { StarButtonComponent, ProjectReadinessCardComponent, entityKindToIconName } from '@shared/ui';
+import { DismissibleNoticeBannersComponent, StarButtonComponent, ProjectReadinessCardComponent, entityKindToIconName } from '@shared/ui';
 import { CacheSubscriptionItem, StarTarget, ProjectResponse, TaskResponse } from '@core/models';
 import { ProjectAccessData } from '@core/resolvers/project-access.resolver';
 import { links } from '@shared/routing';
@@ -35,6 +35,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
   selector: 'app-project-detail',
   standalone: true,
   imports: [
+    DismissibleNoticeBannersComponent,
     CommonModule,
     RouterModule,
     ButtonComponent,
@@ -92,7 +93,7 @@ export class ProjectDetailComponent implements OnInit {
     const latest = task.recent_evaluations.at(-1);
     if (!latest) return null;
     const now = this.now();
-    if (latest.finished_at) return `Finished ${relativeTime(latest.finished_at, now)}`;
+    if (latest.finished_at) return `${task.active ? 'Finished' : 'Last run'} ${relativeTime(latest.finished_at, now)}`;
     if (latest.started_at) return `Running for ${formatDuration(now - serverTime(latest.started_at).getTime())}`;
     return `Queued ${relativeTime(latest.created_at, now)}`;
   }

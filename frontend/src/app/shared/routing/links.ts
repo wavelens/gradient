@@ -7,16 +7,16 @@
 import { ActivatedRouteSnapshot, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
-export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'nix-channels' | 'webhooks' | 'caches';
+export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
 export type TaskPage = 'settings' | 'repository' | 'triggers' | 'actions' | 'flake-inputs' | 'metrics';
-export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'nars' | 'subscriptions' | 'webhooks';
+export type CachePage = 'settings' | 'members' | 'upstream-caches' | 'nars' | 'subscriptions' | 'webhooks' | 'notices';
 export type TeamPage = 'settings' | 'members' | 'webhooks' | 'git-host-connections';
 export type SettingsPage = 'profile' | 'keys' | 'ssh-keys' | 'sessions' | 'invites' | 'access';
 export type BoardTab =
   | 'overview' | 'live' | 'scheduler' | 'throughput' | 'durations' | 'workers' | 'cache'
   | 'network' | 'health' | 'storage' | 'expensive';
 export type MembersPageTab = 'people' | 'teams' | 'pending' | 'roles';
-export type AdminPage = 'overview' | 'workers' | 'storage' | 'settings' | 'git-host-connections' | 'webhooks';
+export type AdminPage = 'overview' | 'workers' | 'storage' | 'settings' | 'git-host-connections' | 'webhooks' | 'notices';
 export type ClosureKind = 'build' | 'eval';
 export type LoginReason = 'expired' | 'deleted';
 

@@ -26,6 +26,7 @@ const minimumBuiltInRoleByPermissionWireName: Record<Permission | CachePermissio
   triggerEvaluation: 'Write',
   manageTriggers: 'Write',
   manageWebhooks: 'Write',
+  manageNotices: 'Admin',
   openJobTerminal: 'Write',
   createProject: 'Admin',
   readSuperuser: 'Admin',
@@ -41,6 +42,7 @@ const minimumBuiltInRoleByPermissionWireName: Record<Permission | CachePermissio
   manageCacheSubscriptions: 'Admin',
   deleteCache: 'Admin',
   manageCacheWebhooks: 'Admin',
+  manageCacheNotices: 'Admin',
 };
 
 export function getLowestBuiltInRoleForPermissionWireName(permission: string): 'View' | 'Write' | 'Admin' {

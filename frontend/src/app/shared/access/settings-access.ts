@@ -17,6 +17,7 @@ const projectSettingsChangePermissions: readonly Permission[] = [
   'manageSubscriptions',
   'manageSshKey',
   'manageWebhooks',
+  'manageNotices',
 ];
 
 const taskSettingsChangePermissions: readonly Permission[] = ['editTask', 'manageTriggers', 'manageActions'];

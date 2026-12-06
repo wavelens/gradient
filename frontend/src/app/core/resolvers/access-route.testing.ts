@@ -24,6 +24,7 @@ export const EVERY_PERMISSION: Permission[] = [
   'triggerEvaluation',
   'manageTriggers',
   'manageWebhooks',
+  'manageNotices',
   'openJobTerminal',
 ];
 
@@ -39,6 +40,7 @@ export const EVERY_CACHE_PERMISSION: CachePermission[] = [
   'manageCacheSubscriptions',
   'deleteCache',
   'manageCacheWebhooks',
+  'manageCacheNotices',
 ];
 
 export function projectRouteStub(

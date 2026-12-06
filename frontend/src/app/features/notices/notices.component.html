@@ -1,0 +1,106 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+@if (scope.kind === 'server') {
+  <gr-settings-section title="Notices" [description]="subtitle" [card]="false">
+    @if (sortedNotices().length) {
+      <button slot="actions" grButton severity="secondary" label="Create notice" icon="add" (click)="openForm(null)"></button>
+    }
+    <ng-container *ngTemplateOutlet="noticeList" />
+  </gr-settings-section>
+} @else {
+  <gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Notices" [subtitle]="subtitle">
+    @if (scope.kind === 'project') {
+      <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="scope.name" />
+    } @else {
+      <app-cache-settings-navigation slot="settings-navigation" [cacheUrlName]="scope.name" />
+    }
+    @if (sortedNotices().length) {
+      <button slot="actions" grButton label="Create notice" icon="add" (click)="openForm(null)"></button>
+    }
+    <ng-container *ngTemplateOutlet="noticeList" />
+  </gr-page-layout>
+}
+
+<ng-template #noticeList>
+  <gr-load-state
+    [loading]="loading()"
+    [error]="denied() ?? loadError()"
+    [empty]="sortedNotices().length === 0"
+    loadingMessage="Loading notices..."
+    errorTitle="Failed to load notices"
+    emptyIcon="campaign"
+    emptyTitle="No notices"
+    emptyMessage="Tell users about maintenance windows, outages or other news."
+    (retry)="load()"
+  >
+    <button slot="empty-action" grButton label="Create notice" icon="add" (click)="openForm(null)"></button>
+    <gr-row-list>
+      @for (entry of sortedNotices(); track entry.notice.id) {
+        @let notice = entry.notice;
+        @let level = levels[notice.level];
+        <gr-row [icon]="level.icon" [muted]="entry.visibility === 'ended'">
+          <span class="notice-title" [title]="notice.title">{{ notice.title }}</span>
+          <gr-badge [severity]="level.badge">{{ level.label }}</gr-badge>
+          @if (entry.visibility === 'scheduled') {
+            <gr-badge>Scheduled</gr-badge>
+          } @else if (entry.visibility === 'ended') {
+            <gr-badge>Ended</gr-badge>
+          }
+          <div slot="meta" class="notice-meta">
+            @if (notice.message) {
+              <div class="notice-meta__message" [title]="notice.message">{{ notice.message }}</div>
+            }
+            <div>{{ visibilityText(notice, entry.visibility) }}{{ notice.created_by ? ' · by ' + notice.created_by : '' }}</div>
+          </div>
+          <div slot="actions" class="phone-icon-buttons">
+            <button grButton label="Edit" icon="edit" severity="secondary" size="small" [attr.aria-label]="'Edit ' + notice.title" (click)="openForm(notice)"></button>
+            <button grButton label="Delete" icon="delete" severity="danger" size="small" [attr.aria-label]="'Delete ' + notice.title" (click)="delete(notice)"></button>
+          </div>
+        </gr-row>
+      }
+    </gr-row-list>
+  </gr-load-state>
+</ng-template>
+
+<gr-dialog #noticeDialog [header]="editing() ? 'Edit notice' : 'Create notice'" [visible]="formOpen()" (visibleChange)="formOpen.set($event)"
+  width="600px" [error]="formError()" [busy]="saving()" [confirmDiscard]="formChanges.changed()">
+  <div #noticeForm>
+    <gr-form-field label="Level" [hint]="levelHint()">
+      <gr-select-button ariaLabel="Level" [options]="levelOptions" [allowEmpty]="false" [ngModel]="level()" (ngModelChange)="level.set($event)" />
+    </gr-form-field>
+    <gr-form-field label="Title" for="notice-title" required [invalid]="!!titleError()" [error]="titleError() ?? ''"
+      [hint]="title().length + ' / ' + titleLimit">
+      <input grInput id="notice-title" [maxlength]="titleLimit" placeholder="e.g. Maintenance on Saturday 14:00–16:00 UTC"
+        [ngModel]="title()" (ngModelChange)="title.set($event)" />
+    </gr-form-field>
+    <gr-form-field label="Message (optional)" for="notice-message" [hint]="message().length + ' / ' + messageLimit">
+      <textarea grInput id="notice-message" rows="3" [maxlength]="messageLimit" [ngModel]="message()" (ngModelChange)="message.set($event)"></textarea>
+    </gr-form-field>
+    <div class="notice-window">
+      <gr-form-field label="Show from" for="notice-show-from" hint="Leave empty to show the notice right away.">
+        <input grInput id="notice-show-from" type="datetime-local" [ngModel]="showFrom()" (ngModelChange)="showFrom.set($event)" />
+      </gr-form-field>
+      <gr-form-field label="Show until" for="notice-show-until" hint="Leave empty to show the notice until you delete it."
+        [invalid]="!!showUntilError()" [error]="showUntilError() ?? ''">
+        <input grInput id="notice-show-until" type="datetime-local" [ngModel]="showUntil()" (ngModelChange)="showUntil.set($event)" />
+      </gr-form-field>
+    </div>
+    <div class="notice-preview">
+      <span class="notice-preview__label">Preview</span>
+      <gr-message-banner [type]="levels[level()].banner" [icon]="levels[level()].icon" [heading]="title().trim() || 'Notice title'"
+        [showCloseButton]="level() !== 'urgent'">
+        @if (message().trim()) {
+          <span class="notice-preview__message">{{ message().trim() }}</span>
+        }
+      </gr-message-banner>
+    </div>
+  </div>
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" [disabled]="saving()" (click)="noticeDialog.close()"></button>
+    <button grButton [label]="editing() ? 'Save' : 'Create notice'" icon="check" [loading]="saving()" (grSubmit)="save()"></button>
+  </div>
+</gr-dialog>

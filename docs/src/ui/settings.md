@@ -36,7 +36,9 @@ Open **Settings** from the project page.
 | HTTPS Credentials for Git | Host, username and last modified timestamp of each credential for Git fetch over HTTPS. The system does not display the password. | **Add Credential** and **Replace** take a host, a user name and either a password or an access token. **Delete** asks for confirmation first. Changes require the `manageSshKey` permission. Projects from a [Nix declaration](../reference/state.md) show a read-only list. |
 | Danger Zone | | **Regenerate Key** invalidates the old key immediately. **Delete Project** removes the project |
 
-The project settings pages share a side navigation. Navigation items include General, Members, Workers, Cache Subscriptions, Git host connections, Secrets and Event notifications. Only pages that a user can open appear in that list.
+The project settings pages share a side navigation. Navigation items include General, Members, Workers, Cache Subscriptions, Git host connections, Secrets, Event notifications and Notices. Only pages that a user can open appear in that list.
+
+The **Notices** page can store a short message to show at the top of the project page. Each notice can carry a level (Info, Warning, Urgent), a title, an optional message and an optional time window. Changes need `manageNotices` permission. Cache settings provide the same page for the cache page and need `manageCacheNotices` permission.
 
 Anyone can view every evaluation and build on a public project, signed in or not.
 
@@ -55,7 +57,7 @@ Public projects and caches also appear in lists of projects and caches, search, 
 | Visibility | Public caches hand out paths without credentials |
 | Signing Key | Current public keys and their start dates, plus retired keys. Use **Rotate Key** to make a new key pair. See [Signing Key](../concepts/caches.md#signing-key). |
 
-The items in the side navigation for cache settings also include **Members**, **Upstream Caches**, **Subscriptions** and **Webhooks**. The items on the cache page include **NARs**.
+The items in the side navigation for cache settings also include **Members**, **Upstream Caches**, **Subscriptions**, **Webhooks** and **Notices**. The items on the cache page include **NARs**.
 
 The pin button on the NARs tab can keep a path beyond garbage collection. This works regardless of gc.narTtlHours. A popup can ask whether to pin only this path or all paths that the path can reference. The Pinned column can show which user pinned a path. Filters can show only pinned paths. They can also show only unpinned paths.
 

@@ -21,6 +21,7 @@
       <gr-star-button labeled [target]="starTarget" [starredItemDisplayName]="project.display_name" [(starred)]="starred" />
     }
   </div>
+  <app-dismissible-notice-banners [scope]="{ kind: 'project', name: projectName }" />
   @if (isViewerProjectMember(project)) {
     <gr-project-readiness-card showOnlyProblemItems [project]="projectName" [projectPermissions]="project.permissions" [projectSettingsAreManagedByServer]="project.managed" />
   }

@@ -27,6 +27,7 @@ export class BinaryCacheSettingsNavigationComponent {
   private cacheAccess = injectCacheAccessData();
   private manageCacheSubscriptionsAccess = injectCacheAccessTo('manageCacheSubscriptions');
   private webhooksAccess = injectCacheAccessTo('manageCacheWebhooks');
+  private noticesAccess = injectCacheAccessTo('manageCacheNotices');
   private fetchedPendingSubscriptionRequestCount = injectPendingSubscriptionRequestCount(() => this.pendingSubscriptionRequestCount() === undefined);
 
   protected navigationLinkItems = computed<VerticalNavigationLink[]>(() => {
@@ -43,6 +44,9 @@ export class BinaryCacheSettingsNavigationComponent {
         : []),
       ...(this.webhooksAccess().canEdit
         ? [{ label: 'Event notifications', icon: 'webhook', link: links.cachePage(cache, 'webhooks') }]
+        : []),
+      ...(this.noticesAccess().canEdit
+        ? [{ label: 'Notices', icon: 'campaign', link: links.cachePage(cache, 'notices') }]
         : []),
     ];
   });

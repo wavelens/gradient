@@ -38,6 +38,12 @@ export const ADMIN_ROUTES: Routes = [
         loadComponent: () => import('./git-hosts/admin-git-hosts-tab.component').then((m) => m.AdminGitHostsTabComponent),
       },
       {
+        path: 'notices',
+        title: 'Notices · Administration',
+        data: { noticeScope: 'server' },
+        loadComponent: () => import('../notices/notices.component').then((m) => m.ScopeNoticesComponent),
+      },
+      {
         path: 'settings',
         title: 'Settings · Administration',
         loadComponent: () => import('./settings/admin-settings.component').then((m) => m.AdminSettingsComponent),
