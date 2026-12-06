@@ -65,7 +65,7 @@ The sections for each release cover only the work that admins do after an upgrad
 
 - Use `storage.backend` to select NAR storage. The values are `file` (default), `s3`, or `nix-store`.
 - The upgrade removed option `s3.enable`. S3 users need to set `storage.backend = "s3"`. Hosts that still set `s3.enable` fail at evaluation time.
-- The server does not start when `s3.bucket` has a value and `storage.backend` is `file` or `nix-store`.
+- NixOS hosts fail the system evaluation when `s3.bucket` has a value and `storage.backend` is `file` or `nix-store`. Other hosts refuse to start the server.
 - The server does not start after a change to `storage.backend` while cached paths stay in the database. Only a switch from `file` to `nix-store` on the same host and `baseDir` can preserve those paths.
 
 ## 2.1

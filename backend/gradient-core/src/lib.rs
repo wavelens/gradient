@@ -269,10 +269,14 @@ fn read_host_name() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
+fn file_storage_location(cli: &Cli, host_name: &str) -> String {
+    format!("{host_name}:{}", cli.server.base_dir.display())
+}
+
 fn storage_identity(cli: &Cli, host_name: &str) -> String {
-    let base_dir = cli.server.base_dir.display();
+    let location = file_storage_location(cli, host_name);
     match cli.nar_store_kind() {
-        NarStoreKind::File => format!("file:{host_name}:{base_dir}"),
+        NarStoreKind::File => format!("file:{location}"),
         NarStoreKind::S3 => format!(
             "s3:{}/{}/{}",
             cli.s3.endpoint.as_deref().unwrap_or("aws"),
@@ -280,7 +284,7 @@ fn storage_identity(cli: &Cli, host_name: &str) -> String {
             cli.s3.prefix
         ),
         NarStoreKind::NixStore => format!(
-            "nix-store:{host_name}:{base_dir}:{}",
+            "nix-store:{location}:{}",
             cli.nix_store.gcroots_dir.display()
         ),
     }
@@ -319,7 +323,7 @@ async fn check_storage_backend_kind(
     };
     let file_to_nix_store_on_same_base_dir = previous_kind == NarStoreKind::File
         && current == NarStoreKind::NixStore
-        && previous_location == format!("{host_name}:{}", cli.server.base_dir.display());
+        && previous_location == file_storage_location(cli, host_name);
     if previous_kind == current || file_to_nix_store_on_same_base_dir {
         return Ok(());
     }
@@ -510,12 +514,16 @@ mod tests {
 
         const HOST: &str = "host-a";
 
-        async fn ended_instance(db: &sea_orm::DatabaseConnection, storage_identity: String) {
+        async fn insert_server_instance_row(
+            db: &sea_orm::DatabaseConnection,
+            storage_identity: String,
+            ended_at: Option<chrono::NaiveDateTime>,
+        ) {
             MServerInstance {
                 id: ServerInstanceId::now_v7(),
                 lock_number: 1_000_000,
                 started_at: gradient_types::now(),
-                ended_at: Some(gradient_types::now()),
+                ended_at,
                 host_name: HOST.into(),
                 version: "test".into(),
                 storage_identity,
@@ -524,14 +532,44 @@ mod tests {
             .into_active_model()
             .insert(db)
             .await
-            .expect("the ended instance is written");
+            .expect("the server instance is written");
+        }
+
+        #[tokio::test]
+        async fn refuses_kind_switch_when_previous_instance_has_no_end() {
+            let db = shape().cached_path("hash-a", "a").into_database().await;
+            let conn = db.connection();
+            let cli = gradient_test_support::cli::test_cli();
+            let base_dir = cli.server.base_dir.display().to_string();
+            insert_server_instance_row(
+                &conn,
+                format!("file:{HOST}:{base_dir}"),
+                Some(gradient_types::now()),
+            )
+            .await;
+            insert_server_instance_row(&conn, "s3:aws/bucket/".into(), None).await;
+
+            let result = check_storage_backend_kind(&conn, &cli, HOST).await;
+            db.finish().await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(InitError::StorageKindChanged {
+                        previous: NarStoreKind::S3,
+                        current: NarStoreKind::File,
+                    })
+                ),
+                "{result:?}"
+            );
         }
 
         #[tokio::test]
         async fn refuses_kind_switch_with_cached_paths() {
             let db = shape().cached_path("hash-a", "a").into_database().await;
             let conn = db.connection();
-            ended_instance(&conn, "s3:aws/bucket/".into()).await;
+            insert_server_instance_row(&conn, "s3:aws/bucket/".into(), Some(gradient_types::now()))
+                .await;
             let cli = gradient_test_support::cli::test_cli();
 
             let result = check_storage_backend_kind(&conn, &cli, HOST).await;
@@ -553,7 +591,8 @@ mod tests {
         async fn allows_kind_switch_without_cached_paths() {
             let db = shape().into_database().await;
             let conn = db.connection();
-            ended_instance(&conn, "s3:aws/bucket/".into()).await;
+            insert_server_instance_row(&conn, "s3:aws/bucket/".into(), Some(gradient_types::now()))
+                .await;
             let cli = gradient_test_support::cli::test_cli();
 
             let result = check_storage_backend_kind(&conn, &cli, HOST).await;
@@ -568,11 +607,21 @@ mod tests {
             let conn = db.connection();
             let mut cli = gradient_test_support::cli::test_cli();
             let base_dir = cli.server.base_dir.display().to_string();
-            ended_instance(&conn, format!("local:{HOST}:{base_dir}")).await;
+            insert_server_instance_row(
+                &conn,
+                format!("local:{HOST}:{base_dir}"),
+                Some(gradient_types::now()),
+            )
+            .await;
             cli.storage.backend = NarStoreKind::NixStore;
 
             let same_base_dir = check_storage_backend_kind(&conn, &cli, HOST).await;
-            ended_instance(&conn, format!("file:{HOST}:/elsewhere")).await;
+            insert_server_instance_row(
+                &conn,
+                format!("file:{HOST}:/elsewhere"),
+                Some(gradient_types::now()),
+            )
+            .await;
             let other_base_dir = check_storage_backend_kind(&conn, &cli, HOST).await;
             db.finish().await;
 
