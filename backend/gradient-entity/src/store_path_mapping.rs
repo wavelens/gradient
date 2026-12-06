@@ -48,6 +48,10 @@ pub trait StorePathMapping: Send + Sync {
     fn inbound(&self, context: MappingContext, hash: StoreHash) -> StoreHash;
     fn outbound(&self, context: MappingContext, hash: StoreHash) -> StoreHash;
     fn inbound_prefix(&self, context: MappingContext, prefix: &str) -> Option<String>;
+
+    fn preserves_hashes(&self) -> bool {
+        false
+    }
 }
 
 impl fmt::Debug for dyn StorePathMapping {
@@ -70,6 +74,10 @@ impl StorePathMapping for IdentityMapping {
 
     fn inbound_prefix(&self, _context: MappingContext, prefix: &str) -> Option<String> {
         Some(prefix.to_owned())
+    }
+
+    fn preserves_hashes(&self) -> bool {
+        true
     }
 }
 

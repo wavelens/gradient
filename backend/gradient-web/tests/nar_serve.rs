@@ -121,19 +121,35 @@ async fn nar_serve_streams_stored_blob_byte_for_byte() {
 
 #[tokio::test]
 async fn nar_route_streams_chunked_when_size_unknown() {
-    let cli = test_cli();
+    use futures::TryStreamExt as _;
+    use gradient_storage::nix_store::{GcRootSymlinkDirectory, NixDaemonStore};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("store");
+    let path = format!("{STORE_HASH}-hello");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(store_dir.join(&path), blob()).unwrap();
+    let nar: Vec<u8> = harmonia_file_nar::NarByteStream::new(store_dir.join(&path))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .concat();
     let db = mock_db()
         .append_query_results([vec![cache_row()]])
-        .append_query_results([vec![served(STORE_HASH)]])
+        .append_query_results([vec![gradient_entity::cached_path::Model {
+            nar_object_storage_key: format!("/nix/store/{path}"),
+            file_hash: None,
+            ..served(STORE_HASH)
+        }]])
         .into_connection();
-    let nar_storage = NarStore::local(&cli.server.base_dir)
-        .expect("create test NarStore")
-        .with_unknown_stream_size();
-    let data = blob();
-    nar_storage
-        .put(STORE_HASH, data.clone())
-        .await
-        .expect("seed NAR blob");
+    let nar_storage = NarStore::nix_store(
+        &tmp.path().join("base"),
+        NixDaemonStore::connect(&tmp.path().join("daemon.sock"), 1).unwrap(),
+        GcRootSymlinkDirectory::open(&tmp.path().join("gcroots"), &store_dir).unwrap(),
+        &store_dir,
+        1,
+    )
+    .unwrap();
     let state = TestState::new().web_db(db).nar_storage(nar_storage).build();
     let traffic = state.memory.cache_traffic.clone();
 
@@ -151,10 +167,11 @@ async fn nar_route_streams_chunked_when_size_unknown() {
         resp.maybe_header("content-length").is_none(),
         "an unknown size must not claim a Content-Length",
     );
-    assert_eq!(resp.as_bytes().as_ref(), data.as_slice());
+    let body = resp.as_bytes();
+    assert_eq!(zstd::decode_all(body.as_ref()).unwrap(), nar);
     let recorded = traffic.take();
     assert_eq!(recorded.len(), 1, "{recorded:?}");
-    assert_eq!(recorded[0].2.bytes, data.len() as i64);
+    assert_eq!(recorded[0].2.bytes, body.len() as i64);
     assert_eq!(recorded[0].2.nars, 1);
 }
 

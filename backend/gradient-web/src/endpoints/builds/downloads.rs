@@ -20,9 +20,7 @@ use axum::{Extension, Json};
 use gradient_core::ServerState;
 use gradient_db::WebDb;
 use gradient_storage::NarStore;
-use gradient_storage::nar_extract::{
-    ExtractError, Extracted, extract_path_from_reader, nar_reader_from_stream,
-};
+use gradient_storage::nar_extract::{ExtractError, Extracted, extract_path_from_reader};
 use gradient_types::*;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -139,8 +137,8 @@ async fn product_response(
     let output_root = output_path.full();
     let rel = relative_in_output(&product.path, &output_root);
 
-    let stream = match nar_storage.get_stream(nar_object_storage_key).await {
-        Ok(Some((_size, stream))) => stream,
+    let reader = match nar_storage.open_uncompressed(nar_object_storage_key).await {
+        Ok(Some(reader)) => reader,
         Ok(None) => {
             tracing::warn!(%build_id, %filename, nar_object_storage_key, "NAR not found in nar_storage");
             return Ok(None);
@@ -151,7 +149,7 @@ async fn product_response(
         }
     };
 
-    match extract_path_from_reader(nar_reader_from_stream(stream), &rel).await {
+    match extract_path_from_reader(reader, &rel).await {
         Ok(Extracted::File { contents, .. }) => {
             tracing::info!(%build_id, %filename, file_size = contents.len(), "Successfully extracted file for download");
             let headers = build_product_headers(filename, &product.subtype);

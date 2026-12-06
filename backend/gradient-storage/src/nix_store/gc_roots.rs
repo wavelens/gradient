@@ -7,9 +7,11 @@
 use anyhow::{Context as _, Result};
 use harmonia_store_path::StorePath;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct GcRootSymlinkDirectory {
     dir_path: PathBuf,
     store_dir: PathBuf,
@@ -68,7 +70,7 @@ impl GcRootSymlinkDirectory {
         }
     }
 
-    pub fn list_shard(&self, shard: &str) -> Result<Vec<StorePath>> {
+    pub fn list_shard(&self, shard: &str) -> Result<Vec<(StorePath, i64)>> {
         let prefix_directory = self.prefix_directory(shard);
         let entries = match std::fs::read_dir(&prefix_directory) {
             Ok(entries) => entries,
@@ -95,7 +97,13 @@ impl GcRootSymlinkDirectory {
                 .to_str()
                 .and_then(|name| StorePath::from_base_path(name).ok())
             {
-                paths.push(path);
+                let metadata = entry.metadata().with_context(|| {
+                    format!(
+                        "List the directories of GC roots {}",
+                        prefix_directory.display()
+                    )
+                })?;
+                paths.push((path, metadata.mtime()));
             }
         }
         Ok(paths)
@@ -183,7 +191,13 @@ mod tests {
         )
         .expect("leftover temp symlink");
 
-        assert_eq!(roots.list_shard("ab").expect("list"), vec![hello]);
+        let listed: Vec<StorePath> = roots
+            .list_shard("ab")
+            .expect("list")
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(listed, vec![hello]);
         assert!(roots.list_shard("zz").expect("missing shard").is_empty());
     }
 }

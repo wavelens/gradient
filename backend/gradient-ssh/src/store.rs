@@ -312,13 +312,15 @@ impl DaemonStore for CacheStore {
                 return Err(err(format!("{path} is not in the project caches")));
             };
 
-            crate::nar::open_raw(
-                &self.session.handles.db.storage.nar_storage,
-                &served.nar_object_storage_key,
-            )
-            .await
-            .map_err(err)?
-            .ok_or_else(|| err(format!("{path} has no stored NAR")))
+            self.session
+                .handles
+                .db
+                .storage
+                .nar_storage
+                .open_uncompressed(&served.nar_object_storage_key)
+                .await
+                .map_err(err)?
+                .ok_or_else(|| err(format!("{path} has no stored NAR")))
         }
         .empty_logs()
     }
@@ -854,6 +856,43 @@ mod tests {
         );
         drop(client);
         readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn ssh_nar_from_path_reads_store_path_directly() {
+        use gradient_storage::nix_store::{GcRootSymlinkDirectory, NixDaemonStore};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store_dir = tmp.path().join("store");
+        std::fs::create_dir_all(&store_dir).expect("store dir");
+        std::fs::write(store_dir.join(hello().to_string()), b"from the host store")
+            .expect("store path");
+        let nar_storage = gradient_storage::NarStore::nix_store(
+            &tmp.path().join("base"),
+            NixDaemonStore::connect(&tmp.path().join("daemon.sock"), 1).expect("daemon"),
+            GcRootSymlinkDirectory::open(&tmp.path().join("gcroots"), &store_dir).expect("roots"),
+            &store_dir,
+            1,
+        )
+        .expect("nix store");
+        let mut row = served_row();
+        row.insert(
+            "nar_object_storage_key".to_owned(),
+            Value::from(format!("/nix/store/{HASH}-hello")),
+        );
+        let db = mock_db()
+            .append_query_results([vec![row]])
+            .into_connection();
+        let state = TestState::new().web_db(db).nar_storage(nar_storage);
+        let (_server, mut client) = connect(session_in(state).await).await;
+
+        let reader = client.nar_from_path(&hello()).await.expect("nar");
+        let mut nar = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut std::pin::pin!(reader), &mut nar)
+            .await
+            .expect("read");
+
+        assert_eq!(nar, nar_of(b"from the host store").await);
     }
 
     #[tokio::test]
