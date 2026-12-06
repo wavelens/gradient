@@ -6,6 +6,7 @@
 
 use crate::debug_index::DebugIndex;
 use crate::eval_cache::EvalCacheSweep;
+use crate::nar::staged_import::StagedNarImportLoop;
 use crate::pushed_store_path_signature_placeholder_insert::PushedStorePathSignaturePlaceholderInsertPass;
 use crate::signature_backfill_pass::StartedSigningSubscriptionSignatureBackfillPass;
 use crate::signatures::{SignSweep, SignSweepPublishAndSigningGapWithDelayedWake};
@@ -16,6 +17,7 @@ use gradient_core::ServerState;
 use gradient_db::DbContext;
 use gradient_db::fleet_pass::{FleetPass, OncePerPeriodPass};
 use gradient_graph::Graph;
+use gradient_types::NarStoreKind;
 use gradient_util::supervision::{ChildSpec, Pass, PassError};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -30,7 +32,7 @@ fn once_per_period<P: Pass>(state: &ServerState, fleet_pass: FleetPass, pass: P)
 pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
     let config = &state.config;
     let secs = |s: std::num::NonZeroU64| Duration::from_secs(s.get());
-    vec![
+    let mut specs = vec![
         once_per_period(
             state,
             FleetPass::CacheMaintenance,
@@ -113,7 +115,14 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             config: Arc::clone(config),
             period: secs(config.gc.interval_secs),
         }),
-    ]
+    ];
+    if state.nar_storage.kind() == NarStoreKind::NixStore {
+        specs.push(ChildSpec::pass(StagedNarImportLoop::new(
+            state.db(),
+            Arc::clone(&state.graph),
+        )));
+    }
+    specs
 }
 
 struct StorageMaintenance {

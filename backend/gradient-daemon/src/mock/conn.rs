@@ -30,7 +30,7 @@ use harmonia_store_derivation::derived_path::{DerivedPath, OutputName, SingleDer
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
 use harmonia_store_path::{StorePath, StorePathHash, StorePathSet};
 use harmonia_utils_signature::Signature;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
 use std::io::Cursor;
 use std::pin::Pin;
@@ -127,6 +127,19 @@ impl MockConn {
             }
         }
 
+        let racing_variant = self
+            .state
+            .next_import_nar_by_path
+            .lock()
+            .expect("queued variant NARs")
+            .remove(&info.path);
+        if let Some(variant) = racing_variant {
+            let variant_info = MockStore::describe(&variant, BTreeSet::new(), None, None);
+            self.state
+                .store
+                .register(&info.path, &variant, variant_info, Origin::Built)
+                .await?;
+        }
         self.state
             .store
             .register(&info.path, &nar, info.info.clone(), Origin::Imported)
