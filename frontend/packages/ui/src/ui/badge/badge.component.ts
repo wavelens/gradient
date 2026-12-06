@@ -10,7 +10,7 @@ import { BadgeSeverity } from '../types';
 @Component({
   selector: 'gr-badge',
   standalone: true,
-  template: `<span class="badge" [class]="'is-' + severity()">@if (showStatusDot()) {<span class="badge__status-dot"></span>}<ng-content></ng-content></span>`,
+  template: `<span class="badge" [class]="'is-' + severity()">@if (showStatusDot()) {<span class="badge__status-dot"></span>}<span class="badge__label"><ng-content></ng-content></span></span>`,
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './badge.component.scss',
 })

@@ -13,6 +13,7 @@ import {
   SelectButtonComponent,
   AutoCompleteComponent,
   MenuComponent,
+  MenuButtonComponent,
   MenuItem,
   PopoverComponent,
   TooltipDirective,
@@ -48,7 +49,7 @@ function echoSource(): TerminalSource {
   standalone: true,
   imports: [
     FormsModule, ButtonComponent, CheckboxComponent, SelectComponent, SelectButtonComponent,
-    AutoCompleteComponent, MenuComponent, PopoverComponent, TooltipDirective, InputDirective,
+    AutoCompleteComponent, MenuComponent, MenuButtonComponent, PopoverComponent, TooltipDirective, InputDirective,
     FormFieldComponent, LabelHelpComponent, DialogComponent, PasswordInputComponent, NameFieldComponent,
     TabSwitchComponent, TableComponent, SettingsSectionComponent, SubmitDirective, TerminalComponent,
   ],

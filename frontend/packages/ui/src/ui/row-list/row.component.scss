@@ -10,6 +10,7 @@
 // Inside a list it becomes a card, and only then does it paint.
 .row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: $spacing-md;
@@ -78,7 +79,7 @@
 
 .row-info {
   display: flex;
-  flex: 1;
+  flex: 1 1 18rem;
   align-items: center;
   gap: $spacing-md;
   min-width: 0;
@@ -121,9 +122,12 @@
 
 .row-actions {
   display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: $spacing-sm;
-  flex-shrink: 0;
+  margin-left: auto;
 }
 
 @media (max-width: $breakpoint-sm) {
