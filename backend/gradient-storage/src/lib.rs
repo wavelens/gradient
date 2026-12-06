@@ -19,6 +19,7 @@ pub mod log_chunk;
 mod multipart;
 pub mod nar;
 pub mod nar_extract;
+pub mod nix_store;
 pub mod partial;
 pub mod passthrough;
 mod s3_http_transport_with_stall_failure;

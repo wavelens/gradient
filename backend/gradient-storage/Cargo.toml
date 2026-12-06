@@ -32,6 +32,8 @@ futures                        = { workspace = true }
 harmonia-file-nar              = { workspace = true }
 harmonia-store-content-address = { workspace = true }
 harmonia-store-path            = { workspace = true }
+harmonia-store-path-info       = { workspace = true }
+harmonia-store-remote          = { workspace = true }
 harmonia-utils-hash            = { workspace = true }
 hex                            = { workspace = true }
 http                           = { workspace = true }
@@ -55,6 +57,7 @@ tar               = { workspace = true }
 xz2               = { workspace = true }
 
 [dev-dependencies]
+gradient-daemon = { workspace = true, features = ["mock"] }
 gradient-util = { workspace = true, features = ["test-functions"] }
 gradient-wire = { workspace = true, features = ["testing"] }
 tokio         = { workspace = true, features = ["macros", "rt"] }
