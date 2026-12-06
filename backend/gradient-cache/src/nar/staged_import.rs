@@ -207,19 +207,12 @@ impl StagedNarImportLoop {
             made_valid_paths: HashSet::new(),
         };
         let mut retry_later = Vec::new();
-        let mut waiting = self
-            .import_queued_nars(host, &mut state, pending, &mut counts, &mut retry_later)
-            .await?;
-        if !waiting.is_empty() {
-            self.fetch_unprovided_references(&mut state, &waiting)
-                .await?;
-            let pending = waiting.into_iter().map(|(import, _)| import).collect();
-            waiting = self
-                .import_queued_nars(host, &mut state, pending, &mut counts, &mut retry_later)
-                .await?;
-        }
-        counts.waiting = waiting.len() + retry_later.len();
+        let waiting = self
+            .import_nars_and_retry_waiting(host, &mut state, pending, &mut counts, &mut retry_later)
+            .await;
         mark_nar_imports_due(db, &state.made_valid_paths).await?;
+        let waiting = waiting?;
+        counts.waiting = waiting.len() + retry_later.len();
         self.schedule_next_attempts(waiting, retry_later).await?;
 
         if counts.imported > 0 {
@@ -231,6 +224,26 @@ impl StagedNarImportLoop {
             );
         }
         Ok(counts)
+    }
+
+    async fn import_nars_and_retry_waiting(
+        &self,
+        host: &HostNixStore,
+        state: &mut ImportPassState,
+        pending: Vec<QueuedNarImport>,
+        counts: &mut ImportPassCounts,
+        retry_later: &mut Vec<(QueuedNarImport, String)>,
+    ) -> Result<Vec<WaitingImport>> {
+        let waiting = self
+            .import_queued_nars(host, state, pending, counts, retry_later)
+            .await?;
+        if waiting.is_empty() {
+            return Ok(waiting);
+        }
+        self.fetch_unprovided_references(state, &waiting).await?;
+        let pending = waiting.into_iter().map(|(import, _)| import).collect();
+        self.import_queued_nars(host, state, pending, counts, retry_later)
+            .await
     }
 
     async fn import_queued_nars(
@@ -252,14 +265,19 @@ impl StagedNarImportLoop {
                         error = failure,
                         "Import of a queued NAR into the Nix store does not succeed. Later attempts retry the import."
                     );
-                    state
-                        .reconnect_and_register_temp_gc_roots(&host.daemon)
-                        .await?;
+                    if state.connection.is_connection_error() {
+                        state
+                            .reconnect_and_register_temp_gc_roots(&host.daemon)
+                            .await?;
+                    }
                     ImportOutcome::RetryLater(failure)
                 }
             };
             match outcome {
-                ImportOutcome::Imported => counts.imported += 1,
+                ImportOutcome::Imported => {
+                    self.cached_path_added_to_store(&import).await?;
+                    counts.imported += 1;
+                }
                 ImportOutcome::Blocked(reason) => {
                     block_import_permanently(&self.db.worker_db, import.cached_path.id, &reason)
                         .await?;
@@ -285,7 +303,6 @@ impl StagedNarImportLoop {
                 Some(nar_hash) if nar_hash == metadata.nar_hash => {
                     state.connection.root_existing(path, &host.roots).await?;
                     state.unrooted_store_paths.remove(path);
-                    self.cached_path_added_to_store(import).await?;
                     state.made_valid_paths.insert(path.clone());
                     return Ok(ImportOutcome::Imported);
                 }
@@ -328,7 +345,6 @@ impl StagedNarImportLoop {
         }
         host.roots.add(path)?;
         state.unrooted_store_paths.remove(path);
-        self.cached_path_added_to_store(import).await?;
         state.made_valid_paths.insert(path.clone());
         Ok(ImportOutcome::Imported)
     }
@@ -562,9 +578,11 @@ impl StagedNarImportLoop {
                 error = format!("{add_error:#}"),
                 "Can't add a reference from an upstream cache to the Nix store."
             );
-            state
-                .reconnect_and_register_temp_gc_roots(&host.daemon)
-                .await?;
+            if state.connection.is_connection_error() {
+                state
+                    .reconnect_and_register_temp_gc_roots(&host.daemon)
+                    .await?;
+            }
             return Ok(false);
         }
         state.unrooted_store_paths.insert(path.clone());
@@ -1752,6 +1770,58 @@ mod tests {
         assert_eq!(failed.attempts, 1);
         assert!(failed.last_error.is_some());
         assert!(failed.next_attempt_at.expect("retried later") > before);
+        assert_eq!(
+            journal_connections(&setup, "add_temp_root", &unrootable.0.path),
+            journal_connections(&setup, "add_to_store_nar", &healthy.0.path)
+        );
+        setup.finish().await;
+    }
+
+    #[tokio::test]
+    async fn ends_pass_when_graph_writer_fails_and_still_wakes_dependents() {
+        let setup = ImportLoopTestSetup::start().await;
+        let first = make_single_file_nar_with_metadata(make_test_store_path(27, "first"), vec![]);
+        let second = make_single_file_nar_with_metadata(make_test_store_path(28, "second"), vec![]);
+        let dependent = make_single_file_nar_with_metadata(
+            make_test_store_path(29, "dependent"),
+            vec![first.0.path.clone()],
+        );
+        let first_id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &first.0, &first.1, earlier(20))
+            .await;
+        let second_id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &second.0, &second.1, earlier(10))
+            .await;
+        let dependent_id = setup
+            .insert_cached_nar_and_queued_import(
+                setup.cache,
+                &dependent.0,
+                &dependent.1,
+                earlier(-600),
+            )
+            .await;
+        setup
+            .db
+            .execute(&format!(
+                "UPDATE nar_awaiting_store_path SET attempts = 2, last_error = 'missing' \
+                 WHERE cached_path_id = '{dependent_id}'; \
+                 CREATE FUNCTION refuse_queue_delete() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'graph writer test failure'; END $$; \
+                 CREATE TRIGGER refuse_queue_delete BEFORE DELETE ON nar_awaiting_store_path \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_queue_delete();"
+            ))
+            .await;
+
+        assert!(setup.import_loop.run_once().await.is_err());
+
+        assert_eq!(setup.add_to_store_nar_count(), 1);
+        for id in [first_id, second_id] {
+            let row = read_queued_nar_import(&setup, id).await;
+            assert_eq!((row.attempts, row.last_error), (0, None));
+        }
+        let woken = read_queued_nar_import(&setup, dependent_id).await;
+        assert_eq!((woken.attempts, woken.last_error), (0, None));
+        assert!(woken.next_attempt_at.expect("due") <= gradient_types::now());
         setup.finish().await;
     }
 
