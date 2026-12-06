@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +18,8 @@ pub struct Model {
     pub cached_path_id: CachedPathId,
     pub attempts: i32,
     pub last_error: Option<String>,
-    pub next_attempt_at: Option<DateTimeUtc>,
-    pub created_at: DateTimeUtc,
+    pub next_attempt_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
