@@ -128,4 +128,14 @@ assert !lib.any (lib.hasInfix "s3.bucket") (evaluateGradientSystemAssertionMessa
   storage.backend = "s3";
 });
 assert !lib.any (lib.hasInfix "s3.bucket") (evaluateGradientSystemAssertionMessages { });
+assert lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
+  storage.backend = "nix-store";
+  nixStore.gcrootsDir = "/var/lib/gradient/roots";
+});
+assert !lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
+  storage.backend = "nix-store";
+});
+assert !lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
+  nixStore.gcrootsDir = "/var/lib/gradient/roots";
+});
 pkgs.runCommand "state-option-evaluation-check" { } "touch $out"
