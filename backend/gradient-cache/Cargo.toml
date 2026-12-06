@@ -29,6 +29,7 @@ server = [
     "dep:gradient-util",
     "dep:gradient-types",
     "dep:gradient-entity",
+    "dep:harmonia-store-path",
     "dep:base64",
     "dep:chrono",
     "dep:futures",
@@ -54,6 +55,7 @@ gradient-storage = { workspace = true }
 gradient-util = { workspace = true, optional = true }
 gradient-types = { workspace = true, optional = true }
 gradient-entity = { workspace = true, optional = true }
+harmonia-store-path = { workspace = true, optional = true }
 
 anyhow              = { workspace = true }
 async-trait         = { workspace = true }
@@ -76,6 +78,9 @@ mockall      = { workspace = true }
 tempfile     = { workspace = true }
 gradient-notify = { workspace = true }
 gradient-fixtures = { workspace = true }
+gradient-daemon = { workspace = true, features = ["mock"] }
+ed25519-compact = { workspace = true }
+harmonia-utils-hash = { workspace = true }
 gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 tokio        = { workspace = true, features = ["macros"] }

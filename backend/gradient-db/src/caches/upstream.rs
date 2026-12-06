@@ -21,7 +21,14 @@ use sea_orm::{
     TransactionTrait,
 };
 
-use gradient_types::ids::{CacheId, CacheUpstreamId, DerivationId, EvaluationId, ProjectId};
+use gradient_entity::cached_path_signature::{
+    Column as CCachedPathSignature, Entity as ECachedPathSignature,
+};
+use std::collections::{HashMap, HashSet};
+
+use gradient_types::ids::{
+    CacheId, CacheUpstreamId, CachedPathId, DerivationId, EvaluationId, ProjectId,
+};
 use gradient_util::http_base_url::{
     ValidatedHttpBaseUrl,
     upstream_cache_url_for_display_without_username_password_query_and_fragment,
@@ -603,6 +610,43 @@ pub async fn of_cache<C: ConnectionTrait>(
         .filter(CCacheUpstream::Cache.eq(cache))
         .all(db)
         .await
+}
+
+pub async fn active_upstream_caches_by_cached_path_id<C: ConnectionTrait>(
+    db: &C,
+    cached_paths: &[CachedPathId],
+) -> Result<HashMap<CachedPathId, Vec<MCacheUpstream>>, DbErr> {
+    let claims: Vec<(CachedPathId, CacheId)> = ECachedPathSignature::find()
+        .select_only()
+        .column(CCachedPathSignature::CachedPath)
+        .column(CCachedPathSignature::Cache)
+        .filter(CCachedPathSignature::CachedPath.is_in(cached_paths.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let claiming_caches: HashSet<CacheId> = claims.iter().map(|(_, cache)| *cache).collect();
+    let mut upstreams_by_cache: HashMap<CacheId, Vec<MCacheUpstream>> = HashMap::new();
+    for upstream in ECacheUpstream::find()
+        .filter(CCacheUpstream::Cache.is_in(claiming_caches))
+        .filter(CCacheUpstream::Active.eq(true))
+        .all(db)
+        .await?
+    {
+        upstreams_by_cache
+            .entry(upstream.cache)
+            .or_default()
+            .push(upstream);
+    }
+    let mut upstreams_by_cached_path: HashMap<CachedPathId, Vec<MCacheUpstream>> = HashMap::new();
+    for (cached_path, cache) in claims {
+        if let Some(upstreams) = upstreams_by_cache.get(&cache) {
+            upstreams_by_cached_path
+                .entry(cached_path)
+                .or_default()
+                .extend(upstreams.iter().cloned());
+        }
+    }
+    Ok(upstreams_by_cached_path)
 }
 
 pub const MAX_UPSTREAM_CACHE_COUNT: usize = 32;

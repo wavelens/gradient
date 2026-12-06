@@ -11,6 +11,7 @@ use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_path_info::{NarHash, UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
+use harmonia_utils_hash::fmt::Any;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -26,6 +27,41 @@ pub struct NarPathMetadata {
     pub references: Vec<StorePath>,
     pub deriver: Option<StorePath>,
     pub ca: Option<ContentAddress>,
+}
+
+pub fn parse_nar_path_metadata<'a>(
+    path: &str,
+    nar_hash: &str,
+    nar_size: u64,
+    references: impl IntoIterator<Item = &'a str>,
+    deriver: Option<&str>,
+    ca: Option<&str>,
+) -> Result<NarPathMetadata> {
+    let store_path = |text: &str| {
+        let base_name = text.rsplit('/').next().unwrap_or(text);
+        StorePath::from_base_path(base_name)
+            .map_err(|e| anyhow!("{text} is not a valid store path: {e}"))
+    };
+    Ok(NarPathMetadata {
+        path: store_path(path)?,
+        nar_hash: nar_hash
+            .parse::<Any<NarHash>>()
+            .map_err(|e| anyhow!("{nar_hash} is not a valid NAR hash: {e}"))?
+            .into_hash(),
+        nar_size,
+        references: references
+            .into_iter()
+            .filter(|reference| !reference.is_empty())
+            .map(store_path)
+            .collect::<Result<_>>()?,
+        deriver: deriver.map(store_path).transpose()?,
+        ca: ca
+            .map(|ca| {
+                ca.parse::<ContentAddress>()
+                    .map_err(|e| anyhow!("{ca} is not a valid content address: {e}"))
+            })
+            .transpose()?,
+    })
 }
 
 impl NarPathMetadata {
@@ -190,6 +226,32 @@ mod tests {
         make_single_file_nar_with_metadata, start_mock_daemon, store_path_from_hash_char,
     };
     use gradient_daemon::mock::MockBackend;
+    use harmonia_utils_hash::fmt::HashFormat as _;
+
+    #[test]
+    fn parses_text_fields_into_metadata() {
+        let (expected, _) = make_single_file_nar_with_metadata(
+            store_path_from_hash_char('b', "b"),
+            vec![store_path_from_hash_char('a', "a")],
+        );
+        let nar_hash = expected.nar_hash.as_base32().to_string();
+
+        let parsed = parse_nar_path_metadata(
+            &format!("/nix/store/{}", expected.path),
+            &nar_hash,
+            expected.nar_size,
+            [
+                format!("/nix/store/{}", expected.references[0]).as_str(),
+                "",
+            ],
+            None,
+            None,
+        )
+        .expect("parsed");
+
+        assert_eq!(parsed, expected);
+        assert!(parse_nar_path_metadata("b-b", &nar_hash, 1, [], None, None).is_err());
+    }
 
     fn connection_ids_for_operation(backend: &MockBackend, op: &str) -> Vec<u64> {
         backend

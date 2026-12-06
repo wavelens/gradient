@@ -15,12 +15,13 @@ path = "src/lib.rs"
 doctest = false
 
 [features]
-testing = []
+testing = ["dep:gradient-daemon", "gradient-daemon/mock"]
 
 [lints]
 workspace = true
 
 [dependencies]
+gradient-daemon = { workspace = true, features = ["mock"], optional = true }
 gradient-types = { workspace = true }
 gradient-wire = { workspace = true }
 gradient-util  = { workspace = true }
@@ -46,7 +47,7 @@ rkyv                           = { workspace = true }
 tempfile                       = { workspace = true }
 thiserror                      = { workspace = true }
 tokio                          = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
-tokio-util                     = { workspace = true, features = ["io"] }
+tokio-util                     = { workspace = true, features = ["io", "io-util"] }
 nix                            = { workspace = true }
 tracing                        = { workspace = true }
 uuid                           = { workspace = true }

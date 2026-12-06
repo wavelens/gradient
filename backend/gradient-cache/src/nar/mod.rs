@@ -8,3 +8,5 @@
 pub(crate) mod expiry;
 #[cfg(feature = "server")]
 pub(crate) mod shard_repair;
+#[cfg(feature = "server")]
+pub(crate) mod staged_import;

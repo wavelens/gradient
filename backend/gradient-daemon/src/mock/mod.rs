@@ -36,6 +36,7 @@ pub struct MockState {
     pub hangs: Mutex<HashMap<String, Arc<Notify>>>,
     pub attempts: Mutex<HashMap<String, u32>>,
     pub running: Mutex<BTreeMap<String, u32>>,
+    pub next_import_nar_by_path: Mutex<HashMap<StorePath, Vec<u8>>>,
 }
 
 pub struct MockBackend(pub Arc<MockState>);
@@ -94,6 +95,7 @@ impl MockBackend {
             hangs: Mutex::default(),
             attempts: Mutex::default(),
             running: Mutex::default(),
+            next_import_nar_by_path: Mutex::default(),
         });
         seed_present(&state).await?;
         Ok(Arc::new(Self(state)))

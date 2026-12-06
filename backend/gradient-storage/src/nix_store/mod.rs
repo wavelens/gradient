@@ -5,10 +5,14 @@
  */
 
 mod daemon;
+mod decompress;
 mod gc_roots;
 mod serve;
 
-pub use self::daemon::{DaemonConnection, NarPathMetadata, NixDaemonStore};
+pub use self::daemon::{
+    DaemonConnection, NarPathMetadata, NixDaemonStore, parse_nar_path_metadata,
+};
+pub use self::decompress::decompress_nar;
 pub use self::gc_roots::GcRootSymlinkDirectory;
 pub use self::serve::{store_path_nar_reader, store_path_to_zstd_nar};
 
@@ -84,10 +88,10 @@ impl HostNixStore {
     }
 }
 
-#[cfg(test)]
-pub(crate) use self::nix_store_test_setup::*;
+#[cfg(any(test, feature = "testing"))]
+pub use self::nix_store_test_setup::*;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 mod nix_store_test_setup {
     use super::*;
     use crate::NarStore;
@@ -99,7 +103,7 @@ mod nix_store_test_setup {
     use std::sync::Arc;
     use tokio::task::JoinSet;
 
-    pub(crate) async fn start_mock_daemon(
+    pub async fn start_mock_daemon(
         tmp: &tempfile::TempDir,
     ) -> (
         Arc<MockBackend>,
@@ -128,30 +132,46 @@ mod nix_store_test_setup {
         (backend, store, server)
     }
 
-    pub(crate) async fn start_mock_nix_daemon_store(
+    pub async fn start_mock_nix_daemon_store(
         tmp: &tempfile::TempDir,
     ) -> (NarStore, JoinSet<anyhow::Result<()>>) {
-        let (_backend, daemon, server) = start_mock_daemon(tmp).await;
+        let (_backend, store, server) = start_mock_nix_daemon_store_with_backend(tmp).await;
+        (store, server)
+    }
+
+    pub async fn start_mock_nix_daemon_store_with_backend(
+        tmp: &tempfile::TempDir,
+    ) -> (Arc<MockBackend>, NarStore, JoinSet<anyhow::Result<()>>) {
+        let (backend, daemon, server) = start_mock_daemon(tmp).await;
         let store_dir = tmp.path().join("store/nix/store");
         std::fs::create_dir_all(&store_dir).expect("store dir");
         let roots =
             GcRootSymlinkDirectory::open(&tmp.path().join("gcroots"), &store_dir).expect("roots");
         let store = NarStore::nix_store(&tmp.path().join("base"), daemon, roots, &store_dir, 1)
             .expect("nix store");
-        (store, server)
+        (backend, store, server)
     }
 
-    pub(crate) fn store_path_from_hash_char(hash_char: char, name: &str) -> StorePath {
+    pub fn store_path_from_hash_char(hash_char: char, name: &str) -> StorePath {
         StorePath::from_base_path(&format!("{}-{name}", hash_char.to_string().repeat(32)))
             .expect("store path")
     }
 
-    pub(crate) fn make_single_file_nar_with_metadata(
+    pub fn make_single_file_nar_with_metadata(
         path: StorePath,
         references: Vec<StorePath>,
     ) -> (NarPathMetadata, Bytes) {
+        let contents = path.to_string().into_bytes();
+        make_single_file_nar_with_contents_and_metadata(path, references, contents)
+    }
+
+    pub fn make_single_file_nar_with_contents_and_metadata(
+        path: StorePath,
+        references: Vec<StorePath>,
+        contents: Vec<u8>,
+    ) -> (NarPathMetadata, Bytes) {
         let file = NarFile {
-            contents: path.to_string().into_bytes(),
+            contents,
             executable: false,
         };
         let nar = encode(&BTreeMap::from([(String::new(), file)]));
@@ -166,7 +186,7 @@ mod nix_store_test_setup {
         (metadata, nar)
     }
 
-    pub(crate) async fn add_single_file_nar_to_host_store_with_gc_root(
+    pub async fn add_single_file_nar_to_host_store_with_gc_root(
         store: &NarStore,
         hash_char: char,
     ) -> (NarPathMetadata, Bytes) {
