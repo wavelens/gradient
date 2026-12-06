@@ -32,6 +32,13 @@
   }
 </div>
 
+@if (connectionFailureReason(); as reason) {
+  <div class="worker-card__connection-error" [title]="reason">
+    <gr-icon name="error" size="sm" />
+    <span>Last connection failed: {{ reason }}</span>
+  </div>
+}
+
 <div class="worker-card-job-count-cell">
   <span class="job-count">{{ workerLoadText() }}</span>
   <span class="worker-card__load-job-count-label" [title]="jobCountStatusTitle()">{{ jobCountStatusText() }}</span>

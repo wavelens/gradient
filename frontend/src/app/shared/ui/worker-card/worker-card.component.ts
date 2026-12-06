@@ -31,7 +31,7 @@ export class WorkerCardGridComponent {}
   templateUrl: './worker-card.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './worker-card.component.scss',
-  host: { '[class.is-offline]': '!worker().connected' },
+  host: { '[class.is-offline]': '!worker().connected', '[class.has-error]': '!!connectionFailureReason()' },
 })
 export class WorkerCardComponent {
   worker = input.required<WorkerCardWorkerInput>();
@@ -51,9 +51,13 @@ export class WorkerCardComponent {
     const worker = this.worker();
     if (this.liveReportOfActiveWorker()) return 'Running jobs';
     if (!worker.active) return '';
-    if (worker.connected) return 'No jobs for this project';
-    if (worker.last_error && this.showWorkerLastConnectionErrorReason()) return `last error: ${worker.last_error.reason}`;
-    return '';
+    return worker.connected ? 'No jobs for this project' : '';
+  });
+
+  protected readonly connectionFailureReason = computed(() => {
+    const worker = this.worker();
+    const shown = worker.active && !worker.connected && this.showWorkerLastConnectionErrorReason();
+    return shown ? worker.last_error?.reason ?? null : null;
   });
 
   protected readonly jobCountStatusTitle = computed(() => {

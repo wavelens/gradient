@@ -25,7 +25,7 @@
           @let expired = !key.revoked_at && isApiKeyExpired(key);
           <gr-row icon="key" [muted]="!!key.revoked_at || expired">
             {{ key.name }}
-            <gr-badge>{{ scopeBadge(key) }}</gr-badge>
+            <gr-badge [title]="scopeBadge(key)">{{ scopeBadge(key) }}</gr-badge>
             @if (key.managed) {
               <app-server-configuration-managed-lock-button />
             }
@@ -34,57 +34,33 @@
             } @else if (expired) {
               <gr-badge severity="danger">Expired</gr-badge>
             }
-            <div slot="meta">
-              <span>{{ getReadableApiKeyPermissionNamesForOwnerOnPinnedProject(key) }}</span>
-              <span>
-                · Last used: {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}
-              </span>
-              @if (key.expires_at && !key.revoked_at && !expired) {
-                <span>· Expires: {{ key.expires_at | serverDate }}</span>
-              }
+            <div slot="meta" class="api-key-meta">
+              <div [title]="getReadableApiKeyPermissionNamesForOwnerOnPinnedProject(key)">{{ getReadableApiKeyPermissionNamesForOwnerOnPinnedProject(key, 3) }}</div>
+              <div>
+                Last used {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}
+                @if (key.expires_at && !key.revoked_at && !expired) {
+                  · Expires {{ key.expires_at | serverDate }}
+                }
+              </div>
             </div>
-            <div slot="actions">
+            <div slot="actions" class="phone-icon-buttons">
               @if (!key.revoked_at && !expired) {
                 <button
                   grButton
-                  label="Access"
-                  icon="shield"
+                  icon="info"
                   severity="secondary"
+                  size="small"
+                  grTooltip="Access and usage"
+                  [attr.aria-label]="'Access and usage of ' + key.name"
                   (click)="openApiKeyAccessDialog(key)"
                 ></button>
-              }
-              @if (!key.managed) {
-                @if (!key.revoked_at && !expired) {
-                  <button
-                    grButton
-                    label="Edit"
-                    icon="edit"
-                    severity="secondary"
-                    (click)="openEditDialog(key)"
-                  ></button>
-                  <button
-                    grButton
-                    label="Regenerate"
-                    icon="refresh"
-                    severity="secondary"
-                    (click)="regenerateApiKey(key)"
-                  ></button>
-                  <button
-                    grButton
-                    label="Revoke"
-                    icon="block"
-                    severity="danger"
-                    (click)="revokeKey(key)"
-                  ></button>
+                @if (!key.managed) {
+                  <button grButton label="Edit" icon="edit" severity="secondary" size="small" (click)="openEditDialog(key)"></button>
                 }
-                <button
-                  grButton
-                  label="Delete"
-                  icon="delete"
-                  severity="danger"
-                  (click)="deleteKey(key)"
-                ></button>
+              } @else if (!key.managed) {
+                <button grButton label="Delete" icon="delete" severity="danger" size="small" (click)="deleteKey(key)"></button>
               }
+              <gr-menu-button [items]="rowActionMenus().get(key.id) ?? []" [label]="'More actions for ' + key.name" />
             </div>
           </gr-row>
         }
@@ -96,116 +72,116 @@
 <gr-dialog
   #keyDialog
   [(visible)]="showDialog"
-  width="520px"
+  width="880px"
   [header]="editingKey() ? 'Edit API Key' : 'Create API Key'"
   [error]="errorMessage()"
   [busy]="creating() || saving()"
   [confirmDiscard]="formChanges.changed()"
 >
   <div #keyForm>
-    <gr-form-field label="Name" for="key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
-      <input
-        grInput
-        id="key-name"
-        [(ngModel)]="formName"
-        placeholder="e.g. CI/CD Pipeline"
-        (keyup.enter)="saveKey()"
-      />
-    </gr-form-field>
-
-    @if (!editingKey()) {
-      <gr-form-field label="Expires in (days)" for="key-expires" [invalid]="!!expiryError()" [error]="expiryError() ?? ''">
+    <div class="two-column-dialog-body">
+      <gr-form-field label="Name" for="key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
         <input
           grInput
-          id="key-expires"
-          type="number"
-          min="1"
-          step="1"
-          [(ngModel)]="formExpiresInDays"
-          placeholder="Leave blank for no expiry"
+          id="key-name"
+          [(ngModel)]="formName"
+          placeholder="e.g. CI/CD Pipeline"
           (keyup.enter)="saveKey()"
         />
       </gr-form-field>
-    }
 
-    <gr-divider />
-
-    <gr-form-field label="Scope">
-      <gr-select-button
-        [options]="scopeOptions"
-        [(ngModel)]="formScope"
-        optionLabel="label"
-        optionValue="value"
-        (ngModelChange)="onScopeChange()"
-      />
-    </gr-form-field>
-
-    @if (formScope === 'project') {
-      <gr-form-field label="Project" for="key-project" [invalid]="!!projectError()" [error]="projectError() ?? ''">
-        <gr-select
-          inputId="key-project"
-          [options]="projectOptions()"
-          optionLabel="label"
-          optionValue="value"
-          [(ngModel)]="formProject"
-          (ngModelChange)="loadSignedInUserProjectPermissionsForProject($event)"
-          placeholder="Select a project"
-        />
-      </gr-form-field>
-    }
-
-    @if (formScope === 'cache') {
-      <gr-form-field label="Cache" for="key-cache" [invalid]="!!cacheError()" [error]="cacheError() ?? ''">
-        <gr-select
-          inputId="key-cache"
-          [options]="cacheOptions()"
-          optionLabel="label"
-          optionValue="value"
-          [(ngModel)]="formCache"
-          placeholder="Select a cache"
-        />
-      </gr-form-field>
-      @if (canCreateCache()) {
-        <p class="gr-form-aside">
-          Can't find a cache?
-          <button grButton label="Create new cache" icon="add" severity="secondary" size="small" (click)="createCacheInsteadOfPick()"></button>
-        </p>
+      @if (!editingKey()) {
+        <gr-form-field label="Expires in (days)" for="key-expires" [invalid]="!!expiryError()" [error]="expiryError() ?? ''">
+          <input
+            grInput
+            id="key-expires"
+            type="number"
+            min="1"
+            step="1"
+            [(ngModel)]="formExpiresInDays"
+            placeholder="Leave blank for no expiry"
+            (keyup.enter)="saveKey()"
+          />
+        </gr-form-field>
       }
-    }
 
-    <gr-form-field label="Allowed source IPs / CIDRs" for="key-allowed-ips" hint="One per line. Blank allows any source."
-                   [invalid]="!!allowedIpsError()" [error]="allowedIpsError() ?? ''">
-      <textarea
-        id="key-allowed-ips"
-        grInput
-        rows="3"
-        [(ngModel)]="formAllowedIps"
-        (blur)="allowedIpsTouched.set(true)"
-        placeholder="10.0.0.0/8&#10;203.0.113.5"
-      ></textarea>
-    </gr-form-field>
+      <gr-form-field label="Scope">
+        <gr-select-button
+          [options]="scopeOptions"
+          [(ngModel)]="formScope"
+          optionLabel="label"
+          optionValue="value"
+          (ngModelChange)="onScopeChange()"
+        />
+      </gr-form-field>
 
+      @if (formScope === 'project') {
+        <gr-form-field label="Project" for="key-project" [invalid]="!!projectError()" [error]="projectError() ?? ''">
+          <gr-select
+            inputId="key-project"
+            [options]="projectOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [(ngModel)]="formProject"
+            (ngModelChange)="loadSignedInUserProjectPermissionsForProject($event)"
+            placeholder="Select a project"
+          />
+        </gr-form-field>
+      }
+
+      @if (formScope === 'cache') {
+        <gr-form-field label="Cache" for="key-cache" [invalid]="!!cacheError()" [error]="cacheError() ?? ''">
+          <gr-select
+            inputId="key-cache"
+            [options]="cacheOptions()"
+            optionLabel="label"
+            optionValue="value"
+            [(ngModel)]="formCache"
+            placeholder="Select a cache"
+          />
+        </gr-form-field>
+        @if (canCreateCache()) {
+          <p class="gr-form-aside">
+            Can't find a cache?
+            <button grButton label="Create new cache" icon="add" severity="secondary" size="small" (click)="createCacheInsteadOfPick()"></button>
+          </p>
+        }
+      }
+
+      <gr-form-field class="two-column-dialog-body__wide" label="Allowed source IPs / CIDRs" for="key-allowed-ips" hint="One per line. Blank allows any source."
+                     [invalid]="!!allowedIpsError()" [error]="allowedIpsError() ?? ''">
+        <textarea
+          id="key-allowed-ips"
+          grInput
+          rows="3"
+          [(ngModel)]="formAllowedIps"
+          (blur)="allowedIpsTouched.set(true)"
+          placeholder="10.0.0.0/8&#10;203.0.113.5"
+        ></textarea>
+      </gr-form-field>
+    </div>
     <gr-divider />
-
-    @let keyCannotExceedOwnerPermissionsHint = "A key can never have more permissions than its owner's account.";
-    @if (formScope !== 'cache') {
-      <gr-form-field label="Project permissions" data-testid="key-project-permissions" [hint]="keyCannotExceedOwnerPermissionsHint" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
-        <app-permission-picker
-          [permissions]="availablePermissions()"
-          [serverWidePermissions]="formScope === 'unrestrictedScope' ? serverWidePermissions() : []"
-          [selectablePermissionIds]="getPermissionIdsUserCanGrantForKeyBeingEdited()"
-          [(selection)]="formPermissions"
-        />
-      </gr-form-field>
-    }
-    @if (formScope !== 'project') {
-      <gr-form-field label="Cache permissions" data-testid="key-cache-permissions" [hint]="formScope === 'cache' ? keyCannotExceedOwnerPermissionsHint : ''" [invalid]="formScope === 'cache' && !!permissionsError()" [error]="formScope === 'cache' ? permissionsError() ?? '' : ''">
-        <app-permission-picker
-          [permissions]="availableCachePermissions()"
-          [(selection)]="cachePermissionCheckedById"
-        />
-      </gr-form-field>
-    }
+    <div>
+      @let keyCannotExceedOwnerPermissionsHint = "A key can never have more permissions than its owner's account.";
+      @if (formScope !== 'cache') {
+        <gr-form-field label="Project permissions" data-testid="key-project-permissions" [hint]="keyCannotExceedOwnerPermissionsHint" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
+          <app-permission-picker
+            [permissions]="availablePermissions()"
+            [serverWidePermissions]="formScope === 'unrestrictedScope' ? serverWidePermissions() : []"
+            [selectablePermissionIds]="getPermissionIdsUserCanGrantForKeyBeingEdited()"
+            [(selection)]="formPermissions"
+          />
+        </gr-form-field>
+      }
+      @if (formScope !== 'project') {
+        <gr-form-field label="Cache permissions" data-testid="key-cache-permissions" [hint]="formScope === 'cache' ? keyCannotExceedOwnerPermissionsHint : ''" [invalid]="formScope === 'cache' && !!permissionsError()" [error]="formScope === 'cache' ? permissionsError() ?? '' : ''">
+          <app-permission-picker
+            [permissions]="availableCachePermissions()"
+            [(selection)]="cachePermissionCheckedById"
+          />
+        </gr-form-field>
+      }
+    </div>
   </div>
 
   <div grDialogFooter>
@@ -247,7 +223,7 @@
   </div>
 </gr-dialog>
 
-<gr-dialog header="Access by Key" [(visible)]="isApiKeyAccessDialogVisible" width="560px">
+<gr-dialog header="Access and Usage" [(visible)]="isApiKeyAccessDialogVisible" width="560px">
   @let reach = apiKeyVisibleProjectsAndCachesWithPermissionsResponse();
   <gr-load-state
     [loading]="!reach && !apiKeyReachLoadError()"
@@ -269,7 +245,7 @@
           @for (project of reach.projects; track project.name) {
             <gr-row icon="account_tree">
               {{ project.display_name || project.name }}
-              <div slot="meta">{{ permissionIdsToCommaSeparatedLabels(project.permissions) }}</div>
+              <div slot="meta">{{ summarizePermissions(project.permissions) }}</div>
             </gr-row>
           }
         </gr-row-list>
@@ -280,7 +256,7 @@
           @for (cache of reach.caches; track cache.name) {
             <gr-row icon="database">
               {{ cache.display_name || cache.name }}
-              <div slot="meta">{{ permissionIdsToCommaSeparatedLabels(cache.permissions) }}</div>
+              <div slot="meta">{{ summarizePermissions(cache.permissions) }}</div>
             </gr-row>
           }
         </gr-row-list>

@@ -39,7 +39,7 @@ import {
   FormFieldComponent,
   InputDirective,
   LoadStateComponent,
-  MenuComponent,
+  MenuButtonComponent,
   MenuItem,
   SettingsSectionComponent,
 } from '@gradient/ui/ui';
@@ -57,7 +57,7 @@ import {
     FormFieldComponent,
     InputDirective,
     LoadStateComponent,
-    MenuComponent,
+    MenuButtonComponent,
     ServerConfigurationManagedLockButtonComponent,
     SettingsSectionComponent,
     WorkerCardComponent,

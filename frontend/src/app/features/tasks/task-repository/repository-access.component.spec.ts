@@ -6,7 +6,7 @@
 
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { of, throwError } from 'rxjs';
+import { Subject, of, throwError } from 'rxjs';
 import { GitHostConnectionSummary, TaskRepositoryResponse } from '@core/models';
 import { taskRepositoryStatusRepositoryReadableWithoutGitHostConnection } from './task-repository-status-check-test-fixtures.testing';
 import { TasksService } from '@core/services/tasks.service';
@@ -86,6 +86,28 @@ describe('RepositoryAccessComponent', () => {
     expect(changed).toHaveBeenCalled();
   });
 
+  it('confirms a passing test of the saved URL until the next test or edit', () => {
+    const checkRepository = vi.fn(() => of('1a2b'));
+    const fixture = render({}, { checkRepository });
+    const el = fixture.nativeElement as HTMLElement;
+    fixture.componentInstance.testAccess();
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="saved-fetch-ok"] [role=status]')?.textContent).toContain('Gradient can fetch the repository.');
+
+    fixture.componentInstance.startEdit();
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="saved-fetch-ok"]')).toBeNull();
+  });
+
+  it('names the running test on the button', () => {
+    const fixture = render({}, { checkRepository: vi.fn(() => new Subject()) });
+    const el = fixture.nativeElement as HTMLElement;
+    fixture.componentInstance.testAccess();
+    fixture.detectChanges();
+    expect(el.textContent).toContain('Testing access…');
+    expect(el.querySelector('[data-testid="saved-fetch-ok"]')).toBeNull();
+  });
+
   it('leaves a failed fetch of the saved URL to the banner instead of repeating it', () => {
     const checkRepository = vi.fn(() => throwError(() => new ApiError('Permission denied (publickey)', 400, 'repository_unreachable')));
     const fixture = render({}, { checkRepository });
@@ -155,7 +177,7 @@ describe('RepositoryAccessComponent', () => {
     component.draftUrl.set('git://gradient.local/states');
     component.testAccess();
     expect(checkRepository).toHaveBeenCalledWith('acme', 'app', 'git://gradient.local/states');
-    expect(component.unsavedRepositoryUrlAccessTestPassed()).toBe(true);
+    expect(component.accessTestPassed()).toBe(true);
     expect(changed).not.toHaveBeenCalled();
   });
 

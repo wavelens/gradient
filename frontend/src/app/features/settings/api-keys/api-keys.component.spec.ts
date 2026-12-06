@@ -95,8 +95,21 @@ function setup(
 function buttonsByText(root: HTMLElement, text: string): HTMLButtonElement[] {
   const target = text.toLowerCase();
   return (Array.from(root.querySelectorAll('button')) as HTMLButtonElement[]).filter(
-    (el) => (el.textContent ?? '').trim().toLowerCase().includes(target),
+    (el) => `${el.textContent ?? ''} ${el.getAttribute('aria-label') ?? ''}`.trim().toLowerCase().includes(target),
   );
+}
+
+function rowMenuLabels(fixture: ComponentFixture<ApiKeysComponent>, keyId = 'k1'): string[] {
+  return (fixture.componentInstance.rowActionMenus().get(keyId) ?? []).flatMap((item) => (item.label ? [item.label.toLowerCase()] : []));
+}
+
+function clickRowAction(fixture: ComponentFixture<ApiKeysComponent>, text: string): void {
+  const root = fixture.nativeElement as HTMLElement;
+  const button = buttonsByText(root, text)[0];
+  if (button) return button.click();
+  buttonsByText(root, 'more actions')[0].click();
+  fixture.detectChanges();
+  buttonsByText(document.querySelector('[role=menu]')!, text)[0].click();
 }
 
 describe('ApiKeysComponent - loading', () => {
@@ -116,36 +129,41 @@ describe('ApiKeysComponent - loading', () => {
 });
 
 describe('ApiKeysComponent - managed-key gating', () => {
-  it('renders Edit / Revoke / Delete enabled for an unmanaged key', () => {
+  it('shows usage and Edit on an unmanaged key and keeps the rarer actions in its menu', () => {
     const fixture = setup([unmanagedKey]);
-    const editButtons = buttonsByText(fixture.nativeElement, 'edit');
-    const revokeButtons = buttonsByText(fixture.nativeElement, 'revoke');
-    const deleteButtons = buttonsByText(fixture.nativeElement, 'delete');
+    const root = fixture.nativeElement as HTMLElement;
+    expect(buttonsByText(root, 'access and usage of ci key').length).toBe(1);
+    const editButtons = buttonsByText(root, 'edit');
     expect(editButtons.length).toBe(1);
     expect(editButtons[0].disabled).toBe(false);
-    expect(revokeButtons.length).toBe(1);
-    expect(revokeButtons[0].disabled).toBe(false);
-    expect(deleteButtons.length).toBe(1);
-    expect(deleteButtons[0].disabled).toBe(false);
+    expect(buttonsByText(root, 'more actions for ci key').length).toBe(1);
+    expect(rowMenuLabels(fixture)).toEqual(['regenerate', 'revoke', 'delete']);
+  });
+
+  it('puts the permissions and the last use on separate lines', () => {
+    const lines = (setup([unmanagedKey]).nativeElement as HTMLElement).querySelectorAll('.api-key-meta > div');
+    expect(lines).toHaveLength(2);
+    expect(lines[1].textContent).toContain('Last used');
   });
 
   it('marks an expired key and offers only Delete', () => {
     const fixture = setup([{ ...unmanagedKey, expires_at: '2026-01-02 00:00:00' }]);
     const root = fixture.nativeElement as HTMLElement;
     expect(root.textContent).toContain('Expired');
-    expect(root.textContent).not.toContain('Expires:');
+    expect(root.textContent).not.toContain('Expires');
     expect(buttonsByText(root, 'edit').length).toBe(0);
     expect(buttonsByText(root, 'revoke').length).toBe(0);
     expect(buttonsByText(root, 'regenerate').length).toBe(0);
     expect(buttonsByText(root, 'delete').length).toBe(1);
+    expect(buttonsByText(root, 'more actions').length).toBe(0);
   });
 
   it('shows the expiry date of a key that is still valid', () => {
     const fixture = setup([{ ...unmanagedKey, expires_at: '2999-01-01 00:00:00' }]);
     const root = fixture.nativeElement as HTMLElement;
-    expect(root.textContent).toContain('Expires:');
+    expect(root.textContent).toContain('Expires');
     expect(root.textContent).not.toContain('Expired');
-    expect(buttonsByText(root, 'revoke').length).toBe(1);
+    expect(rowMenuLabels(fixture)).toContain('revoke');
   });
 
   it('shows a lock instead of Edit / Revoke / Delete on a managed key', () => {
@@ -154,7 +172,8 @@ describe('ApiKeysComponent - managed-key gating', () => {
     expect(buttonsByText(root, 'edit').length).toBe(0);
     expect(buttonsByText(root, 'revoke').length).toBe(0);
     expect(buttonsByText(root, 'delete').length).toBe(0);
-    expect(buttonsByText(root, 'access').length).toBe(1);
+    expect(buttonsByText(root, 'more actions').length).toBe(0);
+    expect(buttonsByText(root, 'access and usage').length).toBe(1);
   });
 });
 
@@ -533,7 +552,7 @@ describe('ApiKeysComponent - row actions', () => {
   ])('asks before the $action, naming the key', ({ action, title, method, sent, toast }) => {
     const request = vi.fn(() => of('ok'));
     const fixture = setup([unmanagedKey], { [method]: request });
-    buttonsByText(fixture.nativeElement, action)[0].click();
+    clickRowAction(fixture, action);
     expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title, target: 'CI key' }));
     expect(request).toHaveBeenCalledWith(sent);
     expect(notify.success).toHaveBeenCalledWith(toast);
@@ -559,7 +578,7 @@ describe('ApiKeysComponent - row actions', () => {
   it('shows the new key once in the dialog after confirming Regenerate', () => {
     const fixture = setup([unmanagedKey], { regenerateApiKey: vi.fn(() => of('GRADnew')) });
     const component = fixture.componentInstance;
-    buttonsByText(fixture.nativeElement, 'regenerate')[0].click();
+    clickRowAction(fixture, 'regenerate');
     expect(confirm).toHaveBeenCalledWith(
       expect.objectContaining({ consequence: expect.stringContaining('Do you really want to regenerate the API Token?') }),
     );
@@ -573,7 +592,7 @@ describe('ApiKeysComponent - row actions', () => {
     const deleteApiKey = vi.fn(() => of('ok'));
     const fixture = setup([unmanagedKey], { revokeApiKey, regenerateApiKey, deleteApiKey });
     confirm.mockImplementation(() => EMPTY);
-    buttonsByText(fixture.nativeElement, action)[0].click();
+    clickRowAction(fixture, action);
     expect(revokeApiKey).not.toHaveBeenCalled();
     expect(regenerateApiKey).not.toHaveBeenCalled();
     expect(deleteApiKey).not.toHaveBeenCalled();
@@ -651,7 +670,7 @@ describe('ApiKeysComponent - key access', () => {
     const dialog = document.querySelector('.gr-dialog')!;
     const text = dialog.textContent?.replace(/\s+/g, ' ') ?? '';
     expect(dialog.querySelector('[data-testid="key-reach-projects"]')?.textContent).toContain('Web Shop');
-    expect(text).toContain('view project, edit task');
+    expect(text).toContain('view project · edit task');
     expect(dialog.querySelector('[data-testid="key-reach-caches"]')?.textContent).toContain('main');
     expect(text).toContain('This key can create projects.');
     const values = Array.from(dialog.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')).map((field) => field.value);

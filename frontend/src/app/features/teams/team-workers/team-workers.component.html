@@ -41,13 +41,7 @@
                 <a grButton [label]="gradientCiHost" icon="open_in_new" severity="secondary" size="small"
                   [href]="config.gradientCiUrl" target="_blank" rel="noopener"></a>
               }
-              @if (workerMenus().get(worker.worker_id); as items) {
-                @if (items.length) {
-                  <button grButton icon="more_vert" severity="secondary" size="small" aria-label="Worker actions"
-                    (click)="actions.toggle($event)"></button>
-                  <gr-menu #actions [model]="items" />
-                }
-              }
+              <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
             </ng-container>
           </app-worker-card>
         }

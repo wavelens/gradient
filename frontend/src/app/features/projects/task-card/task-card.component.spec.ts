@@ -49,6 +49,16 @@ describe('TaskCardComponent', () => {
     expect(render({ active: true }).querySelector('gr-badge .badge')).toBeNull();
   });
 
+  it('dims the whole card of an inactive task and hides its last evaluation status', () => {
+    const inactive = render({ active: false, last_evaluation_status: 'Failed' } as Partial<TaskResponse>);
+    expect(inactive.querySelector('a')?.classList).toContain('task-card--inactive');
+    expect(inactive.querySelector('gr-eval-status-badge')).toBeNull();
+    TestBed.resetTestingModule();
+    const active = render({ active: true, last_evaluation_status: 'Failed' } as Partial<TaskResponse>);
+    expect(active.querySelector('a')?.classList).not.toContain('task-card--inactive');
+    expect(active.querySelector('gr-eval-status-badge')).not.toBeNull();
+  });
+
   it('shows the latest evaluation text and draws the recent evaluations without links', () => {
     const root = render({ recent_evaluations: [run('e1'), run('e2')] } as Partial<TaskResponse>, 'Finished 12m ago');
     expect(root.querySelector('.task-card__latest-evaluation')?.textContent?.trim()).toBe('Finished 12m ago');

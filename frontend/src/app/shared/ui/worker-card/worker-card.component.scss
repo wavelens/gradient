@@ -13,7 +13,7 @@
   grid-template-columns: subgrid;
   grid-template-rows: auto auto auto;
   grid-template-areas:
-    'name load actions'
+    'name name actions'
     'source load actions'
     'status status actions';
   gap: $spacing-xs $spacing-lg;
@@ -70,6 +70,32 @@
 
 .worker-url { flex-shrink: 4; }
 
+:host(.has-error) {
+  grid-template-rows: auto auto auto auto;
+  grid-template-areas:
+    'name name actions'
+    'source load actions'
+    'error error actions'
+    'status status actions';
+}
+
+.worker-card__connection-error {
+  display: flex;
+  grid-area: error;
+  align-items: center;
+  gap: $spacing-xs;
+  min-width: 0;
+  color: var(--gr-status-danger);
+  font-size: $font-size-xs;
+
+  span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
 .features-info {
   display: inline-flex;
   flex-shrink: 0;
@@ -109,10 +135,11 @@
 
 .worker-card-job-count-cell {
   display: flex;
-  flex-direction: column;
+  flex-direction: row-reverse;
   grid-area: load;
-  align-items: flex-end;
-  align-self: end;
+  align-items: baseline;
+  align-self: center;
+  gap: $spacing-sm;
   min-width: 0;
   text-align: right;
 }
@@ -126,7 +153,6 @@
 
 .worker-card__load-job-count-label {
   max-width: 14rem;
-  min-height: calc($font-size-xs * 1.4);
   overflow: hidden;
   color: var(--gr-text-secondary);
   font-size: $font-size-xs;
@@ -163,6 +189,15 @@
       'status load'
       'capabilities capabilities';
     padding: $spacing-md;
+  }
+
+  :host(.has-error) {
+    grid-template-areas:
+      'name actions'
+      'source source'
+      'error error'
+      'status load'
+      'capabilities capabilities';
   }
 
   .worker-card__status-pills-and-allowed-capabilities-row { display: contents; }
