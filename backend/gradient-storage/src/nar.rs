@@ -483,13 +483,6 @@ impl NarStore {
         Ok(self.head_object(&self.object_path(hash)).await?.is_some())
     }
 
-    pub async fn head_size(&self, hash: &str) -> Result<Option<u64>> {
-        Ok(self
-            .head_object(&self.object_path(hash))
-            .await?
-            .map(|meta| meta.size))
-    }
-
     pub async fn read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
         &self,
         temporary: &ServerWrittenTemporaryNarKey,
@@ -592,14 +585,7 @@ impl NarStore {
             .context("remove the staged file after upload")
     }
 
-    pub async fn get_stream(
-        &self,
-        hash: &str,
-    ) -> Result<Option<(u64, BoxStream<'static, Result<Bytes>>)>> {
-        self.get_stream_object(&self.object_path(hash), None).await
-    }
-
-    pub async fn get_stream_from(
+    async fn get_stream_from(
         &self,
         hash: &str,
         offset: u64,
@@ -611,7 +597,11 @@ impl NarStore {
     pub async fn delete(&self, hash: &str) -> Result<()> {
         self.hot.invalidate(hash);
         if let Some((host, path)) = self.host_store_and_path_for_key(hash) {
-            return host.roots.remove(&path).map(drop);
+            let roots = host.roots.clone();
+            return tokio::task::spawn_blocking(move || roots.remove(&path))
+                .await
+                .context("Remove the gc root")?
+                .map(drop);
         }
         self.delete_object(&self.object_path(hash)).await
     }
@@ -1732,7 +1722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_stream_returns_full_payload_in_order() {
+    async fn open_returns_full_payload_in_order() {
         let (_d, store) = local_store();
         let mut payload = Vec::with_capacity(9 * 1024 * 1024);
         for i in 0..(9 * 1024 * 1024 / 4) {
@@ -1740,18 +1730,9 @@ mod tests {
         }
         store.put("abc123", payload.clone()).await.expect("put");
 
-        let (size, mut stream) = store
-            .get_stream("abc123")
-            .await
-            .expect("get_stream")
-            .expect("Some");
-        assert_eq!(usize::try_from(size).expect("size fits"), payload.len());
-
-        let mut assembled = Vec::with_capacity(payload.len());
-        while let Some(chunk) = stream.next().await {
-            assembled.extend_from_slice(&chunk.expect("chunk"));
-        }
-        assert_eq!(assembled, payload);
+        let source = store.open("abc123", 0).await.expect("open").expect("Some");
+        assert_eq!(source.size(), Some(payload.len() as u64));
+        assert_eq!(collect_source(source).await, payload);
     }
 
     #[tokio::test]
@@ -1956,32 +1937,23 @@ mod tests {
         let (_d, store) = local_store();
         store.put("ab12cd", b"data".to_vec()).await.expect("put");
         let before = gets();
-        let _found = store
-            .get_stream("ab12cd")
-            .await
-            .expect("read")
-            .expect("found");
+        let _found = store.open("ab12cd", 0).await.expect("read").expect("found");
 
         assert!(gets() > before);
     }
 
     #[tokio::test]
-    async fn head_size_none_for_missing() {
-        let (_d, store) = local_store();
-        assert_eq!(store.head_size("ab12cd").await.expect("head"), None);
-    }
-
-    #[tokio::test]
-    async fn head_size_reports_object_len() {
+    async fn open_reports_object_len() {
         let (_d, store) = local_store();
         store.put("ab12cd", vec![7u8; 1234]).await.expect("put");
-        assert_eq!(store.head_size("ab12cd").await.expect("head"), Some(1234));
+        let source = store.open("ab12cd", 0).await.expect("open").expect("found");
+        assert_eq!(source.size(), Some(1234));
     }
 
     #[tokio::test]
-    async fn get_stream_returns_none_for_missing() {
+    async fn open_uncompressed_returns_none_for_missing() {
         let (_d, store) = local_store();
-        let r = store.get_stream("does-not-exist").await.expect("Ok");
+        let r = store.open_uncompressed("does-not-exist").await.expect("Ok");
         assert!(r.is_none());
     }
 

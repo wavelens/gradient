@@ -7,11 +7,18 @@
 use super::expiry::MAX_CACHED_PATH_HASHES_PER_GC_REQUEST;
 use anyhow::{Context, Result};
 use gradient_db::{DbContext, WorkerDb};
+use gradient_entity::cached_path::Model as MCachedPath;
+use gradient_entity::nar_awaiting_store_path::{
+    Column as CNarAwaiting, Entity as ENarAwaiting, Relation as RNarAwaiting,
+};
 use gradient_graph::{GcRequest, Graph};
 use gradient_storage::NarStore;
+use gradient_storage::nix_store::{HostNixStore, NarObjectLocation};
 use gradient_types::events::gc::{Pass, Swept};
 use gradient_types::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use harmonia_store_path::StorePath;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
 use serde::Serialize;
 use std::collections::HashSet;
 use tracing::{debug, info, warn};
@@ -53,14 +60,8 @@ pub async fn repair_nar_shard(db: &DbContext, graph: &Graph, shard: &str) -> Res
         .await;
     }
 
-    report.zombie_cached_paths_purged = purge_zombie_cached_paths(
-        &db.worker_db,
-        &db.storage.nar_storage,
-        graph,
-        shard,
-        &on_disk_set,
-    )
-    .await?;
+    report.zombie_cached_paths_purged =
+        purge_zombie_cached_paths(db, graph, shard, &on_disk_set).await?;
     Ok(report)
 }
 
@@ -71,18 +72,12 @@ fn zombie_candidates(shard: &str) -> sea_orm::Select<ECachedPath> {
 
 /// The listing was taken before these rows were read. A NAR committed in between is absent from the
 /// listing yet present in storage. Dropping its row would leave the producer `Completed` with no
-/// backing output. Storage is the judge, and a probe error is preserving the row.
-async fn load_shard_zombie_cached_path_row_ids(
-    db: &WorkerDb,
+/// backing output. Storage is the judge and a probe error is preserving the row.
+async fn missing_nar_object_row_ids(
     nar_storage: &NarStore,
-    shard: &str,
+    rows: &[MCachedPath],
     on_disk: &HashSet<String>,
-) -> Result<Vec<CachedPathId>> {
-    let rows = zombie_candidates(shard)
-        .all(db)
-        .await
-        .context("load cached_path rows for zombie purge")?;
-
+) -> Vec<CachedPathId> {
     let mut zombies = Vec::new();
     for row in rows {
         let key = &row.nar_object_storage_key;
@@ -101,17 +96,147 @@ async fn load_shard_zombie_cached_path_row_ids(
         }
     }
 
+    zombies
+}
+
+async fn load_zombie_cached_path_row_ids(
+    db: &DbContext,
+    shard: &str,
+    on_disk: &HashSet<String>,
+) -> Result<Vec<CachedPathId>> {
+    let rows = zombie_candidates(shard)
+        .all(&db.worker_db)
+        .await
+        .context("load cached_path rows for zombie purge")?;
+    let nar_storage = &db.storage.nar_storage;
+    let Some(host) = nar_storage.host_store() else {
+        return Ok(missing_nar_object_row_ids(nar_storage, &rows, on_disk).await);
+    };
+
+    let mut imported = Vec::new();
+    let mut staged = Vec::new();
+    for row in rows {
+        if let NarObjectLocation::StorePath(path) =
+            NarObjectLocation::parse(&row.nar_object_storage_key)
+        {
+            imported.push((row.id, path));
+        } else {
+            staged.push(row);
+        }
+    }
+    let mut zombies = missing_nar_object_row_ids(nar_storage, &staged, on_disk).await;
+    let staged_zombies: HashSet<CachedPathId> = zombies.iter().copied().collect();
+    zombies.extend(
+        repair_imported_paths(&db.worker_db, host, shard, imported, &staged_zombies).await?,
+    );
     Ok(zombies)
 }
 
-async fn purge_zombie_cached_paths(
+async fn repair_imported_paths(
     db: &WorkerDb,
-    nar_storage: &NarStore,
+    host: &HostNixStore,
+    shard: &str,
+    imported: Vec<(CachedPathId, StorePath)>,
+    staged_zombies: &HashSet<CachedPathId>,
+) -> Result<Vec<CachedPathId>> {
+    let blocked: Vec<(CachedPathId, StorePath)> = load_blocked_import_ids(db, shard)
+        .await?
+        .into_iter()
+        .filter(|(id, _)| !staged_zombies.contains(id))
+        .collect();
+    if imported.is_empty() && blocked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let paths: Vec<StorePath> = imported
+        .iter()
+        .chain(&blocked)
+        .map(|(_, path)| path.clone())
+        .collect();
+    let valid = match host.daemon.valid_paths(&paths).await {
+        Ok(valid) => valid,
+        Err(e) => {
+            warn!(shard, error = %e, "The nix daemon failed to determine which store paths in this shard are valid. Rows and gc roots remain unchanged until the next run.");
+            return Ok(Vec::new());
+        }
+    };
+
+    let (still_valid, vanished): (Vec<_>, Vec<_>) = imported
+        .into_iter()
+        .partition(|(_, path)| valid.contains(path));
+    match host
+        .ensure_gc_roots(still_valid.into_iter().map(|(_, path)| path).collect())
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => info!(
+            count,
+            "Recreated missing gc roots for store paths that cached paths still use"
+        ),
+        Err(e) => {
+            warn!(shard, error = %e, "Failed to recreate the GC roots for valid store paths in this shard.")
+        }
+    }
+
+    let unblocked: Vec<CachedPathId> = blocked
+        .into_iter()
+        .filter(|(_, path)| !valid.contains(path))
+        .map(|(id, _)| id)
+        .collect();
+    unblock_import_queue(db, &unblocked).await?;
+    Ok(vanished.into_iter().map(|(id, _)| id).collect())
+}
+
+async fn load_blocked_import_ids(
+    db: &WorkerDb,
+    shard: &str,
+) -> Result<Vec<(CachedPathId, StorePath)>> {
+    let blocked = zombie_candidates(shard)
+        .join(JoinType::InnerJoin, RNarAwaiting::CachedPath.def().rev())
+        .filter(CNarAwaiting::NextAttemptAt.is_null())
+        .all(db)
+        .await
+        .context("Load the blocked NAR imports of the shard")?;
+    Ok(blocked
+        .into_iter()
+        .filter_map(|row| {
+            StorePath::from_base_path(&format!("{}-{}", row.hash, row.package))
+                .ok()
+                .map(|path| (row.id, path))
+        })
+        .collect())
+}
+
+async fn unblock_import_queue(db: &WorkerDb, ids: &[CachedPathId]) -> Result<()> {
+    let mut unblocked = 0;
+    for chunk in ids.chunks(MAX_CACHED_PATH_HASHES_PER_GC_REQUEST) {
+        unblocked += ENarAwaiting::update_many()
+            .col_expr(CNarAwaiting::NextAttemptAt, Expr::value(now()))
+            .col_expr(CNarAwaiting::Attempts, Expr::value(0))
+            .col_expr(CNarAwaiting::LastError, Expr::value(Option::<String>::None))
+            .filter(CNarAwaiting::CachedPathId.is_in(chunk.iter().copied()))
+            .filter(CNarAwaiting::NextAttemptAt.is_null())
+            .exec(db)
+            .await
+            .context("Queue the blocked NAR imports again")?
+            .rows_affected;
+    }
+    if unblocked > 0 {
+        info!(
+            count = unblocked,
+            "Queued blocked NAR imports again because their store path left the Nix store"
+        );
+    }
+    Ok(())
+}
+
+async fn purge_zombie_cached_paths(
+    db: &DbContext,
     graph: &Graph,
     shard: &str,
     on_disk: &HashSet<String>,
 ) -> Result<u64> {
-    let zombies = load_shard_zombie_cached_path_row_ids(db, nar_storage, shard, on_disk).await?;
+    let zombies = load_zombie_cached_path_row_ids(db, shard, on_disk).await?;
     if zombies.is_empty() {
         return Ok(0);
     }
@@ -183,6 +308,7 @@ mod tests {
     use gradient_core::ServerState;
     use gradient_fixtures::mock::mock_db;
     use gradient_storage::NarStore;
+    use harmonia_store_path::StorePath;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -306,14 +432,9 @@ mod tests {
         let nar_storage = NarStore::local(tmp.path()).unwrap();
         let state = test_server_state(nar_storage, db, |_| {});
 
-        let zombies = load_shard_zombie_cached_path_row_ids(
-            &state.worker_db,
-            &state.nar_storage,
-            "cc",
-            &HashSet::new(),
-        )
-        .await
-        .unwrap();
+        let zombies = load_zombie_cached_path_row_ids(&state.db(), "cc", &HashSet::new())
+            .await
+            .unwrap();
 
         assert!(zombies.is_empty(), "storage decides, not the stale listing");
         assert!(nar_file_exists(tmp.path(), fresh));
@@ -351,14 +472,9 @@ mod tests {
 
         let state = test_server_state(nar_storage, db, |_| {});
 
-        let zombies = load_shard_zombie_cached_path_row_ids(
-            &state.worker_db,
-            &state.nar_storage,
-            "",
-            &HashSet::new(),
-        )
-        .await
-        .unwrap();
+        let zombies = load_zombie_cached_path_row_ids(&state.db(), "", &HashSet::new())
+            .await
+            .unwrap();
 
         assert_eq!(zombies, vec![zombie_id]);
         assert!(nar_file_exists(tmp.path(), live), "live NAR must survive");
@@ -544,5 +660,311 @@ mod tests {
         );
         assert!(nar_file_exists(tmp.path(), &present));
         db.finish().await;
+    }
+
+    struct HostStoreShardTestSetup {
+        db: gradient_fixtures::database::TestDatabase,
+        backend: Arc<gradient_daemon::mock::MockBackend>,
+        nar: NarStore,
+        ctx: DbContext,
+        graph: Arc<Graph>,
+        _server: tokio::task::JoinSet<anyhow::Result<()>>,
+        tmp: tempfile::TempDir,
+    }
+
+    impl HostStoreShardTestSetup {
+        async fn start(
+            db: gradient_fixtures::database::TestDatabase,
+            upload_grace_hours: u32,
+        ) -> Self {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (backend, nar, server) =
+                gradient_storage::nix_store::start_mock_nix_daemon_store_with_backend(&tmp).await;
+            let state = crate::test_support::build_test_server_state_with_running_graph_writer(
+                nar.clone(),
+                db.connection(),
+                move |config| config.gc.nar_upload_grace_hours = upload_grace_hours,
+            )
+            .await;
+            Self {
+                db,
+                backend,
+                nar,
+                ctx: state.db(),
+                graph: Arc::clone(&state.graph),
+                _server: server,
+                tmp,
+            }
+        }
+
+        fn host(&self) -> &gradient_storage::nix_store::HostNixStore {
+            self.nar.host_store().expect("host store")
+        }
+
+        fn gc_root_link(&self, path: &StorePath) -> std::path::PathBuf {
+            self.tmp
+                .path()
+                .join("gcroots")
+                .join(&path.hash().to_string()[..2])
+                .join(path.to_string())
+        }
+
+        async fn add_rooted_path(&self, path: &StorePath) {
+            let (metadata, nar) = gradient_storage::nix_store::make_single_file_nar_with_metadata(
+                path.clone(),
+                vec![],
+            );
+            self.host()
+                .daemon
+                .connection()
+                .await
+                .expect("connection")
+                .add_nar_and_root(&metadata, &nar[..], &self.host().roots)
+                .await
+                .expect("added with root");
+        }
+
+        async fn mark_imported(&self, path: &StorePath) {
+            self.db
+                .execute(&format!(
+                    "UPDATE cached_path SET nar_object_storage_key = '/nix/store/{path}', \
+                     file_hash = NULL, file_size = NULL WHERE hash = '{}'",
+                    path.hash()
+                ))
+                .await;
+        }
+
+        async fn is_valid_on_host(&self, path: &StorePath) -> bool {
+            self.host()
+                .daemon
+                .valid_paths(std::slice::from_ref(path))
+                .await
+                .expect("valid paths")
+                .contains(path)
+        }
+
+        async fn repair(&self, shard: &str) -> CleanupReport {
+            repair_nar_shard(&self.ctx, &self.graph, shard)
+                .await
+                .expect("shard repaired")
+        }
+    }
+
+    fn shard_path(shard: &str, fill: char, name: &str) -> StorePath {
+        StorePath::from_base_path(&format!("{shard}{}-{name}", fill.to_string().repeat(30)))
+            .expect("store path")
+    }
+
+    #[tokio::test]
+    async fn demotion_removes_root_symlink() {
+        use gradient_graph::Demotion;
+
+        let path = shard_path("aa", 'a', "a");
+        let hash = path.hash().to_string();
+        let cache = CacheId::now_v7();
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&format!("{}-a.drv", "d".repeat(32)))
+            .output(&hash)
+            .cached_path(&hash, "a")
+            .into_cache(cache)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}', 0, now() FROM cached_path WHERE hash = '{hash}'"
+        ))
+        .await;
+        let setup = HostStoreShardTestSetup::start(db, 24).await;
+        setup.add_rooted_path(&path).await;
+        setup.mark_imported(&path).await;
+
+        setup
+            .graph
+            .demote(Demotion::CacheClaim {
+                cache,
+                hash: hash.clone(),
+            })
+            .await
+            .expect("demoted");
+
+        assert!(object_keys_of_cached_paths(&setup.db).await.is_empty());
+        assert!(
+            setup.gc_root_link(&path).symlink_metadata().is_err(),
+            "Dropping the last claim removes the gc root."
+        );
+        assert!(
+            setup.is_valid_on_host(&path).await
+                && setup.host().store_dir.join(path.to_string()).exists(),
+            "The Nix garbage collector frees the store path, not the server."
+        );
+        setup.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shard_repair_removes_orphan_symlink() {
+        use nix::sys::stat::{UtimensatFlags, utimensat};
+        use nix::sys::time::TimeSpec;
+
+        let old = shard_path("bb", 'b', "old");
+        let fresh = shard_path("bb", 'c', "fresh");
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let setup = HostStoreShardTestSetup::start(db, 24).await;
+        setup.add_rooted_path(&old).await;
+        setup.add_rooted_path(&fresh).await;
+        let two_days_ago = TimeSpec::new(now().and_utc().timestamp() - 48 * 3600, 0);
+        utimensat(
+            nix::fcntl::AT_FDCWD,
+            &setup.gc_root_link(&old),
+            &two_days_ago,
+            &two_days_ago,
+            UtimensatFlags::NoFollowSymlink,
+        )
+        .expect("symlink aged");
+
+        let report = setup.repair("bb").await;
+
+        assert_eq!(report.orphan_nars_removed, 1);
+        assert!(!setup.host().roots.contains(&old));
+        assert!(
+            setup.host().roots.contains(&fresh),
+            "A gc root within the upload grace period stays."
+        );
+        assert!(setup.is_valid_on_host(&old).await);
+        setup.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shard_repair_recreates_missing_symlink_for_valid_path() {
+        let unrooted = shard_path("cc", 'c', "unrooted");
+        let misrooted = shard_path("cc", 'd', "misrooted");
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(&unrooted.hash().to_string(), unrooted.name().as_ref())
+            .cached_path(&misrooted.hash().to_string(), misrooted.name().as_ref())
+            .into_database()
+            .await;
+        let setup = HostStoreShardTestSetup::start(db, 24).await;
+        for path in [&unrooted, &misrooted] {
+            setup.add_rooted_path(path).await;
+            setup.mark_imported(path).await;
+        }
+        setup.host().roots.remove(&unrooted).expect("root removed");
+        let misrooted_link = setup.gc_root_link(&misrooted);
+        std::fs::remove_file(&misrooted_link).expect("root removed");
+        std::os::unix::fs::symlink(setup.tmp.path().join("elsewhere"), &misrooted_link)
+            .expect("wrong root");
+
+        let report = setup.repair("cc").await;
+
+        assert_eq!(report.zombie_cached_paths_purged, 0);
+        assert!(setup.host().roots.contains(&unrooted));
+        assert!(setup.host().roots.contains(&misrooted));
+        assert_eq!(
+            object_keys_of_cached_paths(&setup.db).await,
+            vec![
+                format!("/nix/store/{unrooted}"),
+                format!("/nix/store/{misrooted}")
+            ]
+        );
+        setup.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shard_repair_retires_row_whose_store_path_vanished() {
+        let vanished = shard_path("ff", 'f', "vanished");
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(&vanished.hash().to_string(), vanished.name().as_ref())
+            .into_database()
+            .await;
+        let setup = HostStoreShardTestSetup::start(db, 24).await;
+        setup.add_rooted_path(&vanished).await;
+        setup.mark_imported(&vanished).await;
+        setup
+            .backend
+            .0
+            .store
+            .forget(&vanished)
+            .await
+            .expect("store path collected");
+
+        let report = setup.repair("ff").await;
+
+        assert_eq!(report.zombie_cached_paths_purged, 1);
+        assert!(object_keys_of_cached_paths(&setup.db).await.is_empty());
+        assert!(
+            setup.gc_root_link(&vanished).symlink_metadata().is_err(),
+            "The gc root of a retired row goes too."
+        );
+        setup.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn shard_repair_rearms_blocked_row_after_host_path_is_gone() {
+        let gone = shard_path("gg", 'g', "gone");
+        let present = shard_path("gg", 'h', "present");
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(&gone.hash().to_string(), gone.name().as_ref())
+            .cached_path(&present.hash().to_string(), present.name().as_ref())
+            .into_database()
+            .await;
+        db.execute(
+            "INSERT INTO nar_awaiting_store_path (cached_path_id, attempts, last_error, next_attempt_at) \
+             SELECT id, 3, 'Another variant of this store path already exists in the Nix store.', NULL \
+             FROM cached_path",
+        )
+        .await;
+        let setup = HostStoreShardTestSetup::start(db, 24).await;
+        for path in [&gone, &present] {
+            setup
+                .nar
+                .put(&format!("{}-abc", path.hash()), b"staged".to_vec())
+                .await
+                .expect("staged NAR stored");
+        }
+        setup.add_rooted_path(&present).await;
+        let before = now();
+
+        setup.repair("gg").await;
+
+        let queued = queued_imports_by_store_hash(&setup.db).await;
+        let (next_attempt_at, attempts, last_error) = &queued[&gone.hash().to_string()];
+        assert!(next_attempt_at.is_some_and(|at| at >= before && at <= now()));
+        assert_eq!((*attempts, last_error.as_deref()), (0, None));
+        let (next_attempt_at, attempts, _) = &queued[&present.hash().to_string()];
+        assert_eq!(
+            (*next_attempt_at, *attempts),
+            (None, 3),
+            "A blocked row whose store path is still valid stays blocked."
+        );
+        setup.db.finish().await;
+    }
+
+    async fn queued_imports_by_store_hash(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> std::collections::HashMap<String, (Option<chrono::NaiveDateTime>, i32, Option<String>)>
+    {
+        let hashes: std::collections::HashMap<CachedPathId, String> = ECachedPath::find()
+            .all(&db.connection())
+            .await
+            .expect("the cached paths are read")
+            .into_iter()
+            .map(|row| (row.id, row.hash))
+            .collect();
+        db.rows::<gradient_entity::nar_awaiting_store_path::Entity>()
+            .await
+            .into_iter()
+            .map(|queued| {
+                (
+                    hashes[&queued.cached_path_id].clone(),
+                    (queued.next_attempt_at, queued.attempts, queued.last_error),
+                )
+            })
+            .collect()
     }
 }
