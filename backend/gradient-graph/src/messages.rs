@@ -139,6 +139,12 @@ impl NarCommit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedNarAddedToStore {
+    pub cached_path_id: CachedPathId,
+    pub store_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarCommitted {
     pub cached_path: CachedPathId,
     pub nar_object_storage_key: String,

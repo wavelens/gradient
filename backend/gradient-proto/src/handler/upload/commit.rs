@@ -872,6 +872,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proto_upload_on_nix_store_kind_acks_before_import() {
+        use gradient_entity::nar_awaiting_store_path;
+        use gradient_fixtures::shape::shape;
+        use sea_orm::EntityTrait;
+
+        let evaluation = gradient_types::ids::EvaluationId::now_v7();
+        let (secret, _) = gradient_graph::testing::secret_file();
+        let secret_path = secret.path().to_string_lossy().into_owned();
+        let db = shape()
+            .evaluation(evaluation)
+            .worker_registration("w1")
+            .into_database()
+            .await;
+        let project = db.project_of(evaluation).await;
+        let graph = gradient_graph::Graph::new();
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .cli(|cli| {
+                cli.secrets.crypt_file = secret_path;
+                cli.storage.backend = NarStoreKind::NixStore;
+            })
+            .graph(Arc::clone(&graph))
+            .build();
+        graph.spawn(state.db(), None, None).await.unwrap();
+        let (_session, permit) = granted_permit(&state).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let partials = gradient_storage::PartialStore::new(dir.path()).unwrap();
+        let mut writer = partials.open_writer("peer/c", "c", 0, 0).await.unwrap();
+        let (compressed, metadata) =
+            build_upload_metadata_with_matching_nar_hash_and_size(&single_file_nar(b"abc", false));
+        writer.append(0, &compressed).await.unwrap();
+        let (writer_out, mut sent) = ProtoWriter::spy(std::time::Duration::from_secs(5));
+
+        run(Commit {
+            writer: writer_out,
+            handles: SessionHandles::from_state(&state),
+            peer_id: "w1".into(),
+            request_id: 1,
+            project,
+            dispatched_job: None,
+            key: ObjectKey::Nar("c".repeat(32)),
+            segment_cache: None,
+            object: CommittedUpload::Nar {
+                store_path: format!("/nix/store/{}-p", "c".repeat(32)),
+                deriver_decision: Ok(test_build_job_output_deriver_decision()),
+            },
+            transfer: Transfer::Passthrough(Box::new(writer)),
+            metadata,
+            server_granted_upload_size_bytes: 3,
+            permit,
+        })
+        .await;
+
+        let msg = gradient_wire::codec::from_bytes::<ServerMessage>(
+            sent.try_recv().unwrap(),
+            *gradient_wire::PROTO_VERSIONS.end(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                msg,
+                ServerMessage::UploadCommitted {
+                    request_id: 1,
+                    outcome: UploadOutcome::Ok
+                }
+            ),
+            "{msg:?}"
+        );
+        let awaiting = nar_awaiting_store_path::Entity::find()
+            .all(&state.db().worker_db)
+            .await
+            .unwrap();
+        assert_eq!(awaiting.len(), 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_presigned_nar_that_was_never_uploaded_is_retried() {
         let state = test_state(empty_db());
         let (_session, permit) = granted_permit(&state).await;
