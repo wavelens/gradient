@@ -9,15 +9,17 @@
 //! A recycled mid-protocol socket would surface as `serialised integer N is too large`.
 
 use std::collections::BTreeSet;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt as _};
 use gradient_sources::StoreDaemonError;
 use gradient_util::store_path::strip_store_prefix;
+use gradient_util::sync::Mutex;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
@@ -26,7 +28,9 @@ use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
 use harmonia_utils_hash::{Algorithm, Hash};
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use gradient_wire::traits::WorkerStore;
@@ -36,6 +40,76 @@ use gradient_worker_client::nar::{PathMeta, PathMetaSource};
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const POOL_CONNECT_TIMEOUT: Duration = Duration::from_secs(600);
+
+const DAEMON_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Timer resets happen on each NAR byte read and each log line sent by the daemon. Calls only fail after the DAEMON_INACTIVITY_TIMEOUT interval with no activity. Daemons that are blocked on a lock for a store path can fail. Slow calls with progress never fail.
+#[derive(Clone)]
+struct DaemonStallClock(Arc<Mutex<Instant>>);
+
+impl DaemonStallClock {
+    fn start() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn record_move(&self) {
+        *self.0.lock() = Instant::now();
+    }
+
+    async fn run_with_stall_timeout<F: Future>(&self, call: F) -> Result<F::Output> {
+        let mut call = pin!(call);
+        loop {
+            let deadline = *self.0.lock() + DAEMON_INACTIVITY_TIMEOUT;
+            tokio::select! {
+                biased;
+                output = &mut call => return Ok(output),
+                () = tokio::time::sleep_until(deadline) => {
+                    if self.0.lock().elapsed() >= DAEMON_INACTIVITY_TIMEOUT {
+                        anyhow::bail!(
+                            "nix-daemon moved no data for {DAEMON_INACTIVITY_TIMEOUT:?}. Another daemon may have the lock on this store path"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct NarImportReader<R> {
+    nar: R,
+    clock: DaemonStallClock,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for NarImportReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.nar).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.clock.record_move();
+        }
+        polled
+    }
+}
+
+impl<R: AsyncBufRead + Unpin> AsyncBufRead for NarImportReader<R> {
+    fn poll_fill_buf(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<&[u8]>> {
+        Pin::new(&mut self.get_mut().nar).poll_fill_buf(cx)
+    }
+
+    fn consume(mut self: Pin<&mut Self>, amt: usize) {
+        if amt > 0 {
+            self.clock.record_move();
+        }
+        Pin::new(&mut self.nar).consume(amt);
+    }
+}
 
 pub(crate) fn build_pool_config(pool_size: usize) -> PoolConfig {
     PoolConfig {
@@ -100,17 +174,23 @@ impl LocalNixStore {
         })?;
 
         let (_permit, mut guard) = self.acquire_lookup_permit_and_connection().await?;
-        guard
-            .execute(|client| async move { client.is_valid_path(&sp).await })
+        DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.is_valid_path(&sp).await }),
+            )
             .await
+            .with_context(|| format!("is_valid_path for {store_path}"))?
             .map_err(|e| anyhow::anyhow!("is_valid_path failed for {store_path}: {e}"))
     }
 
     pub async fn local_store_valid_path_hashes(&self) -> Result<Vec<String>> {
         let mut guard = self.acquire().await?;
-        let paths = guard
-            .execute(|client| async move { client.query_all_valid_paths().await })
+        let paths = DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.query_all_valid_paths().await }),
+            )
             .await
+            .context("query_all_valid_paths")?
             .map_err(|e| anyhow::anyhow!("query_all_valid_paths failed: {e}"))?;
         Ok(paths.iter().map(|path| path.hash().to_string()).collect())
     }
@@ -138,9 +218,12 @@ impl LocalNixStore {
         })?;
 
         let (_permit, mut guard) = self.acquire_lookup_permit_and_connection().await?;
-        let info = guard
-            .execute(|client| async move { client.query_path_info(&sp).await })
+        let info = DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.query_path_info(&sp).await }),
+            )
             .await
+            .with_context(|| format!("query_path_info for {store_path}"))?
             .map_err(|e| anyhow::anyhow!("query_path_info failed for {store_path}: {e}"))?
             .ok_or_else(|| {
                 anyhow::anyhow!("query_path_info: path not in local store: {store_path}")
@@ -155,14 +238,23 @@ impl LocalNixStore {
         nar: impl tokio::io::AsyncBufRead + Send + Unpin,
     ) -> Result<()> {
         let mut guard = self.acquire().await?;
-        guard
-            .execute(|client| async move {
+        let clock = DaemonStallClock::start();
+        let nar = NarImportReader {
+            nar,
+            clock: clock.clone(),
+        };
+        let logs_clock = clock.clone();
+        clock
+            .run_with_stall_timeout(guard.execute(|client| async move {
                 let logs = client.add_to_store_nar(info, nar, false, true);
                 let mut logs = pin!(logs);
-                while let Some(_msg) = logs.next().await {}
+                while let Some(_msg) = logs.next().await {
+                    logs_clock.record_move();
+                }
                 logs.await
-            })
+            }))
             .await
+            .with_context(|| format!("daemon add_to_store_nar({})", info.path))?
             .map_err(|e| anyhow::anyhow!("daemon add_to_store_nar({}) failed: {e}", info.path))
     }
 
@@ -197,9 +289,12 @@ impl LocalNixStore {
         for realisation in realisations {
             let realisation = daemon_realisation(realisation)?;
             let mut guard = self.acquire().await?;
-            guard
-                .execute(|client| async move { client.register_drv_output(&realisation).await })
+            DaemonStallClock::start()
+                .run_with_stall_timeout(guard.execute(|client| async move {
+                    client.register_drv_output(&realisation).await
+                }))
                 .await
+                .context("register_drv_output")?
                 .map_err(|e| anyhow::anyhow!("register_drv_output failed: {e}"))?;
         }
 
@@ -210,9 +305,12 @@ impl LocalNixStore {
         let bytes = bytes::Bytes::copy_from_slice(gcroot_symlink.as_os_str().as_encoded_bytes());
 
         let mut guard = self.acquire().await?;
-        guard
-            .execute(|client| async move { client.add_indirect_root(&bytes).await })
+        DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.add_indirect_root(&bytes).await }),
+            )
             .await
+            .with_context(|| format!("add_indirect_root for {}", gcroot_symlink.display()))?
             .map_err(|e| {
                 anyhow::anyhow!(
                     "add_indirect_root failed for {}: {e}",
@@ -292,9 +390,12 @@ impl PathMetaSource for LocalNixStore {
             }
         };
 
-        let path_info = match guard
-            .execute(|client| async move { client.query_path_info(&sp).await })
+        let path_info = match DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard.execute(|client| async move { client.query_path_info(&sp).await }),
+            )
             .await
+            .and_then(|lookup| lookup.map_err(|e| anyhow::anyhow!("{e}")))
         {
             Ok(Some(pi)) => pi,
             Ok(None) => {
@@ -393,6 +494,70 @@ mod tests {
             }
             .empty_logs()
         }
+    }
+
+    async fn import_nar_written_in_chunks(
+        chunks: usize,
+        pause: Duration,
+        keep_open: bool,
+    ) -> Result<std::io::Result<u64>> {
+        let (mut upload, daemon) = tokio::io::duplex(64);
+        let writer = async move {
+            for _ in 0..chunks {
+                tokio::time::sleep(pause).await;
+                tokio::io::AsyncWriteExt::write_all(&mut upload, b"nar")
+                    .await
+                    .unwrap();
+            }
+            if !keep_open {
+                drop(upload);
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        let clock = DaemonStallClock::start();
+        let mut nar = NarImportReader {
+            nar: tokio::io::BufReader::new(daemon),
+            clock: clock.clone(),
+        };
+        let mut sink = tokio::io::sink();
+        let import = clock.run_with_stall_timeout(tokio::io::copy_buf(&mut nar, &mut sink));
+        tokio::select! {
+            imported = import => imported,
+            never = writer => match never {},
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_call_without_any_data_fails_after_the_inactivity_timeout() {
+        let started = Instant::now();
+
+        let stalled = DaemonStallClock::start()
+            .run_with_stall_timeout(std::future::pending::<()>())
+            .await;
+
+        assert!(stalled.is_err());
+        assert_eq!(started.elapsed(), DAEMON_INACTIVITY_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nar_import_that_keeps_moving_outlasts_the_inactivity_timeout() {
+        let started = Instant::now();
+
+        let imported = import_nar_written_in_chunks(6, DAEMON_INACTIVITY_TIMEOUT / 2, false).await;
+
+        assert_eq!(imported.unwrap().unwrap(), 18);
+        assert_eq!(started.elapsed(), DAEMON_INACTIVITY_TIMEOUT * 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nar_import_fails_once_its_bytes_stop_moving() {
+        let started = Instant::now();
+        let pause = DAEMON_INACTIVITY_TIMEOUT / 2;
+
+        let imported = import_nar_written_in_chunks(2, pause, true).await;
+
+        assert!(imported.is_err());
+        assert_eq!(started.elapsed(), pause * 2 + DAEMON_INACTIVITY_TIMEOUT);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
