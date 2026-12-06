@@ -92,7 +92,7 @@ Blocked imports have one of these errors.
 | Error | Fix |
 |---|---|
 | "Another variant of this store path already exists in the Nix store." | A non-reproducible build produced different bytes for a path already in the host store. Use `nix-store --delete` to delete that other variant after all references go away. The next deep GC puts the import back in the queue. |
-| "Storage has no staged NAR file ..." | The staged file is gone. Run deep GC to remove the cache entry. Workers build the path again. |
+| "Storage has no staged NAR file ..." | The staged file is gone. The cache entry and its queue row disappear in the next Deep GC round. Use **Run Deep GC** to start a round immediately. A worker can rebuild the path for the next evaluation. |
 
 ## Backup
 
