@@ -15,6 +15,7 @@ import { AdminStorageResponse } from '@core/models';
 
 const PROJECT = { id: 'p1', name: 'web', display_name: 'Web' };
 const STORAGE: AdminStorageResponse = {
+  backend: 'file',
   disk_total_bytes: 4 * 1024 ** 3,
   disk_free_bytes: 1024 ** 3,
   caches: [{ id: 'c1', name: 'main', display_name: 'Main', max_storage_gb: 0, packages: 7, bytes: 2048 }],
@@ -66,6 +67,26 @@ describe('AdminStorageTabComponent', () => {
     expect(root.querySelector('gr-table.caches a')?.getAttribute('href')).toBe('/caches/main/settings');
     expect(root.querySelector('gr-table.caches')?.textContent).toContain('Unlimited');
     expect(root.querySelector('gr-table.tasks a')?.getAttribute('href')).toBe('/project/web/task/build/settings');
+  });
+
+  it('shows only the backend kind on file storage', () => {
+    const root = setup().nativeElement as HTMLElement;
+    expect(root.querySelector('.tile.backend')?.textContent).toContain('file');
+    expect(root.querySelector('.tile.waiting')).toBeNull();
+    expect(root.querySelector('.tile.blocked')).toBeNull();
+  });
+
+  it('shows waiting and blocked nar imports with the latest error on nix-store', () => {
+    const storage: AdminStorageResponse = {
+      ...STORAGE,
+      backend: 'nix-store',
+      nix_store: { waiting: 3, blocked: 2, oldest_waiting_since: null, latest_error: 'host holds another variant' },
+    };
+    const root = setup(storage).nativeElement as HTMLElement;
+    expect(root.querySelector('.tile.backend')?.textContent).toContain('nix-store');
+    expect(root.querySelector('.tile.waiting')?.textContent).toContain('3');
+    expect(root.querySelector('.tile.blocked')?.textContent).toContain('2');
+    expect(root.querySelector('.tile.blocked .latest-error')?.textContent).toContain('host holds another variant');
   });
 
   it('shows the display name of each cache, project and task with the slug beside it', () => {

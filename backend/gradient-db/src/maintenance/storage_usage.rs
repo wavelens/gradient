@@ -61,6 +61,35 @@ crate::sql! {
          ORDER BY bytes DESC, c.name",
         params = [],
         tier = Sweep;
+
+    NAR_IMPORT_QUEUE_WAIT_AND_ERROR_QUERY = "SELECT \
+            (count(*) FILTER (WHERE next_attempt_at IS NOT NULL))::bigint AS waiting, \
+            (count(*) FILTER (WHERE next_attempt_at IS NULL))::bigint AS blocked, \
+            min(created_at) FILTER (WHERE next_attempt_at IS NOT NULL) AS oldest_waiting_since, \
+            (array_agg(last_error ORDER BY (next_attempt_at IS NULL) DESC, created_at DESC) \
+                FILTER (WHERE last_error IS NOT NULL))[1] AS latest_error \
+         FROM nar_awaiting_store_path",
+        params = [],
+        tier = Sweep;
+}
+
+#[derive(Debug, FromQueryResult)]
+pub struct ImportQueueStatus {
+    pub waiting: i64,
+    pub blocked: i64,
+    pub oldest_waiting_since: Option<NaiveDateTime>,
+    pub latest_error: Option<String>,
+}
+
+pub async fn load_import_queue_status<C: ConnectionTrait>(
+    db: &C,
+) -> Result<ImportQueueStatus, DbErr> {
+    Ok(
+        ImportQueueStatus::find_by_statement(NAR_IMPORT_QUEUE_WAIT_AND_ERROR_QUERY.stmt())
+            .one(db)
+            .await?
+            .expect("an aggregate query always returns one row"),
+    )
 }
 
 #[derive(Debug, FromQueryResult)]

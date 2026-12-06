@@ -41,7 +41,7 @@ const WORKERS: AdminWorkerListEntry[] = [
   { worker_id: 'w3', connected: false, registrations: [], projects: [], live: null, requested_by_admin: false },
 ];
 
-const STORAGE: AdminStorageResponse = { disk_total_bytes: 4096, disk_free_bytes: 2048, caches: [], projects: [], tasks: [] };
+const STORAGE: AdminStorageResponse = { backend: 'file', disk_total_bytes: 4096, disk_free_bytes: 2048, caches: [], projects: [], tasks: [] };
 const REQUEST_PROVIDERS = [
   { provide: AuthService, useValue: { isAuthenticated: () => false } },
   {

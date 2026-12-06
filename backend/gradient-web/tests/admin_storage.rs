@@ -21,6 +21,7 @@ use gradient_graph::Graph;
 use gradient_storage::NarStore;
 use gradient_test_support::state::TestState;
 use gradient_test_support::web::bearer;
+use gradient_types::NarStoreKind;
 use gradient_types::cli::{EffectiveConfigOption, ServerOptionValueSource};
 use sea_orm::{EntityTrait, PaginatorTrait};
 use serde_json::Value;
@@ -53,6 +54,10 @@ struct StorageArea {
 }
 
 async fn storage_area(superuser: bool) -> StorageArea {
+    storage_area_with_kind(superuser, NarStoreKind::File).await
+}
+
+async fn storage_area_with_kind(superuser: bool, kind: NarStoreKind) -> StorageArea {
     let evaluations = [EvaluationId::now_v7(), EvaluationId::now_v7()];
     let db = shape()
         .evaluation(evaluations[0])
@@ -111,7 +116,10 @@ async fn storage_area(superuser: bool) -> StorageArea {
         .cache_db(conn)
         .nar_storage(NarStore::local(nar_dir.path()).expect("a local NAR store"))
         .graph(Arc::clone(&graph))
-        .config(|config| config.effective_options = database_url_option())
+        .config(move |config| {
+            config.effective_options = database_url_option();
+            config.nar_store_kind = kind;
+        })
         .build();
     graph
         .spawn(state.db(), None, None)
@@ -258,5 +266,50 @@ async fn the_settings_page_shows_option_sources_to_superusers_only() {
         .add_header("authorization", &area.auth)
         .await
         .assert_status(StatusCode::FORBIDDEN);
+    area.db.finish().await;
+}
+
+#[tokio::test]
+async fn admin_storage_reports_kind_and_import_status() {
+    let area = storage_area_with_kind(true, NarStoreKind::NixStore).await;
+    area.db
+        .execute(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, nar_hash, nar_size, created_at) VALUES \
+             ('93d55136-0ff4-4612-9f2c-2492646929af', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1', 'k1', 'p', 'sha256:x', 1, now()), \
+             ('977904de-5ac3-438c-be30-dc75f963fb60', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2', 'k2', 'p', 'sha256:x', 1, now()), \
+             ('a71c6a7b-6853-40cb-a759-b4031c9b2734', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3', 'k3', 'p', 'sha256:x', 1, now()); \
+             INSERT INTO nar_awaiting_store_path (cached_path_id, last_error, next_attempt_at, created_at) VALUES \
+             ('93d55136-0ff4-4612-9f2c-2492646929af', NULL, now(), '2030-01-02 00:00:00'), \
+             ('977904de-5ac3-438c-be30-dc75f963fb60', 'daemon unreachable', now(), '2030-01-01 00:00:00'), \
+             ('a71c6a7b-6853-40cb-a759-b4031c9b2734', 'host holds another variant', NULL, '2030-01-03 00:00:00')",
+        )
+        .await;
+
+    let res = area.storage().await;
+    res.assert_status_ok();
+    let storage = &res.json::<Value>()["message"];
+    assert_eq!(storage["backend"], "nix-store");
+    assert_eq!(storage["nix_store"]["waiting"], 2);
+    assert_eq!(storage["nix_store"]["blocked"], 1);
+    assert_eq!(
+        storage["nix_store"]["oldest_waiting_since"],
+        "2030-01-01T00:00:00"
+    );
+    assert_eq!(
+        storage["nix_store"]["latest_error"],
+        "host holds another variant"
+    );
+    area.db.finish().await;
+}
+
+#[tokio::test]
+async fn admin_storage_omits_import_status_for_file_backend() {
+    let area = storage_area(true).await;
+
+    let res = area.storage().await;
+    res.assert_status_ok();
+    let storage = &res.json::<Value>()["message"];
+    assert_eq!(storage["backend"], "file");
+    assert!(storage.get("nix_store").is_none());
     area.db.finish().await;
 }
