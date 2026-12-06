@@ -170,6 +170,7 @@ pub mod can {
             ManageTriggers,
             ManageWebhooks,
             OpenJobTerminal,
+            ManageNotices,
             CreateProject,
             ReadSuperuser,
             WriteSuperuser,
@@ -191,6 +192,7 @@ pub mod can {
             ManageCacheSubscriptions,
             DeleteCache,
             ManageCacheWebhooks,
+            ManageCacheNotices,
         ]
     );
 }

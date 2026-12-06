@@ -170,6 +170,7 @@ id_newtype!(ChannelUpdateId);
 id_newtype!(WorkerSampleId);
 id_newtype!(YearlyBuildResourceRecordId);
 id_newtype!(YearlyInstanceRecapSnapshotId);
+id_newtype!(NoticeId);
 id_newtype!(WebhookId);
 id_newtype!(WebhookDeliveryId);
 id_newtype!(TeamId);

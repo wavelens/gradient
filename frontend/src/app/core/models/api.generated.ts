@@ -474,7 +474,7 @@ export interface CacheMetricPoint {
   requests: number;
 }
 
-export type CachePermission = "viewCache" | "readStore" | "writeStore" | "manageCacheSettings" | "manageCacheKeys" | "manageUpstreamCaches" | "manageCacheMembers" | "manageCacheRoles" | "manageCacheSubscriptions" | "deleteCache" | "manageCacheWebhooks";
+export type CachePermission = "viewCache" | "readStore" | "writeStore" | "manageCacheSettings" | "manageCacheKeys" | "manageUpstreamCaches" | "manageCacheMembers" | "manageCacheRoles" | "manageCacheSubscriptions" | "deleteCache" | "manageCacheWebhooks" | "manageCacheNotices";
 
 export interface CachePublicKeyHistory {
   public_key: string;
@@ -810,6 +810,14 @@ export interface CreateGitHostConnectionRequest {
   reports_status?: boolean;
   allowed_ips?: string[] | null;
   installation_id?: number | null;
+}
+
+export interface CreateNoticeRequest {
+  level: NoticeSeverity;
+  title: string;
+  message?: string;
+  show_from?: string | null;
+  show_until?: string | null;
 }
 
 export type CreatePermission = "none" | "superusers" | "everyone";
@@ -2154,6 +2162,33 @@ export interface NixRealisation {
   signatures: string[];
 }
 
+export type NoticeId = string;
+
+export interface NoticePatch {
+  level?: NoticeSeverity | null;
+  title?: string | null;
+  message?: string | null;
+  show_from?: string | null;
+  show_until?: string | null;
+}
+
+export interface NoticeResponse {
+  id: NoticeId;
+  scope: NoticeScope;
+  level: NoticeSeverity;
+  title: string;
+  message: string;
+  show_from: string;
+  show_until?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type NoticeScope = "server" | "project" | "cache";
+
+export type NoticeSeverity = "info" | "warning" | "urgent";
+
 export interface Outcomes {
   ok: number;
   failing: number;
@@ -2410,7 +2445,7 @@ export interface PendingUserDecisionsResponse {
   team_requests: TeamGrantRequestInboxEntry[];
 }
 
-export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "createProject" | "readSuperuser" | "writeSuperuser";
+export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "manageNotices" | "createProject" | "readSuperuser" | "writeSuperuser";
 
 export interface PermissionEntry {
   id: string;

@@ -673,6 +673,128 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/admin/notices:
+    get:
+      tags:
+      - notices
+      summary: List server notices
+      description: List all notices for server, newest first. Include notices that are not yet shown and notices that are no longer shown. Requires superuser.
+      operationId: listServerNotices
+      parameters: []
+      responses:
+        '200':
+          description: Notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - notices
+      summary: Post a server notice
+      description: Post a notice. The default for `show_from` is the current time. Without `show_until`, a notice remains until people delete it. A notice with `show_until` needs `show_until` to be a future time after `show_from`. Title length is 1 to 80 characters. The message is plain text with a maximum of 500 characters. Requests need superuser.
+      operationId: createServerNotice
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNoticeRequest'
+        required: true
+      responses:
+        '200':
+          description: Posted notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/admin/notices/{notice}:
+    delete:
+      tags:
+      - notices
+      summary: Delete a server notice
+      description: Delete a notice. Requests need superuser.
+      operationId: deleteServerNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      responses:
+        '200':
+          description: Notice deleted
+          content:
+            text/plain:
+              schema:
+                type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - notices
+      summary: Edit a server notice
+      description: 'Change some fields of a notice. Omitted fields keep their values. Use `show_until: null` to remove the end time. The same restrictions as creation apply. The end time can be in the past. Requests need superuser.'
+      operationId: updateServerNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoticePatch'
+        required: true
+      responses:
+        '200':
+          description: Edited notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/admin/state:
     get:
       tags:
@@ -4815,6 +4937,183 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/caches/{cache}/notices:
+    get:
+      tags:
+      - notices
+      summary: List cache notices
+      description: List all notices for cache, newest first. Include notices that are not yet shown and notices that are no longer shown. Requires `manageCacheNotices` on the cache.
+      operationId: listCacheNotices
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - notices
+      summary: Post a cache notice
+      description: Post a notice. The default for `show_from` is the current time. Without `show_until`, a notice remains until people delete it. A notice with `show_until` needs `show_until` to be a future time after `show_from`. Title length is 1 to 80 characters. The message is plain text with a maximum of 500 characters. Requests need `manageCacheNotices` on the cache.
+      operationId: createCacheNotice
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNoticeRequest'
+        required: true
+      responses:
+        '200':
+          description: Posted notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/notices/active:
+    get:
+      tags:
+      - notices
+      summary: List shown cache notices
+      description: Active notices appear at the top of the cache page. They include cache notices and urgent server notices. Anyone with view access to the cache can read them. Public caches need no sign-in. Urgent notices come first, then warnings, then info. Within one level, sort by latest start time.
+      operationId: listVisibleCacheNotices
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Shown cache notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/caches/{cache}/notices/{notice}:
+    delete:
+      tags:
+      - notices
+      summary: Delete a cache notice
+      description: Delete a notice. Requests need `manageCacheNotices` on the cache.
+      operationId: deleteCacheNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Notice deleted
+          content:
+            text/plain:
+              schema:
+                type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - notices
+      summary: Edit a cache notice
+      description: 'Change some fields of a notice. Omitted fields keep their values. Use `show_until: null` to remove the end time. The same restrictions as creation apply. The end time can be in the past. Requests need `manageCacheNotices` on the cache.'
+      operationId: updateCacheNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoticePatch'
+        required: true
+      responses:
+        '200':
+          description: Edited notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/public:
     post:
       tags:
@@ -7853,6 +8152,34 @@ paths:
       security:
       - {}
       - bearerAuth: []
+  /api/v1/notices:
+    get:
+      tags:
+      - notices
+      summary: List shown server notices
+      description: This endpoint can list the server notices that are currently displayed for the dashboard. Urgent notices come first. Warnings follow, then info. Put the newest start time first inside one level. Any signed-in user can read them.
+      operationId: listVisibleServerNotices
+      responses:
+        '200':
+          description: Shown server notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/projects:
     get:
       tags:
@@ -8825,6 +9152,183 @@ paths:
                     type: boolean
                   message:
                     $ref: '#/components/schemas/ProjectNixChannelSummary'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/notices:
+    get:
+      tags:
+      - notices
+      summary: List project notices
+      description: List all notices for project, newest first. Include notices that are not yet shown and notices that are no longer shown. Requires `manageNotices` on the project.
+      operationId: listProjectNotices
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - notices
+      summary: Post a project notice
+      description: Post a notice. The default for `show_from` is the current time. Without `show_until`, a notice remains until people delete it. A notice with `show_until` needs `show_until` to be a future time after `show_from`. Title length is 1 to 80 characters. The message is plain text with a maximum of 500 characters. Requests need `manageNotices` on the project.
+      operationId: createProjectNotice
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNoticeRequest'
+        required: true
+      responses:
+        '200':
+          description: Posted notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/notices/active:
+    get:
+      tags:
+      - notices
+      summary: List shown project notices
+      description: Show active notices at the top of a project page. Project notices and urgent server notices both appear in the list. Anyone who can view the project can read them. Public projects need no sign-in. Order urgent notices first, then warnings, then info. Sort by most recent start time within one level.
+      operationId: listVisibleProjectNotices
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Shown project notices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NoticeResponse'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - {}
+      - bearerAuth: []
+  /api/v1/projects/{project}/notices/{notice}:
+    delete:
+      tags:
+      - notices
+      summary: Delete a project notice
+      description: Delete a notice. Requests need `manageNotices` on the project.
+      operationId: deleteProjectNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Notice deleted
+          content:
+            text/plain:
+              schema:
+                type: boolean
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - notices
+      summary: Edit a project notice
+      description: 'Change some fields of a notice. Omitted fields keep their values. Use `show_until: null` to remove the end time. The same restrictions as creation apply. The end time can be in the past. Requests need `manageNotices` on the project.'
+      operationId: updateProjectNotice
+      parameters:
+      - name: notice
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/NoticeId'
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoticePatch'
+        required: true
+      responses:
+        '200':
+          description: Edited notice
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/NoticeResponse'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -18188,6 +18692,7 @@ components:
       - manageCacheSubscriptions
       - deleteCache
       - manageCacheWebhooks
+      - manageCacheNotices
     CachePublicKeyHistory:
       type: object
       required:
@@ -19113,6 +19618,28 @@ components:
           - integer
           - 'null'
           format: int64
+    CreateNoticeRequest:
+      type: object
+      required:
+      - level
+      - title
+      properties:
+        level:
+          $ref: '#/components/schemas/NoticeSeverity'
+        title:
+          type: string
+        message:
+          type: string
+        show_from:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        show_until:
+          type:
+          - string
+          - 'null'
+          format: date-time
     CreatePermission:
       type: string
       enum:
@@ -23123,6 +23650,87 @@ components:
           type: array
           items:
             type: string
+    NoticeId:
+      type: string
+      format: uuid
+    NoticePatch:
+      type: object
+      properties:
+        level:
+          oneOf:
+          - $ref: '#/components/schemas/NoticeSeverity'
+          - type: 'null'
+        title:
+          type:
+          - string
+          - 'null'
+        message:
+          type:
+          - string
+          - 'null'
+        show_from:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        show_until:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: To keep the end time, omit the field. To show the notice with no end time, send null.
+    NoticeResponse:
+      type: object
+      required:
+      - id
+      - scope
+      - level
+      - title
+      - message
+      - show_from
+      - created_at
+      - updated_at
+      properties:
+        id:
+          $ref: '#/components/schemas/NoticeId'
+        scope:
+          $ref: '#/components/schemas/NoticeScope'
+        level:
+          $ref: '#/components/schemas/NoticeSeverity'
+        title:
+          type: string
+        message:
+          type: string
+        show_from:
+          type: string
+          format: date-time
+        show_until:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        created_by:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    NoticeScope:
+      type: string
+      enum:
+      - server
+      - project
+      - cache
+    NoticeSeverity:
+      type: string
+      enum:
+      - info
+      - warning
+      - urgent
     Outcomes:
       type: object
       required:
@@ -23948,6 +24556,7 @@ components:
       - manageTriggers
       - manageWebhooks
       - openJobTerminal
+      - manageNotices
       - createProject
       - readSuperuser
       - writeSuperuser
@@ -27856,6 +28465,8 @@ tags:
   description: Job Board - metric queries, live assigned jobs, workers, scoring, and expensive builds
 - name: webhooks
   description: Project, cache and instance webhooks for durable events
+- name: notices
+  description: Notices at the top of the dashboard, project pages and cache pages, shown within an optional time window
 - name: auth
   description: Authentication - login, register, OAuth/OIDC
 - name: user

@@ -35,6 +35,7 @@ pub mod login_providers;
 pub(crate) mod membership;
 pub mod metrics;
 pub mod metrics_query;
+pub mod notices;
 pub mod projects;
 mod refusal;
 pub mod search;

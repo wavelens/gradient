@@ -39,6 +39,7 @@ mod m20270206_000000_add_live_state_to_worker_connection;
 mod m20270207_000000_create_chunked_uploads;
 mod m20270208_000000_create_multipart_upload;
 mod m20270209_000000_add_different_key_fingerprint_to_project_ssh_host_key;
+mod m20270210_000000_create_notice;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -149,6 +150,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270207_000000_create_chunked_uploads::Migration),
             Box::new(m20270208_000000_create_multipart_upload::Migration),
             Box::new(m20270209_000000_add_different_key_fingerprint_to_project_ssh_host_key::Migration),
+            Box::new(m20270210_000000_create_notice::Migration),
         ]
     }
 }

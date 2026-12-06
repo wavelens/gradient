@@ -46,6 +46,7 @@ pub enum Permission {
     ManageTriggers,
     ManageWebhooks,
     OpenJobTerminal,
+    ManageNotices,
 
     CreateProject,
     ReadSuperuser,
@@ -72,6 +73,7 @@ impl Permission {
         Permission::ManageTriggers,
         Permission::ManageWebhooks,
         Permission::OpenJobTerminal,
+        Permission::ManageNotices,
         Permission::CreateProject,
         Permission::ReadSuperuser,
         Permission::WriteSuperuser,
@@ -100,6 +102,7 @@ impl Permission {
             Permission::WriteSuperuser => 16,
             Permission::ReadSuperuser => 17,
             Permission::OpenJobTerminal => 18,
+            Permission::ManageNotices => 19,
         };
         1_i64 << pos
     }
@@ -122,6 +125,7 @@ impl Permission {
             Permission::ManageTriggers => "manageTriggers",
             Permission::ManageWebhooks => "manageWebhooks",
             Permission::OpenJobTerminal => "openJobTerminal",
+            Permission::ManageNotices => "manageNotices",
             Permission::CreateProject => "createProject",
             Permission::ReadSuperuser => "readSuperuser",
             Permission::WriteSuperuser => "writeSuperuser",
@@ -159,6 +163,7 @@ impl Permission {
             Permission::OpenJobTerminal => {
                 "Open a shell, console, or port forward in a running job."
             }
+            Permission::ManageNotices => "Post notices at the top of the project page.",
             Permission::CreateProject => "Create a new project on the server.",
             Permission::ReadSuperuser => "Use owner's superuser rights on GET, HEAD, OPTIONS",
             Permission::WriteSuperuser => {
@@ -185,6 +190,7 @@ impl Permission {
             Permission::ManageTriggers => "triggers",
             Permission::ManageWebhooks => "webhooks",
             Permission::OpenJobTerminal => "open job terminal",
+            Permission::ManageNotices => "manage notices",
             Permission::CreateProject => "create project",
             Permission::ReadSuperuser => "superuser read",
             Permission::WriteSuperuser => "superuser write",
@@ -213,6 +219,7 @@ pub enum CachePermission {
     ManageCacheSubscriptions,
     DeleteCache,
     ManageCacheWebhooks,
+    ManageCacheNotices,
 }
 
 impl CachePermission {
@@ -228,6 +235,7 @@ impl CachePermission {
         CachePermission::ManageCacheSubscriptions,
         CachePermission::DeleteCache,
         CachePermission::ManageCacheWebhooks,
+        CachePermission::ManageCacheNotices,
     ];
 
     pub const fn bit(self) -> PermissionMask {
@@ -243,6 +251,7 @@ impl CachePermission {
             CachePermission::ManageCacheSubscriptions => 8,
             CachePermission::DeleteCache => 9,
             CachePermission::ManageCacheWebhooks => 10,
+            CachePermission::ManageCacheNotices => 11,
         };
         1_i64 << pos
     }
@@ -260,6 +269,7 @@ impl CachePermission {
             CachePermission::ManageCacheSubscriptions => "manageCacheSubscriptions",
             CachePermission::DeleteCache => "deleteCache",
             CachePermission::ManageCacheWebhooks => "manageCacheWebhooks",
+            CachePermission::ManageCacheNotices => "manageCacheNotices",
         }
     }
 
@@ -276,6 +286,7 @@ impl CachePermission {
             CachePermission::ManageCacheSubscriptions => "manage cache subscriptions",
             CachePermission::DeleteCache => "delete cache",
             CachePermission::ManageCacheWebhooks => "manage event notifications",
+            CachePermission::ManageCacheNotices => "manage cache notices",
         }
     }
 
@@ -296,6 +307,7 @@ impl CachePermission {
             }
             CachePermission::DeleteCache => "Delete the cache along with all packages.",
             CachePermission::ManageCacheWebhooks => "Send event notifications to an external URL.",
+            CachePermission::ManageCacheNotices => "Post a notice at the top of the cache page.",
         }
     }
 
