@@ -118,6 +118,7 @@ impl NixDaemonStore {
         Ok(DaemonConnection {
             connection: Some(connection),
             has_temp_root: false,
+            is_broken: false,
         })
     }
 
@@ -133,6 +134,7 @@ impl NixDaemonStore {
 pub struct DaemonConnection {
     connection: Option<PooledConnectionGuard>,
     has_temp_root: bool,
+    is_broken: bool,
 }
 
 impl DaemonConnection {
@@ -147,10 +149,11 @@ impl DaemonConnection {
         let valid = self
             .pooled_connection_mut()
             .execute(|client| client.query_valid_paths(&paths, false))
-            .await
-            .map_err(|e| {
-                anyhow!("The nix daemon failed to check which store paths are valid: {e}")
-            })?;
+            .await;
+        self.is_broken |= valid.is_err();
+        let valid = valid.map_err(|e| {
+            anyhow!("The nix daemon failed to check which store paths are valid: {e}")
+        })?;
         Ok(valid.into_iter().collect())
     }
 
@@ -158,9 +161,15 @@ impl DaemonConnection {
         let info = self
             .pooled_connection_mut()
             .execute(|client| client.query_path_info(path))
-            .await
-            .map_err(|e| anyhow!("nix daemon failed to read metadata for {path}: {e}"))?;
+            .await;
+        self.is_broken |= info.is_err();
+        let info =
+            info.map_err(|e| anyhow!("nix daemon failed to read metadata for {path}: {e}"))?;
         Ok(info.map(|info| info.nar_hash))
+    }
+
+    pub fn is_connection_error(&self) -> bool {
+        self.is_broken
     }
 
     pub async fn add_nar_and_root(
@@ -180,20 +189,24 @@ impl DaemonConnection {
     ) -> Result<()> {
         let valid_path_info = info.to_valid_path_info();
         self.has_temp_root = true;
-        self.pooled_connection_mut()
+        let added = self
+            .pooled_connection_mut()
             .execute(|client| client.add_to_store_nar(&valid_path_info, nar, false, true))
-            .await
-            .map_err(|e| anyhow!("the nix daemon refused to add {}: {e}", info.path))
+            .await;
+        self.is_broken |= added.is_err();
+        added.map_err(|e| anyhow!("the nix daemon refused to add {}: {e}", info.path))
     }
 
     pub async fn add_temp_root(&mut self, path: &StorePath) -> Result<()> {
         self.has_temp_root = true;
-        self.pooled_connection_mut()
+        let rooted = self
+            .pooled_connection_mut()
             .execute(|client| client.add_temp_root(path))
-            .await
-            .map_err(|e| {
-                anyhow!("The nix daemon can't protect {path} from garbage collection: {e}")
-            })
+            .await;
+        self.is_broken |= rooted.is_err();
+        rooted.map_err(|e| {
+            anyhow!("The nix daemon can't protect {path} from garbage collection: {e}")
+        })
     }
 
     pub async fn root_existing(
@@ -215,7 +228,7 @@ impl DaemonConnection {
 
 impl Drop for DaemonConnection {
     fn drop(&mut self) {
-        if self.has_temp_root
+        if (self.has_temp_root || self.is_broken)
             && let Some(connection) = self.connection.take()
         {
             connection.mark_broken();
