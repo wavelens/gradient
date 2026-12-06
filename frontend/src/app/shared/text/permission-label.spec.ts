@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { permissionLabel, permissionLabelWithCapitalizedFirstLetter } from './permission-label';
+import { permissionLabel, permissionLabelWithCapitalizedFirstLetter, summarizePermissions } from './permission-label';
 
 describe('permissionLabel', () => {
   it('splits camel case into lowercase words', () => {
@@ -29,5 +29,27 @@ describe('permissionLabel', () => {
   it('capitalises the first letter for a picker option', () => {
     expect(permissionLabelWithCapitalizedFirstLetter('manageSshKey')).toBe('Manage SSH key');
     expect(permissionLabelWithCapitalizedFirstLetter('viewProject')).toBe('View project');
+  });
+});
+
+describe('summarizePermissions', () => {
+  it('joins the verbs of one resource', () => {
+    expect(summarizePermissions(['viewCache', 'readStore', 'writeStore'])).toBe('view, read & write cache');
+    expect(summarizePermissions(['viewProject', 'deleteProject'])).toBe('view & delete project');
+    expect(summarizePermissions(['viewProject'])).toBe('view project');
+  });
+
+  it('separates resources and counts the ones over the limit', () => {
+    const ids = ['viewProject', 'deleteProject', 'editTask', 'manageWorkers', 'manageMembers'];
+    expect(summarizePermissions(ids)).toBe('view & delete project · edit task · manage workers · manage members');
+    expect(summarizePermissions(ids, 2)).toBe('view & delete project · edit task · +2 more');
+  });
+
+  it('names one verb once when two ids share a label', () => {
+    expect(summarizePermissions(['manageWebhooks', 'manageCacheWebhooks'])).toBe('manage event notifications');
+  });
+
+  it('says so when there is nothing to summarize', () => {
+    expect(summarizePermissions([])).toBe('No permissions');
   });
 });

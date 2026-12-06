@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, ElementRef, Injector, OnInit, afterNextRender, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
+import { Component, ElementRef, Injector, OnInit, afterNextRender, computed, inject, signal, viewChild, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActivatedRoute, RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
@@ -24,11 +24,14 @@ import {
   FormFieldComponent,
   InputDirective,
   LoadStateComponent,
+  MenuButtonComponent,
+  type MenuItem,
   PageLayoutComponent,
   RowComponent,
   RowListComponent,
   SelectButtonComponent,
   SelectComponent,
+  TooltipDirective,
 } from '@gradient/ui/ui';
 import { ServerConfigurationManagedLockButtonComponent } from '@shared/access';
 import { ConfirmService } from '@shared/confirm';
@@ -38,9 +41,9 @@ import {
   buildNetrcEntryForServerUrl,
   buildNixConfCacheSubstituterAndKeyLines,
   type CacheClientSetupTexts,
-  permissionLabel,
   serverTime,
   ServerTimestampToLocalDateTimePipe,
+  summarizePermissions,
 } from '@shared/text';
 import { PermissionPickerComponent } from '@shared/ui';
 import { CreateCacheDialogComponent, dialogFormChangesSinceOpen, fieldChecks, injectCanCreateCache, injectRevealFirstInvalid, isIpNetwork, splitLines } from '@shared/forms';
@@ -101,8 +104,18 @@ interface SelectOption {
     CopyFieldComponent,
     RowListComponent,
     RowComponent,
+    MenuButtonComponent,
+    TooltipDirective,
   ],
   templateUrl: './api-keys.component.html',
+  styles: `
+    @use '@gradient/ui/styles/variables' as *;
+    .api-key-meta { display: flex; flex: 1 1 100%; flex-direction: column; gap: $spacing-xs; min-width: 0; }
+    @media (min-width: $breakpoint-md) {
+      .two-column-dialog-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: $spacing-lg; align-items: start; }
+      .two-column-dialog-body :is(.two-column-dialog-body__wide, .gr-form-aside) { grid-column: 1 / -1; }
+    }
+  `,
   changeDetection: ChangeDetectionStrategy.Eager,
 })
 export class ApiKeysComponent implements OnInit {
@@ -124,7 +137,9 @@ export class ApiKeysComponent implements OnInit {
   creating = signal(false);
   saving = signal(false);
 
+  protected readonly summarizePermissions = summarizePermissions;
   keys = signal<ApiKeyInfo[]>([]);
+  rowActionMenus = computed(() => new Map(this.keys().map((key) => [key.id, this.rowActionMenuFor(key)])));
   availablePermissions = signal<PermissionEntry[]>([]);
   availableCachePermissions = signal<PermissionEntry[]>([]);
   serverWidePermissions = signal<PermissionEntry[]>([]);
@@ -371,10 +386,6 @@ export class ApiKeysComponent implements OnInit {
     return `curl -H "Authorization: Bearer $GRADIENT_TOKEN" ${this.config.apiBaseUrl}/${path}`;
   }
 
-  permissionIdsToCommaSeparatedLabels(permissions: readonly string[]): string {
-    return permissions.map(permissionLabel).join(', ');
-  }
-
   getApiKeyPermissionsLimitedToOwnerOnPinnedProject(key: ApiKeyInfo): string[] {
     const held = key.project ? this.signedInUserProjectPermissionsByProjectName().get(key.project) : undefined;
     return held ? key.permissions.filter((permission) => held.includes(permission)) : key.permissions;
@@ -551,9 +562,18 @@ export class ApiKeysComponent implements OnInit {
     target?.focus();
   }
 
-  getReadableApiKeyPermissionNamesForOwnerOnPinnedProject(key: ApiKeyInfo): string {
-    const permissions = [...this.getApiKeyPermissionsLimitedToOwnerOnPinnedProject(key), ...key.cache_permissions];
-    return permissions.length === 0 ? 'No permissions' : this.permissionIdsToCommaSeparatedLabels(permissions);
+  getReadableApiKeyPermissionNamesForOwnerOnPinnedProject(key: ApiKeyInfo, maxResources = Infinity): string {
+    return summarizePermissions([...this.getApiKeyPermissionsLimitedToOwnerOnPinnedProject(key), ...key.cache_permissions], maxResources);
+  }
+
+  private rowActionMenuFor(key: ApiKeyInfo): MenuItem[] {
+    if (key.managed || key.revoked_at || this.isApiKeyExpired(key)) return [];
+    return [
+      { label: 'Regenerate', icon: 'refresh', command: () => this.regenerateApiKey(key) },
+      { label: 'Revoke', icon: 'block', danger: true, command: () => this.revokeKey(key) },
+      { separator: true },
+      { label: 'Delete', icon: 'delete', danger: true, command: () => this.deleteKey(key) },
+    ];
   }
 
   scopeBadge(key: ApiKeyInfo): string {

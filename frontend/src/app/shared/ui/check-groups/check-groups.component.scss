@@ -6,11 +6,27 @@
 
 @use '@gradient/ui/styles/variables' as *;
 
+:host {
+  display: block;
+  container-type: inline-size;
+}
+
 .groups {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
   align-items: start;
   gap: $spacing-md;
+}
+
+// Groups stack vertically if there's enough width for two columns of items. The items sit side by side, so a long group can no longer define the height.
+@container (min-width: 36rem) {
+  .groups { grid-template-columns: minmax(0, 1fr); }
+
+  .items {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+    column-gap: $spacing-lg;
+  }
 }
 
 fieldset {

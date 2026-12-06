@@ -36,10 +36,8 @@
           <gr-row icon="terminal">
             {{ key.name }}
             <div slot="meta">
-              <span>{{ key.fingerprint }}</span>
-              <span>
-                · Last used: {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}
-              </span>
+              <div>{{ key.fingerprint }}</div>
+              <div>Last used {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}</div>
             </div>
             <div slot="actions">
               <button

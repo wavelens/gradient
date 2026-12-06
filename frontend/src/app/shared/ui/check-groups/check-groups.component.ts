@@ -19,6 +19,7 @@ export interface CheckGroup {
       @for (group of groups(); track group.label) {
         <fieldset [disabled]="disabled()">
           <legend>{{ group.label }}</legend>
+          <div class="items">
           @for (item of group.items; track item.value) {
             <label>
               <input type="checkbox"
@@ -33,6 +34,7 @@ export interface CheckGroup {
               </span>
             </label>
           }
+          </div>
         </fieldset>
       }
     </div>

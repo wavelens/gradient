@@ -63,6 +63,7 @@ function render(worker: WorkerCardWorkerInput, canEdit = true) {
     status: () => Array.from(root.querySelectorAll('.worker-card__status-pills-cell gr-badge')).map((b) => b.textContent?.trim()),
     load: () => text('.job-count'),
     loadLabel: () => text('.worker-card__load-job-count-label'),
+    connectionError: () => text('.worker-card__connection-error'),
   };
 }
 
@@ -91,11 +92,13 @@ describe('WorkerCardComponent', () => {
     const editor = render({ ...offline, last_error: lastError });
     expect(editor.status()).toEqual(['Offline']);
     expect(editor.load()).toBe('–');
-    expect(editor.loadLabel()).toBe('last error: connection refused');
+    expect(editor.connectionError()).toContain('Last connection failed: connection refused');
+    expect(editor.loadLabel()).toBe('');
+    expect(editor.root.querySelector('app-worker-card')?.classList).toContain('has-error');
     expect(editor.root.querySelector('app-worker-card')?.classList).toContain('is-offline');
 
     TestBed.resetTestingModule();
-    expect(render({ ...offline, last_error: lastError }, false).loadLabel()).toBe('');
+    expect(render({ ...offline, last_error: lastError }, false).connectionError()).toBeUndefined();
   });
 
   it('shows a deactivated worker as inactive without its jobs, also while it is connected', () => {

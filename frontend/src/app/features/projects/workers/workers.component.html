@@ -67,13 +67,7 @@
   </ng-template>
 
   <ng-template #workerMenu let-worker>
-    @if (workerMenus().get(worker.worker_id); as items) {
-      @if (items.length) {
-        <button grButton icon="more_vert" severity="secondary" size="small" aria-label="Worker actions"
-          (click)="actions.toggle($event)"></button>
-        <gr-menu #actions [model]="items" />
-      }
-    }
+    <gr-menu-button [items]="workerMenus().get(worker.worker_id) ?? []" label="Worker actions" />
   </ng-template>
 
   @if (!loadError()) {

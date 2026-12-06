@@ -12,6 +12,7 @@ import {
   CopyFieldComponent,
   FormFieldComponent,
   InputDirective,
+  MessageBannerComponent,
   SettingsSectionComponent,
 } from '@gradient/ui/ui';
 import { TaskRepositoryStatusCheckStepStateBadgeComponent } from '@shared/git-host-connections/task-repository-status-check-step-state-badge.component';
@@ -35,6 +36,7 @@ import { canInstallWebhookOrDeployKeyForTask } from './provisioning';
     CopyFieldComponent,
     FormFieldComponent,
     InputDirective,
+    MessageBannerComponent,
     SettingsSectionComponent,
     RepositoryFetchBannerComponent,
   ],
@@ -62,7 +64,7 @@ export class RepositoryAccessComponent {
   saving = signal(false);
   testing = signal(false);
   testError = signal<string | null>(null);
-  unsavedRepositoryUrlAccessTestPassed = signal(false);
+  accessTestPassed = signal(false);
   installingKey = signal(false);
   readonly unsaved = unsavedChanges(() => this.editing() && this.draftUrl().trim() !== this.state().repository, 'Repository');
 
@@ -80,14 +82,14 @@ export class RepositoryAccessComponent {
     this.draftUrl.set(this.state().repository);
     this.editing.set(true);
     this.testError.set(null);
-    this.unsavedRepositoryUrlAccessTestPassed.set(false);
+    this.accessTestPassed.set(false);
     this.unsaved.mark();
   }
 
   cancelEdit(): void {
     this.editing.set(false);
     this.testError.set(null);
-    this.unsavedRepositoryUrlAccessTestPassed.set(false);
+    this.accessTestPassed.set(false);
   }
 
   saveUrl(): void {
@@ -95,7 +97,7 @@ export class RepositoryAccessComponent {
     const url = this.draftUrl().trim();
     this.saving.set(true);
     this.testError.set(null);
-    const check: Observable<unknown> = this.unsavedRepositoryUrlAccessTestPassed()
+    const check: Observable<unknown> = this.accessTestPassed()
       ? of(null)
       : this.tasks.checkRepository(this.project(), this.task(), url);
     check.pipe(switchMap(() => this.saveRepositoryUrlAndRunAfterSaveSteps(url))).subscribe({
@@ -145,7 +147,7 @@ export class RepositoryAccessComponent {
     this.tasks.checkRepository(this.project(), this.task(), this.draftUrl().trim()).subscribe({
       next: () => {
         this.testing.set(false);
-        this.unsavedRepositoryUrlAccessTestPassed.set(true);
+        this.accessTestPassed.set(true);
       },
       error: (error: unknown) => {
         this.testing.set(false);
@@ -159,6 +161,7 @@ export class RepositoryAccessComponent {
     this.tasks.checkRepository(this.project(), this.task(), url).subscribe({
       next: () => {
         this.testing.set(false);
+        this.accessTestPassed.set(true);
         this.changed.emit();
       },
       error: (error: unknown) => {
@@ -174,7 +177,7 @@ export class RepositoryAccessComponent {
   private startCheck(): void {
     this.testing.set(true);
     this.testError.set(null);
-    this.unsavedRepositoryUrlAccessTestPassed.set(false);
+    this.accessTestPassed.set(false);
   }
 
   installDeployKey(): void {

@@ -84,6 +84,16 @@
   transition: $transition-base;
 }
 
+.task-card--inactive {
+  background: var(--gr-surface-sunken);
+  border: 1px dashed var(--gr-border);
+  box-shadow: none;
+
+  .task-card__name { color: var(--gr-text-secondary); }
+  .task-card__history { filter: grayscale(1); opacity: 0.55; }
+  .task-card__arrow { color: var(--gr-text-muted); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .task-card__arrow { transition: none; }
 }

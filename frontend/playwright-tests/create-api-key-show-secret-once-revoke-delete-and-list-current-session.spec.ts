@@ -28,7 +28,7 @@ test('a new API key shows its secret once', async ({ page }) => {
   const name = createUniqueTestEntityName('pw-key');
   const secret = await createApiKeyThroughDialogAndReadSecret(page, name);
 
-  await expect(getListRowByEntityName(page, name)).toContainText('Last used: never');
+  await expect(getListRowByEntityName(page, name)).toContainText('Last used never');
   await page.reload();
   await expect(getListRowByEntityName(page, name)).toBeVisible();
   await expect(page.getByText(secret)).toHaveCount(0);
@@ -43,10 +43,11 @@ test('a revoked API key is marked revoked and a deleted one leaves the list', as
   await createApiKeyThroughDialogAndReadSecret(page, name);
   const row = getListRowByEntityName(page, name);
 
-  await row.getByRole('button', { name: 'Revoke' }).click();
+  await row.getByRole('button', { name: `More actions for ${name}` }).click();
+  await page.getByRole('menuitem', { name: 'Revoke' }).click();
   await page.getByRole('dialog', { name: 'Revoke API key' }).getByRole('button', { name: 'Revoke' }).click();
   await expect(row).toContainText('Revoked');
-  await expect(row.getByRole('button', { name: 'Revoke' })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: /More actions/ })).toHaveCount(0);
 
   await row.getByRole('button', { name: 'Delete' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();

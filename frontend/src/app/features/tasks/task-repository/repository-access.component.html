@@ -8,7 +8,7 @@
   <app-task-repository-status-check-step-state-badge slot="after-title" [state]="state().chain.repository.state" />
   @if (editing()) {
     <gr-form-field label="Repository URL" for="repo-url" required [invalid]="!!urlError()" [error]="urlError() ?? ''">
-      <input grInput id="repo-url" [ngModel]="draftUrl()" (ngModelChange)="draftUrl.set($event); unsavedRepositoryUrlAccessTestPassed.set(false)" (keyup.enter)="saveUrl()" />
+      <input grInput id="repo-url" [ngModel]="draftUrl()" (ngModelChange)="draftUrl.set($event); accessTestPassed.set(false)" (keyup.enter)="saveUrl()" />
     </gr-form-field>
     <div class="gr-form-actions">
       <button grButton label="Cancel" severity="secondary" (click)="cancelEdit()" [disabled]="saving()"></button>
@@ -19,11 +19,15 @@
   }
 
   <app-repository-fetch-banner [status]="state().fetch" [canEdit]="state().can_edit" />
-  @if (editing() && unsavedRepositoryUrlAccessTestPassed()) {
-    <p class="text-secondary" role="status" data-testid="draft-fetch-ok">Gradient can fetch this URL. Save the URL before use.</p>
+  @if (accessTestPassed()) {
+    @if (editing()) {
+      <gr-message-banner type="success" data-testid="draft-fetch-ok">Gradient can fetch this URL. Save the URL before use.</gr-message-banner>
+    } @else if (!state().fetch?.failed) {
+      <gr-message-banner type="success" data-testid="saved-fetch-ok">Gradient can fetch the repository.</gr-message-banner>
+    }
   }
   @if (testError(); as error) {
-    <p class="text-secondary" role="alert">{{ error }}</p>
+    <gr-message-banner type="error">{{ error }}</gr-message-banner>
   }
 
   @if (state().deploy_key; as key) {
@@ -50,7 +54,7 @@
         <button grButton label="Edit URL" icon="edit" [severity]="editIsPrimary() ? 'primary' : 'secondary'" (click)="startEdit()"
           data-testid="edit-repository-url"></button>
       }
-      <button grButton severity="secondary" label="Test access" icon="lan" (click)="testAccess()" [loading]="testing()" [disabled]="testing()"></button>
+      <button grButton severity="secondary" [label]="testing() ? 'Testing access…' : 'Test access'" icon="lan" (click)="testAccess()" [loading]="testing()" [disabled]="testing()"></button>
     </div>
   }
 </gr-settings-section>
