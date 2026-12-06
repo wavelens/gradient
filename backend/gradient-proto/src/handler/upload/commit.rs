@@ -7,6 +7,7 @@
 use std::str::FromStr as _;
 
 use gradient_db::cache_paths::project_write_caches;
+use gradient_db::caches::capacity::FreeBytesForUploads;
 use gradient_db::eval_cache::{EvalCacheStoreRowKey, record_segment};
 use gradient_db::exec_jobs::{continuations, outputs};
 use gradient_db::{DbContext, WorkerDb};
@@ -19,6 +20,7 @@ use gradient_storage::{
     verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use gradient_types::EExecJob;
+use gradient_types::NarStoreKind;
 use gradient_types::exec::ContinueFile;
 use gradient_types::ids::{CacheId, DispatchedJobId, ExecJobId, ProjectId};
 use gradient_wire::messages::ServerMessage;
@@ -178,6 +180,7 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
             },
             CommittedUpload::Other(_) => stated,
         };
+        ensure_nar_fits_free_storage(db, project, sent).await?;
         let placement = place(
             db,
             key,
@@ -195,6 +198,29 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
         super::abort_multipart_upload_and_delete_nar_upload_object(db, upload).await;
     }
     placed
+}
+
+async fn ensure_nar_fits_free_storage(
+    db: &DbContext,
+    project: ProjectId,
+    sent: &UploadMetadata,
+) -> Result<(), UploadOutcome> {
+    let UploadMetadata::Nar(meta) = sent else {
+        return Ok(());
+    };
+    if db.config.nar_store_kind != NarStoreKind::NixStore {
+        return Ok(());
+    }
+    FreeBytesForUploads::default()
+        .admit_upload_to_project_writable_caches(
+            &db.worker_db,
+            project,
+            db.config.cache.max_storage_gb,
+            meta.nar_size,
+        )
+        .await
+        .map_err(retry)?
+        .map_or(Ok(()), |reason| Err(rejected(reason)))
 }
 
 fn retry(e: impl std::fmt::Display) -> UploadOutcome {
@@ -709,6 +735,77 @@ mod tests {
     use gradient_test_support::state::test_state;
     use gradient_util::nar::single_file_nar;
     use std::sync::Arc;
+
+    fn nar_metadata_of_nar_size(nar_size: u64) -> UploadMetadata {
+        UploadMetadata::Nar(Box::new(NarUploadMetadata {
+            file_hash: "sha256:0000".into(),
+            file_size: 3,
+            nar_size,
+            nar_hash: "sha256:1111".into(),
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            multipart: None,
+        }))
+    }
+
+    fn state_with_one_empty_cache_of_one_gib(
+        kind: NarStoreKind,
+        with_queries: bool,
+    ) -> Arc<ServerState> {
+        use gradient_entity::project_cache::CacheSubscriptionMode;
+        let cache = gradient_entity::cache::Model {
+            max_storage_gb: 1,
+            ..gradient_fixtures::rows::cache()
+        };
+        let mut db = mock_db();
+        if with_queries {
+            db = db
+                .append_query_results([vec![gradient_fixtures::rows::project_cache_link(
+                    gradient_types::ids::ProjectCacheId::now_v7(),
+                    ProjectId::nil(),
+                    cache.id,
+                    CacheSubscriptionMode::ReadWrite,
+                )]])
+                .append_query_results([vec![cache]])
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "total".to_owned(),
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]]);
+        }
+        gradient_test_support::state::TestState::new()
+            .worker_db(db.into_connection())
+            .cli(|cli| cli.storage.backend = kind)
+            .build()
+    }
+
+    #[tokio::test]
+    async fn nix_store_commit_refuses_a_nar_size_over_free_storage() {
+        let state = state_with_one_empty_cache_of_one_gib(NarStoreKind::NixStore, true);
+
+        let outcome = ensure_nar_fits_free_storage(
+            &state.db(),
+            ProjectId::nil(),
+            &nar_metadata_of_nar_size(1 << 30),
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(UploadOutcome::Rejected { .. })));
+    }
+
+    #[tokio::test]
+    async fn file_kind_commit_does_not_check_nar_size_against_free_storage() {
+        let state = state_with_one_empty_cache_of_one_gib(NarStoreKind::File, false);
+
+        let outcome = ensure_nar_fits_free_storage(
+            &state.db(),
+            ProjectId::nil(),
+            &nar_metadata_of_nar_size(1 << 30),
+        )
+        .await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
 
     async fn granted_permit(
         state: &Arc<ServerState>,
