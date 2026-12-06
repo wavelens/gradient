@@ -595,6 +595,9 @@ in {
       assertion = builtins.match "([^:/?#]+://[^/?#@]*:[^/?#@]*@.*|.*[?&]password=.*)" cfg.database.url == null;
       message = "Copies of `services.gradient.database.url` in the Nix store expose the password to any user. Move the URL to a file outside the store. Set `services.gradient.database.urlFile` instead.";
     } {
+      assertion = cfg.s3.bucket != null -> cfg.storage.backend == "s3";
+      message = "services.gradient.s3.bucket has a value, but services.gradient.storage.backend is \"${cfg.storage.backend}\". Set services.gradient.storage.backend = \"s3\" to keep NAR files in S3, or remove services.gradient.s3.bucket.";
+    } {
       assertion = cfg.proto.federate -> cfg.proto.discoverable;
       message = "proto.federate requires proto.discoverable to be enabled";
     } {

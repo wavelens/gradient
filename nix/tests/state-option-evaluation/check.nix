@@ -67,6 +67,23 @@ let
     }];
   }).environment;
 
+  evaluateGradientSystemAssertionMessages = settings: let
+    system = import "${pkgs.path}/nixos/lib/eval-config.nix" {
+      inherit (pkgs.stdenv.hostPlatform) system;
+      modules = [
+        ../../modules/gradient.nix
+        {
+          services.gradient = {
+            enable = true;
+            domain = "gradient.example.org";
+            packages.server = pkgs.hello;
+          } // settings;
+          system.stateVersion = lib.trivial.release;
+        }
+      ];
+    };
+  in map (a: a.message) (lib.filter (a: !a.assertion) system.config.assertions);
+
   taskWithWildcard = wildcard: {
     tasks.web = {
       project = "acme";
@@ -105,4 +122,10 @@ assert lib.any (a: !a.assertion && lib.hasInfix "storage.backend = \"s3\"" a.mes
     { services.gradient.s3.enable = true; }
   ];
 }).config.assertions;
+assert lib.any (lib.hasInfix "storage.backend = \"s3\"") (evaluateGradientSystemAssertionMessages { s3.bucket = "b"; });
+assert !lib.any (lib.hasInfix "s3.bucket") (evaluateGradientSystemAssertionMessages {
+  s3.bucket = "b";
+  storage.backend = "s3";
+});
+assert !lib.any (lib.hasInfix "s3.bucket") (evaluateGradientSystemAssertionMessages { });
 pkgs.runCommand "state-option-evaluation-check" { } "touch $out"
