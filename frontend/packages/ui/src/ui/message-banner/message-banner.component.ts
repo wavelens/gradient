@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, InjectionToken, computed, inject, input, ChangeDetectionStrategy } from '@angular/core';
+import { Component, InjectionToken, computed, inject, input, output, ChangeDetectionStrategy } from '@angular/core';
 import { IconComponent } from '../icon/icon.component';
 import { CommonModule } from '@angular/common';
 
@@ -32,6 +32,9 @@ const DEFAULT_ICONS: Record<MessageBannerType, string> = {
 export class MessageBannerComponent {
   type = input<MessageBannerType>('info');
   icon = input<string>();
+  heading = input<string>();
+  showCloseButton = input(false);
+  closeButtonClicked = output<void>();
   private injectedMessageBannerRole = inject(MESSAGE_BANNER_ROLE);
   protected role = computed(() =>
     this.injectedMessageBannerRole && this.type() === 'error' ? 'alert' : this.injectedMessageBannerRole,

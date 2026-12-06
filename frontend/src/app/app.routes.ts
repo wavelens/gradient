@@ -316,6 +316,13 @@ export const routes: Routes = [
         loadComponent: () =>
           import('./features/webhooks/webhooks.component').then((m) => m.WebhooksComponent),
       },
+      {
+        path: 'notices',
+        title: 'Cache notices',
+        canActivate: [authGuard],
+        data: { noticeScope: 'cache' },
+        loadComponent: () => import('./features/notices/notices.component').then((m) => m.ScopeNoticesComponent),
+      },
     ],
   },
 
@@ -470,6 +477,13 @@ export const routes: Routes = [
         resolve: { projectAccess: projectAccessResolver },
         loadComponent: () =>
           import('./features/webhooks/webhooks.component').then((m) => m.WebhooksComponent),
+      },
+      {
+        path: 'project/:project/notices',
+        title: 'Notices',
+        data: { noticeScope: 'project' },
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () => import('./features/notices/notices.component').then((m) => m.ScopeNoticesComponent),
       },
 
       // Cache Subscriptions

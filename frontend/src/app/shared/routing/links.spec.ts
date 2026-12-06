@@ -39,7 +39,7 @@ const every: UrlTree[] = [
   links.register(),
   links.projects(),
   links.project('p'),
-  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'caches'] as const)
+  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
   links.workerMetrics('p', 'w'),
   links.subscribeToCache('p', 'c'),
@@ -56,7 +56,7 @@ const every: UrlTree[] = [
   links.closure('p', 'build', 'b'),
   links.caches(),
   links.cache('c'),
-  ...(['settings', 'members', 'upstream-caches', 'nars', 'subscriptions', 'webhooks'] as const)
+  ...(['settings', 'members', 'upstream-caches', 'nars', 'subscriptions', 'webhooks', 'notices'] as const)
     .map((page) => links.cachePage('c', page)),
   links.teams(),
   links.team('t'),
@@ -75,7 +75,7 @@ const every: UrlTree[] = [
   links.boardExecJob({ project: 'p', task: 't', id: 'x', node_index: 0 }),
   links.createApiKeyPageForCache('c'),
   ...(['profile', 'keys', 'ssh-keys', 'sessions', 'invites', 'access'] as const).map((page) => links.settings(page)),
-  ...(['overview', 'workers', 'storage', 'settings', 'git-host-connections', 'webhooks'] as const).map((page) => links.admin(page)),
+  ...(['overview', 'workers', 'storage', 'settings', 'git-host-connections', 'webhooks', 'notices'] as const).map((page) => links.admin(page)),
   links.userAccessPageUrl(),
   links.userAccessPageUrl('carol'),
   links.jobBoardPendingViewUrl(),

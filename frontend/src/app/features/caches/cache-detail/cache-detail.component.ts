@@ -30,6 +30,7 @@ import {
   StatCardComponent,
 } from '@gradient/ui/ui';
 import {
+  DismissibleNoticeBannersComponent,
   LabelHelpComponent,
   MetricChartComponent,
   MetricSeries,
@@ -69,6 +70,7 @@ const CHART_COLORS = {
   selector: 'app-cache-detail',
   standalone: true,
   imports: [
+    DismissibleNoticeBannersComponent,
     CommonModule,
     RouterModule,
     ButtonComponent,

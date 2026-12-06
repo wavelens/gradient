@@ -51,6 +51,9 @@ export class ProjectSettingsNavigationComponent {
       ...(accessTo(project, 'manageWebhooks').canEdit
         ? [{ label: 'Event notifications', icon: 'webhook', link: links.projectPage(name, 'webhooks') }]
         : []),
+      ...(accessTo(project, 'manageNotices').canEdit
+        ? [{ label: 'Notices', icon: 'campaign', link: links.projectPage(name, 'notices') }]
+        : []),
     ];
   });
 }

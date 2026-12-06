@@ -61,4 +61,19 @@ describe('MessageBannerComponent', () => {
     const icon = (fixture.nativeElement as HTMLElement).querySelector('.material-symbols-outlined');
     expect(icon?.textContent?.trim()).toBe('lightbulb');
   });
+
+  it('puts the heading above the content and reports a click on the named close button', () => {
+    const fixture = TestBed.createComponent(MessageBannerComponent);
+    fixture.componentRef.setInput('heading', 'Maintenance');
+    fixture.componentRef.setInput('showCloseButton', true);
+    const closed = vi.fn();
+    fixture.componentInstance.closeButtonClicked.subscribe(closed);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('.message-banner__heading')?.textContent).toBe('Maintenance');
+    const close = root.querySelector<HTMLButtonElement>('.message-banner__close')!;
+    expect(close.getAttribute('aria-label')).toBe('Dismiss: Maintenance');
+    close.click();
+    expect(closed).toHaveBeenCalledOnce();
+  });
 });

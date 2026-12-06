@@ -29,6 +29,7 @@ export class InstanceAdminAreaShellComponent {
     { label: 'Workers', link: links.admin('workers') },
     { label: 'Storage', link: links.admin('storage') },
     { label: 'Git host connections', link: links.admin('git-host-connections') },
+    { label: 'Notices', link: links.admin('notices') },
     { label: 'Settings', link: links.admin('settings') },
   ];
 }
