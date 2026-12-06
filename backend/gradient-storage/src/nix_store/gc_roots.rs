@@ -84,35 +84,12 @@ impl GcRootSymlinkDirectory {
                 });
             }
         };
-        let mut paths = Vec::new();
-        for entry in entries {
-            let entry = entry.with_context(|| {
-                format!(
-                    "List the directories of GC roots {}",
-                    prefix_directory.display()
-                )
-            })?;
-            if let Some(path) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| StorePath::from_base_path(name).ok())
-            {
-                let metadata = entry.metadata().with_context(|| {
-                    format!(
-                        "List the directories of GC roots {}",
-                        prefix_directory.display()
-                    )
-                })?;
-                paths.push((path, metadata.mtime()));
-            }
-        }
-        Ok(paths)
+        read_gc_root_symlinks(&prefix_directory, entries)
     }
 
     pub fn contains(&self, path: &StorePath) -> bool {
-        self.store_path_symlink_path(path)
-            .symlink_metadata()
-            .is_ok()
+        std::fs::read_link(self.store_path_symlink_path(path))
+            .is_ok_and(|target| target == self.store_path_symlink_target(path))
     }
 
     fn prefix_directory(&self, prefix: &str) -> PathBuf {
@@ -127,6 +104,35 @@ impl GcRootSymlinkDirectory {
     fn store_path_symlink_target(&self, path: &StorePath) -> PathBuf {
         self.store_dir.join(path.to_string())
     }
+}
+
+fn read_gc_root_symlinks(
+    prefix_directory: &Path,
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<Vec<(StorePath, i64)>> {
+    let listing_context = || {
+        format!(
+            "List the directories of GC roots {}",
+            prefix_directory.display()
+        )
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(listing_context)?;
+        let Some(path) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| StorePath::from_base_path(name).ok())
+        else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(metadata) => paths.push((path, metadata.mtime())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(listing_context),
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -199,5 +205,46 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![hello]);
         assert!(roots.list_shard("zz").expect("missing shard").is_empty());
+    }
+
+    #[test]
+    fn gc_roots_listing_skips_symlinks_removed_while_listing() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let roots = GcRootSymlinkDirectory::open(&dir, tmp.path()).expect("open");
+        let paths: Vec<StorePath> = (0..20)
+            .map(|i| StorePath::from_base_path(&format!("ab{i:030}-hello")).expect("store path"))
+            .collect();
+        for path in &paths {
+            roots.add(path).expect("add");
+        }
+
+        let mut entries = std::fs::read_dir(dir.join("ab")).expect("shard");
+        let first = entries.next().expect("one entry");
+        for path in &paths {
+            roots.remove(path).expect("remove");
+        }
+        let listed = read_gc_root_symlinks(&dir.join("ab"), std::iter::once(first).chain(entries))
+            .expect("a removed symlink is skipped");
+
+        assert!(listed.is_empty(), "{listed:?}");
+    }
+
+    #[test]
+    fn gc_roots_contains_only_links_to_the_store_path() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let roots = GcRootSymlinkDirectory::open(&dir, tmp.path()).expect("open");
+        let hello = path("hello");
+        std::fs::create_dir_all(dir.join("ab")).expect("shard");
+        std::os::unix::fs::symlink(
+            tmp.path().join("elsewhere"),
+            dir.join("ab").join(format!("{HASH}-hello")),
+        )
+        .expect("wrong symlink");
+
+        assert!(!roots.contains(&hello));
+        roots.add(&hello).expect("add replaces the wrong symlink");
+        assert!(roots.contains(&hello));
     }
 }

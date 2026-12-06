@@ -2635,6 +2635,7 @@ dependencies = [
  "harmonia-store-path",
  "harmonia-utils-hash",
  "mockall",
+ "nix 0.31.3",
  "object_store",
  "ractor",
  "sea-orm",

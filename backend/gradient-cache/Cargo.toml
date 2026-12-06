@@ -81,6 +81,7 @@ gradient-fixtures = { workspace = true }
 gradient-daemon = { workspace = true, features = ["mock"] }
 ed25519-compact = { workspace = true }
 harmonia-utils-hash = { workspace = true }
+nix          = { workspace = true }
 gradient-storage = { workspace = true, features = ["testing"] }
 gradient-test-support = { workspace = true }
 tokio        = { workspace = true, features = ["macros"] }
