@@ -510,7 +510,7 @@ mod tests {
             nar_object_storage_key: "0123456789abcdfghijklmnpqrsvwxyz".into(),
             package: "hello".into(),
             nar_hash: NarHash::digest(b"original").as_sri().to_string(),
-            file_hash: "sha256-x".into(),
+            file_hash: Some("sha256-x".into()),
             ..Default::default()
         };
         let db = mock_database_with_no_project_cache_subscriptions()
@@ -543,7 +543,7 @@ mod tests {
             nar_object_storage_key: "0123456789abcdfghijklmnpqrsvwxyz".into(),
             package: "hello".into(),
             nar_hash: NarHash::digest(NAR).as_sri().to_string(),
-            file_hash: "sha256-x".into(),
+            file_hash: Some("sha256-x".into()),
             ..Default::default()
         };
         let db = mock_database_with_no_project_cache_subscriptions()
@@ -572,7 +572,7 @@ mod tests {
             nar_object_storage_key: "0123456789abcdfghijklmnpqrsvwxyz".into(),
             package: "hello".into(),
             nar_hash: NarHash::digest(b"original").as_sri().to_string(),
-            file_hash: "sha256-x".into(),
+            file_hash: Some("sha256-x".into()),
             ..Default::default()
         };
         let db = mock_database_with_no_project_cache_subscriptions()
@@ -617,7 +617,7 @@ mod tests {
             nar_hash: gradient_util::nix_hash::normalize_nar_hash(
                 &NarHash::digest(NAR).as_sri().to_string(),
             ),
-            file_hash: "sha256-x".into(),
+            file_hash: Some("sha256-x".into()),
             server_computed_hashes_and_sizes: true,
             ..Default::default()
         };
@@ -671,7 +671,7 @@ mod tests {
             nar_hash: gradient_util::nix_hash::normalize_nar_hash(
                 &NarHash::digest(NAR).as_sri().to_string(),
             ),
-            file_hash: "sha256-x".into(),
+            file_hash: Some("sha256-x".into()),
             server_computed_hashes_and_sizes: true,
             ..Default::default()
         };

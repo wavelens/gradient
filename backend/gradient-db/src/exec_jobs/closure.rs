@@ -26,7 +26,7 @@ fn program_closure_sql() -> String {
         "{cte} \
          SELECT o.hash, o.package, cp.nar_size, cp.file_size \
          FROM derivation_output o JOIN closure t ON t.derivation = o.derivation \
-         LEFT JOIN LATERAL (SELECT c.nar_size, c.file_size FROM cached_path c \
+         LEFT JOIN LATERAL (SELECT c.nar_size, coalesce(c.file_size, c.nar_size) AS file_size FROM cached_path c \
               WHERE c.hash = o.hash ORDER BY {rank} LIMIT 1) cp ON true \
          WHERE o.hash IS NOT NULL AND o.package IS NOT NULL",
         rank = variant_rank("c", "NULL::uuid"),

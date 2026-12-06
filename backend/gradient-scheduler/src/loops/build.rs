@@ -504,7 +504,7 @@ impl BuildAssignMaps {
                     (
                         hash,
                         CacheInfo {
-                            file_size: cp.file_size.unwrap_or(0) as u64,
+                            file_size: cp.file_size.unwrap_or(cp.nar_size) as u64,
                             nar_size: cp.nar_size as u64,
                         },
                     )

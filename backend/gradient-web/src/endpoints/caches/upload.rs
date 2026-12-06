@@ -25,6 +25,7 @@ use axum::response::IntoResponse;
 pub use gradient_api_types::NarinfoPart;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
+use gradient_db::caches::capacity::admission_bytes;
 use gradient_db::chunked_upload_queries::{ChunkedUploadKey, UploadKind, find_chunked_upload};
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_graph::Graph;
@@ -101,7 +102,7 @@ pub async fn nars_upload(
             &state.web_db,
             &cache,
             state.config.cache.max_storage_gb,
-            upload.file_size,
+            upload.admission_bytes(state.config.nar_store_kind),
         )
         .await?;
         let temporary = state
@@ -316,6 +317,11 @@ impl MappedUpload {
         })
     }
 
+    fn admission_bytes(&self, kind: NarStoreKind) -> u64 {
+        let nar_size = u64::try_from(self.narinfo.nar_size).unwrap_or_default();
+        admission_bytes(kind, self.file_size, nar_size)
+    }
+
     fn import_input<'a>(
         &'a self,
         verified: &'a gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes,
@@ -483,7 +489,7 @@ pub async fn nar_finalize(
         &state.web_db,
         &cache,
         state.config.cache.max_storage_gb,
-        upload.file_size,
+        upload.admission_bytes(state.config.nar_store_kind),
     )
     .await?;
 

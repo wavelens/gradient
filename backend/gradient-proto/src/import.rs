@@ -126,7 +126,7 @@ mod tests {
             hash: hash.to_string(),
             nar_object_storage_key: hash.to_string(),
             package: "hello-2.12".to_string(),
-            file_hash: "sha256:abc".to_string(),
+            file_hash: Some("sha256:abc".to_string()),
             file_size: Some(5),
             nar_size: 5,
             nar_hash: verified(b"nar").nar_hash().to_owned(),

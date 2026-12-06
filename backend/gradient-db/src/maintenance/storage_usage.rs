@@ -9,7 +9,7 @@ use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 const STORED_PATHS_OF_TASKS: &str = "SELECT DISTINCT e.task, t.project, cp.id, \
-         coalesce(cp.file_size, 0) AS file_size \
+         coalesce(cp.file_size, cp.nar_size) AS file_size \
      FROM evaluation e \
      JOIN task t                 ON t.id = e.task \
      JOIN build_job bj           ON bj.evaluation = e.id \
@@ -53,7 +53,7 @@ crate::sql_fn! {
 
 crate::sql! {
     CACHE_STORAGE_USAGE = "SELECT c.id AS cache, c.name, c.display_name, c.max_storage_gb, \
-            count(cp.id)::bigint AS packages, coalesce(sum(cp.file_size), 0)::bigint AS bytes \
+            count(cp.id)::bigint AS packages, coalesce(sum(coalesce(cp.file_size, cp.nar_size)), 0)::bigint AS bytes \
          FROM cache c \
          LEFT JOIN cached_path_signature s ON s.cache = c.id \
          LEFT JOIN cached_path cp          ON cp.id = s.cached_path \

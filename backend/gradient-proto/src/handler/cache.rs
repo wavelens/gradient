@@ -111,7 +111,7 @@ struct PullFields {
 fn pull_fields(row: &gradient_entity::cached_path::Model, meta: &PullMetadata) -> PullFields {
     PullFields {
         nar_hash: Some(row.nar_hash.clone()),
-        file_hash: Some(row.file_hash.clone()),
+        file_hash: row.file_hash.clone(),
         references: expand_references(row.references.as_deref()),
         signatures: meta.signatures(row.id),
         deriver: row.deriver.clone(),

@@ -291,6 +291,7 @@ pub struct RuntimeConfig {
     /// scrape token.
     pub metrics_args: MetricsArgs,
     pub network: NetworkConfig,
+    pub nar_store_kind: NarStoreKind,
     pub effective_options: Vec<super::cli::EffectiveConfigOption>,
 }
 
@@ -328,6 +329,7 @@ impl RuntimeConfig {
             metrics: cli.metrics_config(),
             metrics_args: cli.metrics.clone(),
             network: cli.network_config()?,
+            nar_store_kind: cli.nar_store_kind(),
             effective_options: Vec::new(),
         })
     }

@@ -18,7 +18,7 @@ use crate::DbContext;
 const MINIMUM_CACHE_USAGE_RECOUNT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 crate::sql! {
-    CACHE_USAGE_TOTALS = "SELECT s.cache AS cache, sum(cp.file_size)::bigint AS bytes \
+    CACHE_USAGE_TOTALS = "SELECT s.cache AS cache, sum(coalesce(cp.file_size, cp.nar_size))::bigint AS bytes \
         FROM cached_path_signature s JOIN cached_path cp ON cp.id = s.cached_path \
         GROUP BY s.cache",
         params = [],

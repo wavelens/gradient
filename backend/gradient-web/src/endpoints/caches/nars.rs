@@ -63,7 +63,7 @@ fn build_nar_detail_from_cached_path_row_with_signature_references_pinning_user_
         package: path.package,
         nar_size: Some(path.nar_size),
         file_size: path.file_size,
-        file_hash: Some(path.file_hash),
+        file_hash: path.file_hash,
         nar_hash: Some(path.nar_hash),
         references: references
             .into_iter()

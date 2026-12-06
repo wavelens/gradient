@@ -314,7 +314,7 @@ mod tests {
             hash: hash.into(),
             nar_object_storage_key: hash.into(),
             package: "foo".into(),
-            file_hash: "sha256:dummy".into(),
+            file_hash: Some("sha256:dummy".into()),
             file_size: Some(nar_size / 2),
             nar_size,
             created_at: now(),

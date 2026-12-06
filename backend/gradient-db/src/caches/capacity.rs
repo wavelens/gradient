@@ -6,6 +6,7 @@
 
 use gradient_entity::cache::Model as MCache;
 use gradient_entity::project_cache::CacheSubscriptionMode;
+use gradient_types::NarStoreKind;
 use gradient_types::ids::{CacheId, ProjectId};
 use sea_orm::sea_query::{Alias, Expr};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
@@ -18,8 +19,16 @@ const FREE_BYTES_SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(60);
 /// A `NUMERIC` sum is failing to decode into `Option<i64>`.
 fn file_size_sum_bigint() -> Expr {
     use gradient_entity::cached_path::Column as CCP;
-    use sea_orm::sea_query::ExprTrait;
-    CCP::FileSize.sum().cast_as(Alias::new("bigint"))
+    use sea_orm::sea_query::{ExprTrait, Func};
+    let stored_bytes = Func::coalesce([Expr::col(CCP::FileSize), Expr::col(CCP::NarSize)]);
+    Expr::expr(Func::sum(stored_bytes)).cast_as(Alias::new("bigint"))
+}
+
+pub fn admission_bytes(kind: NarStoreKind, declared_file_size: u64, nar_size: u64) -> u64 {
+    match kind {
+        NarStoreKind::NixStore => nar_size,
+        NarStoreKind::File | NarStoreKind::S3 => declared_file_size,
+    }
 }
 
 const BYTES_PER_GB: i64 = 1024 * 1024 * 1024;
@@ -506,6 +515,86 @@ mod tests {
             !project_caches_all_full(&connection, project.id, 0)
                 .await
                 .unwrap()
+        );
+        db.finish().await;
+    }
+
+    #[test]
+    fn admission_reserves_nar_size_on_nix_store_kind() {
+        assert_eq!(admission_bytes(NarStoreKind::NixStore, 10, 1000), 1000);
+        assert_eq!(admission_bytes(NarStoreKind::File, 10, 1000), 10);
+        assert_eq!(admission_bytes(NarStoreKind::S3, 10, 1000), 10);
+    }
+
+    #[tokio::test]
+    async fn cache_usage_counts_nar_size_when_file_size_unknown() {
+        use crate::rows::insert;
+        use gradient_entity::ids::{CachedPathId, CachedPathSignatureId};
+        use gradient_entity::{cache, cached_path, cached_path_signature, user};
+        use gradient_fixtures::rows;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let connection = db.connection();
+        insert::<user::Entity, _>(&connection, rows::user())
+            .await
+            .unwrap();
+        let cache = insert::<cache::Entity, _>(
+            &connection,
+            cache::Model {
+                max_storage_gb: 1,
+                ..rows::cache_with_id(CacheId::now_v7(), "c", rows::user().id)
+            },
+        )
+        .await
+        .unwrap();
+        let path = insert::<cached_path::Entity, _>(
+            &connection,
+            cached_path::Model {
+                id: CachedPathId::now_v7(),
+                hash: "0".repeat(32),
+                nar_object_storage_key: "0".repeat(32),
+                package: "p".into(),
+                file_hash: None,
+                file_size: None,
+                nar_size: 1000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        insert::<cached_path_signature::Entity, _>(
+            &connection,
+            cached_path_signature::Model {
+                id: CachedPathSignatureId::now_v7(),
+                cached_path: path.id,
+                cache: cache.id,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sum_file_sizes_for_cache(&connection, cache.id)
+                .await
+                .unwrap(),
+            1000
+        );
+        assert_eq!(instance_used_bytes(&connection).await.unwrap(), 1000);
+        assert_eq!(
+            cache_free_bytes(&connection, &cache).await.unwrap(),
+            BYTES_PER_GB - 1000
+        );
+        crate::caches::usage::recount_cache_usage(&connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.texts(&format!(
+                "SELECT bytes::text FROM cache_usage WHERE cache = '{}'",
+                cache.id
+            ))
+            .await,
+            vec!["1000".to_owned()]
         );
         db.finish().await;
     }

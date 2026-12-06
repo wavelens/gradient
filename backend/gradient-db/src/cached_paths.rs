@@ -64,7 +64,7 @@ crate::sql! {
 
     NAR_STATS = "SELECT COUNT(*) AS total_nars, \
                 COALESCE(SUM(cp.nar_size),0)::bigint AS total_nar_size, \
-                COALESCE(SUM(cp.file_size),0)::bigint AS total_file_size, \
+                COALESCE(SUM(COALESCE(cp.file_size, cp.nar_size)),0)::bigint AS total_file_size, \
                 MAX(cp.created_at) AS last_uploaded_at, \
                 MIN(cps.last_fetched_at) AS oldest_fetched_at \
          FROM cached_path_signature cps \
@@ -148,7 +148,7 @@ fn nars_select_sql(
 ) -> String {
     format!(
         "SELECT cp.hash, cp.hash || '-' || cp.package AS store_path, cp.package, \
-                cp.nar_size, cp.file_size, cp.created_at, cps.last_fetched_at, \
+                cp.nar_size, COALESCE(cp.file_size, cp.nar_size) AS file_size, cp.created_at, cps.last_fetched_at, \
                 cps.pinned_at, u.username AS pinned_by_username \
          FROM cached_path_signature cps \
          JOIN cached_path cp ON cp.id = cps.cached_path \
@@ -228,7 +228,7 @@ impl NarOrder {
             Self::CreatedAt => "cp.created_at",
             Self::PackageName => "cp.package",
             Self::NarSize => "cp.nar_size",
-            Self::FileSize => "cp.file_size",
+            Self::FileSize => "COALESCE(cp.file_size, cp.nar_size)",
             Self::LastFetchedAt => "cps.last_fetched_at",
             Self::PinnedAt => "cps.pinned_at",
         }

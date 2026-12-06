@@ -825,7 +825,7 @@ impl Shape {
             id,
             hash: hash.into(),
             package: package.into(),
-            file_hash: "sha256:abc".into(),
+            file_hash: Some("sha256:abc".into()),
             file_size: Some(5),
             nar_size: 5,
             nar_hash: "sha256:def".into(),

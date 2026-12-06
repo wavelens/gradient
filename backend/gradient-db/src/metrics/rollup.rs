@@ -297,7 +297,7 @@ fn cache_storage_sql() -> String {
     (id, metric, granularity, bucket_start, scope, scope_hash, count, sum, min, max, sum_sq, histogram) \
     SELECT uuidv7(), 'cache.bytes_added', {minute}, date_trunc('minute', cps.created_at), \
            jsonb_build_object('cache', cps.cache::text), hashtextextended(cps.cache::text, 0), \
-           count(*)::bigint, sum(coalesce(cp.file_size, 0)), 0, 0, 0, NULL \
+           count(*)::bigint, sum(coalesce(cp.file_size, cp.nar_size)), 0, 0, 0, NULL \
     FROM cached_path_signature cps JOIN cached_path cp ON cp.id = cps.cached_path \
     WHERE cps.created_at >= (now() AT TIME ZONE 'UTC') - interval '15 minutes' \
     GROUP BY date_trunc('minute', cps.created_at), cps.cache \

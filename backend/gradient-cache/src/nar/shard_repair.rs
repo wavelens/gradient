@@ -296,7 +296,7 @@ mod tests {
             hash: fresh.into(),
             nar_object_storage_key: fresh.into(),
             package: "fresh".into(),
-            file_hash: "sha256:beef".into(),
+            file_hash: Some("sha256:beef".into()),
             ..Default::default()
         };
         let db = mock_db()
@@ -335,7 +335,7 @@ mod tests {
                 hash: live.into(),
                 nar_object_storage_key: live.into(),
                 package: "live".into(),
-                file_hash: "sha256:live".into(),
+                file_hash: Some("sha256:live".into()),
                 ..Default::default()
             },
             gradient_entity::cached_path::Model {
@@ -343,7 +343,7 @@ mod tests {
                 hash: zombie_hash.into(),
                 nar_object_storage_key: zombie_hash.into(),
                 package: "zombie".into(),
-                file_hash: "sha256:zombie".into(),
+                file_hash: Some("sha256:zombie".into()),
                 ..Default::default()
             },
         ];
