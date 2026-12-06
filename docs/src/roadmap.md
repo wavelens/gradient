@@ -13,13 +13,13 @@ Upcoming releases with the features of each.
 
 ## v2.2.0
 
-Plugins extend Gradient.
+Gradient with easier use and better compatibility with existing tools.
 
 <div class="grid cards" markdown>
 
--   :material-puzzle: **Gradient Plugins**
+-   :material-connection: **Better UX and Integration**
 
-    Plugins written in Rust and compiled to WebAssembly. Administrators load them through the web interface. No rebuild or restart of Gradient.
+    A clearer web interface with fewer steps for everyday tasks. Closer integration with Git hosts, chat and other tools around the CI.
 
 </div>
 
