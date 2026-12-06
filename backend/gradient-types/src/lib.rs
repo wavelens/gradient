@@ -40,14 +40,14 @@ pub use self::actions::{ActionConfig, ActionType, PatchGeneratorKind, PrGranular
 pub use self::cli::{
     BuildArgs, CacheArgs, CidrParseError, CreatePermission, DatabaseArgs, EmailArgs, EvalArgs,
     ExecArgs, GcArgs, GitHostSoftwareChoice, GitHubAppArgs, GiteaOAuth2ApplicationArgs,
-    GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, OidcArgs, OutboundConnectionArgs,
-    PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args, SchedulerArgs,
-    ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs, StateArgs, UploadArgs,
-    in_any, parse_cidr_list,
+    GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, NarStoreKind, NixStoreArgs, OidcArgs,
+    OutboundConnectionArgs, PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args,
+    SchedulerArgs, ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs,
+    StateArgs, StorageKindArgs, UploadArgs, in_any, parse_cidr_list,
 };
 pub use self::config::{
     ConfigError, EmailConfig, GitHubAppConfig, GiteaOAuthConfig, MetricsConfig, NetworkConfig,
-    OidcConfig, RuntimeConfig, S3Config, ScimConfig,
+    NixStoreConfig, OidcConfig, RuntimeConfig, S3Config, ScimConfig, StorageSettingsError,
 };
 pub use self::consts::*;
 pub use self::entity_aliases::*;
@@ -137,6 +137,10 @@ pub struct Cli {
     pub email: EmailArgs,
     #[command(flatten)]
     pub s3: S3Args,
+    #[command(flatten)]
+    pub storage: StorageKindArgs,
+    #[command(flatten)]
+    pub nix_store: NixStoreArgs,
     #[command(flatten)]
     pub github_app: GitHubAppArgs,
     #[command(flatten)]

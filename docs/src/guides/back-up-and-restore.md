@@ -124,7 +124,7 @@ The **Run Deep GC** button on the Administration page can start a pass immediate
 
 ## S3 Storage
 
-NAR files and completed build logs go to an S3 bucket with `services.gradient.s3.bucket` set.
+NAR files and completed build logs go to an S3 bucket with `services.gradient.storage.backend = "s3"`.
 
 - Keep `/var/lib/gradient` in `paths`. Logs for builds in progress and the SSH host key stay there.
 - Copy the bucket to a second bucket. Use `rclone sync`, for example. Object versioning isn't a substitute for that copy. Use a bucket without object versioning for Gradient.

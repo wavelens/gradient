@@ -21,6 +21,7 @@ mod http;
 mod log;
 mod metrics;
 mod nar;
+mod nix_store;
 mod oidc;
 mod options;
 mod outbound;
@@ -36,6 +37,7 @@ mod sentry;
 mod server;
 mod ssh;
 mod state;
+mod storage;
 mod upload;
 
 pub use build::BuildArgs;
@@ -52,6 +54,7 @@ pub use http::{CidrParseError, HttpArgs, in_any, parse_cidr_list};
 pub use log::LogArgs;
 pub use metrics::MetricsArgs;
 pub use nar::NarArgs;
+pub use nix_store::NixStoreArgs;
 pub use oidc::OidcArgs;
 pub use options::{
     EffectiveConfigOption, OptionSpec, ServerOptionValueSource,
@@ -70,6 +73,7 @@ pub use sentry::{DEFAULT_SENTRY_DSN, SentryArgs, effective_sentry_dsn};
 pub use server::ServerArgs;
 pub use ssh::SshArgs;
 pub use state::StateArgs;
+pub use storage::{NarStoreKind, StorageKindArgs};
 pub use upload::UploadArgs;
 
 #[cfg(test)]

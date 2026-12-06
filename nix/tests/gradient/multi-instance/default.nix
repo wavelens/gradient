@@ -77,8 +77,9 @@
         cryptFile = toString (pkgs.writeText "crypt-secret" "aW52YWxpZC1pbnZhbGlkLWludmFsaWQK");
       };
 
+      storage.backend = "s3";
+
       s3 = {
-        enable = true;
         bucket = "gradient";
         region = "garage";
         endpoint = "http://server:3900";

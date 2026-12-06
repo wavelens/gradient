@@ -77,7 +77,8 @@
     (!(lib.elem spec.group enabledGroups)
       || spec.field == "enable"
       || lib.getAttrFromPath [ (camel spec.group) "enable" ] cfg)
-    && (!(groupSwitches ? ${spec.group}) || lib.getAttrFromPath groupSwitches.${spec.group} cfg);
+    && (!(groupSwitches ? ${spec.group}) || (let switch = groupSwitches.${spec.group}; in
+      if lib.isFunction switch then switch cfg else lib.getAttrFromPath switch cfg));
 
   isSet = spec: value: value != null && !(value == [ ] && spec.default == null);
 in {

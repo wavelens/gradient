@@ -24,7 +24,9 @@
     else if lib.isAttrs value && value ? ${key} then prefixed key value.${key}
     else [ ];
 in {
-  imports = [ ];
+  imports = [
+    (removed [ "s3" "enable" ] "Set services.gradient.storage.backend = \"s3\" to store NAR files in S3.")
+  ];
 
   config.assertions = lib.concatMap (def:
     lib.concatMap (r:

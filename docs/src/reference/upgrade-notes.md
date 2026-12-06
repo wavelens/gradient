@@ -61,6 +61,13 @@ The sections for each release cover only the work that admins do after an upgrad
 - Sign-ins through OIDC or a login provider now count as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
 - Before, these sessions ended after 24 hours without use or when the browser closed.
 
+### Storage Backend
+
+- Use `storage.backend` to select NAR storage. The values are `file` (default), `s3`, or `nix-store`.
+- The upgrade removed option `s3.enable`. S3 users need to set `storage.backend = "s3"`. Hosts that still set `s3.enable` fail at evaluation time.
+- The server does not start when `s3.bucket` has a value and `storage.backend` is `file` or `nix-store`.
+- The server does not start after a change to `storage.backend` while cached paths stay in the database. Only a switch from `file` to `nix-store` on the same host and `baseDir` can preserve those paths.
+
 ## 2.1
 
 ### Storage Backlog Limit

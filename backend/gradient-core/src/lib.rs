@@ -33,6 +33,7 @@ use gradient_db::{
     CacheDb, DbMemory, Wakeups, WebDb, WorkerDb,
     connection::{connect_cache_db, connect_db, connect_web_db},
 };
+use gradient_entity::server_instance::{Column as CServerInstance, Entity as EServerInstance};
 use gradient_notify::EmailService;
 use gradient_state::load_and_apply_state;
 use gradient_storage::{FileLogStorage, S3LogStorage};
@@ -44,7 +45,7 @@ use gradient_util::http_validation::{
 };
 use gradient_util::shutdown::Shutdown;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +80,17 @@ pub enum InitError {
     S3Storage(String),
     #[error("local NAR storage error: {0}")]
     LocalStorage(String),
+    #[error("nix-store NAR storage error: {0}")]
+    NixStoreStorage(String),
+    #[error("invalid storage settings: {0}")]
+    StorageSettings(#[source] StorageSettingsError),
+    #[error(
+        "NAR storage changed from `{previous}` to `{current}`. Cached paths in `{previous}` remain in the database. Set `storage.backend` back to `{previous}`. Only a switch from `file` to `nix-store` on the same host and base directory can keep those paths."
+    )]
+    StorageKindChanged {
+        previous: NarStoreKind,
+        current: NarStoreKind,
+    },
     #[error("Failed to register the server instance: {0}")]
     InstanceRegistrationFailed(#[source] anyhow::Error),
     #[error("Failed to listen for Postgres notifications: {0}")]
@@ -150,53 +162,24 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
         .await
         .map_err(InitError::Email)?;
 
-    let nar_storage = if let Some(s3) = cli.s3_config() {
-        let secret = match s3.secret_access_key_file.as_deref() {
-            Some(path) => Some(
-                std::fs::read_to_string(path)
-                    .map_err(|e| {
-                        InitError::S3Storage(format!(
-                            "failed to read S3 secret access key file '{path}': {e}"
-                        ))
-                    })?
-                    .trim()
-                    .to_string(),
-            ),
-            None => None,
-        };
-
-        let store = NarStore::s3(
-            &s3.bucket,
-            &s3.region,
-            s3.endpoint.as_deref(),
-            s3.access_key_id.as_deref(),
-            secret.as_deref(),
-            &s3.prefix,
-            s3.virtual_hosted_style,
-            gradient_storage::S3Timeouts {
-                no_progress_timeout: s3.no_progress_timeout,
-                max_retries: s3.max_retries,
-                retry_timeout: s3.retry_timeout,
-            },
-        )
-        .map_err(|e| InitError::S3Storage(e.to_string()))?;
-
-        store.ping().await.map_err(|e| {
-            InitError::S3Storage(format!("bucket '{}' unreachable: {e:#}", s3.bucket))
-        })?;
-
-        tracing::info!(
-            bucket = %s3.bucket,
-            access_key_id = ?s3.access_key_id.as_deref(),
-            secret_loaded = secret.is_some(),
-            "NAR storage: S3",
-        );
-        store
-    } else {
-        let store = NarStore::local(&cli.server.base_dir)
-            .map_err(|e| InitError::LocalStorage(e.to_string()))?;
-        tracing::info!(path = %cli.server.base_dir.display(), "NAR storage: local");
-        store
+    let nar_storage = match cli.nar_store_kind() {
+        NarStoreKind::S3 => {
+            let s3 = cli.s3_config().ok_or(InitError::StorageSettings(
+                StorageSettingsError::S3KindWithoutBucket,
+            ))?;
+            create_s3_nar_store(&s3).await?
+        }
+        NarStoreKind::File => {
+            let store = NarStore::local(&cli.server.base_dir)
+                .map_err(|e| InitError::LocalStorage(e.to_string()))?;
+            tracing::info!(path = %cli.server.base_dir.display(), "NAR storage: local");
+            store
+        }
+        NarStoreKind::NixStore => {
+            return Err(InitError::NixStoreStorage(
+                "The nix-store backend is not available yet.".to_owned(),
+            ));
+        }
     };
 
     let nar_storage = nar_storage.with_hot_cache(HotNarCache::new(
@@ -204,15 +187,16 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
         cli.nar.small_bytes,
     ));
 
-    let log_storage: Arc<dyn gradient_storage::LogStorage> = if cli.s3_config().is_some() {
-        tracing::info!("Log storage: S3 (with local cache)");
-        Arc::new(S3LogStorage::new(
-            local_log_storage,
-            nar_storage.inner(),
-            nar_storage.prefix(),
-        ))
-    } else {
-        Arc::new(local_log_storage)
+    let log_storage: Arc<dyn gradient_storage::LogStorage> = match cli.nar_store_kind() {
+        NarStoreKind::S3 => {
+            tracing::info!("Log storage: S3 (with local cache)");
+            Arc::new(S3LogStorage::new(
+                local_log_storage,
+                nar_storage.inner(),
+                nar_storage.prefix(),
+            ))
+        }
+        NarStoreKind::File | NarStoreKind::NixStore => Arc::new(local_log_storage),
     };
 
     Ok(ValidatedStartupSettings {
@@ -223,6 +207,51 @@ async fn load_and_check_secret_files_and_external_endpoints_before_database(
         nar_storage,
         log_storage,
     })
+}
+
+async fn create_s3_nar_store(s3: &S3Config) -> Result<NarStore, InitError> {
+    let secret = match s3.secret_access_key_file.as_deref() {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| {
+                    InitError::S3Storage(format!(
+                        "failed to read S3 secret access key file '{path}': {e}"
+                    ))
+                })?
+                .trim()
+                .to_string(),
+        ),
+        None => None,
+    };
+
+    let store = NarStore::s3(
+        &s3.bucket,
+        &s3.region,
+        s3.endpoint.as_deref(),
+        s3.access_key_id.as_deref(),
+        secret.as_deref(),
+        &s3.prefix,
+        s3.virtual_hosted_style,
+        gradient_storage::S3Timeouts {
+            no_progress_timeout: s3.no_progress_timeout,
+            max_retries: s3.max_retries,
+            retry_timeout: s3.retry_timeout,
+        },
+    )
+    .map_err(|e| InitError::S3Storage(e.to_string()))?;
+
+    store
+        .ping()
+        .await
+        .map_err(|e| InitError::S3Storage(format!("bucket '{}' unreachable: {e:#}", s3.bucket)))?;
+
+    tracing::info!(
+        bucket = %s3.bucket,
+        access_key_id = ?s3.access_key_id.as_deref(),
+        secret_loaded = secret.is_some(),
+        "NAR storage: S3",
+    );
+    Ok(store)
 }
 
 fn secrets_fingerprint(crypt_key: &SecretBytes, jwt_secret: &SecretString) -> String {
@@ -241,15 +270,72 @@ fn read_host_name() -> String {
 }
 
 fn storage_identity(cli: &Cli, host_name: &str) -> String {
-    match cli.s3_config() {
-        Some(s3) => format!(
+    let base_dir = cli.server.base_dir.display();
+    match cli.nar_store_kind() {
+        NarStoreKind::File => format!("file:{host_name}:{base_dir}"),
+        NarStoreKind::S3 => format!(
             "s3:{}/{}/{}",
-            s3.endpoint.as_deref().unwrap_or("aws"),
-            s3.bucket,
-            s3.prefix
+            cli.s3.endpoint.as_deref().unwrap_or("aws"),
+            cli.s3.bucket.as_deref().unwrap_or_default(),
+            cli.s3.prefix
         ),
-        None => format!("local:{host_name}:{}", cli.server.base_dir.display()),
+        NarStoreKind::NixStore => format!(
+            "nix-store:{host_name}:{base_dir}:{}",
+            cli.nix_store.gcroots_dir.display()
+        ),
     }
+}
+
+fn storage_kind_from_identity(identity: &str) -> Option<(NarStoreKind, &str)> {
+    let (kind, location) = identity.split_once(':')?;
+    let kind = match kind {
+        "file" | "local" => NarStoreKind::File,
+        "s3" => NarStoreKind::S3,
+        "nix-store" => NarStoreKind::NixStore,
+        _ => return None,
+    };
+    Some((kind, location))
+}
+
+async fn check_storage_backend_kind(
+    db: &sea_orm::DatabaseConnection,
+    cli: &Cli,
+    host_name: &str,
+) -> Result<(), InitError> {
+    let Some(previous) = EServerInstance::find()
+        .order_by_desc(CServerInstance::StartedAt)
+        .order_by_desc(CServerInstance::Id)
+        .one(db)
+        .await
+        .map_err(|e| InitError::Database(e.into()))?
+    else {
+        return Ok(());
+    };
+    let current = cli.nar_store_kind();
+    let Some((previous_kind, previous_location)) =
+        storage_kind_from_identity(&previous.storage_identity)
+    else {
+        return Ok(());
+    };
+    let file_to_nix_store_on_same_base_dir = previous_kind == NarStoreKind::File
+        && current == NarStoreKind::NixStore
+        && previous_location == format!("{host_name}:{}", cli.server.base_dir.display());
+    if previous_kind == current || file_to_nix_store_on_same_base_dir {
+        return Ok(());
+    }
+
+    let has_cached_paths = ECachedPath::find()
+        .one(db)
+        .await
+        .map_err(|e| InitError::Database(e.into()))?
+        .is_some();
+    if has_cached_paths {
+        return Err(InitError::StorageKindChanged {
+            previous: previous_kind,
+            current,
+        });
+    }
+    Ok(())
 }
 
 pub async fn init_state(
@@ -260,6 +346,7 @@ pub async fn init_state(
     if cli.secrets.crypt_file.is_empty() || cli.secrets.jwt_file.is_empty() {
         return Err(InitError::MissingSecrets);
     }
+    cli.validate_storage().map_err(InitError::StorageSettings)?;
 
     tracing::info!(
         ip = %cli.server.listen_addr,
@@ -300,6 +387,7 @@ pub async fn init_state(
     )
     .await
     .map_err(InitError::InstanceRegistrationFailed)?;
+    check_storage_backend_kind(&db, &cli, &host_name).await?;
     let server_instance = register_server_instance(
         &db,
         ServerInstanceRow {
@@ -412,5 +500,125 @@ mod tests {
             panic!("bootstrap fails");
         };
         assert!(matches!(error, InitError::EncryptionKeyFile(_)), "{error}");
+    }
+
+    mod storage {
+        use super::*;
+        use gradient_entity::server_instance::Model as MServerInstance;
+        use gradient_fixtures::shape::shape;
+        use sea_orm::{ActiveModelTrait, IntoActiveModel};
+
+        const HOST: &str = "host-a";
+
+        async fn ended_instance(db: &sea_orm::DatabaseConnection, storage_identity: String) {
+            MServerInstance {
+                id: ServerInstanceId::now_v7(),
+                lock_number: 1_000_000,
+                started_at: gradient_types::now(),
+                ended_at: Some(gradient_types::now()),
+                host_name: HOST.into(),
+                version: "test".into(),
+                storage_identity,
+                secrets_fingerprint: "fingerprint".into(),
+            }
+            .into_active_model()
+            .insert(db)
+            .await
+            .expect("the ended instance is written");
+        }
+
+        #[tokio::test]
+        async fn refuses_kind_switch_with_cached_paths() {
+            let db = shape().cached_path("hash-a", "a").into_database().await;
+            let conn = db.connection();
+            ended_instance(&conn, "s3:aws/bucket/".into()).await;
+            let cli = gradient_test_support::cli::test_cli();
+
+            let result = check_storage_backend_kind(&conn, &cli, HOST).await;
+            db.finish().await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(InitError::StorageKindChanged {
+                        previous: NarStoreKind::S3,
+                        current: NarStoreKind::File,
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn allows_kind_switch_without_cached_paths() {
+            let db = shape().into_database().await;
+            let conn = db.connection();
+            ended_instance(&conn, "s3:aws/bucket/".into()).await;
+            let cli = gradient_test_support::cli::test_cli();
+
+            let result = check_storage_backend_kind(&conn, &cli, HOST).await;
+            db.finish().await;
+
+            assert!(result.is_ok(), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn allows_file_to_nix_store_on_same_base_dir() {
+            let db = shape().cached_path("hash-a", "a").into_database().await;
+            let conn = db.connection();
+            let mut cli = gradient_test_support::cli::test_cli();
+            let base_dir = cli.server.base_dir.display().to_string();
+            ended_instance(&conn, format!("local:{HOST}:{base_dir}")).await;
+            cli.storage.backend = NarStoreKind::NixStore;
+
+            let same_base_dir = check_storage_backend_kind(&conn, &cli, HOST).await;
+            ended_instance(&conn, format!("file:{HOST}:/elsewhere")).await;
+            let other_base_dir = check_storage_backend_kind(&conn, &cli, HOST).await;
+            db.finish().await;
+
+            assert!(same_base_dir.is_ok(), "{same_base_dir:?}");
+            assert!(
+                matches!(other_base_dir, Err(InitError::StorageKindChanged { .. })),
+                "{other_base_dir:?}"
+            );
+        }
+
+        #[test]
+        fn storage_identity_names_the_kind() {
+            let mut cli = gradient_test_support::cli::test_cli();
+            cli.server.base_dir = "/var/lib/gradient".into();
+            assert_eq!(
+                storage_identity(&cli, HOST),
+                "file:host-a:/var/lib/gradient"
+            );
+
+            cli.storage.backend = NarStoreKind::NixStore;
+            assert_eq!(
+                storage_identity(&cli, HOST),
+                "nix-store:host-a:/var/lib/gradient:/nix/var/nix/gcroots/gradient-server"
+            );
+
+            cli.storage.backend = NarStoreKind::S3;
+            cli.s3.bucket = Some("bucket".into());
+            cli.s3.prefix = "gradient/".into();
+            assert_eq!(storage_identity(&cli, HOST), "s3:aws/bucket/gradient/");
+        }
+
+        #[tokio::test]
+        async fn init_refuses_invalid_storage_settings_before_database_connection() {
+            let mut cli = gradient_test_support::cli::test_cli();
+            cli.storage.backend = NarStoreKind::S3;
+            cli.database.url = Some("postgres://127.0.0.1:1/unreachable".into());
+            let Err(error) = init_state(cli, Vec::new(), ServerExtensions::default()).await else {
+                panic!("bootstrap fails");
+            };
+            assert!(
+                matches!(
+                    error,
+                    InitError::StorageSettings(StorageSettingsError::S3KindWithoutBucket)
+                ),
+                "{error}"
+            );
+        }
     }
 }
