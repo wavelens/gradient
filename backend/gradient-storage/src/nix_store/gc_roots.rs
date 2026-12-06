@@ -1,0 +1,189 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use anyhow::{Context as _, Result};
+use harmonia_store_path::StorePath;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub struct GcRootSymlinkDirectory {
+    dir_path: PathBuf,
+    store_dir: PathBuf,
+}
+
+impl GcRootSymlinkDirectory {
+    pub fn open(dir: &Path, store_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Create the directory for gc roots {}.", dir.display()))?;
+        Ok(Self {
+            dir_path: dir.to_path_buf(),
+            store_dir: store_dir.to_path_buf(),
+        })
+    }
+
+    pub fn add(&self, path: &StorePath) -> Result<()> {
+        let link = self.store_path_symlink_path(path);
+        let target = self.store_path_symlink_target(path);
+        if std::fs::read_link(&link).is_ok_and(|current| current == target) {
+            return Ok(());
+        }
+
+        let prefix_directory = self.prefix_directory(&path.hash().to_string()[..2]);
+        std::fs::create_dir_all(&prefix_directory).with_context(|| {
+            format!(
+                "Create the directory for gc roots {}.",
+                prefix_directory.display()
+            )
+        })?;
+        let temporary = prefix_directory.join(format!(".{path}.{}", Uuid::now_v7()));
+        std::os::unix::fs::symlink(&target, &temporary).with_context(|| {
+            format!(
+                "Create the symlink {} for the GC root.",
+                temporary.display()
+            )
+        })?;
+        std::fs::rename(&temporary, &link)
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temporary);
+            })
+            .with_context(|| {
+                format!(
+                    "Move the symlink for the gc root into place at {}.",
+                    link.display()
+                )
+            })
+    }
+
+    pub fn remove(&self, path: &StorePath) -> Result<bool> {
+        let link = self.store_path_symlink_path(path);
+        match std::fs::remove_file(&link) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e)
+                .with_context(|| format!("Remove the symlink {} for the GC root.", link.display())),
+        }
+    }
+
+    pub fn list_shard(&self, shard: &str) -> Result<Vec<StorePath>> {
+        let prefix_directory = self.prefix_directory(shard);
+        let entries = match std::fs::read_dir(&prefix_directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "List the directories of GC roots {}",
+                        prefix_directory.display()
+                    )
+                });
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!(
+                    "List the directories of GC roots {}",
+                    prefix_directory.display()
+                )
+            })?;
+            if let Some(path) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| StorePath::from_base_path(name).ok())
+            {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn contains(&self, path: &StorePath) -> bool {
+        self.store_path_symlink_path(path)
+            .symlink_metadata()
+            .is_ok()
+    }
+
+    fn prefix_directory(&self, prefix: &str) -> PathBuf {
+        self.dir_path.join(prefix)
+    }
+
+    fn store_path_symlink_path(&self, path: &StorePath) -> PathBuf {
+        self.prefix_directory(&path.hash().to_string()[..2])
+            .join(path.to_string())
+    }
+
+    fn store_path_symlink_target(&self, path: &StorePath) -> PathBuf {
+        self.store_dir.join(path.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "ab0123456789abcdfghijklmnpqrsvwx";
+
+    fn path(name: &str) -> StorePath {
+        StorePath::from_base_path(&format!("{HASH}-{name}")).expect("store path")
+    }
+
+    #[test]
+    fn gc_roots_add_is_idempotent_and_sharded() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let store_dir = tmp.path().join("store");
+        let roots = GcRootSymlinkDirectory::open(&dir, &store_dir).expect("open");
+        let hello = path("hello");
+
+        roots.add(&hello).expect("first add");
+        roots.add(&hello).expect("second add");
+
+        let shard: Vec<_> = std::fs::read_dir(dir.join("ab"))
+            .expect("shard")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            shard,
+            vec![std::ffi::OsString::from(format!("{HASH}-hello"))]
+        );
+        assert_eq!(
+            std::fs::read_link(dir.join("ab").join(format!("{HASH}-hello"))).expect("link"),
+            store_dir.join(format!("{HASH}-hello"))
+        );
+        assert!(roots.contains(&hello));
+    }
+
+    #[test]
+    fn gc_roots_remove_reports_absence() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let roots =
+            GcRootSymlinkDirectory::open(&tmp.path().join("gcroots"), tmp.path()).expect("open");
+        let hello = path("hello");
+        roots.add(&hello).expect("add");
+
+        assert!(roots.remove(&hello).expect("first remove"));
+        assert!(!roots.remove(&hello).expect("second remove"));
+        assert!(!roots.contains(&hello));
+    }
+
+    #[test]
+    fn gc_roots_list_shard_ignores_temp_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let roots = GcRootSymlinkDirectory::open(&dir, tmp.path()).expect("open");
+        let hello = path("hello");
+        roots.add(&hello).expect("add");
+        std::os::unix::fs::symlink(
+            tmp.path().join("leftover"),
+            dir.join("ab").join(format!(".{HASH}-hello.interrupted")),
+        )
+        .expect("leftover temp symlink");
+
+        assert_eq!(roots.list_shard("ab").expect("list"), vec![hello]);
+        assert!(roots.list_shard("zz").expect("missing shard").is_empty());
+    }
+}
