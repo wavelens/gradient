@@ -338,6 +338,7 @@ mod tests {
             nar_hash: "sha256:b".into(),
             references: Vec::new(),
             deriver: None,
+            ca: None,
         };
         UploadTarget::new(client, "main".into(), true)
             .upload_compressed_nar(

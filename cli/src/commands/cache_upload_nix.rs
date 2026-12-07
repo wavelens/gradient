@@ -103,6 +103,7 @@ struct PathMeta {
     deriver: Option<String>,
     nar_hash_sri: String,
     nar_size: u64,
+    ca: Option<String>,
 }
 
 async fn query_path_meta(
@@ -121,6 +122,7 @@ async fn query_path_meta(
             deriver: info.deriver.as_ref().map(|d| d.to_string()),
             nar_hash_sri: info.nar_hash.as_sri().to_string(),
             nar_size: info.nar_size,
+            ca: info.ca.as_ref().map(ToString::to_string),
         };
         Ok::<_, anyhow::Error>((path, meta))
     };
@@ -274,6 +276,7 @@ async fn upload_store_path(
             nar_hash: meta.nar_hash_sri,
             references: meta.references,
             deriver: meta.deriver,
+            ca: meta.ca,
         })
     };
     target
