@@ -32,13 +32,14 @@ fn run_cache_upload_with_optional_narinfo_compression(
     server: &MockServer,
     compression: Option<&str>,
 ) -> assert_cmd::assert::Assert {
-    run_cache_upload_with_nar_and_optional_narinfo_compression(server, b"abc", compression)
+    run_cache_upload_with_nar_and_narinfo_metadata(server, b"abc", compression, None)
 }
 
-fn run_cache_upload_with_nar_and_optional_narinfo_compression(
+fn run_cache_upload_with_nar_and_narinfo_metadata(
     server: &MockServer,
     nar_bytes: &[u8],
     compression: Option<&str>,
+    ca: Option<&str>,
 ) -> assert_cmd::assert::Assert {
     let home = TempDir::new().unwrap();
     let cfg_dir = home.path().join("gradient");
@@ -56,9 +57,10 @@ fn run_cache_upload_with_nar_and_optional_narinfo_compression(
     let compression_line = compression
         .map(|value| format!("Compression: {value}\n"))
         .unwrap_or_default();
+    let ca_line = ca.map(|value| format!("CA: {value}\n")).unwrap_or_default();
     fs::write(
         &narinfo,
-        format!("StorePath: {STORE_PATH}\n{compression_line}FileHash: sha256:a\nFileSize: 3\nNarHash: sha256:b\nNarSize: 3\nReferences: \n"),
+        format!("StorePath: {STORE_PATH}\n{compression_line}{ca_line}FileHash: sha256:a\nFileSize: 3\nNarHash: sha256:b\nNarSize: 3\nReferences: \n"),
     )
     .unwrap();
 
@@ -129,7 +131,7 @@ async fn upload_nar_larger_than_two_chunks(accepts_parallel_chunks: bool) -> Moc
         .mount(&server)
         .await;
     let nar = vec![7; 2 * CHUNK_SIZE + 1];
-    run_cache_upload_with_nar_and_optional_narinfo_compression(&server, &nar, None).success();
+    run_cache_upload_with_nar_and_narinfo_metadata(&server, &nar, None, None).success();
     server.verify().await;
     server
 }
@@ -191,6 +193,21 @@ async fn a_server_without_parallel_chunks_gets_them_in_order_without_an_upload_i
             .iter()
             .all(|request| query_value(request, "client_upload_id").is_none())
     );
+}
+
+#[tokio::test]
+async fn upload_nar_file_preserves_content_address() {
+    let server = MockServer::start().await;
+    mount_one_request_upload_mock(&server, 1).await;
+    let ca = "fixed:r:sha256:1v325hxans78yb91f0iihz667gscdvszlgjkbddkrlncsa2m7m7d";
+
+    run_cache_upload_with_nar_and_narinfo_metadata(&server, b"abc", Some("zstd"), Some(ca))
+        .success();
+
+    let requests = server.received_requests().await.unwrap();
+    let form = String::from_utf8_lossy(&requests[0].body);
+    assert!(form.contains(&format!("\"ca\":\"{ca}\"")), "{form}");
+    server.verify().await;
 }
 
 #[tokio::test]

@@ -227,6 +227,8 @@ pub struct NarinfoPart {
     pub references: Vec<String>,
     #[serde(default)]
     pub deriver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]

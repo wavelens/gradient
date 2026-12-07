@@ -25762,6 +25762,10 @@ components:
           type:
           - string
           - 'null'
+        ca:
+          type:
+          - string
+          - 'null'
       additionalProperties: false
     NixCacheInfo:
       type: object
