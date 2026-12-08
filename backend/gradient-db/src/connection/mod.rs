@@ -63,6 +63,14 @@ fn make_connect_options(
         .idle_timeout(Duration::from_secs(600))
         .max_lifetime(Duration::from_secs(1800));
 
+    let isolate_projects = cli.trust.isolate_projects;
+    opt.map_sqlx_postgres_opts(move |pg| {
+        pg.options([(
+            crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME,
+            isolate_projects,
+        )])
+    });
+
     Ok(opt)
 }
 

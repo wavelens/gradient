@@ -457,6 +457,35 @@ fn project_trusts_content_producer_sql(producer: &str, project: &str) -> String 
     )
 }
 
+pub const ISOLATE_PROJECTS_SETTING_NAME: &str = "gradient.isolate_projects";
+
+fn project_isolation_enabled_sql() -> String {
+    format!(
+        "coalesce(nullif(current_setting('{ISOLATE_PROJECTS_SETTING_NAME}', true), '')::boolean, true)"
+    )
+}
+
+fn all_projects_trust_content_variant_sql(variant: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM cached_path trust_name_proves_content \
+          WHERE trust_name_proves_content.id = {variant} \
+            AND (trust_name_proves_content.package LIKE '%.drv' OR trust_name_proves_content.ca IS NOT NULL) \
+            AND (NOT {isolated} OR trust_name_proves_content.server_computed_store_path))",
+        isolated = project_isolation_enabled_sql(),
+    )
+}
+
+fn project_trusts_signed_public_cache_on_shared_instance_sql(variant: &str) -> String {
+    format!(
+        "(NOT {isolated} AND EXISTS (SELECT 1 FROM cached_path_signature trust_public_signed \
+          JOIN cache trust_public_cache ON trust_public_cache.id = trust_public_signed.cache \
+            AND trust_public_cache.public AND trust_public_cache.active \
+          WHERE trust_public_signed.cached_path = {variant} \
+            AND coalesce(trust_public_signed.signature, trust_public_signed.previous_signing_key_signature) IS NOT NULL))",
+        isolated = project_isolation_enabled_sql(),
+    )
+}
+
 pub fn project_trusts_content_variant_exists_sql(variant: &str, project: &str) -> String {
     build_sql_test_for_project_trusts_content_variant_with_read_cache_row_condition(
         variant, project, None,
@@ -471,7 +500,10 @@ fn build_sql_test_for_project_trusts_content_variant_with_read_cache_row_conditi
     format!(
         "(EXISTS (SELECT 1 FROM store_path_content_producer trust_producer \
           WHERE trust_producer.cached_path = {variant} AND {trusted}) \
-          OR {cache_project_reads_holds_row_for_copy})",
+          OR {cache_project_reads_holds_row_for_copy} \
+          OR {all_projects_trust} OR {signed_public})",
+        all_projects_trust = all_projects_trust_content_variant_sql(variant),
+        signed_public = project_trusts_signed_public_cache_on_shared_instance_sql(variant),
         trusted = project_trusts_content_producer_sql("trust_producer", project),
         cache_project_reads_holds_row_for_copy =
             project_reads_cache_content_variant_with_any_signature_exists_sql(
@@ -1350,6 +1382,36 @@ pub async fn find_worker_credentials_for_project_job<C: ConnectionTrait>(
     })
 }
 
+crate::sql_fn! {
+    VERIFIED_CACHED_PATH_IDS_WITHOUT_TRUSTED_PRODUCER_SQL = || format!(
+        "SELECT candidate.id FROM cached_path candidate \
+         WHERE candidate.id = ANY($2::uuid[]) AND candidate.server_computed_hashes_and_sizes \
+           AND NOT EXISTS (SELECT 1 FROM store_path_content_producer trust_producer \
+                           WHERE trust_producer.cached_path = candidate.id AND {trusted})",
+        trusted = project_trusts_content_producer_sql("trust_producer", "$1::uuid"),
+    ),
+        params = [ProjectId, CachedPathIds(64)];
+}
+
+pub async fn verified_ids_without_trusted_producer<C: ConnectionTrait>(
+    db: &C,
+    project: ProjectId,
+    ids: &[CachedPathId],
+) -> Result<Vec<CachedPathId>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<uuid::Uuid> = ids.iter().map(|id| id.into_inner()).collect();
+    db.query_all_raw(
+        VERIFIED_CACHED_PATH_IDS_WITHOUT_TRUSTED_PRODUCER_SQL
+            .bind([Value::Uuid(Some(project.into_inner())), ids.into()]),
+    )
+    .await?
+    .iter()
+    .map(|row| row.try_get::<uuid::Uuid>("", "id").map(CachedPathId::new))
+    .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1804,6 +1866,203 @@ pub(crate) mod tests {
             .await,
             "Signed rows for another content variant of the same store path never imply trust in this variant."
         );
+    }
+
+    struct OtherProjectCopy {
+        package: &'static str,
+        ca: Option<&'static str>,
+        server_computed_store_path: bool,
+        public_cache_signature: Option<&'static str>,
+    }
+
+    const PLAIN_OUTPUT: OtherProjectCopy = OtherProjectCopy {
+        package: "liburing-2.9",
+        ca: None,
+        server_computed_store_path: false,
+        public_cache_signature: None,
+    };
+
+    async fn test_database(isolate_projects: bool) -> TestDatabase {
+        TestDatabase::create_on(
+            sea_orm::sqlx::postgres::PgConnectOptions::new()
+                .options([(ISOLATE_PROJECTS_SETTING_NAME, isolate_projects)]),
+        )
+        .await
+    }
+
+    async fn main_project_trusts_other_project_copy(
+        isolate_projects: bool,
+        copy: OtherProjectCopy,
+    ) -> bool {
+        let db = test_database(isolate_projects).await;
+        insert_owner_and_project(&db).await;
+        let conn = db.connection();
+        let producing_project = crate::rows::insert::<EProject, _>(
+            &conn,
+            rows::project_with_id(ProjectId::now_v7(), "producing-project"),
+        )
+        .await
+        .expect("the producing project is written");
+        let producing_worker = crate::rows::insert::<worker_registration::Entity, _>(
+            &conn,
+            worker_registration::Model {
+                peer_id: producing_project.id,
+                ..project_registration("producing-worker")
+            },
+        )
+        .await
+        .expect("the registration is written");
+        let public_cache = crate::rows::insert::<ECache, _>(
+            &conn,
+            cache::Model {
+                public: true,
+                ..rows::cache_with_id(CacheId::now_v7(), "public-cache", user_id())
+            },
+        )
+        .await
+        .expect("the public cache is written");
+        let copy_id = CachedPathId::now_v7();
+        db.execute(&format!(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, ca, server_computed_store_path, created_at) \
+             VALUES ('{copy_id}', 'copyhash', 'copyhash-key', '{package}', 'sha256:file', 'sha256:nar', 1, {ca}, {verified}, now()); \
+             INSERT INTO store_path_content_producer (cached_path, kind, worker_registration) \
+             VALUES ('{copy_id}', {worker}, '{registration}');",
+            package = copy.package,
+            ca = copy.ca.map_or("NULL".to_owned(), |ca| format!("'{ca}'")),
+            verified = copy.server_computed_store_path,
+            worker = kind(StoredContentVariantProducerKind::BuiltInDispatchedBuildJob),
+            registration = producing_worker.id,
+        ))
+        .await;
+        if let Some(signature) = copy.public_cache_signature {
+            db.execute(&format!(
+                "INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
+                 VALUES (uuidv7(), '{copy_id}', '{cache}', {signature}, 0, now());",
+                cache = public_cache.id,
+            ))
+            .await;
+        }
+
+        let trusted = main_test_project_trusts_content_variant(&db, copy_id).await;
+        db.finish().await;
+        trusted
+    }
+
+    #[tokio::test]
+    async fn plain_output_of_other_project_is_not_trusted_with_or_without_project_isolation() {
+        for isolate_projects in [false, true] {
+            assert!(
+                !main_project_trusts_other_project_copy(isolate_projects, PLAIN_OUTPUT).await,
+                "An output without content address stays bound to its producer (isolate_projects = {isolate_projects})."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drv_file_and_content_addressed_path_of_other_project_are_trusted_without_project_isolation()
+     {
+        for copy in [
+            OtherProjectCopy {
+                package: "liburing-2.9.drv",
+                ..PLAIN_OUTPUT
+            },
+            OtherProjectCopy {
+                ca: Some("fixed:r:sha256:1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s"),
+                ..PLAIN_OUTPUT
+            },
+        ] {
+            assert!(
+                main_project_trusts_other_project_copy(false, copy).await,
+                "Without project isolation every project trusts paths whose name states their content."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drv_file_of_other_project_is_trusted_under_project_isolation_only_after_the_server_computed_its_store_path()
+     {
+        let drv = |server_computed_store_path| OtherProjectCopy {
+            package: "liburing-2.9.drv",
+            server_computed_store_path,
+            ..PLAIN_OUTPUT
+        };
+        assert!(
+            !main_project_trusts_other_project_copy(true, drv(false)).await,
+            "Under project isolation an unchecked .drv file stays bound to its producer."
+        );
+        assert!(
+            main_project_trusts_other_project_copy(true, drv(true)).await,
+            "Under project isolation a .drv file whose store path the server computed is trusted by every project."
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_signed_into_public_cache_is_trusted_only_without_project_isolation() {
+        let signed = OtherProjectCopy {
+            public_cache_signature: Some("decode(repeat('ab', 64), 'hex')"),
+            ..PLAIN_OUTPUT
+        };
+        let placeholder = OtherProjectCopy {
+            public_cache_signature: Some("NULL"),
+            ..PLAIN_OUTPUT
+        };
+        assert!(
+            main_project_trusts_other_project_copy(false, signed).await,
+            "Without project isolation a copy signed into a public cache is trusted by every project."
+        );
+        assert!(
+            !main_project_trusts_other_project_copy(false, placeholder).await,
+            "An unsigned placeholder row in a public cache grants no trust."
+        );
+        assert!(
+            !main_project_trusts_other_project_copy(
+                true,
+                OtherProjectCopy {
+                    public_cache_signature: Some("decode(repeat('ab', 64), 'hex')"),
+                    ..PLAIN_OUTPUT
+                },
+            )
+            .await,
+            "Under project isolation a public cache signature from another project grants no trust."
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_ids_without_trusted_producer_skip_copies_the_project_produced_and_unverified_copies()
+     {
+        let db = TestDatabase::create().await;
+        insert_owner_and_project(&db).await;
+        let conn = db.connection();
+        let own_worker = crate::rows::insert::<worker_registration::Entity, _>(
+            &conn,
+            project_registration("own-worker"),
+        )
+        .await
+        .expect("the registration is written");
+        let (own, foreign, unverified) = (
+            CachedPathId::now_v7(),
+            CachedPathId::now_v7(),
+            CachedPathId::now_v7(),
+        );
+        db.execute(&format!(
+            "INSERT INTO cached_path (id, hash, nar_object_storage_key, package, file_hash, nar_hash, nar_size, server_computed_hashes_and_sizes, created_at) \
+             VALUES ('{own}', 'ownhash', 'own-key', 'own', 'sha256:a', 'sha256:a', 1, true, now()), \
+                    ('{foreign}', 'foreignhash', 'foreign-key', 'foreign', 'sha256:b', 'sha256:b', 1, true, now()), \
+                    ('{unverified}', 'unverifiedhash', 'unverified-key', 'unverified', 'sha256:c', 'sha256:c', 1, false, now()); \
+             INSERT INTO store_path_content_producer (cached_path, kind, worker_registration) \
+             VALUES ('{own}', {worker}, '{registration}');",
+            worker = kind(StoredContentVariantProducerKind::BuiltInDispatchedBuildJob),
+            registration = own_worker.id,
+        ))
+        .await;
+
+        assert_eq!(
+            verified_ids_without_trusted_producer(&conn, project_id(), &[own, foreign, unverified])
+                .await
+                .expect("the ids are read"),
+            vec![foreign],
+        );
+        db.finish().await;
     }
 
     #[tokio::test]

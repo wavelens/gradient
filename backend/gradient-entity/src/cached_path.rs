@@ -29,6 +29,7 @@ pub struct Model {
     pub deriver: Option<String>,
     pub debug_info_indexed: bool,
     pub server_computed_hashes_and_sizes: bool,
+    pub server_computed_store_path: bool,
     pub created_at: NaiveDateTime,
 }
 

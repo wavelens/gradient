@@ -5,13 +5,19 @@
  */
 
 use gradient_db::DbContext;
-use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
+use gradient_db::store_path_content_variant_trust::{
+    find_worker_credentials_for_project_job, verified_ids_without_trusted_producer,
+};
 use gradient_graph::{Graph, NarCommit, NarCommitContent, StoredContentProducer};
 use gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes;
 use gradient_types::events::cache::NarSigned;
-use gradient_types::ids::{DispatchedJobId, ProjectId};
+use gradient_types::ids::{CachedPathId, DispatchedJobId, ProjectId};
 use gradient_types::*;
+use std::collections::HashSet;
 use std::sync::Arc;
+use tracing::warn;
+
+use super::SessionHandles;
 
 pub(super) struct NarUploadRecord<'a> {
     pub verified: &'a ServerComputedNarAndCompressedFileHashesAndSizes,
@@ -61,6 +67,86 @@ pub(super) async fn mark_nar_stored(
         db.events.publish(event);
     }
 
+    Ok(())
+}
+
+pub(super) fn commit_existing_paths(
+    handles: &SessionHandles,
+    worker_id: &str,
+    project: ProjectId,
+    rows: Vec<MCachedPath>,
+) {
+    if handles.db.config.trust.isolate_projects || rows.is_empty() {
+        return;
+    }
+    let (spawned, worker_id) = (handles.clone(), worker_id.to_owned());
+    handles.db.shutdown.spawn(async move {
+        if let Err(error) =
+            commit_unclaimed_rows_for_project(&spawned, &worker_id, project, rows).await
+        {
+            warn!(%project, worker = %worker_id, error = format!("{error:#}"), "commit of already stored paths for project failed");
+        }
+    });
+}
+
+async fn commit_unclaimed_rows_for_project(
+    handles: &SessionHandles,
+    worker_id: &str,
+    project: ProjectId,
+    rows: Vec<MCachedPath>,
+) -> anyhow::Result<()> {
+    let db = &handles.db;
+    let ids: Vec<CachedPathId> = rows.iter().map(|row| row.id).collect();
+    let unclaimed: HashSet<CachedPathId> =
+        verified_ids_without_trusted_producer(&db.worker_db, project, &ids)
+            .await?
+            .into_iter()
+            .collect();
+    if unclaimed.is_empty() {
+        return Ok(());
+    }
+    let credentials =
+        find_worker_credentials_for_project_job(&db.worker_db, worker_id, project).await?;
+    if credentials.worker_registrations.is_empty() && credentials.team_worker.is_none() {
+        return Ok(());
+    }
+    let commits = rows
+        .into_iter()
+        .filter(|row| unclaimed.contains(&row.id))
+        .map(|row| {
+            let path = row.as_store_path();
+            let commit = handles.graph.commit_nar(NarCommit {
+                store_path: path.full(),
+                content: NarCommitContent::ExistingServerVerifiedCachedPathId(row.id),
+                references: row
+                    .references
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                deriver: row.deriver.clone(),
+                ca: row.ca.clone(),
+                producer: StoredContentProducer::Worker {
+                    project,
+                    credentials: credentials.clone(),
+                    dispatched_job: None,
+                },
+            });
+            async move { (path, commit.await) }
+        });
+    for (path, committed) in futures::future::join_all(commits).await {
+        match committed {
+            Ok(committed) => {
+                for event in signed_events(&db.store_path_mapping, &committed.signed, &path) {
+                    db.events.publish(event);
+                }
+            }
+            Err(error) => {
+                warn!(%project, store_path = %path.full(), error = format!("{error:#}"), "commit of already stored path for project failed");
+            }
+        }
+    }
     Ok(())
 }
 

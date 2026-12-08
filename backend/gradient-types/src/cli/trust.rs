@@ -1,0 +1,16 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use clap::Args;
+use gradient_derive::config_group;
+
+#[config_group("trust")]
+#[derive(Args, Debug, Clone)]
+pub struct TrustArgs {
+    /// Isolate the stored build results of each project from other projects. Turn on this option if users of an instance don't trust each other. All projects use .drv files and content-addressed paths from any project, plus paths with a signature from a public cache when the option is off. A project can also record a stored path as its own when workers for that project report the path as already stored. A project can use only paths from the project itself or from a cache that the project can read when the option is on. A project can also use .drv files and content-addressed paths that the server can check against their content. Paths that a project recorded before remain after a later switch of the option from off to on.
+    #[arg(default_value = "false")]
+    pub isolate_projects: bool,
+}

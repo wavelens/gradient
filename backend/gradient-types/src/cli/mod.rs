@@ -38,6 +38,7 @@ mod server;
 mod ssh;
 mod state;
 mod storage;
+mod trust;
 mod upload;
 
 pub use build::BuildArgs;
@@ -74,6 +75,7 @@ pub use server::ServerArgs;
 pub use ssh::SshArgs;
 pub use state::StateArgs;
 pub use storage::{NarStoreKind, StorageKindArgs};
+pub use trust::TrustArgs;
 pub use upload::UploadArgs;
 
 #[cfg(test)]

@@ -605,6 +605,17 @@ async fn upsert_variant(
             );
             // The identity of a variant is always the uncompressed NAR, not the compressed file. Stored variants hold their own object, key and file hash for all later producers. Deletion of the object that such a commit placed is the writer's task.
             match matching {
+                Some(row)
+                    if facts.server_computed_store_path() && !row.server_computed_store_path =>
+                {
+                    let mut verified = row.into_active_model();
+                    verified.server_computed_store_path = Set(true);
+                    Upserted {
+                        created: false,
+                        was_backed,
+                        row: verified.update(db).await?,
+                    }
+                }
                 Some(row) => Upserted {
                     created: false,
                     was_backed,
@@ -744,6 +755,7 @@ fn new_row(
         ca: c.content_address().map(str::to_owned),
         references: Some(references_text.to_owned()),
         server_computed_hashes_and_sizes: true,
+        server_computed_store_path: facts.server_computed_store_path(),
         created_at: now(),
         ..Default::default()
     }

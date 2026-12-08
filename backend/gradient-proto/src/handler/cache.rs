@@ -661,6 +661,12 @@ async fn query(
                 project_id,
                 trusted.keys().cloned(),
             );
+        super::nar::commit_existing_paths(
+            handles,
+            worker,
+            project_id,
+            trusted.values().cloned().collect(),
+        );
     }
 
     let meta = match mode {
