@@ -30,10 +30,6 @@ impl GcRootSymlinkDirectory {
     pub fn add(&self, path: &StorePath) -> Result<()> {
         let link = self.store_path_symlink_path(path);
         let target = self.store_path_symlink_target(path);
-        if std::fs::read_link(&link).is_ok_and(|current| current == target) {
-            return Ok(());
-        }
-
         let prefix_directory = self.prefix_directory(&path.hash().to_string()[..2]);
         std::fs::create_dir_all(&prefix_directory).with_context(|| {
             format!(
@@ -168,6 +164,28 @@ mod tests {
             std::fs::read_link(dir.join("ab").join(format!("{HASH}-hello"))).expect("link"),
             store_dir.join(format!("{HASH}-hello"))
         );
+        assert!(roots.contains(&hello));
+    }
+
+    #[test]
+    fn gc_roots_add_refreshes_the_modification_time_of_an_existing_link() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let roots = GcRootSymlinkDirectory::open(&dir, tmp.path()).expect("open");
+        let hello = path("hello");
+        let link = dir.join("ab").join(format!("{HASH}-hello"));
+        let modified = || {
+            std::fs::symlink_metadata(&link)
+                .and_then(|metadata| metadata.modified())
+                .expect("link mtime")
+        };
+
+        roots.add(&hello).expect("first add");
+        let first = modified();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        roots.add(&hello).expect("second add");
+
+        assert!(modified() > first);
         assert!(roots.contains(&hello));
     }
 
