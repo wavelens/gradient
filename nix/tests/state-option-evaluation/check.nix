@@ -67,8 +67,7 @@ let
     }];
   }).environment;
 
-  evaluateGradientSystemAssertionMessages = settings: let
-    system = import "${pkgs.path}/nixos/lib/eval-config.nix" {
+  evaluateGradientSystemConfig = settings: (import "${pkgs.path}/nixos/lib/eval-config.nix" {
       inherit (pkgs.stdenv.hostPlatform) system;
       modules = [
         ../../modules/gradient.nix
@@ -81,8 +80,12 @@ let
           system.stateVersion = lib.trivial.release;
         }
       ];
-    };
-  in map (a: a.message) (lib.filter (a: !a.assertion) system.config.assertions);
+    }).config;
+
+  evaluateGradientSystemAssertionMessages = settings:
+    map (a: a.message) (lib.filter (a: !a.assertion) (evaluateGradientSystemConfig settings).assertions);
+
+  defaultSystemConfig = evaluateGradientSystemConfig { };
 
   taskWithWildcard = wildcard: {
     tasks.web = {
@@ -138,4 +141,13 @@ assert !lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAsse
 assert !lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
   nixStore.gcrootsDir = "/var/lib/gradient/roots";
 });
+assert lib.all (gcrootsDir: lib.any (lib.hasInfix "nixStore.gcrootsDir") (evaluateGradientSystemAssertionMessages {
+  storage.backend = "nix-store";
+  nixStore = { inherit gcrootsDir; };
+})) [ "/nix/var/nix/gcroots" "/nix/var/nix/gcroots/" "/nix/var/nix/gcroots/../x" "/nix/var/nix/gcroots/a/../../x" ];
+assert !lib.elem "nix-daemon.socket" defaultSystemConfig.systemd.services.gradient-server.after;
+assert !(defaultSystemConfig.systemd.services.gradient-server.environment ? NIX_REMOTE);
+assert !lib.elem "gradient" defaultSystemConfig.nix.settings.trusted-users;
+assert lib.elem "nix-daemon.socket"
+  (evaluateGradientSystemConfig { storage.backend = "nix-store"; }).systemd.services.gradient-server.after;
 pkgs.runCommand "state-option-evaluation-check" { } "touch $out"

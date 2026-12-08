@@ -598,8 +598,13 @@ in {
       assertion = cfg.s3.bucket != null -> cfg.storage.backend == "s3";
       message = "services.gradient.s3.bucket has a value, but services.gradient.storage.backend is \"${cfg.storage.backend}\". Set services.gradient.storage.backend = \"s3\" to keep NAR files in S3, or remove services.gradient.s3.bucket.";
     } {
-      assertion = cfg.storage.backend == "nix-store" -> lib.hasPrefix "/nix/var/nix/gcroots/" (toString cfg.nixStore.gcrootsDir);
-      message = "services.gradient.nixStore.gcrootsDir is \"${toString cfg.nixStore.gcrootsDir}\". Put this directory under /nix/var/nix/gcroots/. Otherwise the garbage collector for Nix can ignore roots in that directory and remove cached store paths.";
+      assertion = cfg.storage.backend == "nix-store" -> (
+        let gcrootsDir = toString cfg.nixStore.gcrootsDir; in
+        lib.hasPrefix "/nix/var/nix/gcroots/" gcrootsDir
+        && lib.removeSuffix "/" gcrootsDir != "/nix/var/nix/gcroots"
+        && !lib.elem ".." (lib.splitString "/" gcrootsDir)
+      );
+      message = "services.gradient.nixStore.gcrootsDir is \"${toString cfg.nixStore.gcrootsDir}\". Put this directory below /nix/var/nix/gcroots/, not at /nix/var/nix/gcroots/ itself and leave out `..` path segments. Otherwise the garbage collector for Nix can ignore roots in that directory and remove cached store paths.";
     } {
       assertion = cfg.proto.federate -> cfg.proto.discoverable;
       message = "proto.federate requires proto.discoverable to be enabled";

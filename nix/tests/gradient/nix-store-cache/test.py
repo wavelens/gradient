@@ -4,7 +4,6 @@
 
 BASE = "http://server"
 NIX = "nix --extra-experimental-features nix-command"
-GCROOTS = "/nix/var/nix/gcroots/gradient-server"
 
 
 def banner(msg):
