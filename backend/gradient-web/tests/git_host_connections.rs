@@ -1424,7 +1424,7 @@ async fn view_members_see_connection_health_and_repository_fit_in_the_project_li
     assert_eq!(entry["last_delivery"]["result"], "queued", "{entry}");
     assert_eq!(
         entry["repository_fit"],
-        json!({ "fits": true, "can_be_selected": true, "reason": null })
+        json!({ "fits": true, "can_be_selected": true, "linked_account_can_grant": false, "reason": null })
     );
 
     let res = list("https://github.com/acme/app").await;
@@ -3923,5 +3923,122 @@ async fn team_connection_task_lists_hide_tasks_of_private_team_project_and_task_
             .collect();
         assert_eq!(names, ["test-task"], "{path}: {tasks}");
     }
+    s.db.finish().await;
+}
+
+fn make_instance_github_app_connection() -> git_host_connection::Model {
+    git_host_connection::Model {
+        id: GitHostConnectionId::now_v7(),
+        name: "github-acme".into(),
+        display_name: "GitHub".into(),
+        git_host_type: GitHostType::GitHub,
+        receives_events: true,
+        reports_status: true,
+        github_installation_id: Some(4242),
+        account_login: Some("acme".into()),
+        created_by: user_id(),
+        created_at: test_date(),
+        ..Default::default()
+    }
+}
+
+async fn link_github_login_to_test_user(s: &RealTestDatabaseHttpServerAndBearerAuthHeader) {
+    gradient_db::user_identities::insert(
+        &s.db.connection(),
+        user_id(),
+        "https://github.com/",
+        "4242",
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_user_without_a_github_login_cannot_attach_the_github_app_without_a_repository_grant() {
+    let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
+    let connection =
+        insert_test_git_host_connection(&s, make_instance_github_app_connection()).await;
+
+    let res = set_repository_then_attach_connection_to_test_task(
+        &s,
+        connection.id,
+        "https://github.com/acme/infra",
+    )
+    .await;
+
+    res.assert_status_forbidden();
+    assert!(
+        error_message_from_response(&res).contains("no linked GitHub account"),
+        "{}",
+        error_message_from_response(&res)
+    );
+    assert!(read_all_stored_repository_grants(&s).await.is_empty());
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn the_project_list_marks_the_github_app_as_grantable_only_for_users_with_a_github_login() {
+    let s = create_test_database_with_project_membership_for_role(rows::write_role()).await;
+    let connection =
+        insert_test_git_host_connection(&s, make_instance_github_app_connection()).await;
+    let linked_account_can_grant = || async {
+        let res = s
+            .server
+            .get(&format!(
+                "{TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH}?repository=https://github.com/acme/infra"
+            ))
+            .add_header("authorization", &s.auth)
+            .await;
+        res.assert_status_ok();
+        let list = res.json::<Value>()["message"].clone();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == connection.id.to_string())
+            .unwrap_or_else(|| panic!("{list}"))["repository_fit"]["linked_account_can_grant"]
+            .clone()
+    };
+
+    let before = linked_account_can_grant().await;
+    link_github_login_to_test_user(&s).await;
+    let after = linked_account_can_grant().await;
+
+    assert_eq!(before, json!(false));
+    assert_eq!(after, json!(true));
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn a_task_editor_who_is_not_superuser_gets_the_github_app_install_action() {
+    let s = create_test_database_with_project_membership_role_and_server_settings(
+        rows::write_role(),
+        |state| {
+            state.cli(|cli| {
+                cli.github_app.id = std::num::NonZeroU64::new(1234);
+                cli.github_app.private_key_file = Some("/dev/null".into());
+                cli.github_app.webhook_secret_file = Some("/dev/null".into());
+            })
+        },
+    )
+    .await;
+    s.db.execute(&format!(
+        "UPDATE task SET repository = 'https://github.com/acme/infra' WHERE id = '{}'",
+        gradient_fixtures::ids::task_id()
+    ))
+    .await;
+
+    let res = s
+        .server
+        .get("/api/v1/tasks/test-project/test-task/repository")
+        .add_header("authorization", &s.auth)
+        .await;
+
+    res.assert_status_ok();
+    let connection_step = res.json::<Value>()["message"]["chain"]["connection"].clone();
+    assert_eq!(
+        connection_step["action"],
+        json!({ "type": "install_github_app", "account": "acme" }),
+        "{connection_step}"
+    );
     s.db.finish().await;
 }

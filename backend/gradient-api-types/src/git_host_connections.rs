@@ -86,6 +86,11 @@ pub enum RepositoryGrantSource {
         sea_orm(num_value = 2)
     )]
     StateFile = 2,
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 3)
+    )]
+    WriteAccess = 3,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
@@ -174,6 +179,9 @@ pub struct RepositoryFit {
     pub fits: bool,
     pub can_be_selected: bool,
     pub reason: Option<String>,
+    #[serde(default)]
+    #[schema(required = false, default = false)]
+    pub linked_account_can_grant: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

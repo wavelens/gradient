@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use super::github_repository_grant::{
+    is_instance_owned_github_app_connection, owner_is_installation_account, user_has_github_login,
+};
 use super::{
     ConnectionToSummarize, CreateGitHostConnectionRequest, GitHostConnectionReaderScope,
     GitHostConnectionResponse, GitHostConnectionSummary, GitHostConnectionTaskResponse,
@@ -23,7 +26,8 @@ use axum::Json;
 use axum::extract::State;
 use gradient_core::ServerState;
 use gradient_db::git_host_connection_repository_grants::{
-    check_git_host_connection_task_repository_access_with_grants, of_connection_and_project,
+    check_git_host_connection_task_repository_access_with_grants,
+    check_git_host_connection_task_repository_access_without_grants, of_connection_and_project,
 };
 use gradient_db::git_host_connections::{
     GitHostConnectionOwnerByDatabaseId as Owner, list_git_host_connections_available_to_project,
@@ -40,20 +44,34 @@ pub(crate) async fn available_summaries(
     task: Option<&MTask>,
     can_manage_project_connections: bool,
 ) -> WebResult<Vec<GitHostConnectionSummary>> {
+    let has_github_login = match task {
+        Some(_) => user_has_github_login(db, reader.user.id).await?,
+        None => false,
+    };
     let mut rows = Vec::new();
     for connection in list_git_host_connections_available_to_project(db, project).await? {
         if let Some(task) = task
             && Owner::of(&connection) != Owner::Project(project.id)
         {
             let grants = of_connection_and_project(db, connection.id, project.id).await?;
-            if check_git_host_connection_task_repository_access_with_grants(
+            let granted = check_git_host_connection_task_repository_access_with_grants(
                 &connection,
                 project,
                 &task.repository,
                 &grants,
             )
-            .is_err()
-            {
+            .is_ok();
+            let grantable_through_github_login = has_github_login
+                && is_instance_owned_github_app_connection(&connection)
+                && check_git_host_connection_task_repository_access_without_grants(
+                    &connection,
+                    project,
+                    &task.repository,
+                )
+                .is_ok_and(|check| {
+                    owner_is_installation_account(&connection, &check.repository.owner)
+                });
+            if !granted && !grantable_through_github_login {
                 continue;
             }
         }
@@ -90,7 +108,7 @@ pub(crate) async fn load_available_to_project(
     operation_id = "listProjectGitHostConnections",
     tag = "git-host-connections",
     summary = "List usable git host connections",
-    description = "List the connections to Git hosts that this project can use. These groups appear in the result.\n- connections of the project\n- connections of its owner team\n- connections of the instance, with installations of the GitHub App\n\nCredentials don't appear. `can_manage` is true for the connections of the project when the caller can manage integrations. All connections get `repository_fit` with `repository` in the request. These values report whether a task with that repository URL can use the connection and the reason when the task can't.",
+    description = "List the connections to Git hosts that this project can use. These groups appear in the result.\n- connections of the project\n- connections of its owner team\n- connections of the instance, with installations of the GitHub App\n\nCredentials don't appear. `can_manage` is true for the connections of the project when the caller can manage integrations. All connections get `repository_fit` with `repository` in the request. These values report whether a task with that repository URL can use the connection and the reason when the task can't. `linked_account_can_grant` is true when the linked GitHub account of the caller can still get the repository grants that are missing for the instance GitHub App. Push access checks on GitHub only happen in Gradient when callers create a task or select a connection.",
     params(ProjectPath, ProjectGitHostConnectionListQuery),
     responses((status = OK, description = "Usable connections", body = Vec<GitHostConnectionSummary>), WebError)
 )]

@@ -35,6 +35,7 @@ pub(crate) struct TaskRepositoryStatusCheckInput<'a> {
     pub(crate) can_create_connection: bool,
     pub(crate) github_app_configured: bool,
     pub(crate) can_install_github_app: bool,
+    pub(crate) github_app_installed: bool,
 }
 
 struct RepositoryOnHost {
@@ -178,6 +179,14 @@ fn connection_step(
         [] if repository.host == "github.com" && !input.github_app_configured => step(
             TaskGitHostChainStepState::Attention,
             "No GitHub App, instance admin can configure",
+            None,
+        ),
+        [] if repository.host == "github.com" && input.github_app_installed => step(
+            TaskGitHostChainStepState::Attention,
+            format!(
+                "GitHub App installed on {}, but the project has no repository grant for it",
+                repository.owner
+            ),
             None,
         ),
         [] if repository.host == "github.com" && input.can_install_github_app => step(
@@ -461,6 +470,7 @@ mod tests {
                 fits,
                 can_be_selected: fits,
                 reason: (!fits).then(|| "Different host".to_owned()),
+                linked_account_can_grant: false,
             }),
         }
     }
@@ -500,6 +510,7 @@ mod tests {
             can_create_connection: true,
             github_app_configured: true,
             can_install_github_app: true,
+            github_app_installed: false,
         }
     }
 
@@ -551,6 +562,20 @@ mod tests {
                 account: "acme".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn github_repository_with_an_installation_the_project_may_not_use_asks_for_a_grant_and_not_a_new_install()
+     {
+        let chain = check_task_repository_readable_git_host_webhook_and_commit_status(
+            &TaskRepositoryStatusCheckInput {
+                github_app_installed: true,
+                ..input("github:acme/app", None, &[])
+            },
+        );
+        assert_eq!(chain.connection.state, Attention);
+        assert_eq!(chain.connection.action, None);
+        assert!(chain.connection.detail.contains("no repository grant"));
     }
 
     #[test]

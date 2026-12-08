@@ -89,7 +89,7 @@ fn validate_repository_name(name: &str) -> Result<(), GitHostConnectionRefusal> 
     Ok(())
 }
 
-async fn write_audit(
+pub(super) async fn write_audit(
     audit: &Audit,
     action: Action,
     connection: &MGitHostConnection,
@@ -148,6 +148,33 @@ pub(crate) async fn list(
         .collect())
 }
 
+pub(super) async fn create_grant_and_link_tasks(
+    txn: &impl sea_orm::ConnectionTrait,
+    connection: &MGitHostConnection,
+    project: &MProject,
+    new_grant: NewGitHostConnectionRepositoryGrant<'_>,
+) -> WebResult<(MGitHostConnectionRepositoryGrant, Vec<MTask>)> {
+    let grant = grants::insert(txn, new_grant)
+        .await
+        .map_err(|err| WebError::from_db_err(err, Resource::GitHostConnectionRepositoryGrant))?;
+    let candidates: Vec<MTask> = gradient_db::tasks::of_project(project.id)
+        .all(txn)
+        .await?
+        .into_iter()
+        .filter(|task| {
+            grants::check_git_host_connection_task_repository_access_with_grants(
+                connection,
+                project,
+                &task.repository,
+                std::slice::from_ref(&grant),
+            )
+            .is_ok()
+        })
+        .collect();
+    let linked = link_fitting_tasks_with_repository_grant(txn, connection, candidates).await?;
+    Ok((grant, linked))
+}
+
 pub(crate) async fn create(
     db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
     owner: GitHostConnectionOwnerByDatabaseId,
@@ -193,8 +220,10 @@ pub(crate) async fn create(
             (grant, Some(former_source), Vec::new())
         }
         None => {
-            let grant = grants::insert(
+            let (grant, linked) = create_grant_and_link_tasks(
                 &txn,
+                &connection,
+                &project,
                 NewGitHostConnectionRepositoryGrant {
                     connection: connection.id,
                     project: project.id,
@@ -204,26 +233,7 @@ pub(crate) async fn create(
                     created_by: Some(created_by),
                 },
             )
-            .await
-            .map_err(|err| {
-                WebError::from_db_err(err, Resource::GitHostConnectionRepositoryGrant)
-            })?;
-            let candidates: Vec<MTask> = gradient_db::tasks::of_project(project.id)
-                .all(&txn)
-                .await?
-                .into_iter()
-                .filter(|task| {
-                    grants::check_git_host_connection_task_repository_access_with_grants(
-                        &connection,
-                        &project,
-                        &task.repository,
-                        std::slice::from_ref(&grant),
-                    )
-                    .is_ok()
-                })
-                .collect();
-            let linked =
-                link_fitting_tasks_with_repository_grant(&txn, &connection, candidates).await?;
+            .await?;
             (grant, None, linked)
         }
     };

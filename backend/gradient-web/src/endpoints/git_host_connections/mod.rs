@@ -7,6 +7,7 @@
 //! Secrets and access tokens stay encrypted at rest. Responses show only has_secret and has_access_token.
 
 pub mod admin;
+pub(crate) mod github_repository_grant;
 pub mod project;
 pub mod project_gitea_oauth2_connection;
 mod refusal;
@@ -55,11 +56,13 @@ pub(crate) fn repository_fit_for_git_host_connection(
             fits: false,
             can_be_selected: false,
             reason: Some(reason),
+            linked_account_can_grant: false,
         },
         Ok(()) => RepositoryFit {
             fits: true,
             can_be_selected: true,
             reason: None,
+            linked_account_can_grant: false,
         },
     }
 }

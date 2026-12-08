@@ -102,6 +102,22 @@ pub(crate) enum GitHostConnectionRefusal {
         "Project \"{project}\" does not belong to this team. Only projects of this team can get a team connection."
     )]
     RepositoryGrantProjectNotInTeam { project: String },
+    #[error(
+        "This Gradient user has no linked GitHub account, so Gradient can't check push access to the repository. Connect a GitHub account under Settings > Profile > Connected Accounts, or ask the instance admin for a repository grant."
+    )]
+    GitHubAccountNotLinked,
+    #[error(
+        "Repository {repository} is not part of the GitHub App installation for {owner}. Add the repository to the installation in the GitHub settings for {owner}."
+    )]
+    RepositoryNotInInstallation { owner: String, repository: String },
+    #[error(
+        "The GitHub account cannot push to {repository}. Gradient can connect a project to the GitHub App only for repositories that the GitHub account can push to. Ask an instance admin for a repository grant."
+    )]
+    CannotPushToRepository { repository: String },
+    #[error(
+        "Gradient failed to query GitHub whether the user's GitHub account can push to the repository: {reason}"
+    )]
+    PushAccessCheckUnavailable { reason: String },
 }
 
 impl Refusal for GitHostConnectionRefusal {
@@ -111,7 +127,11 @@ impl Refusal for GitHostConnectionRefusal {
             Self::GitHostConnectionCannotActOnTaskRepository {
                 refusal: GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject,
                 ..
-            } => RefusalStatus::Forbidden,
+            }
+            | Self::GitHubAccountNotLinked
+            | Self::CannotPushToRepository { .. } => RefusalStatus::Forbidden,
+            Self::RepositoryNotInInstallation { .. } => RefusalStatus::UnprocessableEntity,
+            Self::PushAccessCheckUnavailable { .. } => RefusalStatus::BadGateway,
             Self::GitHostOAuthConnectNeedsSignedInBrowserSession => RefusalStatus::Unauthorized,
             Self::GitHostConnectionBaseUrlMissing => RefusalStatus::UnprocessableEntity,
             Self::GitHostRefusedOAuthAuthorizationCode => RefusalStatus::BadGateway,

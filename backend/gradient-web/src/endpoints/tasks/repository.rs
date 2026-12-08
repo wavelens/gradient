@@ -13,6 +13,11 @@ use crate::access::load_membership_with_permissions;
 use crate::api_spec::TaskPath;
 use crate::audit::Audit;
 use crate::authorization::ApiKeyContext;
+use crate::endpoints::git_host_connections::github_repository_grant::{
+    GitHubAppRepositoryGrant, GitHubPushGrantInputs, RepositoryGrantCreationOutcome,
+    RepositoryPushPermission, create_repository_grant_from_github_push_access,
+    repo_owner_has_github_app_installation,
+};
 use crate::endpoints::git_host_connections::{
     self as connections, GitHostConnectionRefusal, GitHostConnectionSummary,
     IncomingWebhookDeliveryResponse, repository_fits_connection_with_known_host,
@@ -21,8 +26,9 @@ use crate::endpoints::git_host_hooks::repo_identity;
 use crate::endpoints::tasks::repository_fetch_status_for_task_row_when_caller_can_edit_task;
 use crate::error::{WebError, WebResult};
 use crate::extractors::JsonBody;
-use crate::helpers::ok_json;
+use crate::helpers::{OptionExt, ok_json};
 use crate::permissions::{Permission, mask_grants};
+use crate::resource::Resource;
 use crate::scope::{Member, RequiresUnmanaged, TaskScope, can};
 use axum::Json;
 use axum::extract::State;
@@ -48,6 +54,7 @@ use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::triggers::TriggerType;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
+use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -206,6 +213,10 @@ async fn repository_response(
     let can_edit = can_edit_task && !task.managed;
     let can_create_connection = can_manage_integrations && !project.managed && !task.managed;
     let fetch = repository_fetch_status_for_task_row_when_caller_can_edit_task(task, can_edit_task);
+    let github_app_installed = repo_owner_has_github_app_installation(
+        &list_git_host_connections_available_to_project(&db.web_db, project).await?,
+        &task.repository,
+    );
     let chain = check_task_repository_readable_git_host_webhook_and_commit_status(
         &TaskRepositoryStatusCheckInput {
             repository: &task.repository,
@@ -228,11 +239,8 @@ async fn repository_response(
             can_manage_integrations,
             can_create_connection,
             github_app_configured: db.config.github_app.is_some(),
-            can_install_github_app: !task.managed
-                && user.superuser
-                && api_key.is_none_or(|key| {
-                    key.may_use_owner_superuser_rights_for_method(&axum::http::Method::POST)
-                }),
+            can_install_github_app: can_edit,
+            github_app_installed,
         },
     );
 
@@ -312,8 +320,136 @@ fn check_report_status_is_possible(
     }
 }
 
+async fn create_repository_grant(
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
+    inputs: &GitHubPushGrantInputs<'_, impl RepositoryPushPermission>,
+    connection: &MGitHostConnection,
+    project: &MProject,
+    repository: &str,
+) -> WebResult<()> {
+    match create_repository_grant_from_github_push_access(
+        db, inputs, connection, project, repository,
+    )
+    .await?
+    {
+        RepositoryGrantCreationOutcome::GrantExists => Ok(()),
+        RepositoryGrantCreationOutcome::GrantNotApplicable => Err(
+            GitHostConnectionRefusal::GitHostConnectionCannotActOnTaskRepository {
+                id: connection.id,
+                refusal:
+                    GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject,
+            }
+            .into(),
+        ),
+        RepositoryGrantCreationOutcome::NoLinkedGithubAccount => {
+            Err(GitHostConnectionRefusal::GitHubAccountNotLinked.into())
+        }
+        RepositoryGrantCreationOutcome::AccountCannotPush(repository) => {
+            Err(GitHostConnectionRefusal::CannotPushToRepository {
+                repository: format!("{}/{}", repository.owner, repository.name),
+            }
+            .into())
+        }
+        RepositoryGrantCreationOutcome::RepositoryNotInInstallation(repository) => {
+            Err(GitHostConnectionRefusal::RepositoryNotInInstallation {
+                repository: format!("{}/{}", repository.owner, repository.name),
+                owner: repository.owner,
+            }
+            .into())
+        }
+        RepositoryGrantCreationOutcome::GitHubRequestFailed(error) => {
+            Err(GitHostConnectionRefusal::PushAccessCheckUnavailable {
+                reason: format!("{error:#}"),
+            }
+            .into())
+        }
+    }
+}
+
+pub(crate) async fn ensure_repository_grant_and_check_connection(
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
+    inputs: &GitHubPushGrantInputs<'_, impl RepositoryPushPermission>,
+    project: &MProject,
+    task: &MTask,
+    connection: GitHostConnectionId,
+) -> WebResult<GitHostConnectionRepositoryAccessProof> {
+    match load_task_project_and_grants_and_check_given_git_host_connection_for_task_repository_access(
+        db, task, connection,
+    )
+    .await?
+    {
+        Ok(proof) => Ok(proof),
+        Err(GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject) => {
+            let row = gradient_db::lookup::by_id::<EGitHostConnection, _>(db, connection)
+                .await?
+                .or_not_found(Resource::GitHostConnection)?;
+            create_repository_grant(db, inputs, &row, project, &task.repository).await?;
+            check_git_host_connection_fits_task(db, task, connection).await
+        }
+        Err(refusal) => Err(
+            GitHostConnectionRefusal::GitHostConnectionCannotActOnTaskRepository {
+                id: connection,
+                refusal,
+            }
+            .into(),
+        ),
+    }
+}
+
+async fn find_git_host_connection_for_new_task(
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
+    inputs: &GitHubPushGrantInputs<'_, impl RepositoryPushPermission>,
+    project: &MProject,
+    repository: &str,
+) -> WebResult<Option<MGitHostConnection>> {
+    let fitting: Vec<MGitHostConnection> =
+        list_git_host_connections_available_to_project(db, project)
+            .await?
+            .into_iter()
+            .filter(|row| repository_fits_connection_with_known_host(repository, row))
+            .collect();
+    if fitting.is_empty() {
+        return Ok(None);
+    }
+    let grants =
+        gradient_db::git_host_connection_repository_grants::of_project(db, project.id).await?;
+    let granted: Vec<&MGitHostConnection> = fitting
+        .iter()
+        .filter(|row| {
+            check_git_host_connection_task_repository_access_with_grants(
+                row, project, repository, &grants,
+            )
+            .is_ok()
+        })
+        .collect();
+    match (granted.as_slice(), fitting.as_slice()) {
+        ([only], _) => Ok(Some((*only).clone())),
+        ([], [only]) => {
+            match create_repository_grant_from_github_push_access(
+                db, inputs, only, project, repository,
+            )
+            .await?
+            {
+                RepositoryGrantCreationOutcome::GrantExists => Ok(Some(only.clone())),
+                RepositoryGrantCreationOutcome::GitHubRequestFailed(error) => {
+                    tracing::warn!(
+                        connection = %only.id,
+                        project = %project.id,
+                        error = format!("{error:#}"),
+                        "A new task can't get a connection for the GitHub App. Gradient failed to ask GitHub whether the user's GitHub account can push to the repository."
+                    );
+                    Ok(None)
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) async fn choose_git_host_connection_for_new_task(
-    db: &impl sea_orm::ConnectionTrait,
+    db: &(impl sea_orm::ConnectionTrait + TransactionTrait),
+    inputs: &GitHubPushGrantInputs<'_, impl RepositoryPushPermission>,
     project: &MProject,
     repository: &str,
     requested: Option<GitHostConnectionId>,
@@ -331,36 +467,20 @@ pub(crate) async fn choose_git_host_connection_for_new_task(
             let grants =
                 gradient_db::git_host_connection_repository_grants::of_project(db, project.id)
                     .await?;
-            check_git_host_connection_task_repository_access_with_grants(
+            match check_git_host_connection_task_repository_access_with_grants(
                 &row, project, repository, &grants,
-            )
-            .map_err(refused)?;
+            ) {
+                Ok(_) => {}
+                Err(
+                    GitHostConnectionRepositoryGrantError::RepositoryGrantMissingForTaskProject,
+                ) => {
+                    create_repository_grant(db, inputs, &row, project, repository).await?;
+                }
+                Err(refusal) => return Err(refused(refusal)),
+            }
             Some(row)
         }
-        None => {
-            let mut fitting = list_git_host_connections_available_to_project(db, project)
-                .await?
-                .into_iter()
-                .filter(|row| repository_fits_connection_with_known_host(repository, row))
-                .peekable();
-            if fitting.peek().is_none() {
-                None
-            } else {
-                let grants =
-                    gradient_db::git_host_connection_repository_grants::of_project(db, project.id)
-                        .await?;
-                let mut fitting = fitting.filter(|row| {
-                    check_git_host_connection_task_repository_access_with_grants(
-                        row, project, repository, &grants,
-                    )
-                    .is_ok()
-                });
-                match (fitting.next(), fitting.next()) {
-                    (Some(only), None) => Some(only),
-                    _ => None,
-                }
-            }
-        }
+        None => find_git_host_connection_for_new_task(db, inputs, project, repository).await?,
     };
     let report_status =
         report_status.unwrap_or_else(|| connection.as_ref().is_some_and(|row| row.reports_status));
@@ -374,7 +494,7 @@ pub(crate) async fn choose_git_host_connection_for_new_task(
     operation_id = "saveTaskRepositoryConnection",
     tag = "tasks",
     summary = "Choose git host connection",
-    description = "Select a connection to the Git host for the task and turn reporting of commit status on or off. Allow only connections that belong to the project, the owner team, or the instance. Two checks apply in Gradient. The repository host and the connection match. The owner name and the repository name appear in the repository URL. Reports on commit status work only on a connection with reports_status.",
+    description = "Select a connection to the Git host for the task and turn reporting of commit status on or off. Allow only connections that belong to the project, the owner team, or the instance. Two checks apply in Gradient. The repository host and the connection match. The owner name and the repository name appear in the repository URL. Reports on commit status work only on a connection with reports_status. Gradient can create the missing repository grant for the GitHub App of the instance if the GitHub account linked to the caller can push to the repository.",
     params(TaskPath),
     request_body = TaskRepositoryConnectionAndCommitStatusPatchRequest,
     responses((status = OK, description = "Repository connection", body = TaskRepositoryResponse), WebError)
@@ -393,10 +513,23 @@ pub async fn save_task_repository_connection_and_commit_status(
 ) -> WebResult<Json<BaseResponse<TaskRepositoryResponse>>> {
     let connection = match body.git_host_connection {
         Some(Some(id)) => Some(
-            check_git_host_connection_fits_task(&db.web_db, &task, id)
-                .await?
-                .connection()
-                .clone(),
+            ensure_repository_grant_and_check_connection(
+                db.web_db.inner(),
+                &GitHubPushGrantInputs {
+                    github: &GitHubAppRepositoryGrant::new(
+                        &db.user_supplied_url_http_client,
+                        &db.config,
+                    ),
+                    audit: &audit,
+                    user: user.id,
+                },
+                &project,
+                &task,
+                id,
+            )
+            .await?
+            .connection()
+            .clone(),
         ),
         Some(None) => None,
         None => {
