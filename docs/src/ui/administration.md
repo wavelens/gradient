@@ -13,7 +13,7 @@ Superusers open **Admin** in the header. Operations and lists in this area affec
 | Workers | Registered workers each have a team or project, connection status, running jobs and drain status. | **Drain**, **Undrain**, **Drain All**, **Undrain All** |
 | Storage | Free disk space, stored size for each cache, project and task, evaluations retained for each task and the items that the last deep GC deleted | **Run GC Now**, **Run Deep GC** |
 | Git host connections | **GitHub App** section with the App and one connection for each installation. **Instance Connections** section with the Gitea, Forgejo and GitLab connections. Tasks use these connections only with a [repository grant](../concepts/projects-and-tasks.md#repository-grants) from a superuser. Each connection row has its health: last event, refused signatures, token state and task count. | **Create on GitHub**, **Install on GitHub**, **Replace**, **New connection**, **Edit**, **Deliveries**, **Test**, **Delete**. See [Connect GitHub](../guides/github.md) |
-| Notices | Notices at the top of the dashboard for all signed-in users. Rows include level, time frame, creator. Urgent notices also appear on all project pages and cache pages. | **Create notice**, **Edit**, **Delete** |
+| Notices | Notices at the top of the dashboard and the overview pages for signed-in users, and at the top of every project and cache page. Rows include level, time frame, creator. | **Create notice**, **Edit**, **Delete** |
 | Settings | All server options, their flags, environment variables, values and source. Secret values stay hidden. | None. Change the option in the NixOS module or environment, then restart the server. |
 
 ## Draining

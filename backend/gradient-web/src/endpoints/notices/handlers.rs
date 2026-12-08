@@ -274,7 +274,7 @@ pub async fn delete_notice(
     operation_id = "listVisibleServerNotices",
     tag = "notices",
     summary = "List shown server notices",
-    description = "This endpoint can list the server notices that are currently displayed for the dashboard. Urgent notices come first. Warnings follow, then info. Put the newest start time first inside one level. Any signed-in user can read them.",
+    description = "This endpoint can list the server notices that are currently displayed on the dashboard and the overview pages. Urgent notices come first. Warnings follow, then info. Put the newest start time first inside one level. Any signed-in user can read them.",
     responses((status = OK, description = "Shown server notices", body = Vec<NoticeResponse>), WebError)
 )]
 pub async fn list_visible_server_notices(State(state): ApiState) -> NoticeList {
@@ -287,7 +287,7 @@ pub async fn list_visible_server_notices(State(state): ApiState) -> NoticeList {
     operation_id = "listVisibleProjectNotices",
     tag = "notices",
     summary = "List shown project notices",
-    description = "Show active notices at the top of a project page. Project notices and urgent server notices both appear in the list. Anyone who can view the project can read them. Public projects need no sign-in. Order urgent notices first, then warnings, then info. Sort by most recent start time within one level.",
+    description = "Active notices appear at the top of the project page. Project notices and all server notices make up the list. Anyone who can view a project can read the notices. Public projects don't require sign-in. Urgent notices come first. Warning notices follow. Info notices come last. Sort notices in one severity level by start time, latest first.",
     params(ProjectPath),
     responses((status = OK, description = "Shown project notices", body = Vec<NoticeResponse>), WebError)
 )]
@@ -304,7 +304,7 @@ pub async fn list_visible_project_notices(
     operation_id = "listVisibleCacheNotices",
     tag = "notices",
     summary = "List shown cache notices",
-    description = "Active notices appear at the top of the cache page. They include cache notices and urgent server notices. Anyone with view access to the cache can read them. Public caches need no sign-in. Urgent notices come first, then warnings, then info. Within one level, sort by latest start time.",
+    description = "Display active notices at the top of the cache page. Cache notices and all server notices appear in the list. Anyone with view access to the cache can read them. Public caches require no sign-in. Urgent notices come first. Warning notices follow. Info notices come last. Notices at the same level order by latest start time.",
     params(CachePath),
     responses((status = OK, description = "Shown cache notices", body = Vec<NoticeResponse>), WebError)
 )]

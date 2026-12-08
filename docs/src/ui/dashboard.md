@@ -11,7 +11,7 @@ The dashboard opens after sign-in. It lists every task that needs attention acro
 
 | Area | Content | Actions |
 |---|---|---|
-| Notices | Notifications from the server administrator. Info and Warning notices include a close button. Closed notices stay hidden until a later edit by the administrator. Urgent notices remain visible. | Close an Info or Warning notice |
+| Notices | Notifications from the server administrator. Web addresses in a message become links. Notices have no close button and stay until their end time or removal by the administrator. | Open a link in a notice |
 | Requests | A line such as "2 requests need a decision" when invitations, cache subscription requests or team grant requests wait for your decision | Open the **Requests** page |
 | Stats | CPU time, builds, cache size, busy workers and queue wait across the visible projects | |
 | Filter | **Starred**, **All** and **Failing**, each with a count. **Starred** is the default, and hidden while no task is starred | Switch the task list. The choice stays in the URL |

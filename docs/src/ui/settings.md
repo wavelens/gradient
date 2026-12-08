@@ -38,7 +38,7 @@ Open **Settings** from the project page.
 
 The project settings pages share a side navigation. Navigation items include General, Members, Workers, Cache Subscriptions, Git host connections, Secrets, Event notifications and Notices. Only pages that a user can open appear in that list.
 
-The **Notices** page can store a short message to show at the top of the project page. Each notice can carry a level (Info, Warning, Urgent), a title, an optional message and an optional time window. Changes need `manageNotices` permission. Cache settings provide the same page for the cache page and need `manageCacheNotices` permission.
+The **Notices** page can store a short message to show at the top of the project page. Each notice can carry a level (Info, Warning, Urgent), a title, an optional message and an optional time window. Web addresses in the message become links. Changes need `manageNotices` permission. Cache settings provide the same page for the cache page and need `manageCacheNotices` permission.
 
 Anyone can view every evaluation and build on a public project, signed in or not.
 
