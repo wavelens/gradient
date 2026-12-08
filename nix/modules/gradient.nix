@@ -747,8 +747,6 @@ in {
             GRADIENT_STATE_DELETE = lib.boolToString cfg.state.delete;
             GRADIENT_CREDENTIALS_DIR = "%d";
             GRADIENT_DATABASE_URL_FILE = "%d/gradient_database_url";
-          } // lib.optionalAttrs (cfg.storage.backend == "nix-store") {
-            NIX_REMOTE = "daemon";
           } // lib.optionalAttrs cfg.oidc.enable {
             GRADIENT_OIDC_CLIENT_SECRET_FILE = "%d/gradient_oidc_client_secret";
           } // lib.optionalAttrs cfg.scim.enable {
