@@ -504,6 +504,17 @@ pub(crate) async fn delete_uploaded_object_if_no_row_references_it(
     }
 }
 
+pub(crate) async fn delete_staged_nar_file(ctx: &DbContext, staged_key: &str) {
+    match ctx.storage.nar_storage.delete(staged_key).await {
+        Ok(()) => {
+            debug!(nar_object_storage_key = %staged_key, "Deleted the staged NAR file after its import into the Nix store.")
+        }
+        Err(e) => {
+            warn!(nar_object_storage_key = %staged_key, error = %e, "Failed to delete the staged NAR file after the import to the Nix store. The orphan sweep can delete that file after the grace period for the upload.")
+        }
+    }
+}
+
 struct Upserted {
     created: bool,
     was_backed: bool,

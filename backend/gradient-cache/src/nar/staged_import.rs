@@ -353,7 +353,6 @@ impl StagedNarImportLoop {
         host: &HostNixStore,
         import: &QueuedNarImport,
     ) -> Result<()> {
-        // Staged zstd files stay in storage after an import. The orphan sweep can remove those files after the grace period for uploads, because a later upload of the same content can still write to that key.
         self.graph
             .send_cached_nar_added_to_store(CachedNarAddedToStore {
                 cached_path_id: import.cached_path.id,

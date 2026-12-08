@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Store NARs in the Nix Store
 
-Cached store paths live in the `/nix/store` of the host. A second compressed copy doesn't exist on disk. Garbage collector roots from Gradient keep each path until the cache can discard that path.
+Cached store paths exist in the host's `/nix/store`. The server can delete the uploaded compressed copy after import. Only store paths remain on disk. Roots for the garbage collector from Gradient keep each path until the cache can discard that path.
 
 **Requirements:**
 
@@ -36,7 +36,7 @@ services.gradient.nixStore = {
 The module can set up the host for this backend.
 
 - The trusted users of Nix include `gradient`.
-- The server can start after `nix-daemon.socket` and reach the daemon through `NIX_REMOTE=daemon` in the server environment.
+- Server startup after `nix-daemon.socket` and connection to the daemon through `nixStore.daemonSocket`.
 - The module can create `gcrootsDir` to store the roots of the garbage collector.
 - Assertions require `gcrootsDir` in `/nix/var/nix/gcroots/`. The server doesn't start otherwise.
 
@@ -63,7 +63,7 @@ NAR storage changed from `nix-store` to `file`. Cached paths in `nix-store` rema
 
 ## Disk Usage and Cache Limits
 
-- Cached paths consume space on the `/nix/store` filesystem, not on `baseDir`.
+- Cached paths take up space on the `/nix/store` filesystem. Uploads wait for import as staged zstd files under `baseDir`. Import commits trigger the server to remove each staged file.
 - Paths that already exist in the host store with the same NAR hash consume no extra space. Imports only add a root.
 - Imported paths contribute their NAR size to the cache's **Max Storage (GB)**.
 - Missing references come from the cache's upstream caches. Those paths enter the store without their own roots and remain as references of rooted paths. Cache limits don't count them.

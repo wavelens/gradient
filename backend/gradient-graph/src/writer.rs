@@ -285,6 +285,9 @@ fn handle_graph_message(
                 })
                 .await;
                 st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+                if let Ok(Some(staged_key)) = &result {
+                    nar::delete_staged_nar_file(&st.ctx, staged_key).await;
+                }
                 let _ = reply.send(result);
             }
             GraphMsg::Transition(t, reply) => {
