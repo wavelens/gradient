@@ -294,7 +294,7 @@ impl InboundContext<'_> {
         else {
             return false;
         };
-        let trusted =
+        let trusted: Vec<gradient_types::MCachedPath> =
             trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
                 &self.handles.db.worker_db,
                 queued.project,
@@ -305,16 +305,19 @@ impl InboundContext<'_> {
             .inspect_err(|error| {
                 warn!(peer_id = %self.peer_id, project = %queued.project, %store_path, error = format!("{error:#}"), "trusted derivation file lookup failed");
             })
-            .is_ok_and(|variants| !variants.is_empty());
-        if trusted {
-            self.handles
-                .db
-                .queue_store_path_hashes_for_unsigned_signature_placeholder_insertion(
-                    queued.project,
-                    [stored.hash().to_owned()],
-                );
+            .map(|variants| variants.into_values().flatten().collect())
+            .unwrap_or_default();
+        if trusted.is_empty() {
+            return false;
         }
-        trusted
+        self.handles
+            .db
+            .queue_store_path_hashes_for_unsigned_signature_placeholder_insertion(
+                queued.project,
+                [stored.hash().to_owned()],
+            );
+        super::nar::commit_existing_paths(self.handles, self.peer_id, queued.project, trusted);
+        true
     }
 
     #[tracing::instrument(level = "debug", skip_all)]

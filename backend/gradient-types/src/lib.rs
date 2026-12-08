@@ -43,7 +43,7 @@ pub use self::cli::{
     GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, NarStoreKind, NixStoreArgs, OidcArgs,
     OutboundConnectionArgs, PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args,
     SchedulerArgs, ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs,
-    StateArgs, StorageKindArgs, UploadArgs, in_any, parse_cidr_list,
+    StateArgs, StorageKindArgs, TrustArgs, UploadArgs, in_any, parse_cidr_list,
 };
 pub use self::config::{
     ConfigError, EmailConfig, GitHubAppConfig, GiteaOAuthConfig, MetricsConfig, NetworkConfig,
@@ -97,6 +97,8 @@ pub struct Cli {
     pub permissions: PermissionsArgs,
     #[command(flatten)]
     pub registration: RegistrationArgs,
+    #[command(flatten)]
+    pub trust: TrustArgs,
     #[command(flatten)]
     pub gradient_ci: GradientCiArgs,
     #[command(flatten)]

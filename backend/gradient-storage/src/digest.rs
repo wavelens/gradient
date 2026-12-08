@@ -122,9 +122,14 @@ pub struct ServerComputedNarAndCompressedFileHashesAndSizes {
     file_size: u64,
     nar_hash: String,
     nar_size: u64,
+    server_computed_store_path: bool,
 }
 
 impl ServerComputedNarAndCompressedFileHashesAndSizes {
+    pub fn server_computed_store_path(&self) -> bool {
+        self.server_computed_store_path
+    }
+
     pub fn file_hash(&self) -> &str {
         &self.file_hash
     }
@@ -641,6 +646,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         });
     }
     reference_scanner.finish_scan_and_error_on_first_unseen_reference_hash_part()?;
+    let server_computed_store_path = content_address_check.is_some();
     if let Some((uploaded, method_algorithm, hash_input)) = content_address_check {
         verify_content_address_and_uploaded_store_path(
             &uploaded,
@@ -655,6 +661,7 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         file_size: compressed.len,
         nar_hash,
         nar_size,
+        server_computed_store_path,
     })
 }
 

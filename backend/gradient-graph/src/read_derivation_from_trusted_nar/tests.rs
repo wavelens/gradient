@@ -10,6 +10,7 @@ use gradient_fixtures::shape::shape;
 use gradient_fixtures::store_path_content_variants::{BUILD_A, BUILD_B};
 use gradient_util::nar::single_file_nar;
 use gradient_wire::types::DerivationOutput;
+use sea_orm::sqlx::postgres::PgConnectOptions;
 
 const INPUT_SOURCE: &str = "/nix/store/0c0v1aqy6l8gwn3bn7qn8rcnzvz6phhj-builder.sh";
 const OUTPUT: &str = "/nix/store/1b1v1aqy6l8gwn3bn7qn8rcnzvz6phhj-hello";
@@ -51,9 +52,18 @@ struct StoredDrv {
 
 impl StoredDrv {
     async fn new(path_text: &[u8], stored_text: &[u8]) -> Self {
+        Self::on_instance(path_text, stored_text, false).await
+    }
+
+    async fn on_instance(path_text: &[u8], stored_text: &[u8], isolate_projects: bool) -> Self {
         let hash = store_hash_of(path_text);
         let (trusting, other) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-        let db = shape()
+        let db = TestDatabase::create_on(PgConnectOptions::new().options([(
+            gradient_db::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME,
+            isolate_projects,
+        )]))
+        .await;
+        shape()
             .evaluation(trusting)
             .derivation(BUILD_A)
             .job()
@@ -61,7 +71,7 @@ impl StoredDrv {
             .evaluation(other)
             .derivation(BUILD_B)
             .job()
-            .into_database()
+            .insert_into(&db.connection())
             .await;
         let dir = std::env::temp_dir().join(format!("gradient-graph-drv-{}", uuid::Uuid::now_v7()));
         let nar_storage = NarStore::local(&dir).expect("the NAR store opens");
@@ -158,15 +168,29 @@ async fn test_drv_file_with_matching_text_gives_derivation_record() {
 }
 
 #[tokio::test]
-async fn test_drv_file_of_variant_the_project_does_not_trust_is_not_found() {
+async fn test_drv_file_stored_by_other_project_is_found_without_project_isolation() {
     let text = drv_text("x86_64-linux", 0);
-    let stored = StoredDrv::new(&text, &text).await;
+    let stored = StoredDrv::on_instance(&text, &text, false).await;
+
+    let record = stored.read(stored.other).await.expect("the read succeeds");
+
+    assert!(
+        record.is_some(),
+        "Every project trusts a stored .drv file while projects share stored paths."
+    );
+    stored.db.finish().await;
+}
+
+#[tokio::test]
+async fn test_drv_file_stored_by_other_project_is_not_found_under_project_isolation() {
+    let text = drv_text("x86_64-linux", 0);
+    let stored = StoredDrv::on_instance(&text, &text, true).await;
 
     let record = stored.read(stored.other).await.expect("the read succeeds");
 
     assert!(
         record.is_none(),
-        "Projects that don't trust the only stored variant produce no record."
+        "Isolated projects don't trust a .drv file of another project whose store path the server never computed."
     );
     stored.db.finish().await;
 }

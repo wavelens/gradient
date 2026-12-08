@@ -343,6 +343,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 |---|---|---|---|---|
 | `storage.backend` | one of `file` `s3` `nix-store` | `"file"` | `GRADIENT_STORAGE_BACKEND` | Backends for NAR files. `file` can store NAR files under `baseDir`. `s3` can store NAR files in buckets of `s3.bucket`. `nix-store` can save store paths on the host's `/nix/store`. Garbage collector roots in `nixStore.gcrootsDir` keep those paths on that host. |
 
+## `trust`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `trust.isolateProjects` | bool | `false` | `GRADIENT_TRUST_ISOLATE_PROJECTS` | Isolate the stored build results of each project from other projects. Turn on this option if users of an instance don't trust each other. All projects use .drv files and content-addressed paths from any project, plus paths with a signature from a public cache when the option is off. A project can also record a stored path as its own when workers for that project report the path as already stored. A project can use only paths from the project itself or from a cache that the project can read when the option is on. A project can also use .drv files and content-addressed paths that the server can check against their content. Paths that a project recorded before remain after a later switch of the option from off to on. |
+
 ## `upload`
 
 | Option | Type | Default | Env | Description |

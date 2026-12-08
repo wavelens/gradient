@@ -72,6 +72,14 @@ GitHub can send the browser to `/admin/git-host-connections` after installation 
 - NixOS hosts fail the system evaluation when `s3.bucket` has a value and `storage.backend` is `file` or `nix-store`. Other hosts refuse to start the server.
 - The server does not start after a change to `storage.backend` while cached paths stay in the database. Only a switch from `file` to `nix-store` on the same host and `baseDir` can preserve those paths.
 
+### Stored Paths Between Projects
+
+- Projects now use .drv files and content-addressed paths that another project stored and copies signed into a public cache.
+- A project can also record a stored path as its own when workers for that project report the path as already stored. A signature for the path can then go into that project's cache.
+- Instances whose users don't trust each other set `trust.isolateProjects = true`.
+- Paths that a project recorded before remain after a later switch of `trust.isolateProjects` from off to on. Set this option before the upgrade on instances with no trust between users.
+- A project in `trust.isolateProjects = true` can use only its own paths, paths from caches that the project can read and .drv files or content-addressed paths. The server checked those .drv files and content-addressed paths against the contents.
+
 ## 2.1
 
 ### Storage Backlog Limit
