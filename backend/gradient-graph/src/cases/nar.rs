@@ -942,7 +942,16 @@ async fn added_to_store_clears_file_fields_and_returns_old_key() {
         .await
         .expect("the import is recorded");
 
-    assert_eq!(freed, Some(committed.nar_object_storage_key));
+    assert_eq!(freed, Some(committed.nar_object_storage_key.clone()));
+    assert!(
+        !case
+            .ctx
+            .storage
+            .nar_storage
+            .exists(&committed.nar_object_storage_key)
+            .await
+            .expect("the storage answers")
+    );
     let row = case.cached_path(SOURCE).await;
     assert_eq!(row.nar_object_storage_key, message.store_path);
     assert_eq!(row.file_hash, None);
@@ -981,6 +990,14 @@ async fn added_to_store_keeps_key_shared_by_other_row() {
         .expect("the import is recorded");
 
     assert_eq!(freed, None);
+    assert!(
+        case.ctx
+            .storage
+            .nar_storage
+            .exists(&first.nar_object_storage_key)
+            .await
+            .expect("the storage answers")
+    );
     case.finish().await;
 }
 
