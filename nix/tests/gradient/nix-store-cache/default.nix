@@ -174,8 +174,9 @@ assert import ../../harness/contract.nix { inherit lib; topology = topo; workers
       };
     } // topo.nodes;
 
-    testScript = ''
+    testScript = { nodes, ... }: ''
       GIT = "${lib.getExe pkgs.git}"
+      GCROOTS = "${toString nodes.server.services.gradient.nixStore.gcrootsDir}"
       DEPENDENCY = "${storePathWithoutContext testDerivations.tinyReferencesLargeDerivation.big}"
       DEPENDENT = "${storePathWithoutContext testDerivations.tinyReferencesLargeDerivation.out}"
       UPSTREAM_ONLY = "${storePathWithoutContext testDerivations.upstreamOnlyDerivation}"
