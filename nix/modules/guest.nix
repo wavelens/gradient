@@ -45,6 +45,7 @@
   } ''
     export HOME=$TMPDIR
     nix-store --store "local?root=$TMPDIR/lower" --option build-users-group "" \
+      --extra-experimental-features ca-derivations \
       --option use-sqlite-wal false --option gc-reserved-space 0 \
       --load-db < $closure/registration
     rm -f $TMPDIR/lower/nix/var/nix/db/{reserved,db.sqlite-journal}
@@ -146,7 +147,7 @@ in {
       firewall.enable = lib.mkDefault false;
     };
     documentation.enable = false;
-    nix.settings.experimental-features = [ "nix-command" "flakes" "local-overlay-store" "read-only-local-store" ];
+    nix.settings.experimental-features = [ "nix-command" "flakes" "ca-derivations" "local-overlay-store" "read-only-local-store" ];
     system = {
       stateVersion = lib.mkDefault lib.trivial.release;
 
