@@ -91,6 +91,8 @@ client.succeed(
 assert is_store_path_valid(client, DEPENDENCY)
 
 banner("Deleting the cache entries releases the paths")
+# Deletions of cache entries put the build of chain back in the queue. A running worker can upload chain again. The server can fetch upstream-only from an upstream cache again during garbage collection.
+worker.succeed("systemctl stop gradient-worker.service")
 for path in [DEPENDENT, DEPENDENCY]:
     server.succeed(
         f"curl -sf -X DELETE -H 'Authorization: Bearer {token}' "
