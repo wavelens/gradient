@@ -4,8 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, computed, inject, signal, viewChild } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute } from '@angular/router';
+import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
+import { parseInstallationId, waitForConnectionByInstallation } from '@shared/git-host-connections/github-app-installation-connection';
 import { Subscription } from 'rxjs';
 import { LoadStateComponent, PageLayoutComponent } from '@gradient/ui/ui';
 import { TaskRepositoryResponse } from '@core/models';
@@ -62,6 +65,8 @@ export class TaskRepositoryComponent implements OnInit, CanComponentDeactivate {
   private route = inject(ActivatedRoute);
   private tasks = inject(TasksService);
   private crumbs = inject(BreadcrumbsService);
+  private gitHostConnections = inject(GitHostConnectionsApi);
+  private destroyRef = inject(DestroyRef);
   protected taskAccess = injectTaskAccessData();
 
   private access = viewChild(RepositoryAccessComponent);
@@ -89,6 +94,12 @@ export class TaskRepositoryComponent implements OnInit, CanComponentDeactivate {
     this.projectName = this.route.snapshot.paramMap.get('project') ?? '';
     this.taskName = this.route.snapshot.paramMap.get('task') ?? '';
     this.load();
+    const installationId = parseInstallationId(this.route.snapshot.queryParamMap.get('installation_id'));
+    if (installationId) {
+      waitForConnectionByInstallation(() => this.gitHostConnections.list({ type: 'project', name: this.projectName }), installationId)
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe({ complete: () => this.load() });
+    }
   }
 
   load(): void {

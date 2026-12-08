@@ -389,8 +389,14 @@ describe('ConnectRepositoryComponent', () => {
       expect(link?.hasAttribute('target')).toBe(false);
     });
 
-    it('identifies the instance admin as the person who can install the GitHub App for everyone else', () => {
+    it('lets every user who can create tasks install the GitHub App', () => {
       const { notice, link } = gitHostStep({ githubAppEnabled: true, githubAppInstallUrl: installUrl }, false);
+      expect(notice).toContain('acme has no GitHub App installed');
+      expect(link?.getAttribute('href')).toBe(installUrl);
+    });
+
+    it('identifies the instance admin as the person who can install a GitHub App without a public install page', () => {
+      const { notice, link } = gitHostStep({ githubAppEnabled: true, githubAppInstallUrl: null }, false);
       expect(notice).toContain('An instance admin can install the GitHub App on acme');
       expect(link).toBeNull();
     });
@@ -446,9 +452,10 @@ describe('ConnectRepositoryComponent', () => {
     function saveGitHostStepInputAndRenderWizardWithOneGithubAppInstallation(
       superuser: boolean,
       owner: GitHostConnectionSummary['owner'] = { type: 'instance' },
+      linkedAccountCanGrant = false,
     ): HTMLElement {
       const installation = { id: 'c1', name: 'github', display_name: 'GitHub', owner, git_host_type: 'github',
-        account_login: 'acme', repository_fit: { fits: true, can_be_selected: true } } as GitHostConnectionSummary;
+        account_login: 'acme', repository_fit: { fits: true, can_be_selected: true, linked_account_can_grant: linkedAccountCanGrant } } as GitHostConnectionSummary;
       saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
       const fixture = render({}, {}, {}, undefined, undefined, [installation], undefined, {}, superuser);
       fixture.detectChanges();
@@ -469,6 +476,35 @@ describe('ConnectRepositoryComponent', () => {
         'No task can use this connection without a repository grant for the project.',
       );
       expect(el.querySelector('[data-testid="manage-repository-grants-link"]')).toBeNull();
+    });
+
+    it('tells a user with a GitHub login that creating the task grants the GitHub App when their account can push', () => {
+      const el = saveGitHostStepInputAndRenderWizardWithOneGithubAppInstallation(false, { type: 'instance' }, true);
+      const text = el.querySelector('[data-testid="connection-requires-repository-grant-text"]')?.textContent ?? '';
+      expect(text).toContain('if your GitHub account can push to the repository');
+      expect(text).not.toContain('No task can use this connection');
+    });
+
+    it('waits on return from GitHub until the connection of the new installation exists and selects it', () => {
+      vi.useFakeTimers();
+      const other = { id: 'c0', name: 'gitea', display_name: 'Gitea', owner: { type: 'project', name: 'acme' }, git_host_type: 'gitea',
+        repository_fit: { fits: false, can_be_selected: false } } as GitHostConnectionSummary;
+      const installation = { id: 'c1', name: 'github', display_name: 'GitHub', owner: { type: 'instance' }, git_host_type: 'github',
+        account_login: 'acme', github_installation_id: 77, repository_fit: { fits: true, can_be_selected: true } } as GitHostConnectionSummary;
+      let installed = false;
+      const list = vi.fn(() => of(installed ? [other, installation] : [other]));
+      saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
+      const fixture = render({ installation_id: '77' }, {}, {}, undefined, undefined, [], list);
+      const el = fixture.nativeElement as HTMLElement;
+
+      expect(el.textContent).toContain('Waiting for the GitHub App installation');
+      installed = true;
+      vi.advanceTimersByTime(2000);
+      fixture.detectChanges();
+
+      expect(fixture.componentInstance.selectedConnectionId()).toBe('c1');
+      expect(el.textContent).not.toContain('Waiting for the GitHub App installation');
+      vi.useRealTimers();
     });
 
     it('selectedTeamConnectionShowsRepositoryGrantSentenceAndSuperuserGrantsLinkInWizard', () => {

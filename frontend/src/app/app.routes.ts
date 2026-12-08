@@ -360,6 +360,13 @@ export const routes: Routes = [
       },
 
       {
+        path: 'github-app/installed',
+        title: 'GitHub App installed',
+        loadComponent: () =>
+          import('./features/github-app/github-app-setup-redirect.component').then((m) => m.GitHubAppSetupRedirectComponent),
+      },
+
+      {
         path: 'board',
         loadChildren: () => import('./features/board/board.routes').then((m) => m.BOARD_ROUTES),
       },

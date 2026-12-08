@@ -33,7 +33,7 @@ const state: TaskRepositoryResponse = {
   can_manage_integrations: true,
 };
 
-function render(getRepository: () => unknown, member = true, canEdit = member, tasks: object = {}) {
+function render(getRepository: () => unknown, member = true, canEdit = member, tasks: object = {}, query: Record<string, string> = {}, gitHostConnections: object = {}) {
   const data = taskAccessData({ managed: false, canEdit, canTrigger: canEdit });
   if (!member) data.taskAccess.task.permissions = [];
   TestBed.configureTestingModule({
@@ -42,10 +42,13 @@ function render(getRepository: () => unknown, member = true, canEdit = member, t
       provideRouter([]),
       {
         provide: ActivatedRoute,
-        useValue: { snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'app' }) }, parent: { data: of(data) } },
+        useValue: {
+          snapshot: { paramMap: convertToParamMap({ project: 'acme', task: 'app' }), queryParamMap: convertToParamMap(query) },
+          parent: { data: of(data) },
+        },
       },
       { provide: TasksService, useValue: { getRepository, getTaskInfo: () => of({ display_name: 'App' }), ...tasks } },
-      { provide: GitHostConnectionsApi, useValue: {} },
+      { provide: GitHostConnectionsApi, useValue: gitHostConnections },
     ],
   });
   const fixture = TestBed.createComponent(TaskRepositoryComponent);
@@ -77,6 +80,14 @@ describe('TaskRepositoryComponent', () => {
     const el = render(() => of({ ...state, chain })).nativeElement as HTMLElement;
     const primary = Array.from(el.querySelectorAll('.gr-button--primary'));
     expect(primary.map((button) => button.getAttribute('data-testid'))).toEqual(['edit-repository-url']);
+  });
+
+  it('reloads the repository status once the GitHub App installation from the GitHub redirect shows up', () => {
+    const getRepository = vi.fn(() => of(state));
+    const list = vi.fn(() => of([{ id: 'c1', github_installation_id: 77 }]));
+    render(getRepository, true, true, {}, { installation_id: '77', setup_action: 'install' }, { list });
+    expect(list).toHaveBeenCalledWith({ type: 'project', name: 'acme' });
+    expect(getRepository).toHaveBeenCalledTimes(2);
   });
 
   it('shows a load error with a retry instead of an empty page', () => {

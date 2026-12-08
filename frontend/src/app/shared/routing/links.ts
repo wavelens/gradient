@@ -64,6 +64,8 @@ export const links = {
   projects: () => url(['projects']),
   project: (project: string) => url(['project', project]),
   projectPage: (project: string, page: ProjectPage) => url(['project', project, page]),
+  connectRepositoryPath: (project: string, installationId: number) =>
+    url(['project', project, 'connect'], { installation_id: installationId }),
   subscribeToCache: (project: string, cache: string) => url(['project', project, 'caches'], { subscribe: cache }),
   workerMetrics: (project: string, worker: string) => url(['project', project, 'workers', worker, 'metrics']),
 
@@ -120,6 +122,7 @@ export const links = {
   settings: (page: SettingsPage = 'profile') => url(['settings', page]),
   createApiKeyPageForCache: (cache: string) => url(['settings', 'keys'], { cache }),
   admin: (page: AdminPage) => url(['admin', page]),
+  githubAppInstallCallback: () => url(['github-app', 'installed']),
   gitHostConnection: (owner: GitHostConnectionOwner, id: string) => {
     const query = { connection: id };
     if (owner.type === 'instance') return url(['admin', 'git-host-connections'], query);
