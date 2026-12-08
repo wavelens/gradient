@@ -250,27 +250,10 @@ impl Scheduler {
                 r
             }
             PendingJob::Build(j) => {
-                let report = self
-                    .graph
-                    .transition(Transition::BuildCompleted {
-                        shared_build: j.derivation_build,
-                    })
-                    .await?;
-                if let Some(log) = report.substitute_log {
-                    let db = self.db.clone();
-                    self.db.shutdown.spawn(async move {
-                        if let Err(e) = crate::log_substitution::substitute_log(
-                            db,
-                            log.shared_build,
-                            log.derivation,
-                            log.drv_path,
-                        )
-                        .await
-                        {
-                            warn!(error = %e, shared_build = %log.shared_build, "substitute log fetch failed");
-                        }
-                    });
-                }
+                self.send_transition_and_fetch_substitute_log(Transition::BuildCompleted {
+                    shared_build: j.derivation_build,
+                })
+                .await?;
                 if worker_idle || self.has_import_waits().await {
                     self.build_kick.kick();
                 }
@@ -282,6 +265,30 @@ impl Scheduler {
                     .await
             }
         }
+    }
+
+    pub(crate) async fn send_transition_and_fetch_substitute_log(
+        &self,
+        transition: Transition,
+    ) -> Result<()> {
+        let report = self.graph.transition(transition).await?;
+        if let Some(log) = report.substitute_log {
+            let db = self.db.clone();
+            self.db.shutdown.spawn(async move {
+                if let Err(e) = crate::log_substitution::substitute_log(
+                    db,
+                    log.shared_build,
+                    log.derivation,
+                    log.drv_path,
+                )
+                .await
+                {
+                    warn!(error = %e, shared_build = %log.shared_build, "substitute log fetch failed");
+                }
+            });
+        }
+
+        Ok(())
     }
 
     pub async fn handle_job_failed(

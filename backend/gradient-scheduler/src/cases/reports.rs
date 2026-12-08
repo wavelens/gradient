@@ -4938,3 +4938,47 @@ async fn ending_hold_on_never_copy_upstream_leaves_dependents_unfetchable_and_sc
     );
     case.finish().await;
 }
+
+#[tokio::test]
+async fn r27_orphaned_dispatch_pass_redrives_a_build_failure_and_completion_whose_transition_rolled_back()
+ {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let seed = shape()
+        .one(e1, A, A_OUT)
+        .build_status(BuildStatus::Building)
+        .attempt(AttemptOutcome::Running, None)
+        .open_assignment()
+        .closed(DispatchedJobOutcome::Failed, ago(901))
+        .one(e2, B, B_OUT)
+        .build_status(BuildStatus::Building)
+        .attempt(AttemptOutcome::Running, None)
+        .open_assignment()
+        .closed(DispatchedJobOutcome::Completed, ago(901));
+    let case = SchedulerCase::start(seed).await;
+    case.commit_nar(output_nar(B, B_OUT)).await;
+    case.backdate_shared_build(A, ago(901)).await;
+    case.backdate_shared_build(B, ago(901)).await;
+    case.check("step 0").await;
+
+    for step in 1..=2 {
+        case.run_orphaned_dispatch_pass().await;
+        assert_eq!(
+            (case.sb(A).await.status, case.attempt_outcomes(A).await),
+            (BuildStatus::FailedTransient, vec![AttemptOutcome::Failed]),
+            "after {step}: sb(A).status, att(A)"
+        );
+        assert_eq!(
+            (case.sb(B).await.status, case.attempt_outcomes(B).await),
+            (BuildStatus::Completed, vec![AttemptOutcome::Built]),
+            "after {step}: sb(B).status, att(B)"
+        );
+        assert_eq!(
+            case.evaluation(e2).await.status,
+            EvaluationStatus::Completed,
+            "after {step}: evaluation(E2).status"
+        );
+        case.check(&format!("step {step}")).await;
+    }
+
+    case.finish().await;
+}

@@ -29,6 +29,8 @@ const LIVENESS_POLLS_PER_DEADLINE: u64 = 3;
 /// transition is then never mistaken for a dropped one.
 const LOST_COMPLETION_GRACE_SECS: i64 = 900;
 
+const MAX_LOST_COMPLETION_REPAIRS_PER_PASS: usize = 3;
+
 const DEAD_INSTANCE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 const ABORT_CONFIRM_GRACE: Duration = Duration::from_secs(300);
@@ -594,7 +596,7 @@ impl Pass for OrphanedDispatchRequeue {
 
 pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Result<()> {
     let db = &scheduler.db.worker_db;
-    let shared_builds = gradient_db::scheduling::build_watchdog::stranded_building_shared_builds(
+    let lost_builds = gradient_db::scheduling::build_watchdog::lost_build_completions(
         db,
         LOST_COMPLETION_GRACE_SECS,
     )
@@ -604,20 +606,23 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
         LOST_COMPLETION_GRACE_SECS,
     )
     .await?;
-    if shared_builds.is_empty() && exec_jobs.is_empty() {
+    if lost_builds.is_empty() && exec_jobs.is_empty() {
         debug!("orphaned dispatch requeue clean");
         return Ok(());
     }
 
     warn!(
-        shared_builds = shared_builds.len(),
+        shared_builds = lost_builds.len(),
         exec_jobs = exec_jobs.len(),
         grace_secs = LOST_COMPLETION_GRACE_SECS,
-        "jobs left running behind an abandoned dispatch - re-queuing"
+        "jobs left running behind a closed dispatch - re-driving the lost transition"
     );
-    let keys: Vec<String> = shared_builds
+    let (abandoned, repairs): (Vec<_>, Vec<_>) = lost_builds
         .into_iter()
-        .map(crate::jobs::build_job_key)
+        .partition(|lost| lost.outcome == DispatchedJobOutcome::Abandoned);
+    let keys: Vec<String> = abandoned
+        .into_iter()
+        .map(|lost| crate::jobs::build_job_key(lost.shared_build))
         .chain(exec_jobs.into_iter().map(crate::exec_job::exec_job_key))
         .collect();
     crate::build::requeue_closed_keys(
@@ -628,6 +633,21 @@ pub(crate) async fn orphaned_dispatch_pass(scheduler: &Scheduler) -> anyhow::Res
         gradient_graph::OrphanCause::WorkerLost,
     )
     .await;
+    for lost in repairs
+        .into_iter()
+        .take(MAX_LOST_COMPLETION_REPAIRS_PER_PASS)
+    {
+        let repaired = scheduler
+            .send_transition_and_fetch_substitute_log(Transition::ReapplyClosedDispatchReport {
+                shared_build: lost.shared_build,
+                closed_dispatch: lost.closed_dispatch,
+                outcome: lost.outcome,
+            })
+            .await;
+        if let Err(e) = repaired {
+            warn!(error = %e, shared_build = %lost.shared_build, outcome = ?lost.outcome, "lost build completion repair failed");
+        }
+    }
     scheduler.build_kick.kick();
     Ok(())
 }

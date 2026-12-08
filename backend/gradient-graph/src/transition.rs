@@ -21,6 +21,7 @@ use gradient_db::{
 use gradient_entity::StorePathMapper;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
@@ -115,6 +116,11 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             .await?;
             Ok(TransitionReport::default())
         }
+        Transition::ReapplyClosedDispatchReport {
+            shared_build,
+            closed_dispatch,
+            outcome,
+        } => reapply_closed_dispatch_report(ctx, shared_build, closed_dispatch, outcome).await,
         Transition::Assigned { shared_build } => {
             stamp_dispatched_at(ctx, shared_build).await;
             Ok(TransitionReport::default())
@@ -1592,6 +1598,46 @@ async fn running_attempt_id(
         .await
         .ok()
         .flatten()
+}
+
+const LOST_FAILURE_REPORT: &str = "The worker reported this build as failed, but the server never recorded the failure. The watchdog for lost build reports recorded the failure later.";
+
+async fn reapply_closed_dispatch_report(
+    ctx: &DbContext,
+    shared_build: DerivationBuildId,
+    closed_dispatch: DispatchedJobId,
+    outcome: DispatchedJobOutcome,
+) -> Result<TransitionReport> {
+    if !gradient_db::scheduling::build_watchdog::build_completion_is_lost(
+        &ctx.worker_db,
+        shared_build,
+        closed_dispatch,
+    )
+    .await?
+    {
+        info!(%shared_build, %closed_dispatch, "build no longer waits on the closed dispatch - skip repair");
+        return Ok(TransitionReport::default());
+    }
+    match outcome {
+        DispatchedJobOutcome::Completed => Ok(TransitionReport {
+            substitute_log: build_completed(ctx, shared_build).await?,
+            ..Default::default()
+        }),
+        DispatchedJobOutcome::Failed => {
+            build_failed(
+                ctx,
+                shared_build,
+                LOST_FAILURE_REPORT,
+                LOST_FAILURE_REPORT,
+                BuildFailureKind::Transient,
+                &[],
+                None,
+            )
+            .await?;
+            Ok(TransitionReport::default())
+        }
+        DispatchedJobOutcome::Abandoned => Ok(TransitionReport::default()),
+    }
 }
 
 async fn newest_attempt_dispatched_job_id(
