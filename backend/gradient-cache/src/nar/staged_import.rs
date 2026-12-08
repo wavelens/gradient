@@ -275,7 +275,7 @@ impl StagedNarImportLoop {
             };
             match outcome {
                 ImportOutcome::Imported => {
-                    self.cached_path_added_to_store(&import).await?;
+                    self.cached_path_added_to_store(host, &import).await?;
                     counts.imported += 1;
                 }
                 ImportOutcome::Blocked(reason) => {
@@ -343,13 +343,17 @@ impl StagedNarImportLoop {
                     .into(),
             ));
         }
-        host.roots.add(path)?;
+        host.create_gc_root(path).await?;
         state.unrooted_store_paths.remove(path);
         state.made_valid_paths.insert(path.clone());
         Ok(ImportOutcome::Imported)
     }
 
-    async fn cached_path_added_to_store(&self, import: &QueuedNarImport) -> Result<()> {
+    async fn cached_path_added_to_store(
+        &self,
+        host: &HostNixStore,
+        import: &QueuedNarImport,
+    ) -> Result<()> {
         // Staged zstd files stay in storage after an import. The orphan sweep can remove those files after the grace period for uploads, because a later upload of the same content can still write to that key.
         self.graph
             .send_cached_nar_added_to_store(CachedNarAddedToStore {
@@ -357,7 +361,7 @@ impl StagedNarImportLoop {
                 store_path: format!("/nix/store/{}", import.metadata.path),
             })
             .await?;
-        Ok(())
+        host.create_gc_root(&import.metadata.path).await
     }
 
     async fn fetch_unprovided_references(
@@ -1822,6 +1826,44 @@ mod tests {
         let woken = read_queued_nar_import(&setup, dependent_id).await;
         assert_eq!((woken.attempts, woken.last_error), (0, None));
         assert!(woken.next_attempt_at.expect("due") <= gradient_types::now());
+        setup.finish().await;
+    }
+
+    #[tokio::test]
+    async fn restores_gc_root_removed_between_add_and_commit() {
+        let setup = ImportLoopTestSetup::start().await;
+        let (metadata, nar) =
+            make_single_file_nar_with_metadata(make_test_store_path(26, "raced"), vec![]);
+        let id = setup
+            .insert_cached_nar_and_queued_import(setup.cache, &metadata, &nar, earlier(10))
+            .await;
+        setup.add_nar_to_host_store(&metadata, &nar, true).await;
+        let host = setup.nar.host_store().expect("host store");
+        assert!(
+            host.roots
+                .remove(&metadata.path)
+                .expect("scheduled removal")
+        );
+        let import = QueuedNarImport {
+            cached_path: setup.read_cached_path_by_id(id).await,
+            queued: setup.read_queued_nar_imports().await.remove(0),
+            metadata: metadata.clone(),
+        };
+
+        setup
+            .import_loop
+            .cached_path_added_to_store(host, &import)
+            .await
+            .expect("committed");
+
+        assert_eq!(
+            setup
+                .read_cached_path_by_id(id)
+                .await
+                .nar_object_storage_key,
+            full_path(&metadata.path)
+        );
+        assert!(setup.has_gc_root(&metadata.path));
         setup.finish().await;
     }
 
