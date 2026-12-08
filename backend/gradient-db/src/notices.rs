@@ -5,7 +5,6 @@
  */
 
 use chrono::NaiveDateTime;
-use gradient_entity::notice::NoticeSeverity;
 use gradient_types::*;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
@@ -33,11 +32,9 @@ impl NoticeOwner {
     fn shown(self) -> Condition {
         match self {
             Self::Server => self.owned(),
-            Self::Project(_) | Self::Cache(_) => Condition::any().add(self.owned()).add(
-                Self::Server
-                    .owned()
-                    .add(CNotice::Level.eq(NoticeSeverity::Urgent)),
-            ),
+            Self::Project(_) | Self::Cache(_) => Condition::any()
+                .add(self.owned())
+                .add(Self::Server.owned()),
         }
     }
 }
@@ -104,6 +101,7 @@ pub async fn delete<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use chrono::TimeDelta;
+    use gradient_entity::notice::NoticeSeverity;
     use gradient_fixtures::shape::shape;
 
     fn notice(
@@ -129,7 +127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_notices_show_only_the_visible_ones_with_urgent_server_notices_first() {
+    async fn project_notices_show_the_visible_project_and_server_notices_by_level() {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
         let project = db.project_of(evaluation).await;
@@ -197,7 +195,13 @@ mod tests {
             .expect("visible project notices");
         assert_eq!(
             titles(shown),
-            ["server urgent", "warning", "newer info", "older info"]
+            [
+                "server urgent",
+                "server warning",
+                "warning",
+                "newer info",
+                "older info"
+            ]
         );
         let server = visible_notices(&conn, NoticeOwner::Server, now)
             .await
