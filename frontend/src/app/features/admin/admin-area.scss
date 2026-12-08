@@ -20,7 +20,8 @@ td.number, th.number { text-align: right; white-space: nowrap; }
 td.actions-cell { text-align: right; white-space: nowrap; }
 .muted { color: var(--gr-text-muted); }
 .hint { color: var(--gr-text-secondary); font-size: $font-size-sm; margin: 0 0 0.75rem; }
-.bad { color: var(--gr-status-danger); }
+.bad, .tile .label.bad { color: var(--gr-status-danger); }
+.tile .latest-error { overflow-wrap: anywhere; }
 .drain-banner { background: color-mix(in srgb, var(--gr-status-danger) 15%, transparent); border: 1px solid var(--gr-status-danger); color: var(--gr-status-danger-text); border-radius: $border-radius-md; padding: 0.6rem 0.9rem; margin-bottom: 1rem; font-size: $font-size-sm; }
 
 @media (max-width: $breakpoint-sm) {
