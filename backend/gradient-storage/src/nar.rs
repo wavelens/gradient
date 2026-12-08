@@ -211,6 +211,16 @@ pub struct DiskSpace {
     pub free_bytes: u64,
 }
 
+fn disk_space_of_dir(dir: &std::path::Path) -> Result<DiskSpace> {
+    let stats = nix::sys::statvfs::statvfs(dir)
+        .with_context(|| format!("statvfs of NAR storage: {}", dir.display()))?;
+    let block = stats.fragment_size();
+    Ok(DiskSpace {
+        total_bytes: stats.blocks() * block,
+        free_bytes: stats.blocks_available() * block,
+    })
+}
+
 impl NarStore {
     pub fn local(base_path: &std::path::Path) -> Result<Self> {
         Ok(Self {
@@ -611,23 +621,23 @@ impl NarStore {
     }
 
     pub fn local_disk_total_and_free_bytes(&self) -> Result<Option<DiskSpace>> {
-        let base = match &self.object_or_host {
-            ObjectOrHostStore::Host { host, .. } => host.store_dir.as_path(),
+        let directories = match &self.object_or_host {
+            ObjectOrHostStore::Host {
+                host, local_base, ..
+            } => vec![host.store_dir.as_path(), local_base.as_path()],
             ObjectOrHostStore::Object {
                 local_base: Some(base),
                 ..
-            } => base.as_path(),
+            } => vec![base.as_path()],
             ObjectOrHostStore::Object {
                 local_base: None, ..
             } => return Ok(None),
         };
-        let stats = nix::sys::statvfs::statvfs(base)
-            .with_context(|| format!("statvfs of NAR storage: {}", base.display()))?;
-        let block = stats.fragment_size();
-        Ok(Some(DiskSpace {
-            total_bytes: stats.blocks() * block,
-            free_bytes: stats.blocks_available() * block,
-        }))
+        let spaces = directories
+            .into_iter()
+            .map(disk_space_of_dir)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(spaces.into_iter().min_by_key(|space| space.free_bytes))
     }
 
     pub fn presigner_available(&self) -> bool {

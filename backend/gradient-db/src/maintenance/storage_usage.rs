@@ -66,8 +66,9 @@ crate::sql! {
             (count(*) FILTER (WHERE next_attempt_at IS NOT NULL))::bigint AS waiting, \
             (count(*) FILTER (WHERE next_attempt_at IS NULL))::bigint AS blocked, \
             min(created_at) FILTER (WHERE next_attempt_at IS NOT NULL) AS oldest_waiting_since, \
-            (array_agg(last_error ORDER BY (next_attempt_at IS NULL) DESC, created_at DESC) \
-                FILTER (WHERE last_error IS NOT NULL))[1] AS latest_error \
+            (SELECT blocked.last_error FROM nar_awaiting_store_path blocked \
+             WHERE blocked.next_attempt_at IS NULL AND blocked.last_error IS NOT NULL \
+             ORDER BY blocked.created_at DESC LIMIT 1) AS latest_error \
          FROM nar_awaiting_store_path",
         params = [],
         tier = Sweep;
@@ -84,12 +85,14 @@ pub struct ImportQueueStatus {
 pub async fn load_import_queue_status<C: ConnectionTrait>(
     db: &C,
 ) -> Result<ImportQueueStatus, DbErr> {
-    Ok(
-        ImportQueueStatus::find_by_statement(NAR_IMPORT_QUEUE_WAIT_AND_ERROR_QUERY.stmt())
-            .one(db)
-            .await?
-            .expect("an aggregate query always returns one row"),
-    )
+    ImportQueueStatus::find_by_statement(NAR_IMPORT_QUEUE_WAIT_AND_ERROR_QUERY.stmt())
+        .one(db)
+        .await?
+        .ok_or_else(|| {
+            DbErr::RecordNotFound(
+                "The status query for the NAR import queue returned no rows.".into(),
+            )
+        })
 }
 
 #[derive(Debug, FromQueryResult)]
