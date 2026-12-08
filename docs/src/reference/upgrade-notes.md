@@ -56,6 +56,10 @@ The sections for each release cover only the work that admins do after an upgrad
 - The pull request API and `gradient pr open` still need an active `open_pr` action on the task.
 - Repository pages reject deletion of the task connection and selection of a connection without Reports status, for a task with an active `open_pr` action.
 
+### Setup URL for the GitHub App
+
+GitHub can send the browser to `/admin/git-host-connections` after installation of an App that was registered before this release. Only instance admins can open that page. Open the settings for the GitHub App. Change **Setup URL** in **General** to `https://gradient.example.com/github-app/installed`. All users then return to **Connect repository** after installation.
+
 ### Session Lifetime
 
 - Sign-ins through OIDC or a login provider now count as **Remember me** sign-ins. Their sessions end after 30 days without use and at the latest 90 days after sign-in.
