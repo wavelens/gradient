@@ -49,12 +49,13 @@ A task can use the connection to the Git host of an instance or team only with a
 |---|---|---|
 | Project | No | - |
 | Team | Yes, for projects of that team only | Team Admin |
-| Instance | Yes | Superuser |
+| Instance | Yes | Superuser, or the GitHub account of the task creator for the GitHub App |
 
 - **Owner Grant**: Grants with no repository name apply to every repository of that owner on the Git host.
 - **Letter Case**: Owner and name of a grant in Gradient stay lowercase. Comparisons ignore case.
 - **Team Connections**: Projects outside the team don't get a grant for the team connection.
 - **Host**: The repository URL must point to the host of the connection. Gitea and Forgejo connections need a base URL for this check.
+- **GitHub Push Access**: Gradient can add a grant for the GitHub App installation itself after users create a task or select the installation on the task **Repository** page. Users need a GitHub account connected under **Settings > Profile > Connected Accounts** and write or admin permission on the repository on GitHub. The repository must belong to the account of the installation. Each grant can cover only one repository. Gradient can label each grant "Added for GitHub push access" in the grant list.
 - **Declarative Tasks**: Tasks declared in `services.gradient.state` get a grant from the state file for exactly their own repository. `open_pr` actions with an instance connection or a team connection use the grant of their task. Tasks that leave the state file no longer have a grant.
 - **Linking**: New grants link every task in a project without a connection. The target repositories of the grant define the scope. New grants also link tasks whose connection was removed earlier. Tasks with a connection keep that connection. Tasks declared in the state file don't change. Takeovers of grants in the state file link no tasks. Grant removals leave the links in place. Connections stop acting for those tasks.
 

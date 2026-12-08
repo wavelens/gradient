@@ -50,14 +50,14 @@ Click **Install on GitHub** in the **GitHub App** section. Select the account th
 | "The GitHub App is on GitHub, but this server doesn't have it yet." | The server configuration from step 2 isn't active yet. Apply it and restart the server, then open the page again. |
 
 - Each installation is a connection named `github-<account>` with the instance as owner.
-- Tasks only use that connection, if they have [repository grant](../concepts/projects-and-tasks.md#repository-grants) for their repository. Superusers create grants. Declared tasks get grants from the state file. Connections receive events and report status.
+- Tasks only use that connection, if they have [repository grant](../concepts/projects-and-tasks.md#repository-grants) for their repository. Superusers create grants. Declared tasks get grants from the state file. Users with a connected GitHub account get a grant at task creation for repositories that their GitHub account can push to. Connections receive events and report status.
 - Gradient links a new installation to every task that has no connection, a repository in the installation account and a repository grant for that repository. A new repository grant can link the same task later. That task is unmanaged. The task has no connection and has the target repository of the grant.
 - All installations appear under the App with their account, last event and task count.
 - Deletions of a GitHub installation remove the connection.
 
-**Connect repository** and the **Repository** page of the task both offer **Install on GitHub** when no installation can fit the repository. Other users see "An instance admin can install the GitHub App on <account>".
+Both the **Connect repository** page and the **Repository** page for a task show **Install on GitHub** when an App installation doesn't fit the repository. Any user who can create a task can use this button.
 
-Both pages open GitHub in the same tab. The next step is a redirect from GitHub back to **Git host connections** with a link to the tasks for the new installation. An instance administrator of a server without the GitHub App can get **Set up GitHub App** in **Connect repository**.
+Both pages open GitHub in the same tab. GitHub can then redirect the browser to `/github-app/installed`. That page can return to **Connect repository** and wait for the new installation. Instance admins who haven't opened **Connect repository** reach **Git host connections**. Instance admins of a server without a GitHub App can get **Set up GitHub App** at **Connect repository**.
 
 ### 4. Choose the Connection on the Task
 
@@ -145,7 +145,7 @@ GitHub can merge an entry after a passed check, or drop the entry after a failed
     | Setting | Value |
     |---|---|
     | Webhook URL | `https://gradient.example.com/api/v1/hooks/github` |
-    | Setup URL | `https://gradient.example.com/admin/git-host-connections` |
+    | Setup URL | `https://gradient.example.com/github-app/installed` |
     | Permissions | `metadata: read`, `contents: read`, `pull_requests: write`, `issues: write`, `statuses: write`, `checks: write`, `merge_queues: read` |
     | Events | `push`, `pull_request`, `release`, `check_run`, `issue_comment`, `pull_request_review`, `merge_group` |
 
@@ -159,9 +159,11 @@ GitHub can merge an entry after a passed check, or drop the entry after a failed
 | Approved reviews don't start evaluation of pull requests from forks | The App predates the `pull_request_review` event. Enable **Pull request review** under the App's **Permissions & events** |
 | Merge queue entries wait for the Gradient check without end | The App predates the `merge_group` event. Grant **Merge queues** read access and enable **Merge group** under the App's **Permissions & events** |
 | "GitHub doesn't report the installation yet." stays after **Check again** | App webhook doesn't arrive at `https://gradient.example.com/api/v1/hooks/github`. Check the App's **Advanced -> Recent Deliveries** on GitHub |
-| "An instance admin can install the GitHub App on <account>" | Only instance administrators can install an App. An instance administrator needs to click **Install on GitHub** |
+| "An instance admin can install the GitHub App on <account>" | The server doesn't recognize the GitHub page of the App yet. Click **Install on GitHub** on **Git host connections** as an instance admin. |
 | Pushes arrive but no evaluation starts | The task's **Repository** page shows the failing step (no connection, no push trigger, no [grant](../concepts/projects-and-tasks.md#repository-grants) for the repository, or a repository outside the installation account) |
-| `github-<account>` missing from the task's connection list, or `403 This task can't use Git host connection` | No grant for the task repository on the connection. Ask a superuser |
+| `github-<account>` missing from the task's connection list, or `403 This task can't use Git host connection` | No grant for the task repository on the connection. Connect a GitHub account in **Settings > Profile > Connected Accounts** with push access to the repository. Or ask a superuser. |
+| "GitHub App installed on <account>, but the project has no repository grant for it" | Missing grant of the project for the installation. Connect a GitHub account with push access to the repository under **Settings > Profile > Connected Accounts**, then select `github-<account>` on the task's **Repository** page. Otherwise ask an instance admin for a grant. |
+| `422 Repository <repository> is not part of the GitHub App installation for <account>` | Access of the installation on GitHub is limited to selected repositories. Add the repository under **Repository access** in the installation settings of the account on GitHub. |
 | No status on the commit | **Report commit status** is off on the task's **Repository** page |
 | `403 forbidden_source_ip` | The connection's allowed source IPs don't cover the GitHub `hooks` ranges from `https://api.github.com/meta` |
 
