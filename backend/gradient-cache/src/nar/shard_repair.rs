@@ -43,6 +43,12 @@ pub async fn repair_nar_shard(db: &DbContext, graph: &Graph, shard: &str) -> Res
         orphan_nars_scanned: on_disk.len() as u64,
         ..Default::default()
     };
+    if let Some(host) = db.storage.nar_storage.host_store() {
+        let deleted = host
+            .cleanup_temp_gc_roots_in_prefix(shard, orphan_delete_cutoff_timestamp(&db.config))
+            .await?;
+        debug!(shard, deleted, "deleted leftover temporary gc roots");
+    }
     let candidates = past_upload_grace(&db.config, &on_disk);
     for chunk in candidates.chunks(ORPHAN_CANDIDATE_BATCH) {
         report.orphan_nars_removed += delete_orphan_objects(graph, chunk).await?;
@@ -815,18 +821,29 @@ mod tests {
         let setup = HostStoreShardTestSetup::start(db, 24).await;
         setup.add_rooted_path(&old).await;
         setup.add_rooted_path(&fresh).await;
+        let shard_dir = setup.tmp.path().join("gcroots").join("bb");
+        let old_temp_link = shard_dir.join(format!(".{old}.interrupted"));
+        let fresh_temp_link = shard_dir.join(format!(".{fresh}.in-progress"));
+        for temp_link in [&old_temp_link, &fresh_temp_link] {
+            std::os::unix::fs::symlink(setup.tmp.path().join("leftover"), temp_link)
+                .expect("temp link");
+        }
         let two_days_ago = TimeSpec::new(now().and_utc().timestamp() - 48 * 3600, 0);
-        utimensat(
-            nix::fcntl::AT_FDCWD,
-            &setup.gc_root_link(&old),
-            &two_days_ago,
-            &two_days_ago,
-            UtimensatFlags::NoFollowSymlink,
-        )
-        .expect("symlink aged");
+        for link in [setup.gc_root_link(&old), old_temp_link.clone()] {
+            utimensat(
+                nix::fcntl::AT_FDCWD,
+                &link,
+                &two_days_ago,
+                &two_days_ago,
+                UtimensatFlags::NoFollowSymlink,
+            )
+            .expect("symlink aged");
+        }
 
         let report = setup.repair("bb").await;
 
+        assert!(old_temp_link.symlink_metadata().is_err());
+        assert!(fresh_temp_link.symlink_metadata().is_ok());
         assert_eq!(report.orphan_nars_removed, 1);
         assert!(!setup.host().roots.contains(&old));
         assert!(

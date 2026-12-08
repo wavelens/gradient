@@ -299,6 +299,15 @@ async fn admin_storage_reports_kind_and_import_status() {
         storage["nix_store"]["latest_error"],
         "host holds another variant"
     );
+
+    area.db
+        .execute("DELETE FROM nar_awaiting_store_path WHERE next_attempt_at IS NULL")
+        .await;
+    let res = area.storage().await;
+    res.assert_status_ok();
+    let storage = &res.json::<Value>()["message"];
+    assert_eq!(storage["nix_store"]["blocked"], 0);
+    assert!(storage["nix_store"].get("latest_error").is_none());
     area.db.finish().await;
 }
 

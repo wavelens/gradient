@@ -97,6 +97,14 @@ impl HostNixStore {
             .context("Create the gc root")?
     }
 
+    pub async fn cleanup_temp_gc_roots_in_prefix(&self, shard: &str, cutoff: i64) -> Result<u64> {
+        let roots = self.roots.clone();
+        let prefix = shard.to_owned();
+        tokio::task::spawn_blocking(move || roots.delete_old_temp_links(&prefix, cutoff))
+            .await
+            .with_context(|| format!("Delete the leftover temporary gc roots in {shard}"))?
+    }
+
     pub async fn list_gc_roots_in_prefix(&self, shard: &str) -> Result<Vec<(String, i64)>> {
         let roots = self.roots.clone();
         let prefix = shard.to_owned();

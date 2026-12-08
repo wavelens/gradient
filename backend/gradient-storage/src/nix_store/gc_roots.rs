@@ -67,20 +67,55 @@ impl GcRootSymlinkDirectory {
     }
 
     pub fn list_shard(&self, shard: &str) -> Result<Vec<(StorePath, i64)>> {
-        let prefix_directory = self.prefix_directory(shard);
-        let entries = match std::fs::read_dir(&prefix_directory) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "List the directories of GC roots {}",
-                        prefix_directory.display()
-                    )
-                });
-            }
+        let Some(entries) = self.open_shard_dir(shard)? else {
+            return Ok(Vec::new());
         };
-        read_gc_root_symlinks(&prefix_directory, entries)
+        read_gc_root_symlinks(&self.prefix_directory(shard), entries)
+    }
+
+    pub fn delete_old_temp_links(&self, shard: &str, cutoff: i64) -> Result<u64> {
+        let Some(entries) = self.open_shard_dir(shard)? else {
+            return Ok(0);
+        };
+        let mut deleted = 0;
+        for entry in entries.flatten() {
+            if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.mtime() >= cutoff {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Remove the leftover temporary symlink {} for a GC root.",
+                            entry.path().display()
+                        )
+                    });
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    fn open_shard_dir(&self, shard: &str) -> Result<Option<std::fs::ReadDir>> {
+        let prefix_directory = self.prefix_directory(shard);
+        match std::fs::read_dir(&prefix_directory) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| {
+                format!(
+                    "List the directories of GC roots {}",
+                    prefix_directory.display()
+                )
+            }),
+        }
     }
 
     pub fn contains(&self, path: &StorePath) -> bool {
@@ -223,6 +258,29 @@ mod tests {
             .collect();
         assert_eq!(listed, vec![hello]);
         assert!(roots.list_shard("zz").expect("missing shard").is_empty());
+    }
+
+    #[test]
+    fn gc_roots_delete_old_temp_links_keeps_roots_and_young_temp_links() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("gcroots");
+        let roots = GcRootSymlinkDirectory::open(&dir, tmp.path()).expect("open");
+        let hello = path("hello");
+        roots.add(&hello).expect("add");
+        let leftover = dir.join("ab").join(format!(".{HASH}-hello.interrupted"));
+        std::os::unix::fs::symlink(tmp.path().join("leftover"), &leftover)
+            .expect("leftover temp symlink");
+
+        assert_eq!(roots.delete_old_temp_links("ab", 0).expect("young"), 0);
+        assert!(std::fs::symlink_metadata(&leftover).is_ok());
+
+        assert_eq!(roots.delete_old_temp_links("ab", i64::MAX).expect("old"), 1);
+        assert!(std::fs::symlink_metadata(&leftover).is_err());
+        assert!(roots.contains(&hello));
+        assert_eq!(
+            roots.delete_old_temp_links("zz", i64::MAX).expect("none"),
+            0
+        );
     }
 
     #[test]

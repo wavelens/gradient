@@ -55,9 +55,9 @@ WITH RECURSIVE due_import(cached_path_id) AS (
     SELECT referenced.cached_path_id
     FROM due_import d
     JOIN cached_path dependent ON dependent.id = d.cached_path_id
-    CROSS JOIN LATERAL unnest(string_to_array(dependent."references", ' ')) AS reference(token)
-    JOIN cached_path provider
-      ON provider.hash = left(regexp_replace(reference.token, '^.*/', ''), 32)
+    CROSS JOIN LATERAL unnest(cached_path_references_to_store_path_hashes(dependent."references"))
+        AS reference(hash)
+    JOIN cached_path provider ON provider.hash = reference.hash
     JOIN nar_awaiting_store_path referenced ON referenced.cached_path_id = provider.id
     WHERE referenced.next_attempt_at <= $1
 )
@@ -79,8 +79,7 @@ JOIN (SELECT cached_path_id FROM due_import LIMIT $3) batch ON batch.cached_path
          SET next_attempt_at = $1, attempts = 0, last_error = NULL \
          FROM cached_path dependent \
          WHERE dependent.id = q.cached_path_id AND q.next_attempt_at > $1 \
-           AND EXISTS (SELECT 1 FROM unnest(string_to_array(dependent.\"references\", ' ')) AS reference(token) \
-                       WHERE left(regexp_replace(reference.token, '^.*/', ''), 32) = ANY($2::text[]))",
+           AND cached_path_references_to_store_path_hashes(dependent.\"references\") && $2::text[]",
         params = [Now, CachedPathHashes(64)],
         tier = Sweep;
 }
