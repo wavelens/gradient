@@ -101,6 +101,11 @@ const TARGETS: &[Target] = &[
         rewrite: &[("id", Rewrite::Remap), ("cached_path", Rewrite::Remap)],
     },
     Target {
+        table: "nar_awaiting_store_path",
+        scale: Scale::With("derivation"),
+        rewrite: &[("cached_path_id", Rewrite::Remap)],
+    },
+    Target {
         table: "derivation_output",
         scale: Scale::With("derivation"),
         rewrite: &[

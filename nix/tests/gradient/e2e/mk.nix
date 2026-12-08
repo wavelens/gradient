@@ -2874,6 +2874,15 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT 'gate/' || id, 'gate-' || id, id, coalesce(disconnected_at, connected_at), connected_at "
         "FROM worker_connection;"
     )
+    sql(
+        "INSERT INTO nar_awaiting_store_path "
+        "(cached_path_id, attempts, last_error, next_attempt_at, created_at) "
+        "SELECT id, b % 4, CASE WHEN b % 5 = 0 THEN 'gate' END, "
+        "CASE WHEN b % 10 <> 0 THEN created_at END, created_at "
+        "FROM (SELECT id, created_at, get_byte(uuid_send(id), 15) AS b FROM cached_path) cp "
+        "WHERE b % 3 = 0 "
+        "ON CONFLICT (cached_path_id) DO NOTHING;"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "
