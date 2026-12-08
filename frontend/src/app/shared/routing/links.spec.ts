@@ -42,6 +42,7 @@ const every: UrlTree[] = [
   ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
   links.workerMetrics('p', 'w'),
+  links.connectRepositoryPath('p', 42),
   links.subscribeToCache('p', 'c'),
   links.task('p', 't', 'e'),
   ...(['settings', 'triggers', 'actions', 'flake-inputs', 'metrics'] as const).map((page) => links.taskPage('p', 't', page)),
@@ -76,6 +77,7 @@ const every: UrlTree[] = [
   links.createApiKeyPageForCache('c'),
   ...(['profile', 'keys', 'ssh-keys', 'sessions', 'invites', 'access'] as const).map((page) => links.settings(page)),
   ...(['overview', 'workers', 'storage', 'settings', 'git-host-connections', 'webhooks', 'notices'] as const).map((page) => links.admin(page)),
+  links.githubAppInstallCallback(),
   links.userAccessPageUrl(),
   links.userAccessPageUrl('carol'),
   links.jobBoardPendingViewUrl(),

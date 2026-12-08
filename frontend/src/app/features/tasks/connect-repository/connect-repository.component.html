@@ -72,7 +72,9 @@
       }
       @case ('git-host') {
         <gr-settings-section title="Git Host">
-          @if (connectionsError(); as error) {
+          @if (installationConnectionPending()) {
+            <gr-load-state [loading]="true" empty loadingMessage="Waiting for the GitHub App installation..." />
+          } @else if (connectionsError(); as error) {
             <gr-load-state [error]="error" errorTitle="Failed to load git host connections" (retry)="loadConnections()" />
           } @else if (connections() === null) {
             <gr-load-state [loading]="true" loadingMessage="Loading Git host connections..." />
@@ -83,7 +85,11 @@
             </gr-form-field>
             @if (selectedConnectionRequiringRepositoryGrant(); as connection) {
               <p class="gr-form-aside" data-testid="connection-requires-repository-grant-text">
-                <span>No task can use this connection without a repository grant for the project.</span>
+                @if (linkedAccountCanGrantSelectedConnection()) {
+                  <span>Gradient grants this connection to the project when you create the task, if your GitHub account can push to the repository.</span>
+                } @else {
+                  <span>No task can use this connection without a repository grant for the project.</span>
+                }
                 @if (isInstanceSuperuser()) {
                   <a grButton severity="secondary" size="small" label="Grants" icon="lock"
                     [routerLink]="links.gitHostConnection(connection.owner, connection.id)" data-testid="manage-repository-grants-link" (click)="saveWizardInputAndStepToSessionStorage()"></a>

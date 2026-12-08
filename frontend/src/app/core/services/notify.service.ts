@@ -20,6 +20,10 @@ export class NotifyService {
     this.messages.add({ severity: 'success', summary, key: WRITE_RESULT_TOAST_KEY });
   }
 
+  notice(summary: string): void {
+    this.messages.add({ severity: 'info', summary, key: WRITE_RESULT_TOAST_KEY });
+  }
+
   failure(summary: string, error: unknown): void {
     if (error instanceof ApiError && error.status === 401) return;
     const detail = error instanceof ApiError ? error.message : undefined;

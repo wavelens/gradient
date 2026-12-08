@@ -2723,6 +2723,7 @@ export interface RepositoryFit {
   fits: boolean;
   can_be_selected: boolean;
   reason?: string | null;
+  linked_account_can_grant?: boolean;
 }
 
 export interface RepositoryGrantResponse {

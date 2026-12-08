@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, ElementRef, OnInit, computed, inject, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, OnInit, computed, inject, signal, viewChild } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { Subscription } from 'rxjs';
+import { Subscription, finalize } from 'rxjs';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { links } from '@shared/routing';
 import { createMissingPermissionLoadStateError, isViewerProjectMember } from '@shared/access';
@@ -49,6 +50,7 @@ import { GitHostConnectionDialogComponent } from '@shared/git-host-connections/g
 import { gitHostConnectionPickerOptions } from '@shared/git-host-connections/git-host-connection-health';
 import { TaskRepositoryStatusCheckSummaryComponent } from '@shared/git-host-connections/task-repository-status-check-summary.component';
 import { GithubAppInstallLinkComponent } from '@shared/git-host-connections/github-app-install-link.component';
+import { parseInstallationId, waitForConnectionByInstallation } from '@shared/git-host-connections/github-app-installation-connection';
 import {
   ConnectRepositoryWizardStep,
   readConnectRepositoryWizardInputFromSessionStorage,
@@ -136,11 +138,12 @@ export class ConnectRepositoryComponent implements OnInit {
   private connectionDialog = viewChild(GitHostConnectionDialogComponent);
   private host = inject<ElementRef<HTMLElement>>(ElementRef);
   private revealFirstInvalid = injectRevealFirstInvalid();
+  private destroyRef = inject(DestroyRef);
   protected project = injectProject();
   protected readonly config = inject(ConfigService);
   private auth = inject(AuthService);
   protected isInstanceSuperuser = computed(() => !!this.auth.user()?.superuser);
-  protected canInstallGithubApp = computed(() => this.isInstanceSuperuser() && !!this.config.githubAppInstallUrl);
+  protected canInstallGithubApp = computed(() => this.access().canEdit && !!this.config.githubAppInstallUrl);
 
   readonly steps = STEPS;
   access = computed(() => accessTo(this.project(), 'createTask'));
@@ -186,12 +189,15 @@ export class ConnectRepositoryComponent implements OnInit {
   connections = signal<GitHostConnectionSummary[] | null>(null);
   connectionsError = signal<unknown>(null);
   private connectionsRequest?: Subscription;
+  private installationConnectionPoll?: Subscription;
+  installationConnectionPending = signal(false);
   selectedConnectionId = signal<string | null>(null);
   fittingConnections = computed(() => (this.connections() ?? []).filter((connection) => connection.repository_fit?.fits));
   connectionOptions = computed(() => gitHostConnectionPickerOptions(this.connections() ?? []));
   selectedConnectionRequiringRepositoryGrant = computed(
     () => (this.connections() ?? []).find((connection) => connection.id === this.selectedConnectionId() && connection.owner.type !== 'project') ?? null,
   );
+  linkedAccountCanGrantSelectedConnection = computed(() => !!this.selectedConnectionRequiringRepositoryGrant()?.repository_fit?.linked_account_can_grant);
   projectConnectionNames = computed(() =>
     (this.connections() ?? []).filter((connection) => connection.owner.type === 'project').map((connection) => connection.name),
   );
@@ -235,6 +241,24 @@ export class ConnectRepositoryComponent implements OnInit {
   ngOnInit(): void {
     this.projectName = this.route.snapshot.paramMap.get('project') ?? '';
     this.loadSavedWizardInputAndReopenSavedStep();
+    const installationId = parseInstallationId(this.route.snapshot.queryParamMap.get('installation_id'));
+    if (this.step() === 'git-host' && installationId) {
+      this.waitForInstallationConnection(installationId);
+    }
+  }
+
+  private waitForInstallationConnection(installationId: number): void {
+    this.installationConnectionPending.set(true);
+    this.installationConnectionPoll?.unsubscribe();
+    this.installationConnectionPoll = waitForConnectionByInstallation(
+      () => this.gitHostConnections.list(this.connectionOwner(), this.form.repository.trim()),
+      installationId,
+    )
+      .pipe(
+        finalize(() => this.installationConnectionPending.set(false)),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe((connection) => this.loadConnections(connection.id));
   }
 
   saveWizardInputAndStepToSessionStorage(): void {

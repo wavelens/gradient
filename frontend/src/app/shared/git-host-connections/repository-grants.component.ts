@@ -56,6 +56,8 @@ export function getGrantSourceLabel(source: string): string {
       return 'Added by upgrade';
     case 'state_file':
       return 'Grant source: state file';
+    case 'write_access':
+      return 'Added for GitHub push access';
     default:
       return source;
   }
