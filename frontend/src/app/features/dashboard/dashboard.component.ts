@@ -17,7 +17,7 @@ import { DashboardStatsComponent } from './stats/dashboard-stats.component';
 import { DashboardTaskTableComponent } from './task-table/dashboard-task-table.component';
 import { DashboardActivityComponent } from './activity/dashboard-activity.component';
 import { DashboardRailComponent } from './rail/dashboard-rail.component';
-import { DismissibleNoticeBannersComponent } from '@shared/ui';
+import { NoticeBannersComponent } from '@shared/ui';
 import { DashboardStartComponent } from './start/dashboard-start.component';
 import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard-yearly-recap-card.component';
 
@@ -25,7 +25,7 @@ import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard
   selector: 'app-dashboard',
   standalone: true,
   imports: [
-    DismissibleNoticeBannersComponent,
+    NoticeBannersComponent,
     ButtonComponent,
     MessageBannerComponent,
     RouterLink,

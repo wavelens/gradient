@@ -5,7 +5,7 @@
  */
 
 import { Component, OnInit, computed, inject, signal, ChangeDetectionStrategy } from '@angular/core';
-import { EntityNameComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
+import { EntityNameComponent, NoticeBannersComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
 import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { CachesService } from '@core/services/caches.service';
@@ -32,6 +32,7 @@ import { EMPTY, catchError, merge, tap } from 'rxjs';
   standalone: true,
   imports: [
     EntityNameComponent,
+    NoticeBannersComponent,
     CommonModule,
     LoadStateComponent,
     EmptyStateComponent,

@@ -36,7 +36,7 @@ import { createMissingPermissionLoadStateError, isViewerCacheMember, isViewerPro
 import { ConfirmService } from '@shared/confirm';
 import { dialogFormChangesSinceOpen, injectRevealFirstInvalid } from '@shared/forms';
 import { dateTimeText, serverTime } from '@shared/text';
-import { noticeLevelDisplay } from '@shared/ui';
+import { NoticeMessageComponent, noticeLevelDisplay } from '@shared/ui';
 import { ProjectSettingsNavigationComponent } from '../projects/project-settings-navigation/project-settings-navigation.component';
 import { BinaryCacheSettingsNavigationComponent } from '../caches/cache-settings-navigation/cache-settings-navigation.component';
 
@@ -82,6 +82,7 @@ function visibilityOf(notice: NoticeResponse, now: number): NoticeVisibility {
     LoadStateComponent,
     MessageBannerComponent,
     NgTemplateOutlet,
+    NoticeMessageComponent,
     PageLayoutComponent,
     ProjectSettingsNavigationComponent,
     RowComponent,
@@ -154,12 +155,6 @@ export class ScopeNoticesComponent implements OnInit {
     if (from && until <= from) return 'Choose an end after the start.';
     return !this.editing() && until.getTime() <= Date.now() ? 'Choose an end in the future.' : null;
   });
-  levelHint = computed(() => {
-    if (this.level() !== 'urgent') return 'Users can hide the notice in their browser.';
-    return this.scope.kind === 'server'
-      ? "Users can't dismiss urgent notices. Urgent server notices also show on public project and cache pages, so anyone can read them."
-      : "Users can't dismiss urgent notices.";
-  });
 
   ngOnInit(): void {
     const { data, paramMap } = this.route.snapshot;
@@ -177,7 +172,7 @@ export class ScopeNoticesComponent implements OnInit {
         break;
       }
       default:
-        this.subtitle = 'Shown on the dashboard of every user. Urgent notices also show on every project and cache page.';
+        this.subtitle = 'Shown on the dashboard, the overview pages and every project and cache page. Public project and cache pages show them to anyone.';
     }
     this.denied.set(this.missingPermission());
     this.load();

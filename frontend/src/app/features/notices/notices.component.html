@@ -69,7 +69,7 @@
 <gr-dialog #noticeDialog [header]="editing() ? 'Edit notice' : 'Create notice'" [visible]="formOpen()" (visibleChange)="formOpen.set($event)"
   width="600px" [error]="formError()" [busy]="saving()" [confirmDiscard]="formChanges.changed()">
   <div #noticeForm>
-    <gr-form-field label="Level" [hint]="levelHint()">
+    <gr-form-field label="Level">
       <gr-select-button ariaLabel="Level" [options]="levelOptions" [allowEmpty]="false" [ngModel]="level()" (ngModelChange)="level.set($event)" />
     </gr-form-field>
     <gr-form-field label="Title" for="notice-title" required [invalid]="!!titleError()" [error]="titleError() ?? ''"
@@ -91,10 +91,9 @@
     </div>
     <div class="notice-preview">
       <span class="notice-preview__label">Preview</span>
-      <gr-message-banner [type]="levels[level()].banner" [icon]="levels[level()].icon" [heading]="title().trim() || 'Notice title'"
-        [showCloseButton]="level() !== 'urgent'">
+      <gr-message-banner [type]="levels[level()].banner" [icon]="levels[level()].icon" [heading]="title().trim() || 'Notice title'">
         @if (message().trim()) {
-          <span class="notice-preview__message">{{ message().trim() }}</span>
+          <app-notice-message [text]="message().trim()" />
         }
       </gr-message-banner>
     </div>

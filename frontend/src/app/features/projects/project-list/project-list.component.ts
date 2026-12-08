@@ -5,7 +5,7 @@
  */
 
 import { Component, OnInit, inject, signal, ChangeDetectionStrategy } from '@angular/core';
-import { EntityNameComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
+import { EntityNameComponent, NoticeBannersComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
 import { Router, RouterModule } from '@angular/router';
 import { ProjectsService } from '@core/services/projects.service';
 import { AuthService } from '@core/services/auth.service';
@@ -33,6 +33,7 @@ import { PendingInvitationsBannerComponent } from '@shared/access';
   standalone: true,
   imports: [
     EntityNameComponent,
+    NoticeBannersComponent,
     RouterModule,
     ButtonComponent,
     LoadStateComponent,

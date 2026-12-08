@@ -19,7 +19,7 @@ import {
   LoadStateComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
-import { DismissibleNoticeBannersComponent, StarButtonComponent, ProjectReadinessCardComponent, entityKindToIconName } from '@shared/ui';
+import { NoticeBannersComponent, StarButtonComponent, ProjectReadinessCardComponent, entityKindToIconName } from '@shared/ui';
 import { CacheSubscriptionItem, StarTarget, ProjectResponse, TaskResponse } from '@core/models';
 import { ProjectAccessData } from '@core/resolvers/project-access.resolver';
 import { links } from '@shared/routing';
@@ -35,7 +35,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
   selector: 'app-project-detail',
   standalone: true,
   imports: [
-    DismissibleNoticeBannersComponent,
+    NoticeBannersComponent,
     CommonModule,
     RouterModule,
     ButtonComponent,

@@ -5,7 +5,7 @@
  */
 
 import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from '@angular/core';
-import { EntityNameComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
+import { EntityNameComponent, NoticeBannersComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
 import { Router, RouterModule } from '@angular/router';
 import { TeamsService } from '@core/services/teams.service';
 import { TeamSummary } from '@core/models';
@@ -26,6 +26,7 @@ import { PendingInvitationsBannerComponent, teamRoleDisplayLabels } from '@share
   standalone: true,
   imports: [
     EntityNameComponent,
+    NoticeBannersComponent,
     RouterModule,
     BadgeComponent,
     ButtonComponent,
