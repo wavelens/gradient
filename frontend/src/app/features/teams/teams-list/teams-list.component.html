@@ -8,6 +8,7 @@
   @if (canCreateTeam() && items().length) {
     <button slot="actions" grButton label="Create Team" icon="add" (click)="openCreate()"></button>
   }
+  <app-notice-banners [scope]="{ kind: 'server' }" />
   <app-pending-invitations-banner kind="team" />
   <gr-load-state
     [loading]="loading()"

@@ -17,5 +17,6 @@ export * from './relative-time.pipe';
 export * from './repository-url';
 export * from './server-date.pipe';
 export * from './slug';
+export * from './split-text-into-links';
 export * from './subscription-mode';
 export * from './units';

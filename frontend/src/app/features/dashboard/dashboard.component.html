@@ -6,7 +6,7 @@
 
 <div class="page">
   <h1 class="sr-only">Dashboard</h1>
-  <app-dismissible-notice-banners [scope]="{ kind: 'server' }" />
+  <app-notice-banners [scope]="{ kind: 'server' }" />
   @if (gitHostOauthConnectionErrorText(); as text) {
     <gr-message-banner type="error" data-testid="oauth-error-banner">{{ text }}</gr-message-banner>
   }

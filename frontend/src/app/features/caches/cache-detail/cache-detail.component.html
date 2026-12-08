@@ -21,7 +21,7 @@
       }
     </div>
 
-  <app-dismissible-notice-banners [scope]="{ kind: 'cache', name: cacheName }" />
+  <app-notice-banners [scope]="{ kind: 'cache', name: cacheName }" />
   @if (!c.active) {
   <gr-message-banner type="warning" data-testid="inactive-cache">This cache is inactive. Nix clients can't fetch store paths from the cache until administrators activate the cache.
     @if (editAccess().canEdit) {

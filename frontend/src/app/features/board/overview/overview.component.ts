@@ -8,7 +8,7 @@ import { Component, OnInit, computed, inject, signal, ChangeDetectionStrategy } 
 import { CommonModule } from '@angular/common';
 import { BoardService } from '@core/services/board.service';
 import { CardGridComponent, LoadStateComponent, StatCardComponent } from '@gradient/ui/ui';
-import { LiveStatusComponent, MetricChartComponent } from '@shared/ui';
+import { LiveStatusComponent, MetricChartComponent, NoticeBannersComponent } from '@shared/ui';
 import { firstLoad, requestFailedText } from '../first-load';
 import { subscribeToBoardSocketWithReload } from '../board-socket';
 import { MetricPoint } from '@core/models';
@@ -20,8 +20,9 @@ const formatJobCountWithHiddenJobs = (shown: number, hidden: number): number | s
 @Component({
   selector: 'app-board-overview',
   standalone: true,
-  imports: [CommonModule, CardGridComponent, StatCardComponent, MetricChartComponent, LoadStateComponent, LiveStatusComponent],
+  imports: [CommonModule, CardGridComponent, StatCardComponent, MetricChartComponent, LoadStateComponent, LiveStatusComponent, NoticeBannersComponent],
   template: `
+    <app-notice-banners [scope]="{ kind: 'server' }" />
     <gr-load-state [loading]="first.loading()" [error]="first.error()" [empty]="!first.received()"
                    loadingMessage="Loading overview..." errorTitle="Failed to load overview" (retry)="retry()">
       @if (connected() !== null) {

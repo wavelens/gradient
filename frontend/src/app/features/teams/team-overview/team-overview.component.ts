@@ -5,7 +5,7 @@
  */
 
 import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from '@angular/core';
-import { EntityNameComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
+import { EntityNameComponent, NoticeBannersComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { TeamsService } from '@core/services/teams.service';
@@ -35,6 +35,7 @@ import { runReloadIntervalWhileTabVisible } from '@shared/paging';
   standalone: true,
   imports: [
     EntityNameComponent,
+    NoticeBannersComponent,
     RouterModule,
     ButtonComponent,
     CopyFieldComponent,

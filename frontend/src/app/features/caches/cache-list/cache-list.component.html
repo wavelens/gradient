@@ -9,6 +9,7 @@
     <app-create-cache-button slot="actions" (create)="openCreateDialog()" />
   }
   @if (authService.isAuthenticated()) {
+    <app-notice-banners [scope]="{ kind: 'server' }" />
     <app-pending-invitations-banner kind="cache" />
     <gr-load-state
       [loading]="caches.loading()"

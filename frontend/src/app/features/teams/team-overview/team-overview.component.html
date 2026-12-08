@@ -13,6 +13,7 @@
     <button slot="actions" grButton label="Create Cache" icon="add" severity="secondary" (click)="isCreateCacheDialogOpen.set(true)"></button>
   }
   <a slot="actions" grButton label="Settings" icon="settings" severity="secondary" [routerLink]="links.teamPage(teamName, 'settings')"></a>
+  <app-notice-banners [scope]="{ kind: 'server' }" />
   @if (team(); as team) {
     @if (isAdmin() && requests().length > 0) {
       <gr-settings-section title="Requests" [card]="false">
