@@ -8471,7 +8471,7 @@ paths:
         - connections of its owner team
         - connections of the instance, with installations of the GitHub App
 
-        Credentials don't appear. `can_manage` is true for the connections of the project when the caller can manage integrations. All connections get `repository_fit` with `repository` in the request. These values report whether a task with that repository URL can use the connection and the reason when the task can't.
+        Credentials don't appear. `can_manage` is true for the connections of the project when the caller can manage integrations. All connections get `repository_fit` with `repository` in the request. These values report whether a task with that repository URL can use the connection and the reason when the task can't. `linked_account_can_grant` is true when the linked GitHub account of the caller can still get the repository grants that are missing for the instance GitHub App. Push access checks on GitHub only happen in Gradient when callers create a task or select a connection.
       operationId: listProjectGitHostConnections
       parameters:
       - name: project
@@ -11327,7 +11327,7 @@ paths:
       tags:
       - tasks
       summary: Create task
-      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.
+      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.
       operationId: createTask
       parameters:
       - name: project
@@ -12913,7 +12913,7 @@ paths:
       tags:
       - tasks
       summary: Choose git host connection
-      description: Select a connection to the Git host for the task and turn reporting of commit status on or off. Allow only connections that belong to the project, the owner team, or the instance. Two checks apply in Gradient. The repository host and the connection match. The owner name and the repository name appear in the repository URL. Reports on commit status work only on a connection with reports_status.
+      description: Select a connection to the Git host for the task and turn reporting of commit status on or off. Allow only connections that belong to the project, the owner team, or the instance. Two checks apply in Gradient. The repository host and the connection match. The owner name and the repository name appear in the repository URL. Reports on commit status work only on a connection with reports_status. Gradient can create the missing repository grant for the GitHub App of the instance if the GitHub account linked to the caller can push to the repository.
       operationId: saveTaskRepositoryConnection
       parameters:
       - name: project
@@ -25299,6 +25299,9 @@ components:
           type:
           - string
           - 'null'
+        linked_account_can_grant:
+          type: boolean
+          default: false
     RepositoryGrantResponse:
       type: object
       required:

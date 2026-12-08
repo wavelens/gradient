@@ -8,6 +8,9 @@
 
 use super::{GitHostConnectionSummary, IncomingWebhookDeliveryResponse, name_owner, webhook_url};
 use crate::authorization::ApiKeyContext;
+use crate::endpoints::git_host_connections::github_repository_grant::{
+    linked_account_can_grant, user_has_github_login,
+};
 use crate::endpoints::git_host_connections::repository_fit_for_git_host_connection;
 use crate::endpoints::git_host_hooks::repo_identity;
 use crate::endpoints::tasks::repository::task_commit_status_post_attempt_from_row_with_details_only_for_task_editor;
@@ -184,6 +187,10 @@ pub(crate) async fn summaries(
         }
     }
 
+    let has_github_login = match options.repository {
+        Some(_) => user_has_github_login(db, reader.user.id).await?,
+        None => false,
+    };
     let mut owner_names: Vec<(GitHostConnectionOwnerByDatabaseId, GitHostConnectionOwner)> =
         Vec::new();
     let mut out = Vec::with_capacity(rows.len());
@@ -228,9 +235,12 @@ pub(crate) async fn summaries(
                 )
             }),
             task_count: task_counts.get(&connection.id).copied().unwrap_or(0),
-            repository_fit: options
-                .repository
-                .map(|repository| repository_fit_for_git_host_connection(repository, &connection)),
+            repository_fit: options.repository.map(|repository| {
+                let mut fit = repository_fit_for_git_host_connection(repository, &connection);
+                fit.linked_account_can_grant =
+                    linked_account_can_grant(&connection, has_github_login, repository, &fit);
+                fit
+            }),
         });
     }
     Ok(out)

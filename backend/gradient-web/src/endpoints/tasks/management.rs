@@ -18,6 +18,9 @@ use crate::api_spec::{ProjectPath, TaskPath};
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::MaybeApiKey;
 use crate::endpoints::evals::task_run_history::get_last_n_evaluation_runs_by_latest_evaluation_id;
+use crate::endpoints::git_host_connections::github_repository_grant::{
+    GitHubAppRepositoryGrant, GitHubPushGrantInputs,
+};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
 use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json, paginate};
@@ -203,7 +206,7 @@ pub async fn get(
     operation_id = "createTask",
     tag = "tasks",
     summary = "Create task",
-    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.",
+    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.",
     params(("project" = String, Path)),
     request_body = MakeTaskRequest,
     responses((status = OK, description = "Created a task.", body = CreatedEntityResponse), WebError)
@@ -263,7 +266,15 @@ pub async fn put(
     let extra_allowed_uri_prefixes =
         validate_extra_allowed_uri_prefixes(body.extra_allowed_uri_prefixes.unwrap_or_default())?;
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
-        &state.web_db,
+        state.web_db.inner(),
+        &GitHubPushGrantInputs {
+            github: &GitHubAppRepositoryGrant::new(
+                &state.user_supplied_url_http_client,
+                &state.config,
+            ),
+            audit: &audit,
+            user: user.id,
+        },
         &project,
         &repository,
         body.git_host_connection,

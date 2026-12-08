@@ -110,13 +110,116 @@ pub async fn get_repository_installation(
     private_key_pem: &str,
     full_name: &str,
 ) -> Result<Option<(i64, String)>> {
-    let jwt = generate_jwt(app_id, private_key_pem)?;
-    let installation: Option<RepositoryInstallation> =
-        HostClient::github(client.clone(), validated_public_github_api_base_url(), jwt)
-            .with_user_agent("gradient")
-            .get_json_optional(&format!("/repos/{full_name}/installation"))
+    let installation =
+        fetch_repository_installation(&app_api(client, app_id, private_key_pem)?, full_name)
             .await?;
     Ok(installation.map(|i| (i.id, i.account.login)))
+}
+
+fn app_api(
+    client: &HttpClientForUserSuppliedUrls,
+    app_id: u64,
+    private_key_pem: &str,
+) -> Result<HostClient> {
+    Ok(HostClient::github(
+        client.clone(),
+        validated_public_github_api_base_url(),
+        generate_jwt(app_id, private_key_pem)?,
+    )
+    .with_user_agent("gradient"))
+}
+
+async fn fetch_repository_installation(
+    app_api: &HostClient,
+    full_name: &str,
+) -> Result<Option<RepositoryInstallation>> {
+    Ok(app_api
+        .get_json_optional(&format!("/repos/{full_name}/installation"))
+        .await?)
+}
+
+async fn installation_can_access_repo(
+    app_api: &HostClient,
+    installation_id: i64,
+    owner: &str,
+    repo: &str,
+) -> Result<bool> {
+    Ok(
+        fetch_repository_installation(app_api, &format!("{owner}/{repo}"))
+            .await?
+            .is_some_and(|installation| installation.id == installation_id),
+    )
+}
+
+#[derive(Deserialize)]
+struct GitHubUser {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct CollaboratorPermission {
+    permission: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserPushAccess {
+    CanPush,
+    NoPushAccess,
+    RepositoryNotInInstallation,
+}
+
+fn permission_allows_push(permission: &str) -> bool {
+    matches!(permission, "admin" | "write")
+}
+
+pub async fn user_can_push(
+    client: &HttpClientForUserSuppliedUrls,
+    app_id: u64,
+    private_key_pem: &str,
+    installation_id: i64,
+    github_user_id: u64,
+    owner: &str,
+    repo: &str,
+) -> Result<UserPushAccess> {
+    let app_api = app_api(client, app_id, private_key_pem)?;
+    if !installation_can_access_repo(&app_api, installation_id, owner, repo).await? {
+        return Ok(UserPushAccess::RepositoryNotInInstallation);
+    }
+    let token = get_installation_token(client, app_id, private_key_pem, installation_id).await?;
+    let api = HostClient::github(
+        client.clone(),
+        validated_public_github_api_base_url(),
+        token,
+    )
+    .with_user_agent("gradient");
+    check_collaborator_access(&api, github_user_id, owner, repo).await
+}
+
+async fn check_collaborator_access(
+    api: &HostClient,
+    github_user_id: u64,
+    owner: &str,
+    repo: &str,
+) -> Result<UserPushAccess> {
+    let Some(user) = api
+        .get_json_optional::<GitHubUser>(&format!("/user/{github_user_id}"))
+        .await?
+    else {
+        return Ok(UserPushAccess::NoPushAccess);
+    };
+    let permission: Option<CollaboratorPermission> = api
+        .get_json_optional(&format!(
+            "/repos/{owner}/{repo}/collaborators/{}/permission",
+            user.login
+        ))
+        .await?;
+    Ok(
+        if permission.is_some_and(|permission| permission_allows_push(&permission.permission)) {
+            UserPushAccess::CanPush
+        } else {
+            UserPushAccess::NoPushAccess
+        },
+    )
 }
 
 pub async fn get_app_page_url(
@@ -208,14 +311,9 @@ async fn app_get<T: serde::de::DeserializeOwned>(
     private_key_pem: &str,
     path: &str,
 ) -> Result<T> {
-    let jwt = generate_jwt(app_id, private_key_pem)?;
-
-    Ok(
-        HostClient::github(client.clone(), validated_public_github_api_base_url(), jwt)
-            .with_user_agent("gradient")
-            .get_json(&format!("/{path}"))
-            .await?,
-    )
+    Ok(app_api(client, app_id, private_key_pem)?
+        .get_json(&format!("/{path}"))
+        .await?)
 }
 
 pub fn verify_github_signature(secret: &str, signature_header: &str, body: &[u8]) -> bool {
@@ -722,6 +820,128 @@ AwIDAQAB\n\
         assert!(!verify_request_against_plaintext_secret(
             "s3cret", &non_utf8, b""
         ));
+    }
+
+    async fn mock_github_with_user_and_collaborator_permission_reply(
+        permission_reply: wiremock::ResponseTemplate,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user/4242"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": 4242, "login": "octo" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/infra/collaborators/octo/permission"))
+            .respond_with(permission_reply)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn api_of_mock_server(server: &wiremock::MockServer) -> HostClient {
+        HostClient::github(
+            crate::client::http_client_allow_loopback(),
+            server.uri().parse().expect("base url"),
+            "token",
+        )
+    }
+
+    async fn check_collaborator_access_on_mock_server(
+        server: &wiremock::MockServer,
+    ) -> UserPushAccess {
+        check_collaborator_access(&api_of_mock_server(server), 4242, "acme", "infra")
+            .await
+            .expect("GitHub answered")
+    }
+
+    #[tokio::test]
+    async fn only_the_installation_that_github_names_for_the_repository_can_access_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/infra/installation"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": 7, "account": { "login": "acme" } })),
+            )
+            .mount(&server)
+            .await;
+        let api = api_of_mock_server(&server);
+
+        assert!(
+            installation_can_access_repo(&api, 7, "acme", "infra")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !installation_can_access_repo(&api, 8, "acme", "infra")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !installation_can_access_repo(&api, 7, "acme", "public-elsewhere")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_admin_and_write_permission_of_the_github_user_allow_pushing() {
+        for (permission, can_push) in [
+            ("admin", UserPushAccess::CanPush),
+            ("write", UserPushAccess::CanPush),
+            ("read", UserPushAccess::NoPushAccess),
+            ("none", UserPushAccess::NoPushAccess),
+        ] {
+            let server = mock_github_with_user_and_collaborator_permission_reply(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "permission": permission,
+                    "user": { "login": "octo" },
+                })),
+            )
+            .await;
+
+            assert_eq!(
+                check_collaborator_access_on_mock_server(&server).await,
+                can_push,
+                "{permission}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_github_does_not_show_the_user_cannot_be_pushed_to() {
+        let server = mock_github_with_user_and_collaborator_permission_reply(
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+
+        assert_eq!(
+            check_collaborator_access_on_mock_server(&server).await,
+            UserPushAccess::NoPushAccess
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_github_permission_request_is_an_error_and_not_a_refusal() {
+        let server = mock_github_with_user_and_collaborator_permission_reply(
+            wiremock::ResponseTemplate::new(502),
+        )
+        .await;
+        let api = api_of_mock_server(&server);
+
+        assert!(
+            check_collaborator_access(&api, 4242, "acme", "infra")
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -19,8 +19,8 @@ pub fn build_manifest(serve_url: &str) -> Value {
             "active": true,
         },
         "redirect_url": format!("{base}/api/v1/admin/github-app/callback"),
-        // After installation, GitHub sends the browser to `setup_url`. That page shows the new installation. The form for creating the App doesn't appear there.
-        "setup_url": format!("{base}/admin/git-host-connections"),
+        // GitHub App installs send the browser to `setup_url`. All users who installed the App go back to the unfinished task wizard from that page. Admins without a wizard go to the installation list.
+        "setup_url": format!("{base}/github-app/installed"),
         "setup_on_update": false,
         "public": false,
         "default_permissions": {
@@ -126,11 +126,11 @@ mod tests {
     }
 
     #[test]
-    fn an_install_returns_to_the_installations_and_not_to_the_app_setup() {
+    fn an_install_returns_to_the_page_for_every_user_and_not_to_the_admin_app_setup() {
         let m = build_manifest("https://gradient.example.com/");
         assert_eq!(
             m["setup_url"],
-            "https://gradient.example.com/admin/git-host-connections"
+            "https://gradient.example.com/github-app/installed"
         );
         assert_eq!(m["setup_on_update"], false);
     }
