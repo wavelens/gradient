@@ -195,6 +195,11 @@ pub enum Transition {
         missing_paths: Vec<String>,
         dispatch_that_reported_failure: Option<FailedBuildDispatchReport>,
     },
+    ReapplyClosedDispatchReport {
+        shared_build: DerivationBuildId,
+        closed_dispatch: DispatchedJobId,
+        outcome: gradient_entity::dispatched_job::DispatchedJobOutcome,
+    },
     Assigned {
         shared_build: DerivationBuildId,
     },
