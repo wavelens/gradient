@@ -212,6 +212,11 @@ export class GitHostConnectionListComponent implements OnInit {
     return wildcardError(this.autoAddTaskDefaultsFormValues.wildcard);
   }
 
+  noTriggerErrorMessage(current: AutoAddedTaskDefaults | null | undefined): string | null {
+    if (!current || buildDefaultsFromForm(current, this.autoAddTaskDefaultsFormValues).triggers.length > 0) return null;
+    return 'Choose pushes, pull requests or both.';
+  }
+
   toggleTaskSettings(connection: GitHostConnectionSummary): void {
     const defaults = connection.auto_add_task_defaults;
     if (this.openAutoAddTaskDefaultsConnectionId() === connection.id || !defaults) {
@@ -229,7 +234,7 @@ export class GitHostConnectionListComponent implements OnInit {
 
   patchAddedTaskSettings(connection: GitHostConnectionSummary): void {
     const current = connection.auto_add_task_defaults;
-    if (!current || this.wildcardErrorMessage || this.updatingConnectionId()) return;
+    if (!current || this.wildcardErrorMessage || this.noTriggerErrorMessage(current) || this.updatingConnectionId()) return;
     const defaults = buildDefaultsFromForm(current, this.autoAddTaskDefaultsFormValues);
     this.updatingConnectionId.set(connection.id);
     this.api.patch(this.gitHostConnectionOwner(), connection.id, { auto_add_task_defaults: defaults }).subscribe({
