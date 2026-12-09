@@ -46,6 +46,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 | Rule | Kind | Effect |
 |---|---|---|
 | `ResourceSaturationRule` | Penalty, up to -17200, and veto | Worker above 80% CPU (90% for `builtin` jobs) or below 10% free memory, or a build above the free memory |
+| `CoreSaturationRule` | Veto | Reject, builds only. Worker with running builds and no free CPU cores for reserved plus expected cores, or under 5% throughput gain from another build. |
 | `FairShareRule` | Penalty, disabled | Would slow projects holding a large share of running work |
 
 - To compute the free memory of a worker, take the measured value and subtract the memory reserved by jobs already assigned to that worker.
@@ -70,7 +71,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 |---|---|
 | Download | Missing size at the learned storage read cost, shared with the other downloads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
 | Paths | Missing paths times the per-path time of recent prefetches |
-| Build | Predicted build time at the chosen core count, scaled by the CPU score of the worker, plus 4% per build already running there |
+| Build | Build time estimate for the selected core count, adjusted by the CPU score of the worker, plus the learned slowdown for each build already running on that worker. 4% when measurements are too few. |
 | Upload | Output size at the learned storage write cost, shared with the other uploads over 1 MiB in flight. A worker link too slow for that sharing counts with the time at its own speed when that time is longer |
 
 - A worker that already has every output only performs the upload.
