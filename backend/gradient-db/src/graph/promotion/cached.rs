@@ -134,6 +134,7 @@ fn repair_cached_shared_builds_for_eval_sql() -> String {
         updated_at = (now() AT TIME ZONE 'UTC')
     WHERE db.derivation IN (SELECT derivation FROM closure)
       AND db.status NOT IN ({terminal_success})
+      AND db.status <> {building_status}
       AND {not_in_flight}
       AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation)
       AND NOT EXISTS (
@@ -154,6 +155,7 @@ fn repair_cached_shared_builds_for_eval_sql() -> String {
         live_projects_trust =
             content_variant_trusted_by_all_projects_with_live_job_on_shared_build("cp.id", "db"),
         terminal_success = crate::sql::status::build_in(&BuildStatus::TERMINAL_SUCCESS),
+        building_status = crate::sql::status::build(BuildStatus::Building),
         completed = crate::sql::status::to(BuildStatus::COMPLETE_CACHED),
     )
 }
@@ -246,6 +248,17 @@ mod tests {
             .cached_path(&"5".repeat(32), "5")
             .derivation(&path("6"))
             .job()
+            .derivation(&path("8"))
+            .output(&"8".repeat(32))
+            .build_status(BuildStatus::Building)
+            .job()
+            .attempt(AttemptOutcome::Running, None)
+            .open_assignment()
+            .closed(
+                gradient_entity::dispatched_job::DispatchedJobOutcome::Completed,
+                gradient_types::now(),
+            )
+            .cached_path(&"8".repeat(32), "8")
             .evaluation(other_evaluation)
             .derivation(&path("7"))
             .output(&"7".repeat(32))
@@ -258,7 +271,7 @@ mod tests {
             .await
             .unwrap();
         let mut statuses = Vec::new();
-        for key in ["1", "2", "3", "4", "5", "6", "7"] {
+        for key in ["1", "2", "3", "4", "5", "6", "7", "8"] {
             statuses.push(db.shared_build(&path(key)).await.status);
         }
         db.finish().await;
@@ -274,6 +287,7 @@ mod tests {
                 BuildStatus::Building,
                 BuildStatus::Created,
                 BuildStatus::Created,
+                BuildStatus::Building,
             ]
         );
     }

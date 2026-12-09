@@ -36,6 +36,26 @@ pub async fn evaluation_build_statuses<C: ConnectionTrait>(
         .collect())
 }
 
+pub async fn clear_saved_build_statuses<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    derivations: &[DerivationId],
+) -> Result<(), DbErr> {
+    for chunk in derivations.chunks(crate::IN_CHUNK_SIZE) {
+        EBuildJob::update_many()
+            .col_expr(
+                CBuildJob::StatusAtEvaluationEnd,
+                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+            )
+            .filter(CBuildJob::Evaluation.eq(evaluation))
+            .filter(CBuildJob::Derivation.is_in(chunk.iter().copied()))
+            .filter(CBuildJob::StatusAtEvaluationEnd.is_not_null())
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn of_evaluations<C: ConnectionTrait>(
     db: &C,
     evaluations: &[EvaluationId],

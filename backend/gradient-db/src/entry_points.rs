@@ -188,7 +188,7 @@ mod tests {
             .build_status(BuildStatus::DependencyFailed)
             .job()
             .entry_point("pkg.mid")
-            .derivation(&drv("e"))
+            .derivation(&drv("f"))
             .build_status(BuildStatus::Building)
             .job()
             .entry_point("pkg.running")
