@@ -20,7 +20,9 @@ use gradient_util::shutdown::Shutdown;
 use gradient_util::supervision::{Pass, PassError};
 use gradient_util::sync::Mutex;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, TransactionTrait,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +39,8 @@ const SIGN_SWEEP_MAXIMUM_WAIT_BETWEEN_RUNS: Duration = Duration::from_secs(300);
 const DEPENDENCY_OUTPUT_PUBLISH_ROUND_DEADLINE: Duration = Duration::from_secs(150);
 
 const ORPHAN_CLAIM_REPAIR_STEP_TIME_BUDGET_PER_SWEEP_RUN: Duration = Duration::from_secs(1);
+
+const SIGN_SWEEP_RUN_TIME_BUDGET: Duration = Duration::from_secs(1);
 
 const SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS: Duration =
     Duration::from_secs(2);
@@ -143,24 +147,101 @@ SELECT CASE
         tier = Sweep;
 
     /// Use OFFSET 0 to keep the check for outputs that get no signature inside a subquery. Such subqueries run once per candidate row, so batch cost is proportional to batch size.
-    PENDING_SIGNATURES_THE_CACHE_MAY_SIGN = || format!(
+    PENDING_SIGNATURES_FOR_CLAIMED_IDS = || select_unsigned_signatures_sql("s.id = ANY($1::uuid[])"),
+        params = [CachedPathSignatureIds(1000)],
+        tier = Sweep;
+}
+
+gradient_db::sql! {
+    CLAIM_SIGNING_RECHECK_SQL = "\
+WITH dequeued AS MATERIALIZED (
+    DELETE FROM cached_path_signature_signing_recheck request
+    WHERE request.id IN ((SELECT waiting.id FROM cached_path_signature_signing_recheck waiting
+                          ORDER BY waiting.id LIMIT $1)
+                         UNION
+                         (SELECT waiting.id FROM cached_path_signature_signing_recheck waiting
+                          WHERE num_nonnulls(waiting.store_path_hash, waiting.cached_path, waiting.derivation) = 0))
+    RETURNING request.store_path_hash, request.cached_path, request.derivation
+),
+all_unsigned_rows_requested AS MATERIALIZED (
+    SELECT EXISTS (SELECT 1 FROM dequeued
+                   WHERE num_nonnulls(dequeued.store_path_hash, dequeued.cached_path, dequeued.derivation) = 0) AS requested
+),
+requests_for_every_unsigned_row AS (
+    INSERT INTO cached_path_signature_signing_recheck (store_path_hash)
+    SELECT DISTINCT unsigned.store_path_hash FROM cached_path_signature unsigned
+    WHERE unsigned.signature IS NULL AND (SELECT requested FROM all_unsigned_rows_requested)
+),
+unsigned_rows_to_check AS (
+    SELECT unsigned.id FROM dequeued
+    JOIN cached_path_signature unsigned ON unsigned.store_path_hash = dequeued.store_path_hash
+    WHERE unsigned.signature IS NULL
+    UNION
+    SELECT unsigned.id FROM dequeued
+    JOIN cached_path_signature unsigned ON unsigned.cached_path = dequeued.cached_path
+    WHERE unsigned.signature IS NULL
+    UNION
+    SELECT unsigned.id FROM dequeued
+    JOIN derivation_output changed_output ON changed_output.derivation = dequeued.derivation
+    JOIN cached_path_signature unsigned ON unsigned.store_path_hash = changed_output.hash
+    WHERE unsigned.signature IS NULL
+)
+SELECT coalesce((SELECT array_agg(id) FROM unsigned_rows_to_check), '{}') AS unsigned_signature_ids,
+       ((SELECT count(*) FROM dequeued) = $1
+        OR (SELECT requested FROM all_unsigned_rows_requested)) AS has_more_rows",
+        params = [Int(1000)],
+        tier = Sweep;
+
+    REQUEUE_SIGNING_RECHECK_SQL = "INSERT INTO cached_path_signature_signing_recheck (cached_path) \
+         SELECT DISTINCT unnest($1::uuid[])",
+        params = [CachedPathIds(1000)],
+        tier = Sweep;
+
+    ENQUEUE_SIGNING_RECHECK_UNSIGNED_SQL = "INSERT INTO cached_path_signature_signing_recheck DEFAULT VALUES",
+        params = [],
+        tier = Sweep;
+}
+
+fn select_unsigned_signatures_sql(row_filter: &str) -> String {
+    format!(
         "SELECT s.* FROM cached_path_signature s \
-         WHERE s.signature IS NULL AND {producer_or_signature_present} AND {accepted} \
+         WHERE {row_filter} AND s.signature IS NULL AND {producer_or_signature_present} AND {accepted} \
            AND EXISTS (SELECT 1 FROM cache keyed_cache \
                        WHERE keyed_cache.id = s.cache AND keyed_cache.private_key <> '') \
            AND NOT EXISTS (SELECT 1 FROM cached_path pending_path \
                            JOIN derivation_output pending_output ON pending_output.hash = pending_path.hash \
                            WHERE pending_path.id = s.cached_path AND {must_not_be_signed} \
                            OFFSET 0) \
-         ORDER BY s.id \
-         LIMIT $1",
+         ORDER BY s.id",
         producer_or_signature_present =
-            signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition("s"),
+            signature_row_content_has_producer_or_signature_that_cache_signing_needs_sql_condition(
+                "s"
+            ),
         accepted = cache_can_sign_content_variant_sql_condition("s.cached_path", "s.cache"),
         must_not_be_signed = sql_condition_for_output_that_must_not_be_signed("pending_output"),
-    ),
-        params = [Int(1000)],
-        tier = Sweep;
+    )
+}
+
+struct RecheckBatch {
+    unsigned_signature_ids: Vec<uuid::Uuid>,
+    has_more_recheck_requests: bool,
+}
+
+async fn claim_recheck_requests<C: ConnectionTrait>(
+    db: &C,
+    batch_size: u64,
+) -> Result<RecheckBatch, sea_orm::DbErr> {
+    let row = db
+        .query_one_raw(
+            CLAIM_SIGNING_RECHECK_SQL.bind([sea_orm::Value::BigInt(Some(batch_size as i64))]),
+        )
+        .await?
+        .ok_or_else(|| sea_orm::DbErr::RecordNotFound("signing recheck claim result".into()))?;
+
+    Ok(RecheckBatch {
+        unsigned_signature_ids: row.try_get("", "unsigned_signature_ids")?,
+        has_more_recheck_requests: row.try_get("", "has_more_rows")?,
+    })
 }
 
 async fn insert_missing_cached_path_signatures_after_id<C: ConnectionTrait>(
@@ -230,8 +311,7 @@ pub(crate) struct SignSweep {
     pub(crate) wake: Arc<Notify>,
     pub(crate) last_signing_pass_handled_parent_build_derivation_id: Mutex<Option<DerivationId>>,
     pub(crate) orphan_claim_repair_scan: OrphanClaimRepairScan,
-    pub(crate) last_signing_batch_was_full: AtomicBool,
-    pub(crate) last_signing_started_at: Mutex<Option<Instant>>,
+    pub(crate) startup_recheck_queued: AtomicBool,
     pub(crate) last_complete_sweep_finished_at: Mutex<Option<Instant>>,
     pub(crate) last_full_parent_builds_publish_round_start: Mutex<Option<Instant>>,
     pub(crate) dependency_output_publish_requests: gradient_db::DependencyOutputPublishRequests,
@@ -252,11 +332,10 @@ impl Pass for SignSweep {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        // Supervisor runs finish with a sleep of one full period. Runs that start inside that period
-        // are wakes. A wake signs once the shared publish and signing gap allows it and the gap
-        // schedules a later wake otherwise. Runs after a full signing batch, or after the orphan
-        // claim repair added rows, sign right away. Timer runs sign only at the end of the signing
-        // interval.
+        // Supervisor executions end with a sleep of one period. A wake is an execution with a start
+        // inside that period. Wakes publish and sign once with room in the shared gap between
+        // publish and signing. Wakes without room in that gap schedule a later wake at the end of
+        // the gap. Timer executions always publish and sign.
         let woken = self
             .last_complete_sweep_finished_at
             .lock()
@@ -269,19 +348,8 @@ impl Pass for SignSweep {
         } else {
             Ok(())
         };
-        let previous_signing_batch_was_full = self
-            .last_signing_batch_was_full
-            .swap(false, Ordering::AcqRel);
-        let orphan_claims_added = self.repair_orphan_claims_if_due().await;
-        let signing_due = (woken && publish_and_signing_started)
-            || previous_signing_batch_was_full
-            || orphan_claims_added
-            || self
-                .last_signing_started_at
-                .lock()
-                .is_none_or(|started| started.elapsed() >= self.period);
-        let sign = if signing_due {
-            *self.last_signing_started_at.lock() = Some(Instant::now());
+        self.repair_orphan_claims_if_due().await;
+        let sign = if publish_and_signing_started {
             self.sign().await
         } else {
             Ok(())
@@ -359,7 +427,7 @@ impl SignSweep {
         round.failure.map_or(Ok(()), Err)
     }
 
-    async fn repair_orphan_claims_if_due(&self) -> bool {
+    async fn repair_orphan_claims_if_due(&self) {
         let scan = &self.orphan_claim_repair_scan;
         let step_started_at = Instant::now();
         let (mut continue_after, scan_started_at) = {
@@ -368,7 +436,7 @@ impl SignSweep {
                 .next_step_not_before
                 .is_some_and(|not_before| step_started_at < not_before)
             {
-                return false;
+                return;
             }
             (
                 progress.continue_after_cached_path_id,
@@ -419,53 +487,96 @@ impl SignSweep {
         if let Some(error) = failure {
             warn!(error = %error, "sign sweep: orphan claim repair failed");
         }
-        inserted_total > 0
     }
 
     async fn sign(&self) -> anyhow::Result<()> {
-        self.sign_pending_signature_batch(SIGN_SWEEP_BATCH).await
+        self.insert_recheck_every_unsigned_row_once().await?;
+        self.drain_recheck_queue(SIGN_SWEEP_BATCH, SIGN_SWEEP_RUN_TIME_BUDGET)
+            .await
     }
 
-    async fn sign_pending_signature_batch(&self, batch_size: u64) -> anyhow::Result<()> {
-        let pending = ECachedPathSignature::find()
-            .from_raw_sql(
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN
-                    .bind([sea_orm::Value::BigInt(Some(batch_size as i64))]),
-            )
-            .all(&self.db)
-            .await?;
-
-        if pending.is_empty() {
+    async fn insert_recheck_every_unsigned_row_once(&self) -> Result<(), sea_orm::DbErr> {
+        if self.startup_recheck_queued.load(Ordering::Acquire) {
             return Ok(());
         }
-        let batch_was_full = pending.len() as u64 == batch_size;
+        self.db
+            .execute_raw(ENQUEUE_SIGNING_RECHECK_UNSIGNED_SQL.stmt())
+            .await?;
+        self.startup_recheck_queued.store(true, Ordering::Release);
+        Ok(())
+    }
 
+    async fn drain_recheck_queue(
+        &self,
+        batch_size: u64,
+        time_budget: Duration,
+    ) -> anyhow::Result<()> {
+        let deadline = Instant::now() + time_budget;
+        loop {
+            let (stored, more_recheck_requests) = self.sign_recheck_batch(batch_size).await?;
+            if stored > 0 {
+                tracing::info!(count = stored, "sign sweep: signatures filled");
+            }
+            if !more_recheck_requests {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                self.wake.notify_one();
+                return Ok(());
+            }
+        }
+    }
+
+    async fn sign_recheck_batch(&self, batch_size: u64) -> anyhow::Result<(usize, bool)> {
+        let transaction = self.db.begin().await?;
+        let claimed = claim_recheck_requests(&transaction, batch_size).await?;
+        let pending = if claimed.unsigned_signature_ids.is_empty() {
+            Vec::new()
+        } else {
+            ECachedPathSignature::find()
+                .from_raw_sql(
+                    PENDING_SIGNATURES_FOR_CLAIMED_IDS
+                        .bind([claimed.unsigned_signature_ids.into()]),
+                )
+                .all(&transaction)
+                .await?
+        };
+        let mut recheck_path_ids: HashSet<CachedPathId> =
+            pending.iter().map(|row| row.cached_path).collect();
         let signed = self
             .sign_pending_signature_rows_without_lock(pending)
             .await?;
-        let stored = match self.store_signatures_if_signing_key_unchanged(signed).await {
-            Ok(stored) => stored,
-            Err(e) => {
-                warn!(error = %e, "sign sweep: failed to persist signature");
-                0
-            }
-        };
-        if stored > 0 {
-            tracing::info!(count = stored, "sign sweep: signatures filled");
-            if batch_was_full {
-                self.last_signing_batch_was_full
-                    .store(true, Ordering::Release);
-                self.wake.notify_one();
-            }
+        for signed_row in &signed {
+            recheck_path_ids.remove(&signed_row.row.cached_path);
         }
+        let outcome = store_signatures_if_signing_key_unchanged(&transaction, signed).await?;
+        recheck_path_ids.extend(outcome.recheck_path_ids);
+        if !recheck_path_ids.is_empty() {
+            transaction
+                .execute_raw(
+                    REQUEUE_SIGNING_RECHECK_SQL.bind([recheck_path_ids
+                        .into_iter()
+                        .map(CachedPathId::into_inner)
+                        .collect::<Vec<_>>()
+                        .into()]),
+                )
+                .await?;
+        }
+        transaction.commit().await?;
 
-        Ok(())
+        Ok((
+            outcome.stored,
+            claimed.has_more_recheck_requests || outcome.stored > 0,
+        ))
     }
 
     async fn sign_pending_signature_rows_without_lock(
         &self,
         pending: Vec<MCachedPathSignature>,
     ) -> anyhow::Result<Vec<SignedPathSignatureRowWithCachePrivateKey>> {
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
         let cache_ids: Vec<CacheId> = pending
             .iter()
             .map(|r| r.cache)
@@ -548,50 +659,55 @@ impl SignSweep {
 
         Ok(signed)
     }
+}
 
-    async fn store_signatures_if_signing_key_unchanged(
-        &self,
-        signed: Vec<SignedPathSignatureRowWithCachePrivateKey>,
-    ) -> anyhow::Result<usize> {
-        let cache_ids: HashSet<CacheId> = signed.iter().map(|signed| signed.row.cache).collect();
+async fn store_signatures_if_signing_key_unchanged(
+    transaction: &DatabaseTransaction,
+    signed: Vec<SignedPathSignatureRowWithCachePrivateKey>,
+) -> Result<SignatureStoreOutcome, sea_orm::DbErr> {
+    let cache_ids: HashSet<CacheId> = signed.iter().map(|signed| signed.row.cache).collect();
 
-        let transaction = self.db.begin().await?;
-        let current_private_keys: HashMap<CacheId, String> =
-            gradient_db::caches::share_lock_caches_in_ascending_id_order_skipping_rows_locked_by_key_rotation_settings_edit_or_delete(
-                &transaction,
-                cache_ids.iter().copied().collect(),
-            )
-            .await?
-            .into_iter()
-            .map(|cache| (cache.id, cache.private_key))
-            .collect();
-        if current_private_keys.len() < cache_ids.len() {
-            debug!(
-                caches = cache_ids.len() - current_private_keys.len(),
-                "sign sweep: key rotation took the lock on the cache row, so pending signatures for that cache wait for the next sweep"
-            );
-        }
-
-        let mut stored = 0usize;
-        for SignedPathSignatureRowWithCachePrivateKey {
-            row,
-            signature,
-            private_signing_key,
-        } in signed
-        {
-            if current_private_keys.get(&row.cache) != Some(&private_signing_key) {
-                continue;
-            }
-            ECachedPathSignature::update_many()
-                .col_expr(CCachedPathSignature::Signature, Expr::value(signature))
-                .filter(CCachedPathSignature::Id.eq(row.id))
-                .exec(&transaction)
-                .await?;
-            stored += 1;
-        }
-        transaction.commit().await?;
-        Ok(stored)
+    let current_private_keys: HashMap<CacheId, String> =
+        gradient_db::caches::share_lock_caches_in_ascending_id_order_skipping_rows_locked_by_key_rotation_settings_edit_or_delete(
+            transaction,
+            cache_ids.iter().copied().collect(),
+        )
+        .await?
+        .into_iter()
+        .map(|cache| (cache.id, cache.private_key))
+        .collect();
+    if current_private_keys.len() < cache_ids.len() {
+        debug!(
+            caches = cache_ids.len() - current_private_keys.len(),
+            "sign sweep: key rotation took the lock on the cache row, so pending signatures for that cache wait for the next sweep"
+        );
     }
+
+    let mut outcome = SignatureStoreOutcome::default();
+    for SignedPathSignatureRowWithCachePrivateKey {
+        row,
+        signature,
+        private_signing_key,
+    } in signed
+    {
+        if current_private_keys.get(&row.cache) != Some(&private_signing_key) {
+            outcome.recheck_path_ids.push(row.cached_path);
+            continue;
+        }
+        ECachedPathSignature::update_many()
+            .col_expr(CCachedPathSignature::Signature, Expr::value(signature))
+            .filter(CCachedPathSignature::Id.eq(row.id))
+            .exec(transaction)
+            .await?;
+        outcome.stored += 1;
+    }
+    Ok(outcome)
+}
+
+#[derive(Debug, Default)]
+struct SignatureStoreOutcome {
+    stored: usize,
+    recheck_path_ids: Vec<CachedPathId>,
 }
 
 struct SignedPathSignatureRowWithCachePrivateKey {
@@ -602,10 +718,23 @@ struct SignedPathSignatureRowWithCachePrivateKey {
 
 #[cfg(test)]
 mod sign_sweep_pending_signature_query_tests {
-    use super::PENDING_SIGNATURES_THE_CACHE_MAY_SIGN;
+    use super::{PENDING_SIGNATURES_FOR_CLAIMED_IDS, store_signatures_if_signing_key_unchanged};
     use gradient_fixtures::shape::shape;
     use gradient_types::*;
-    use sea_orm::EntityTrait;
+    use sea_orm::{EntityTrait, TransactionTrait};
+
+    async fn full_scan_signable_rows(
+        connection: &impl sea_orm::ConnectionTrait,
+    ) -> Vec<MCachedPathSignature> {
+        ECachedPathSignature::find()
+            .from_raw_sql(
+                PENDING_SIGNATURES_FOR_CLAIMED_IDS
+                    .bind_built(super::select_unsigned_signatures_sql("true"), []),
+            )
+            .all(connection)
+            .await
+            .expect("pending signatures are readable")
+    }
 
     #[tokio::test]
     async fn sign_sweep_resigns_previous_key_signed_cache_backfill_row_after_key_rotation_even_with_only_read_only_project_subscriber()
@@ -627,13 +756,7 @@ mod sign_sweep_pending_signature_query_tests {
         ))
         .await;
 
-        let pending = ECachedPathSignature::find()
-            .from_raw_sql(
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.bind([sea_orm::Value::BigInt(Some(10))]),
-            )
-            .all(&db.connection())
-            .await
-            .expect("pending signatures are readable");
+        let pending = full_scan_signable_rows(&db.connection()).await;
 
         assert_eq!(
             pending.iter().map(|row| row.cache).collect::<Vec<_>>(),
@@ -746,13 +869,7 @@ mod sign_sweep_pending_signature_query_tests {
         let sweep =
             build_sign_sweep_from_test_server_state(&state, std::time::Duration::from_secs(60));
         let conn = db.connection();
-        let pending = ECachedPathSignature::find()
-            .from_raw_sql(
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.bind([sea_orm::Value::BigInt(Some(10))]),
-            )
-            .all(&conn)
-            .await
-            .expect("pending signatures are readable");
+        let pending = full_scan_signable_rows(&conn).await;
         let signed = sweep
             .sign_pending_signature_rows_without_lock(pending)
             .await
@@ -775,10 +892,11 @@ mod sign_sweep_pending_signature_query_tests {
         .await
         .expect("Rotate the cache signing key.");
 
-        sweep
-            .store_signatures_if_signing_key_unchanged(signed)
+        let save = conn.begin().await.expect("begin");
+        store_signatures_if_signing_key_unchanged(&save, signed)
             .await
-            .expect("save transaction to commit");
+            .expect("signatures saved");
+        save.commit().await.expect("save transaction to commit");
 
         let signatures: Vec<Option<Vec<u8>>> = ECachedPathSignature::find()
             .all(&conn)
@@ -799,7 +917,6 @@ mod sign_sweep_pending_signature_query_tests {
     async fn sign_sweep_store_step_does_not_wait_on_open_key_rotation_and_next_sweep_signs_with_new_key()
      {
         use gradient_storage::NarStore;
-        use sea_orm::TransactionTrait;
 
         let (_secret, secret_path, private_key) =
             write_new_cache_signing_key_to_temporary_secret_file();
@@ -841,13 +958,7 @@ mod sign_sweep_pending_signature_query_tests {
                 .map(|row| row.signature)
                 .collect::<Vec<Option<Vec<u8>>>>()
         };
-        let pending = ECachedPathSignature::find()
-            .from_raw_sql(
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.bind([sea_orm::Value::BigInt(Some(10))]),
-            )
-            .all(&conn)
-            .await
-            .expect("pending signatures are readable");
+        let pending = full_scan_signable_rows(&conn).await;
         let signed = sweep
             .sign_pending_signature_rows_without_lock(pending)
             .await
@@ -866,14 +977,16 @@ mod sign_sweep_pending_signature_query_tests {
         .await
         .expect("rotation to update cache row in open transaction");
 
+        let save = conn.begin().await.expect("begin");
         let stored = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            sweep.store_signatures_if_signing_key_unchanged(signed),
+            store_signatures_if_signing_key_unchanged(&save, signed),
         )
         .await;
+        save.commit().await.expect("commit save");
         assert!(
-            matches!(stored, Ok(Ok(0))),
-            "The sign sweep stores nothing and returns without waiting while a key rotation of cache C is open: {stored:?}"
+            matches!(&stored, Ok(Ok(outcome)) if outcome.stored == 0 && outcome.recheck_path_ids.len() == 1),
+            "The sign sweep stores nothing, reports the skipped row and returns without waiting while a key rotation of cache C is open: {stored:?}"
         );
         assert!(
             signatures_in_cache().await.iter().all(Option::is_none),
@@ -956,8 +1069,7 @@ mod sign_sweep_pending_signature_query_tests {
             wake: Arc::new(tokio::sync::Notify::new()),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
             orphan_claim_repair_scan: Default::default(),
-            last_signing_batch_was_full: Default::default(),
-            last_signing_started_at: Default::default(),
+            startup_recheck_queued: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
             dependency_output_publish_requests: state
@@ -1072,7 +1184,7 @@ mod sign_sweep_pending_signature_query_tests {
             database_with_forbidden_unkeyed_and_signable_pending_signatures(0).await;
 
         sweep
-            .sign_pending_signature_batch(2)
+            .drain_recheck_queue(2, super::SIGN_SWEEP_RUN_TIME_BUDGET)
             .await
             .expect("the sign sweep runs");
 
@@ -1089,13 +1201,13 @@ mod sign_sweep_pending_signature_query_tests {
             database_with_forbidden_unkeyed_and_signable_pending_signatures(1).await;
 
         sweep
-            .sign_pending_signature_batch(2)
+            .drain_recheck_queue(2, super::SIGN_SWEEP_RUN_TIME_BUDGET)
             .await
             .expect("the sign sweep runs");
         let mut runs_after_own_wake = 0;
         while runs_after_own_wake < 3 && sweep_wake_has_stored_notification(&sweep) {
             sweep
-                .sign_pending_signature_batch(2)
+                .drain_recheck_queue(2, super::SIGN_SWEEP_RUN_TIME_BUDGET)
                 .await
                 .expect("the sign sweep runs");
             runs_after_own_wake += 1;
@@ -1110,14 +1222,24 @@ mod sign_sweep_pending_signature_query_tests {
     }
 
     #[tokio::test]
-    async fn full_batch_of_pending_signature_rows_stores_signatures_and_wakes_sweep_immediately() {
+    async fn time_budget_end_wakes_sweep_and_signs_all_rows() {
         let (db, sweep, _guards) =
             database_with_forbidden_unkeyed_and_signable_pending_signatures(2).await;
 
-        sweep
-            .sign_pending_signature_batch(1)
-            .await
-            .expect("the sign sweep runs");
+        let drain_one_request_per_run = async || {
+            sweep
+                .drain_recheck_queue(1, std::time::Duration::ZERO)
+                .await
+                .expect("the sign sweep runs");
+        };
+        drain_one_request_per_run().await;
+        let woken_after_first_run = sweep_wake_has_stored_notification(&sweep);
+        let (mut woken, mut woken_runs) = (woken_after_first_run, 0);
+        while woken && woken_runs < 100 {
+            drain_one_request_per_run().await;
+            woken = sweep_wake_has_stored_notification(&sweep);
+            woken_runs += 1;
+        }
 
         let mut signed_rows = 0;
         for hash in SIGNABLE_STORE_PATH_HASHES {
@@ -1129,9 +1251,9 @@ mod sign_sweep_pending_signature_query_tests {
                 .count();
         }
         assert_eq!(
-            (signed_rows, sweep_wake_has_stored_notification(&sweep)),
-            (1, true),
-            "Full batches of signable rows save the signatures and make the sweep rerun right away."
+            (woken_after_first_run, signed_rows),
+            (true, 2),
+            "A run that ends its time budget with queued rechecks wakes the sweep. The woken runs sign every signable row."
         );
         db.finish().await;
     }
@@ -1153,10 +1275,31 @@ mod sign_sweep_pending_signature_query_tests {
     ) -> Vec<CachedPathSignatureId> {
         ECachedPathSignature::find()
             .from_raw_sql(
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN
+                PENDING_SIGNATURES_FOR_CLAIMED_IDS
                     .bind_built(sql, [sea_orm::Value::BigInt(Some(limit))]),
             )
             .all(&db.connection())
+            .await
+            .expect("pending signatures are readable")
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    }
+
+    async fn run_signable_query_for_cached_ids(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> Vec<CachedPathSignatureId> {
+        let connection = db.connection();
+        let every_signature_id: Vec<uuid::Uuid> = ECachedPathSignature::find()
+            .all(&connection)
+            .await
+            .expect("signature read")
+            .into_iter()
+            .map(|row| row.id.into_inner())
+            .collect();
+        ECachedPathSignature::find()
+            .from_raw_sql(PENDING_SIGNATURES_FOR_CLAIMED_IDS.bind([every_signature_id.into()]))
+            .all(&connection)
             .await
             .expect("pending signatures are readable")
             .into_iter()
@@ -1180,12 +1323,7 @@ mod sign_sweep_pending_signature_query_tests {
         db: &gradient_fixtures::database::TestDatabase,
     ) -> (Vec<CachedPathSignatureId>, Vec<CachedPathSignatureId>) {
         (
-            run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
-                db,
-                PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.text().into_owned(),
-                1000,
-            )
-            .await,
+            run_signable_query_for_cached_ids(db).await,
             run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
                 db,
                 previous_pending_signature_sql_text(),
@@ -1356,8 +1494,8 @@ mod sign_sweep_pending_signature_query_tests {
     }
 
     #[tokio::test]
-    async fn woken_run_inside_publish_and_signing_gap_skips_signing_but_run_after_full_batch_signs_without_waiting()
-     {
+    async fn woken_run_between_publish_and_signing_skips_signing_and_run_after_signs_recheck_rows()
+    {
         use gradient_util::supervision::Pass;
 
         let (db, sweep, _guards) =
@@ -1393,16 +1531,21 @@ mod sign_sweep_pending_signature_query_tests {
             "A woken run inside the gap leaves signing to the wake scheduled for the end of the gap."
         );
 
+        *sweep
+            .publish_and_signing_gap_with_delayed_wake
+            .last_publish_and_signing_started_at
+            .lock() = Some(
+            tokio::time::Instant::now()
+                - super::SIGN_SWEEP_WOKEN_PUBLISH_AND_SIGNING_MINIMUM_TIME_BETWEEN_STARTS,
+        );
         sweep
-            .sign_pending_signature_batch(1)
+            .run()
             .await
-            .expect("the full batch is signed");
-        close_publish_and_signing_gap();
-        sweep.run().await.expect("the continuation sign sweep runs");
+            .expect("the woken sign sweep after the gap runs");
         assert_eq!(
             signed_rows().await,
             2,
-            "A run after a full batch signs the remaining rows inside the gap."
+            "A woken run after the gap signs the rows that the change queued for a recheck."
         );
         db.finish().await;
     }
@@ -1571,8 +1714,7 @@ mod sign_sweep_pending_signature_query_tests {
     }
 
     #[tokio::test]
-    async fn orphan_claim_repair_forces_signing_when_it_inserted_rows_even_if_a_later_statement_fails()
-     {
+    async fn orphan_claim_repair_keeps_scan_position_and_waits_after_failure() {
         use gradient_util::supervision::Pass;
 
         let (db, sweep, cached_path_ids, _guards) =
@@ -1591,49 +1733,38 @@ mod sign_sweep_pending_signature_query_tests {
             cached_path_ids[1]
         ))
         .await;
-        let run_without_wake_or_due_timer_signing = async || {
-            let signing_started_before_run = std::time::Instant::now();
+        let run_without_wake = async || {
             *sweep.last_complete_sweep_finished_at.lock() = None;
-            *sweep.last_signing_started_at.lock() = Some(signing_started_before_run);
             sweep.run().await.expect("the sign sweep runs");
-            *sweep.last_signing_started_at.lock() != Some(signing_started_before_run)
         };
 
-        let signing_started = run_without_wake_or_due_timer_signing().await;
+        run_without_wake().await;
         let continue_after = sweep
             .orphan_claim_repair_scan
             .progress
             .lock()
             .continue_after_cached_path_id;
         assert_eq!(
-            (
-                claimed_cached_path_ids(&db).await,
-                signing_started,
-                continue_after
-            ),
-            (
-                cached_path_ids[..1].to_vec(),
-                true,
-                Some(cached_path_ids[0])
-            ),
-            "A repair that inserted a row before a failing statement still starts signing and keeps its position."
+            (claimed_cached_path_ids(&db).await, continue_after),
+            (cached_path_ids[..1].to_vec(), Some(cached_path_ids[0])),
+            "A repair that inserted a row before a failing statement keeps its position."
         );
 
         db.execute("DROP TRIGGER reject_cache_claim_of_second_path ON cached_path_signature")
             .await;
-        let signing_started = run_without_wake_or_due_timer_signing().await;
+        run_without_wake().await;
         assert_eq!(
-            (claimed_cached_path_ids(&db).await, signing_started),
-            (cached_path_ids[..1].to_vec(), false),
-            "After a failed repair the next run waits one period and does not start signing."
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids[..1].to_vec(),
+            "After a failed repair the next run waits one period."
         );
 
         make_next_orphan_claim_repair_step_due(&sweep);
-        let signing_started = run_without_wake_or_due_timer_signing().await;
+        run_without_wake().await;
         assert_eq!(
-            (claimed_cached_path_ids(&db).await, signing_started),
-            (cached_path_ids.clone(), true),
-            "The repair after the wait continues after the last claimed path and starts signing."
+            claimed_cached_path_ids(&db).await,
+            cached_path_ids,
+            "The repair after the wait continues after the last claimed path."
         );
         db.finish().await;
     }
@@ -1641,7 +1772,6 @@ mod sign_sweep_pending_signature_query_tests {
     #[tokio::test]
     async fn pending_signature_query_without_offset_returns_same_rows_in_same_order_as_with_offset()
     {
-        let previous_text = previous_pending_signature_sql_text();
         let states = [
             (
                 "Private output and cache without key, no signable row",
@@ -1671,32 +1801,11 @@ mod sign_sweep_pending_signature_query_tests {
                 ))
                 .await;
             }
-            for limit in [1, 2, 3, 10] {
-                let current =
-                    run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
-                        &db,
-                        PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.text().into_owned(),
-                        limit,
-                    )
-                    .await;
-                assert_eq!(
-                    run_pending_signature_query_with_limit_and_get_cached_path_signature_ids(
-                        &db,
-                        previous_text.clone(),
-                        limit,
-                    )
-                    .await,
-                    current,
-                    "The previous and current queries for pending signatures return the same rows in the same order. Both use state {state} and limit {limit}."
-                );
-                if signable_rows > 0 && limit == 1 {
-                    assert_eq!(
-                        current.len(),
-                        1,
-                        "The current query for pending signatures with LIMIT 1 can return a signable row after non-signable rows."
-                    );
-                }
-            }
+            let (current, previous) = current_and_previous_pending_signature_ids(&db).await;
+            assert_eq!(
+                current, previous,
+                "The previous and current queries for pending signatures return the same rows in the same order. Both use state {state}."
+            );
             db.finish().await;
         }
     }
@@ -2033,13 +2142,8 @@ mod sign_sweep_pending_signature_query_tests {
         .await
         .expect("Rotate the cache signing key.");
         let cache_ids_sign_sweep_would_sign_now = async || {
-            ECachedPathSignature::find()
-                .from_raw_sql(
-                    PENDING_SIGNATURES_THE_CACHE_MAY_SIGN.bind([sea_orm::Value::BigInt(Some(10))]),
-                )
-                .all(&conn)
+            full_scan_signable_rows(&conn)
                 .await
-                .expect("pending signatures are readable")
                 .into_iter()
                 .map(|row| row.cache)
                 .collect::<Vec<_>>()
@@ -2106,6 +2210,82 @@ mod sign_sweep_pending_signature_query_tests {
             selected_after_removal,
             vec![Vec::<CacheId>::new(); 4],
             "The sweep can skip rows for ReadOnly, WriteOnly, or inactive subscriptions. The sweep can also skip a row when another cache alone can store the signature for that variant."
+        );
+        db.finish().await;
+    }
+
+    async fn count_pending_signing_rechecks(
+        db: &gradient_fixtures::database::TestDatabase,
+    ) -> usize {
+        db.texts("SELECT id::text FROM cached_path_signature_signing_recheck")
+            .await
+            .len()
+    }
+
+    #[tokio::test]
+    async fn unsigned_signature_stays_unsigned_until_team_project_then_recheck_signs_and_scan_finds_none()
+     {
+        use gradient_storage::NarStore;
+
+        let (_secret, secret_path, private_key) =
+            write_new_cache_signing_key_to_temporary_secret_file();
+        let signing_cache = CacheId::now_v7();
+        let db = shape()
+            .evaluation(EvaluationId::now_v7())
+            .cached_path(OTHER_PROJECT_WORKER_BUILT_STORE_PATH_HASH, "built")
+            .mark_cached_path_built_by_team_worker()
+            .evaluation(EvaluationId::now_v7())
+            .into_cache(signing_cache)
+            .keyed(private_key)
+            .into_database()
+            .await;
+        db.execute(&format!(
+            "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{signing_cache}', 0, now() FROM cached_path \
+             WHERE hash = '{OTHER_PROJECT_WORKER_BUILT_STORE_PATH_HASH}'"
+        ))
+        .await;
+        let nar_dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::test_support::build_test_server_state_with_running_graph_writer(
+            NarStore::local(nar_dir.path()).expect("store"),
+            db.connection(),
+            move |config| config.secrets.crypt_file = secret_path,
+        )
+        .await;
+        let sweep =
+            build_sign_sweep_from_test_server_state(&state, std::time::Duration::from_secs(60));
+        let conn = db.connection();
+        let signing_cache_row_signed_queue_length_and_full_scan_signable_rows = async || {
+            (
+                db.signatures(OTHER_PROJECT_WORKER_BUILT_STORE_PATH_HASH)
+                    .await
+                    .iter()
+                    .filter(|row| row.cache == signing_cache)
+                    .map(|row| row.signature.is_some())
+                    .collect::<Vec<_>>(),
+                count_pending_signing_rechecks(&db).await,
+                full_scan_signable_rows(&conn).await.len(),
+            )
+        };
+
+        sweep.sign().await.expect("the sign sweep runs");
+        assert_eq!(
+            signing_cache_row_signed_queue_length_and_full_scan_signable_rows().await,
+            (vec![false], 0, 0),
+            "The project of cache S doesn't trust the team worker that built the path, so the row in cache S stays unsigned after the queue drains."
+        );
+
+        db.execute(&format!(
+            "INSERT INTO team_project (id, team, project, includes_users, includes_workers, created_at) \
+             SELECT uuidv7(), team_worker.team, project_cache.project, false, true, now() \
+             FROM team_worker, project_cache WHERE project_cache.cache = '{signing_cache}'"
+        ))
+        .await;
+        sweep.sign().await.expect("the sign sweep runs");
+        assert_eq!(
+            signing_cache_row_signed_queue_length_and_full_scan_signable_rows().await,
+            (vec![true], 0, 0),
+            "A team grant to the project of cache S queues a recheck. The next sweep signs the row and leaves no signable row unsigned."
         );
         db.finish().await;
     }

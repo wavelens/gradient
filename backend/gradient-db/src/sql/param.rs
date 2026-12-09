@@ -17,6 +17,7 @@ pub enum Param {
     CachedPathIds(usize),
     CachedPathHash,
     CachedPathHashes(usize),
+    CachedPathSignatureIds(usize),
     SharedBuildId,
     SharedBuildIds(usize),
     EvaluationId,
