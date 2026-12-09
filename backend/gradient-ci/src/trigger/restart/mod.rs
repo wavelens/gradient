@@ -79,6 +79,7 @@ where
         finished_at: (initial_status == EvaluationStatus::Completed).then_some(now),
         flake_generated: prev_eval.flake_generated,
         commit_was_branch_head: prev_eval.commit_was_branch_head,
+        is_manual: true,
         ..Default::default()
     }
     .into_active_model();

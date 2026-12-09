@@ -31,7 +31,7 @@ pub use evaluation_build::{
 pub use evaluation_message::{EvaluationFailure, EvaluationWarning};
 pub use evaluation_status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, change_evaluation_status, evaluation_change,
-    mark_evaluation_aborted, reopen_evaluation_for_exec_job,
+    mark_evaluation_aborted, reopen_evaluation_for_exec_job, report_evaluation_status,
     set_evaluation_waiting_without_open_dispatch, stamp_superseded_by_on_aborted_evaluations,
     update_evaluation_status, update_evaluation_status_with_error,
 };

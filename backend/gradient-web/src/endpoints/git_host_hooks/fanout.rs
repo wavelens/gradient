@@ -578,7 +578,7 @@ async fn apply_and_record(
     project_name: String,
     outcome: &mut WebhookTriggerOutcome,
 ) {
-    let apply_result = apply_trigger(&db.web_db, task, input).await;
+    let apply_result = apply_trigger(&db.web_db, &db.events, task, input).await;
     touch_trigger_last_fired(&db.web_db, trig).await;
     record_trigger_apply_outcome(db, scheduler, task, apply_result, project_name, outcome).await;
 }

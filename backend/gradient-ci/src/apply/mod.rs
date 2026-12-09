@@ -12,6 +12,7 @@ mod skip_marker;
 
 use super::trigger::{TriggerError, trigger_evaluation};
 use gradient_entity::evaluation::WalkMode;
+use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::{
     ConnectionTrait, EntityTrait, QuerySelect, TransactionSession, TransactionTrait,
@@ -84,6 +85,7 @@ impl EvaluationCodeTrust {
 
 pub async fn apply_trigger<C: ConnectionTrait + TransactionTrait>(
     db: &C,
+    bus: &EventBus,
     task: &MTask,
     input: ApplyInput,
 ) -> Result<ApplyOutcome, ApplyError> {
@@ -92,13 +94,14 @@ pub async fn apply_trigger<C: ConnectionTrait + TransactionTrait>(
     }
 
     let txn = db.begin().await?;
-    let outcome = apply_trigger_in_transaction(&txn, task, input).await?;
+    let outcome = apply_trigger_in_transaction(&txn, bus, task, input).await?;
     txn.commit().await?;
     Ok(outcome)
 }
 
 async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     db: &C,
+    bus: &EventBus,
     task: &MTask,
     input: ApplyInput,
 ) -> Result<ApplyOutcome, ApplyError> {
@@ -110,7 +113,14 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     let newest =
         gradient_db::evaluations::branch::newest_on_branch(db, task.id, &input.branch).await?;
 
-    if dedup::skip_for_same_commit(db, &input, in_flight.as_ref(), newest.as_ref()).await? {
+    let evaluation_for_commit = gradient_db::evaluations::branch::evaluation_for_commit_on_branch(
+        db,
+        task.id,
+        &input.branch,
+        &input.commit_hash,
+    )
+    .await?;
+    if dedup::skip_for_same_commit(&input, evaluation_for_commit.as_ref()) {
         return Ok(ApplyOutcome::SkippedSameCommit);
     }
 
@@ -120,14 +130,21 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         in_flight = None;
     }
 
-    let Some(decision) =
-        concurrency::resolve_concurrency(db, task, &input.branch, in_flight).await?
+    let Some(decision) = concurrency::resolve_concurrency(
+        db,
+        bus,
+        task,
+        &input,
+        evaluation_for_commit.is_none(),
+        in_flight,
+    )
+    .await?
     else {
         return Ok(ApplyOutcome::SkippedConcurrency);
     };
     let mut aborted_evaluations: Vec<(EvaluationId, bool)> = Vec::new();
     if let Some(waiting) = replaceable_waiting
-        && concurrency::abort_superseded_waiting_evaluation(db, waiting).await?
+        && concurrency::abort_superseded_waiting_evaluation(db, bus, waiting).await?
     {
         aborted_evaluations.push((waiting, true));
     }
@@ -148,6 +165,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         input.started_by,
         input.walk_mode,
         true,
+        input.manual,
         &input.code_trust,
     )
     .await

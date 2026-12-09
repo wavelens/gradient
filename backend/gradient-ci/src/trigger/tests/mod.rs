@@ -13,6 +13,7 @@ use fixtures::{make_entry_point, make_eval, make_shared_build, make_task};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{self, EvaluationStatus, WalkMode};
 use gradient_fixtures::mock::{mock_db, raw_statements};
+use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::MockExecResult;
 
@@ -54,6 +55,7 @@ async fn trigger_records_the_requested_walk_mode() {
         None,
         WalkMode::Full,
         true,
+        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await
@@ -107,6 +109,7 @@ async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() 
         None,
         None,
         WalkMode::Pruned,
+        false,
         false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
@@ -185,6 +188,7 @@ async fn trigger_drops_dangling_last_evaluation_pointer() {
         None,
         WalkMode::Pruned,
         true,
+        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;
@@ -215,6 +219,7 @@ async fn trigger_already_in_progress() {
         None,
         WalkMode::Pruned,
         true,
+        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;
@@ -807,7 +812,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
     )
     .await
     .expect("the retry is created");
-    let recovery = trigger_drv_recovery(&conn, &task, &retry)
+    let recovery = trigger_drv_recovery(&conn, &EventBus::default(), &task, &retry)
         .await
         .expect("the recovery is created");
 
