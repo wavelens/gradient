@@ -4,15 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! `abort_evaluation` is only marking the evaluation `Aborted`. The caller must call
-//! `Scheduler::stop_aborted_evaluation`, which also aborts unneeded shared builds after
-//! `AbortKind::Hard`. The in-flight builds keep running and fill the cache after `AbortKind::Soft`.
+//! A call to `abort_evaluation` can set an evaluation to `Aborted` and write the aborted status
+//! report on the same connection. The git host status can leave `pending` in the same
+//! transaction. Callers still need `Scheduler::stop_aborted_evaluation`. The `AbortKind::Hard`
+//! case can also stop unneeded shared builds. Running builds continue and fill the cache in the
+//! `AbortKind::Soft` case.
 
 use gradient_db::lookup::by_id;
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, change_evaluation_status,
+    report_evaluation_status,
 };
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Expr;
@@ -26,6 +30,7 @@ pub enum AbortKind {
 
 pub async fn abort_evaluation<C: ConnectionTrait>(
     db: &C,
+    bus: &EventBus,
     eval_id: EvaluationId,
     kind: AbortKind,
     abort: EvaluationAbortReasonWithUserIdAndReplacementId,
@@ -47,12 +52,19 @@ pub async fn abort_evaluation<C: ConnectionTrait>(
                 ),
         )
     };
-    if change_evaluation_status(db, eval_id, EvaluationStatus::ABORT, finished)
-        .await?
-        .is_none()
-    {
+    let Some(aborted) =
+        change_evaluation_status(db, eval_id, EvaluationStatus::ABORT, finished).await?
+    else {
         return Ok(false);
-    }
+    };
+    report_evaluation_status(
+        db,
+        bus,
+        &aborted,
+        EvaluationStatus::Aborted,
+        aborted.updated_at,
+    )
+    .await?;
 
     debug!(evaluation_id = %eval_id, ?kind, "evaluation marked aborted");
     Ok(true)
@@ -61,8 +73,11 @@ pub async fn abort_evaluation<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_entity::pending_delivery::PendingDeliveryKind;
     use gradient_fixtures::mock::mock_db;
-    use sea_orm::MockExecResult;
+    use gradient_fixtures::shape::shape;
+    use gradient_types::events::Event;
+    use gradient_types::events::evaluation::Phase;
 
     fn superseded() -> EvaluationAbortReasonWithUserIdAndReplacementId {
         EvaluationAbortReasonWithUserIdAndReplacementId::superseded(None)
@@ -84,26 +99,77 @@ mod tests {
         let db = mock_db()
             .append_query_results([vec![eval.clone()]])
             .into_connection();
-        let aborted = abort_evaluation(&db, eval.id, AbortKind::Hard, superseded())
-            .await
-            .unwrap();
+        let aborted = abort_evaluation(
+            &db,
+            &EventBus::default(),
+            eval.id,
+            AbortKind::Hard,
+            superseded(),
+        )
+        .await
+        .unwrap();
         assert!(!aborted, "a terminal evaluation is left alone");
     }
 
+    fn aborted_reports_of(
+        deliveries: &[gradient_entity::pending_delivery::Model],
+        evaluation: EvaluationId,
+    ) -> usize {
+        deliveries
+            .iter()
+            .filter(|row| row.kind == PendingDeliveryKind::Event)
+            .filter_map(|row| serde_json::from_value::<Event>(row.payload.clone()).ok())
+            .filter(|event| {
+                matches!(event, Event::EvaluationReported(reported)
+                    if reported.evaluation_id == evaluation && reported.phase == Phase::Aborted)
+            })
+            .count()
+    }
+
     #[tokio::test]
-    async fn soft_abort_marks_only_eval() {
-        let eval = make_eval(EvaluationStatus::Building);
-        let db = mock_db()
-            .append_query_results([vec![eval.clone()]])
-            .append_query_results([vec![eval.clone()]])
-            .append_exec_results([MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection();
-        let aborted = abort_evaluation(&db, eval.id, AbortKind::Soft, superseded())
-            .await
-            .unwrap();
-        assert!(aborted, "an active evaluation is marked aborted");
+    async fn aborting_records_the_aborted_status_report_once() {
+        for (status, kind) in [
+            (EvaluationStatus::Queued, AbortKind::Hard),
+            (EvaluationStatus::Building, AbortKind::Soft),
+        ] {
+            let evaluation = EvaluationId::now_v7();
+            let db = shape()
+                .evaluation(evaluation)
+                .evaluation_status(status)
+                .into_database()
+                .await;
+            let bus = EventBus::default();
+            let mut published = bus.subscribe();
+
+            let first = abort_evaluation(&db.connection(), &bus, evaluation, kind, superseded())
+                .await
+                .expect("the abort runs");
+            let second = abort_evaluation(&db.connection(), &bus, evaluation, kind, superseded())
+                .await
+                .expect("the abort runs");
+
+            let deliveries = db.rows::<gradient_entity::pending_delivery::Entity>().await;
+            let phase_events = db
+                .rows::<gradient_entity::phase_event::Entity>()
+                .await
+                .into_iter()
+                .filter(|row| {
+                    row.subject_id == evaluation.into_inner()
+                        && row.phase == i16::from(EvaluationStatus::Aborted)
+                })
+                .count();
+            let envelope = published.try_recv().expect("the abort is published");
+            db.finish().await;
+
+            assert_eq!((first, second), (true, false), "{status:?}");
+            assert_eq!(aborted_reports_of(&deliveries, evaluation), 1, "{status:?}");
+            assert_eq!(phase_events, 1, "{status:?}");
+            assert!(
+                matches!(&envelope.event, Event::EvaluationReported(reported)
+                    if reported.evaluation_id == evaluation && reported.phase == Phase::Aborted),
+                "{status:?}"
+            );
+            assert!(published.try_recv().is_err(), "{status:?}");
+        }
     }
 }

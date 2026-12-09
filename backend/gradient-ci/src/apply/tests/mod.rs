@@ -17,6 +17,7 @@ use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::mock::empty_db;
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_types::branch_key;
+use gradient_types::events::EventBus;
 use gradient_types::ids::CacheId;
 use gradient_types::triggers::TriggerType;
 use gradient_types::*;
@@ -53,12 +54,18 @@ async fn skips_when_same_commit_as_last_eval() {
             EvaluationStatus::Completed,
         )]])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
-        .append_query_results([vec![make_commit(prev_commit_id, same_hash.clone())]])
+        .append_query_results([vec![make_eval(
+            prev_eval_id,
+            task.id,
+            prev_commit_id,
+            EvaluationStatus::Completed,
+        )]])
         .into_connection();
 
     let trig = TaskTriggerId::now_v7();
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, same_hash, false),
     )
@@ -77,6 +84,7 @@ async fn time_trigger_bypasses_same_commit_check() {
     let trig = TaskTriggerId::now_v7();
 
     let db = mock_database_returning_task_row_for_lock(&task)
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
@@ -106,9 +114,14 @@ async fn time_trigger_bypasses_same_commit_check() {
         }])
         .into_connection();
 
-    let res = apply_trigger(&db, &task, input(trig, TriggerType::Time, same_hash, false))
-        .await
-        .unwrap();
+    let res = apply_trigger(
+        &db,
+        &EventBus::default(),
+        &task,
+        input(trig, TriggerType::Time, same_hash, false),
+    )
+    .await
+    .unwrap();
     assert!(matches!(res, ApplyOutcome::Created { .. }));
 }
 
@@ -132,6 +145,7 @@ async fn skip_concurrency_with_running_eval() {
     let trig = TaskTriggerId::now_v7();
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, vec![9u8; 20], false),
     )
@@ -159,12 +173,13 @@ async fn polling_with_in_flight_same_commit_skips_without_aborting() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
-        .append_query_results([vec![make_commit(running_commit_id, same_hash.clone())]])
+        .append_query_results([vec![running_eval.clone()]])
         .into_connection();
 
     let trig = TaskTriggerId::now_v7();
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, same_hash, false),
     )
@@ -185,6 +200,7 @@ async fn all_concurrency_creates_evaluation_alongside_running() {
     let new_hash = vec![9u8; 20];
 
     let db = mock_database_returning_task_row_for_lock(&task)
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_eval_worker(with_writable_cache(db))
@@ -210,6 +226,7 @@ async fn all_concurrency_creates_evaluation_alongside_running() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, new_hash, false),
     )
@@ -237,6 +254,7 @@ async fn unique_constraint_violation_returns_skipped_concurrency() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_eval_worker(with_writable_cache(db))
         .append_query_results([vec![make_commit(new_commit_id, vec![1u8; 20])]])
@@ -245,6 +263,7 @@ async fn unique_constraint_violation_returns_skipped_concurrency() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, vec![1u8; 20], false),
     )
@@ -266,6 +285,7 @@ async fn manual_bypasses_same_commit_check() {
     let trig = TaskTriggerId::now_v7();
 
     let db = mock_database_returning_task_row_for_lock(&task)
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
@@ -293,6 +313,7 @@ async fn manual_bypasses_same_commit_check() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, same_hash, true),
     )
@@ -322,10 +343,17 @@ async fn hard_abort_populates_aborted_fields() {
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([vec![running_eval.clone()]])
-        .append_exec_results([MockExecResult {
-            last_insert_id: 0,
-            rows_affected: 1,
-        }])
+        .append_query_results([vec![gradient_entity::phase_event::Model::default()]])
+        .append_exec_results([
+            MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            },
+            MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            },
+        ])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_eval_worker(with_writable_cache(db))
         .append_query_results([vec![make_commit(new_commit_id, new_hash.clone())]])
@@ -349,6 +377,7 @@ async fn hard_abort_populates_aborted_fields() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, new_hash, false),
     )
@@ -381,6 +410,7 @@ async fn apply_trigger_rolls_back_evaluation_insert_when_later_statement_fails()
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_eval_worker(with_writable_cache(db))
         .append_query_results([vec![make_commit(new_commit_id, new_hash.clone())]])
@@ -400,6 +430,7 @@ async fn apply_trigger_rolls_back_evaluation_insert_when_later_statement_fails()
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, new_hash, false),
     )
@@ -446,6 +477,7 @@ async fn no_writable_cache_parks_evaluation_in_waiting_no_cache() {
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::project_cache::Model>::new()])
         .append_query_results([vec![make_commit(new_commit_id, new_hash.clone())]])
         .append_query_results([vec![parked_eval.clone()]])
@@ -459,6 +491,7 @@ async fn no_writable_cache_parks_evaluation_in_waiting_no_cache() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, new_hash, false),
     )
@@ -504,6 +537,7 @@ async fn no_eval_capable_worker_parks_evaluation_in_waiting_workers() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_writable_cache(db)
         .append_query_results([Vec::<gradient_entity::worker_registration::Model>::new()])
@@ -520,6 +554,7 @@ async fn no_eval_capable_worker_parks_evaluation_in_waiting_workers() {
 
     let res = apply_trigger(
         &db,
+        &EventBus::default(),
         &task,
         input(trig, TriggerType::Polling, new_hash, false),
     )
@@ -563,7 +598,9 @@ async fn a_head_commit_asking_to_skip_creates_no_evaluation() {
         )
     };
 
-    let res = apply_trigger(&empty_db(), &task, applied).await.unwrap();
+    let res = apply_trigger(&empty_db(), &EventBus::default(), &task, applied)
+        .await
+        .unwrap();
     assert!(
         matches!(res, ApplyOutcome::SkippedByCommitMessage),
         "expected SkippedByCommitMessage, got {res:?}"
@@ -580,6 +617,7 @@ async fn a_trigger_not_honoring_the_skip_marker_still_creates_the_evaluation() {
     let trig = TaskTriggerId::now_v7();
 
     let db = mock_database_returning_task_row_for_lock(&task)
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
@@ -610,7 +648,9 @@ async fn a_trigger_not_honoring_the_skip_marker_still_creates_the_evaluation() {
         honors_skip_marker: false,
         ..input(trig, TriggerType::Polling, hash, true)
     };
-    let res = apply_trigger(&db, &task, applied).await.unwrap();
+    let res = apply_trigger(&db, &EventBus::default(), &task, applied)
+        .await
+        .unwrap();
     assert!(
         matches!(res, ApplyOutcome::Created { .. }),
         "expected Created, got {res:?}"
@@ -644,12 +684,24 @@ fn setup_evaluation_with_concurrency_policy(
         .worker_registration("w-reg")
 }
 
-async fn apply_trigger_to_seeded_evaluation(
+fn apply_input_for_push(branch: &str, hash: u8, manual: bool) -> ApplyInput {
+    ApplyInput {
+        trigger_id: None,
+        branch: branch.to_owned(),
+        ..input(
+            TaskTriggerId::now_v7(),
+            TriggerType::ReporterPush,
+            vec![hash; 20],
+            manual,
+        )
+    }
+}
+
+async fn apply_input_to_seeded_evaluation_task(
     db: &TestDatabase,
     seeded: EvaluationId,
-    branch: &str,
-    hash: u8,
-) -> (MEvaluation, Vec<EvaluationId>) {
+    applied: ApplyInput,
+) -> ApplyOutcome {
     let evaluation = db
         .find::<EEvaluation>(seeded)
         .await
@@ -658,19 +710,23 @@ async fn apply_trigger_to_seeded_evaluation(
         .find::<ETask>(evaluation.task.expect("the seeded evaluation has a task"))
         .await
         .expect("the task of the seeded evaluation");
-    let applied = ApplyInput {
-        trigger_id: None,
-        branch: branch.to_owned(),
-        ..input(
-            TaskTriggerId::now_v7(),
-            TriggerType::ReporterPush,
-            vec![hash; 20],
-            false,
-        )
-    };
-    match apply_trigger(&db.connection(), &task, applied)
+    apply_trigger(&db.connection(), &EventBus::default(), &task, applied)
         .await
         .expect("the trigger applies")
+}
+
+async fn apply_trigger_to_seeded_evaluation(
+    db: &TestDatabase,
+    seeded: EvaluationId,
+    branch: &str,
+    hash: u8,
+) -> (MEvaluation, Vec<EvaluationId>) {
+    match apply_input_to_seeded_evaluation_task(
+        db,
+        seeded,
+        apply_input_for_push(branch, hash, false),
+    )
+    .await
     {
         ApplyOutcome::Created {
             evaluation,
@@ -844,5 +900,112 @@ async fn all_policy_trigger_keeps_queued_evaluations() {
             "{id}"
         );
     }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_skips_automatic_trigger_for_evaluated_commit() {
+    let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let main = branch_key::branch("main");
+    let shape = setup_evaluation_with_concurrency_policy(older, ConcurrencyPolicy::Auto)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Completed)
+        .commit_hash(&[0xB1; 20]);
+    let db = add_evaluation_same_task(shape, newer, older, &main, EvaluationStatus::Queued, false)
+        .commit_hash(&[0xB2; 20])
+        .into_database()
+        .await;
+
+    for hash in [0xB2, 0xB1] {
+        let outcome = apply_input_to_seeded_evaluation_task(
+            &db,
+            older,
+            apply_input_for_push(&main, hash, false),
+        )
+        .await;
+        assert!(
+            matches!(outcome, ApplyOutcome::SkippedSameCommit),
+            "{hash:#x}: expected SkippedSameCommit, got {outcome:?}"
+        );
+    }
+
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, newer).await,
+        (EvaluationStatus::Queued, None)
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_manual_run_keeps_queued_evaluations() {
+    let (older, queued) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let main = branch_key::branch("main");
+    let shape = setup_evaluation_with_concurrency_policy(older, ConcurrencyPolicy::Auto)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Completed)
+        .commit_hash(&[0xC1; 20]);
+    let db = add_evaluation_same_task(shape, queued, older, &main, EvaluationStatus::Queued, false)
+        .commit_hash(&[0xC2; 20])
+        .into_database()
+        .await;
+
+    for hash in [0xC3, 0xC1] {
+        let outcome = apply_input_to_seeded_evaluation_task(
+            &db,
+            older,
+            apply_input_for_push(&main, hash, true),
+        )
+        .await;
+        let ApplyOutcome::Created {
+            evaluation,
+            aborted_evaluations,
+        } = outcome
+        else {
+            panic!("{hash:#x}: expected Created, got {outcome:?}");
+        };
+        assert_eq!(aborted_evaluations, [], "{hash:#x}");
+        assert!(evaluation.is_manual, "{hash:#x}");
+    }
+
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, queued).await,
+        (EvaluationStatus::Queued, None)
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_keeps_manual_evaluation_queued() {
+    let (manual, automatic) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let main = branch_key::branch("main");
+    let shape = setup_evaluation_with_concurrency_policy(manual, ConcurrencyPolicy::Auto)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Queued)
+        .evaluation_option(|e| e.is_manual = true)
+        .commit_hash(&[0xD1; 20]);
+    let db = add_evaluation_same_task(
+        shape,
+        automatic,
+        manual,
+        &main,
+        EvaluationStatus::Queued,
+        true,
+    )
+    .commit_hash(&[0xD2; 20])
+    .into_database()
+    .await;
+
+    let (newest, aborted) = apply_trigger_to_seeded_evaluation(&db, manual, &main, 0xD3).await;
+
+    assert_eq!(aborted, [automatic]);
+    assert!(!newest.is_manual);
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, manual).await,
+        (EvaluationStatus::Queued, None)
+    );
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, automatic).await,
+        (EvaluationStatus::Aborted, Some(newest.id))
+    );
     db.finish().await;
 }

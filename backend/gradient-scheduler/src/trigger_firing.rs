@@ -370,6 +370,7 @@ pub(crate) async fn apply_to_task(
     let (msg, author) = metadata.unwrap_or_default();
     let outcome = apply_trigger(
         &scheduler.db.worker_db,
+        &scheduler.db.events,
         task,
         ApplyInput {
             trigger_id: Some(trig.id),

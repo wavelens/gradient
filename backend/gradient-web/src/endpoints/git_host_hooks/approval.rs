@@ -195,6 +195,7 @@ pub(super) async fn approve_approval_and_start_approved_commit_evaluation(
     let (approved, apply_result) =
         match approve_pending_fork_pull_request_approval_and_apply_trigger_in_transaction(
             &ci.db.web_db,
+            &ci.db.events,
             &task,
             approval,
             maintainer_login,
@@ -289,6 +290,7 @@ async fn record_approval_approved_without_evaluation_when_no_path_filter_match(
 /// An approval row can remain pending. The same transaction must also create the evaluation. The only exception is a path filter of the trigger with no matching changed file. The caller can then mark the row approved without an evaluation.
 async fn approve_pending_fork_pull_request_approval_and_apply_trigger_in_transaction(
     db: &WebDb,
+    bus: &gradient_types::events::EventBus,
     task: &MTask,
     approval: PullRequestApprovalId,
     maintainer_login: &str,
@@ -301,7 +303,7 @@ async fn approve_pending_fork_pull_request_approval_and_apply_trigger_in_transac
     else {
         return Ok(None);
     };
-    let applied = apply_trigger(&transaction, task, input).await?;
+    let applied = apply_trigger(&transaction, bus, task, input).await?;
     if matches!(applied, ApplyOutcome::Created { .. }) {
         transaction.commit().await?;
     }

@@ -12,6 +12,7 @@ use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, stamp_superseded_by_on_aborted_evaluations,
 };
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
+use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
@@ -23,6 +24,7 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
 /// cannot persist is no transient miss, and re-triggering would loop.
 pub async fn trigger_drv_recovery<C: ConnectionTrait>(
     db: &C,
+    bus: &EventBus,
     task: &MTask,
     stuck: &MEvaluation,
 ) -> Result<MEvaluation, TriggerError> {
@@ -30,6 +32,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
     // evaluation must leave the active set before the insert.
     abort_evaluation(
         db,
+        bus,
         stuck.id,
         AbortKind::Soft,
         EvaluationAbortReasonWithUserIdAndReplacementId::superseded(None),
@@ -59,6 +62,7 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
             .allows_project_credentials_and_privileged_actions,
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
+        is_manual: stuck.is_manual,
         ..Default::default()
     }
     .into_active_model();

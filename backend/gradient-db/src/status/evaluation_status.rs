@@ -11,6 +11,7 @@ use crate::sql::StatusWrite;
 use chrono::NaiveDateTime;
 use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
 use gradient_entity::transition::Transition;
+use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, UpdateMany};
@@ -217,7 +218,14 @@ async fn update_evaluation_status_only_if_changed(
             e
         });
 
-    report_evaluation_status(ctx, &updated_eval, event_status, now).await?;
+    report_evaluation_status(
+        &ctx.worker_db,
+        &ctx.events,
+        &updated_eval,
+        event_status,
+        now,
+    )
+    .await?;
     Ok(Some(updated_eval))
 }
 
@@ -289,7 +297,8 @@ pub async fn reopen_evaluation_for_exec_job(
 
     crate::evaluations::counters::recount_evaluations(&ctx.worker_db, &[evaluation.id]).await?;
     report_evaluation_status(
-        ctx,
+        &ctx.worker_db,
+        &ctx.events,
         evaluation,
         EvaluationStatus::Building,
         gradient_types::now(),
@@ -298,15 +307,16 @@ pub async fn reopen_evaluation_for_exec_job(
     Ok(true)
 }
 
-async fn report_evaluation_status(
-    ctx: &DbContext,
+pub async fn report_evaluation_status<C: ConnectionTrait>(
+    db: &C,
+    bus: &EventBus,
     evaluation: &MEvaluation,
     status: EvaluationStatus,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
     crate::deliveries::events::record(
-        &ctx.worker_db,
-        &ctx.events,
+        db,
+        bus,
         gradient_types::events::evaluation::Reported {
             evaluation_id: evaluation.id,
             phase: gradient_types::events::evaluation::Phase::from(status),
@@ -318,7 +328,7 @@ async fn report_evaluation_status(
     .await?;
 
     record_phase_event(
-        &ctx.worker_db,
+        db,
         PhaseSubjectKind::Evaluation,
         evaluation.id.into_inner(),
         i16::from(status),

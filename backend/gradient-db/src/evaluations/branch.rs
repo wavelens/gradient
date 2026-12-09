@@ -7,7 +7,8 @@
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait,
 };
 
 fn on_branch(task: TaskId, branch: &str) -> Condition {
@@ -48,6 +49,23 @@ pub async fn newest_on_branch<C: ConnectionTrait>(
         .filter(on_branch(task, branch))
         .order_by_desc(CEvaluation::CreatedAt)
         .order_by_desc(CEvaluation::Id)
+        .one(db)
+        .await
+}
+
+pub async fn evaluation_for_commit_on_branch<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    branch: &str,
+    commit_hash: &[u8],
+) -> Result<Option<MEvaluation>, DbErr> {
+    EEvaluation::find()
+        .join(
+            JoinType::InnerJoin,
+            gradient_entity::evaluation::Relation::Commit.def(),
+        )
+        .filter(on_branch(task, branch))
+        .filter(CCommit::Hash.eq(commit_hash.to_vec()))
         .one(db)
         .await
 }

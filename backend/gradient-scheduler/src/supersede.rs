@@ -75,7 +75,7 @@ impl Scheduler {
         for older in superseded_by(&newer, task.concurrency, &active) {
             let replaced =
                 EvaluationAbortReasonWithUserIdAndReplacementId::superseded(Some(evaluation));
-            if abort_evaluation(db, older, AbortKind::Hard, replaced).await? {
+            if abort_evaluation(db, &self.db.events, older, AbortKind::Hard, replaced).await? {
                 info!(evaluation_id = %older, newer = %evaluation, "aborting an evaluation a newer evaluation of its branch supersedes");
                 self.stop_aborted_evaluation(older, true).await;
             }

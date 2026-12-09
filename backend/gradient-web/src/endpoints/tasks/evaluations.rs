@@ -369,6 +369,7 @@ async fn evaluate_commit(
         Some(started_by),
         walk_mode,
         false,
+        true,
         &gradient_ci::EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await

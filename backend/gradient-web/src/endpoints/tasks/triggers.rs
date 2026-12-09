@@ -723,7 +723,7 @@ async fn apply_now(
     task: &MTask,
     input: ApplyInput,
 ) -> WebResult<FireOutcome> {
-    let outcome = apply_trigger(&db.web_db, task, input)
+    let outcome = apply_trigger(&db.web_db, &db.events, task, input)
         .await
         .context("apply the trigger")?;
 
