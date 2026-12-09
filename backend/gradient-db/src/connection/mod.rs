@@ -69,6 +69,8 @@ fn make_connect_options(
             crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME,
             isolate_projects,
         )])
+        // JIT can spend seconds compiling recursive graph walks, because cost estimates hit millions, but actual execution time is milliseconds.
+        .options([("jit", "off")])
     });
 
     Ok(opt)
