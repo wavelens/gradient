@@ -280,10 +280,15 @@ pub struct ScoredBuild<'a> {
     pub is_fixed_output: bool,
     pub pname: Option<&'a str>,
     closure_size: Option<i64>,
+    critical_path_seconds: f64,
     estimate: &'a BuildEstimate,
 }
 
 impl<'a> ScoredBuild<'a> {
+    pub fn critical_path_seconds(&self) -> f64 {
+        self.critical_path_seconds
+    }
+
     pub fn is_fetch(&self) -> bool {
         self.is_fixed_output || self.architecture == gradient_types::BUILTIN_ARCH
     }
@@ -337,6 +342,7 @@ impl<'a> ScoredJob<'a> {
         is_fixed_output: bool,
         pname: Option<&'a str>,
         closure_size: Option<i64>,
+        critical_path_seconds: f64,
         estimate: &'a BuildEstimate,
     ) -> Self {
         Self {
@@ -348,6 +354,7 @@ impl<'a> ScoredJob<'a> {
                 is_fixed_output,
                 pname,
                 closure_size,
+                critical_path_seconds,
                 estimate,
             }),
         }

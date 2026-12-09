@@ -130,6 +130,7 @@ mod tests {
             false,
             None,
             None,
+            0.0,
             Box::leak(Box::new(estimate)),
         )
     }
@@ -166,6 +167,7 @@ mod tests {
             false,
             None,
             None,
+            0.0,
             &NO_ESTIMATE,
         )
     }

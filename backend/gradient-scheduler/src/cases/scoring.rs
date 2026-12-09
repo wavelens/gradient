@@ -502,6 +502,7 @@ fn upload_estimate(
         false,
         None,
         None,
+        0.0,
         &estimate,
     );
     let context = JobContext {
@@ -882,6 +883,7 @@ fn download_estimate(
         false,
         None,
         None,
+        0.0,
         &estimate,
     );
     let context = JobContext {

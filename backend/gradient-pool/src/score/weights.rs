@@ -51,6 +51,9 @@ pub const EXEC_WAIT_POINTS_PER_SEC: f64 = 1.0;
 pub const EXEC_WAIT_TIME_CAP: f64 = 3600.0;
 pub const EXEC_WARM_GUEST_HOLD_ROUNDS: u32 = 2;
 
+pub const CRITICAL_PATH_WAIT_TIME_GAIN: f64 = 2.0;
+pub const CRITICAL_PATH_SCORE_CAP: f64 = 4000.0;
+
 pub const QOS_PRIORITIZED: f64 = 5000.0;
 pub const QOS_BUILD_REQUEST: f64 = 1000.0;
 pub const QOS_IFD: f64 = 1000.0;
