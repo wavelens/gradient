@@ -26,7 +26,7 @@ use axum::Extension;
 use axum::Json;
 use axum::extract::State;
 pub use gradient_api_types::{CacheResponse, MakeCacheRequest, PatchCacheRequest};
-use gradient_core::ServerState;
+use gradient_core::{CacheCreationLimit, ServerState};
 use gradient_db::access::CacheRoleAndPermissionMask;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::project_cache::CacheSubscriptionMode;
@@ -176,7 +176,15 @@ pub async fn put(
     JsonBody(body): JsonBody<MakeCacheRequest>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
     reject_api_key_authentication(api_key.as_ref())?;
-    ensure_can_create_cache(&state, &user).await?;
+    if let Some(refusal) = cache_creation_refusal(
+        &state.config,
+        &*state.extensions.cache_creation_limit,
+        &user,
+    )
+    .await?
+    {
+        return Err(refusal);
+    }
 
     let max_storage_gb = validate_max_storage_gb(body.max_storage_gb.unwrap_or(0))?;
 
@@ -230,26 +238,15 @@ pub async fn put(
     )))
 }
 
-async fn ensure_can_create_cache(state: &ServerState, user: &MUser) -> WebResult<()> {
-    match cache_creation_refusal(state, user).await? {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
-    }
-}
-
 pub(crate) async fn cache_creation_refusal(
-    state: &ServerState,
+    config: &RuntimeConfig,
+    cache_creation_limit: &dyn CacheCreationLimit,
     user: &MUser,
 ) -> WebResult<Option<WebError>> {
-    if let Err(refusal) = require_create_permission(state.config.permissions.create_cache, user) {
+    if let Err(refusal) = require_create_permission(config.permissions.create_cache, user) {
         return Ok(Some(refusal));
     }
-    if !state
-        .extensions
-        .cache_creation_limit
-        .allows_another_cache(user)
-        .await?
-    {
+    if !cache_creation_limit.allows_another_cache(user).await? {
         return Ok(Some(CacheRefusal::CacheLimitReached.into()));
     }
     Ok(None)

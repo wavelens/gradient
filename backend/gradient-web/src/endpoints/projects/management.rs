@@ -14,8 +14,8 @@ use crate::authorization::{ApiKeyContext, MaybeApiKey};
 use crate::endpoints::access::{TeamNameAndDisplayName, team_names};
 use crate::endpoints::membership::load_permission_mask_by_role_id;
 use crate::endpoints::projects::project_creation::{
-    after_create_from_repository_commit, create_repository_task_cache_and_evaluation,
-    resolve_project_names,
+    UserWithApiKey, after_create_from_repository_commit,
+    create_repository_task_cache_and_evaluation, resolve_project_names,
 };
 use crate::endpoints::tasks::management::parse_task_repository_url;
 use crate::endpoints::teams::grants::{
@@ -240,7 +240,7 @@ pub async fn put(
     Extension(MaybeApiKey(api_key)): Extension<MaybeApiKey>,
     JsonBody(body): JsonBody<MakeProjectRequest>,
 ) -> WebResult<Json<BaseResponse<CreateProjectResponse>>> {
-    ensure_can_create_project(&state, &user, api_key.as_ref())?;
+    ensure_can_create_project(&state.config, &user, api_key.as_ref())?;
     if body.repository_url.is_some() {
         ensure_can_create_project_from_repository_url(api_key.as_ref())?;
     }
@@ -289,10 +289,13 @@ pub async fn put(
         Some(repository_url) => Some(
             create_repository_task_cache_and_evaluation(
                 &tx,
-                &state,
+                &state.db(),
+                &*state.extensions.cache_creation_limit,
                 &audit,
-                &user,
-                api_key.as_ref(),
+                UserWithApiKey {
+                    user: &user,
+                    api_key: api_key.as_ref(),
+                },
                 &created.project,
                 repository_url,
             )
@@ -313,7 +316,8 @@ pub async fn put(
         .as_ref()
         .map(|start| start.task.name.clone());
     if let Some(repository_start) = repository_start {
-        after_create_from_repository_commit(&state, &scheduler, &audit, repository_start).await;
+        after_create_from_repository_commit(&state.db(), &scheduler, &audit, repository_start)
+            .await;
     }
 
     let url = frontend_page_urls::project(&state.config.server.frontend_url, &project.name);
@@ -343,7 +347,7 @@ fn ensure_can_create_project_from_repository_url(api_key: Option<&ApiKeyContext>
 }
 
 fn ensure_can_create_project(
-    state: &ServerState,
+    config: &RuntimeConfig,
     user: &MUser,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<()> {
@@ -356,7 +360,7 @@ fn ensure_can_create_project(
             SharedRefusal::MissingPermission.into()
         });
     }
-    require_create_permission(state.config.permissions.create_project, user)
+    require_create_permission(config.permissions.create_project, user)
 }
 
 pub(crate) struct NewProjectWithGrants {

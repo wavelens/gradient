@@ -36,7 +36,7 @@ use axum::http::HeaderMap;
 use gradient_ci::CiContext;
 use gradient_ci::actions::decrypt_secret_with_file;
 use gradient_ci::verify_github_signature;
-use gradient_core::ServerState;
+use gradient_core::{FlakeNixAnswerCache, ServerState};
 use gradient_db::git_host_connections::GitHostConnectionOwnerByDatabaseId;
 use gradient_git_host::WebhookEventKind;
 use gradient_scheduler::Scheduler;
@@ -93,21 +93,29 @@ pub async fn github_app_webhook(
     body: Bytes,
 ) -> WebResult<Json<BaseResponse<IncomingWebhookResponse>>> {
     let mut log = DeliveryLog::default();
-    let result =
-        handle_github_app_webhook(&state, &scheduler, peer, &headers, &body, &mut log).await;
+    let result = handle_github_app_webhook(
+        &state.ci(),
+        &state.memory.flake_nix_presence,
+        &scheduler,
+        peer,
+        &headers,
+        &body,
+        &mut log,
+    )
+    .await;
     log.record(&state.web_db, &result).await;
     result.map(ok_json)
 }
 
 async fn handle_github_app_webhook(
-    state: &Arc<ServerState>,
+    ci: &CiContext,
+    flake_nix_presence: &Arc<FlakeNixAnswerCache>,
     scheduler: &Arc<Scheduler>,
     peer: Option<std::net::SocketAddr>,
     headers: &HeaderMap,
     body: &Bytes,
     log: &mut DeliveryLog,
 ) -> WebResult<IncomingWebhookResponse> {
-    let ci = &state.ci();
     let Some(github_app) = ci.db.config.github_app.clone() else {
         warn!(
             "GitHub App webhook received but GitHub App is not fully configured \
@@ -155,7 +163,8 @@ async fn handle_github_app_webhook(
                 let outcome =
                     route_github_app_push(ci, scheduler, &log.connections, parsed.clone()).await;
                 log.repository_task_check_started = auto_add_untracked_repository(
-                    state,
+                    ci,
+                    flake_nix_presence,
                     scheduler,
                     &log.connections,
                     body,
@@ -176,7 +185,8 @@ async fn handle_github_app_webhook(
                 route_github_app_pr(ci, scheduler, &log.connections, parsed.clone()).await;
             if adds_tasks {
                 log.repository_task_check_started = auto_add_untracked_repository(
-                    state,
+                    ci,
+                    flake_nix_presence,
                     scheduler,
                     &log.connections,
                     body,
@@ -213,7 +223,7 @@ async fn handle_github_app_webhook(
             {
                 let installer = payload.sender_id();
                 let added = payload.repositories_added();
-                let audit = Audit::new(state.db(), RequestInfo::default());
+                let audit = Audit::new(ci.db.clone(), RequestInfo::default());
                 if let Err(e) = link_installed_repositories(
                     ci.db.web_db.inner(),
                     &audit,
@@ -225,7 +235,12 @@ async fn handle_github_app_webhook(
                 {
                     warn!(error = %e, connection = %connection.id, "Failed to link existing tasks to the installation of the GitHub App that was added to the repository.");
                 }
-                spawn_added_repository_evaluations(Arc::clone(state), connection, added);
+                spawn_added_repository_evaluations(
+                    ci.db.clone(),
+                    Arc::clone(flake_nix_presence),
+                    connection,
+                    added,
+                );
             }
             IncomingWebhookResponse::empty(&event)
         }
@@ -294,7 +309,8 @@ impl ParsedTaskCreatingEvent {
 }
 
 async fn auto_add_untracked_repository(
-    state: &Arc<ServerState>,
+    ci: &CiContext,
+    flake_nix_presence: &Arc<FlakeNixAnswerCache>,
     scheduler: &Arc<Scheduler>,
     connections: &[GitHostConnectionId],
     body: &[u8],
@@ -303,7 +319,7 @@ async fn auto_add_untracked_repository(
     let Some(repository) = repository_to_add_from_webhook(body, event.commit_hash()) else {
         return false;
     };
-    let connections = match auto_add_task_connections(&state.web_db, connections, &repository).await
+    let connections = match auto_add_task_connections(&ci.db.web_db, connections, &repository).await
     {
         Ok(connections) if !connections.is_empty() => connections,
         Ok(_) => return false,
@@ -312,17 +328,18 @@ async fn auto_add_untracked_repository(
             return false;
         }
     };
-    let state = Arc::clone(state);
+    let ci = ci.clone();
+    let flake_nix_presence = Arc::clone(flake_nix_presence);
     let scheduler = Arc::clone(scheduler);
-    let shutdown = state.shutdown.clone();
+    let shutdown = ci.db.shutdown.clone();
     shutdown.spawn(async move {
-        let flake = GitHubAppInstallationTokenApiCall::new(&state);
+        let flake = GitHubAppInstallationTokenApiCall::new(&ci.db, &flake_nix_presence);
         for connection in connections {
-            match create_task_for_new_repository(&state, &flake, connection, &repository).await {
+            match create_task_for_new_repository(&ci.db, &flake, connection, &repository).await {
                 // Concurrent events for the same repository can add the task first. That task didn't exist at routing time. This event must still reach that task.
                 Ok(RepoTaskOutcome::Created(_) | RepoTaskOutcome::AlreadyTracked) => {
                     event
-                        .route_event_with_connection(&state.ci(), &scheduler, connection)
+                        .route_event_with_connection(&ci, &scheduler, connection)
                         .await;
                 }
                 Ok(_) => {}

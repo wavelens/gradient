@@ -17,13 +17,14 @@ use crate::helpers::OptionExt;
 use crate::resource::Resource;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
-use gradient_core::{FlakeNixAnswerCache, ServerState};
+use gradient_core::FlakeNixAnswerCache;
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryGrantCheck, NewGitHostConnectionRepositoryGrant,
     check_git_host_connection_task_repository_access_with_grants,
     check_git_host_connection_task_repository_access_without_grants,
 };
 use gradient_db::lookup::{by_id, lock_for_admin_change};
+use gradient_db::{DbContext, WebDb};
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
 use gradient_git_host::InstallationTokenClient;
 use gradient_types::consts::DEFAULT_TASK_WILDCARD;
@@ -53,12 +54,12 @@ pub(super) struct GitHubAppInstallationTokenApiCall<'a> {
 }
 
 impl<'a> GitHubAppInstallationTokenApiCall<'a> {
-    pub(super) fn new(state: &'a ServerState) -> Self {
+    pub(super) fn new(db: &'a DbContext, flake_nix_presence: &'a FlakeNixAnswerCache) -> Self {
         Self {
-            http: &state.user_supplied_url_http_client,
-            app: state.config.github_app.as_ref(),
+            http: &db.user_supplied_url_http_client,
+            app: db.config.github_app.as_ref(),
             installation_clients: Mutex::default(),
-            flake_nix_presence: &state.memory.flake_nix_presence,
+            flake_nix_presence,
         }
     }
 
@@ -162,12 +163,12 @@ pub(super) enum RepoTaskOutcome {
 }
 
 pub(super) async fn create_task_for_new_repository(
-    state: &ServerState,
+    db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: GitHostConnectionId,
     repository: &RepositoryToAdd,
 ) -> WebResult<RepoTaskOutcome> {
-    let Some(row) = by_id::<EGitHostConnection, _>(&state.web_db, connection).await? else {
+    let Some(row) = by_id::<EGitHostConnection, _>(&db.web_db, connection).await? else {
         return Ok(RepoTaskOutcome::NoProjectForNewRepo);
     };
     let (Some(_), Some(installation_id)) = (row.auto_add_project_id, row.github_installation_id)
@@ -175,7 +176,7 @@ pub(super) async fn create_task_for_new_repository(
         return Ok(RepoTaskOutcome::NoProjectForNewRepo);
     };
     let url = repository.url();
-    if task_builds_repo_url(&state.web_db, &url, &row).await? {
+    if task_builds_repo_url(&db.web_db, &url, &row).await? {
         return Ok(RepoTaskOutcome::AlreadyTracked);
     }
     if !flake
@@ -189,10 +190,9 @@ pub(super) async fn create_task_for_new_repository(
         return Ok(RepoTaskOutcome::NoFlakeNix);
     }
 
-    let audit = Audit::new(state.db(), RequestInfo::default());
-    let tx = state.web_db.inner().begin().await?;
-    let outcome =
-        create_task_for_untracked_repository(&tx, state, &audit, connection, &url).await?;
+    let audit = Audit::new(db.clone(), RequestInfo::default());
+    let tx = db.web_db.inner().begin().await?;
+    let outcome = create_task_for_untracked_repository(&tx, db, &audit, connection, &url).await?;
     tx.commit().await?;
     if let RepoTaskOutcome::Created(task) = &outcome {
         write_task_creation_audit_log(&audit, task).await;
@@ -237,30 +237,33 @@ async fn task_builds_repo_url(
 }
 
 pub(super) fn spawn_added_repository_evaluations(
-    state: Arc<ServerState>,
+    db: DbContext,
+    flake_nix_presence: Arc<FlakeNixAnswerCache>,
     connection: MGitHostConnection,
     repositories: Vec<GitHubRepository>,
 ) {
     if connection.auto_add_project_id.is_none() || repositories.is_empty() {
         return;
     }
-    let shutdown = state.shutdown.clone();
+    let shutdown = db.shutdown.clone();
     shutdown.spawn(async move {
-        let flake = GitHubAppInstallationTokenApiCall::new(&state);
-        queue_added_repository_evaluations(&state, &flake, &connection, repositories).await;
+        let flake = GitHubAppInstallationTokenApiCall::new(&db, &flake_nix_presence);
+        queue_added_repository_evaluations(&db, &flake, &connection, repositories).await;
     });
 }
 
 async fn queue_added_repository_evaluations(
-    state: &ServerState,
+    db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: &MGitHostConnection,
     repositories: Vec<GitHubRepository>,
 ) {
     for repository in repositories.into_iter().map(RepositoryToAdd::from) {
         let queued =
-            match create_task_for_new_repository(state, flake, connection.id, &repository).await {
-                Ok(RepoTaskOutcome::Created(task)) => queue_first_evaluation_of(state, &task).await,
+            match create_task_for_new_repository(db, flake, connection.id, &repository).await {
+                Ok(RepoTaskOutcome::Created(task)) => {
+                    queue_first_evaluation_of(&db.web_db, &task).await
+                }
                 Ok(_) => Ok(()),
                 Err(e) => Err(e),
             };
@@ -270,8 +273,8 @@ async fn queue_added_repository_evaluations(
     }
 }
 
-async fn queue_first_evaluation_of(state: &ServerState, task: &MTask) -> WebResult<()> {
-    let tx = state.web_db.inner().begin().await?;
+async fn queue_first_evaluation_of(web_db: &WebDb, task: &MTask) -> WebResult<()> {
+    let tx = web_db.inner().begin().await?;
     queue_first_evaluation(&tx, task).await?;
     tx.commit().await?;
     Ok(())
@@ -279,7 +282,7 @@ async fn queue_first_evaluation_of(state: &ServerState, task: &MTask) -> WebResu
 
 async fn create_task_for_untracked_repository(
     tx: &DatabaseTransaction,
-    state: &ServerState,
+    db: &DbContext,
     audit: &Audit,
     connection: GitHostConnectionId,
     url: &str,
@@ -303,7 +306,7 @@ async fn create_task_for_untracked_repository(
     ensure_repository_grant(tx, &connection, &project, url).await?;
     let task = create_task_with_triggers(
         tx,
-        state,
+        db,
         audit,
         &user,
         &project,
@@ -384,7 +387,7 @@ mod tests {
     use gradient_fixtures::{rows, test_date};
     use gradient_test_support::state::TestState;
     use sea_orm::DatabaseConnection;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     struct FixedFlakeFileAnswerRecorder {
         has_flake: bool,
@@ -452,11 +455,12 @@ mod tests {
         (project, connection)
     }
 
-    fn state_of(db: &DatabaseConnection) -> Arc<ServerState> {
+    fn state_of(db: &DatabaseConnection) -> DbContext {
         TestState::new()
             .web_db(db.clone())
             .worker_db(db.clone())
             .build()
+            .db()
     }
 
     fn infra_at(git_ref: Option<&str>) -> RepositoryToAdd {

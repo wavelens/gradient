@@ -19,8 +19,8 @@ use axum::{Extension, Json};
 pub use gradient_api_types::{CacheSubscriptionItem, SubscribeCacheRequest, SubscriptionStatus};
 use gradient_ci::CiContext;
 use gradient_core::ServerState;
-use gradient_db::WebDb;
 use gradient_db::lookup::by_ids;
+use gradient_db::{DbContext, WebDb};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_notify::{SubscriptionEvent, SubscriptionMail};
 use gradient_scheduler::Scheduler;
@@ -266,7 +266,7 @@ pub async fn post_project_subscribe_cache(
 
     let subscription =
         insert_project_cache_subscription(state.web_db.inner(), &project, &cache, mode).await?;
-    on_cache_subscription_committed(&state, &scheduler, &audit, &subscription).await;
+    on_cache_subscription_committed(&state.db(), &scheduler, &audit, &subscription).await;
 
     Ok(ok_json("Cache subscribed".to_string()))
 }
@@ -292,7 +292,7 @@ pub(crate) async fn insert_project_cache_subscription(
 }
 
 pub(crate) async fn on_cache_subscription_committed(
-    state: &ServerState,
+    db: &DbContext,
     scheduler: &Scheduler,
     audit: &Audit,
     subscription: &MProjectCache,
@@ -300,12 +300,12 @@ pub(crate) async fn on_cache_subscription_committed(
     let project = subscription.project;
     let writes_to_cache = subscription.mode.writes_build_outputs_to_cache();
 
-    reauth_project_workers(&state.web_db, scheduler, project).await;
+    reauth_project_workers(&db.web_db, scheduler, project).await;
 
     // Re-queue the evaluations parked with `WaitingReason::NoCache`. Only ReadWrite and WriteOnly
     // subscriptions unblock builds. ReadOnly subscriptions leave the project without a push target.
     if writes_to_cache
-        && let Err(e) = gradient_ci::unpark_no_cache_for_project(&state.web_db, project).await
+        && let Err(e) = gradient_ci::unpark_no_cache_for_project(&db.web_db, project).await
     {
         tracing::warn!(
             error = %e,
@@ -315,7 +315,7 @@ pub(crate) async fn on_cache_subscription_committed(
     }
 
     if writes_to_cache {
-        state.wake.run_signature_backfill_now.notify_one();
+        db.wake.run_signature_backfill_now.notify_one();
     }
     audit
         .write(

@@ -237,7 +237,7 @@ pub async fn put(
     .await?;
 
     let tx = state.web_db.inner().begin().await?;
-    let task = create_task_with_triggers(&tx, &state, &audit, &user, &project, body).await?;
+    let task = create_task_with_triggers(&tx, &state.db(), &audit, &user, &project, body).await?;
     tx.commit().await?;
 
     write_task_creation_audit_log(&audit, &task).await;
@@ -251,7 +251,7 @@ pub async fn put(
 
 pub(crate) async fn create_task_with_triggers(
     tx: &DatabaseTransaction,
-    state: &ServerState,
+    db: &DbContext,
     audit: &Audit,
     user: &MUser,
     project: &MProject,
@@ -283,10 +283,7 @@ pub(crate) async fn create_task_with_triggers(
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
         tx,
         &GitHubPushGrantInputs {
-            github: &GitHubAppRepositoryGrant::new(
-                &state.user_supplied_url_http_client,
-                &state.config,
-            ),
+            github: &GitHubAppRepositoryGrant::new(&db.user_supplied_url_http_client, &db.config),
             audit,
             user: user.id,
         },
@@ -320,7 +317,7 @@ pub(crate) async fn create_task_with_triggers(
             last_check_at: *NULL_TIME,
             created_by: user.id,
             created_at: now,
-            keep_evaluations: state.config.eval.default_keep_evaluations(),
+            keep_evaluations: db.config.eval.default_keep_evaluations(),
             concurrency: body.concurrency.unwrap_or_default(),
             wait_for_workers: body.wait_for_workers.unwrap_or(false),
             retry_failed_builds: body.retry_failed_builds.unwrap_or(true),
