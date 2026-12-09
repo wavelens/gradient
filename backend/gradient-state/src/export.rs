@@ -427,7 +427,9 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 auto_add_project: c
                     .auto_add_project_id
                     .map(|id| name_or_blank(&project_name, id)),
-                auto_add_task_defaults: c.auto_add_task_defaults.clone().into(),
+                auto_add_task_defaults: (c.auto_add_task_defaults
+                    != gradient_types::git_host::AutoAddedTaskDefaults::default())
+                .then(|| c.auto_add_task_defaults.clone().into()),
                 created_by: name_or_blank(&username, c.created_by),
             },
         );

@@ -667,7 +667,7 @@
       };
 
       auto_add_task_defaults = mkOption {
-        type = types.submodule {
+        type = types.nullOr (types.submodule {
           options = {
             wildcard = mkOption {
               type = types.nonEmptyListOf types.str;
@@ -685,10 +685,10 @@
               description = "Triggers of tasks added for new repositories. The first trigger is the default trigger. The `type` and `config` options are the same as task triggers, except `post_request`, because that trigger type needs a secret.";
             };
           };
-        };
-        default = { };
+        });
+        default = null;
         description = ''
-          Settings for new tasks in project `auto_add_project`. New repositories each get one such task from Gradient. Changes apply only to tasks that appear later. Existing tasks keep their values. Only `git_host_type = "github"` can change these settings.
+          Settings for new tasks in project `auto_add_project`. Gradient can add one such task for each new repository. Server defaults for `null` are wildcard `packages.*.*`, `checks.*.*`, `devShells.*.*`, `nixosConfigurations.*.config.system.build.toplevel` and commit status reporting on. Trigger settings are `reporter_push` and `reporter_pull_request`. Changes apply only to tasks that Gradient can add later. Existing tasks keep their values. Only `git_host_type = "github"` can set these options.
         '';
       };
 

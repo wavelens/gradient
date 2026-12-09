@@ -127,10 +127,13 @@ impl<'a> StateApplicator<'a> {
 
             let auto_add_task_defaults = state_connection
                 .auto_add_task_defaults
-                .to_auto_added_task_defaults()
+                .as_ref()
+                .map(crate::config::StateAutoAddedTaskDefaults::to_auto_added_task_defaults)
+                .transpose()
                 .map_err(|e| {
                     format!("Invalid auto_add_task_defaults for Git host connection `{label}`: {e}")
-                })?;
+                })?
+                .unwrap_or_default();
 
             let display_name = state_connection
                 .display_name
@@ -432,14 +435,14 @@ mod tests {
             installation_id: Some(42),
             account_login: Some("acme".into()),
             auto_add_project: Some(auto_add_project.into()),
-            auto_add_task_defaults: crate::config::StateAutoAddedTaskDefaults {
+            auto_add_task_defaults: Some(crate::config::StateAutoAddedTaskDefaults {
                 wildcard: vec!["packages.*.*".into()],
                 report_status: false,
                 triggers: vec![crate::config::DefaultTrigger {
                     trigger_type: gradient_types::triggers::TriggerType::ReporterPush,
                     config: serde_json::json!({ "branches": ["main"] }),
                 }],
-            },
+            }),
             ..state_connection("github", None)
         };
 
