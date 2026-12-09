@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
+
 use crate::estimate::BuildEstimate;
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
@@ -24,6 +26,21 @@ impl InstanceContext {
     pub fn unmeasured_build_ram_mb(&self) -> u64 {
         let mean = self.peak_ram_mb.w24h.or(self.peak_ram_mb.w1h);
         mean.map_or(0, |mb| mb.max(0.0).trunc() as u64)
+    }
+
+    pub fn learned_slowdown_per_extra_build(&self, worker_id: &str) -> Option<f64> {
+        self.contention_per_worker
+            .get(worker_id)
+            .copied()
+            .or(self.fallback_slowdown_per_extra_build)
+    }
+
+    pub fn slowdown_per_extra_build(&self, worker_id: Option<&str>) -> f64 {
+        worker_id
+            .map_or(self.fallback_slowdown_per_extra_build, |id| {
+                self.learned_slowdown_per_extra_build(id)
+            })
+            .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
     }
 
     pub fn stored_per_nar_byte(&self) -> f64 {
@@ -142,6 +159,8 @@ pub struct InstanceContext {
     pub substitute_cost: Option<SubstituteCost>,
     pub upload_cost: StorageTransferCost,
     pub download_cost: StorageTransferCost,
+    pub contention_per_worker: HashMap<String, f64>,
+    pub fallback_slowdown_per_extra_build: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -122,6 +122,7 @@ pub struct WorkerContext<'a> {
     pub system_features: &'a [String],
     pub fetches_flakes: bool,
     pub metrics: Option<WorkerMetricsView>,
+    pub worker_id: Option<&'a str>,
     pub exec: Option<&'a gradient_wire::types::ExecInventory>,
     pub rejected_job_ids: Option<&'a std::collections::HashSet<String>>,
 }

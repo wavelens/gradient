@@ -278,12 +278,12 @@ impl Pass for BuildHistoryRefit {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        let history = &self.scheduler.scoring.build_history;
-        history
-            .refresh(&self.scheduler.db.worker_db)
+        let scoring = &self.scheduler.scoring;
+        scoring
+            .refresh_build_history(&self.scheduler.db.worker_db)
             .await
             .map_err(anyhow::Error::from)?;
-        history.refit().await;
+        scoring.build_history.refit().await;
         Ok(())
     }
 }
@@ -311,6 +311,12 @@ async fn instance_metrics_pass(
     let mut fits = cached_fits.lock().await;
     fits.refresh_stale_transfer_costs(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
         .await;
+    fits.refresh_stale_parallel_slowdown(
+        &scheduler.db.worker_db,
+        now,
+        LONG_WINDOW_FITS_REUSE_PERIOD,
+    )
+    .await;
     let ctx =
         crate::instance::compute_instance_context(&scheduler.db.worker_db, counts, &fits, now)
             .await;

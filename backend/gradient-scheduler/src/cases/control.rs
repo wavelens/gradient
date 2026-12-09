@@ -480,12 +480,12 @@ impl SchedulerCase {
     }
 
     pub async fn refit_build_history(&self) {
-        let history = &self.scheduler.scoring.build_history;
-        history
-            .refresh(&self.scheduler.db.worker_db)
+        let scoring = &self.scheduler.scoring;
+        scoring
+            .refresh_build_history(&self.scheduler.db.worker_db)
             .await
             .expect("the build history reads the metric rows");
-        history.refit().await;
+        scoring.build_history.refit().await;
     }
 
     pub async fn eval_history(&self, now: NaiveDateTime) -> EvalHistory {

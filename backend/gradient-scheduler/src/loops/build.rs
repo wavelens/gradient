@@ -27,12 +27,12 @@ use tracing::{debug, error, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
-use crate::build_history::BuildHistory;
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
     stored_store_path_to_bloom_filter_probe_words,
 };
+use crate::scoring::Scoring;
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey};
 use gradient_wire::types::{
@@ -92,7 +92,11 @@ async fn settle_import_waits(scheduler: &Scheduler) {
 
 async fn reestimate_pending(scheduler: &Scheduler) {
     let history = Arc::clone(&scheduler.scoring.build_history);
-    if let Err(e) = history.refresh(&scheduler.db.worker_db).await {
+    if let Err(e) = scheduler
+        .scoring
+        .refresh_build_history(&scheduler.db.worker_db)
+        .await
+    {
         warn!(error = %e, "build history refresh failed; pending estimates stay as they were");
         return;
     }
@@ -328,7 +332,7 @@ impl BuildAssignMaps {
         db: &WorkerDb,
         config: &RuntimeConfig,
         shared_builds: &[MDerivationBuild],
-        history: Option<&BuildHistory>,
+        scoring: Option<&Scoring>,
         waited_imports: &[DerivationBuildId],
     ) -> anyhow::Result<Self> {
         // Every load below must propagate its error and abort the pass. Reading a failed query as
@@ -575,9 +579,9 @@ impl BuildAssignMaps {
         }
 
         let (closure_sizes, computed_sizes) =
-            load_closure_sizes(db, &derivations, history.is_some()).await;
-        let estimates = match history {
-            Some(history) => {
+            load_closure_sizes(db, &derivations, scoring.is_some()).await;
+        let estimates = match scoring {
+            Some(scoring) => {
                 let driving_project_by_derivation: HashMap<DerivationId, ProjectId> = shared_builds
                     .iter()
                     .filter_map(|shared_build| {
@@ -607,7 +611,7 @@ impl BuildAssignMaps {
                     .collect();
                 estimates_for(
                     db,
-                    history,
+                    scoring,
                     &derivations,
                     &traits_by_derivation,
                     &driving_project_by_derivation,
@@ -939,14 +943,14 @@ async fn load_closure_sizes(
 
 async fn estimates_for(
     db: &WorkerDb,
-    history: &BuildHistory,
+    scoring: &Scoring,
     derivations: &HashMap<DerivationId, MDerivation>,
     traits_by_derivation: &HashMap<DerivationId, DerivationTraits>,
     driving_project_by_derivation: &HashMap<DerivationId, ProjectId>,
     deps_by_drv: &HashMap<DerivationId, Vec<DerivationId>>,
     dep_drv_ids: &[DerivationId],
 ) -> anyhow::Result<HashMap<(DerivationId, ProjectId), (GroupKey, BuildEstimate)>> {
-    if let Err(e) = history.refresh(db).await {
+    if let Err(e) = scoring.refresh_build_history(db).await {
         warn!(error = %e, "build history refresh failed; estimating from the samples read before");
     }
     let inputs = gradient_db::graph::reachability::derivations_by_id(db, dep_drv_ids).await?;
@@ -970,7 +974,7 @@ async fn estimates_for(
                 input_pnames,
                 traits: traits_by_derivation.get(id).cloned().unwrap_or_default(),
             };
-            let estimate = history.estimate(&key, *id, project);
+            let estimate = scoring.build_history.estimate(&key, *id, project);
             ((*id, project), (key, estimate))
         })
         .collect())
@@ -1143,7 +1147,7 @@ async fn assign_maps(
             .scoring
             .policy
             .uses_history()
-            .then_some(&*scheduler.scoring.build_history),
+            .then_some(&scheduler.scoring),
         &waited_imports,
     )
     .await?;

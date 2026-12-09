@@ -56,8 +56,8 @@ impl TimeEstimate {
     }
 }
 
-pub fn contention_factor(other_builds: u32) -> f64 {
-    1.0 + weights::BUILD_CONTENTION_PER_BUILD * f64::from(other_builds)
+pub fn contention_factor(other_builds: u32, slowdown_per_extra_build: f64) -> f64 {
+    1.0 + slowdown_per_extra_build * f64::from(other_builds)
 }
 
 struct StorageDirection {
@@ -264,6 +264,7 @@ fn run_secs(
     estimate: &BuildEstimate,
     cores: u32,
     worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     fallback_ms: Option<f64>,
     fallbacks: &mut Vec<Fallback>,
@@ -296,12 +297,15 @@ fn run_secs(
     .or(fleet);
     let running = worker.map_or(0, |m| m.running_builds);
 
-    reference_ms / 1000.0 * core_ratio(built_on, runs_on) * contention_factor(running)
+    reference_ms / 1000.0
+        * core_ratio(built_on, runs_on)
+        * contention_factor(running, instance.slowdown_per_extra_build(worker_id))
 }
 
 fn eval_estimate(
     estimate: &BuildEstimate,
     worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     fallbacks: &mut Vec<Fallback>,
 ) -> TimeEstimate {
@@ -310,6 +314,7 @@ fn eval_estimate(
             estimate,
             weights::REFERENCE_CORES,
             worker,
+            worker_id,
             instance,
             None,
             fallbacks,
@@ -396,6 +401,7 @@ fn substitute_estimate(
 fn build_estimate(
     job: &JobContext<'_>,
     worker: Option<&WorkerMetricsView>,
+    worker_id: Option<&str>,
     instance: &InstanceContext,
     core_choice: Option<CoreChoice>,
     fallbacks: &mut Vec<Fallback>,
@@ -409,6 +415,7 @@ fn build_estimate(
         estimate,
         cores,
         worker,
+        worker_id,
         instance,
         median.w1h.or(median.w24h),
         fallbacks,
@@ -443,7 +450,13 @@ pub fn estimate(
     let metrics = worker.metrics.as_ref();
     let mut fallbacks = Vec::new();
     let mut estimate = if job.job.build().is_none() {
-        eval_estimate(job.job.estimate(), metrics, instance, &mut fallbacks)
+        eval_estimate(
+            job.job.estimate(),
+            metrics,
+            worker.worker_id,
+            instance,
+            &mut fallbacks,
+        )
     } else if job.outputs_present {
         upload_estimate(job.job.estimate(), metrics, instance, &mut fallbacks)
     } else if let Some(outputs) = job.substitute_outputs {
@@ -455,7 +468,14 @@ pub fn estimate(
             &mut fallbacks,
         )
     } else {
-        build_estimate(job, metrics, instance, core_choice, &mut fallbacks)
+        build_estimate(
+            job,
+            metrics,
+            worker.worker_id,
+            instance,
+            core_choice,
+            &mut fallbacks,
+        )
     };
     fallbacks.sort_unstable();
     fallbacks.dedup();
@@ -605,6 +625,7 @@ mod tests {
             estimate,
             weights::REFERENCE_CORES,
             Some(worker),
+            None,
             inst,
             median.w1h.or(median.w24h),
             &mut Vec::new(),
@@ -619,6 +640,31 @@ mod tests {
         assert!((secs(&estimate, &on(4_000, 0), &inst) - 100.0).abs() < 1e-9);
         assert!((secs(&estimate, &on(2_000, 0), &inst) - 200.0).abs() < 1e-9);
         assert!((secs(&estimate, &on(2_000, 5), &inst) - 240.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contention_factor_uses_the_given_slowdown() {
+        assert!((contention_factor(10, 0.08) - 1.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_learned_slowdown_of_the_candidate_worker_lengthens_its_run_time() {
+        let inst = InstanceContext {
+            contention_per_worker: std::collections::HashMap::from([("w1".into(), 0.1)]),
+            fallback_slowdown_per_extra_build: Some(0.08),
+            ..Default::default()
+        };
+        let job = build_job(built(100_000));
+        let on_worker = |worker_id| WorkerContext {
+            worker_id,
+            ..worker(on(4_000, 10))
+        };
+        let build_secs =
+            |worker_id| estimate(&ctx(&job, 0, false), &on_worker(worker_id), &inst).build_secs;
+
+        assert!((build_secs(Some("w1")) - 200.0).abs() < 1e-9);
+        assert!((build_secs(Some("w2")) - 180.0).abs() < 1e-9);
+        assert!((build_secs(None) - 180.0).abs() < 1e-9);
     }
 
     #[test]
@@ -659,6 +705,7 @@ mod tests {
             run_secs(
                 &NO_ESTIMATE,
                 weights::REFERENCE_CORES,
+                None,
                 None,
                 &InstanceContext::default(),
                 None,

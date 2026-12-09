@@ -57,12 +57,17 @@ impl BuildHistory {
             - chrono::Duration::days(i64::from(build_history_window_days(self.retention_days)))
     }
 
-    pub async fn refresh(&self, db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    pub async fn refresh(
+        &self,
+        db: &impl ConnectionTrait,
+        slowdown_per_extra_build: f64,
+    ) -> Result<(), DbErr> {
         let newest = self.store().newest;
         let oldest = self.oldest_sample_creation_time();
-        let loaded = load::load_since(db, newest, oldest).await?;
+        let loaded = load::load_since(db, newest, oldest, slowdown_per_extra_build).await?;
         let worker_credentials = {
             let mut store = self.store();
+            store.recompute_normalized_build_times(slowdown_per_extra_build);
             store.add(loaded);
             store.worker_credentials_of_samples.clone()
         };
@@ -119,6 +124,7 @@ impl BuildHistory {
             oom_killed: true,
             worker_registration_id: Some(trusted_out_of_memory_worker_registration_id),
             reporting_team_worker_id: None,
+            reported_build_time: None,
             project: None,
             sample: gradient_pool::estimate::Sample {
                 derivation,
@@ -214,6 +220,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_slowdown_per_extra_build_renormalizes_the_samples_loaded_before() {
+        use gradient_entity::derivation_metric;
+        use gradient_entity::ids::DerivationMetricId;
+
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        let now = gradient_types::now();
+        let metric_row = |pname: &str, created_at| derivation_metric::Model {
+            id: DerivationMetricId::now_v7(),
+            derivation: DerivationId::now_v7(),
+            architecture: "x86_64-linux".into(),
+            pname: Some(pname.into()),
+            worker_id: "worker".into(),
+            build_time_ms: Some(180_000),
+            concurrent_builds: Some(10),
+            output_count: 1,
+            created_at,
+            ..Default::default()
+        };
+        for row in [
+            metric_row("hello", now - chrono::Duration::hours(1)),
+            metric_row("curl", now),
+        ] {
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(&conn, row)
+                .await
+                .expect("the metric row is written");
+        }
+        let history = BuildHistory::new_with_retention_days(30);
+        let hello_build_ms = || {
+            history
+                .store()
+                .samples()
+                .into_iter()
+                .find(|s| s.pname == "hello")
+                .and_then(|s| s.build_ms)
+                .expect("the hello sample has a build time")
+        };
+
+        history
+            .refresh(&conn, 0.04)
+            .await
+            .expect("the first refresh");
+        let at_four_percent = hello_build_ms();
+        let _ = history.take_changes();
+        history
+            .refresh(&conn, 0.08)
+            .await
+            .expect("the next refresh");
+
+        assert!((at_four_percent - 180_000.0 / 1.4).abs() < 1e-6);
+        assert!((hello_build_ms() - 100_000.0).abs() < 1e-6);
+        assert!(!history.take_changes().is_empty());
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn an_upload_that_ends_long_after_the_build_report_replaces_the_sample_at_the_next_refresh()
      {
         use gradient_entity::derivation_metric;
@@ -251,7 +313,13 @@ mod tests {
             values.sort_by_key(|(created_at, _, _)| *created_at);
             values
         };
-        history.refresh(&conn).await.expect("the first refresh");
+        history
+            .refresh(
+                &conn,
+                gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD,
+            )
+            .await
+            .expect("the first refresh");
         assert_eq!(
             values_known_after_upload(),
             vec![(slow_upload.created_at, None, None), (now, None, None)]
@@ -264,7 +332,13 @@ mod tests {
         ))
         .await
         .expect("the slow upload completes");
-        history.refresh(&conn).await.expect("the next refresh");
+        history
+            .refresh(
+                &conn,
+                gradient_pool::score::weights::BUILD_CONTENTION_PER_BUILD,
+            )
+            .await
+            .expect("the next refresh");
 
         assert_eq!(
             values_known_after_upload(),
