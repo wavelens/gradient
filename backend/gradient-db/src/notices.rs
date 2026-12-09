@@ -32,9 +32,9 @@ impl NoticeOwner {
     fn shown(self) -> Condition {
         match self {
             Self::Server => self.owned(),
-            Self::Project(_) | Self::Cache(_) => Condition::any()
-                .add(self.owned())
-                .add(Self::Server.owned()),
+            Self::Project(_) | Self::Cache(_) => {
+                Condition::any().add(self.owned()).add(Self::Server.owned())
+            }
         }
     }
 }
