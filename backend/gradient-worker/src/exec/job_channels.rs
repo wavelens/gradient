@@ -9,16 +9,15 @@ use std::path::PathBuf;
 
 use gradient_vm::ConsoleLink;
 use gradient_wire::guest::GuestSecret;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::debug;
 
 use super::agent_client::AgentClient;
-use super::channels::{
-    GuestChannelCommand, GuestChannelMux, GuestChannelReadBytesByChannelId, MuxAction,
+use super::channels::{GuestChannelMux, MuxAction};
+use super::exec_messages::{
+    GuestChannelCommand, GuestChannelInbox, GuestChannelReadBytesByChannelId,
 };
 use super::job::ExecReport;
-
-pub type GuestChannelInbox = mpsc::Receiver<GuestChannelCommand>;
 
 const NO_CONSOLE_SOCKET: &str = "this guest has no console socket";
 const CONSOLE_CLOSED: &str = "the guest console closed";

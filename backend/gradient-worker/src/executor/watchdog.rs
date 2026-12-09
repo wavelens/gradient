@@ -43,6 +43,7 @@ impl Watchdog {
         self.last_output = Instant::now();
     }
 
+    #[cfg(feature = "exec")]
     pub fn update_vm_pinned_and_restart_max_silent_timer_on_unpin(&mut self, pinned: bool) {
         if self.silent_limit_paused && !pinned {
             self.last_output = Instant::now();
@@ -113,6 +114,7 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(19));
     }
 
+    #[cfg(feature = "exec")]
     #[tokio::test(start_paused = true)]
     async fn a_pinned_vm_pauses_max_silent_until_the_release() {
         let start = Instant::now();

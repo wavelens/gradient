@@ -26,7 +26,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use crate::exec::watchdog::{Watchdog, Watched};
+use crate::executor::watchdog::{Watchdog, Watched};
 use crate::nix::store::LocalNixStore;
 use crate::proto::job::JobUpdater;
 

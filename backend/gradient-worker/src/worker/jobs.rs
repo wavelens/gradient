@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+#[cfg(feature = "exec")]
 use futures::future::BoxFuture;
 use gradient_util::sync::Mutex;
 use gradient_wire::messages::{ClientMessage, GuestChannelKind, JobKind, RunningAssignment};
@@ -25,8 +26,8 @@ use tracing::{debug, warn};
 
 use crate::config::WorkerConfig;
 use crate::count::clamp_to_u32;
-use crate::exec::channels::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
-use crate::exec::keep_vm::ExecInbox;
+use crate::exec::exec_messages::ExecInbox;
+use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 use crate::executor::AbortSignal;
 use crate::executor::timeline::JobTimeline;
 use crate::exit_clock;
@@ -83,6 +84,7 @@ impl JobRegistry {
         self.running.len()
     }
 
+    #[cfg(feature = "exec")]
     pub(super) fn runs(&self, job_id: &str) -> bool {
         self.running.contains_key(job_id)
     }
@@ -430,6 +432,7 @@ impl WorkerJobs {
             .register(job_id, kind, assignment_id, cluster, log)
     }
 
+    #[cfg(feature = "exec")]
     pub(super) fn resume_job(
         &self,
         job_id: String,

@@ -85,15 +85,22 @@ pub fn expand(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
     let mut own = Vec::new();
     let mut nested = Vec::new();
     for field in &mut fields.named {
+        let cfgs: Vec<Attribute> = field
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("cfg"))
+            .cloned()
+            .collect();
         if field
             .attrs
             .iter()
             .any(|attr| attr.path().is_ident("command"))
         {
             let ty = &field.ty;
-            nested.push(quote!(<#ty>::options()));
+            nested.push(quote!(#(#cfgs)* <#ty>::options()));
         } else {
-            own.push(name_option(field, &group)?);
+            let spec = name_option(field, &group)?;
+            own.push(quote!(#(#cfgs)* ::std::vec![#spec]));
         }
     }
 
@@ -119,7 +126,7 @@ pub fn expand(args: TokenStream, input: TokenStream) -> syn::Result<TokenStream>
 
         impl #name {
             pub fn options() -> ::std::vec::Vec<::gradient_types::cli::OptionSpec> {
-                [::std::vec![#(#own),*] #(, #nested)*].concat()
+                [#(#own,)* #(#nested),*].concat()
             }
         }
     })

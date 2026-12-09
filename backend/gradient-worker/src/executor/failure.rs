@@ -51,6 +51,7 @@ impl BuildError {
     pub(crate) fn timeout(e: impl Into<anyhow::Error>) -> Self {
         Self::new(BuildFailureKind::Timeout, e.into())
     }
+    #[cfg(feature = "exec")]
     pub(crate) fn guest_boot(e: impl Into<anyhow::Error>) -> Self {
         Self::new(BuildFailureKind::GuestBoot, e.into())
     }

@@ -13,16 +13,17 @@ use tracing::{info, warn};
 
 use super::agent_client::AgentClient;
 use super::channels::GuestChannelMux;
+use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::GuestKernelOutOfMemoryKillLogScanner;
 use super::host::ExecHost;
 use super::job::{GuestJob, finish, unix_now, unless_aborted};
 use super::job_channels::JobChannels;
-use super::keep_vm::{ExecInbox, KeepVmRunning};
+use super::keep_vm::KeepVmRunning;
 use super::state::StoredJob;
 use super::uploads::{GuestUploads, guest_upload_staging_bytes_from_requested_disk_mb};
-use super::watchdog::Watchdog;
 use crate::executor::AbortSignal;
 use crate::executor::failure::BuildError;
+use crate::executor::watchdog::Watchdog;
 use crate::proto::job::JobUpdater;
 
 pub struct ResumedJob {
@@ -143,7 +144,7 @@ mod tests {
 
     use gradient_vm::GuestId;
 
-    use crate::exec::watchdog::Watched;
+    use crate::executor::watchdog::Watched;
 
     use super::*;
 
