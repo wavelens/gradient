@@ -187,7 +187,7 @@ pub(super) enum TaskCreationOutcome {
     Created(Box<MTask>),
 }
 
-pub(super) async fn create_untracked_repository_tasks_from_webhook(
+pub(super) async fn add_task_for_untracked_repository(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connections: &[GitHostConnectionId],
@@ -208,11 +208,11 @@ pub(super) async fn create_untracked_repository_tasks_from_webhook(
         .iter()
         .filter(|connection| connections.contains(&connection.id))
     {
-        create_untracked_repository_tasks(db, flake, connection, [repository.clone()]).await;
+        try_add_tasks_for_repositories(db, flake, connection, [repository.clone()]).await;
     }
 }
 
-pub(super) fn spawn_untracked_repository_tasks(
+pub(super) fn start_adding_tasks_for_new_repositories(
     db: DbContext,
     flake_nix_presence: Arc<FlakeNixAnswerCache>,
     connection: MGitHostConnection,
@@ -224,7 +224,7 @@ pub(super) fn spawn_untracked_repository_tasks(
     let shutdown = db.shutdown.clone();
     shutdown.spawn(async move {
         let flake = GitHubAppRepositoryClient::new(&db, &flake_nix_presence);
-        create_untracked_repository_tasks(
+        try_add_tasks_for_repositories(
             &db,
             &flake,
             &connection,
@@ -263,12 +263,12 @@ impl Pass for CreateUntrackedRepositoryTasks {
 
     async fn run(&self) -> Result<(), PassError> {
         let github = GitHubAppRepositoryClient::new(&self.db, &self.flake_nix_presence);
-        create_untracked_repository_tasks_for_auto_add_connections(&self.db, &github).await?;
+        create_tasks_for_auto_add_connections(&self.db, &github).await?;
         Ok(())
     }
 }
 
-async fn create_untracked_repository_tasks_for_auto_add_connections(
+async fn create_tasks_for_auto_add_connections(
     db: &DbContext,
     github: &(impl RepositoryHasFlakeFile + InstallationRepositories),
 ) -> Result<(), sea_orm::DbErr> {
@@ -283,7 +283,7 @@ async fn create_untracked_repository_tasks_for_auto_add_connections(
                 continue;
             }
         };
-        create_untracked_repository_tasks(
+        try_add_tasks_for_repositories(
             db,
             github,
             &connection,
@@ -300,20 +300,20 @@ async fn create_untracked_repository_tasks_for_auto_add_connections(
     Ok(())
 }
 
-async fn create_untracked_repository_tasks(
+async fn try_add_tasks_for_repositories(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: &MGitHostConnection,
     repositories: impl IntoIterator<Item = RepositoryToAdd>,
 ) {
     for repository in repositories {
-        if let Err(e) = create_untracked_repository_task(db, flake, connection, &repository).await {
+        if let Err(e) = create_task_in_auto_add_project(db, flake, connection, &repository).await {
             warn!(error = %e, repository = %repository.full_name, connection = %connection.id, "Failed to add a task for a repository that no task tracks.");
         }
     }
 }
 
-pub(super) async fn create_untracked_repository_task(
+pub(super) async fn create_task_in_auto_add_project(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: &MGitHostConnection,
@@ -594,10 +594,10 @@ mod tests {
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
         let created =
-            create_untracked_repository_task(&state, &github, &connection, &infra_at(Some("abc")))
+            create_task_in_auto_add_project(&state, &github, &connection, &infra_at(Some("abc")))
                 .await
                 .unwrap();
-        let again = create_untracked_repository_task(&state, &github, &connection, &infra_at(None))
+        let again = create_task_in_auto_add_project(&state, &github, &connection, &infra_at(None))
             .await
             .unwrap();
 
@@ -672,7 +672,7 @@ mod tests {
             .unwrap();
         let state = state_of(&db);
 
-        let created = create_untracked_repository_task(
+        let created = create_task_in_auto_add_project(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -710,7 +710,7 @@ mod tests {
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
         let outcome =
-            create_untracked_repository_task(&state, &github, &connection, &infra_at(None))
+            create_task_in_auto_add_project(&state, &github, &connection, &infra_at(None))
                 .await
                 .unwrap();
 
@@ -730,7 +730,7 @@ mod tests {
         let (project, connection) = insert_acme_auto_add_connection(&db, false).await;
         let state = state_of(&db);
 
-        let setting_off = create_untracked_repository_task(
+        let setting_off = create_task_in_auto_add_project(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -748,7 +748,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let no_flake = create_untracked_repository_task(
+        let no_flake = create_task_in_auto_add_project(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(false),
             &connection,
@@ -776,7 +776,7 @@ mod tests {
         let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
         let state = state_of(&db);
 
-        create_untracked_repository_tasks(
+        try_add_tasks_for_repositories(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -813,7 +813,7 @@ mod tests {
             ..FixedFlakeFileAnswerRecorder::answering(true)
         };
 
-        create_untracked_repository_tasks_for_auto_add_connections(&state, &github)
+        create_tasks_for_auto_add_connections(&state, &github)
             .await
             .unwrap();
 
@@ -863,7 +863,7 @@ mod tests {
             panic!("the push payload is parsed");
         };
 
-        create_untracked_repository_tasks_from_webhook(
+        add_task_for_untracked_repository(
             &ci.db,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &[connection.id],
