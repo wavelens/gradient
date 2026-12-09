@@ -224,6 +224,12 @@ export interface AuditLogEntry {
   created_at: string;
 }
 
+export interface AutoAddedTaskDefaults {
+  wildcard: string[];
+  report_status: boolean;
+  triggers: TriggerConfig[];
+}
+
 export interface AverageLoadBucket {
   key: string;
   in_flight: number;
@@ -1626,6 +1632,7 @@ export interface GitHostConnectionSummary {
   task_count?: number;
   repository_fit?: RepositoryFit | null;
   auto_add_project?: string | null;
+  auto_add_task_defaults?: AutoAddedTaskDefaults | null;
 }
 
 export interface GitHostConnectionTaskResponse {
@@ -2330,6 +2337,7 @@ export interface PatchGitHostConnectionRequest {
   receives_events?: boolean | null;
   reports_status?: boolean | null;
   auto_add_project?: string | null;
+  auto_add_task_defaults?: AutoAddedTaskDefaults | null;
 }
 
 export type PatchHttpUpstreamCredentialRequest = {

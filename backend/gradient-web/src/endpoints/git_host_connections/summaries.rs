@@ -251,6 +251,10 @@ pub(crate) async fn summaries(
             auto_add_project: connection
                 .auto_add_project_id
                 .and_then(|project| auto_add_project_names.get(&project).cloned()),
+            auto_add_task_defaults: connection
+                .github_installation_id
+                .is_some()
+                .then(|| connection.auto_add_task_defaults.clone()),
         });
     }
     Ok(out)

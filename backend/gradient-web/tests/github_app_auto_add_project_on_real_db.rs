@@ -241,7 +241,64 @@ async fn other_fields_unknown_projects_and_other_git_hosts_are_refused() {
 }
 
 #[tokio::test]
-async fn pushes_check_only_untracked_repositories_and_add_no_task_when_github_cannot_be_asked() {
+async fn an_admin_changes_the_defaults_of_added_tasks_and_invalid_defaults_are_refused() {
+    let instance = instance().await;
+    let defaults = json!({
+        "wildcard": ["packages.*.*"],
+        "report_status": false,
+        "triggers": [{ "type": "time", "cron": "0 2 * * *" }],
+    });
+
+    let changed = patch_connection(
+        &instance,
+        instance.github.id,
+        json!({ "auto_add_task_defaults": defaults }),
+    )
+    .await;
+    let post_request = patch_connection(
+        &instance,
+        instance.github.id,
+        json!({ "auto_add_task_defaults": {
+            "wildcard": ["packages.*.*"],
+            "report_status": true,
+            "triggers": [{ "type": "post_request" }],
+        } }),
+    )
+    .await;
+    let no_trigger = patch_connection(
+        &instance,
+        instance.github.id,
+        json!({ "auto_add_task_defaults": {
+            "wildcard": ["packages.*.*"],
+            "report_status": true,
+            "triggers": [],
+        } }),
+    )
+    .await;
+
+    changed.assert_status_ok();
+    let summary = &changed.json::<Value>()["message"]["auto_add_task_defaults"];
+    assert_eq!(summary["wildcard"], json!(["packages.*.*"]));
+    assert_eq!(summary["triggers"][0]["cron"], "0 0 2 * * *");
+    post_request.assert_status(StatusCode::BAD_REQUEST);
+    no_trigger.assert_status(StatusCode::BAD_REQUEST);
+    let stored = instance
+        .db
+        .rows::<git_host_connection::Entity>()
+        .await
+        .into_iter()
+        .find(|row| row.id == instance.github.id)
+        .unwrap()
+        .auto_add_task_defaults;
+    assert_eq!(
+        (stored.wildcard, stored.report_status, stored.triggers.len()),
+        (vec!["packages.*.*".to_owned()], false, 1)
+    );
+    instance.db.finish().await;
+}
+
+#[tokio::test]
+async fn pushes_add_no_task_when_github_cannot_be_asked() {
     let instance = instance().await;
     patch_connection(
         &instance,
@@ -257,22 +314,13 @@ async fn pushes_check_only_untracked_repositories_and_add_no_task_when_github_ca
     let tasks = instance.db.rows::<task::Entity>().await;
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     assert_eq!(tasks[0].repository, "https://github.com/acme/app");
-    let mut checks: Vec<_> = instance
-        .db
-        .rows::<incoming_webhook_delivery::Entity>()
-        .await
-        .into_iter()
-        .map(|delivery| {
-            (
-                delivery.repository.unwrap_or_default().contains("acme/new"),
-                delivery
-                    .detail
-                    .unwrap_or_default()
-                    .contains("background check for a flake.nix"),
-            )
-        })
-        .collect();
-    checks.sort();
-    assert_eq!(checks, vec![(false, false), (true, true)]);
+    assert_eq!(
+        instance
+            .db
+            .rows::<incoming_webhook_delivery::Entity>()
+            .await
+            .len(),
+        2
+    );
     instance.db.finish().await;
 }

@@ -668,6 +668,7 @@ async fn start_background_services(
 ) -> std::io::Result<()> {
     scheduler.start();
     gradient_db::instance_event_batches::start_event_replication(&state.db());
+    state.wake.run_installation_scan_now.notify_one();
     let mut services = vec![
         ChildSpec::pass(OncePerPeriodPass::new(
             FleetPass::Retention,
@@ -689,6 +690,14 @@ async fn start_background_services(
             state.db(),
             gradient_db::yearly_instance_summary::YearlyInstanceRecapSnapshotCreationJob::new(
                 state.db(),
+            ),
+        )),
+        ChildSpec::pass(OncePerPeriodPass::new(
+            FleetPass::RepositoryScan,
+            state.db(),
+            endpoints::git_host_hooks::UntrackedRepoTaskCreation::new(
+                state.db(),
+                Arc::clone(&state.memory.flake_nix_presence),
             ),
         )),
         ChildSpec::pass(gradient_db::metrics::cache_traffic::CacheMetricFlush::new(

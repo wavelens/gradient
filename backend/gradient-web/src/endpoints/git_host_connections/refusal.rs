@@ -7,6 +7,7 @@
 use crate::refusal::{Refusal, RefusalStatus};
 use gradient_db::git_host_connection_repository_grants::GitHostConnectionRepositoryGrantError;
 use gradient_types::GitHostConnectionId;
+use gradient_types::git_host::AutoAddedTaskDefaultsCheckError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitHostConnectionRefusal {
@@ -25,13 +26,15 @@ pub(crate) enum GitHostConnectionRefusal {
     #[error("GitHub cannot find the installation of this app: {reason}")]
     InvalidInstallationId { reason: String },
     #[error(
-        "Installations manage connections to GitHub Apps. A request can change only auto_add_project for this connection."
+        "Installations manage connections to GitHub Apps. A request can change only auto_add_project and auto_add_task_defaults for this connection."
     )]
     GitHubConnectionNotEditable,
     #[error(
         "Only a connection to an installation of the GitHub App can add tasks for new repositories automatically."
     )]
     NewRepositoriesNeedGitHubApp,
+    #[error(transparent)]
+    InvalidAutoAddedTaskDefaults(#[from] AutoAddedTaskDefaultsCheckError),
     #[error(
         "The connection type can't change to github. GitHub repositories connect through the GitHub App of this server."
     )]

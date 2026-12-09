@@ -8,33 +8,35 @@ use super::delivery_log::tasks_tracking_repository;
 use super::payloads::GitHubRepository;
 use crate::audit::{Audit, RequestInfo};
 use crate::endpoints::git_host_connections::GitHostConnectionRefusal;
-use crate::endpoints::projects::project_creation::queue_first_evaluation;
 use crate::endpoints::tasks::management::{
     create_task_with_triggers, write_task_creation_audit_log,
 };
+use crate::endpoints::tasks::triggers::DEFAULT_PULL_REQUEST_ACTIONS;
 use crate::error::WebResult;
 use crate::helpers::OptionExt;
 use crate::resource::Resource;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
 use gradient_core::FlakeNixAnswerCache;
+use gradient_db::DbContext;
 use gradient_db::git_host_connection_repository_grants::{
     GitHostConnectionRepositoryGrantCheck, NewGitHostConnectionRepositoryGrant,
     check_git_host_connection_task_repository_access_with_grants,
     check_git_host_connection_task_repository_access_without_grants,
 };
+use gradient_db::git_host_connections::auto_add_connections_for_installation;
 use gradient_db::lookup::{by_id, lock_for_admin_change};
-use gradient_db::{DbContext, WebDb};
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
-use gradient_git_host::InstallationTokenClient;
-use gradient_types::consts::DEFAULT_TASK_WILDCARD;
+use gradient_git_host::{InstallationRepository, InstallationTokenClient, ParsedPullRequestEvent};
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait};
+use gradient_util::supervision::{Pass, PassError};
+use sea_orm::{DatabaseTransaction, TransactionTrait};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 pub(super) trait RepositoryHasFlakeFile {
@@ -46,14 +48,21 @@ pub(super) trait RepositoryHasFlakeFile {
     ) -> anyhow::Result<bool>;
 }
 
-pub(super) struct GitHubAppInstallationTokenApiCall<'a> {
+pub(super) trait InstallationRepositories {
+    async fn installation_repositories(
+        &self,
+        installation_id: i64,
+    ) -> anyhow::Result<Vec<InstallationRepository>>;
+}
+
+pub(super) struct RepoFlakeFilePresence<'a> {
     http: &'a HttpClientForUserSuppliedUrls,
     app: Option<&'a GitHubAppConfig>,
     installation_clients: Mutex<HashMap<i64, InstallationTokenClient>>,
     flake_nix_presence: &'a FlakeNixAnswerCache,
 }
 
-impl<'a> GitHubAppInstallationTokenApiCall<'a> {
+impl<'a> RepoFlakeFilePresence<'a> {
     pub(super) fn new(db: &'a DbContext, flake_nix_presence: &'a FlakeNixAnswerCache) -> Self {
         Self {
             http: &db.user_supplied_url_http_client,
@@ -95,7 +104,7 @@ impl<'a> GitHubAppInstallationTokenApiCall<'a> {
     }
 }
 
-impl RepositoryHasFlakeFile for GitHubAppInstallationTokenApiCall<'_> {
+impl RepositoryHasFlakeFile for RepoFlakeFilePresence<'_> {
     async fn has_flake_nix(
         &self,
         installation_id: i64,
@@ -118,6 +127,18 @@ impl RepositoryHasFlakeFile for GitHubAppInstallationTokenApiCall<'_> {
             self.flake_nix_presence.set(key, present, Instant::now());
         }
         Ok(present)
+    }
+}
+
+impl InstallationRepositories for RepoFlakeFilePresence<'_> {
+    async fn installation_repositories(
+        &self,
+        installation_id: i64,
+    ) -> anyhow::Result<Vec<InstallationRepository>> {
+        self.installation_token_client(installation_id)
+            .await?
+            .list_installation_repositories()
+            .await
     }
 }
 
@@ -154,6 +175,10 @@ pub(super) fn repository_to_add_from_webhook(
     })
 }
 
+pub(super) fn can_create_task_for_untracked_repository(parsed: &ParsedPullRequestEvent) -> bool {
+    parsed.is_fork == Some(false) && DEFAULT_PULL_REQUEST_ACTIONS.contains(&parsed.action.as_str())
+}
+
 #[derive(Debug)]
 pub(super) enum RepoTaskOutcome {
     NoProjectForNewRepo,
@@ -162,21 +187,145 @@ pub(super) enum RepoTaskOutcome {
     Created(Box<MTask>),
 }
 
+pub(super) async fn create_missing_repository_tasks(
+    db: &DbContext,
+    flake: &impl RepositoryHasFlakeFile,
+    connections: &[GitHostConnectionId],
+    body: &[u8],
+    commit_hash: &[u8],
+) {
+    let Some(repository) = repository_to_add_from_webhook(body, commit_hash) else {
+        return;
+    };
+    let candidates = match auto_add_connections_for_installation(&db.web_db).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            warn!(error = %e, repository = %repository.full_name, "Failed to look up connections that add tasks for new repositories.");
+            return;
+        }
+    };
+    for connection in candidates
+        .iter()
+        .filter(|connection| connections.contains(&connection.id))
+    {
+        create_tasks_for_new_repositories(db, flake, connection, [repository.clone()]).await;
+    }
+}
+
+pub(super) fn spawn_added_repository_tasks(
+    db: DbContext,
+    flake_nix_presence: Arc<FlakeNixAnswerCache>,
+    connection: MGitHostConnection,
+    repositories: Vec<GitHubRepository>,
+) {
+    if connection.auto_add_project_id.is_none() || repositories.is_empty() {
+        return;
+    }
+    let shutdown = db.shutdown.clone();
+    shutdown.spawn(async move {
+        let flake = RepoFlakeFilePresence::new(&db, &flake_nix_presence);
+        create_tasks_for_new_repositories(
+            &db,
+            &flake,
+            &connection,
+            repositories.into_iter().map(RepositoryToAdd::from),
+        )
+        .await;
+    });
+}
+
+pub(crate) struct UntrackedRepoTaskCreation {
+    db: DbContext,
+    flake_nix_presence: Arc<FlakeNixAnswerCache>,
+}
+
+impl UntrackedRepoTaskCreation {
+    pub(crate) fn new(db: DbContext, flake_nix_presence: Arc<FlakeNixAnswerCache>) -> Self {
+        Self {
+            db,
+            flake_nix_presence,
+        }
+    }
+}
+
+impl Pass for UntrackedRepoTaskCreation {
+    const NAME: &'static str = "untracked_repo_task_creation";
+    const BUDGET: Duration = Duration::from_secs(30 * 60);
+
+    fn period(&self) -> Duration {
+        Duration::from_secs(24 * 60 * 60)
+    }
+
+    fn wake(&self) -> Option<Arc<Notify>> {
+        Some(Arc::clone(&self.db.wake.run_installation_scan_now))
+    }
+
+    async fn run(&self) -> Result<(), PassError> {
+        let github = RepoFlakeFilePresence::new(&self.db, &self.flake_nix_presence);
+        create_tasks_for_untracked_repos(&self.db, &github).await?;
+        Ok(())
+    }
+}
+
+async fn create_tasks_for_untracked_repos(
+    db: &DbContext,
+    github: &(impl RepositoryHasFlakeFile + InstallationRepositories),
+) -> Result<(), sea_orm::DbErr> {
+    for connection in auto_add_connections_for_installation(&db.web_db).await? {
+        let Some(installation_id) = connection.github_installation_id else {
+            continue;
+        };
+        let repositories = match github.installation_repositories(installation_id).await {
+            Ok(repositories) => repositories,
+            Err(e) => {
+                warn!(error = %e, connection = %connection.id, "Failed to list the repositories of an installation of the GitHub App. Gradient can't add tasks for these repositories until the next scan.");
+                continue;
+            }
+        };
+        create_tasks_for_new_repositories(
+            db,
+            github,
+            &connection,
+            repositories
+                .into_iter()
+                .filter(|repository| !repository.archived)
+                .map(|repository| RepositoryToAdd {
+                    full_name: repository.full_name,
+                    git_ref: None,
+                }),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn create_tasks_for_new_repositories(
+    db: &DbContext,
+    flake: &impl RepositoryHasFlakeFile,
+    connection: &MGitHostConnection,
+    repositories: impl IntoIterator<Item = RepositoryToAdd>,
+) {
+    for repository in repositories {
+        if let Err(e) = create_task_for_new_repository(db, flake, connection, &repository).await {
+            warn!(error = %e, repository = %repository.full_name, connection = %connection.id, "Failed to add a task for a repository that no task tracks.");
+        }
+    }
+}
+
 pub(super) async fn create_task_for_new_repository(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
-    connection: GitHostConnectionId,
+    connection: &MGitHostConnection,
     repository: &RepositoryToAdd,
 ) -> WebResult<RepoTaskOutcome> {
-    let Some(row) = by_id::<EGitHostConnection, _>(&db.web_db, connection).await? else {
-        return Ok(RepoTaskOutcome::NoProjectForNewRepo);
-    };
-    let (Some(_), Some(installation_id)) = (row.auto_add_project_id, row.github_installation_id)
-    else {
+    let Some(installation_id) = connection.github_installation_id else {
         return Ok(RepoTaskOutcome::NoProjectForNewRepo);
     };
     let url = repository.url();
-    if task_builds_repo_url(&db.web_db, &url, &row).await? {
+    if !tasks_tracking_repository(&db.web_db, &url)
+        .await?
+        .is_empty()
+    {
         return Ok(RepoTaskOutcome::AlreadyTracked);
     }
     if !flake
@@ -192,92 +341,14 @@ pub(super) async fn create_task_for_new_repository(
 
     let audit = Audit::new(db.clone(), RequestInfo::default());
     let tx = db.web_db.inner().begin().await?;
-    let outcome = create_task_for_untracked_repository(&tx, db, &audit, connection, &url).await?;
+    let outcome =
+        create_task_for_untracked_repository(&tx, db, &audit, connection.id, &url).await?;
     tx.commit().await?;
     if let RepoTaskOutcome::Created(task) = &outcome {
         write_task_creation_audit_log(&audit, task).await;
-        info!(task = %task.id, repository = %url, %connection, "Added a task for a new repository from an installation of the GitHub App.");
+        info!(task = %task.id, repository = %url, connection = %connection.id, "Added a task for a new repository from an installation of the GitHub App.");
     }
     Ok(outcome)
-}
-
-pub(super) async fn auto_add_task_connections(
-    db: &impl ConnectionTrait,
-    connections: &[GitHostConnectionId],
-    repository: &RepositoryToAdd,
-) -> Result<Vec<GitHostConnectionId>, DbErr> {
-    let url = repository.url();
-    let mut adding = Vec::new();
-    for &connection in connections {
-        let Some(row) = by_id::<EGitHostConnection, _>(db, connection).await? else {
-            continue;
-        };
-        if row.auto_add_project_id.is_some()
-            && row.github_installation_id.is_some()
-            && !task_builds_repo_url(db, &url, &row).await?
-        {
-            adding.push(connection);
-        }
-    }
-    Ok(adding)
-}
-
-async fn task_builds_repo_url(
-    db: &impl ConnectionTrait,
-    url: &str,
-    connection: &MGitHostConnection,
-) -> Result<bool, DbErr> {
-    Ok(tasks_tracking_repository(db, url)
-        .await?
-        .iter()
-        .any(|task| {
-            task.git_host_connection == Some(connection.id)
-                || Some(task.project) == connection.auto_add_project_id
-        }))
-}
-
-pub(super) fn spawn_added_repository_evaluations(
-    db: DbContext,
-    flake_nix_presence: Arc<FlakeNixAnswerCache>,
-    connection: MGitHostConnection,
-    repositories: Vec<GitHubRepository>,
-) {
-    if connection.auto_add_project_id.is_none() || repositories.is_empty() {
-        return;
-    }
-    let shutdown = db.shutdown.clone();
-    shutdown.spawn(async move {
-        let flake = GitHubAppInstallationTokenApiCall::new(&db, &flake_nix_presence);
-        queue_added_repository_evaluations(&db, &flake, &connection, repositories).await;
-    });
-}
-
-async fn queue_added_repository_evaluations(
-    db: &DbContext,
-    flake: &impl RepositoryHasFlakeFile,
-    connection: &MGitHostConnection,
-    repositories: Vec<GitHubRepository>,
-) {
-    for repository in repositories.into_iter().map(RepositoryToAdd::from) {
-        let queued =
-            match create_task_for_new_repository(db, flake, connection.id, &repository).await {
-                Ok(RepoTaskOutcome::Created(task)) => {
-                    queue_first_evaluation_of(&db.web_db, &task).await
-                }
-                Ok(_) => Ok(()),
-                Err(e) => Err(e),
-            };
-        if let Err(e) = queued {
-            warn!(error = %e, repository = %repository.full_name, connection = %connection.id, "Failed to add a task for a repository that no task tracks.");
-        }
-    }
-}
-
-async fn queue_first_evaluation_of(web_db: &WebDb, task: &MTask) -> WebResult<()> {
-    let tx = web_db.inner().begin().await?;
-    queue_first_evaluation(&tx, task).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 async fn create_task_for_untracked_repository(
@@ -297,13 +368,14 @@ async fn create_task_for_untracked_repository(
     let Some(project) = by_id::<EProject, _>(tx, project).await? else {
         return Ok(RepoTaskOutcome::NoProjectForNewRepo);
     };
-    if task_builds_repo_url(tx, url, &connection).await? {
+    if !tasks_tracking_repository(tx, url).await?.is_empty() {
         return Ok(RepoTaskOutcome::AlreadyTracked);
     }
     let user = by_id::<EUser, _>(tx, connection.created_by)
         .await?
         .or_not_found(Resource::User)?;
     ensure_repository_grant(tx, &connection, &project, url).await?;
+    let defaults = connection.auto_add_task_defaults.clone();
     let task = create_task_with_triggers(
         tx,
         db,
@@ -315,7 +387,7 @@ async fn create_task_for_untracked_repository(
             display_name: None,
             description: String::new(),
             repository: url.to_owned(),
-            wildcard: DEFAULT_TASK_WILDCARD.to_owned(),
+            wildcard: defaults.wildcard.join(","),
             concurrency: None,
             wait_for_workers: None,
             retry_failed_builds: None,
@@ -323,9 +395,9 @@ async fn create_task_for_untracked_repository(
             exec_enabled: None,
             restrict_evaluation_fetches: None,
             extra_allowed_uri_prefixes: None,
-            triggers: None,
+            triggers: Some(defaults.triggers),
             git_host_connection: Some(connection.id),
-            report_status: None,
+            report_status: Some(defaults.report_status && connection.reports_status),
             kind: None,
             channel_branch: None,
         },
@@ -369,7 +441,7 @@ async fn ensure_repository_grant(
             project: project.id,
             repository_owner: &repository.owner,
             repository_name: Some(&repository.name),
-            source: RepositoryGrantSource::Admin,
+            source: RepositoryGrantSource::AutoAddProject,
             created_by: Some(connection.created_by),
         },
     )
@@ -380,6 +452,7 @@ async fn ensure_repository_grant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_api_types::AutoAddedTaskDefaults;
     use gradient_entity::git_host_connection_repository_grant::Entity as EGrant;
     use gradient_entity::pending_delivery::{self, PendingDeliveryKind};
     use gradient_fixtures::database::TestDatabase;
@@ -391,6 +464,7 @@ mod tests {
 
     struct FixedFlakeFileAnswerRecorder {
         has_flake: bool,
+        repositories: Vec<InstallationRepository>,
         asked: Mutex<Vec<(i64, String, Option<String>)>>,
     }
 
@@ -398,6 +472,7 @@ mod tests {
         fn answering(has_flake: bool) -> Self {
             Self {
                 has_flake,
+                repositories: Vec::new(),
                 asked: Mutex::new(Vec::new()),
             }
         }
@@ -420,6 +495,15 @@ mod tests {
                 git_ref.map(str::to_owned),
             ));
             Ok(self.has_flake)
+        }
+    }
+
+    impl InstallationRepositories for FixedFlakeFileAnswerRecorder {
+        async fn installation_repositories(
+            &self,
+            _installation_id: i64,
+        ) -> anyhow::Result<Vec<InstallationRepository>> {
+            Ok(self.repositories.clone())
         }
     }
 
@@ -470,8 +554,29 @@ mod tests {
         }
     }
 
+    fn installation_repository(full_name: &str, archived: bool) -> InstallationRepository {
+        InstallationRepository {
+            full_name: full_name.into(),
+            archived,
+        }
+    }
+
+    async fn insert_task_for(db: &DatabaseConnection, project: ProjectId, repository: &str) {
+        gradient_db::rows::insert::<ETask, _>(
+            db,
+            MTask {
+                id: TaskId::now_v7(),
+                project,
+                repository: repository.into(),
+                ..rows::task()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn a_new_flake_repository_gets_one_task_with_push_and_pull_request_triggers() {
+    async fn a_new_flake_repository_gets_one_task_with_the_default_settings_of_the_connection() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
         let (project, connection) = insert_acme_auto_add_connection(&db, true).await;
@@ -489,10 +594,10 @@ mod tests {
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
         let created =
-            create_task_for_new_repository(&state, &github, connection.id, &infra_at(Some("abc")))
+            create_task_for_new_repository(&state, &github, &connection, &infra_at(Some("abc")))
                 .await
                 .unwrap();
-        let again = create_task_for_new_repository(&state, &github, connection.id, &infra_at(None))
+        let again = create_task_for_new_repository(&state, &github, &connection, &infra_at(None))
             .await
             .unwrap();
 
@@ -511,6 +616,13 @@ mod tests {
             (task.project, task.name.as_str(), task.repository.as_str()),
             (project.id, "infra-2", "https://github.com/acme/infra")
         );
+        assert_eq!(
+            (task.wildcard.as_str(), task.report_status),
+            (
+                "packages.*.*,checks.*.*,devShells.*.*,nixosConfigurations.*.config.system.build.toplevel",
+                true
+            )
+        );
         assert_eq!(task.git_host_connection, Some(connection.id));
         assert_eq!(task.created_by, user_id());
         let triggers: Vec<_> = test_db
@@ -525,42 +637,45 @@ mod tests {
         assert_eq!(
             (
                 grants[0].repository_owner.as_str(),
-                grants[0].repository_name.as_deref()
+                grants[0].repository_name.as_deref(),
+                grants[0].source
             ),
-            ("acme", Some("infra"))
+            ("acme", Some("infra"), RepositoryGrantSource::AutoAddProject)
         );
-        assert_eq!(grants[0].source, RepositoryGrantSource::Admin);
         test_db.finish().await;
     }
 
     #[tokio::test]
-    async fn task_in_another_project_does_not_block_auto_adding() {
+    async fn changed_defaults_of_the_connection_shape_the_added_task() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
-        let (project, connection) = insert_acme_auto_add_connection(&db, true).await;
-        let other = gradient_db::rows::insert::<EProject, _>(
-            &db,
-            rows::project_with_id(ProjectId::now_v7(), "other"),
-        )
-        .await
-        .unwrap();
-        gradient_db::rows::insert::<ETask, _>(
-            &db,
-            MTask {
-                id: TaskId::now_v7(),
-                project: other.id,
-                repository: "https://github.com/acme/infra".into(),
-                ..rows::task()
-            },
-        )
-        .await
-        .unwrap();
+        let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
+        let connection =
+            gradient_db::git_host_connections::write_all_columns_of_git_host_connection(
+                &db,
+                MGitHostConnection {
+                    auto_add_task_defaults: AutoAddedTaskDefaults {
+                        wildcard: vec!["packages.x86_64-linux.*".into()],
+                        report_status: false,
+                        triggers: vec![TriggerConfig::ReporterPush {
+                            branches: vec!["main".into()],
+                            tags: Vec::new(),
+                            releases_only: false,
+                            include_flake_inputs: false,
+                            path_filter: Default::default(),
+                        }],
+                    },
+                    ..connection
+                },
+            )
+            .await
+            .unwrap();
         let state = state_of(&db);
 
         let created = create_task_for_new_repository(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
-            connection.id,
+            &connection,
             &infra_at(None),
         )
         .await
@@ -569,7 +684,41 @@ mod tests {
         let RepoTaskOutcome::Created(task) = created else {
             panic!("expected a new task, got {created:?}");
         };
-        assert_eq!(task.project, project.id);
+        assert_eq!(
+            (task.wildcard.as_str(), task.report_status),
+            ("packages.x86_64-linux.*", false)
+        );
+        let triggers = test_db.rows::<ETaskTrigger>().await;
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].trigger_type, TriggerType::ReporterPush);
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_task_in_any_project_blocks_auto_adding() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
+        let other = gradient_db::rows::insert::<EProject, _>(
+            &db,
+            rows::project_with_id(ProjectId::now_v7(), "other"),
+        )
+        .await
+        .unwrap();
+        insert_task_for(&db, other.id, "https://github.com/acme/infra.git").await;
+        let state = state_of(&db);
+        let github = FixedFlakeFileAnswerRecorder::answering(true);
+
+        let outcome = create_task_for_new_repository(&state, &github, &connection, &infra_at(None))
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(outcome, RepoTaskOutcome::AlreadyTracked),
+            "{outcome:?}"
+        );
+        assert!(github.asked().is_empty());
+        assert_eq!(test_db.rows::<ETask>().await.len(), 1);
         test_db.finish().await;
     }
 
@@ -577,27 +726,35 @@ mod tests {
     async fn no_task_without_flake_nix_or_without_the_setting() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
-        let (_, connection) = insert_acme_auto_add_connection(&db, false).await;
+        let (project, connection) = insert_acme_auto_add_connection(&db, false).await;
         let state = state_of(&db);
-        let github = FixedFlakeFileAnswerRecorder::answering(false);
 
-        let setting_off =
-            create_task_for_new_repository(&state, &github, connection.id, &infra_at(None))
-                .await
-                .unwrap();
-        gradient_db::git_host_connections::write_all_columns_of_git_host_connection(
-            &db,
-            MGitHostConnection {
-                auto_add_project_id: Some(rows::project().id),
-                ..connection.clone()
-            },
+        let setting_off = create_task_for_new_repository(
+            &state,
+            &FixedFlakeFileAnswerRecorder::answering(true),
+            &connection,
+            &infra_at(None),
         )
         .await
         .unwrap();
-        let no_flake =
-            create_task_for_new_repository(&state, &github, connection.id, &infra_at(None))
-                .await
-                .unwrap();
+        let connection =
+            gradient_db::git_host_connections::write_all_columns_of_git_host_connection(
+                &db,
+                MGitHostConnection {
+                    auto_add_project_id: Some(project.id),
+                    ..connection
+                },
+            )
+            .await
+            .unwrap();
+        let no_flake = create_task_for_new_repository(
+            &state,
+            &FixedFlakeFileAnswerRecorder::answering(false),
+            &connection,
+            &infra_at(None),
+        )
+        .await
+        .unwrap();
 
         assert!(
             matches!(setting_off, RepoTaskOutcome::NoProjectForNewRepo),
@@ -607,46 +764,153 @@ mod tests {
             matches!(no_flake, RepoTaskOutcome::NoFlakeNix),
             "{no_flake:?}"
         );
-        assert_eq!(github.asked().len(), 1);
         assert!(test_db.rows::<ETask>().await.is_empty());
         test_db.finish().await;
     }
 
     #[tokio::test]
-    async fn repositories_added_to_the_installation_get_a_task_and_a_first_evaluation() {
+    async fn repositories_added_to_the_installation_get_a_task_but_no_evaluation() {
         let test_db = TestDatabase::create().await;
         let db = test_db.connection();
         let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
         let state = state_of(&db);
 
-        queue_added_repository_evaluations(
+        create_tasks_for_new_repositories(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
-            vec![GitHubRepository {
+            [RepositoryToAdd::from(GitHubRepository {
                 full_name: "acme/infra".into(),
-            }],
+            })],
         )
         .await;
 
+        assert_eq!(test_db.rows::<ETask>().await.len(), 1);
+        assert!(
+            test_db
+                .rows::<pending_delivery::Entity>()
+                .await
+                .iter()
+                .all(|delivery| delivery.kind != PendingDeliveryKind::TriggerFire)
+        );
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_scan_adds_tasks_only_for_untracked_repositories_that_are_not_archived() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (project, _) = insert_acme_auto_add_connection(&db, true).await;
+        insert_task_for(&db, project.id, "https://github.com/acme/tracked").await;
+        let state = state_of(&db);
+        let github = FixedFlakeFileAnswerRecorder {
+            repositories: vec![
+                installation_repository("acme/infra", false),
+                installation_repository("acme/old", true),
+                installation_repository("acme/tracked", false),
+            ],
+            ..FixedFlakeFileAnswerRecorder::answering(true)
+        };
+
+        create_tasks_for_untracked_repos(&state, &github)
+            .await
+            .unwrap();
+
+        assert_eq!(github.asked(), [(9999, "acme/infra".to_owned(), None)]);
+        let mut repositories: Vec<_> = test_db
+            .rows::<ETask>()
+            .await
+            .into_iter()
+            .map(|task| task.repository)
+            .collect();
+        repositories.sort();
+        assert_eq!(
+            repositories,
+            [
+                "https://github.com/acme/infra",
+                "https://github.com/acme/tracked"
+            ]
+        );
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_push_that_adds_a_task_also_starts_its_evaluation() {
+        let test_db = TestDatabase::create().await;
+        let db = test_db.connection();
+        let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
+        let state = TestState::new()
+            .web_db(db.clone())
+            .worker_db(db.clone())
+            .build();
+        let scheduler = Arc::new(gradient_scheduler::Scheduler::new(Arc::clone(&state)));
+        let ci = state.ci();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": "abcdef0123456789abcdef0123456789abcdef01",
+            "repository": {
+                "full_name": "acme/infra",
+                "clone_url": "https://github.com/acme/infra.git",
+                "ssh_url": "git@github.com:acme/infra.git",
+            },
+            "installation": { "id": 9999 },
+        }))
+        .unwrap();
+        let Some(gradient_git_host::PushOutcome::Build(push)) =
+            gradient_git_host::ParsedPushEvent::from_github(&body)
+        else {
+            panic!("the push payload is parsed");
+        };
+
+        create_missing_repository_tasks(
+            &ci.db,
+            &FixedFlakeFileAnswerRecorder::answering(true),
+            &[connection.id],
+            &body,
+            &push.commit_hash,
+        )
+        .await;
+        let outcome =
+            super::super::route_github_app_push(&ci, &scheduler, &[connection.id], push).await;
+
         let tasks = test_db.rows::<ETask>().await;
         assert_eq!(tasks.len(), 1);
-        let default_trigger = test_db
-            .rows::<ETaskTrigger>()
-            .await
-            .into_iter()
-            .find(|trigger| trigger.is_default)
-            .unwrap();
-        let queued: Vec<_> = test_db
-            .rows::<pending_delivery::Entity>()
-            .await
-            .into_iter()
-            .filter(|delivery| delivery.kind == PendingDeliveryKind::TriggerFire)
-            .collect();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].payload["trigger"], default_trigger.id.to_string());
-        assert_eq!(default_trigger.task, tasks[0].id);
+        assert_eq!(outcome.queued.len(), 1, "{:?}", outcome.skipped);
         test_db.finish().await;
+    }
+
+    #[test]
+    fn only_pull_requests_from_the_same_repository_can_add_tasks() {
+        let pull_request = |action: &str, is_fork: Option<bool>| ParsedPullRequestEvent {
+            commit_hash: vec![0xab],
+            repository_urls: vec!["https://github.com/acme/infra".into()],
+            action: action.into(),
+            branch: Some("feature".into()),
+            base_branch: Some("main".into()),
+            pr_number: Some(1),
+            pr_author: Some("mallory".into()),
+            is_fork,
+            head_repo_owner_login: None,
+            unknown_author_requires_approval: true,
+            head_repo_clone_url: None,
+            title: None,
+        };
+
+        assert!(can_create_task_for_untracked_repository(&pull_request(
+            "opened",
+            Some(false)
+        )));
+        assert!(!can_create_task_for_untracked_repository(&pull_request(
+            "opened",
+            Some(true)
+        )));
+        assert!(!can_create_task_for_untracked_repository(&pull_request(
+            "opened", None
+        )));
+        assert!(!can_create_task_for_untracked_repository(&pull_request(
+            "closed",
+            Some(false)
+        )));
     }
 
     #[test]

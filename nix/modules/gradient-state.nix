@@ -666,6 +666,32 @@
         '';
       };
 
+      auto_add_task_defaults = mkOption {
+        type = types.submodule {
+          options = {
+            wildcard = mkOption {
+              type = types.nonEmptyListOf types.str;
+              default = [ "packages.*.*" "checks.*.*" "devShells.*.*" "nixosConfigurations.*.config.system.build.toplevel" ];
+              description = "Nix attribute paths that tasks added for new repositories evaluate. The syntax is the same as the task option `wildcard`.";
+            };
+            report_status = mkOption {
+              type = types.bool;
+              default = true;
+              description = "Whether tasks added for new repositories report commit statuses to GitHub.";
+            };
+            triggers = mkOption {
+              type = types.nonEmptyListOf defaultTriggerType;
+              default = [ { type = "reporter_push"; } { type = "reporter_pull_request"; } ];
+              description = "Triggers of tasks added for new repositories. The first trigger is the default trigger. The `type` and `config` options are the same as task triggers, except `post_request`, because that trigger type needs a secret.";
+            };
+          };
+        };
+        default = { };
+        description = ''
+          Settings for new tasks in project `auto_add_project`. New repositories each get one such task from Gradient. Changes apply only to tasks that appear later. Existing tasks keep their values. Only `git_host_type = "github"` can change these settings.
+        '';
+      };
+
       secret_file = mkOption {
         type = types.nullOr types.path;
         default = null;
@@ -717,6 +743,22 @@
       require_approval = makeNullableOption types.bool "Whether pull requests from contributors who don't have write permission wait for approval before `reporter_pull_request` triggers evaluate them. `null` uses `true`.";
       include_paths = makeNullableOption patterns "Relative path patterns from the repository root. Evaluation can start only for commits that change a file covered by one of these patterns. An empty list or `null` can match every commit.";
       exclude_paths = makeNullableOption patterns "Relative path patterns from the repository root. Changed files that match any of these patterns don't start an evaluation.";
+    };
+  };
+
+  defaultTriggerType = types.submodule {
+    options = {
+      type = mkOption {
+        type = types.enum [ "polling" "reporter_push" "reporter_pull_request" "time" "nix_channel_polling" ];
+        description = "Trigger kind, as for task triggers.";
+      };
+
+      config = mkOption {
+        type = triggerConfigType;
+        default = { };
+        apply = filterAttrs (_: value: value != null);
+        description = "Type-specific configuration, as for task triggers.";
+      };
     };
   };
 

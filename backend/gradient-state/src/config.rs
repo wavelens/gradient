@@ -7,7 +7,8 @@
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_git_host::repository_fit::GitHostConnectionAddress;
 use gradient_types::git_host::{
-    GitHostConnectionCapabilities, base_url_of_git_host_type_and_base_url,
+    AutoAddedTaskDefaults, AutoAddedTaskDefaultsCheckError, GitHostConnectionCapabilities,
+    base_url_of_git_host_type_and_base_url, check_auto_added_task_defaults,
 };
 use gradient_types::triggers::{ConcurrencyPolicy, TaskKind, TriggerType};
 use gradient_types::{
@@ -208,7 +209,73 @@ pub struct StateGitHostConnection {
     pub account_login: Option<String>,
     #[serde(default)]
     pub auto_add_project: Option<String>,
+    #[serde(default)]
+    pub auto_add_task_defaults: StateAutoAddedTaskDefaults,
     pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StateAutoAddedTaskDefaults {
+    pub wildcard: Vec<String>,
+    pub report_status: bool,
+    pub triggers: Vec<DefaultTrigger>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefaultTrigger {
+    #[serde(rename = "type")]
+    pub trigger_type: TriggerType,
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+impl Default for StateAutoAddedTaskDefaults {
+    fn default() -> Self {
+        AutoAddedTaskDefaults::default().into()
+    }
+}
+
+impl From<AutoAddedTaskDefaults> for StateAutoAddedTaskDefaults {
+    fn from(defaults: AutoAddedTaskDefaults) -> Self {
+        Self {
+            wildcard: defaults.wildcard,
+            report_status: defaults.report_status,
+            triggers: defaults
+                .triggers
+                .iter()
+                .map(|trigger| DefaultTrigger {
+                    trigger_type: trigger.trigger_type(),
+                    config: trigger.to_db_json(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl StateAutoAddedTaskDefaults {
+    pub fn to_auto_added_task_defaults(
+        &self,
+    ) -> Result<AutoAddedTaskDefaults, AutoAddedTaskDefaultsCheckError> {
+        let triggers = self
+            .triggers
+            .iter()
+            .map(|trigger| {
+                crate::provisioning::build_trigger_config(&StateTrigger {
+                    trigger_type: trigger.trigger_type,
+                    config: trigger.config.clone(),
+                    active: true,
+                    is_default: false,
+                    secret_file: None,
+                    id: None,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        check_auto_added_task_defaults(AutoAddedTaskDefaults {
+            wildcard: self.wildcard.clone(),
+            report_status: self.report_status,
+            triggers,
+        })
+    }
 }
 
 impl StateGitHostConnection {

@@ -19,6 +19,17 @@ pub enum GitHostConnectionOwnerByDatabaseId {
     Project(ProjectId),
 }
 
+pub async fn auto_add_connections_for_installation(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<MGitHostConnection>, DbErr> {
+    EGitHostConnection::find()
+        .filter(CGitHostConnection::GithubInstallationId.is_not_null())
+        .filter(CGitHostConnection::AutoAddProjectId.is_not_null())
+        .order_by_asc(CGitHostConnection::Id)
+        .all(db)
+        .await
+}
+
 impl GitHostConnectionOwnerByDatabaseId {
     pub fn of(connection: &MGitHostConnection) -> Self {
         match (connection.project, connection.owner_team) {

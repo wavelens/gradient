@@ -44,6 +44,7 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::git_host::{
     GitHostConnectionCapabilities, GitHostConnectionOwner, MissingGitHostConnectionSetting,
+    check_auto_added_task_defaults,
 };
 use gradient_types::*;
 use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
@@ -444,6 +445,7 @@ pub(crate) async fn create(
         refused_signature_count: 0,
         last_refused_signature_at: None,
         auto_add_project_id: None,
+        auto_add_task_defaults: Default::default(),
     };
     check_capabilities(&connection)?;
     let (created, _) = insert_and_link_fitting_tasks(ci.db.web_db.inner(), connection)
@@ -472,7 +474,7 @@ pub(crate) async fn patch(
     if current.github_installation_id.is_some() {
         return update_auto_add_project(ci, txn, reader, current, body, audit).await;
     }
-    if matches!(body.auto_add_project, Some(Some(_))) {
+    if matches!(body.auto_add_project, Some(Some(_))) || body.auto_add_task_defaults.is_some() {
         return Err(GitHostConnectionRefusal::NewRepositoriesNeedGitHubApp.into());
     }
 
@@ -572,15 +574,24 @@ async fn update_auto_add_project(
         receives_events: None,
         reports_status: None,
         auto_add_project,
+        auto_add_task_defaults,
     } = body
     else {
         return Err(GitHostConnectionRefusal::GitHubConnectionNotEditable.into());
     };
+    let scans_repositories = matches!(auto_add_project, Some(Some(_)));
     if let Some(project) = auto_add_project {
         connection.auto_add_project_id = find_auto_add_project_id(ci, reader, project).await?;
     }
+    if let Some(defaults) = auto_add_task_defaults {
+        connection.auto_add_task_defaults =
+            check_auto_added_task_defaults(defaults).map_err(GitHostConnectionRefusal::from)?;
+    }
     let updated = connections::write_all_columns_of_git_host_connection(&txn, connection).await?;
     txn.commit().await?;
+    if scans_repositories {
+        ci.db.wake.run_installation_scan_now.notify_one();
+    }
     write_audit(audit, Action::GitHostConnectionUpdate, &updated).await;
     response(
         &ci.db.web_db,

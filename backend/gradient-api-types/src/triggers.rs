@@ -347,10 +347,10 @@ impl TriggerConfig {
     }
 }
 
-fn default_pr_actions() -> Vec<String> {
+pub fn default_pr_actions() -> Vec<String> {
     vec!["opened".into(), "synchronize".into(), "reopened".into()]
 }
 
-fn default_require_approval() -> bool {
+pub fn default_require_approval() -> bool {
     true
 }

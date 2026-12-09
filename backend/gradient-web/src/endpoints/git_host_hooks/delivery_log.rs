@@ -16,13 +16,11 @@ use sea_orm::{ConnectionTrait, DbErr};
 use tracing::warn;
 
 const MAX_EVENT_NAME_LENGTH: usize = 64;
-const REPOSITORY_TASK_CHECK_DETAIL: &str = "Gradient can start a background check for a flake.nix file in the repository. Gradient can add a task only with flake.nix present.";
 
 #[derive(Default)]
 pub(super) struct DeliveryLog {
     pub(super) connections: Vec<GitHostConnectionId>,
     pub(super) event: Option<String>,
-    pub(super) repository_task_check_started: bool,
 }
 
 impl DeliveryLog {
@@ -54,19 +52,14 @@ impl DeliveryLog {
         for connection in &self.connections {
             let detail = match (&entry.result, entry.repository.as_deref()) {
                 (DeliveryResult::NoMatchingTask, Some(repository)) => {
-                    let detail = no_matching_task_detail(
+                    no_matching_task_detail(
                         db,
                         *connection,
                         repository,
                         &entry.event,
                         &tracking_tasks,
                     )
-                    .await;
-                    if self.repository_task_check_started {
-                        detail.map(|detail| format!("{detail} {REPOSITORY_TASK_CHECK_DETAIL}"))
-                    } else {
-                        detail
-                    }
+                    .await
                 }
                 _ => entry.detail.clone(),
             };

@@ -125,6 +125,13 @@ impl<'a> StateApplicator<'a> {
                 })
                 .transpose()?;
 
+            let auto_add_task_defaults = state_connection
+                .auto_add_task_defaults
+                .to_auto_added_task_defaults()
+                .map_err(|e| {
+                    format!("Invalid auto_add_task_defaults for Git host connection `{label}`: {e}")
+                })?;
+
             let display_name = state_connection
                 .display_name
                 .clone()
@@ -175,6 +182,7 @@ impl<'a> StateApplicator<'a> {
                 active.github_installation_id = Set(github_installation_id);
                 active.account_login = Set(state_connection.account_login.clone());
                 active.auto_add_project_id = Set(auto_add_project_id);
+                active.auto_add_task_defaults = Set(auto_add_task_defaults);
                 active.created_by = Set(created_by_id);
                 active.managed = Set(true);
                 active.update(self.db).await?;
@@ -203,6 +211,7 @@ impl<'a> StateApplicator<'a> {
                     refused_signature_count: 0,
                     last_refused_signature_at: None,
                     auto_add_project_id,
+                    auto_add_task_defaults,
                 }
                 .into_active_model()
                 .insert(self.db)
@@ -307,6 +316,7 @@ mod tests {
             installation_id: None,
             account_login: None,
             auto_add_project: None,
+            auto_add_task_defaults: Default::default(),
             created_by: rows::user().username,
         }
     }
@@ -422,6 +432,14 @@ mod tests {
             installation_id: Some(42),
             account_login: Some("acme".into()),
             auto_add_project: Some(auto_add_project.into()),
+            auto_add_task_defaults: crate::config::StateAutoAddedTaskDefaults {
+                wildcard: vec!["packages.*.*".into()],
+                report_status: false,
+                triggers: vec![crate::config::DefaultTrigger {
+                    trigger_type: gradient_types::triggers::TriggerType::ReporterPush,
+                    config: serde_json::json!({ "branches": ["main"] }),
+                }],
+            },
             ..state_connection("github", None)
         };
 
@@ -436,6 +454,9 @@ mod tests {
         assert!(err.contains("`missing`"), "{err}");
         let row = db.rows::<EGitHostConnection>().await.remove(0);
         assert_eq!(row.auto_add_project_id, Some(project.id));
+        assert_eq!(row.auto_add_task_defaults.wildcard, ["packages.*.*"]);
+        assert!(!row.auto_add_task_defaults.report_status);
+        assert_eq!(row.auto_add_task_defaults.triggers.len(), 1);
         db.finish().await;
     }
 
