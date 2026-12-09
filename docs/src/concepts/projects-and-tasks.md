@@ -141,7 +141,7 @@ Evaluations of a pinned commit and `gradient build` requests belong to no branch
 
 | Policy | Running evaluation | Running builds |
 |---|---|---|
-| `auto` (default) | Kept running until the new evaluation starts building, then aborted. Finished after a failed evaluation of the new commit | Builds wanted by the new evaluation keep running. The rest get cancelled |
+| `auto` (default) | Kept running until the new evaluation starts building, then aborted. Finished after a failed evaluation of the new commit. Queued evaluations for the branch abort right away so only the latest commit can wait in the queue | Builds wanted by the new evaluation keep running. The rest get cancelled |
 | `soft_abort` | Aborted, with the new evaluation taking over | Finish, and the new evaluation reuses the outputs |
 | `hard_abort` | Aborted | Cancelled |
 | `skip` | Kept running | Kept running. The new event got dropped |
