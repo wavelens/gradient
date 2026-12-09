@@ -55,7 +55,8 @@ static SELECT_SHARED_BUILD_FAILED_AND_ABORTED_FLAGS_SQL: LazyLock<String> = Lazy
 crate::sql_lazy! {
     SELECT_SHARED_BUILD_FAILED_AND_ABORTED_FLAGS =
         || SELECT_SHARED_BUILD_FAILED_AND_ABORTED_FLAGS_SQL.as_str(),
-        params = [EvaluationId];
+        params = [EvaluationId],
+        tier = Bulk;
 }
 
 pub async fn eval_blocked<C: ConnectionTrait>(
