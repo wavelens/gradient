@@ -19,7 +19,7 @@ pub enum GitHostConnectionOwnerByDatabaseId {
     Project(ProjectId),
 }
 
-pub async fn auto_add_connections_for_installation(
+pub async fn list_connections_with_auto_add_project(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<MGitHostConnection>, DbErr> {
     EGitHostConnection::find()

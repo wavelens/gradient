@@ -67,9 +67,9 @@ use installation::{
     handle_github_installation, link_installed_repositories, resolve_github_app_targets,
 };
 use payloads::GitHubInstallationRepositoriesPayload;
-pub(crate) use untracked_repo_tasks::UntrackedRepoTaskCreation;
+pub(crate) use untracked_repo_tasks::CreateUntrackedRepositoryTasks;
 use untracked_repo_tasks::{
-    RepoFlakeFilePresence, can_create_task_for_untracked_repository,
+    GithubAppRepoClient, can_create_task_for_untracked_repository,
     create_missing_repository_tasks, spawn_added_repository_tasks,
 };
 
@@ -161,7 +161,7 @@ async fn handle_github_app_webhook(
                 log.connections = github_app_connections(ci, body, client_ip, "push").await;
                 create_missing_repository_tasks(
                     &ci.db,
-                    &RepoFlakeFilePresence::new(&ci.db, flake_nix_presence),
+                    &GithubAppRepoClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
                     &parsed.commit_hash,
@@ -180,7 +180,7 @@ async fn handle_github_app_webhook(
             if can_create_task_for_untracked_repository(&parsed) {
                 create_missing_repository_tasks(
                     &ci.db,
-                    &RepoFlakeFilePresence::new(&ci.db, flake_nix_presence),
+                    &GithubAppRepoClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
                     &parsed.commit_hash,

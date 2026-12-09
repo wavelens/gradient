@@ -24,7 +24,7 @@ use gradient_db::git_host_connection_repository_grants::{
     check_git_host_connection_task_repository_access_with_grants,
     check_git_host_connection_task_repository_access_without_grants,
 };
-use gradient_db::git_host_connections::auto_add_connections_for_installation;
+use gradient_db::git_host_connections::list_connections_with_auto_add_project;
 use gradient_db::lookup::{by_id, lock_for_admin_change};
 use gradient_entity::git_host_connection_repository_grant::RepositoryGrantSource;
 use gradient_git_host::{InstallationRepository, InstallationTokenClient, ParsedPullRequestEvent};
@@ -55,14 +55,14 @@ pub(super) trait InstallationRepositories {
     ) -> anyhow::Result<Vec<InstallationRepository>>;
 }
 
-pub(super) struct RepoFlakeFilePresence<'a> {
+pub(super) struct GithubAppRepoClient<'a> {
     http: &'a HttpClientForUserSuppliedUrls,
     app: Option<&'a GitHubAppConfig>,
     installation_clients: Mutex<HashMap<i64, InstallationTokenClient>>,
     flake_nix_presence: &'a FlakeNixAnswerCache,
 }
 
-impl<'a> RepoFlakeFilePresence<'a> {
+impl<'a> GithubAppRepoClient<'a> {
     pub(super) fn new(db: &'a DbContext, flake_nix_presence: &'a FlakeNixAnswerCache) -> Self {
         Self {
             http: &db.user_supplied_url_http_client,
@@ -104,7 +104,7 @@ impl<'a> RepoFlakeFilePresence<'a> {
     }
 }
 
-impl RepositoryHasFlakeFile for RepoFlakeFilePresence<'_> {
+impl RepositoryHasFlakeFile for GithubAppRepoClient<'_> {
     async fn has_flake_nix(
         &self,
         installation_id: i64,
@@ -130,7 +130,7 @@ impl RepositoryHasFlakeFile for RepoFlakeFilePresence<'_> {
     }
 }
 
-impl InstallationRepositories for RepoFlakeFilePresence<'_> {
+impl InstallationRepositories for GithubAppRepoClient<'_> {
     async fn installation_repositories(
         &self,
         installation_id: i64,
@@ -197,7 +197,7 @@ pub(super) async fn create_missing_repository_tasks(
     let Some(repository) = repository_to_add_from_webhook(body, commit_hash) else {
         return;
     };
-    let candidates = match auto_add_connections_for_installation(&db.web_db).await {
+    let candidates = match list_connections_with_auto_add_project(&db.web_db).await {
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, repository = %repository.full_name, "Failed to look up connections that add tasks for new repositories.");
@@ -223,7 +223,7 @@ pub(super) fn spawn_added_repository_tasks(
     }
     let shutdown = db.shutdown.clone();
     shutdown.spawn(async move {
-        let flake = RepoFlakeFilePresence::new(&db, &flake_nix_presence);
+        let flake = GithubAppRepoClient::new(&db, &flake_nix_presence);
         create_tasks_for_new_repositories(
             &db,
             &flake,
@@ -234,12 +234,12 @@ pub(super) fn spawn_added_repository_tasks(
     });
 }
 
-pub(crate) struct UntrackedRepoTaskCreation {
+pub(crate) struct CreateUntrackedRepositoryTasks {
     db: DbContext,
     flake_nix_presence: Arc<FlakeNixAnswerCache>,
 }
 
-impl UntrackedRepoTaskCreation {
+impl CreateUntrackedRepositoryTasks {
     pub(crate) fn new(db: DbContext, flake_nix_presence: Arc<FlakeNixAnswerCache>) -> Self {
         Self {
             db,
@@ -248,8 +248,8 @@ impl UntrackedRepoTaskCreation {
     }
 }
 
-impl Pass for UntrackedRepoTaskCreation {
-    const NAME: &'static str = "untracked_repo_task_creation";
+impl Pass for CreateUntrackedRepositoryTasks {
+    const NAME: &'static str = "create_untracked_repository_tasks";
     const BUDGET: Duration = Duration::from_secs(30 * 60);
 
     fn period(&self) -> Duration {
@@ -257,11 +257,11 @@ impl Pass for UntrackedRepoTaskCreation {
     }
 
     fn wake(&self) -> Option<Arc<Notify>> {
-        Some(Arc::clone(&self.db.wake.run_installation_scan_now))
+        Some(Arc::clone(&self.db.wake.create_untracked_repository_tasks))
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        let github = RepoFlakeFilePresence::new(&self.db, &self.flake_nix_presence);
+        let github = GithubAppRepoClient::new(&self.db, &self.flake_nix_presence);
         create_tasks_for_untracked_repos(&self.db, &github).await?;
         Ok(())
     }
@@ -271,7 +271,7 @@ async fn create_tasks_for_untracked_repos(
     db: &DbContext,
     github: &(impl RepositoryHasFlakeFile + InstallationRepositories),
 ) -> Result<(), sea_orm::DbErr> {
-    for connection in auto_add_connections_for_installation(&db.web_db).await? {
+    for connection in list_connections_with_auto_add_project(&db.web_db).await? {
         let Some(installation_id) = connection.github_installation_id else {
             continue;
         };
