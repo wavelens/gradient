@@ -118,6 +118,7 @@ pub async fn retry_evaluation_build(
     emit_transition_effects(ctx, &failed).await?;
 
     let thawed: Vec<DerivationId> = thawed.iter().map(|change| change.derivation).collect();
+    crate::build_jobs::clear_saved_build_statuses(db, evaluation.id, &thawed).await?;
     let settled = crate::graph::can_start::settle_created(db, &thawed).await?;
     emit_transition_effects(ctx, &settled).await?;
 
@@ -236,6 +237,51 @@ mod tests {
             let log = statements(pool.into_transaction_log());
             assert!(log.is_empty(), "nothing is written: {log:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_build_retried_in_a_reopened_evaluation_drops_its_saved_status() {
+        use crate::status::evaluation_change;
+        use gradient_fixtures::shape::shape;
+
+        let failed = format!("/nix/store/{}-retried.drv", "1".repeat(32));
+        let reopened = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(reopened)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&failed)
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .into_database()
+            .await;
+        let conn = db.connection();
+        for transition in [
+            EvaluationStatus::Failed.report(),
+            EvaluationStatus::REOPEN_FOR_EXEC_JOB,
+        ] {
+            evaluation_change(transition)
+                .filter(CEvaluation::Id.eq(reopened))
+                .exec(&conn)
+                .await
+                .expect("the evaluation changes status");
+        }
+        let evaluation = EEvaluation::find_by_id(reopened)
+            .one(&conn)
+            .await
+            .unwrap()
+            .expect("the evaluation exists");
+        let build = EDerivationBuild::find().one(&conn).await.unwrap().unwrap();
+        let (ctx, _pool) = ctx(conn.clone()).await;
+
+        let outcome = retry_evaluation_build(&ctx, &evaluation, &build)
+            .await
+            .expect("the retry runs");
+        let job = EBuildJob::find().one(&conn).await.unwrap().unwrap();
+        drop(ctx);
+        db.finish().await;
+
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(job.status_at_evaluation_end, None);
     }
 
     #[tokio::test]

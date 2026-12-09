@@ -401,7 +401,6 @@ mod tests {
             .depends_on(FAILED)
             .job()
             .evaluation(retry)
-            .same_task_as(failed)
             .evaluation_status(EvaluationStatus::Building)
             .derivation(FAILED)
             .job()

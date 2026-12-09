@@ -258,15 +258,14 @@ pub async fn put(
         None => None,
     };
 
+    let tx = state.web_db.inner().begin().await?;
+    let names =
+        resolve_project_names(&tx, body.name, body.display_name, repository.as_ref()).await?;
     let (private_key, public_key) =
         generate_ssh_key(&state.config.secrets.crypt_file).map_err(|e| {
             tracing::error!(error = %e, "Failed to generate SSH key");
             WebError::failed_ssh_key_generation()
         })?;
-
-    let tx = state.web_db.inner().begin().await?;
-    let names =
-        resolve_project_names(&tx, body.name, body.display_name, repository.as_ref()).await?;
     let created = insert_project_with_memberships(
         &tx,
         MProject {
