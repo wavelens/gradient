@@ -663,6 +663,7 @@ fn open_uploads(
         retain_up_to: config.nar.small_bytes,
         idle_lease: Duration::from_secs(config.upload.lease_idle_secs.get()),
         upload_storage_by_job_id: Default::default(),
+        in_flight_output_bytes_by_job_id: Default::default(),
     };
     let forward = myself.clone();
     shutdown.spawn(async move {

@@ -5,6 +5,7 @@
  */
 
 mod commit;
+mod output_bytes;
 mod table;
 
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ use uuid::Uuid;
 
 use super::inbound::InboundContext;
 use super::socket::send_server_msg;
+use output_bytes::{InFlightOutputBytes, OutputByteReservation};
 pub(super) use table::{
     Granted, Lease, Queued, TemporaryNarUploadObject, Transfer, UploadTable,
     UploadedStorePathDeriverChoice,
@@ -47,6 +49,7 @@ pub(super) struct UploadSession {
     pub retain_up_to: u64,
     pub idle_lease: Duration,
     pub upload_storage_by_job_id: HashMap<String, FreeBytesForUploads>,
+    pub in_flight_output_bytes_by_job_id: InFlightOutputBytes,
 }
 
 pub(super) fn nar_key(store_path: &str) -> Option<String> {
@@ -86,6 +89,7 @@ impl InboundContext<'_> {
                 )
                 .await;
         };
+        let mut output_byte_reservation = None;
         let (key, segment_cache) = match &object {
             UploadObject::Nar { store_path } => match nar_key(store_path) {
                 Some(hash) => (ObjectKey::Nar(hash), None),
@@ -113,11 +117,17 @@ impl InboundContext<'_> {
             UploadObject::ExecOutput { job, path } => {
                 match self.exec_output_object(&job_id, job, path, size) {
                     Ok(key) => {
-                        if let Some(refusal) = self
-                            .admit_exec_output_upload_by_declared_size(&job_id, path, size)
+                        match self
+                            .admit_exec_output_upload_by_declared_size(
+                                &job_id,
+                                path,
+                                size,
+                                &uploads.in_flight_output_bytes_by_job_id,
+                            )
                             .await
                         {
-                            return self.settle(request_id, refusal).await;
+                            Ok(reservation) => output_byte_reservation = reservation,
+                            Err(refusal) => return self.settle(request_id, refusal).await,
                         }
                         (ObjectKey::Rest(key), None)
                     }
@@ -168,6 +178,7 @@ impl InboundContext<'_> {
             object,
             segment_cache,
             size,
+            output_byte_reservation,
         };
         if !uploads.table.queue(request_id, queued) {
             return self
@@ -212,6 +223,7 @@ impl InboundContext<'_> {
                         object: queued.object,
                         size: queued.size,
                         permit,
+                        output_byte_reservation: queued.output_byte_reservation,
                         transfer,
                         lease,
                         finished: None,
@@ -516,6 +528,7 @@ impl InboundContext<'_> {
             metadata,
             server_granted_upload_size_bytes: granted.size,
             permit: granted.permit,
+            output_byte_reservation: granted.output_byte_reservation,
         };
         self.handles.db.shutdown.spawn(commit::run(c));
     }
@@ -562,27 +575,38 @@ impl InboundContext<'_> {
         job_id: &str,
         path: &str,
         size: u64,
-    ) -> Option<UploadOutcome> {
+        in_flight_output_bytes: &InFlightOutputBytes,
+    ) -> Result<Option<OutputByteReservation>, UploadOutcome> {
         let db = &self.handles.db;
-        let cap = db.config.exec.max_output_bytes_per_job?;
-        let exec_job = exec_job_of_key(job_id)?;
-        match gradient_db::exec_jobs::outputs::other_output_bytes(&db.worker_db, exec_job, path)
-            .await
-        {
-            Ok(stored) if stored.saturating_add(size) <= cap => None,
-            Ok(stored) => Some(UploadOutcome::Rejected {
-                reason: format!(
-                    "The {size} bytes of output for {path} go over the {cap}-byte cap for each exec job. The server already saved {stored} bytes."
-                ),
-            }),
-            Err(e) => {
-                warn!(peer_id = %self.peer_id, job_id, error = %e, "exec output size check failed");
-                Some(UploadOutcome::Retry {
-                    reason: "Failed to check the output limit of the exec job. Retry the upload."
-                        .into(),
-                })
+        let (Some(cap), Some(exec_job)) = (
+            db.config.exec.max_output_bytes_per_job,
+            exec_job_of_key(job_id),
+        ) else {
+            return Ok(None);
+        };
+        // Read in-flight bytes before the database total. Uploads that finish during the gap appear in both counts instead of zero counts.
+        let in_flight = in_flight_output_bytes.reserved_bytes(exec_job);
+        let stored = gradient_db::exec_jobs::outputs::other_output_bytes(
+            &db.worker_db,
+            exec_job,
+            path,
+        )
+        .await
+        .map_err(|e| {
+            warn!(peer_id = %self.peer_id, job_id, error = %e, "exec output size check failed");
+            UploadOutcome::Retry {
+                reason: "Failed to check the output limit of the exec job. Retry the upload."
+                    .into(),
             }
+        })?;
+        if stored.saturating_add(in_flight).saturating_add(size) > cap {
+            return Err(UploadOutcome::Rejected {
+                reason: format!(
+                    "The output at {path} is {size} bytes, over the {cap}-byte cap for each exec job. The server already saved {stored} bytes. Other uploads for the job are still in progress and hold {in_flight} bytes."
+                ),
+            });
         }
+        Ok(Some(in_flight_output_bytes.reserve_bytes(exec_job, size)))
     }
 
     pub(super) async fn forget_uploads(&mut self, job_id: &str, uploads: &mut UploadSession) {
@@ -1357,6 +1381,42 @@ mod tests {
             first_answer_to_exec_output_upload_with_900_bytes_stored_and_cap_1000(100).await;
 
         assert!(answer.is_none(), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn parallel_exec_output_uploads_count_against_the_job_output_limit_until_they_end() {
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(
+                mock_db()
+                    .append_query_results([0, 0, 0].map(|total| {
+                        [std::collections::BTreeMap::from([(
+                            "total".to_owned(),
+                            sea_orm::Value::BigInt(Some(total)),
+                        )])]
+                    }))
+                    .into_connection(),
+            )
+            .config(|config| config.exec.max_output_bytes_per_job = Some(1000))
+            .build();
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let (key, job) = running_exec_job(&session);
+        let (mut ctx, uploads) = session.split();
+
+        ctx.on_upload_request(key.clone(), 1, exec_output(&job, "a.bin"), 600, uploads)
+            .await;
+        assert!(sent.try_recv().is_err(), "the first upload is queued");
+        ctx.on_upload_request(key.clone(), 2, exec_output(&job, "b.bin"), 600, uploads)
+            .await;
+        let reason = rejection(sent.try_recv().unwrap());
+        assert!(reason.contains("1000"), "{reason}");
+
+        ctx.on_upload_cancel(1, uploads).await;
+        ctx.on_upload_request(key, 3, exec_output(&job, "b.bin"), 600, uploads)
+            .await;
+        assert!(
+            sent.try_recv().is_err(),
+            "the cancelled upload no longer counts"
+        );
     }
 
     #[tokio::test]

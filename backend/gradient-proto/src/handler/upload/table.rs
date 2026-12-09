@@ -12,6 +12,8 @@ use gradient_storage::admission::{ObjectKey, UploadPermit};
 use gradient_types::ids::{CacheId, ProjectId};
 use gradient_wire::types::{UploadMetadata, UploadObject};
 
+use super::output_bytes::OutputByteReservation;
+
 pub(in crate::handler) enum Transfer {
     Passthrough(Box<PartialWriter>),
     Put,
@@ -85,6 +87,7 @@ pub(in crate::handler) struct Queued {
     pub object: UploadObject,
     pub segment_cache: Option<CacheId>,
     pub size: u64,
+    pub output_byte_reservation: Option<OutputByteReservation>,
 }
 
 pub(in crate::handler) struct Granted {
@@ -95,6 +98,7 @@ pub(in crate::handler) struct Granted {
     pub object: UploadObject,
     pub size: u64,
     pub permit: UploadPermit,
+    pub output_byte_reservation: Option<OutputByteReservation>,
     pub transfer: Transfer,
     pub lease: Lease,
     /// An `UploadFinished` can overtake the final passed-through chunk.
@@ -238,6 +242,7 @@ mod tests {
             object,
             segment_cache: None,
             size,
+            output_byte_reservation: None,
         }
     }
 
@@ -276,6 +281,7 @@ mod tests {
                 object: nar(0),
                 size: 10,
                 permit,
+                output_byte_reservation: None,
                 transfer: Transfer::Passthrough(Box::new(writer)),
                 lease: Lease::Idle {
                     last: start,
@@ -320,6 +326,7 @@ mod tests {
                 object: nar(0),
                 size: 10,
                 permit,
+                output_byte_reservation: None,
                 transfer: Transfer::Put,
                 lease: Lease::Idle {
                     last: start,
