@@ -140,6 +140,16 @@ describe('TeamOverviewComponent', () => {
     expect(root.textContent).toContain('No projects or caches');
   });
 
+  it('boxes the projects and caches empty state like the workers empty state', () => {
+    const { fixture, root } = setup('admin');
+    fixture.detectChanges();
+    const emptyStates = Array.from(root.querySelectorAll('gr-empty-state'));
+    expect(emptyStates.map((state) => state.textContent)).toEqual(
+      expect.arrayContaining([expect.stringContaining('No projects or caches'), expect.stringContaining('No online workers')]),
+    );
+    expect(emptyStates.filter((state) => state.classList.contains('flat'))).toEqual([]);
+  });
+
   it('leaves out the empty projects and caches section and the "Team" subtitle for members', () => {
     const root = render();
     expect(headings(root)).not.toContain('Projects and Caches');

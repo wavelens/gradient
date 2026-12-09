@@ -36,7 +36,7 @@
 
     @if (isAdmin() || grantsLoadError() || grants().projects.length + grants().caches.length > 0) {
       <gr-settings-section title="Projects and Caches" [card]="false">
-        <gr-load-state flat [loading]="grantsLoading()" [error]="grantsLoadError()"
+        <gr-load-state [loading]="grantsLoading()" [error]="grantsLoadError()"
           [empty]="grants().projects.length + grants().caches.length === 0"
           loadingMessage="Loading projects and caches..." errorTitle="Failed to load projects and caches" (retry)="loadGrants()"
           [emptyIcon]="entityKindToIconName.project" emptyTitle="No projects or caches"
