@@ -141,7 +141,7 @@ Evaluations of a pinned commit and `gradient build` requests belong to no branch
 
 | Policy | Running evaluation | Running builds |
 |---|---|---|
-| `auto` (default) | Kept running until the new evaluation starts building, then aborted. Finished after a failed evaluation of the new commit. A new commit can cancel the queued automatic evaluation of a branch right away. Only the latest commit can wait in the queue | Builds wanted by the new evaluation keep running. The rest get cancelled |
+| `auto` (default) | Kept running until the new evaluation starts building, then aborted. Finished after a failed evaluation of the new commit. New commits to a branch abort every evaluation queued for that branch at once | Builds wanted by the new evaluation keep running. The rest get cancelled |
 | `soft_abort` | Aborted, with the new evaluation taking over | Finish, and the new evaluation reuses the outputs |
 | `hard_abort` | Aborted | Cancelled |
 | `skip` | Kept running | Kept running. The new event got dropped |
@@ -149,10 +149,12 @@ Evaluations of a pinned commit and `gradient build` requests belong to no branch
 
 **Abort Rules for Queued Evaluations in `auto`**
 
-- Arrival order can determine which commit is newer.
-- Commits with an earlier evaluation on the branch do not abort queued evaluations. Push events, polls and redelivered webhooks for that commit do not start a new evaluation.
-- Manual starts do not abort queued evaluations. Aborts of queued evaluations have no effect on manual starts. A manual start can use the UI, the API, a `/gradient run` comment, or approval of a fork pull request.
-- Force pushes to a commit with an aborted evaluation trigger no automatic evaluation. A manual start can evaluate that commit again.
+- Arrival order can decide which commit is newer.
+- Only automatic triggers (push, poll, pull request update) abort a queued evaluation. These triggers apply only to commits without an earlier evaluation on the branch.
+- Manual starts never abort a queued evaluation. A manual start can come from the UI, the API, a `/gradient run` comment, or approval of a fork pull request. A later push can abort a queued manual start.
+- Automatic triggers skip any commit that a running evaluation on the branch or the latest evaluation already evaluated.
+- Automatic triggers skip a commit if a new evaluation replaced the evaluation of that commit, while the new evaluation is active. Redelivered webhooks that arrive late start nothing and abort nothing.
+- A push to that commit can start a new evaluation once the new evaluation is done, for example a revert by force push.
 
 Evaluations of a branch that still wait for workers or a cache never block a newer commit. Trigger events abort that evaluation under any policy and start a new evaluation. One Waiting card is on the task. Aborted evaluations record the user who aborted them or the evaluation that replaced them as the reason.
 
