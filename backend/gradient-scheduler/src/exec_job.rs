@@ -70,7 +70,9 @@ pub fn exec_job_key(job: ExecJobId) -> String {
 impl PendingExecJob {
     pub fn requirement_for(&self, caps: &WorkerCaps) -> Option<ExecRequirement> {
         let inventory = caps.exec.as_ref()?;
-        Some(self.requirement_with(&inventory.defaults))
+        inventory
+            .accepts_exec_job(self.exec_job.into_inner())
+            .then(|| self.requirement_with(&inventory.defaults))
     }
 
     fn requirement_with(&self, defaults: &ExecDefaults) -> ExecRequirement {
@@ -182,9 +184,10 @@ impl PendingExecJob {
         let Some(inventory) = peer.caps.exec.as_ref() else {
             return false;
         };
-        let authorized = peer.authorized.contains(&self.project_id);
-        let requirement = self.requirement_with(&inventory.defaults);
-        authorized
+        let Some(requirement) = self.requirement_for(&peer.caps) else {
+            return false;
+        };
+        peer.authorized.contains(&self.project_id)
             && peer
                 .caps
                 .allowed_jobs
@@ -198,4 +201,25 @@ impl PendingExecJob {
 pub struct ExecPeer {
     pub authorized: ProjectAccess,
     pub caps: WorkerCaps,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_jobs::{allow_all, exec_caps, exec_job};
+    use gradient_types::exec::{ExecDefaults, ExecSpec};
+
+    #[test]
+    fn a_worker_pinned_to_one_exec_job_fits_only_that_job() {
+        let pinned_job = exec_job(ExecSpec::default());
+        let other_job = exec_job(ExecSpec::default());
+        let mut pinned = exec_caps(allow_all(), ExecDefaults::default());
+        if let Some(inventory) = pinned.exec.as_mut() {
+            inventory.pinned_exec_id = Some(pinned_job.exec_job.into_inner());
+        }
+        let unpinned = exec_caps(allow_all(), ExecDefaults::default());
+
+        assert!(pinned_job.fits(&pinned));
+        assert!(!other_job.fits(&pinned));
+        assert!(other_job.fits(&unpinned));
+    }
 }
