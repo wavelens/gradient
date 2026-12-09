@@ -145,6 +145,7 @@ mod tests {
             false,
             None,
             None,
+            0.0,
             Box::leak(Box::new(BuildEstimate {
                 output_nar_bytes: output_nar_size,
                 ..BuildEstimate::default()

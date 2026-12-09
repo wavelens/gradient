@@ -1569,6 +1569,7 @@ impl JobTracker {
                 b.is_fixed_output,
                 b.pname.as_deref(),
                 b.closure_size,
+                b.critical_path_seconds,
                 &b.estimate,
             ),
         };
@@ -5085,6 +5086,32 @@ mod tests {
             &[other_idle_worker("w1", None, 1)],
         );
         assert_eq!(second.as_deref(), Some("build:a"));
+    }
+
+    fn build_with_critical_path(critical_path_seconds: f64, waited_secs: i64) -> PendingJob {
+        let PendingJob::Build(mut build) = build_job(ProjectId::now_v7(), vec![]) else {
+            unreachable!("build_job builds a build");
+        };
+        build.critical_path_seconds = critical_path_seconds;
+        build.ready_at = gradient_types::now() - chrono::Duration::seconds(waited_secs);
+        PendingJob::Build(build)
+    }
+
+    #[test]
+    fn chain_step_is_dispatched_before_leaf_builds() {
+        let mut tracker = JobTracker::new();
+        for leaf in 0..200 {
+            tracker.add_pending(
+                format!("build:leaf{leaf}"),
+                build_with_critical_path(3.0, 60),
+            );
+        }
+        tracker.add_pending("build:chain".into(), build_with_critical_path(2500.0, 0));
+
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            Some("build:chain")
+        );
     }
 
     #[test]
