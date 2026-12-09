@@ -10,8 +10,11 @@ import { ActivatedRoute, RouterLink } from '@angular/router';
 import {
   BadgeComponent,
   ButtonComponent,
+  CheckboxComponent,
   CopyFieldComponent,
   EmptyStateComponent,
+  FormFieldComponent,
+  InputDirective,
   LoadStateComponent,
   MenuComponent,
   type MenuItem,
@@ -20,6 +23,7 @@ import {
 } from '@gradient/ui/ui';
 import {
   AccessState,
+  AutoAddedTaskDefaults,
   GitHostConnectionOwner,
   GitHostConnectionSummary,
   GitHostConnectionTaskResponse,
@@ -27,6 +31,7 @@ import {
   getGitHostConnectionOwnerReadableText,
   isSameGitHostConnectionOwner,
 } from '@core/models';
+import { wildcardError } from '@features/tasks/wildcard-error';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ProjectsService } from '@core/services/projects.service';
@@ -42,6 +47,23 @@ import { accessTokenState, gitHostConnectionHost, refusedSignatureNewerThanLastD
 import { GitHostOAuthReturnBannerComponent } from './git-host-oauth-return-banner.component';
 import { RepositoryGrantsComponent } from './repository-grants.component';
 
+export interface AutoAddTaskDefaultsForm {
+  wildcard: string;
+  reportStatus: boolean;
+  push: boolean;
+  pullRequest: boolean;
+}
+
+export function buildDefaultsFromForm(current: AutoAddedTaskDefaults, form: AutoAddTaskDefaultsForm): AutoAddedTaskDefaults {
+  const others = current.triggers.filter((trigger) => trigger.type !== 'reporter_push' && trigger.type !== 'reporter_pull_request');
+  const keep = (type: 'reporter_push' | 'reporter_pull_request') => current.triggers.find((trigger) => trigger.type === type) ?? { type };
+  return {
+    wildcard: form.wildcard.split(',').map((pattern) => pattern.trim()),
+    report_status: form.reportStatus,
+    triggers: [...(form.push ? [keep('reporter_push')] : []), ...(form.pullRequest ? [keep('reporter_pull_request')] : []), ...others],
+  };
+}
+
 @Component({
   selector: 'app-git-host-connection-list',
   standalone: true,
@@ -50,8 +72,11 @@ import { RepositoryGrantsComponent } from './repository-grants.component';
     RouterLink,
     BadgeComponent,
     ButtonComponent,
+    CheckboxComponent,
     CopyFieldComponent,
     EmptyStateComponent,
+    FormFieldComponent,
+    InputDirective,
     LoadStateComponent,
     MenuComponent,
     RelativeTimePipe,
@@ -103,6 +128,8 @@ export class GitHostConnectionListComponent implements OnInit {
   expandedRepositoryGrantsConnectionId = signal<string | null>(null);
   projectSelectOptions = signal<SelectOption[] | null>(null);
   updatingConnectionId = signal<string | null>(null);
+  openAutoAddTaskDefaultsConnectionId = signal<string | null>(null);
+  autoAddTaskDefaultsFormValues: AutoAddTaskDefaultsForm = { wildcard: '', reportStatus: true, push: true, pullRequest: true };
 
   writable = computed(() => this.accessService.isWritable(this.access()));
   private shownConnections = computed(() => {
@@ -177,6 +204,45 @@ export class GitHostConnectionListComponent implements OnInit {
         this.updatingConnectionId.set(null);
         this.notify.failure("Couldn't change the project for new repositories", error);
         this.load();
+      },
+    });
+  }
+
+  get wildcardErrorMessage(): string | null {
+    return wildcardError(this.autoAddTaskDefaultsFormValues.wildcard);
+  }
+
+  toggleTaskSettings(connection: GitHostConnectionSummary): void {
+    const defaults = connection.auto_add_task_defaults;
+    if (this.openAutoAddTaskDefaultsConnectionId() === connection.id || !defaults) {
+      this.openAutoAddTaskDefaultsConnectionId.set(null);
+      return;
+    }
+    this.autoAddTaskDefaultsFormValues = {
+      wildcard: defaults.wildcard.join(','),
+      reportStatus: defaults.report_status,
+      push: defaults.triggers.some((trigger) => trigger.type === 'reporter_push'),
+      pullRequest: defaults.triggers.some((trigger) => trigger.type === 'reporter_pull_request'),
+    };
+    this.openAutoAddTaskDefaultsConnectionId.set(connection.id);
+  }
+
+  patchAddedTaskSettings(connection: GitHostConnectionSummary): void {
+    const current = connection.auto_add_task_defaults;
+    if (!current || this.wildcardErrorMessage || this.updatingConnectionId()) return;
+    const defaults = buildDefaultsFromForm(current, this.autoAddTaskDefaultsFormValues);
+    this.updatingConnectionId.set(connection.id);
+    this.api.patch(this.gitHostConnectionOwner(), connection.id, { auto_add_task_defaults: defaults }).subscribe({
+      next: (response) => {
+        this.updatingConnectionId.set(null);
+        this.openAutoAddTaskDefaultsConnectionId.set(null);
+        const saved = response.auto_add_task_defaults ?? defaults;
+        this.connections.update((list) => list.map((c) => (c.id === connection.id ? { ...c, auto_add_task_defaults: saved } : c)));
+        this.notify.success('Saved the settings for added tasks');
+      },
+      error: (error: unknown) => {
+        this.updatingConnectionId.set(null);
+        this.notify.failure("Couldn't save the settings for added tasks", error);
       },
     });
   }

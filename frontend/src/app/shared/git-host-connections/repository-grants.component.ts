@@ -58,6 +58,8 @@ export function getGrantSourceLabel(source: string): string {
       return 'Grant source: state file';
     case 'write_access':
       return 'Added for GitHub push access';
+    case 'auto_add_project':
+      return 'Added for new repository';
     default:
       return source;
   }
