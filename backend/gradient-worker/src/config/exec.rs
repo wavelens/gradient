@@ -74,11 +74,11 @@ pub struct ExecArgs {
     pub stop_guests_with_worker: bool,
 
     /// Whether to run exec jobs on the host instead of in a VM. The worker can run one job at a
-    /// time. Each job can run as user `gradient` in its own systemd service. Jobs can access the
-    /// host network, devices and files. Offer this worker only to trusted projects. The worker
-    /// does not need {option}`services.gradient.worker.exec.image` or
-    /// {option}`services.gradient.worker.exec.subnet.v4` in this mode. Options for devices,
-    /// mounts, ports and warm guests have no effect in this mode.
+    /// time. Each job can execute as user `gradient-exec` in a separate systemd service. That
+    /// service can access the host network, devices and files. Only offer this worker to trusted
+    /// projects. The worker doesn't need {option}`services.gradient.worker.exec.image` or
+    /// {option}`services.gradient.worker.exec.subnet.v4` in this mode. Device, mount, port and
+    /// warm guest options have no effect in this mode.
     #[arg(default_value = "false")]
     pub run_without_vm: bool,
 

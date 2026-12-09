@@ -59,7 +59,90 @@
     (lib.filterAttrs (_: count: count > 1)
       (lib.foldl' (counts: mount: counts // { ${mount.name} = (counts.${mount.name} or 0) + 1; }) { } exec.mounts));
 
-  execConfig = lib.mkIf cfg.capabilities.exec {
+  execWithoutVmConfig = lib.mkIf (cfg.capabilities.exec && exec.runWithoutVm) {
+    security.polkit = {
+      enable = true;
+      extraConfig = ''
+        polkit.addRule(function(action, subject) {
+          if (action.id == "org.freedesktop.systemd1.manage-units" &&
+              subject.user == "gradient-worker" &&
+              ["start", "stop"].indexOf(action.lookup("verb")) >= 0 &&
+              /^gradient-host-agent@[0-9a-f]{32}\.(service|socket)$/.test(action.lookup("unit") || "")) {
+            return polkit.Result.YES;
+          }
+        });
+      '';
+    };
+
+    users = {
+      groups.gradient-exec = { };
+      users.gradient-exec = {
+        description = "User for Gradient exec jobs on the worker host";
+        isSystemUser = true;
+        group = "gradient-exec";
+      };
+    };
+
+    systemd = {
+      tmpfiles.settings."10-gradient-exec-without-vm" = {
+        "${cfg.baseDir}/host-agent-sources".d = {
+          user = "gradient-worker";
+          group = "gradient-exec";
+          mode = "2750";
+        };
+        "${cfg.baseDir}/host-agent-outputs".d = {
+          user = "gradient-worker";
+          group = "gradient-worker";
+          mode = "0750";
+        };
+      };
+
+      sockets."gradient-host-agent@" = {
+        description = "Socket for Gradient execution job %i on a worker host";
+        partOf = [ "gradient-host-agent@%i.service" ];
+        socketConfig = {
+          ListenStream = "/run/gradient-host-agent/%i.sock";
+          SocketUser = "gradient-worker";
+          SocketMode = "0600";
+          RemoveOnStop = true;
+          ExecStopPost = "${pkgs.coreutils}/bin/rm -rf %S/gradient-host-agent/%i";
+        };
+      };
+
+      services."gradient-host-agent@" = {
+        description = "Gradient exec job %i on the worker host";
+        requires = [ "gradient-host-agent@%i.socket" ];
+        after = [ "gradient-host-agent@%i.socket" ];
+        path = [ pkgs.git config.nix.package ];
+        environment.NIX_REMOTE = "daemon";
+        unitConfig.CollectMode = "inactive-or-failed";
+        serviceConfig = {
+          ExecStart = lib.getExe' cfg.packages.guestAgent "gradient-guest-agent";
+          User = "gradient-exec";
+          Group = "gradient-exec";
+          UMask = "0077";
+          RuntimeDirectory = "gradient-host-agent/%i";
+          RuntimeDirectoryMode = "0700";
+          StateDirectory = [ "gradient-host-agent/%i/work" "gradient-host-agent/%i/home" ];
+          StateDirectoryMode = "0700";
+          BindPaths = [
+            "%t/gradient-host-agent/%i:/run/gradient"
+            "%S/gradient-host-agent/%i/work:/work"
+            "%S/gradient-host-agent/%i/home:/home/gradient"
+          ];
+          BindReadOnlyPaths = [ "${cfg.baseDir}/host-agent-sources/%i:/run/gradient-work-source" ];
+          KillMode = "control-group";
+          OOMPolicy = "continue";
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          ProtectHome = "tmpfs";
+          ProtectSystem = "strict";
+        };
+      };
+    };
+  };
+
+  execConfig = lib.mkIf (cfg.capabilities.exec && !exec.runWithoutVm) {
     security.polkit = {
       enable = true;
       extraConfig = ''
@@ -297,6 +380,17 @@ in {
         defaultText = lib.literalExpression "config.programs.ssh.package";
         description = ''
           OpenSSH package used as {env}`GIT_SSH_COMMAND` to fetch private flake inputs.
+        '';
+      };
+
+      guestAgent = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.gradient.guest;
+        defaultText = lib.literalExpression "pkgs.gradient.guest";
+        description = ''
+          A package for {command}`gradient-guest-agent`. Set
+          {option}`services.gradient.worker.exec.runWithoutVm` and workers start this program on
+          the host for each exec job.
         '';
       };
 
@@ -609,7 +703,7 @@ in {
         message = "Each entry in `services.gradient.worker.exec.allow.ports` can use the form `\"port\"` or `\"first-last\"`. Every port can fall between 0 and 65535. The first value can't exceed the last.";
       }
       {
-        assertion = cfg.capabilities.exec -> exec.subnet.v4 != null;
+        assertion = cfg.capabilities.exec && !exec.runWithoutVm -> exec.subnet.v4 != null;
         message = "services.gradient.worker.exec.subnet.v4: capabilities.exec is on, but this option has no value. Set an IPv4 subnet that other networks on the host don't use.";
       }
       {
@@ -678,7 +772,7 @@ in {
           path = [
             cfg.packages.git
             cfg.packages.ssh
-          ] ++ lib.optionals cfg.capabilities.exec [ pkgs.iproute2 pkgs.e2fsprogs ]
+          ] ++ lib.optionals (cfg.capabilities.exec && !exec.runWithoutVm) [ pkgs.iproute2 pkgs.e2fsprogs ]
             ++ lib.optional (cfg.capabilities.exec && hasDevice "usb") cfg.packages.usbip;
 
           serviceConfig = {
@@ -729,7 +823,7 @@ in {
             GRADIENT_WORKER_PEERS_FILE = "%d/gradient_worker_peers";
           } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
             GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = "%d/gradient_worker_accepted_server_tokens";
-          } // lib.optionalAttrs cfg.capabilities.exec {
+          } // lib.optionalAttrs (cfg.capabilities.exec && !exec.runWithoutVm) {
             GRADIENT_WORKER_EXEC_IMAGE = "${exec.image}";
             GRADIENT_WORKER_EXEC_DEVICES = builtins.toJSON exec.devices;
             GRADIENT_WORKER_EXEC_MOUNTS = builtins.toJSON exec.mounts;
@@ -807,5 +901,5 @@ in {
         group = "gradient-worker";
       };
     };
-  } execConfig ]);
+  } execConfig execWithoutVmConfig ]);
 }
