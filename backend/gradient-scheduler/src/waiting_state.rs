@@ -902,13 +902,8 @@ pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()>
             }
         };
 
-        match abort_stuck_evaluation_and_insert_recovery_in_transaction(
-            &db.worker_db,
-            &db.events,
-            &task,
-            &eval,
-        )
-        .await
+        match abort_stuck_evaluation_and_insert_recovery_in_transaction(&db.worker_db, &task, &eval)
+            .await
         {
             Ok(new_eval) => {
                 scheduler.stop_aborted_evaluation(eval.id, false).await;
@@ -926,12 +921,11 @@ pub async fn recover_drv_stuck_evals(scheduler: &crate::Scheduler) -> Result<()>
 
 async fn abort_stuck_evaluation_and_insert_recovery_in_transaction(
     db: &WorkerDb,
-    bus: &gradient_types::events::EventBus,
     task: &MTask,
     stuck: &MEvaluation,
 ) -> Result<MEvaluation> {
     let txn = db.begin().await?;
-    let recovery = gradient_ci::trigger_drv_recovery(&txn, bus, task, stuck).await?;
+    let recovery = gradient_ci::trigger_drv_recovery(&txn, task, stuck).await?;
     txn.commit().await?;
     Ok(recovery)
 }

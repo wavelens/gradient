@@ -113,14 +113,8 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     let newest =
         gradient_db::evaluations::branch::newest_on_branch(db, task.id, &input.branch).await?;
 
-    let evaluation_for_commit = gradient_db::evaluations::branch::evaluation_for_commit_on_branch(
-        db,
-        task.id,
-        &input.branch,
-        &input.commit_hash,
-    )
-    .await?;
-    if dedup::skip_for_same_commit(&input, evaluation_for_commit.as_ref()) {
+    if dedup::skip_for_same_commit(db, task.id, &input, in_flight.as_ref(), newest.as_ref()).await?
+    {
         return Ok(ApplyOutcome::SkippedSameCommit);
     }
 
@@ -130,15 +124,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         in_flight = None;
     }
 
-    let Some(decision) = concurrency::resolve_concurrency(
-        db,
-        bus,
-        task,
-        &input,
-        evaluation_for_commit.is_none(),
-        in_flight,
-    )
-    .await?
+    let Some(decision) = concurrency::resolve_concurrency(db, bus, task, &input, in_flight).await?
     else {
         return Ok(ApplyOutcome::SkippedConcurrency);
     };
@@ -165,7 +151,6 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         input.started_by,
         input.walk_mode,
         true,
-        input.manual,
         &input.code_trust,
     )
     .await

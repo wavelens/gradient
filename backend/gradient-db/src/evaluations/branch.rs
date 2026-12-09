@@ -6,9 +6,10 @@
 
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::*;
+use sea_orm::sea_query::Query;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait,
+    QuerySelect, RelationTrait, Select,
 };
 
 fn on_branch(task: TaskId, branch: &str) -> Condition {
@@ -53,12 +54,11 @@ pub async fn newest_on_branch<C: ConnectionTrait>(
         .await
 }
 
-pub async fn evaluation_for_commit_on_branch<C: ConnectionTrait>(
-    db: &C,
+fn evaluations_for_commit_on_branch(
     task: TaskId,
     branch: &str,
     commit_hash: &[u8],
-) -> Result<Option<MEvaluation>, DbErr> {
+) -> Select<EEvaluation> {
     EEvaluation::find()
         .join(
             JoinType::InnerJoin,
@@ -66,8 +66,35 @@ pub async fn evaluation_for_commit_on_branch<C: ConnectionTrait>(
         )
         .filter(on_branch(task, branch))
         .filter(CCommit::Hash.eq(commit_hash.to_vec()))
+}
+
+pub async fn evaluation_for_commit_on_branch<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    branch: &str,
+    commit_hash: &[u8],
+) -> Result<Option<MEvaluation>, DbErr> {
+    evaluations_for_commit_on_branch(task, branch, commit_hash)
         .one(db)
         .await
+}
+
+pub async fn is_superseded_by_active_evaluation<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
+    branch: &str,
+    commit_hash: &[u8],
+) -> Result<bool, DbErr> {
+    let active_replacements = Query::select()
+        .column(CEvaluation::Id)
+        .from(gradient_entity::evaluation::Entity)
+        .cond_where(active())
+        .to_owned();
+    Ok(evaluations_for_commit_on_branch(task, branch, commit_hash)
+        .filter(CEvaluation::SupersededBy.in_subquery(active_replacements))
+        .one(db)
+        .await?
+        .is_some())
 }
 
 pub async fn active_on_branch<C: ConnectionTrait>(

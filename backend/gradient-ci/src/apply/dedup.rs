@@ -5,13 +5,30 @@
  */
 
 use super::ApplyInput;
+use gradient_db::evaluations::branch::is_superseded_by_active_evaluation;
+use gradient_db::lookup::by_id;
 use gradient_types::*;
+use sea_orm::ConnectionTrait;
 
-pub(super) fn skip_for_same_commit(
+pub(super) async fn skip_for_same_commit<C: ConnectionTrait>(
+    db: &C,
+    task: TaskId,
     input: &ApplyInput,
-    evaluation_for_commit: Option<&MEvaluation>,
-) -> bool {
-    !input.manual
-        && !input.trigger_type.starts_evaluation_on_evaluated_head()
-        && evaluation_for_commit.is_some()
+    in_flight: Option<&MEvaluation>,
+    newest: Option<&MEvaluation>,
+) -> Result<bool, sea_orm::DbErr> {
+    let dedup_applies = !input.manual && !input.trigger_type.starts_evaluation_on_evaluated_head();
+    if !dedup_applies {
+        return Ok(false);
+    }
+
+    for evaluation in [in_flight, newest].into_iter().flatten() {
+        if let Some(commit) = by_id::<ECommit, _>(db, evaluation.commit).await?
+            && commit.hash == input.commit_hash
+        {
+            return Ok(true);
+        }
+    }
+
+    is_superseded_by_active_evaluation(db, task, &input.branch, &input.commit_hash).await
 }

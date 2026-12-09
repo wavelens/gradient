@@ -35,11 +35,31 @@ pub async fn abort_evaluation<C: ConnectionTrait>(
     kind: AbortKind,
     abort: EvaluationAbortReasonWithUserIdAndReplacementId,
 ) -> Result<bool, sea_orm::DbErr> {
-    let Some(eval) = by_id::<EEvaluation, _>(db, eval_id).await? else {
+    let Some(aborted) = abort_evaluation_without_report(db, eval_id, kind, abort).await? else {
         return Ok(false);
     };
+    report_evaluation_status(
+        db,
+        bus,
+        &aborted,
+        EvaluationStatus::Aborted,
+        aborted.updated_at,
+    )
+    .await?;
+    Ok(true)
+}
+
+pub async fn abort_evaluation_without_report<C: ConnectionTrait>(
+    db: &C,
+    eval_id: EvaluationId,
+    kind: AbortKind,
+    abort: EvaluationAbortReasonWithUserIdAndReplacementId,
+) -> Result<Option<MEvaluation>, sea_orm::DbErr> {
+    let Some(eval) = by_id::<EEvaluation, _>(db, eval_id).await? else {
+        return Ok(None);
+    };
     if !eval.status.is_active() {
-        return Ok(false);
+        return Ok(None);
     }
 
     let finished = |update: sea_orm::UpdateMany<EEvaluation>| {
@@ -52,22 +72,11 @@ pub async fn abort_evaluation<C: ConnectionTrait>(
                 ),
         )
     };
-    let Some(aborted) =
-        change_evaluation_status(db, eval_id, EvaluationStatus::ABORT, finished).await?
-    else {
-        return Ok(false);
-    };
-    report_evaluation_status(
-        db,
-        bus,
-        &aborted,
-        EvaluationStatus::Aborted,
-        aborted.updated_at,
-    )
-    .await?;
-
-    debug!(evaluation_id = %eval_id, ?kind, "evaluation marked aborted");
-    Ok(true)
+    let aborted = change_evaluation_status(db, eval_id, EvaluationStatus::ABORT, finished).await?;
+    if aborted.is_some() {
+        debug!(evaluation_id = %eval_id, ?kind, "evaluation marked aborted");
+    }
+    Ok(aborted)
 }
 
 #[cfg(test)]
