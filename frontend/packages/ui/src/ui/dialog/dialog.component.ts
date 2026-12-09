@@ -35,7 +35,7 @@ import { TemplateRef } from '@angular/core';
 
 let dialogSeq = 0;
 
-/// CDK modal overlay. Esc/backdrop/close-button dismiss. Close confirmation: `busy` set during request, `closable` off for one-time secret, `confirmDiscard` on unsaved-edit form. `close(afterClose)` runs `afterClose` once the dialog closes and drops it when the user keeps editing. Ctrl+Enter doesn't resubmit while busy.
+/// CDK modal overlay. Esc, backdrop, and close button close it. Three inputs drive close confirmation. Requests set `busy`. One-time secrets turn `closable` off. Unsaved edit forms turn `confirmDiscard` on. `readOnly` can turn all fields off and replace the footer with a single close button. `close(afterClose)` can run `afterClose` on dialog close and can discard it on continued editing. Ctrl+Enter does not resubmit while busy.
 @Component({
   selector: 'gr-dialog',
   standalone: true,
@@ -60,7 +60,9 @@ let dialogSeq = 0;
             </button>
           }
         </div>
-        <div class="gr-dialog__content"><ng-content /></div>
+        <div class="gr-dialog__content">
+          <fieldset class="gr-dialog__fields" [disabled]="readOnly()"><ng-content /></fieldset>
+        </div>
         @if (error(); as message) {
           <div class="gr-dialog__error"><gr-message-banner type="error">{{ message }}</gr-message-banner></div>
         }
@@ -71,7 +73,13 @@ let dialogSeq = 0;
             <button grButton type="button" severity="danger" label="Discard" (click)="discardEditsAndClose()"></button>
           </div>
         }
-        <div class="gr-dialog__footer" [hidden]="isDiscardChangesPromptVisible()"><ng-content select="[grDialogFooter]" /></div>
+        <div class="gr-dialog__footer" [hidden]="isDiscardChangesPromptVisible()">
+          @if (readOnly()) {
+            <button grButton type="button" label="Close" (click)="close()"></button>
+          } @else {
+            <ng-content select="[grDialogFooter]" />
+          }
+        </div>
       </div>
     </ng-template>
   `,
@@ -86,6 +94,7 @@ export class DialogComponent implements OnDestroy {
   error = input<string | null>(null);
   busy = input(false, { transform: booleanAttribute });
   confirmDiscard = input(false, { transform: booleanAttribute });
+  readOnly = input(false, { transform: booleanAttribute });
   hide = output<void>();
 
   private panel = viewChild.required<TemplateRef<unknown>>('panel');
@@ -112,7 +121,7 @@ export class DialogComponent implements OnDestroy {
   close(afterClose?: () => void): void {
     if (!this.closable() || this.busy()) return;
     this.runAfterClose = afterClose ?? null;
-    if (!this.confirmDiscard()) {
+    if (!this.confirmDiscard() || this.readOnly()) {
       this.hideAndRunAfterClose();
       return;
     }
@@ -190,7 +199,7 @@ export class DialogComponent implements OnDestroy {
   }
 
   private submit(ref: OverlayRef, event: KeyboardEvent): void {
-    if (this.busy() || this.isDiscardChangesPromptVisible()) {
+    if (this.busy() || this.readOnly() || this.isDiscardChangesPromptVisible()) {
       event.preventDefault();
       return;
     }

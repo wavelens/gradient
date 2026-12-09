@@ -54,9 +54,11 @@
                   [attr.aria-label]="'Access and usage of ' + key.name"
                   (click)="openApiKeyAccessDialog(key)"
                 ></button>
-                @if (!key.managed) {
-                  <button grButton label="Edit" icon="edit" severity="secondary" size="small" (click)="openEditDialog(key)"></button>
-                }
+                <app-item-settings-button
+                  [access]="{ managed: key.managed, canEdit: true, canTrigger: true }"
+                  size="small"
+                  (editOrViewClick)="openEditDialog(key)"
+                />
               } @else if (!key.managed) {
                 <button grButton label="Delete" icon="delete" severity="danger" size="small" (click)="deleteKey(key)"></button>
               }
@@ -73,7 +75,8 @@
   #keyDialog
   [(visible)]="showDialog"
   width="880px"
-  [header]="editingKey() ? 'Edit API Key' : 'Create API Key'"
+  [header]="!editingKey() ? 'Create API Key' : editingKey()?.managed ? 'View API Key' : 'Edit API Key'"
+  [readOnly]="!!editingKey()?.managed"
   [error]="errorMessage()"
   [busy]="creating() || saving()"
   [confirmDiscard]="formChanges.changed()"

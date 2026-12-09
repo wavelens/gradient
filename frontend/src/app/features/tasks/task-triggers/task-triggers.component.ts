@@ -31,7 +31,7 @@ import {
   TooltipDirective,
 } from '@gradient/ui/ui';
 import { LabelHelpComponent } from '@shared/ui';
-import { WritableDirective, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember } from '@shared/access';
+import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember } from '@shared/access';
 import { injectTaskAccess, injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
 import {
   TriggerType,
@@ -124,6 +124,7 @@ function getPathFilterSummaryParts(filter: ChangedFilePathFilter): string[] {
     CopyFieldComponent,
     LoadStateComponent,
     WritableDirective,
+    ItemSettingsButtonComponent,
     IconComponent,
     PageLayoutComponent,
     FormFieldComponent,

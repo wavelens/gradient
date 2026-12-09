@@ -103,7 +103,9 @@ export class TeamWorkersComponent implements OnInit {
         ? [{ label: 'Drain', icon: 'hourglass_bottom', disabled: isWorkerRequestRunning, command: () => this.confirmAndStartWorkerDrain(worker) }]
         : [];
     return [
-      ...(worker.managed ? [] : [{ label: 'Edit', icon: 'edit', disabled: isWorkerRequestRunning, command: () => this.openEdit(worker) }]),
+      worker.managed
+        ? { label: 'View', icon: 'visibility', command: () => this.openEdit(worker) }
+        : { label: 'Edit', icon: 'edit', disabled: isWorkerRequestRunning, command: () => this.openEdit(worker) },
       ...workerDrainMenuItem,
       worker.active
         ? { label: 'Deactivate', icon: 'pause', disabled: isWorkerRequestRunning, command: () => this.confirmDeactivateTeamWorkerAndReloadList(worker) }

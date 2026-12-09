@@ -92,16 +92,12 @@
                   (click)="toggleUpstream(u)"
                 ></button>
               }
-              <button
-                *appWritable="access()"
-                grButton
-                label="Edit"
-                icon="edit"
-                severity="secondary"
-                [attr.aria-label]="'Edit upstream cache ' + u.display_name"
+              <app-item-settings-button
+                [access]="access()"
+                [itemName]="'upstream cache ' + u.display_name"
                 [disabled]="rowBusy()"
-                (click)="openEditDialog(u)"
-              ></button>
+                (editOrViewClick)="openEditDialog(u)"
+              />
               <button
                 *appWritable="access()"
                 grButton
@@ -121,7 +117,8 @@
 
 <!-- Edit Upstream Cache Dialog -->
 <gr-dialog
-  header="Edit Upstream Cache"
+  [header]="access().managed ? 'View Upstream Cache' : 'Edit Upstream Cache'"
+  [readOnly]="access().managed"
   [visible]="showEditDialog()"
   (visibleChange)="$event || closeEditDialogAndClearSecrets()"
   [error]="editError()"

@@ -94,11 +94,8 @@
                   [attr.aria-expanded]="expandedRepositoryGrantsConnectionId() === connection.id"
                   (click)="toggleRepositoryGrantsVisibility(connection)" data-testid="toggle-repository-grants"></button>
               }
-              @if (canEditRow(connection)) {
-                <button grButton label="Edit" icon="edit" severity="secondary" size="small"
-                  [attr.aria-label]="'Edit ' + connection.display_name" [loading]="connectionDialog.openingId() === connection.id"
-                  (click)="openEdit(connection)"></button>
-              }
+              <app-item-settings-button [access]="getRowAccessState(connection)" [itemName]="connection.display_name" size="small"
+                [loading]="connectionDialog.openingId() === connection.id" (editOrViewClick)="openEdit(connection)" />
               @if (canManageRow(connection) || webhookUrl(connection)) {
                 <button grButton icon="more_vert" severity="secondary" size="small" text [attr.aria-label]="'Actions for ' + connection.display_name"
                   (click)="openMenu($event, connection, connectionMenu)"></button>

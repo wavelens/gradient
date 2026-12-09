@@ -59,15 +59,7 @@
                 </div>
               </div>
               <div class="override-actions">
-                <button
-                  *appWritable="access()"
-                  grButton
-                  label="Edit"
-                  icon="edit"
-                  severity="secondary"
-                  size="small"
-                  (click)="startEdit(override)"
-                ></button>
+                <app-item-settings-button [access]="access()" size="small" (editOrViewClick)="startEdit(override)" />
                 <button
                   *appWritable="access()"
                   grButton
@@ -103,7 +95,8 @@
 
 <!-- Edit Dialog -->
 <gr-dialog
-  header="Edit Override"
+  [header]="access().managed ? 'View Override' : 'Edit Override'"
+  [readOnly]="access().managed"
   [(visible)]="showEditDialog"
   [error]="error()"
   [busy]="saving()"

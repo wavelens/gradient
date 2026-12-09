@@ -243,9 +243,10 @@ describe('GitHostConnectionListComponent', () => {
     expect(el.querySelector('[aria-label="Edit GitHub"]')).toBeNull();
   });
 
-  it('tests connections in declarative state with no edit or delete', () => {
+  it('tests and views connections in declarative state with no edit or delete', () => {
     const { el, component } = render(writable, [{ ...own, managed: true }]);
     expect(el.querySelector('[aria-label="Edit Forgejo"]')).toBeNull();
+    expect(el.querySelector('[aria-label="View Forgejo"]')).not.toBeNull();
     el.querySelector<HTMLButtonElement>('[aria-label="Actions for Forgejo"]')!.click();
     expect(component.menuItems().map((item) => item.label)).toEqual(['Test']);
   });

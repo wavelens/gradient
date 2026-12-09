@@ -109,16 +109,7 @@
                   (click)="replaceTriggerSecretAndOpenNewSecretDialog(trigger)"
                 ></button>
               }
-              <button
-                *appWritable="access()"
-                grButton
-                label="Edit"
-                icon="edit"
-                severity="secondary"
-                size="small"
-                [disabled]="rowBusy()"
-                (click)="startEdit(trigger)"
-              ></button>
+              <app-item-settings-button [access]="access()" size="small" [disabled]="rowBusy()" (editOrViewClick)="startEdit(trigger)" />
               @if (!trigger.is_default) {
                 <button
                   *appWritable="access()"
@@ -182,7 +173,8 @@
 <!-- Edit Dialog -->
 <gr-dialog
   #editDialog
-  header="Edit Trigger"
+  [header]="access().managed ? 'View Trigger' : 'Edit Trigger'"
+  [readOnly]="access().managed"
   [(visible)]="showEditDialog"
   [error]="error()"
   [busy]="saving()"

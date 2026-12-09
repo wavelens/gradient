@@ -36,16 +36,12 @@
           <span slot="meta">{{ holders.text }} · {{ rolePermissionLabel(role) }}</span>
           <div slot="actions">
             @if (!role.builtin) {
-              <button
-                *appWritable="roleAccess()"
-                grButton
-                label="Edit"
-                icon="edit"
-                severity="secondary"
-                [attr.aria-label]="'Edit role ' + role.name"
+              <app-item-settings-button
+                [access]="roleAccess()"
+                [itemName]="'role ' + role.name"
                 [disabled]="savingRole() || deletingRole()"
-                (click)="openEditRoleDialog(role)"
-              ></button>
+                (editOrViewClick)="openEditRoleDialog(role)"
+              />
               <button
                 *appWritable="roleAccess()"
                 grButton
@@ -67,7 +63,8 @@
 
 <gr-dialog
   #roleDialog
-  [header]="editingRole() ? 'Edit Role' : 'New Role'"
+  [header]="!editingRole() ? 'New Role' : roleAccess().managed ? 'View Role' : 'Edit Role'"
+  [readOnly]="!!editingRole() && roleAccess().managed"
   [(visible)]="showRoleDialog"
   [error]="roleError()"
   [busy]="savingRole()"

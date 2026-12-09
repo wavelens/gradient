@@ -5,7 +5,8 @@
 -->
 
 <gr-dialog
-  [header]="mode() === 'create' ? 'New Action' : 'Edit Action'"
+  [header]="header()"
+  [readOnly]="readOnly()"
   [visible]="visible()"
   (visibleChange)="onVisibleChange($event)"
   width="560px"

@@ -109,6 +109,7 @@ export class ActionFormComponent implements OnChanges {
   open = input<boolean>(false);
   error = input<string | null>(null);
   busy = input(false);
+  readOnly = input(false);
 
   saved = output<CreateActionRequest | UpdateActionRequest>();
   closed = output<void>();
@@ -198,6 +199,10 @@ export class ActionFormComponent implements OnChanges {
   );
 
   readonly typeRadioDisabled = computed(() => this.mode() === 'edit');
+  readonly header = computed(() => {
+    if (this.mode() === 'create') return 'New Action';
+    return this.readOnly() ? 'View Action' : 'Edit Action';
+  });
 
   readonly submitAttempted = signal(false);
   private readonly touched = signal<ReadonlySet<ActionField>>(new Set());

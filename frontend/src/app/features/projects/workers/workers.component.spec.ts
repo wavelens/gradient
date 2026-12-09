@@ -342,7 +342,7 @@ describe('WorkersComponent - team workers', () => {
     expect(itemOf(menu, 'Deactivate')?.disabled).toBe(false);
     expect(itemOf(menu, 'Edit')).toBeUndefined();
     expect(itemOf(menu, 'Delete')).toBeUndefined();
-    expect(menu.map((item) => item.label ?? 'separator')).toEqual(['Metrics', 'separator', 'Deactivate', 'Test worker']);
+    expect(menu.map((item) => item.label ?? 'separator')).toEqual(['Metrics', 'separator', 'View', 'Deactivate', 'Test worker']);
   });
 
   it('fireTest calls the service and surfaces the result via a toast', async () => {
