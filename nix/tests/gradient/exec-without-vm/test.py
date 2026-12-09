@@ -33,6 +33,13 @@ assert machine.succeed(f"nsenter -t {pid} -m cat /run/gradient-work-source/job.t
 machine.succeed(f"nsenter -t {pid} -m -S $(id -u gradient-exec) -G $(id -g gradient-exec) cat /run/gradient-work-source/job.txt")
 machine.succeed(f"nsenter -t {pid} -m -S $(id -u gradient-exec) -G $(id -g gradient-exec) touch /work/out /home/gradient/out /run/gradient/out")
 
+unit_path = machine.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ | sed -n 's/^PATH=//p'").strip()
+for program in ["gradient-upload", "gradient-phase", "gradient", "bash", "setsid", "git", "nix"]:
+    machine.succeed(f"nsenter -t {pid} -m env PATH={unit_path} sh -c 'command -v {program}'")
+
+cgroup = machine.succeed(f"systemctl show -P ControlGroup {UNIT}").strip()
+machine.succeed(as_worker(f"grep -q oom_kill '/sys/fs/cgroup{cgroup}/memory.events'"))
+
 machine.fail(as_worker("systemctl stop sshd.service"))
 machine.succeed(as_worker(f"systemctl stop {UNIT}"))
 machine.fail(f"systemctl is-active {UNIT}")

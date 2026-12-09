@@ -8,6 +8,10 @@
   cfg = config.services.gradient.worker;
   exec = cfg.exec;
 
+  agentCommand = name: command: pkgs.writeShellScriptBin name ''
+    exec ${lib.getExe' cfg.packages.guestAgent "gradient-guest-agent"} ${command} "$@"
+  '';
+
   subnetParts = lib.splitString "/" exec.subnet.v4;
   prefixLength = lib.toInt (lib.last subnetParts);
   addressToInt = address: lib.foldl (sum: octet: sum * 256 + lib.toInt octet) 0 (lib.splitString "." address);
@@ -113,7 +117,16 @@
         description = "Gradient exec job %i on the worker host";
         requires = [ "gradient-host-agent@%i.socket" ];
         after = [ "gradient-host-agent@%i.socket" ];
-        path = [ pkgs.git config.nix.package ];
+        path = [
+          (agentCommand "gradient-phase" "phase")
+          (agentCommand "gradient-upload" "upload")
+          pkgs.gradient-cli
+          pkgs.bash
+          pkgs.util-linux
+          pkgs.git
+          config.nix.package
+          "/run/current-system/sw"
+        ];
         environment.NIX_REMOTE = "daemon";
         unitConfig.CollectMode = "inactive-or-failed";
         serviceConfig = {
