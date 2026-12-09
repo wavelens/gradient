@@ -472,10 +472,7 @@ fn default_true() -> bool {
 }
 
 fn default_wildcard() -> Vec<String> {
-    DEFAULT_TASK_WILDCARD
-        .split(',')
-        .map(str::to_owned)
-        .collect()
+    vec![DEFAULT_TASK_WILDCARD.to_string()]
 }
 
 fn default_upstream_caches() -> Vec<StateUpstream> {

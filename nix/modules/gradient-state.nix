@@ -357,7 +357,7 @@
 
       wildcard = mkOption {
         type = types.nonEmptyListOf types.str;
-        default = [ "packages.x86_64-linux.**" "checks.x86_64-linux.*" ];
+        default = [ "packages.x86_64-linux.**" ];
         description = ''
           Nix attribute paths to evaluate from the flake. A `*` segment takes any attribute name,
           `**` also takes a nested set below it and `x86_64-*` matches part of a name. A pattern

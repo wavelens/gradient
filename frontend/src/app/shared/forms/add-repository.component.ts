@@ -16,7 +16,7 @@ import { apiErrorMessage } from '@core/services/api.service';
 import { links } from '@shared/routing';
 import { repositoryUrlError } from '@shared/text';
 
-export const DEFAULT_WILDCARD = 'packages.x86_64-linux.**,checks.x86_64-linux.*';
+export const DEFAULT_WILDCARD = 'packages.x86_64-linux.**';
 
 interface CreatedTask {
   project: string;

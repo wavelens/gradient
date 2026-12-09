@@ -115,7 +115,7 @@ services.gradient.state = {
 | `triggers.*.is_default` | bool | `false` | Whether the trigger is the default trigger of the task. The first trigger is the default when no trigger sets the flag. |
 | `triggers.*.secret_file` | null or path | `null` | Path to a file with the trigger secret. The `post_request` type needs this path. Other types reject it. An empty file can make `state apply` fail. |
 | `triggers.*.type` | one of `polling` `reporter_push` `reporter_pull_request` `time` `post_request` `nix_channel_polling` | - | The kind of trigger, which determines the expected `config` and how the trigger fires. |
-| `wildcard` | string | `"packages.x86_64-linux.**,checks.x86_64-linux.*"` | Comma-separated Nix attribute paths to evaluate from the flake. A `*` segment matches any attribute name, `**` also matches a nested set below it, and `x86_64-*` matches part of a name. A pattern prefixed with `!` excludes matching paths. See [Evaluation Wildcards](wildcards.md). |
+| `wildcard` | string | `"packages.x86_64-linux.**"` | Comma-separated Nix attribute paths to evaluate from the flake. A `*` segment matches any attribute name, `**` also matches a nested set below it, and `x86_64-*` matches part of a name. A pattern prefixed with `!` excludes matching paths. See [Evaluation Wildcards](wildcards.md). |
 
 ## `git_host_connections.<name>`
 

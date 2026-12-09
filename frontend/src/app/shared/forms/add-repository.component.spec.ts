@@ -90,7 +90,7 @@ describe('AddRepositoryComponent', () => {
     expect(tasks.createTask).toHaveBeenCalledWith('acme', {
       description: '',
       repository: 'git@github.com:acme/Web-App.git',
-      wildcard: 'packages.x86_64-linux.**,checks.x86_64-linux.*',
+      wildcard: 'packages.x86_64-linux.**',
     });
     expect(tasks.startEvaluation).toHaveBeenCalledWith('acme', 'app');
     expect(navigate.mock.calls[0][0].toString()).toBe('/project/acme/task/app');

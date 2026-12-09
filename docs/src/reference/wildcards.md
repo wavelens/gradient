@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Evaluation Wildcards
 
-Each task lists attribute paths. Gradient builds the flake outputs that these paths select. By default the list contains `packages.x86_64-linux.**` and `checks.x86_64-linux.*`.
+Each task lists attribute paths. Gradient builds the flake outputs that these paths select. By default the list contains `packages.x86_64-linux.**`.
 
 | Where | Form |
 |---|---|
@@ -54,7 +54,7 @@ services.gradient.state.tasks.web.wildcard = [
 | `packages.x86_64-linux.*` | The derivations directly under `x86_64-linux` |
 | `packages.x86_64-linux.**` | The same, plus derivations inside attribute sets one level deeper |
 
-Flake outputs hold derivations at a fixed depth. A single `*` therefore suffices for flat outputs such as `packages`. Nested package sets, like `python3Packages` inside `legacyPackages`, require `**`. The default package pattern `packages.x86_64-linux.**` handles both cases.
+Flake outputs hold derivations at a fixed depth. A single `*` therefore suffices for flat outputs such as `packages`. Nested package sets, like `python3Packages` inside `legacyPackages`, require `**`. The default `packages.x86_64-linux.**` handles both cases.
 
 `**` cannot descend into opaque option trees. A single-level `*` can enter every set. Patterns such as `nixosConfigurations.*.config.system.build.toplevel` can thus reach into a configuration.
 
