@@ -69,8 +69,8 @@ use installation::{
 use payloads::GitHubInstallationRepositoriesPayload;
 pub(crate) use untracked_repository_tasks::CreateUntrackedRepositoryTasks;
 use untracked_repository_tasks::{
-    GitHubAppRepositoryClient, can_create_task_for_untracked_repository,
-    create_untracked_repository_tasks_from_webhook, spawn_untracked_repository_tasks,
+    GitHubAppRepositoryClient, add_task_for_untracked_repository,
+    can_create_task_for_untracked_repository, start_adding_tasks_for_new_repositories,
 };
 
 #[utoipa::path(
@@ -159,7 +159,7 @@ async fn handle_github_app_webhook(
             Some(PushOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
                 log.connections = github_app_connections(ci, body, client_ip, "push").await;
-                create_untracked_repository_tasks_from_webhook(
+                add_task_for_untracked_repository(
                     &ci.db,
                     &GitHubAppRepositoryClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
@@ -178,7 +178,7 @@ async fn handle_github_app_webhook(
             let urls = parsed.repository_urls.clone();
             log.connections = github_app_connections(ci, body, client_ip, "pull_request").await;
             if can_create_task_for_untracked_repository(&parsed) {
-                create_untracked_repository_tasks_from_webhook(
+                add_task_for_untracked_repository(
                     &ci.db,
                     &GitHubAppRepositoryClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
@@ -229,7 +229,7 @@ async fn handle_github_app_webhook(
                 {
                     warn!(error = %e, connection = %connection.id, "Failed to link existing tasks to the installation of the GitHub App that was added to the repository.");
                 }
-                spawn_untracked_repository_tasks(
+                start_adding_tasks_for_new_repositories(
                     ci.db.clone(),
                     Arc::clone(flake_nix_presence),
                     connection,
