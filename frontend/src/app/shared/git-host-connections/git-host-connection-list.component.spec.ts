@@ -427,6 +427,21 @@ describe('GitHostConnectionListComponent', () => {
         expect(component.wildcardErrorMessage).toBe('Enter a wildcard.');
         expect(patch).not.toHaveBeenCalled();
       });
+
+      it('shows an inline error and sends nothing once push and pull request are both unchecked', () => {
+        const patch = vi.fn(() => of(full));
+        const pushOnly = { ...defaults, triggers: [{ type: 'reporter_push' as const }] };
+        const connection = { ...addingInstallation, auto_add_task_defaults: pushOnly };
+        const { component, fixture, el } = render(writable, [connection], { patch }, {}, projectSummaries);
+        component.toggleTaskSettings(connection);
+        component.autoAddTaskDefaultsFormValues = { ...component.autoAddTaskDefaultsFormValues, push: false, pullRequest: false };
+        fixture.detectChanges();
+        expect(el.querySelector('[data-testid="auto-add-task-settings"]')?.textContent).toContain('Choose pushes, pull requests or both.');
+        expect(el.querySelector<HTMLButtonElement>('[data-testid="save-auto-add-task-settings"]')?.disabled).toBe(true);
+        component.patchAddedTaskSettings(connection);
+        expect(patch).not.toHaveBeenCalled();
+        expect(component.noTriggerErrorMessage(defaults)).toBeNull();
+      });
     });
 
     it('offers no project select to members who cannot manage the connection', () => {

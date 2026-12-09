@@ -95,13 +95,16 @@
                       <input grInput [id]="'auto-add-wildcard-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.wildcard"
                         (keyup.enter)="patchAddedTaskSettings(connection)" />
                     </gr-form-field>
-                    <gr-checkbox [inputId]="'auto-add-push-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.push" label="Evaluate pushes" />
-                    <gr-checkbox [inputId]="'auto-add-pull-request-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.pullRequest"
-                      label="Evaluate pull requests" />
+                    @let triggerError = noTriggerErrorMessage(connection.auto_add_task_defaults);
+                    <gr-form-field [invalid]="!!triggerError" [error]="triggerError ?? ''">
+                      <gr-checkbox [inputId]="'auto-add-push-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.push" label="Evaluate pushes" />
+                      <gr-checkbox [inputId]="'auto-add-pull-request-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.pullRequest"
+                        label="Evaluate pull requests" />
+                    </gr-form-field>
                     <gr-checkbox [inputId]="'auto-add-report-status-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.reportStatus"
                       label="Post commit status" />
                     <div class="connection-actions">
-                      <button grButton label="Save" size="small" [disabled]="!!wildcardErrorMessage || updatingConnectionId() === connection.id"
+                      <button grButton label="Save" size="small" [disabled]="!!wildcardErrorMessage || !!triggerError || updatingConnectionId() === connection.id"
                         (click)="patchAddedTaskSettings(connection)" data-testid="save-auto-add-task-settings"></button>
                     </div>
                   </div>
