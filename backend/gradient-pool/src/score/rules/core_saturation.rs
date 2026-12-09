@@ -7,8 +7,7 @@
 use crate::estimate::cores::expected_millicores;
 use crate::score::context::{InstanceContext, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-
-pub const MIN_PARALLEL_BUILD_GAIN: f64 = 0.05;
+use crate::score::weights::MIN_PARALLEL_BUILD_GAIN;
 
 pub fn parallel_throughput_gain(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
     if running_builds == 0 {
