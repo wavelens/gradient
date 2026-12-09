@@ -8,8 +8,8 @@ use crate::estimate::CoreChoice;
 use crate::score::context::InstanceContext;
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::{
-    EstimatedTimeRule, FairShareRule, QosRule, RecentRejectionRule, ReserveFetchWorkersRule,
-    ResourceSaturationRule, TransferLimitRule, WaitTimeRule,
+    CoreSaturationRule, EstimatedTimeRule, FairShareRule, QosRule, RecentRejectionRule,
+    ReserveFetchWorkersRule, ResourceSaturationRule, TransferLimitRule, WaitTimeRule,
 };
 
 pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
@@ -138,6 +138,7 @@ fn simple_table() -> Vec<RuleSpec> {
 fn resource_aware_table() -> Vec<RuleSpec> {
     let mut rules = simple_table();
     rules.push(spec(true, Box::new(ResourceSaturationRule::default())));
+    rules.push(spec(true, Box::new(CoreSaturationRule)));
     // FairShareRule is disabled because its idle gate is counting zero occupancy, not spare
     // capacity. Re-enabling it is a scheduling-policy decision (#476).
     rules.push(spec(false, Box::new(FairShareRule::default())));
@@ -571,6 +572,7 @@ mod tests {
     #[test]
     fn rule_names_are_pinned() {
         let expected = [
+            "CoreSaturationRule",
             "EstimatedTimeRule",
             "QosRule",
             "RecentRejectionRule",
