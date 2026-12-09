@@ -23,7 +23,7 @@ use connector::Client;
 use connector::api::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS, DuplicateTaskRequest,
     EvaluationStatus, MakeTaskRequest, PatchTaskRequest, TaskDisplayName, TaskKind, TaskName,
-    TriggerConfig,
+    TriggerConfig, default_pr_actions, default_require_approval,
 };
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,25 +506,6 @@ async fn build_optional_task_create_trigger_configs(
     let mut configs = Vec::with_capacity(triggers.len());
     for trigger in triggers {
         let config = match trigger {
-            CommandLineTrigger::Polling => TriggerConfig::Polling {
-                interval_secs: DEFAULT_POLLING_INTERVAL_SECS,
-                branch: branch.clone(),
-                path_filter: path_filter.clone(),
-            },
-            CommandLineTrigger::Cron(cron) => TriggerConfig::Time {
-                cron,
-                branch: branch.clone(),
-            },
-            CommandLineTrigger::PostRequest => TriggerConfig::PostRequest {
-                branch: branch.clone(),
-                path_filter: path_filter.clone(),
-            },
-            CommandLineTrigger::NixChannelPolling(interval_secs) => {
-                TriggerConfig::NixChannelPolling {
-                    interval_secs,
-                    branch: branch.clone(),
-                }
-            }
             CommandLineTrigger::Push | CommandLineTrigger::PullRequest => {
                 if suggestions.is_none() {
                     suggestions = Some(
@@ -569,10 +550,47 @@ async fn build_optional_task_create_trigger_configs(
                 }
                 config
             }
+            other => trigger_config_from_cli(other, branch.clone(), path_filter.clone()),
         };
         configs.push(config);
     }
     Some(configs)
+}
+
+pub fn trigger_config_from_cli(
+    trigger: CommandLineTrigger,
+    branch: Option<String>,
+    path_filter: ChangedFilePathFilter,
+) -> TriggerConfig {
+    match trigger {
+        CommandLineTrigger::Polling => TriggerConfig::Polling {
+            interval_secs: DEFAULT_POLLING_INTERVAL_SECS,
+            branch,
+            path_filter,
+        },
+        CommandLineTrigger::Cron(cron) => TriggerConfig::Time { cron, branch },
+        CommandLineTrigger::PostRequest => TriggerConfig::PostRequest {
+            branch,
+            path_filter,
+        },
+        CommandLineTrigger::NixChannelPolling(interval_secs) => TriggerConfig::NixChannelPolling {
+            interval_secs,
+            branch,
+        },
+        CommandLineTrigger::Push => TriggerConfig::ReporterPush {
+            branches: branch.into_iter().collect(),
+            tags: Vec::new(),
+            releases_only: false,
+            include_flake_inputs: false,
+            path_filter,
+        },
+        CommandLineTrigger::PullRequest => TriggerConfig::ReporterPullRequest {
+            branches: branch.into_iter().collect(),
+            actions: default_pr_actions(),
+            require_approval: default_require_approval(),
+            path_filter,
+        },
+    }
 }
 
 pub async fn handle(cmd: Commands, out: Output) {

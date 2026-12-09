@@ -1189,26 +1189,33 @@ async fn edit_with_an_empty_auto_add_project_turns_it_off_without_reading_the_de
 }
 
 #[tokio::test]
-async fn create_with_auto_add_flags_sets_them_on_the_new_connection_and_show_prints_them() {
+async fn create_sends_auto_add_flags_in_the_create_request_and_show_prints_them() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(path(INSTANCE_CONNECTIONS))
-        .respond_with(ok(github_connection(None)))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("PATCH"))
-        .and(path(format!("{INSTANCE_CONNECTIONS}/{OTHER_CONNECTION}")))
         .and(|request: &wiremock::Request| {
             let body = patch_body(request);
             let defaults = &body["auto_add_task_defaults"];
             body["auto_add_project"] == json!("web")
-                && defaults["wildcard"] == json!(["packages.*.*"])
-                && defaults["report_status"] == json!(true)
+                && body["installation_id"] == json!(42)
+                && defaults["wildcard"]
+                    == json!([
+                        "packages.*.*",
+                        "checks.*.*",
+                        "devShells.*.*",
+                        "nixosConfigurations.*.config.system.build.toplevel"
+                    ])
+                && defaults["report_status"] == json!(false)
                 && defaults["triggers"][0]["type"] == json!("reporter_push")
+                && defaults["triggers"][1]["type"] == json!("reporter_pull_request")
         })
         .respond_with(ok(github_connection(Some("web"))))
         .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ok(github_connection(Some("web"))))
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -1231,7 +1238,7 @@ async fn create_with_auto_add_flags_sets_them_on_the_new_connection_and_show_pri
             "--auto-add-project",
             "web",
             "--post-commit-status",
-            "true",
+            "false",
         ],
     ));
     assert!(
@@ -1246,4 +1253,48 @@ async fn create_with_auto_add_flags_sets_them_on_the_new_connection_and_show_pri
         output.contains(r#"Trigger of added tasks: {"type":"reporter_push""#),
         "{output}"
     );
+}
+
+#[tokio::test]
+async fn create_with_a_refused_wildcard_for_gitea_sends_one_request_and_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(INSTANCE_CONNECTIONS))
+        .and(|request: &wiremock::Request| {
+            patch_body(request)["auto_add_task_defaults"]["wildcard"] == json!(["packages.*.*"])
+        })
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": true,
+            "message": "Only GitHub App connections can add tasks for new repositories."
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ok(json!({})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    gradient(
+        &home,
+        false,
+        &[
+            "project",
+            "git-host-connection",
+            "create",
+            "--owner",
+            "instance",
+            "--name",
+            "forge",
+            "--host-type",
+            "gitea",
+            "--base-url",
+            "https://gitea.example.com",
+            "--wildcard",
+            "packages.*.*",
+        ],
+    )
+    .failure();
 }
