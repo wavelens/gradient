@@ -63,6 +63,7 @@ systemd.services."gradient-host-agent@".serviceConfig = {
 
 - Jobs use the host network directly. `exec.allow` Network rules don't apply.
 - Jobs can call `nix` through the host Nix daemon.
+- Jobs find the system packages of the host, `gradient-upload` and `gradient-phase` on `PATH`.
 - systemd units remove `/work` and the home directory after the job.
 - Worker stops end the running job. Jobs go back to the queue for a new attempt without a retry.
 
