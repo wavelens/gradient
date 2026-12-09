@@ -360,6 +360,15 @@ export const routes: Routes = [
       },
 
       {
+        path: 'projects/new',
+        title: 'Create project',
+        loadComponent: () =>
+          import('./features/projects/create-project-from-repository/create-project-from-repository.component').then(
+            (m) => m.CreateProjectFromRepositoryComponent,
+          ),
+      },
+
+      {
         path: 'github-app/installed',
         title: 'GitHub App installed',
         loadComponent: () =>

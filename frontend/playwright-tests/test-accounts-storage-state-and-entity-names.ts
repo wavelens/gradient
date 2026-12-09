@@ -41,7 +41,7 @@ export async function fillUsernameAndPasswordAndClickSignIn(
 
 export async function createProjectThroughDialogAndReturnSlug(page: Page): Promise<string> {
   const slug = createUniqueTestEntityName('pw-project');
-  await page.goto('/projects');
+  await page.goto('/projects/new');
   await page.getByRole('button', { name: 'Create empty project' }).click();
   const dialog = page.getByRole('dialog', { name: 'Create Project' });
   await dialog.getByRole('textbox', { name: 'Display Name' }).fill(slug);

@@ -23,7 +23,7 @@ In the task list, bar height shows the duration and bar color shows the status.
 
 The **CPU time** tile of a superuser can include every build within `retentionDays`, also builds of derivations that garbage collection deleted. Other users see the CPU time of builds that still belong to a project they can view.
 
-New users without projects or caches see first steps instead of the dashboard. These steps cover creating a project, adding a task, connecting a worker and creating or subscribing to a cache.
+New users with no projects see **No projects yet** instead of the dashboard. Two options exist on the **Create project** page. Users can create a project from a repository URL or create an empty project. Users without permission to create projects see 'Ask a project administrator to add this account to a project.' instead.
 
 ## Ranking
 

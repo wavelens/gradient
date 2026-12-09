@@ -6,7 +6,7 @@
 
 <gr-page-layout title="Projects" [subtitle]="authService.isAuthenticated() ? undefined : 'Public projects on this server. Sign in to see your own.'">
   @if (canCreateProject() && projects.items().length) {
-    <button slot="actions" grButton severity="secondary" [text]="true" label="Create empty project" icon="add" (click)="openCreateDialog()"></button>
+    <a slot="actions" grButton label="Create project" icon="add" [routerLink]="links.createProject()"></a>
   } @else if (!authService.isAuthenticated()) {
     <a slot="actions" grButton label="Sign in" icon="login" [routerLink]="links.login(links.projects().toString())"></a>
   }
@@ -27,16 +27,10 @@
         title="No projects yet"
         [message]="canCreateProject() ? undefined : 'Ask a project administrator to add this account to a project.'"
       >
-        @if (canCreateProject() && !projects.loading() && !projects.items().length) {
-          <app-add-repository autoFocusUrlInput />
-        }
         @if (canCreateProject()) {
-          <button slot="action" grButton severity="secondary" [text]="true" label="Create empty project" (click)="openCreateDialog()"></button>
+          <a slot="action" grButton label="Create project" [routerLink]="links.createProject()"></a>
         }
       </gr-empty-state>
-      @if (canCreateProject()) {
-        <app-add-repository class="add-repository__url--compact" data-testid="projects-repository-url" />
-      }
       <gr-card-grid>
         @for (project of projects.items(); track project.id) {
           <gr-nav-card
@@ -99,5 +93,3 @@
     <gr-load-more [shown]="publicProjects.items().length" [total]="publicProjects.total()" [loading]="publicProjects.loadingMore()" (more)="publicProjects.loadMore()" />
   </gr-load-state>
 </gr-page-layout>
-
-<app-create-project-dialog [(visible)]="showCreateDialog" (created)="openCreatedProject($event)" />

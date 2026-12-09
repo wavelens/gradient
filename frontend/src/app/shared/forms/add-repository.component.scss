@@ -28,8 +28,3 @@
   display: inline-block;
   margin-top: $spacing-xs;
 }
-
-:host(.add-repository__url--compact) {
-  max-width: none;
-  margin-inline: 0;
-}

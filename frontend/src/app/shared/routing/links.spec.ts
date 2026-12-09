@@ -38,6 +38,7 @@ const every: UrlTree[] = [
   links.loginPageAfterSingleSignOnError('failed'),
   links.register(),
   links.projects(),
+  links.createProject(),
   links.project('p'),
   ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
