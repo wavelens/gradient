@@ -222,7 +222,7 @@ pub async fn update_project_nix_channel_url(
     summary = "Delete a project Nix channel",
     description = "Delete a Nix channel from a project. Declarative state can set a channel and this operation can't remove that channel here.",
     params(NixChannelPath),
-    responses((status = OK, description = "Nix channel deleted", body = bool), WebError)
+    responses((status = OK, description = "Nix channel deleted", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project_nix_channel(
     ProjectScope {

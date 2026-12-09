@@ -49,6 +49,7 @@ include-operation-id = [
   "grantProjectTeam",
   "listEvaluationBuilds",
   "patchInstanceGitHostConnection",
+  "patchProjectGitHostConnection",
   "patchTeamGitHostConnection",
   "patchUserSettings",
   "putUserSeenVersion",

@@ -211,7 +211,7 @@ pub async fn connect_to_saved_host_and_get_current_key_with_fingerprint(
     summary = "Delete a Git host key.",
     description = "Delete a saved host key. Later connections to that host store the key again. Grant the `manageSshKey` permission in the project.",
     params(ProjectSshHostKeyPathParameters),
-    responses((status = OK, description = "Host key deleted", body = bool), WebError)
+    responses((status = OK, description = "Host key deleted", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project_ssh_host_key_by_id(
     ProjectScope {
