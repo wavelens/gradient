@@ -118,6 +118,17 @@ describe('BreadcrumbsService', () => {
     expect(getTaskInfo).not.toHaveBeenCalled();
   });
 
+  it('names a task once when it shares the display name of its project', () => {
+    const { crumbs } = setup();
+
+    crumbs.rememberProject('treefmt-nix', 'treefmt-nix');
+    crumbs.rememberTask('treefmt-nix', 'treefmt-nix', 'treefmt-nix');
+    const trail = crumbs.task('treefmt-nix', 'treefmt-nix', { label: 'Metrics' });
+
+    expect(labels(trail)).toEqual(['Projects', 'treefmt-nix', 'Metrics']);
+    expect(String(trail[1].link)).toBe('/project/treefmt-nix/task/treefmt-nix');
+  });
+
   it('leads back to the evaluation last selected on the task page', () => {
     const { crumbs } = setup();
 

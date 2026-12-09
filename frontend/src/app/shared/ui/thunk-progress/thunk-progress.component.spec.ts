@@ -17,7 +17,7 @@ function renderThunkProgressComponentWithValueAndGetRootElement(progress: ThunkP
 
 describe('ThunkProgressComponent', () => {
   it('report evaluated thunks to screen readers and as visible label text', () => {
-    const progress = thunkProgress({ kind: 'evaluating', thunks: 300 }, 1200);
+    const progress = thunkProgress({ kind: 'evaluating', thunks: 300 }, 1200, '12s');
     const root = renderThunkProgressComponentWithValueAndGetRootElement(progress!);
 
     const bar = root.querySelector('[role="progressbar"]');

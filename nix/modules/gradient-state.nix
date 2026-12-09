@@ -357,7 +357,7 @@
 
       wildcard = mkOption {
         type = types.nonEmptyListOf types.str;
-        default = [ "packages.x86_64-linux.**" ];
+        default = [ "packages.x86_64-linux.**" "checks.x86_64-linux.*" ];
         description = ''
           Nix attribute paths to evaluate from the flake. A `*` segment takes any attribute name,
           `**` also takes a nested set below it and `x86_64-*` matches part of a name. A pattern
@@ -654,6 +654,15 @@
         default = null;
         description = ''
           The GitHub user or organization that has the App installed. Required for `git_host_type = "github"`. Only repositories of this account fit this connection.
+        '';
+      };
+
+      auto_add_project = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "acme-corp";
+        description = ''
+          Project name for a new repository. Gradient can add tasks to this project for each repository with a `flake.nix` file and no tasks in an installation of the GitHub App. This can happen on the first push or pull request of the repository. It can also happen on receipt of the repository by the installation. Create the project in `projects` or the database. Only `git_host_type = "github"` can enable this option. Set `null` to turn this off.
         '';
       };
 

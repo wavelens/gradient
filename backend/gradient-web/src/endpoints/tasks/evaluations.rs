@@ -37,6 +37,7 @@ use axum::{Extension, Json};
 use gradient_core::{InstanceMemory, ServerState};
 use gradient_db::evaluations::TaskEvaluationFilter;
 use gradient_db::lookup::{by_ids, get_any_task_by_name};
+use gradient_db::task_board::dep_counts::FailedDependency;
 use gradient_db::{DbContext, WebDb};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{EvaluationStatus, WalkMode};
@@ -673,6 +674,7 @@ pub async fn get_task_entry_points(
 
 struct EntryPointRelatedData {
     shared_builds: HashMap<DerivationId, MDerivationBuild>,
+    statuses: HashMap<DerivationId, BuildStatus>,
     with_qos: HashSet<DerivationBuildId>,
     build_jobs: HashMap<DerivationId, BuildJobId>,
     derivations: HashMap<DerivationId, MDerivation>,
@@ -681,6 +683,7 @@ struct EntryPointRelatedData {
     attempts: HashMap<DerivationId, MBuildAttempt>,
     deps: HashMap<EntryPointId, BuildStatusCounts>,
     deps_total: HashMap<EntryPointId, i64>,
+    failed_dependencies: HashMap<DerivationId, FailedDependency>,
 }
 
 fn output_paths_by_derivation(
@@ -714,17 +717,53 @@ impl EntryPointRelatedData {
         let shared_builds =
             gradient_db::graph::reachability::shared_builds_by_derivation(db, &drv_ids).await?;
 
-        let build_jobs: HashMap<DerivationId, BuildJobId> =
+        let jobs: HashMap<DerivationId, MBuildJob> =
             gradient_db::build_jobs::of_derivations_in_evaluation(db, eval_id, &drv_ids)
                 .await?
                 .into_iter()
-                .map(|j| (j.derivation, j.id))
+                .map(|j| (j.derivation, j))
                 .collect();
-
-        let completed_drv_ids: HashSet<DerivationId> = shared_builds
+        let statuses: HashMap<DerivationId, BuildStatus> = shared_builds
+            .iter()
+            .map(|(drv, build)| {
+                let status = match jobs.get(drv) {
+                    Some(job) => gradient_db::build_jobs::build_status(job, build),
+                    None => build.status.for_api(),
+                };
+                (*drv, status)
+            })
+            .collect();
+        let blocked: Vec<DerivationId> = statuses
+            .iter()
+            .filter(|(_, status)| **status == BuildStatus::DependencyFailed)
+            .map(|(drv, _)| *drv)
+            .collect();
+        let failed_dependencies =
+            gradient_db::task_board::dep_counts::find_failed_dependency(db, eval_id, &blocked)
+                .await?;
+        let failed_dependency_drv_ids: Vec<DerivationId> = failed_dependencies
             .values()
-            .filter(|a| a.status == BuildStatus::Completed || a.status == BuildStatus::Substituted)
-            .map(|a| a.derivation)
+            .map(|dep| dep.derivation)
+            .collect();
+        let build_jobs: HashMap<DerivationId, BuildJobId> = jobs
+            .values()
+            .map(|j| (j.derivation, j.id))
+            .chain(
+                gradient_db::build_jobs::of_derivations_in_evaluation(
+                    db,
+                    eval_id,
+                    &failed_dependency_drv_ids,
+                )
+                .await?
+                .into_iter()
+                .map(|j| (j.derivation, j.id)),
+            )
+            .collect();
+
+        let completed_drv_ids: HashSet<DerivationId> = statuses
+            .iter()
+            .filter(|(_, status)| status.is_terminal_success())
+            .map(|(drv, _)| *drv)
             .collect();
 
         let output_rows = gradient_db::derivation_outputs::of_derivations(db, &drv_ids).await?;
@@ -761,7 +800,16 @@ impl EntryPointRelatedData {
                     .await?;
             shared_builds
                 .iter()
-                .filter_map(|(drv, a)| by_shared_build.remove(&a.id).map(|att| (*drv, att)))
+                .filter(|(drv, build)| {
+                    jobs.get(drv)
+                        .and_then(|job| job.status_at_evaluation_end)
+                        .is_none_or(|saved| saved == build.status)
+                })
+                .filter_map(|(drv, build)| {
+                    by_shared_build
+                        .remove(&build.id)
+                        .map(|attempt| (*drv, attempt))
+                })
                 .collect()
         };
 
@@ -787,6 +835,7 @@ impl EntryPointRelatedData {
 
         Ok(Self {
             shared_builds,
+            statuses,
             with_qos,
             build_jobs,
             derivations,
@@ -795,6 +844,7 @@ impl EntryPointRelatedData {
             attempts,
             deps,
             deps_total,
+            failed_dependencies,
         })
     }
 
@@ -812,12 +862,13 @@ impl EntryPointRelatedData {
                 continue;
             };
             let build_status = self
-                .shared_builds
+                .statuses
                 .get(&ep.derivation)
-                .map(|a| a.status)
+                .copied()
                 .unwrap_or(BuildStatus::Queued)
                 .for_api();
             let attempt = self.attempts.get(&ep.derivation);
+            let failed_dependency = self.failed_dependencies.get(&ep.derivation);
             summaries.push(EntryPointSummary {
                 id: ep.id,
                 build_id,
@@ -838,6 +889,9 @@ impl EntryPointRelatedData {
                 build_started_at: attempt.and_then(|a| a.build_started_at),
                 deps: self.deps.get(&ep.id).copied().unwrap_or_default(),
                 deps_total: self.deps_total.get(&ep.id).copied().unwrap_or(0),
+                failed_dependency_name: failed_dependency.map(|dep| dep.name.clone()),
+                failed_dependency_build_job_id: failed_dependency
+                    .and_then(|dep| self.build_jobs.get(&dep.derivation).copied()),
                 prioritized: self
                     .shared_builds
                     .get(&ep.derivation)

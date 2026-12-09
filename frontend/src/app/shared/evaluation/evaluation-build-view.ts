@@ -24,12 +24,13 @@ export interface EvaluationTimesForBuilds {
 }
 
 function buildFinishedAfterEvaluation(build: BuildTimesInEvaluation, evaluation: EvaluationTimesForBuilds): boolean {
-  if (evaluation.status !== 'Aborted' || !evaluation.finished_at || !build.build_started_at || build.build_time_ms == null) return false;
+  if (!evaluation.finished_at || !build.build_started_at || build.build_time_ms == null) return false;
   return serverTime(build.build_started_at).getTime() + build.build_time_ms > serverTime(evaluation.finished_at).getTime();
 }
 
 export function buildStatusToShowInEvaluation(build: BuildTimesInEvaluation, evaluation: EvaluationTimesForBuilds): string {
   if (isRunningEvaluationStatus(evaluation.status)) return build.status;
+  if (build.status === 'FailedTransient') return 'FailedPermanent';
   return isPendingBuildStatus(build.status) || buildFinishedAfterEvaluation(build, evaluation) ? 'Aborted' : build.status;
 }
 

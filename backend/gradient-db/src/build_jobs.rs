@@ -4,10 +4,37 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_entity::build::BuildStatus;
 use gradient_types::*;
-use sea_orm::sea_query::Query;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, JoinType, QueryFilter,
+    QuerySelect, RelationTrait,
+};
 use std::collections::HashMap;
+
+pub fn build_status(job: &MBuildJob, shared_build: &MDerivationBuild) -> BuildStatus {
+    job.status_at_evaluation_end
+        .unwrap_or(shared_build.status)
+        .for_api()
+}
+
+pub async fn evaluation_build_statuses<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    derivations: &[DerivationId],
+) -> Result<HashMap<DerivationId, BuildStatus>, DbErr> {
+    let jobs = of_derivations_in_evaluation(db, evaluation, derivations).await?;
+    let shared_build_ids: Vec<DerivationBuildId> =
+        jobs.iter().map(|job| job.derivation_build).collect();
+    let shared_builds = crate::lookup::by_ids::<EDerivationBuild, _>(db, &shared_build_ids).await?;
+    Ok(jobs
+        .iter()
+        .filter_map(|job| {
+            let shared_build = shared_builds.get(&job.derivation_build)?;
+            Some((job.derivation, build_status(job, shared_build)))
+        })
+        .collect())
+}
 
 pub async fn of_evaluations<C: ConnectionTrait>(
     db: &C,
@@ -67,28 +94,32 @@ pub async fn by_id_in_evaluation<C: ConnectionTrait>(
         .await
 }
 
-pub async fn newest_other_non_aborted_evaluation_by_shared_build_id<C: ConnectionTrait>(
+pub async fn newest_build_jobs_in_later_evaluations<C: ConnectionTrait>(
     db: &C,
-    task: TaskId,
-    evaluation: EvaluationId,
+    evaluation: &MEvaluation,
     derivation_builds: &[DerivationBuildId],
-) -> Result<HashMap<DerivationBuildId, EvaluationId>, DbErr> {
-    let jobs = crate::fetch_in_chunks(derivation_builds, |chunk| async move {
-        EBuildJob::find()
-            .filter(CBuildJob::DerivationBuild.is_in(chunk))
-            .filter(CBuildJob::Evaluation.ne(evaluation))
-            .filter(
-                CBuildJob::Evaluation.in_subquery(
-                    Query::select()
-                        .column(CEvaluation::Id)
-                        .from(gradient_entity::evaluation::Entity)
-                        .and_where(CEvaluation::Task.eq(task))
-                        .to_owned(),
-                ),
-            )
-            .filter(CBuildJob::Aborted.eq(false))
-            .all(db)
-            .await
+) -> Result<HashMap<DerivationBuildId, MBuildJob>, DbErr> {
+    let still_running_after_end = match evaluation.finished_at {
+        Some(end) => Condition::any()
+            .add(CEvaluation::FinishedAt.is_null())
+            .add(CEvaluation::FinishedAt.gt(end)),
+        None => Condition::all(),
+    };
+    let jobs = crate::fetch_in_chunks(derivation_builds, |chunk| {
+        let still_running_after_end = still_running_after_end.clone();
+        async move {
+            EBuildJob::find()
+                .join(
+                    JoinType::InnerJoin,
+                    gradient_entity::build_job::Relation::Evaluation.def(),
+                )
+                .filter(CBuildJob::DerivationBuild.is_in(chunk))
+                .filter(CBuildJob::Evaluation.ne(evaluation.id))
+                .filter(CBuildJob::Aborted.eq(false))
+                .filter(still_running_after_end)
+                .all(db)
+                .await
+        }
     })
     .await?;
     let mut newest: HashMap<DerivationBuildId, MBuildJob> = HashMap::new();
@@ -100,10 +131,7 @@ pub async fn newest_other_non_aborted_evaluation_by_shared_build_id<C: Connectio
             }
         }
     }
-    Ok(newest
-        .into_iter()
-        .map(|(build, job)| (build, job.evaluation))
-        .collect())
+    Ok(newest)
 }
 
 pub async fn of_derivation_builds_in_evaluation<C: ConnectionTrait>(
@@ -126,39 +154,48 @@ mod tests {
     const A: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
 
     #[tokio::test]
-    async fn the_shared_build_continues_in_a_later_evaluation_of_the_same_task() {
-        let (aborted, later, elsewhere) = (
+    async fn the_shared_build_continues_in_an_evaluation_of_another_project() {
+        let (failed, other_project, aborted_elsewhere) = (
             EvaluationId::now_v7(),
             EvaluationId::now_v7(),
             EvaluationId::now_v7(),
         );
         let db = shape()
-            .evaluation(aborted)
-            .evaluation_status(gradient_entity::evaluation::EvaluationStatus::Aborted)
+            .evaluation(failed)
+            .evaluation_status(gradient_entity::evaluation::EvaluationStatus::Failed)
             .derivation(A)
             .job()
-            .evaluation(later)
-            .same_task_as(aborted)
+            .evaluation(other_project)
             .derivation(A)
             .job()
-            .evaluation(elsewhere)
+            .evaluation(aborted_elsewhere)
             .derivation(A)
             .job()
             .into_database()
             .await;
-        let task = db.task_of(aborted).await;
         let shared = db.shared_build(A).await.id;
+        EBuildJob::update_many()
+            .col_expr(CBuildJob::Aborted, true.into())
+            .filter(CBuildJob::Evaluation.eq(aborted_elsewhere))
+            .exec(&db.connection())
+            .await
+            .expect("the job is marked aborted");
 
-        let continued = newest_other_non_aborted_evaluation_by_shared_build_id(
-            &db.connection(),
-            task,
-            aborted,
-            &[shared],
-        )
-        .await
-        .expect("the query runs");
+        let failed_evaluation = EEvaluation::find_by_id(failed)
+            .one(&db.connection())
+            .await
+            .expect("the evaluation loads")
+            .expect("the evaluation exists");
 
-        assert_eq!(continued.get(&shared), Some(&later));
+        let continued =
+            newest_build_jobs_in_later_evaluations(&db.connection(), &failed_evaluation, &[shared])
+                .await
+                .expect("the query runs");
+
+        assert_eq!(
+            continued.get(&shared).map(|job| job.evaluation),
+            Some(other_project)
+        );
         db.finish().await;
     }
 }

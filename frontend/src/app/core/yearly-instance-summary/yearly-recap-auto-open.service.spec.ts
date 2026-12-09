@@ -20,14 +20,18 @@ const RECAP: YearlyRecapResponse = {
   created_at: '2026-12-01T00:00:00',
   data_since: '2026-01-01',
   opened: false,
-  statistics: {},
+  statistics: { totals: { builds: 3 } },
 };
 
 const USER: UserInfoResponse = { id: 'u1', username: 'alice', name: 'Alice', email: 'a@x', superuser: false, last_seen_version: '1.0.0', can_create_cache: true };
 
 function createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(
   recap: YearlyRecapResponse | null,
-  { whatsNewOpen = false, put = vi.fn(() => of('Marked')) }: { whatsNewOpen?: boolean; put?: Mock<() => Observable<string>> } = {},
+  {
+    whatsNewOpen = false,
+    put = vi.fn(() => of('Marked')),
+    signedInUser = USER,
+  }: { whatsNewOpen?: boolean; put?: Mock<() => Observable<string>>; signedInUser?: UserInfoResponse } = {},
 ) {
   const user = signal<UserInfoResponse | null>(null);
   const whatsNew = { open: signal(whatsNewOpen) };
@@ -42,7 +46,7 @@ function createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(
     ],
   });
   const service = TestBed.inject(YearlyRecapAutoOpenService);
-  user.set(USER);
+  user.set(signedInUser);
   TestBed.tick();
   return { service, user, whatsNew, get, put, notify };
 }
@@ -54,6 +58,18 @@ describe('YearlyRecapAutoOpenService', () => {
     expect(service.open()).toBe(true);
     service.closeRecapSlideShowAndMarkOpenedOnServer();
     TestBed.tick();
+    expect(service.open()).toBe(false);
+  });
+
+  it('keep the recap closed on the first sign-in of a user and leave it on the dashboard card', () => {
+    const { service } = createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices(RECAP, { signedInUser: { ...USER, last_seen_version: null } });
+    expect(service.recap()?.year).toBe(2026);
+    expect(service.open()).toBe(false);
+  });
+
+  it('show no recap of a year without evaluations, builds or exec jobs', () => {
+    const { service } = createYearlyRecapAutoOpenServiceWithSignedInUserAndStubbedServices({ ...RECAP, statistics: { totals: { build_time_ms: 0 } } });
+    expect(service.recap()).toBeNull();
     expect(service.open()).toBe(false);
   });
 

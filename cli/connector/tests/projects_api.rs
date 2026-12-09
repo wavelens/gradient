@@ -95,13 +95,15 @@ async fn create_project_sends_body() {
     let id = client
         .projects()
         .create(connector::api::MakeProjectRequest {
-            name: connector::api::ProjectName::try_from("n".to_owned()).expect("valid name"),
-            display_name: connector::api::ProjectDisplayName::try_from("d".to_owned())
-                .expect("valid name"),
+            name: Some(connector::api::ProjectName::try_from("n".to_owned()).expect("valid name")),
+            display_name: Some(
+                connector::api::ProjectDisplayName::try_from("d".to_owned()).expect("valid name"),
+            ),
             description: "x".into(),
             hide_build_requests: None,
             public: None,
             owner_team: None,
+            repository_url: None,
         })
         .await
         .unwrap();

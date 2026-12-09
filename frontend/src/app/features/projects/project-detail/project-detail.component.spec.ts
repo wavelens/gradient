@@ -91,7 +91,7 @@ describe('ProjectDetailComponent readiness', () => {
     expect(getProjectReadiness).toHaveBeenCalledWith('acme');
     expect(root.querySelector('gr-project-readiness-card')).not.toBeNull();
     expect(root.querySelector('[data-testid="readiness-cache"]')?.textContent).toContain('None writable');
-    expect(root.querySelector('gr-load-state gr-empty-state')?.textContent).toContain('Connect repository');
+    expect(root.querySelector('gr-load-state gr-empty-state app-add-repository')).not.toBeNull();
     expect(root.querySelector('[data-testid="no-cache-banner"]')).toBeNull();
   });
 
@@ -228,12 +228,21 @@ describe('ProjectDetailComponent tasks', () => {
 });
 
 describe('ProjectDetailComponent connect repository', () => {
-  it('links writers to the Connect repository flow', async () => {
+  it('asks writers of a project without tasks for the repository URL in place', async () => {
     const { root, fixture } = render(true);
     await fixture.whenStable();
     fixture.detectChanges();
-    const links = Array.from(root.querySelectorAll('a')).filter((a) => a.textContent?.includes('Connect repository'));
-    expect(links.map((a) => a.getAttribute('href'))).toContain('/project/acme/connect');
+    expect(root.querySelector('gr-empty-state app-add-repository #add-repository-url')).not.toBeNull();
+    expect(root.querySelector('[data-testid="add-repository-more-options"]')?.getAttribute('href')).toBe('/project/acme/connect?repository=');
+  });
+
+  it('offers no Connect repository once a task builds a repository', async () => {
+    const task = { id: 'web', name: 'web', display_name: 'Web', description: '', active: true, recent_evaluations: [] };
+    const { root, fixture } = render(true, () => of({ items: [task], total: 1, page: 1 }));
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(root.textContent).not.toContain('Connect repository');
+    expect(root.querySelector('app-add-repository')).toBeNull();
   });
 
   it('tells view-only members whom to ask instead of offering the flow', async () => {
@@ -241,6 +250,7 @@ describe('ProjectDetailComponent connect repository', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(root.textContent).not.toContain('Connect repository');
+    expect(root.querySelector('app-add-repository')).toBeNull();
     expect(root.textContent).toContain('Ask a project administrator');
   });
 });

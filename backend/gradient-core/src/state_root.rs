@@ -46,6 +46,7 @@ pub struct InstanceMemory {
     pub eval_progress: Arc<Latest<EvaluationId, EvaluationProgress>>,
     pub eval_member_thunks: Arc<EvalMemberThunks>,
     pub build_status_counts: Arc<BuildStatusCountsCache>,
+    pub flake_nix_presence: Arc<FlakeNixAnswerCache>,
     pub github_app_page_url: Arc<gradient_git_host::github_app::GitHubAppPageUrlCache>,
     pub manifest_state: ManifestStateStore,
     pub pending_credentials: PendingCredentialsStore,
@@ -106,6 +107,12 @@ pub fn eval_member_thunks() -> Arc<EvalMemberThunks> {
 }
 
 pub fn build_status_counts() -> Arc<BuildStatusCountsCache> {
+    Arc::new(Latest::new(Duration::from_secs(600)))
+}
+
+pub type FlakeNixAnswerCache = Latest<(i64, String, String), bool>;
+
+pub fn flake_nix_presence() -> Arc<FlakeNixAnswerCache> {
     Arc::new(Latest::new(Duration::from_secs(600)))
 }
 

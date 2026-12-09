@@ -20,7 +20,7 @@ import {
   NavCardComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
-import { CreateProjectDialogComponent, injectCanCreateProject, openCreateDialogFromUrlIfAllowed } from '@shared/forms';
+import { AddRepositoryComponent, CreateProjectDialogComponent, injectCanCreateProject, openCreateDialogFromUrlIfAllowed } from '@shared/forms';
 import { ProjectSummary, PublicProjectSummary } from '@core/models';
 import { links } from '@shared/routing';
 import { pagedList, runReloadIntervalWhileTabVisible } from '@shared/paging';
@@ -44,6 +44,7 @@ import { PendingInvitationsBannerComponent } from '@shared/access';
     EmptyStateComponent,
     LoadMoreComponent,
     CreateProjectDialogComponent,
+    AddRepositoryComponent,
     PendingInvitationsBannerComponent,
   ],
   templateUrl: './project-list.component.html',

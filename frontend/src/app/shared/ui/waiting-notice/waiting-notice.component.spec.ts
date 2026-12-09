@@ -45,10 +45,10 @@ function render(reason: WaitingReason, access: WaitingAccess, banner = false) {
 }
 
 describe('WaitingNoticeComponent', () => {
-  it('links a project admin straight to the page that fixes the wait', () => {
+  it('links a project admin straight to the page that fixes the wait, with a way back to this page', () => {
     const { root } = render({ kind: 'cache_storage_full' }, ADMIN);
     expect(root.textContent).toContain('Cache storage full');
-    expect(root.querySelector('a[grButton]')?.getAttribute('href')).toBe('/project/acme/caches');
+    expect(root.querySelector('a[grButton]')?.getAttribute('href')).toBe('/project/acme/caches?next=%2F');
   });
 
   it('shows the readiness rows with their fixes for a missing cache instead of a generic button', () => {
@@ -57,7 +57,7 @@ describe('WaitingNoticeComponent', () => {
     expect(root.querySelector('[data-testid="readiness-cache"]')?.textContent).toContain('None writable');
     expect(root.textContent).not.toContain('Add a cache');
     const hrefs = Array.from(root.querySelectorAll('a[grButton]')).map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual(['/project/acme/workers', '/project/acme/caches']);
+    expect(hrefs).toEqual(['/project/acme/workers?next=%2F', '/project/acme/caches?next=%2F']);
   });
 
   it('shows the readiness rows while the project has no connected worker', () => {

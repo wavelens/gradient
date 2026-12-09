@@ -1159,7 +1159,7 @@ async fn failed(case: &SchedulerCase, evaluation: EvaluationId, path: &str) -> I
     ImportOutcome::Failed {
         drv_path: drv_path(path),
         build_id: build_job_of(case, evaluation, path).await,
-        status: format!("{:?}", case.sb(path).await.status),
+        status: crate::import_waits::import_failure_reason(case.sb(path).await.status).into(),
     }
 }
 

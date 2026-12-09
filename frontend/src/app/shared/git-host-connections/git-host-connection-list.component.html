@@ -74,6 +74,15 @@
                     [attr.aria-expanded]="tasksShownFor() === connection.id" (click)="toggleTasks(connection)" data-testid="connection-tasks"></button>
                 }
               </div>
+              @if (canChooseProjectForNewRepos(connection)) {
+                <div class="connection-meta" data-testid="auto-add-project">
+                  <span class="text-secondary">Add new flake repositories to</span>
+                  <gr-select class="connection-auto-add-project" ariaLabel="Add new flake repositories to" optionLabel="label" optionValue="value"
+                    [options]="getAutoAddProjectOptions(connection)" [ngModel]="connection.auto_add_project ?? null"
+                    [disabled]="!!connection.managed || updatingConnectionId() === connection.id"
+                    (ngModelChange)="setAutoAddProject(connection, $event)" />
+                </div>
+              }
               @if (tasksShownFor() === connection.id) {
                 <ul class="connection-tasks" data-testid="connection-task-list">
                   @for (task of tasks() ?? []; track task.id) {

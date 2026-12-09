@@ -11,9 +11,6 @@
     <a slot="meta" [routerLink]="links.projectPage(projectName, 'caches')">Caches: {{ activeBinaryCacheNames().join(', ') }}</a>
   }
   <div slot="actions">
-    @if (canCreateTask() && tasks.items().length) {
-      <a grButton label="Connect repository" icon="add" [routerLink]="links.projectPage(projectName, 'connect')"></a>
-    }
     @if (canShowSettingsButton()) {
       <a grButton label="Settings" icon="settings" severity="secondary" [routerLink]="links.projectPage(projectName, 'settings')"></a>
     }
@@ -36,8 +33,8 @@
     [emptyMessage]="canCreateTask() ? undefined : 'Ask a project administrator to connect a repository.'"
     (retry)="tasks.reload()"
   >
-    @if (canCreateTask()) {
-      <a slot="empty-action" grButton label="Connect repository" [routerLink]="links.projectPage(projectName, 'connect')"></a>
+    @if (canCreateTask() && !tasks.loading() && !tasks.items().length) {
+      <app-add-repository slot="empty-action" [projectName]="projectName" autoFocusUrlInput />
     }
     <app-project-channel-table [project]="project" />
     <div class="section">

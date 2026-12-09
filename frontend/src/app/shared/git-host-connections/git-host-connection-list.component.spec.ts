@@ -72,6 +72,7 @@ function render(
   connections: GitHostConnectionSummary[] = [own, inherited],
   api: object = {},
   inputs: Record<string, unknown> = {},
+  projectSummaries: object[] = [],
 ) {
   const notify = { success: vi.fn(), failure: vi.fn(), copyToClipboard: vi.fn(() => Promise.resolve()) };
   const confirm = vi.fn((request: ConfirmRequest) => request.action());
@@ -81,7 +82,7 @@ function render(
     providers: [
       provideRouter([]),
       { provide: GitHostConnectionsApi, useValue: { list, listDeliveries: () => of([]), ...api } },
-      { provide: ProjectsService, useValue: { getProjects: () => of({ items: [], total: 0, page: 1, per_page: 100 }) } },
+      { provide: ProjectsService, useValue: { getAllProjects: () => of(projectSummaries) } },
       { provide: NotifyService, useValue: notify },
       { provide: ConfirmService, useValue: { confirm } },
       { provide: ConfigService, useValue: { giteaOauthAppConfig: null } },
@@ -348,6 +349,47 @@ describe('GitHostConnectionListComponent', () => {
     fixture.detectChanges();
     expect(el.querySelector('app-repository-grants')).toBeNull();
     expect(getGitHostConnectionRepositoryGrants).not.toHaveBeenCalled();
+  });
+
+  describe('project for new flake repositories', () => {
+    const projectSummaries = [
+      { name: 'web', display_name: 'Web', managed: false, permissions: ['createTask'] },
+      { name: 'docs', display_name: 'Docs', managed: false, permissions: ['view'] },
+      { name: 'infra', display_name: 'Infra', managed: true, permissions: ['createTask'] },
+    ];
+
+    it('offers Off and the projects the admin can create tasks in, only on a GitHub App connection', () => {
+      const { el, component } = render(writable, [own, installation], {}, {}, projectSummaries);
+      expect(rows(el, 'auto-add-project')).toHaveLength(1);
+      expect(component.getAutoAddProjectOptions(installation)).toEqual([
+        { label: 'Off', value: null },
+        { label: 'Web', value: 'web' },
+      ]);
+      expect(component.getAutoAddProjectOptions({ ...installation, auto_add_project: 'docs' }).map((option) => option['value'])).toEqual([
+        null,
+        'web',
+        'docs',
+      ]);
+    });
+
+    it('saves the chosen project and turns the setting off again', () => {
+      const patch = vi.fn(() => of(full));
+      const { component, notify } = render(writable, [installation], { patch }, {}, projectSummaries);
+      component.setAutoAddProject(installation, 'web');
+      const saved = component.connections()[0];
+      component.setAutoAddProject(saved, null);
+      expect(patch.mock.calls).toEqual([
+        [project, 'c3', { auto_add_project: 'web' }],
+        [project, 'c3', { auto_add_project: null }],
+      ]);
+      expect(component.connections()[0].auto_add_project).toBeNull();
+      expect(notify.success).toHaveBeenCalledTimes(2);
+    });
+
+    it('offers no project select to members who cannot manage the connection', () => {
+      const { el } = render(readOnly, [installation], {}, {}, projectSummaries);
+      expect(rows(el, 'auto-add-project')).toHaveLength(0);
+    });
   });
 
   it('offers no repository grants for a project connection', () => {

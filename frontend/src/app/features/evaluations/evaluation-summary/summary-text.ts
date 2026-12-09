@@ -44,7 +44,7 @@ export function headline(summary: EvaluationFailureSummary, status: EvaluationSt
   const failedAttributes = summary.failed_attributes.length;
   const parts = [
     ...(status === 'Aborted' ? ['Aborted'] : []),
-    ...(built < total ? getBuildCountTextPieces({ built, total, failed, skipped: blocked, aborted: unfinished }, 'package').map((piece) => piece.text) : []),
+    ...(built < total ? getBuildCountTextPieces({ built, total, failed, blocked, aborted: unfinished }, 'package').map((piece) => piece.text) : []),
     ...(failedAttributes > 0 ? [`${plural(failedAttributes, 'attribute')} failed to evaluate`] : []),
   ];
   if (parts.length) return parts.join(' · ');

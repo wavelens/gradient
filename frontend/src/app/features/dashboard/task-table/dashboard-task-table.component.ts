@@ -22,7 +22,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { EMPTY, Observable, Subject, catchError, debounceTime, distinctUntilChanged, filter, map, switchMap, tap } from 'rxjs';
 import { DashboardService } from '@core/services/dashboard.service';
 import { Filter, Latest, TaskRow, TasksPage } from '@core/models';
-import { evaluationPhase, explainWaiting, waitingAccessFrom } from '@shared/evaluation';
+import { buildTally, evaluationPhase, explainWaiting, getBuildCountTextPieces, waitingAccessFrom } from '@shared/evaluation';
 import {
   ButtonComponent,
   EmptyStateComponent,
@@ -71,7 +71,7 @@ function evaluationNoNumbersText(t: TaskRow): string | null {
     case 'Waiting':
       return '';
     case 'Failed':
-      return t.entry_points?.total ? null : 'Eval error';
+      return t.latest_evaluation_build_counts && buildTally(t.latest_evaluation_build_counts, 'Failed').overall ? null : 'Eval error';
     default:
       return null;
   }
@@ -124,12 +124,16 @@ export class DashboardTaskTableComponent implements OnInit {
   selected = computed(() => this.filter() ?? this.data()?.filter ?? null);
   taskRowsWithNewestHistoryBarsThatFit = computed(() =>
     (this.data()?.tasks ?? []).map((t) => {
+      const tally = t.latest && t.latest_evaluation_build_counts ? buildTally(t.latest_evaluation_build_counts, t.latest.status) : null;
+      const pieces = tally?.overall ? getBuildCountTextPieces(tally) : [];
       return {
         ...t,
         history: t.history.slice(-this.history()),
         evaluationNoNumbersText: evaluationNoNumbersText(t),
-        entryPointsPassedCountOfTotalText: t.entry_points?.total ? `${t.entry_points.ok} of ${t.entry_points.total}` : '',
-        failedEntryPointCountText: t.entry_points?.failing ? `${t.entry_points.failing} failed` : '',
+        builtOfTotalText: tally?.overall ? `${tally.built} of ${tally.total}` : '',
+        mostImportantSettledCount: pieces[1] ?? null,
+        buildCountLine: pieces.map((piece) => piece.text).join(' · '),
+        taskNameEqualsProjectName: t.task_display_name === t.project_display_name,
       };
     }),
   );

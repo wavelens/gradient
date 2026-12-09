@@ -407,8 +407,16 @@ pub struct BuildItem {
     pub depth: u32,
     pub prioritized: bool,
     pub ifd: bool,
-    pub continued_in_evaluation: Option<EvaluationId>,
+    pub continued_in_evaluation: Option<ContinuedEvaluation>,
     pub entry_points: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ContinuedEvaluation {
+    pub project: Option<String>,
+    pub evaluation: Option<EvaluationId>,
+    pub build: Option<BuildJobId>,
+    pub other_evaluation_finished: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

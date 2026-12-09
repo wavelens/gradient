@@ -35,7 +35,7 @@
 
 .pkg {
   // Each row is its own grid, so no track may size by content or the columns drift between rows.
-  grid-template-columns: 24px minmax(0, 4fr) 8rem minmax(0, 4fr) 9rem minmax(0, 1fr) 2.5rem;
+  grid-template-columns: 24px minmax(0, 4fr) 8rem minmax(0, 4fr) 11rem minmax(0, 1fr) 2.5rem;
   animation: pkg-in $transition-base ease backwards;
   content-visibility: auto;
   contain-intrinsic-size: auto 42px;
@@ -61,8 +61,11 @@
     flex-shrink: 0;
   }
 
-  .pkg-deps { grid-column: 5; color: var(--gr-text-muted); font-size: $font-size-xs; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pkg-deps { grid-column: 5; color: var(--gr-text-muted); font-size: $font-size-xs; line-height: $line-height-tight; }
+  .pkg-deps .tally-piece { white-space: nowrap; }
   .pkg-deps .tally-failed { color: var(--gr-status-danger-text); }
+  .pkg-blocked { grid-column: 4 / 6; color: var(--gr-status-danger-text); font-size: $font-size-xs; line-height: $line-height-tight; overflow-wrap: anywhere; }
+  .pkg-blocker { position: relative; z-index: 2; color: inherit; text-decoration: underline; }
   .pkg-error { grid-column: 3 / 7; color: var(--err); font-size: $font-size-xs; white-space: nowrap; }
   .pkg-bar { grid-column: 4; --segbar-h: 7px; }
 
@@ -92,6 +95,7 @@
     .chip-arch { grid-area: arch; justify-self: end; }
     .pkg-deps { grid-area: deps; }
     .pkg-error { grid-area: bar; }
+    .pkg-blocked { grid-row: 2; grid-column: 2 / 4; }
     .pkg-time { grid-area: time; }
     .entry-kebab { grid-area: kebab; align-self: stretch; }
 

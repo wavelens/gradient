@@ -172,6 +172,7 @@ pub struct GitHostConnectionSummary {
     #[schema(required = false, default = 0)]
     pub task_count: u64,
     pub repository_fit: Option<RepositoryFit>,
+    pub auto_add_project: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
@@ -256,6 +257,13 @@ pub struct PatchGitHostConnectionRequest {
     pub receives_events: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reports_status: Option<bool>,
+    /// Omitted fields leave settings unchanged. Set a project name to have Gradient add a task in that project for each repository in an installation of the GitHub App. Repositories with a flake.nix file and no existing task receive a task. Set JSON null to turn this off. Callers require permission to create tasks in that project.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_add_project: Option<Option<String>>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

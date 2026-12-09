@@ -284,7 +284,7 @@ paths:
       tags:
       - admin
       summary: Update instance git host connection
-      description: Update a connection to a Git host. Omitted fields keep their value. Use an empty `access_token` or `base_url` to clear that field. Changes to the scheme, host, or port of `base_url` remove the stored access token, its refresh token, its expiry, and the webhook secret. Changes to `git_host_type` remove those values too. Requests store `access_token` or `secret` that they carry. Connections that receive events and have no new `secret` get a new webhook secret. Responses show that secret once in `generated_secret`. Requests for GitHub App connections and for connections that declarative state manages fail.
+      description: Update a connection to a Git host. Omitted fields keep their current values. Use an empty `access_token` or `base_url` to clear that field. Changes to the scheme, host, or port in `base_url` remove the stored access token, its refresh token, its expiry, and the webhook secret. Changes to `git_host_type` also remove those values. Requests store the `access_token` or `secret` that they carry. Connections that receive events and have no new `secret` get a new webhook secret. Responses show that secret once in `generated_secret`. Requests to a GitHub App connection can change only `auto_add_project`. Requests to a connection that declarative state manages fail.
       operationId: patchInstanceGitHostConnection
       parameters:
       - name: id
@@ -6482,7 +6482,7 @@ paths:
         Tasks of the viewer's projects plus starred tasks of public projects, PR-triggered evaluations excluded.
         Ranked by tier (`starred_active`, `active`, `starred`, `team`, `member`), then newest latest evaluation first.
         Active means a non-PR evaluation in the last 14 days. `counts` always covers every task; `total` is the number of tasks matching `filter`.
-        Tasks with a failed latest evaluation or a failed entrypoint appear under the failing filter. Tasks with an aborted latest evaluation don't count as failing.
+        Use `failing` to filter for tasks whose latest evaluation failed, or tasks with entry points that failed or were blocked by a dependency failure. Tasks whose latest evaluation was cancelled don't count as failed. Use `latest_evaluation_build_counts` to get counts of all builds in the latest evaluation by status, same as the task page.
       operationId: getDashboardTasks
       parameters:
       - name: filter
@@ -7104,7 +7104,7 @@ paths:
         dependency failed is not listed; it is counted under the build that
         caused it.
 
-        `newly_failing` and `fixed` compare against the evaluation of `compared_with`. That evaluation is the most recent previous evaluation that wasn't aborted. `compared_with` is `null`, all `newly_failing` are `false` and `fixed` is empty when no such evaluation is present. Exec entry points don't count as packages. Exec jobs report them. A shared build can continue for another evaluation after an abort. Aborted evaluations mark such shared builds as aborted. Those shared builds count as unfinished. Use `unfinished_attributes` to get up to 100 package names with a build that hasn't finished. Use `packages.unfinished` to get the total count.
+        `newly_failing` and `fixed` compare against the evaluation of `compared_with`. That evaluation is the most recent previous evaluation that wasn't aborted. `compared_with` is `null`, all `newly_failing` are `false` and `fixed` is empty when no such evaluation is present. Exec entry points don't count as packages. Exec jobs report them. Finished evaluations report each build with the status that build had at the end of the evaluation. That status doesn't change. Later evaluations that retry or rebuild the same shared build don't change that status. Builds that don't complete by that point count as cancelled and unfinished. Use `unfinished_attributes` to get up to 100 package names with a build that hasn't finished. Use `packages.unfinished` to get the total count.
       operationId: getEvaluationSummary
       parameters:
       - name: evaluation
@@ -8225,7 +8225,7 @@ paths:
       tags:
       - projects
       summary: Create project
-      description: Create a new project for the current user. The response fields list the project UUID, the project name, and the URL of the web page for the project. A signed-in session can call this endpoint. An API key with `createProject` and no project pinning can also call this endpoint. Use the `owner_team` field to name the team where the caller is Admin. Place the project in that team. Members of that team receive the default role for members of team projects.
+      description: Create a new project for the current user. Response fields include the UUID of the project, the project name, and the URL of the web page for the project. Response fields also include the name of the new task for a request with `repository_url`. A signed-in session can call this endpoint. An API key with `createProject` and no pinned project can also call this endpoint. Include `createTask`, `manageSubscriptions`, and `triggerEvaluation` in the API key for a request with `repository_url`. Set `owner_team` to a team where the caller is Admin. Put the project in that team. Members of that team receive the default role for members of the team project. The caller can omit `name` and `display_name` for a request with `repository_url`. Both names use the repository name as the default. Names that are already in use get a suffix such as `-2` or `-3`. Gradient can create one task for the repository of the project. The default wildcard and the default trigger apply to that task. Gradient can subscribe the project for read/write to the oldest active cache that the caller can manage. Gradient can create a cache for the caller if no such cache is available and the caller can create one. The queue can receive the first evaluation of the task. Gradient cannot create anything for an invalid repository URL. Set `name` and `display_name` for a request without `repository_url`.
       operationId: createProject
       requestBody:
         content:
@@ -8247,7 +8247,7 @@ paths:
                   error:
                     type: boolean
                   message:
-                    $ref: '#/components/schemas/CreatedEntityResponse'
+                    $ref: '#/components/schemas/CreateProjectResponse'
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -11327,7 +11327,7 @@ paths:
       tags:
       - tasks
       summary: Create task
-      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.
+      description: Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks without `triggers` get push triggers and pull request triggers. The triggers apply when the selected connection to the Git host is an installation of the GitHub App. Events from GitHub arrive for every repository in that installation. All other cases get one polling trigger for the task. These cases include Gitea, Forgejo, and GitLab connections, where webhooks are added manually to each repository. That trigger can check the default branch of the repository every 300 seconds. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value. Requests without `name` get the repository name. The API can append a suffix like `-2` when tasks in the project already use that name. Requests without `display_name` also get the repository name as the display name. Responses include the name of the new task.
       operationId: createTask
       parameters:
       - name: project
@@ -18410,7 +18410,7 @@ components:
           type: boolean
         continued_in_evaluation:
           oneOf:
-          - $ref: '#/components/schemas/EvaluationId'
+          - $ref: '#/components/schemas/ContinuedEvaluation'
           - type: 'null'
         entry_points:
           type: array
@@ -19495,6 +19495,25 @@ components:
       enum:
       - team
       - project
+    ContinuedEvaluation:
+      type: object
+      required:
+      - other_evaluation_finished
+      properties:
+        project:
+          type:
+          - string
+          - 'null'
+        evaluation:
+          oneOf:
+          - $ref: '#/components/schemas/EvaluationId'
+          - type: 'null'
+        build:
+          oneOf:
+          - $ref: '#/components/schemas/BuildJobId'
+          - type: 'null'
+        other_evaluation_finished:
+          type: boolean
     Counts:
       type: object
       required:
@@ -19653,6 +19672,23 @@ components:
       - none
       - superusers
       - everyone
+    CreateProjectResponse:
+      type: object
+      required:
+      - id
+      - name
+      - url
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        url:
+          type: string
+        repository_task_name:
+          type:
+          - string
+          - 'null'
     CreatePullRequestRequest:
       type: object
       required:
@@ -20547,6 +20583,14 @@ components:
         deps_total:
           type: integer
           format: int64
+        failed_dependency_name:
+          type:
+          - string
+          - 'null'
+        failed_dependency_build_job_id:
+          oneOf:
+          - $ref: '#/components/schemas/BuildJobId'
+          - type: 'null'
         prioritized:
           type: boolean
         ifd:
@@ -22098,6 +22142,10 @@ components:
           oneOf:
           - $ref: '#/components/schemas/RepositoryFit'
           - type: 'null'
+        auto_add_project:
+          type:
+          - string
+          - 'null'
     GitHostConnectionTaskResponse:
       type: object
       required:
@@ -23075,15 +23123,15 @@ components:
           type: boolean
     MakeProjectRequest:
       type: object
-      required:
-      - name
-      - display_name
-      - description
       properties:
         name:
-          $ref: '#/components/schemas/IndexName'
+          oneOf:
+          - $ref: '#/components/schemas/IndexName'
+          - type: 'null'
         display_name:
-          $ref: '#/components/schemas/DisplayName'
+          oneOf:
+          - $ref: '#/components/schemas/DisplayName'
+          - type: 'null'
         description:
           type: string
         public:
@@ -23098,19 +23146,25 @@ components:
           type:
           - string
           - 'null'
+        repository_url:
+          type:
+          - string
+          - 'null'
     MakeTaskRequest:
       type: object
       required:
-      - name
-      - display_name
       - description
       - repository
       - wildcard
       properties:
         name:
-          $ref: '#/components/schemas/IndexName'
+          oneOf:
+          - $ref: '#/components/schemas/IndexName'
+          - type: 'null'
         display_name:
-          $ref: '#/components/schemas/DisplayName'
+          oneOf:
+          - $ref: '#/components/schemas/DisplayName'
+          - type: 'null'
         description:
           type: string
         repository:
@@ -23767,22 +23821,6 @@ components:
       - info
       - warning
       - urgent
-    Outcomes:
-      type: object
-      required:
-      - ok
-      - failing
-      - total
-      properties:
-        ok:
-          type: integer
-          format: int64
-        failing:
-          type: integer
-          format: int64
-        total:
-          type: integer
-          format: int64
     OutputArtefacts:
       type: object
       required:
@@ -24153,6 +24191,11 @@ components:
           type:
           - boolean
           - 'null'
+        auto_add_project:
+          type:
+          - string
+          - 'null'
+          description: Omitted fields leave settings unchanged. Set a project name to have Gradient add a task in that project for each repository in an installation of the GitHub App. Repositories with a flake.nix file and no existing task receive a task. Set JSON null to turn this off. Callers require permission to create tasks in that project.
     PatchHttpUpstreamCredentialRequest:
       oneOf:
       - type: object
@@ -26774,9 +26817,9 @@ components:
           oneOf:
           - $ref: '#/components/schemas/Latest'
           - type: 'null'
-        entry_points:
+        latest_evaluation_build_counts:
           oneOf:
-          - $ref: '#/components/schemas/Outcomes'
+          - $ref: '#/components/schemas/BuildStatusCounts'
           - type: 'null'
         delta:
           type:

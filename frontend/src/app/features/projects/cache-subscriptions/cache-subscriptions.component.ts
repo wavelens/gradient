@@ -41,7 +41,7 @@ import { ConfirmService } from '@shared/confirm';
 import { CreateCacheDialogComponent, injectCanCreateCache } from '@shared/forms';
 import { SUBSCRIPTION_MODES, subscriptionModeLabel } from '@shared/text';
 import { accessTo, CacheSubscriptionItem, CacheSubscriptionMode, SubscribableCache } from '@core/models';
-import { links } from '@shared/routing';
+import { links, readInAppNextUrlTreeFromRouteSnapshot } from '@shared/routing';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { EMPTY, Observable, tap } from 'rxjs';
 import { ProjectSettingsNavigationComponent } from '../project-settings-navigation/project-settings-navigation.component';
@@ -87,6 +87,7 @@ export class CacheSubscriptionsComponent implements OnInit {
   protected readonly modes = SUBSCRIPTION_MODES;
   protected readonly modeLabel = subscriptionModeLabel;
   private route = inject(ActivatedRoute);
+  protected readonly returnPath = readInAppNextUrlTreeFromRouteSnapshot(this.route.snapshot);
   private router = inject(Router);
   private projectsService = inject(ProjectsService);
   private resolvedProject = injectProject();

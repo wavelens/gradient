@@ -6,6 +6,7 @@
 
 use crate::endpoints::evals::task_run_history::HistoryBar;
 use chrono::NaiveDateTime;
+use gradient_api_types::BuildStatusCounts;
 use gradient_db::dashboard::TaskFactsRow;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::{EvaluationId, WaitingReason};
@@ -43,10 +44,11 @@ pub enum Filter {
     Starred,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Outcomes {
     pub ok: i64,
     pub failing: i64,
+    pub skipped: i64,
     pub total: i64,
 }
 
@@ -58,6 +60,8 @@ pub struct Latest {
     pub created_at: NaiveDateTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<WaitingReason>,
+    #[serde(skip)]
+    pub graph_version: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +88,7 @@ impl From<TaskFactsRow> for TaskFacts {
                 commit: l.commit,
                 created_at: l.created_at,
                 waiting_reason: l.waiting_reason,
+                graph_version: l.graph_version,
             }),
             project: r.project,
             project_display_name: r.project_display_name,
@@ -109,7 +114,7 @@ pub struct TaskRow {
     pub active: bool,
     pub tier: Tier,
     pub latest: Option<Latest>,
-    pub entry_points: Option<Outcomes>,
+    pub latest_evaluation_build_counts: Option<BuildStatusCounts>,
     pub delta: Option<i64>,
     pub speed_ms: Option<i64>,
     pub history: Vec<HistoryBar>,
@@ -126,15 +131,15 @@ impl TaskRow {
             .filter(|l| EvaluationStatus::TERMINAL.contains(&l.status))
             .and(latest_outcomes)
             .zip(f.previous.and_then(|p| outcomes.get(&p)))
-            .map(|(l, p)| l.failing - p.failing);
+            .map(|(l, p)| (l.failing + l.skipped) - (p.failing + p.skipped));
         let failing = match f.latest.as_ref().map(|l| l.status) {
             Some(EvaluationStatus::Failed) => true,
             Some(EvaluationStatus::Aborted) => false,
-            _ => latest_outcomes.is_some_and(|o| o.failing > 0),
+            _ => latest_outcomes.is_some_and(|o| o.failing + o.skipped > 0),
         };
         TaskRow {
             tier: Tier::of(f.starred, f.recent_14d > 0, f.team),
-            entry_points: latest_outcomes,
+            latest_evaluation_build_counts: None,
             delta,
             failing,
             history: Vec::new(),
@@ -258,6 +263,7 @@ mod tests {
                 commit: "a1b2c3d".into(),
                 created_at: at(day),
                 waiting_reason: None,
+                graph_version: 0,
             }),
             previous: Some(EvaluationId::now_v7()),
             recent_14d: recent,
@@ -278,6 +284,7 @@ mod tests {
                 Outcomes {
                     ok: 10 - l_failing,
                     failing: l_failing,
+                    skipped: 0,
                     total: 10,
                 },
             );
@@ -288,6 +295,7 @@ mod tests {
                 Outcomes {
                     ok: 10 - p_failing,
                     failing: p_failing,
+                    skipped: 0,
                     total: 10,
                 },
             );
@@ -393,6 +401,35 @@ mod tests {
         );
         let o = outcomes(&f, 1, 1);
         assert!(TaskRow::build(f, &o).matches(Filter::Failing));
+    }
+
+    #[test]
+    fn entry_points_skipped_after_a_failed_dependency_keep_the_task_failing() {
+        let f = facts(
+            "a",
+            false,
+            1,
+            false,
+            Some((EvaluationStatus::Completed, 20)),
+        );
+        let mut o = outcomes(&f, 0, 0);
+        let latest = f
+            .latest
+            .as_ref()
+            .map(|l| l.id)
+            .expect("a latest evaluation");
+        o.insert(
+            latest,
+            Outcomes {
+                ok: 6,
+                failing: 0,
+                skipped: 4,
+                total: 10,
+            },
+        );
+        let row = TaskRow::build(f, &o);
+        assert!(row.matches(Filter::Failing));
+        assert_eq!(row.delta, Some(4));
     }
 
     #[test]

@@ -58,7 +58,7 @@ import { WritableDirective, SettingsAccessStateBadgeComponent, requestIfProjectM
 import { ConfirmService } from '@shared/confirm';
 import { RegisterWorkerDialogComponent } from '@shared/worker-registration-dialog/register-worker-dialog.component';
 import { TeamGrantsComponent } from '@features/teams/team-grants/team-grants.component';
-import { links } from '@shared/routing';
+import { links, readInAppNextUrlTreeFromRouteSnapshot } from '@shared/routing';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { ProjectSettingsNavigationComponent } from '../project-settings-navigation/project-settings-navigation.component';
 
@@ -100,6 +100,7 @@ import { ProjectSettingsNavigationComponent } from '../project-settings-navigati
 export class WorkersComponent implements OnInit {
   protected readonly links = links;
   private route = inject(ActivatedRoute);
+  protected readonly returnPath = readInAppNextUrlTreeFromRouteSnapshot(this.route.snapshot);
   private workersService = inject(WorkersService);
   private resolvedProject = injectProject();
   private crumbs = inject(BreadcrumbsService);

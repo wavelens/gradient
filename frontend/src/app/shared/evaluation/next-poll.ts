@@ -20,5 +20,5 @@ export function nextPollText(nextPollAt: string | number | null | undefined, now
   if (Number.isNaN(at)) return null;
   const minutes = Math.max(1, Math.ceil((at - now) / 60_000));
   const wait = minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  return `Next poll in ${wait}`;
+  return `Next commit check in ${wait}`;
 }

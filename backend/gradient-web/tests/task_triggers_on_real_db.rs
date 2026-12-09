@@ -197,6 +197,90 @@ async fn creating_a_task_without_triggers_adds_one_default_polling_trigger() {
     s.db.finish().await;
 }
 
+fn test_project_github_app_installation_git_host_connection_for_webhook_events()
+-> git_host_connection::Model {
+    git_host_connection::Model {
+        id: GitHostConnectionId::now_v7(),
+        project: Some(project_id()),
+        name: "github".into(),
+        display_name: "GitHub".into(),
+        git_host_type: GitHostType::GitHub,
+        receives_events: true,
+        github_installation_id: Some(9999),
+        account_login: Some("acme".into()),
+        created_by: user_id(),
+        created_at: test_date(),
+        ..Default::default()
+    }
+}
+
+async fn create_task_and_read_triggers(
+    s: &Seeded,
+    connection: git_host_connection::Model,
+    repository: &str,
+) -> Vec<(TriggerType, bool)> {
+    gradient_db::rows::insert::<git_host_connection::Entity, _>(
+        &s.db.connection(),
+        connection.clone(),
+    )
+    .await
+    .unwrap();
+    let mut body = new_task(None);
+    body["repository"] = json!(repository);
+
+    s.server
+        .put("/api/v1/tasks/test-project")
+        .add_header("authorization", &s.auth)
+        .json(&body)
+        .await
+        .assert_status_ok();
+
+    assert_eq!(
+        s.db.rows::<task::Entity>().await[0].git_host_connection,
+        Some(connection.id)
+    );
+    let mut rows = s.db.rows::<task_trigger::Entity>().await;
+    rows.sort_by_key(|t| t.id);
+    rows.iter()
+        .map(|t| (t.trigger_type, t.is_default))
+        .collect()
+}
+
+#[tokio::test]
+async fn creating_a_task_without_triggers_on_github_app_installation_adds_push_and_pull_request_triggers()
+ {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let triggers = create_task_and_read_triggers(
+        &s,
+        test_project_github_app_installation_git_host_connection_for_webhook_events(),
+        "https://github.com/acme/app",
+    )
+    .await;
+
+    assert_eq!(
+        triggers,
+        vec![
+            (TriggerType::ReporterPush, true),
+            (TriggerType::ReporterPullRequest, false)
+        ]
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn new_task_without_triggers_on_gitea_webhooks_gets_polling_trigger() {
+    let s = seeded(BASE_ROLE_ADMIN_ID).await;
+    let triggers = create_task_and_read_triggers(
+        &s,
+        test_project_gitea_git_host_connection_for_webhook_events(),
+        "git@gitea.example.com:acme/app.git",
+    )
+    .await;
+
+    assert_eq!(triggers, vec![(TriggerType::Polling, true)]);
+    s.db.finish().await;
+}
+
 #[tokio::test]
 async fn connecting_a_git_host_adds_no_triggers_to_existing_tasks() {
     let s = seeded(BASE_ROLE_ADMIN_ID).await;

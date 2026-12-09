@@ -187,6 +187,13 @@ pub(crate) async fn summaries(
         }
     }
 
+    let auto_add_project_names = project_names_visible_to_reader(
+        db,
+        reader,
+        rows.iter()
+            .filter_map(|row| row.connection.auto_add_project_id),
+    )
+    .await?;
     let has_github_login = match options.repository {
         Some(_) => user_has_github_login(db, reader.user.id).await?,
         None => false,
@@ -241,6 +248,9 @@ pub(crate) async fn summaries(
                     linked_account_can_grant(&connection, has_github_login, repository, &fit);
                 fit
             }),
+            auto_add_project: connection
+                .auto_add_project_id
+                .and_then(|project| auto_add_project_names.get(&project).cloned()),
         });
     }
     Ok(out)

@@ -193,11 +193,11 @@ describe('EvaluationLogComponent', () => {
       expect(cmp.groupedBuilds().map((g) => [g.key, g.builds.map((b) => b.id)])).toEqual([['completed', ['c1']], ['other', ['n1']]]);
     });
 
-    it('labels substituted builds as substituted and gives every finished build its duration', () => {
+    it('keeps substituted and skipped builds apart from the counted sections and gives every finished build its duration', () => {
       const { cmp } = setup();
       const timedOut = { ...build('t1', 't1', 'FailedTimeout'), build_time_ms: 287 };
-      cmp.builds.set([build('c1', 'c1', 'Completed'), build('s1', 's1', 'Substituted'), timedOut]);
-      expect(cmp.groupedBuilds().map((g) => g.label)).toEqual(['Failed', 'Completed', 'Substituted']);
+      cmp.builds.set([build('c1', 'c1', 'Completed'), build('s1', 's1', 'Substituted'), build('k1', 'k1', 'Skipped'), timedOut]);
+      expect(cmp.groupedBuilds().map((g) => [g.label, g.builds.map((b) => b.id)])).toEqual([['Failed', ['t1']], ['Completed', ['c1']], ['From cache or skipped', ['s1', 'k1']]]);
       expect(cmp.getBuildElapsed(timedOut)).toBe('287 ms');
     });
 
@@ -210,6 +210,15 @@ describe('EvaluationLogComponent', () => {
       expect(cmp.getBuildRowDisplayStatus(reused)).toBe('Aborted');
       cmp.evaluation.set({ status: 'Building' } as EvaluationResponse);
       expect(cmp.getBuildRowDisplayStatus(reused)).toBe('Building');
+    });
+
+    it('counts a build waiting for a retry as queued, and as failed once the evaluation finished', () => {
+      const { cmp } = setup();
+      cmp.evaluation.set({ status: 'Building' } as EvaluationResponse);
+      cmp.builds.set([build('t1', 't1', 'FailedTransient'), build('f1', 'f1', 'FailedPermanent')]);
+      expect(cmp.groupedBuilds().map((g) => [g.key, g.builds.map((b) => b.id)])).toEqual([['failed', ['f1']], ['queued', ['t1']]]);
+      cmp.evaluation.set({ status: 'Failed' } as EvaluationResponse);
+      expect(cmp.groupedBuilds().map((g) => [g.key, g.builds.map((b) => b.id)])).toEqual([['failed', ['t1', 'f1']]]);
     });
 
     it('starts with every section expanded', () => {
@@ -722,9 +731,10 @@ describe('EvaluationLogComponent', () => {
       type Stream = { startLogStream: (id: string) => Promise<void> } & Internals;
       const endedStream = { ok: true, body: { getReader: () => ({ read: async () => ({ done: true }), cancel: vi.fn() }) } };
 
-      function setupEndedStream(status: string) {
+      function setupEndedStream(status: string, evaluationStatus = 'Building') {
         vi.useFakeTimers();
         const { cmp } = setup();
+        cmp.evaluation.set({ status: evaluationStatus } as EvaluationResponse);
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(endedStream));
         vi.spyOn(TestBed.inject(EvaluationsService), 'getBuild').mockReturnValue(of({ status } as BuildWithOutputs));
         cmp.selectedBuildId.set('b1');
@@ -749,6 +759,14 @@ describe('EvaluationLogComponent', () => {
         expect(reload).toHaveBeenCalledTimes(1);
         cmp.reloadLogAndStartStream();
         expect(reload).toHaveBeenCalledTimes(2);
+      });
+
+      it('stays quiet once the evaluation finished while another evaluation still builds the shared build', async () => {
+        const { cmp, c, reload } = setupEndedStream('Building', 'Failed');
+        await c.startLogStream('b1');
+        vi.advanceTimersByTime(60_000);
+        expect(cmp.buildIdWithEndedLogStream()).toBeNull();
+        expect(reload).not.toHaveBeenCalled();
       });
 
       it('stays quiet once the build finished', async () => {
@@ -1003,13 +1021,39 @@ describe('EvaluationLogComponent', () => {
       fixture.destroy();
     });
 
-    it('links the newer evaluation that a build of an aborted evaluation continued in', () => {
-      const continued = { id: 'b1', status: 'Building', name: 'hello', derivation_path: 'hash-b1.drv', architecture: 'x86_64-linux', prioritized: false, continued_in_evaluation: 'eval-2' } as unknown as BuildItem;
-      const { fixture } = setupScoped({ build: 'b1' }, of('eval-1'), [continued], 'Aborted');
+    function continuedBuild(continued_in_evaluation: { project?: string; evaluation?: string; build?: string; other_evaluation_finished?: boolean }): BuildItem {
+      return { id: 'b1', status: 'Queued', name: 'hello', derivation_path: 'hash-b1.drv', architecture: 'x86_64-linux', prioritized: false, continued_in_evaluation } as unknown as BuildItem;
+    }
+
+    it.each([
+      [{ project: 'proj', evaluation: 'eval-2', build: 'b7' }, 'newer evaluation', '/project/proj/log/eval-2?build=b7'],
+      [{ project: 'other', evaluation: 'eval-9', build: 'b9' }, 'evaluation in other', '/project/other/log/eval-9?build=b9'],
+    ])('shows a continued build of a failed evaluation as aborted with a link to %o', (continued, linkText, href) => {
+      const { fixture } = setupScoped({ build: 'b1' }, of('eval-1'), [continuedBuild(continued)], 'Failed');
+      fixture.detectChanges();
+      const root = fixture.nativeElement as HTMLElement;
+      const link = root.querySelector('gr-message-banner a');
+      expect(link?.textContent?.trim()).toBe(linkText);
+      expect(link?.getAttribute('href')).toBe(href);
+      expect(root.querySelector('.queued-hint')).toBeNull();
+      fixture.destroy();
+    });
+
+    it('names no project of a continued build that the viewer may not see', () => {
+      const { fixture } = setupScoped({ build: 'b1' }, of('eval-1'), [continuedBuild({})], 'Failed');
       fixture.detectChanges();
       const banner = (fixture.nativeElement as HTMLElement).querySelector('gr-message-banner');
-      expect(banner?.textContent).toContain('The build continued in');
-      expect(banner?.querySelector('a')?.getAttribute('href')).toBe('/project/proj/log/eval-2');
+      expect(banner?.textContent).toContain('An evaluation of another project continues this build.');
+      expect(banner?.querySelector('a')).toBeNull();
+      fixture.destroy();
+    });
+
+    it('words the banner in the past once the continuing evaluation finished', () => {
+      const continued = { project: 'proj', evaluation: 'eval-2', build: 'b7', other_evaluation_finished: true };
+      const { fixture } = setupScoped({ build: 'b1' }, of('eval-1'), [continuedBuild(continued)], 'Failed');
+      fixture.detectChanges();
+      const banner = (fixture.nativeElement as HTMLElement).querySelector('gr-message-banner');
+      expect(banner?.textContent).toContain('Another evaluation continued this build');
       fixture.destroy();
     });
 

@@ -231,6 +231,87 @@ where
     txn.commit().await
 }
 
+fn failed_dependency_names_sql() -> String {
+    use BuildStatus::*;
+    format!(
+        "WITH RECURSIVE jobs AS MATERIALIZED ( \
+            SELECT bj.derivation, COALESCE(bj.status_at_evaluation_end, b.status) AS status \
+            FROM build_job bj JOIN derivation_build b ON b.id = bj.derivation_build \
+            WHERE bj.evaluation = $2 \
+        ), \
+        walk(root, drv) AS ( \
+            SELECT r, r FROM unnest($1::uuid[]) AS r \
+            UNION \
+            SELECT w.root, dd.dependency FROM walk w \
+            JOIN jobs here ON here.derivation = w.drv AND here.status = {blocked} \
+            JOIN derivation_dependency dd ON dd.derivation = w.drv \
+            JOIN jobs dep ON dep.derivation = dd.dependency \
+            WHERE dep.status IN ({blocked}, {failed}) \
+        ) \
+        SELECT DISTINCT ON (w.root) w.root AS root, w.drv AS derivation, d.name AS name FROM walk w \
+        JOIN jobs b ON b.derivation = w.drv AND b.status IN ({failed}) \
+        JOIN derivation d ON d.id = w.drv \
+        ORDER BY w.root, d.name",
+        blocked = i32::from(DependencyFailed),
+        failed = crate::sql::status::build_in(&[FailedPermanent, FailedTransient, FailedTimeout]),
+    )
+}
+
+crate::sql_fn! {
+    FAILED_DEPENDENCY_NAMES = failed_dependency_names_sql,
+        params = [DerivationIds(64), EvaluationId],
+        tier = Bulk,
+        flags = [Walk];
+}
+
+#[derive(Debug, FromQueryResult)]
+struct FailedDependencyRow {
+    root: uuid::Uuid,
+    derivation: uuid::Uuid,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedDependency {
+    pub derivation: DerivationId,
+    pub name: String,
+}
+
+pub async fn find_failed_dependency<C>(
+    db: &C,
+    evaluation: EvaluationId,
+    blocked: &[DerivationId],
+) -> Result<HashMap<DerivationId, FailedDependency>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    if blocked.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let ids: Vec<uuid::Uuid> = blocked.iter().map(|d| d.into_inner()).collect();
+    let walk = crate::graph::walks::begin_walk(db, &FAILED_DEPENDENCY_NAMES).await?;
+    let rows = FailedDependencyRow::find_by_statement(
+        FAILED_DEPENDENCY_NAMES.bind([ids.into(), evaluation.into_inner().into()]),
+    )
+    .all(&walk)
+    .await?;
+    walk.commit().await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                DerivationId(row.root),
+                FailedDependency {
+                    derivation: DerivationId(row.derivation),
+                    name: row.name,
+                },
+            )
+        })
+        .collect())
+}
+
 pub async fn load_entry_point_dep_counts<C: ConnectionTrait>(
     db: &C,
     entry_points: &[EntryPointId],
@@ -415,6 +496,57 @@ mod tests {
             ),
             (Some(1), Some(1)),
             "a moved graph version walks again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_package_names_the_failed_build_below_it() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&drv("p"))
+            .build_status(BuildStatus::DependencyFailed)
+            .job()
+            .entry_point("pkg")
+            .depends_on(&drv("m"))
+            .depends_on(&drv("c"))
+            .derivation(&drv("m"))
+            .build_status(BuildStatus::DependencyFailed)
+            .job()
+            .depends_on(&drv("f"))
+            .derivation(&drv("f"))
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .derivation(&drv("c"))
+            .build_status(BuildStatus::Completed)
+            .job()
+            .depends_on(&drv("g"))
+            .derivation(&drv("g"))
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .derivation(&drv("x"))
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .into_database()
+            .await;
+        let blocked = db.id_of(&drv("p")).await;
+        let built = db.id_of(&drv("c")).await;
+        let failed = db.id_of(&drv("f")).await;
+
+        let names = find_failed_dependency(&db.connection(), evaluation, &[blocked, built])
+            .await
+            .expect("the walk runs");
+        db.finish().await;
+
+        assert_eq!(
+            names,
+            HashMap::from([(
+                blocked,
+                FailedDependency {
+                    derivation: failed,
+                    name: "f".to_owned(),
+                }
+            )])
         );
     }
 }

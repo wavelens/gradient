@@ -57,12 +57,12 @@ A project acts as the access boundary. All members, workers and caches live insi
 
 A task combines one repository with the flake outputs to build from it.
 
-Open the project page and select **Connect repository**. Fill in the two fields below. Click **Continue** to move through the steps, then click **Create task**.
+Paste the Git URL of the flake into **Repository URL**, then click **Build**. The field and the button sit on the project page. Gradient can create a task named after the repository, start the first evaluation, and open the task page. The task can build `packages.x86_64-linux.**,checks.x86_64-linux.*` by default. Use **More options** for the complete **Connect repository** procedure. Fill in the fields below, then click **Continue** to advance the step. Click **Create task** after that.
 
 | Field | Value |
 |---|---|
 | Repository URL | Git URL of the flake, e.g. `https://github.com/wavelens/gradient` |
-| Evaluation Wildcard | Flake outputs to build, e.g. `packages.x86_64-linux.*`, see [wildcards](../reference/wildcards.md) |
+| Flake outputs to build | Flake outputs to build, e.g. `packages.x86_64-linux.*`, see [wildcards](../reference/wildcards.md) |
 
 !!! tip "Private Repositories"
     Each project ships with an SSH key, listed under **Settings -> SSH Key**. Add the public key as a deploy key on the Git host to access private repositories.

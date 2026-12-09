@@ -36,7 +36,7 @@ use gradient_types::events::audit::Action;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, TransactionTrait};
+use sea_orm::{ColumnTrait, Condition, DatabaseTransaction, TransactionTrait};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -176,15 +176,7 @@ pub async fn put(
     JsonBody(body): JsonBody<MakeCacheRequest>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
     reject_api_key_authentication(api_key.as_ref())?;
-    require_create_permission(state.config.permissions.create_cache, &user)?;
-    if !state
-        .extensions
-        .cache_creation_limit
-        .allows_another_cache(&user)
-        .await?
-    {
-        return Err(CacheRefusal::CacheLimitReached.into());
-    }
+    ensure_can_create_cache(&state, &user).await?;
 
     let max_storage_gb = validate_max_storage_gb(body.max_storage_gb.unwrap_or(0))?;
 
@@ -206,8 +198,7 @@ pub async fn put(
         generate_signing_key(&state.config.secrets.crypt_file).context("generate signing key")?;
 
     let tx = state.web_db.inner().begin().await?;
-
-    let cache = gradient_db::rows::insert::<ECache, _>(
+    let cache = insert_cache_with_upstream_and_admin(
         &tx,
         MCache {
             id: CacheId::now_v7(),
@@ -228,11 +219,52 @@ pub async fn put(
             ..Default::default()
         },
     )
-    .await
-    .map_err(|e| WebError::from_db_err(e, Resource::CacheName))?;
+    .await?;
+    tx.commit().await?;
+
+    write_binary_cache_audit_log(&audit, &cache).await;
+
+    let url = frontend_page_urls::cache(&state.config.server.frontend_url, &cache.name);
+    Ok(ok_json(CreatedEntityResponse::new(
+        cache.id, cache.name, url,
+    )))
+}
+
+async fn ensure_can_create_cache(state: &ServerState, user: &MUser) -> WebResult<()> {
+    match cache_creation_refusal(state, user).await? {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn cache_creation_refusal(
+    state: &ServerState,
+    user: &MUser,
+) -> WebResult<Option<WebError>> {
+    if let Err(refusal) = require_create_permission(state.config.permissions.create_cache, user) {
+        return Ok(Some(refusal));
+    }
+    if !state
+        .extensions
+        .cache_creation_limit
+        .allows_another_cache(user)
+        .await?
+    {
+        return Ok(Some(CacheRefusal::CacheLimitReached.into()));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn insert_cache_with_upstream_and_admin(
+    tx: &DatabaseTransaction,
+    cache: MCache,
+) -> WebResult<MCache> {
+    let cache = gradient_db::rows::insert::<ECache, _>(tx, cache)
+        .await
+        .map_err(|e| WebError::from_db_err(e, Resource::CacheName))?;
 
     gradient_db::rows::insert::<ECacheUpstream, _>(
-        &tx,
+        tx,
         MCacheUpstream {
             id: CacheUpstreamId::now_v7(),
             cache: cache.id,
@@ -247,18 +279,20 @@ pub async fn put(
     .await?;
 
     gradient_db::rows::insert::<ECacheUser, _>(
-        &tx,
+        tx,
         MCacheUser {
             id: CacheUserId::now_v7(),
             cache: cache.id,
-            user: user.id,
+            user: cache.created_by,
             role: BASE_CACHE_ROLE_ADMIN_ID,
         },
     )
     .await?;
 
-    tx.commit().await?;
+    Ok(cache)
+}
 
+pub(crate) async fn write_binary_cache_audit_log(audit: &Audit, cache: &MCache) {
     audit
         .write(
             Action::CacheCreate,
@@ -266,11 +300,6 @@ pub async fn put(
             serde_json::json!({ "cache_id": cache.id.to_string(), "name": cache.name, }),
         )
         .await;
-
-    let url = frontend_page_urls::cache(&state.config.server.frontend_url, &cache.name);
-    Ok(ok_json(CreatedEntityResponse::new(
-        cache.id, cache.name, url,
-    )))
 }
 
 #[utoipa::path(

@@ -397,6 +397,7 @@ pub struct GiteaReviewPr {
     pub number: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct ParsedPushEvent {
     pub commit_hash: Vec<u8>,
     pub repository_urls: Vec<String>,
@@ -426,6 +427,7 @@ pub enum MergeGroupOutcome {
     Ignored,
 }
 
+#[derive(Clone)]
 pub struct ParsedPullRequestEvent {
     pub commit_hash: Vec<u8>,
     pub repository_urls: Vec<String>,

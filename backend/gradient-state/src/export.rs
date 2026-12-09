@@ -424,6 +424,9 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 reports_status: Some(c.reports_status),
                 installation_id: c.github_installation_id,
                 account_login: c.account_login.clone(),
+                auto_add_project: c
+                    .auto_add_project_id
+                    .map(|id| name_or_blank(&project_name, id)),
                 created_by: name_or_blank(&username, c.created_by),
             },
         );

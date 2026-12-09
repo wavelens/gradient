@@ -107,8 +107,8 @@ export class ElementsComponent {
     enable_build: false,
   };
   thunkSamples: { caption: string; progress: ThunkProgress }[] = [
-    { caption: 'Against the median thunks of the recent evaluations', progress: thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, 450_000_000)! },
-    { caption: 'Without a history, or past the last total, pulsing at full width', progress: thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, null)! },
+    { caption: 'Against the median thunks of the recent evaluations', progress: thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, 450_000_000, '4m 12s')! },
+    { caption: 'Without a history, or past the last total, pulsing at full width', progress: thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, null, '4m 12s')! },
   ];
   progressBars: { caption: string; counts?: BuildStatusCounts; segments?: BarSegment[] }[] = [
     { caption: 'Build counts: completed, failed, building, queued', counts: counts({ completed: 12, failed: 2, building: 3, queued: 8 }) },

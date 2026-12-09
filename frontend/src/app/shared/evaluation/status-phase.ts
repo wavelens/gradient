@@ -73,12 +73,12 @@ export function abortedWithoutBuildsTitle(startedAt: string | null | undefined):
 export function buildPhase(status: BuildStatus): StatusPhase {
   switch (status) {
     case 'Created':
-    case 'Queued': return 'queued';
+    case 'Queued':
+    case 'FailedTransient': return 'queued';
     case 'Building': return 'running';
     case 'Completed':
     case 'Substituted': return 'success';
     case 'FailedPermanent':
-    case 'FailedTransient':
     case 'FailedTimeout': return 'failure';
     case 'Aborted':
     case 'DependencyFailed':
@@ -93,10 +93,10 @@ const BUILD_STATUS_LABEL: Record<BuildStatus, string> = {
   Completed: 'Completed',
   Substituted: 'Substituted',
   FailedPermanent: 'Failed',
-  FailedTransient: 'Worker fault',
+  FailedTransient: 'Retrying',
   FailedTimeout: 'Timed out',
   Aborted: 'Aborted',
-  DependencyFailed: 'Skipped: Dependency failure',
+  DependencyFailed: 'Blocked',
   Skipped: 'Skipped',
 };
 
@@ -115,6 +115,7 @@ export function inputFetchPhase(state: InputFetchState): StatusPhase {
 
 /// An entry point still waiting on its own build reads as running while any of its dependencies build.
 export function entryPointPhase(ep: Pick<EntryPointSummary, 'build_status' | 'deps'>): StatusPhase {
+  if (ep.build_status === 'DependencyFailed') return 'failure';
   const phase = buildPhase(ep.build_status);
   return phase === 'queued' && ep.deps.building > 0 ? 'running' : phase;
 }
@@ -137,7 +138,7 @@ export function phaseInFinishedEvaluation(phase: StatusPhase, evaluationStatus: 
   return unfinished && !isRunningEvaluationStatus(evaluationStatus) ? 'aborted' : phase;
 }
 
-const PENDING_BUILD_STATUSES: ReadonlySet<string> = new Set<BuildStatus>(['Created', 'Queued', 'Building']);
+const PENDING_BUILD_STATUSES: ReadonlySet<string> = new Set<BuildStatus>(['Created', 'Queued', 'Building', 'FailedTransient']);
 
 export function isPendingBuildStatus(status: string): boolean {
   return PENDING_BUILD_STATUSES.has(status);

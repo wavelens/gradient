@@ -173,6 +173,7 @@ impl TestState {
                 eval_progress: gradient_core::eval_progress(),
                 eval_member_thunks: gradient_core::eval_member_thunks(),
                 build_status_counts: gradient_core::build_status_counts(),
+                flake_nix_presence: gradient_core::flake_nix_presence(),
                 github_app_page_url: Default::default(),
                 manifest_state: Default::default(),
                 pending_credentials: Default::default(),

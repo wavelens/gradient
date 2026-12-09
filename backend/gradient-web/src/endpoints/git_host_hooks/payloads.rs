@@ -24,6 +24,40 @@ pub(super) struct GitHubAccount {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GitHubInstallationRepositoriesPayload {
+    action: String,
+    #[serde(default)]
+    repositories: Vec<GitHubRepository>,
+    #[serde(default)]
+    repositories_added: Vec<GitHubRepository>,
+    sender: Option<GitHubSender>,
+}
+
+#[derive(Deserialize)]
+struct GitHubSender {
+    id: Option<u64>,
+}
+
+impl GitHubInstallationRepositoriesPayload {
+    pub(super) fn sender_id(&self) -> Option<u64> {
+        self.sender.as_ref().and_then(|sender| sender.id)
+    }
+
+    pub(super) fn repositories_added(self) -> Vec<GitHubRepository> {
+        match self.action.as_str() {
+            "created" => self.repositories,
+            "added" => self.repositories_added,
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct GitHubRepository {
+    pub(super) full_name: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct GithubCheckRunRequestedAction<'a> {
     pub(super) action: &'a str,
     pub(super) requested_action: Option<GithubRequestedAction<'a>>,

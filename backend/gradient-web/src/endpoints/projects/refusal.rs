@@ -52,6 +52,10 @@ pub(crate) enum ProjectRefusal {
     InvalidChannelUrl { reason: String },
     #[error("Nix channel \"{name}\" is managed by the declarative state")]
     ChannelSetByStateFile { name: String },
+    #[error(
+        "A project needs a name and a display name. Send both, or send a repository URL to take them from."
+    )]
+    CreateProjectNameMissing,
 }
 
 impl Refusal for ProjectRefusal {
@@ -68,7 +72,8 @@ impl Refusal for ProjectRefusal {
             | Self::GitCredentialHostIsNotBareHost { .. }
             | Self::EmptyGitCredentialUserNameOrPassword
             | Self::InvalidChannelName { .. }
-            | Self::InvalidChannelUrl { .. } => RefusalStatus::BadRequest,
+            | Self::InvalidChannelUrl { .. }
+            | Self::CreateProjectNameMissing => RefusalStatus::BadRequest,
             Self::GitServerSshHostKeyReadFailed { .. } => RefusalStatus::BadGateway,
             Self::TeamWorkerManagedOnTeamPage
             | Self::ProjectWorkerPageCannotDrainWorkerOnSharedMachine

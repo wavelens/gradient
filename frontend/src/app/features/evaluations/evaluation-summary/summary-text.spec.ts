@@ -33,7 +33,7 @@ const failure = (over: Partial<FailedBuildSummary>): FailedBuildSummary => ({
 
 describe('evaluation summary text', () => {
   it('counts failed and dependency failed packages, and attributes that failed to evaluate on their own', () => {
-    expect(headline(summary({ built: 15, failed: 2, blocked: 3 }, 1), 'Failed')).toBe('15 of 20 packages built · 2 failed · 3 skipped · 1 attribute failed to evaluate');
+    expect(headline(summary({ built: 15, failed: 2, blocked: 3 }, 1), 'Failed')).toBe('15 of 20 packages built · 2 failed · 3 blocked · 1 attribute failed to evaluate');
     expect(headline(summary({ built: 20 }, 2), 'Failed')).toBe('2 attributes failed to evaluate');
   });
 

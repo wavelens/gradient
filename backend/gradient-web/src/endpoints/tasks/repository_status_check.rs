@@ -472,6 +472,7 @@ mod tests {
                 reason: (!fits).then(|| "Different host".to_owned()),
                 linked_account_can_grant: false,
             }),
+            auto_add_project: None,
         }
     }
 

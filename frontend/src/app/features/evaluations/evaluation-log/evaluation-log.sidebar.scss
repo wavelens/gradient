@@ -91,9 +91,17 @@
   background: var(--build-status-color);
 }
 
-.build-name {
+.build-text {
   display: flex;
   flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  line-height: -height-tight;
+}
+
+.build-name {
+  display: flex;
   min-width: 0;
   font-size: $font-size-sm;
   color: var(--gr-text-secondary);
@@ -113,10 +121,11 @@
 .build-name-tail { flex-shrink: 0; }
 
 .build-status-label {
+  overflow: hidden;
   font-size: $font-size-xs;
   color: var(--gr-text-secondary);
-  flex-shrink: 0;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .build-elapsed {

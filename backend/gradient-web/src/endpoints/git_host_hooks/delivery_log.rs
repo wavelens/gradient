@@ -12,14 +12,17 @@ use gradient_entity::incoming_webhook_delivery::{DeliveryResult, Model};
 use gradient_types::{
     EGitHostConnection, GitHostConnectionId, IncomingWebhookDeliveryId, MTask, ProjectId,
 };
+use sea_orm::{ConnectionTrait, DbErr};
 use tracing::warn;
 
 const MAX_EVENT_NAME_LENGTH: usize = 64;
+const REPOSITORY_TASK_CHECK_DETAIL: &str = "Gradient can start a background check for a flake.nix file in the repository. Gradient can add a task only with flake.nix present.";
 
 #[derive(Default)]
 pub(super) struct DeliveryLog {
     pub(super) connections: Vec<GitHostConnectionId>,
     pub(super) event: Option<String>,
+    pub(super) repository_task_check_started: bool,
 }
 
 impl DeliveryLog {
@@ -39,21 +42,31 @@ impl DeliveryLog {
         let entry = entry(self.event.as_deref(), result);
         let tracking_tasks = match (&entry.result, &entry.repository) {
             (DeliveryResult::NoMatchingTask, Some(repository)) => {
-                tasks_tracking_repository(db, repository).await
+                tasks_tracking_repository(db, repository)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(error = %e, "Failed to look up tasks that track the repository.");
+                        Vec::new()
+                    })
             }
             _ => Vec::new(),
         };
         for connection in &self.connections {
             let detail = match (&entry.result, entry.repository.as_deref()) {
                 (DeliveryResult::NoMatchingTask, Some(repository)) => {
-                    no_matching_task_detail(
+                    let detail = no_matching_task_detail(
                         db,
                         *connection,
                         repository,
                         &entry.event,
                         &tracking_tasks,
                     )
-                    .await
+                    .await;
+                    if self.repository_task_check_started {
+                        detail.map(|detail| format!("{detail} {REPOSITORY_TASK_CHECK_DETAIL}"))
+                    } else {
+                        detail
+                    }
                 }
                 _ => entry.detail.clone(),
             };
@@ -98,23 +111,21 @@ fn entry(event: Option<&str>, result: &WebResult<IncomingWebhookResponse>) -> Mo
     }
 }
 
-async fn tasks_tracking_repository(db: &WebDb, repository: &str) -> Vec<MTask> {
+pub(super) async fn tasks_tracking_repository(
+    db: &impl ConnectionTrait,
+    repository: &str,
+) -> Result<Vec<MTask>, DbErr> {
     let (Some(identity), Some((_, name))) = (
         repo_identity(repository),
         gradient_ci::parse_owner_repo(repository),
     ) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    match gradient_db::tasks::with_repository_containing(db, &name).await {
-        Ok(tasks) => tasks
-            .into_iter()
-            .filter(|task| repo_identity(&task.repository).as_ref() == Some(&identity))
-            .collect(),
-        Err(e) => {
-            warn!(error = %e, "Failed to look up tasks that track the repository.");
-            Vec::new()
-        }
-    }
+    Ok(gradient_db::tasks::with_repository_containing(db, &name)
+        .await?
+        .into_iter()
+        .filter(|task| repo_identity(&task.repository).as_ref() == Some(&identity))
+        .collect())
 }
 
 async fn no_matching_task_detail(

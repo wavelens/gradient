@@ -242,6 +242,7 @@ h1 { font-size: $font-size-xxl; margin: 0; overflow-wrap: anywhere; }
 
 .panel-title .title-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: $spacing-sm;
   min-width: 0;
@@ -281,7 +282,7 @@ h1 { font-size: $font-size-xxl; margin: 0; overflow-wrap: anywhere; }
   flex-wrap: wrap;
 
   .tally-built { color: var(--gr-text-primary); font-weight: 600; }
-  .tally-skipped, .tally-aborted { color: var(--gr-text-muted); }
+  .tally-blocked, .tally-aborted { color: var(--gr-text-muted); }
   .tally-failed { color: var(--gr-status-danger-text); font-weight: 600; }
   .eval-only { display: inline-flex; align-items: center; gap: $spacing-xs; color: var(--gr-text-secondary); }
   .dur { display: inline-flex; align-items: center; gap: $spacing-xs; gr-icon { color: var(--gr-text-muted); } }
@@ -298,6 +299,10 @@ h1 { font-size: $font-size-xxl; margin: 0; overflow-wrap: anywhere; }
   color: var(--gr-text-muted);
   font-size: $font-size-xs;
   white-space: nowrap;
+}
+.panel-title .failed-build {
+  color: var(--gr-status-danger-text);
+  font-weight: 600;
 }
 a.abort-reason, a.evaluation-origin {
   color: inherit;
@@ -334,8 +339,6 @@ a.abort-reason, a.evaluation-origin {
 
     > div:first-child { flex: 1 1 100%; }
   }
-
-  .panel-title .title-line { flex-wrap: wrap; }
 
   .eval-bar {
     width: 100%;

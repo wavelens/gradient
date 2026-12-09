@@ -21,7 +21,7 @@ use gradient_types::*;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use sea_orm::{TransactionSession, TransactionTrait};
 
-const GITHUB_LOGIN_ISSUER: &str = "https://github.com";
+pub(crate) const GITHUB_LOGIN_ISSUER: &str = "https://github.com";
 
 pub(crate) trait RepositoryPushPermission {
     async fn user_can_push(
@@ -114,10 +114,14 @@ pub(crate) fn repo_owner_has_github_app_installation(
     })
 }
 
+pub(crate) fn is_github_login(identity: &MUserIdentity) -> bool {
+    identity.issuer.trim_end_matches('/') == GITHUB_LOGIN_ISSUER
+}
+
 pub(crate) fn github_user_id_from_logins(identities: &[MUserIdentity]) -> Option<u64> {
     identities
         .iter()
-        .find(|identity| identity.issuer.trim_end_matches('/') == GITHUB_LOGIN_ISSUER)
+        .find(|identity| is_github_login(identity))
         .and_then(|identity| identity.subject.parse().ok())
 }
 

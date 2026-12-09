@@ -12,24 +12,24 @@ const row = (state: InputFetchState, downloaded_bytes: number, expected_bytes: n
 
 describe('thunkProgress', () => {
   it('measures the live count against the thunks of the last completed evaluation', () => {
-    const row = thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, 450_000_000);
-    expect(row?.label).toBe('128M / 450M thunks');
+    const row = thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, 450_000_000, '4m 12s');
+    expect(row?.label).toBe('28% · 4m 12s elapsed');
     expect(row?.percent).toBe(28);
     expect(row?.segments.map(s => s.tone)).toEqual(['building', 'queued']);
   });
 
   it('pulses at full width without a history or past the last total', () => {
     for (const expected of [null, undefined, 0, 100_000_000]) {
-      const row = thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, expected);
-      expect(row?.label).toBe('128M thunks');
+      const row = thunkProgress({ kind: 'evaluating', thunks: 128_032_032 }, expected, '4m 12s');
+      expect(row?.label).toBe('4m 12s elapsed');
       expect(row?.percent).toBeNull();
       expect(row?.segments).toEqual([{ tone: 'building', pct: 100 }]);
     }
   });
 
   it('has no row for fetching or missing progress', () => {
-    expect(thunkProgress({ kind: 'fetching', inputs: [] }, 5)).toBeNull();
-    expect(thunkProgress(undefined, 5)).toBeNull();
+    expect(thunkProgress({ kind: 'fetching', inputs: [] }, 5, '1s')).toBeNull();
+    expect(thunkProgress(undefined, 5, '1s')).toBeNull();
   });
 });
 

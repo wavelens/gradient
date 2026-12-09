@@ -10,7 +10,7 @@ Pull requests carry `flake.lock` bumps. Successful builds of the updated flake p
 **Requirements:**
 
 - See [Connect GitHub](github.md), [Connect Gitea or Forgejo](gitea.md), or [Connect GitLab](gitlab.md) for a connection to a Git host with an access token and **Reports status** on.
-- A **Polling** or **Time (cron)** trigger, for the update interval
+- A **New commits** or **Schedule (cron)** trigger, for the update interval
 
 ## 1. Track the Inputs
 

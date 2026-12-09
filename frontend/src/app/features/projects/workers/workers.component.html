@@ -7,6 +7,9 @@
 <gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="Workers">
   <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
   <app-settings-access-state-badge slot="after-title" [access]="access()" kind="project" />
+  @if (returnPath; as path) {
+    <a slot="actions" grButton severity="secondary" label="Back to evaluation" icon="arrow_back" [routerLink]="path" data-testid="back-to-evaluation"></a>
+  }
   <button slot="actions"
       *appWritable="access()"
       grButton

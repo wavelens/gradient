@@ -264,32 +264,52 @@ pub async fn post_project_subscribe_cache(
         return Ok(ok_json("Subscription requested".to_string()));
     }
 
-    let writes_to_cache = mode.writes_build_outputs_to_cache();
-    let mode_name = mode_label(&mode);
+    let subscription =
+        insert_project_cache_subscription(state.web_db.inner(), &project, &cache, mode).await?;
+    on_cache_subscription_committed(&state, &scheduler, &audit, &subscription).await;
 
+    Ok(ok_json("Cache subscribed".to_string()))
+}
+
+pub(crate) async fn insert_project_cache_subscription(
+    db: &impl sea_orm::ConnectionTrait,
+    project: &MProject,
+    cache: &MCache,
+    mode: CacheSubscriptionMode,
+) -> WebResult<MProjectCache> {
     gradient_db::rows::insert::<EProjectCache, _>(
-        &state.web_db,
+        db,
         MProjectCache {
             project: project.id,
             cache: cache.id,
-            sign_outputs: writes_to_cache,
+            sign_outputs: mode.writes_build_outputs_to_cache(),
             mode,
             ..Default::default()
         },
     )
     .await
-    .map_err(|e| WebError::from_db_err(e, Resource::CacheSubscription))?;
+    .map_err(|e| WebError::from_db_err(e, Resource::CacheSubscription))
+}
 
-    reauth_project_workers(&state.web_db, &scheduler, project.id).await;
+pub(crate) async fn on_cache_subscription_committed(
+    state: &ServerState,
+    scheduler: &Scheduler,
+    audit: &Audit,
+    subscription: &MProjectCache,
+) {
+    let project = subscription.project;
+    let writes_to_cache = subscription.mode.writes_build_outputs_to_cache();
+
+    reauth_project_workers(&state.web_db, scheduler, project).await;
 
     // Re-queue the evaluations parked with `WaitingReason::NoCache`. Only ReadWrite and WriteOnly
     // subscriptions unblock builds. ReadOnly subscriptions leave the project without a push target.
     if writes_to_cache
-        && let Err(e) = gradient_ci::unpark_no_cache_for_project(&state.web_db, project.id).await
+        && let Err(e) = gradient_ci::unpark_no_cache_for_project(&state.web_db, project).await
     {
         tracing::warn!(
             error = %e,
-            project_id = %project.id,
+            project_id = %project,
             "failed to unpark no-cache evaluations after cache subscription",
         );
     }
@@ -300,12 +320,10 @@ pub async fn post_project_subscribe_cache(
     audit
         .write(
             Action::CacheSubscriptionRequest,
-            owner,
-            serde_json::json!({ "mode": mode_name, "approved": true }),
+            EventOwner::project_cache(project, subscription.cache),
+            serde_json::json!({ "mode": mode_label(&subscription.mode), "approved": true }),
         )
         .await;
-
-    Ok(ok_json("Cache subscribed".to_string()))
 }
 
 async fn notify_cache_admins(

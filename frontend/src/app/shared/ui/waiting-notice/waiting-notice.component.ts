@@ -4,9 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ChangeDetectionStrategy, Component, booleanAttribute, computed, input, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, booleanAttribute, computed, inject, input, output } from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { filter, map } from 'rxjs';
 import { NgTemplateOutlet } from '@angular/common';
-import { RouterLink, type UrlTree } from '@angular/router';
+import { NavigationEnd, Router, RouterLink, type UrlTree } from '@angular/router';
+import { withNextPath } from '@shared/routing';
 import { ButtonComponent, EmptyStateComponent, MessageBannerComponent } from '@gradient/ui/ui';
 import type { WaitingReason } from '@core/models';
 import { type WaitingAccess, explainWaiting } from '@shared/evaluation';
@@ -38,14 +41,14 @@ import { ProjectReadinessCardComponent } from '../project-readiness/project-read
         </ul>
       }
       @if (e.showProjectReadinessRows) {
-        <gr-project-readiness-card class="waiting-readiness" [project]="project()" [projectPermissions]="access().projectPermissions" />
+        <gr-project-readiness-card class="waiting-readiness" [project]="project()" [projectPermissions]="access().projectPermissions" [returnPath]="currentUrl()" />
       }
       @let nextStepActionButton = e.showProjectReadinessRows ? null : e.action;
       @if (nextStepActionButton || pendingJobLink()) {
         <div class="waiting-next">
           @if (nextStepActionButton; as action) {
             @if (action.kind === 'link') {
-              <a grButton size="small" [label]="action.label" [icon]="action.icon" [routerLink]="action.link"></a>
+              <a grButton size="small" [label]="action.label" [icon]="action.icon" [routerLink]="nextStepLinkUrlTree()"></a>
             } @else {
               <button grButton size="small" [label]="action.label" [icon]="action.icon"
                       [loading]="busy()" [disabled]="busy()" (click)="start.emit()"></button>
@@ -75,6 +78,15 @@ export class WaitingNoticeComponent {
   pendingJobLink = input<UrlTree | null>(null);
   busy = input(false, { transform: booleanAttribute });
   start = output<void>();
+
+  private router = inject(Router);
+  protected currentUrl = toSignal(this.router.events.pipe(filter((event) => event instanceof NavigationEnd), map(() => this.router.url)), {
+    initialValue: this.router.url,
+  });
+  protected nextStepLinkUrlTree = computed(() => {
+    const action = this.explanation().action;
+    return action?.kind === 'link' ? withNextPath(action.link, this.currentUrl()) : null;
+  });
 
   protected explanation = computed(() => explainWaiting(this.reason(), this.project(), this.access()));
 }

@@ -222,6 +222,50 @@ async fn check_collaborator_access(
     )
 }
 
+#[derive(Clone)]
+pub struct InstallationTokenClient {
+    api: HostClient,
+}
+
+impl InstallationTokenClient {
+    pub async fn new_for_installation(
+        client: &HttpClientForUserSuppliedUrls,
+        app_id: u64,
+        private_key_pem: &str,
+        installation_id: i64,
+    ) -> Result<Self> {
+        let token =
+            get_installation_token(client, app_id, private_key_pem, installation_id).await?;
+        Ok(Self {
+            api: HostClient::github(
+                client.clone(),
+                validated_public_github_api_base_url(),
+                token,
+            )
+            .with_user_agent("gradient"),
+        })
+    }
+
+    pub async fn has_flake_nix(&self, full_name: &str, git_ref: Option<&str>) -> Result<bool> {
+        check_flake_nix_exists(&self.api, full_name, git_ref).await
+    }
+}
+
+async fn check_flake_nix_exists(
+    api: &HostClient,
+    full_name: &str,
+    git_ref: Option<&str>,
+) -> Result<bool> {
+    let path = match git_ref {
+        Some(git_ref) => format!("/repos/{full_name}/contents/flake.nix?ref={git_ref}"),
+        None => format!("/repos/{full_name}/contents/flake.nix"),
+    };
+    Ok(api
+        .get_json_optional::<serde_json::Value>(&path)
+        .await?
+        .is_some())
+}
+
 pub async fn get_app_page_url(
     client: &HttpClientForUserSuppliedUrls,
     app_id: u64,
@@ -939,6 +983,60 @@ AwIDAQAB\n\
 
         assert!(
             check_collaborator_access(&api, 4242, "acme", "infra")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn flake_nix_exists_only_when_github_returns_it_at_the_requested_commit() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/infra/contents/flake.nix"))
+            .and(query_param("ref", "abc123"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "type": "file", "name": "flake.nix" })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/infra/contents/flake.nix"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let api = api_of_mock_server(&server);
+
+        assert!(
+            check_flake_nix_exists(&api, "acme/infra", Some("abc123"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !check_flake_nix_exists(&api, "acme/infra", Some("def456"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !check_flake_nix_exists(&api, "acme/infra", None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_contents_request_is_an_error_and_not_a_missing_flake() {
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&server)
+            .await;
+
+        assert!(
+            check_flake_nix_exists(&api_of_mock_server(&server), "acme/infra", None)
                 .await
                 .is_err()
         );

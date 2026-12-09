@@ -21,6 +21,7 @@ pub struct Model {
     pub score: f64,
     pub score_breakdown: Json,
     pub aborted: bool,
+    pub status_at_evaluation_end: Option<crate::build::BuildStatus>,
     pub created_at: NaiveDateTime,
 }
 

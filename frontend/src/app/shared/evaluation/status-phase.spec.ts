@@ -53,7 +53,7 @@ describe('buildPhase', () => {
     ['Completed', 'success'],
     ['Substituted', 'success'],
     ['FailedPermanent', 'failure'],
-    ['FailedTransient', 'failure'],
+    ['FailedTransient', 'queued'],
     ['FailedTimeout', 'failure'],
     ['Aborted', 'aborted'],
     ['DependencyFailed', 'aborted'],
@@ -64,8 +64,8 @@ describe('buildPhase', () => {
 });
 
 describe('buildOutcomeLabel', () => {
-  it('names a build skipped because a dependency failed', () => {
-    expect(buildOutcomeLabel('DependencyFailed')).toBe('Skipped: Dependency failure');
+  it('names a build blocked by a failed dependency', () => {
+    expect(buildOutcomeLabel('DependencyFailed')).toBe('Blocked');
     expect(buildOutcomeLabel('FailedPermanent')).toBe('Failed');
   });
 });
@@ -85,7 +85,7 @@ describe('isPendingBuildStatus', () => {
     ['Completed', false],
     ['Substituted', false],
     ['FailedPermanent', false],
-    ['FailedTransient', false],
+    ['FailedTransient', true],
     ['FailedTimeout', false],
     ['Aborted', false],
     ['DependencyFailed', false],
@@ -105,7 +105,7 @@ describe('entryPointPhase', () => {
     ['Building', 0, 'running'],
     ['Completed', 1, 'success'],
     ['FailedPermanent', 1, 'failure'],
-    ['DependencyFailed', 1, 'aborted'],
+    ['DependencyFailed', 1, 'failure'],
   ])('maps %s with %i building deps to %s', (build_status, building, phase) => {
     expect(entryPointPhase({ build_status, deps: deps(building) })).toBe(phase);
   });

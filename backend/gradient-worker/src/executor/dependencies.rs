@@ -267,11 +267,9 @@ async fn import_derivation(
             pull_outputs(imports.reporter, &drv_path, &drv, realisations).await
         }
         ImportOutcome::Failed {
-            drv_path,
-            build_id,
-            status,
+            drv_path, status, ..
         } => Err(format!(
-            "import from derivation '{}' failed: build {build_id} {status}",
+            "import from derivation '{}' failed: {status}",
             hash_and_name(&drv_path).1
         )),
         ImportOutcome::Unknown { drv_path } => {
@@ -376,7 +374,7 @@ mod tests {
         ImportOutcome::Failed {
             drv_path: drv_path.into(),
             build_id: "b-1".into(),
-            status: "FailedPermanent".into(),
+            status: "its build failed".into(),
         }
     }
 
@@ -433,7 +431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_import_names_the_build() {
+    async fn a_failed_import_names_the_derivation_and_the_reason() {
         let reporter = RecordingJobReporter::new().with_import_outcome(SOURCE_A, failed(SOURCE_A));
         let reader = reader();
         let builder =
@@ -443,7 +441,7 @@ mod tests {
 
         assert_eq!(
             built,
-            Err("import from derivation 'source' failed: build b-1 FailedPermanent".to_string())
+            Err("import from derivation 'source' failed: its build failed".to_string())
         );
         assert!(
             !reporter

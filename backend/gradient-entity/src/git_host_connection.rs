@@ -94,6 +94,7 @@ pub struct Model {
     pub managed: bool,
     pub refused_signature_count: i64,
     pub last_refused_signature_at: Option<NaiveDateTime>,
+    pub auto_add_project_id: Option<ProjectId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -148,6 +149,7 @@ impl std::fmt::Debug for Model {
             .field("managed", &self.managed)
             .field("refused_signature_count", &self.refused_signature_count)
             .field("last_refused_signature_at", &self.last_refused_signature_at)
+            .field("auto_add_project_id", &self.auto_add_project_id)
             .finish()
     }
 }

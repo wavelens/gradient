@@ -69,7 +69,7 @@ pub(super) async fn trigger_push_for_connection(
     outcome
 }
 
-async fn trigger_task_repository_push(
+pub(super) async fn trigger_task_repository_push(
     ci: &CiContext,
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,

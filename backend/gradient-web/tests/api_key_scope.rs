@@ -289,6 +289,35 @@ async fn unpinned_api_key_with_create_project_permission_creates_project() {
 }
 
 #[tokio::test]
+async fn api_key_needs_task_subscription_and_evaluation_permissions_to_create_project_from_repository()
+ {
+    let raw = "n".repeat(64);
+    let key = key_row(
+        &raw,
+        mask_from(&[
+            Permission::ViewProject,
+            Permission::CreateProject,
+            Permission::CreateTask,
+            Permission::TriggerEvaluation,
+        ]),
+        None,
+    );
+    let res = make_test_server(with_key(mock_db(), &key).into_connection())
+        .put("/api/v1/projects")
+        .add_header("authorization", bearer_key(&raw))
+        .json(&json!({ "repository_url": "https://github.com/acme/app" }))
+        .await;
+
+    res.assert_status(StatusCode::FORBIDDEN);
+    let body: serde_json::Value = res.json();
+    assert_eq!(
+        body["missing_permissions"],
+        json!(["manageSubscriptions"]),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn cache_scope_key_is_refused_outside_cache_routes() {
     let raw = "j".repeat(64);
     let key = cache_scope_key(&raw);
