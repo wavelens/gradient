@@ -8,17 +8,12 @@ use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand,
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
-use crate::commands::task::{
-    CommandLineTrigger, DEFAULT_POLLING_INTERVAL_SECS, parse_trigger_value,
-};
+use crate::commands::task::{CommandLineTrigger, parse_trigger_value, trigger_config_from_cli};
 use crate::input::{client_from_config, selected_project};
 use crate::output::{ExitKind, Output};
 use clap::{ArgGroup, Args, Subcommand};
 use connector::Client;
-use connector::api::{
-    AutoAddedTaskDefaults, ChangedFilePathFilter, TriggerConfig, default_pr_actions,
-    default_require_approval,
-};
+use connector::api::AutoAddedTaskDefaults;
 use connector::api::{
     CreateGitHostConnectionRequest, CreateRepositoryGrantRequest, GitHostConnectionId,
     GitHostConnectionOwner, GitHostConnectionRepositoryGrantId, GitHostConnectionResponse,
@@ -82,10 +77,6 @@ pub struct NewRepositoryTaskArgs {
 }
 
 impl NewRepositoryTaskArgs {
-    fn is_empty(&self) -> bool {
-        self.auto_add_project.is_none() && !self.should_merge_added_task_defaults()
-    }
-
     fn should_merge_added_task_defaults(&self) -> bool {
         !self.wildcard.is_empty() || self.post_commit_status.is_some() || !self.trigger.is_empty()
     }
@@ -116,42 +107,10 @@ impl NewRepositoryTaskArgs {
                 .trigger
                 .iter()
                 .cloned()
-                .map(trigger_config_from_command_line_trigger)
+                .map(|trigger| trigger_config_from_cli(trigger, None, Default::default()))
                 .collect();
         }
         Some(defaults)
-    }
-}
-
-fn trigger_config_from_command_line_trigger(trigger: CommandLineTrigger) -> TriggerConfig {
-    match trigger {
-        CommandLineTrigger::Polling => TriggerConfig::Polling {
-            interval_secs: DEFAULT_POLLING_INTERVAL_SECS,
-            branch: None,
-            path_filter: ChangedFilePathFilter::default(),
-        },
-        CommandLineTrigger::Cron(cron) => TriggerConfig::Time { cron, branch: None },
-        CommandLineTrigger::Push => TriggerConfig::ReporterPush {
-            branches: Vec::new(),
-            tags: Vec::new(),
-            releases_only: false,
-            include_flake_inputs: false,
-            path_filter: ChangedFilePathFilter::default(),
-        },
-        CommandLineTrigger::PullRequest => TriggerConfig::ReporterPullRequest {
-            branches: Vec::new(),
-            actions: default_pr_actions(),
-            require_approval: default_require_approval(),
-            path_filter: ChangedFilePathFilter::default(),
-        },
-        CommandLineTrigger::PostRequest => TriggerConfig::PostRequest {
-            branch: None,
-            path_filter: ChangedFilePathFilter::default(),
-        },
-        CommandLineTrigger::NixChannelPolling(interval_secs) => TriggerConfig::NixChannelPolling {
-            interval_secs,
-            branch: None,
-        },
     }
 }
 
@@ -605,26 +564,13 @@ pub async fn run_git_host_connection_subcommand(
                 receives_events: settings.receives_events.unwrap_or(true),
                 reports_status: settings.reports_status.unwrap_or_default(),
                 installation_id,
+                auto_add_project: new_repository_tasks.auto_add_project_patch().flatten(),
+                auto_add_task_defaults: new_repository_tasks.merge_added_task_defaults(None),
             };
-            let mut created = connections
+            let created = connections
                 .create(&owner, &body)
                 .await
                 .unwrap_or_else(|e| out.fail(e));
-            if !new_repository_tasks.is_empty() {
-                let body = PatchGitHostConnectionRequest {
-                    auto_add_project: new_repository_tasks.auto_add_project_patch(),
-                    auto_add_task_defaults: new_repository_tasks.merge_added_task_defaults(
-                        created.connection.auto_add_task_defaults.as_ref(),
-                    ),
-                    ..Default::default()
-                };
-                let generated_secret = created.generated_secret.take();
-                created = connections
-                    .update(&owner, &created.connection.id.to_string(), &body)
-                    .await
-                    .unwrap_or_else(|e| out.fail(e));
-                created.generated_secret = generated_secret;
-            }
             out.ok(&created);
             out.human("Created a connection to the Git host.");
             print_git_host_connection_fields(out, &created);

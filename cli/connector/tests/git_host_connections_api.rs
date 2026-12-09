@@ -127,6 +127,8 @@ async fn test_create_puts_body_and_returns_generated_secret() {
                 installation_id: None,
                 reports_status: false,
                 secret: None,
+                auto_add_project: None,
+                auto_add_task_defaults: None,
             },
         )
         .await
