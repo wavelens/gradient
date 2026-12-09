@@ -14,7 +14,9 @@ use tracing::{info, warn};
 use super::agent_client::AgentClient;
 use super::channels::GuestChannelMux;
 use super::exec_messages::ExecInbox;
-use super::guest_console_oom_kill_reporter::GuestKernelOutOfMemoryKillLogScanner;
+use super::guest_console_oom_kill_reporter::{
+    GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
+};
 use super::host::ExecHost;
 use super::job::{GuestJob, finish, unix_now, unless_aborted};
 use super::job_channels::JobChannels;
@@ -69,7 +71,9 @@ pub async fn resume(
         stored,
     } = resumed;
     let outcome = follow_again(host, &guest, &stored, updater, abort, inbox).await;
-    host.pool.retire(guest, (devices, address, budget));
+    if let Some(vm) = host.vm_resources() {
+        vm.pool.retire(guest, (devices, address, budget));
+    }
     outcome
 }
 
@@ -111,16 +115,18 @@ async fn follow_again(
             inbox.channels,
             inbox.channel_read_totals_watch,
             mux,
-            gradient_vm::guest_supervisor_directory_path(guest.id()),
+            Some(gradient_vm::guest_supervisor_directory_path(guest.id())),
         ),
         uploads: GuestUploads::new(
             guest.dir().join("outputs"),
             guest_upload_staging_bytes_from_requested_disk_mb(stored.disk_mb),
         ),
         keep_vm_running: KeepVmRunning::resumed(inbox.keep_vm_running, guest.dir()),
-        kernel_out_of_memory_kill_log_scanner: GuestKernelOutOfMemoryKillLogScanner::new(
-            &gradient_vm::guest_supervisor_directory_path(guest.id()),
-            guest.state().size.memory_mb,
+        out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
+            GuestKernelOutOfMemoryKillLogScanner::new(
+                &gradient_vm::guest_supervisor_directory_path(guest.id()),
+                guest.state().size.memory_mb,
+            ),
         ),
     };
     finish(&mut agent, updater, &mut job).await

@@ -95,6 +95,49 @@ impl GuestKernelOutOfMemoryKillLogScanner {
     }
 }
 
+pub enum OutOfMemoryDetection {
+    ScanKernelConsoleLog(GuestKernelOutOfMemoryKillLogScanner),
+    OomKillInMemoryEvents(PathBuf),
+}
+
+impl OutOfMemoryDetection {
+    pub async fn check_and_report<R: ExecReport>(&mut self, reporter: &mut R) -> bool {
+        let memory_events = match self {
+            Self::ScanKernelConsoleLog(scanner) => {
+                return scanner
+                    .log_kernel_out_of_memory_lines_and_return_if_guest_ran_out_of_memory(reporter)
+                    .await;
+            }
+            Self::OomKillInMemoryEvents(memory_events) => memory_events,
+        };
+        let killed = match std::fs::read_to_string(&*memory_events) {
+            Ok(events) => memory_events_has_oom_kill(&events),
+            Err(e) => {
+                warn!(memory_events = %memory_events.display(), error = %e, "failed to read the memory events of the exec job");
+                false
+            }
+        };
+        if killed && let Err(e) = reporter.note(&self.job_out_of_memory_message()).await {
+            warn!(error = %e, "failed to log the out-of-memory report");
+        }
+        killed
+    }
+
+    pub fn job_out_of_memory_message(&self) -> String {
+        match self {
+            Self::ScanKernelConsoleLog(scanner) => scanner.out_of_memory_message(),
+            Self::OomKillInMemoryEvents(_) => "the exec job ran out of memory on the worker machine and the kernel killed one of its processes".to_owned(),
+        }
+    }
+}
+
+fn memory_events_has_oom_kill(events: &str) -> bool {
+    events
+        .lines()
+        .filter_map(|line| line.strip_prefix("oom_kill "))
+        .any(|count| count.trim().parse::<u64>().is_ok_and(|count| count > 0))
+}
+
 fn select_out_of_memory_kernel_lines_without_timestamp_prefix(console: &str) -> Vec<&str> {
     console
         .lines()
@@ -160,5 +203,15 @@ mod tests {
 
         assert_eq!(scanner.read_unscanned().unwrap(), CONSOLE);
         assert_eq!(scanner.read_unscanned().unwrap(), "");
+    }
+
+    #[test]
+    fn only_a_counted_oom_kill_in_memory_events_is_out_of_memory() {
+        let events = |oom_kill: u32| {
+            format!("low 0\nhigh 0\nmax 12\noom 3\noom_kill {oom_kill}\noom_group_kill 0\n")
+        };
+        assert!(memory_events_has_oom_kill(&events(1)));
+        assert!(!memory_events_has_oom_kill(&events(0)));
+        assert!(!memory_events_has_oom_kill("oom_group_kill 2\n"));
     }
 }

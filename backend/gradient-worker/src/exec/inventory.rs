@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use gradient_vm::DeviceInventory;
 use gradient_wire::host_resource_project_access::WorkerResourceProjectAccess;
 use gradient_wire::types::{
-    DeviceClass, DeviceRequest, ExecInventory, GuestCapacity, WarmGuests,
+    DeviceClass, DeviceRequest, ExecAllow, ExecDefaults, ExecInventory, GuestCapacity, WarmGuests,
     WorkerExecInventoryResourceProjectAccess,
 };
 
@@ -25,12 +25,8 @@ pub fn advertised(
 ) -> ExecInventory {
     let project_release_by_resource_name =
         build_exec_inventory_resource_project_access(config, &secrets);
-    let mut labels = config.labels.clone();
-    if !labels.iter().any(|label| label == worker_id) {
-        labels.push(worker_id.to_owned());
-    }
     ExecInventory {
-        labels,
+        labels: exec_labels_with_worker_id(config, worker_id),
         devices: devices
             .counts()
             .into_iter()
@@ -60,6 +56,45 @@ pub fn advertised(
         project_release_by_resource_name,
         pinned_exec_id: config.job_id,
     }
+}
+
+pub fn advertised_exec_inventory(
+    config: &ExecArgs,
+    worker_id: &str,
+    secrets: BTreeMap<String, WorkerResourceProjectAccess>,
+) -> ExecInventory {
+    ExecInventory {
+        labels: exec_labels_with_worker_id(config, worker_id),
+        secrets: secrets.keys().cloned().collect(),
+        allow: ExecAllow {
+            network: true,
+            nodes: 1,
+            timeout_secs: config.allow_timeout,
+            max_silent_secs: config.allow_max_silent,
+            retries: config.allow_retries,
+            ..ExecAllow::default()
+        },
+        defaults: ExecDefaults {
+            ssh: false,
+            mounts: Vec::new(),
+            ..config.defaults()
+        },
+        max_server_requested_warm_guests: Some(0),
+        project_release_by_resource_name: WorkerExecInventoryResourceProjectAccess {
+            released_projects_by_worker_sops_secret_name: secrets,
+            ..WorkerExecInventoryResourceProjectAccess::default()
+        },
+        pinned_exec_id: config.job_id,
+        ..ExecInventory::default()
+    }
+}
+
+fn exec_labels_with_worker_id(config: &ExecArgs, worker_id: &str) -> Vec<String> {
+    let mut labels = config.labels.clone();
+    if !labels.iter().any(|label| label == worker_id) {
+        labels.push(worker_id.to_owned());
+    }
+    labels
 }
 
 fn build_exec_inventory_resource_project_access(
@@ -139,5 +174,43 @@ mod tests {
             "a server before version 54 sees the most common warm size"
         );
         assert_eq!(inventory.warm_guest_sizes, sizes);
+    }
+
+    #[test]
+    fn a_worker_without_vm_offers_its_network_to_one_job_and_no_guest_features() {
+        let job = uuid::Uuid::now_v7();
+        let config = ExecArgs {
+            labels: vec!["printer".into()],
+            allow_ssh: true,
+            allow_nodes: 4,
+            allow_custom_images: true,
+            allow_mounts: vec!["data".into()],
+            allow_devices: vec!["usb".into()],
+            allow_timeout: Some(600),
+            pre_warm: 2,
+            job_id: Some(job),
+            ..ExecArgs::default()
+        };
+        let inventory = advertised_exec_inventory(&config, "pi", BTreeMap::new());
+        assert_eq!(inventory.labels, ["printer", "pi"]);
+        assert_eq!(
+            inventory.allow,
+            ExecAllow {
+                network: true,
+                nodes: 1,
+                timeout_secs: Some(600),
+                retries: config.allow_retries,
+                ..ExecAllow::default()
+            }
+        );
+        assert_eq!(
+            (
+                inventory.warm_guests,
+                inventory.max_server_requested_warm_guests
+            ),
+            (0, Some(0))
+        );
+        assert!(inventory.devices.is_empty() && inventory.mounts.is_empty());
+        assert_eq!(inventory.pinned_exec_id, Some(job));
     }
 }

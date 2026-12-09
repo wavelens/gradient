@@ -25,7 +25,7 @@ pub mod vsock;
 pub mod writable_store;
 
 pub use addresses::{AddressLease, GuestAddresses, parse_guest_subnet, parse_guest_subnet_v6};
-pub use agent::{GUEST_BOOT_TIMEOUT, GuestBootError, ReadyAgent, wait_ready};
+pub use agent::{GUEST_BOOT_TIMEOUT, GuestBootError, ReadyAgent, wait_ready, wait_ready_host};
 pub use budget::{BudgetHold, GuestBudget};
 pub use config::{
     DeviceConfig, MountConfig, SopsSecretFileEntry, SupervisorConfig, VmConfig, check_device,
@@ -45,6 +45,6 @@ pub use supervisor::{
     guest_supervisor_directory_path,
     release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop, run_supervisor, usb_bus_id,
 };
-pub use unit::{GuestUnits, guest_id_of, unit_name};
+pub use unit::{GuestUnits, SystemdUnitControl, guest_id_of, unit_name};
 pub use vm_states::{VmStateChange, VmStates};
 pub use vsock::connect_vsock;

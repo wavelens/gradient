@@ -35,8 +35,10 @@ use super::channels::GuestChannelMux;
 use super::checkout::{WorkSource, checkout_work};
 use super::context::{ClusterContext, cluster_context, context_layers};
 use super::exec_messages::ExecInbox;
-use super::guest_console_oom_kill_reporter::GuestKernelOutOfMemoryKillLogScanner;
-use super::host::ExecHost;
+use super::guest_console_oom_kill_reporter::{
+    GuestKernelOutOfMemoryKillLogScanner, OutOfMemoryDetection,
+};
+use super::host::{ExecHost, ExecJobLocation, VmHostResources};
 use super::inventory::device_requests;
 use super::job_channels::JobChannels;
 use super::keep_vm::{KeepVmRunning, marker_file};
@@ -238,18 +240,24 @@ pub async fn execute(
         cluster,
         cluster_attempt_id,
     };
-    let source = guest_source(&run.job, host.config.allow_custom_images)?;
     program_store_path(&run.job.program)?;
-    let devices = run.reserve_devices()?;
+    let vm = match &host.location {
+        ExecJobLocation::WorkerHost(units) => {
+            return run.run_job_on_agent_unit(units, credentials, inbox).await;
+        }
+        ExecJobLocation::CloudHypervisor(vm) => vm,
+    };
+    let source = guest_source(&run.job, host.config.allow_custom_images)?;
+    let devices = run.reserve_devices(vm)?;
     let address = match held_address {
         Some(address) => Some(address),
-        None => run.lease_address()?,
+        None => run.lease_address(vm)?,
     };
-    let (mut guest, budget, image_root) = run.take_guest(source).await?;
+    let (mut guest, budget, image_root) = run.take_guest(vm, source).await?;
     let outcome = run
         .run_in_guest(&mut guest, &devices, address.as_ref(), credentials, inbox)
         .await;
-    host.pool
+    vm.pool
         .retire(guest, (devices, image_root, address, budget));
     outcome
 }
@@ -378,8 +386,8 @@ fn guest_boot_failure(error: GuestBootError) -> BuildError {
     }
 }
 
-pub(crate) fn lease_guest_address(host: &ExecHost) -> Result<AddressLease, BuildError> {
-    host.addresses
+pub(crate) fn lease_guest_address(vm: &VmHostResources) -> Result<AddressLease, BuildError> {
+    vm.addresses
         .lease()
         .ok_or_else(|| BuildError::transient(anyhow!(NO_FREE_ADDRESS)))
 }
@@ -406,7 +414,7 @@ pub struct GuestJob {
     pub channels: JobChannels,
     pub uploads: GuestUploads,
     pub keep_vm_running: KeepVmRunning,
-    pub kernel_out_of_memory_kill_log_scanner: GuestKernelOutOfMemoryKillLogScanner,
+    pub out_of_memory: OutOfMemoryDetection,
 }
 
 pub async fn finish<R: ExecReport>(
@@ -418,7 +426,7 @@ pub async fn finish<R: ExecReport>(
     let followed =
         change_lost_guest_agent_error_to_out_of_memory_failure_when_console_shows_oom_kills(
             followed,
-            &mut job.kernel_out_of_memory_kill_log_scanner,
+            &mut job.out_of_memory,
             reporter,
         )
         .await;
@@ -464,7 +472,7 @@ pub async fn follow<R: ExecReport>(
         channels,
         uploads,
         keep_vm_running,
-        kernel_out_of_memory_kill_log_scanner,
+        out_of_memory,
     } = job;
     let mut exited = None;
     loop {
@@ -527,11 +535,7 @@ pub async fn follow<R: ExecReport>(
                 }
                 exited = Some(code);
                 if code != 0 {
-                    kernel_out_of_memory_kill_log_scanner
-                        .log_kernel_out_of_memory_lines_and_return_if_guest_ran_out_of_memory(
-                            reporter,
-                        )
-                        .await;
+                    out_of_memory.check_and_report(reporter).await;
                 }
                 report_program_exit(reporter, code).await;
                 if keep_vm_running.requested() {
@@ -548,21 +552,18 @@ async fn change_lost_guest_agent_error_to_out_of_memory_failure_when_console_sho
     R: ExecReport,
 >(
     followed: Followed,
-    scanner: &mut GuestKernelOutOfMemoryKillLogScanner,
+    out_of_memory: &mut OutOfMemoryDetection,
     reporter: &mut R,
 ) -> Followed {
     let Followed::Ended(error) = followed else {
         return followed;
     };
-    if error.kind != BuildFailureKind::Transient
-        || !scanner
-            .log_kernel_out_of_memory_lines_and_return_if_guest_ran_out_of_memory(reporter)
-            .await
+    if error.kind != BuildFailureKind::Transient || !out_of_memory.check_and_report(reporter).await
     {
         return Followed::Ended(error);
     }
     Followed::Ended(BuildError::permanent(anyhow!(
-        scanner.out_of_memory_message()
+        out_of_memory.job_out_of_memory_message()
     )))
 }
 
@@ -738,16 +739,16 @@ async fn drain_until_exit<R: ExecReport>(agent: &mut AgentClient, reporter: &mut
     }
 }
 
-struct ExecRun<'a> {
-    host: &'a ExecHost,
-    job: ExecJob,
+pub(super) struct ExecRun<'a> {
+    pub(super) host: &'a ExecHost,
+    pub(super) job: ExecJob,
     project_uuid: Uuid,
-    token: SecretString,
-    secrets: Vec<GuestSecret>,
-    updater: &'a mut JobUpdater,
-    nix: StoreAccess<'a>,
-    abort: AbortSignal,
-    cluster: Option<ClusterContext>,
+    pub(super) token: SecretString,
+    pub(super) secrets: Vec<GuestSecret>,
+    pub(super) updater: &'a mut JobUpdater,
+    pub(super) nix: StoreAccess<'a>,
+    pub(super) abort: AbortSignal,
+    pub(super) cluster: Option<ClusterContext>,
     cluster_attempt_id: Option<String>,
 }
 
@@ -775,40 +776,40 @@ impl ExecRun<'_> {
         Ok(())
     }
 
-    fn reserve_devices(&self) -> Result<DeviceHold> {
+    fn reserve_devices(&self, vm: &VmHostResources) -> Result<DeviceHold> {
         check_requested_device_classes_are_configured_and_released_to_project(
             &self.host.config.devices,
             &self.job.requirement.devices,
             &self.project_uuid,
         )?;
         let requests = device_requests(&self.job.requirement.devices);
-        self.host
-            .devices
+        vm.devices
             .reserve(&requests)
             .ok_or_else(|| BuildError::transient(anyhow!("devices no longer free")).into())
     }
 
-    fn lease_address(&self) -> Result<Option<AddressLease>, BuildError> {
+    fn lease_address(&self, vm: &VmHostResources) -> Result<Option<AddressLease>, BuildError> {
         if !self.job.requirement.network {
             return Ok(None);
         }
-        lease_guest_address(self.host).map(Some)
+        lease_guest_address(vm).map(Some)
     }
 
     async fn take_guest(
         &mut self,
+        vm: &VmHostResources,
         source: GuestSource,
     ) -> Result<(Guest, BudgetHold, Option<GcRootHandle>)> {
         let job_id = self.updater.job_id.clone();
         let size = self.job.requirement.guest;
         let (booted, image_root) = match source {
             GuestSource::Warm => {
-                let warm = self.host.pool.take(job_id, size);
+                let warm = vm.pool.take(job_id, size);
                 (unless_aborted(&self.abort, warm).await?, None)
             }
             GuestSource::Custom(image) => {
                 let root = self.realise_image(&image).await?;
-                let custom = self.host.pool.boot_custom(&image, job_id, size);
+                let custom = vm.pool.boot_custom(&image, job_id, size);
                 (unless_aborted(&self.abort, custom).await?, Some(root))
             }
         };
@@ -816,7 +817,7 @@ impl ExecRun<'_> {
         Ok((guest, budget, image_root))
     }
 
-    async fn realise_image(&mut self, image: &Path) -> Result<GcRootHandle> {
+    pub(super) async fn realise_image(&mut self, image: &Path) -> Result<GcRootHandle> {
         let image = image.to_string_lossy();
         let root = self.nix.gcroots.add(&image).await;
         let abort = self.abort.clone();
@@ -857,7 +858,7 @@ impl ExecRun<'_> {
                 inbox.channels,
                 inbox.channel_read_totals_watch,
                 mux,
-                gradient_vm::guest_supervisor_directory_path(guest.id()),
+                Some(gradient_vm::guest_supervisor_directory_path(guest.id())),
             ),
             uploads: GuestUploads::new(
                 guest.dir().join("outputs"),
@@ -868,9 +869,11 @@ impl ExecRun<'_> {
                 self.job.keep_vm_running,
                 Some(marker_file(guest.dir())),
             ),
-            kernel_out_of_memory_kill_log_scanner: GuestKernelOutOfMemoryKillLogScanner::new(
-                &gradient_vm::guest_supervisor_directory_path(guest.id()),
-                guest.state().size.memory_mb,
+            out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
+                GuestKernelOutOfMemoryKillLogScanner::new(
+                    &gradient_vm::guest_supervisor_directory_path(guest.id()),
+                    guest.state().size.memory_mb,
+                ),
             ),
         };
         finish(&mut agent, &mut *self.updater, &mut job).await
@@ -971,7 +974,7 @@ impl ExecRun<'_> {
             .collect()
     }
 
-    fn run_job(
+    pub(super) fn run_job(
         &self,
         plugged: &PluggedDevices,
         mounts: &[(MountConfig, PathBuf)],
@@ -1086,12 +1089,12 @@ fn guest_mounts(mounts: &[(MountConfig, PathBuf)]) -> Vec<GuestMount> {
         .collect()
 }
 
-fn flake_dir_of(repository: &str) -> Result<String, BuildError> {
+pub(super) fn flake_dir_of(repository: &str) -> Result<String, BuildError> {
     let location = RepositoryLocation::check(repository).map_err(BuildError::permanent)?;
     Ok(location.flake_dir.unwrap_or_default().to_owned())
 }
 
-fn program_store_path(program: &str) -> Result<&str, BuildError> {
+pub(super) fn program_store_path(program: &str) -> Result<&str, BuildError> {
     let name = program
         .strip_prefix(STORE_DIR)
         .and_then(|rest| rest.split('/').next())
@@ -1223,7 +1226,7 @@ mod tests {
         let channel_read_totals_watch = watch::channel(GuestChannelReadBytesByChannelId::new()).1;
         (
             commands,
-            JobChannels::new(inbox, channel_read_totals_watch, mux, PathBuf::new()),
+            JobChannels::new(inbox, channel_read_totals_watch, mux, None),
         )
     }
 
@@ -1235,9 +1238,8 @@ mod tests {
             channels: job_channels(false).1,
             uploads: GuestUploads::new(PathBuf::new(), 1024),
             keep_vm_running: KeepVmRunning::new(watch::channel(false).1, false, None),
-            kernel_out_of_memory_kill_log_scanner: GuestKernelOutOfMemoryKillLogScanner::new(
-                Path::new(""),
-                500,
+            out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
+                GuestKernelOutOfMemoryKillLogScanner::new(Path::new(""), 500),
             ),
         }
     }
@@ -1521,9 +1523,8 @@ mod tests {
         )
         .unwrap();
         let mut job = GuestJob {
-            kernel_out_of_memory_kill_log_scanner: GuestKernelOutOfMemoryKillLogScanner::new(
-                dir.path(),
-                500,
+            out_of_memory: OutOfMemoryDetection::ScanKernelConsoleLog(
+                GuestKernelOutOfMemoryKillLogScanner::new(dir.path(), 500),
             ),
             ..unwatched_job()
         };
