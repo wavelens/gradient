@@ -2562,9 +2562,7 @@ async fn output_signed_before_signing_cache_subscription_disabled_is_served_and_
     case.finish().await;
 }
 
-#[tokio::test]
-async fn test_first_publish_page_of_two_skips_five_parent_builds_whose_dependency_outputs_are_only_in_unread_cache_and_signs_parent_build_h()
- {
+async fn start_signing_case_with_five_unreadable_before_signable() -> (Case, CacheId) {
     let (cache_owner_project_evaluation_id, stored_dependency_outputs_owner_evaluation_id, e1) = (
         EvaluationId::now_v7(),
         EvaluationId::now_v7(),
@@ -2618,6 +2616,50 @@ async fn test_first_publish_page_of_two_skips_five_parent_builds_whose_dependenc
         waiting_derivations.is_sorted(),
         "Five pending builds store their dependency outputs only as uploads in a cache that the signing project does not read. They sort before pending build H, whose dependency outputs are readable."
     );
+    (case, c1)
+}
+
+#[tokio::test]
+async fn publish_follows_cursor_to_parent_with_work() {
+    let (case, c1) = start_signing_case_with_five_unreadable_before_signable().await;
+
+    let (parent_builds, next_cursor) =
+        crate::claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
+            &case.ctx.worker_db,
+            DerivationId::nil(),
+            DerivationId::new(uuid::Uuid::max()),
+            1,
+            2,
+        )
+        .await
+        .expect("Read the parent build page");
+    case.graph
+        .publish_failure_page_size_and_waiting_parent_builds
+        .lock()
+        .derivation_builds_per_page = crate::claims::AdaptiveBatchSize(Some(1));
+    let round = run_publish_round(&case, None, 2).await;
+
+    assert_eq!(
+        (
+            parent_builds,
+            next_cursor.is_some(),
+            round.failure.is_none(),
+            round.failed_page_count,
+            case.signatures(I_OUT)
+                .await
+                .iter()
+                .any(|row| row.cache == c1 && row.signature.is_some()),
+        ),
+        (Vec::new(), true, true, 0, true),
+        "A page read that examines one derivation_build row finds no parent build but returns a cursor. A round that starts with one examined row per page read follows the cursor past the five parent builds without readable dependency outputs and signs I_OUT of parent build H."
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn test_first_publish_page_of_two_skips_five_parent_builds_whose_dependency_outputs_are_only_in_unread_cache_and_signs_parent_build_h()
+ {
+    let (case, c1) = start_signing_case_with_five_unreadable_before_signable().await;
 
     publish_one_parent_build_page(&case, None, 2).await;
 
@@ -3250,11 +3292,12 @@ async fn publish_round_without_parent_builds_after_deadline_does_not_wake_signat
 #[tokio::test]
 async fn signed_dependency_output_row_carries_cache_signing_time_public_key() {
     let (case, c1) = start_case_with_queued_parent_builds_and_signing_cache(1).await;
-    let parent_builds =
+    let (parent_builds, _) =
         crate::claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
             &case.ctx.worker_db,
             DerivationId::nil(),
             DerivationId::new(uuid::Uuid::max()),
+            crate::claims::INITIAL_PARENT_BUILD_PAGE_ROWS,
             2,
         )
         .await
@@ -3293,12 +3336,13 @@ async fn page_read_and_signing_select_return_while_graph_writer_is_down_only_ins
         .await
         .expect("The test killed the graph writer.");
 
-    let parent_builds = tokio::time::timeout(
+    let (parent_builds, _) = tokio::time::timeout(
         Duration::from_secs(5),
         crate::claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
             &case.ctx.worker_db,
             DerivationId::nil(),
             DerivationId::new(uuid::Uuid::max()),
+            crate::claims::INITIAL_PARENT_BUILD_PAGE_ROWS,
             2,
         ),
     )
@@ -3402,11 +3446,12 @@ async fn test_page_read_5s_signing_select_60s_statement_timeouts() {
 async fn sign_one_parent_build_page_dependency_outputs_without_insert(
     case: &Case,
 ) -> Vec<crate::claims::SignatureRowForGraphWriterInsert> {
-    let parent_builds =
+    let (parent_builds, _) =
         crate::claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
             &case.ctx.worker_db,
             DerivationId::nil(),
             DerivationId::new(uuid::Uuid::max()),
+            crate::claims::INITIAL_PARENT_BUILD_PAGE_ROWS,
             2,
         )
         .await

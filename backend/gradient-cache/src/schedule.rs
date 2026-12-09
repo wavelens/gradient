@@ -59,8 +59,7 @@ pub(crate) fn child_specs(state: &ServerState) -> Vec<ChildSpec> {
             period: secs(config.cache.sign_sweep_interval_secs),
             last_signing_pass_handled_parent_build_derivation_id: Default::default(),
             orphan_claim_repair_scan: Default::default(),
-            last_signing_batch_was_full: Default::default(),
-            last_signing_started_at: Default::default(),
+            startup_recheck_queued: Default::default(),
             last_complete_sweep_finished_at: Default::default(),
             last_full_parent_builds_publish_round_start: Default::default(),
             dependency_output_publish_requests: state

@@ -800,13 +800,14 @@ pub(crate) fn select_parent_build_derivation_ids_with_missing_dependency_output_
     )
 }
 
-fn build_parent_builds_with_unsigned_dependency_outputs_query(filter: &str) -> String {
+fn build_parent_builds_with_unsigned_dependency_outputs_query(
+    parent_build_relation: &str,
+) -> String {
     format!(
-        "SELECT p.derivation FROM derivation_build p \
+        "SELECT p.derivation FROM {parent_build_relation} p \
          WHERE p.status IN ({useful}) \
            AND EXISTS (SELECT 1 {live_jobs}) \
-           AND EXISTS ({parents_with_publish_work}) \
-           AND {filter}",
+           AND EXISTS ({parents_with_publish_work})",
         useful = crate::sql::status::build_in(&[
             gradient_entity::build::BuildStatus::Created,
             gradient_entity::build::BuildStatus::Queued,
@@ -823,12 +824,33 @@ fn build_parent_builds_with_unsigned_dependency_outputs_query(filter: &str) -> S
 }
 
 crate::sql_fn! {
-    SQL_LIST_PARENT_BUILD_DERIVATION_IDS_WITH_DEPENDENCY_OUTPUTS_TO_SIGN_PAGE = || {
-        build_parent_builds_with_unsigned_dependency_outputs_query(
-            "p.derivation > $1 AND p.derivation <= $2 ORDER BY p.derivation LIMIT $3",
-        )
-    },
-        params = [DerivationId, DerivationId, Int(1000)],
+    SQL_LIST_PARENT_BUILD_DERIVATION_IDS_WITH_DEPENDENCY_OUTPUTS_TO_SIGN_PAGE = || format!(
+        r#"
+WITH derivation_build_rows_after_cursor_this_publish_page AS MATERIALIZED (
+    SELECT examined.id, examined.derivation, examined.status FROM derivation_build examined
+    WHERE examined.derivation > $1 AND examined.derivation <= $2
+    ORDER BY examined.derivation LIMIT $3
+),
+parent_build_with_dependency_outputs_to_sign AS MATERIALIZED (
+    {parent_builds}
+    ORDER BY p.derivation LIMIT $4
+)
+SELECT coalesce((SELECT array_agg(derivation ORDER BY derivation)
+                 FROM parent_build_with_dependency_outputs_to_sign), '{{}}') AS parent_build_derivation_ids,
+       CASE
+           WHEN (SELECT count(*) FROM parent_build_with_dependency_outputs_to_sign) = $4
+               THEN (SELECT derivation FROM parent_build_with_dependency_outputs_to_sign
+                     ORDER BY derivation DESC LIMIT 1)
+           WHEN (SELECT count(*) FROM derivation_build_rows_after_cursor_this_publish_page) = $3
+               THEN (SELECT derivation FROM derivation_build_rows_after_cursor_this_publish_page
+                     ORDER BY derivation DESC LIMIT 1)
+       END AS next_page_after_derivation_id
+"#,
+        parent_builds = build_parent_builds_with_unsigned_dependency_outputs_query(
+            "derivation_build_rows_after_cursor_this_publish_page",
+        ),
+    ),
+        params = [DerivationId, DerivationId, Int(5000), Int(500)],
         tier = Bulk;
 }
 
@@ -838,24 +860,37 @@ pub async fn list_parent_build_derivation_ids_with_dependency_outputs_to_sign_pa
     db: &C,
     after: DerivationId,
     upto: DerivationId,
-    limit: usize,
-) -> Result<Vec<DerivationId>, DbErr> {
-    Ok(crate::graph::promotion::returned_derivations(
-        db.query_all_raw(
+    max_scanned_rows: usize,
+    page_size: usize,
+) -> Result<(Vec<DerivationId>, Option<DerivationId>), DbErr> {
+    let page_row = db
+        .query_one_raw(
             SQL_LIST_PARENT_BUILD_DERIVATION_IDS_WITH_DEPENDENCY_OUTPUTS_TO_SIGN_PAGE.bind([
                 after.into_inner().into(),
                 upto.into_inner().into(),
-                (limit as i64).into(),
+                (max_scanned_rows as i64).into(),
+                (page_size as i64).into(),
             ]),
         )
-        .await?,
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("parent build page result".into()))?;
+    let parent_derivation_ids: Vec<uuid::Uuid> =
+        page_row.try_get("", "parent_build_derivation_ids")?;
+    let after_id: Option<uuid::Uuid> = page_row.try_get("", "next_page_after_derivation_id")?;
+    Ok((
+        parent_derivation_ids
+            .into_iter()
+            .map(DerivationId::new)
+            .collect(),
+        after_id.map(DerivationId::new),
     ))
 }
 
 crate::sql_fn! {
-    SQL_LIST_REQUESTED_PARENT_BUILD_DERIVATION_IDS_WITH_DEPENDENCY_OUTPUTS_TO_SIGN = || {
-        build_parent_builds_with_unsigned_dependency_outputs_query("p.derivation = ANY($1::uuid[])")
-    },
+    SQL_LIST_REQUESTED_PARENT_BUILD_DERIVATION_IDS_WITH_DEPENDENCY_OUTPUTS_TO_SIGN = || format!(
+        "{parent_builds} AND p.derivation = ANY($1::uuid[])",
+        parent_builds = build_parent_builds_with_unsigned_dependency_outputs_query("derivation_build"),
+    ),
         params = [DerivationIds(500)],
         tier = Bulk;
 
@@ -4058,10 +4093,12 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             &fixture.db.connection(),
             DerivationId::new(uuid::Uuid::nil()),
             DerivationId::new(uuid::Uuid::max()),
+            5000,
             500,
         )
         .await
         .expect("Select a page of parent builds.")
+        .0
     }
 
     fn mark_parent_build_job_evaluation_completed_hours_ago(hours: u32) -> String {
@@ -4166,10 +4203,12 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
                 &fixture.db.connection(),
                 parents[0],
                 DerivationId::new(uuid::Uuid::max()),
+                5000,
                 1,
             )
             .await
-            .expect("Select a page of parent builds.");
+            .expect("Select a page of parent builds.")
+            .0;
         fixture.db.finish().await;
         assert_eq!(
             page_after_first_parent,
@@ -4261,10 +4300,12 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
                 &db.connection(),
                 after,
                 DerivationId::new(uuid::Uuid::max()),
+                5000,
                 2,
             )
             .await
-            .expect("Select a page of parent builds.");
+            .expect("Select a page of parent builds.")
+            .0;
             let rows =
                 load_stored_content_variants_and_reference_closure_to_sign_for_publishing_dependency_outputs_into_project_caches(
                     &db.connection(),

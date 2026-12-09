@@ -161,23 +161,36 @@ pub struct DependencyOutputPublishRoundResult {
 pub const PARENT_BUILD_SKIP_DURATION_AFTER_ONLY_PARENT_PAGE_PUBLISH_FAILURE: Duration =
     Duration::from_secs(600);
 
+pub(crate) const INITIAL_PARENT_BUILD_PAGE_ROWS: usize = 5000;
+
+#[derive(Debug, Default)]
+pub(crate) struct AdaptiveBatchSize(pub(crate) Option<usize>);
+
+impl AdaptiveBatchSize {
+    pub(crate) fn current_batch_size(&self, maximum: usize) -> usize {
+        let maximum = maximum.max(1);
+        self.0.unwrap_or(maximum).clamp(1, maximum)
+    }
+
+    pub(crate) fn double_on_success(&mut self, batch_size: usize, maximum: usize) {
+        self.0 = Some(batch_size.saturating_mul(2).min(maximum));
+    }
+
+    pub(crate) fn halve_size_on_failure(&mut self, failed_batch_size: usize) -> usize {
+        let halved_batch_size = (failed_batch_size / 2).max(1);
+        self.0 = Some(halved_batch_size);
+        halved_batch_size
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PublishFailurePageSizeAndWaitingParentBuilds {
-    pub(crate) parent_builds_per_page: Option<usize>,
+    pub(crate) parent_builds_per_page: AdaptiveBatchSize,
+    pub(crate) derivation_builds_per_page: AdaptiveBatchSize,
     pub(crate) set_aside_end_by_parent_build: HashMap<DerivationId, Instant>,
 }
 
 impl PublishFailurePageSizeAndWaitingParentBuilds {
-    pub(crate) fn next_page_size_after_failures(
-        &self,
-        maximum_parent_builds_per_page: usize,
-    ) -> usize {
-        let maximum = maximum_parent_builds_per_page.max(1);
-        self.parent_builds_per_page
-            .unwrap_or(maximum)
-            .clamp(1, maximum)
-    }
-
     pub(crate) fn drop_expired_set_asides_and_return_page_parent_builds_not_set_aside(
         &mut self,
         page: &[DerivationId],
@@ -216,8 +229,9 @@ pub(crate) async fn read_page_of_parent_builds_with_dependency_outputs_to_publis
     db: &WorkerDb,
     after: DerivationId,
     upto: DerivationId,
+    max_scanned_rows: usize,
     parent_builds_per_page: usize,
-) -> anyhow::Result<Vec<DerivationId>> {
+) -> anyhow::Result<(Vec<DerivationId>, Option<DerivationId>)> {
     let transaction = begin_read_only_transaction_and_set_statement_timeout(
         db,
         PARENT_BUILD_PAGE_READ_STATEMENT_TIMEOUT,
@@ -228,13 +242,14 @@ pub(crate) async fn read_page_of_parent_builds_with_dependency_outputs_to_publis
     )
     .await?
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let page =
         gradient_db::store_path_content_variant_trust::list_parent_build_derivation_ids_with_dependency_outputs_to_sign_page(
             &transaction,
             after,
             upto,
+            max_scanned_rows,
             parent_builds_per_page,
         )
         .await?;

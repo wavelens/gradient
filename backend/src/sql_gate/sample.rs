@@ -44,6 +44,9 @@ pub fn draw_sql(param: &Param) -> Option<&'static str> {
         Param::CachedPathHashes(_) => {
             "SELECT array_agg(hash) AS v FROM (SELECT hash FROM cached_path ORDER BY id LIMIT $1) s"
         }
+        Param::CachedPathSignatureIds(_) => {
+            "SELECT array_agg(id) AS v FROM (SELECT id FROM cached_path_signature ORDER BY id LIMIT $1) s"
+        }
         Param::SharedBuildId => "SELECT id AS v FROM derivation_build ORDER BY id LIMIT 1",
         Param::SharedBuildIds(_) => {
             "SELECT array_agg(id) AS v FROM (SELECT id FROM derivation_build ORDER BY id LIMIT $1) s"
@@ -125,6 +128,7 @@ fn shape(param: &Param) -> Option<Shape> {
         | Param::EvaluationIds(n)
         | Param::EntryPointIds(n)
         | Param::CachedPathIds(n)
+        | Param::CachedPathSignatureIds(n)
         | Param::CacheIds(n)
         | Param::ProjectIds(n)
         | Param::TaskIds(n) => Shape::Uuids(*n),

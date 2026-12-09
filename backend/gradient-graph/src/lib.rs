@@ -90,9 +90,14 @@ struct FailedPublishRoundPage {
 }
 
 enum PublishRoundChoiceAfterFailedPage {
-    SetAsideParentBuildAndMovePastPage(Vec<DerivationId>),
+    SetAsideParentBuildAndMovePastPage,
     RetryFromSameCursorWithHalfPageSize,
-    StopPublishRoundWithError(anyhow::Error),
+}
+
+enum PageOutcome {
+    NextDerivationId(Option<DerivationId>),
+    ReadPageAgain,
+    StopPublishWithError(anyhow::Error),
 }
 
 const MAX_PARENT_BUILDS_LISTED_IN_FAILED_PAGE_WARNING: usize = 20;
@@ -321,72 +326,32 @@ impl Graph {
             DerivationId::new(uuid::Uuid::max()),
         )];
         segments.extend(start.map(|start| (DerivationId::nil(), start)));
-        let segment_count = segments.len();
-        for (segment_index, (mut after, upto)) in segments.into_iter().enumerate() {
+        for (mut after, upto) in segments {
             loop {
-                let parent_builds_per_page = self
-                    .publish_failure_page_size_and_waiting_parent_builds
-                    .lock()
-                    .next_page_size_after_failures(maximum_parent_builds_per_page);
-                let page = match self
-                    .read_parent_build_page_sign_dependency_outputs_and_send_insert_to_graph_writer(
+                match self
+                    .sign_build_dependency_outputs_page(
                         ctx,
                         after,
                         upto,
-                        parent_builds_per_page,
+                        maximum_parent_builds_per_page,
                         &mut round,
                     )
                     .await
                 {
-                    Ok(page) => {
-                        self.publish_failure_page_size_and_waiting_parent_builds
-                            .lock()
-                            .parent_builds_per_page = Some(
-                            parent_builds_per_page
-                                .saturating_mul(2)
-                                .min(maximum_parent_builds_per_page),
-                        );
-                        page
+                    PageOutcome::NextDerivationId(None) => break,
+                    PageOutcome::NextDerivationId(Some(after_derivation_id)) => {
+                        after = after_derivation_id;
                     }
-                    Err(failed_page) => {
-                        round.failed_page_count += 1;
-                        match self.log_failed_publish_page_and_decide_round_next_step(
-                            failed_page,
-                            parent_builds_per_page,
-                            &mut round,
-                        ) {
-                            PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage(
-                                page,
-                            ) => page,
-                            PublishRoundChoiceAfterFailedPage::RetryFromSameCursorWithHalfPageSize => {
-                                if Instant::now() >= deadline {
-                                    round.stopped_at_deadline_with_parent_builds_remaining = true;
-                                    ctx.queue_request_signature_sweep_to_check_all_parent_builds();
-                                    return round;
-                                }
-                                continue;
-                            }
-                            PublishRoundChoiceAfterFailedPage::StopPublishRoundWithError(error) => {
-                                round.failure = Some(error);
-                                return round;
-                            }
-                        }
+                    PageOutcome::ReadPageAgain => {}
+                    PageOutcome::StopPublishWithError(error) => {
+                        round.failure = Some(error);
+                        return round;
                     }
-                };
-                let Some(&page_last) = page.last() else {
-                    break;
-                };
-                round.last_handled_parent_build_id = Some(page_last);
-                after = page_last;
-                let page_was_full = page.len() >= parent_builds_per_page;
-                let parent_builds_may_be_left = page_was_full || segment_index + 1 < segment_count;
-                if parent_builds_may_be_left && Instant::now() >= deadline {
+                }
+                if Instant::now() >= deadline {
                     round.stopped_at_deadline_with_parent_builds_remaining = true;
                     ctx.queue_request_signature_sweep_to_check_all_parent_builds();
                     return round;
-                }
-                if !page_was_full {
-                    break;
                 }
             }
         }
@@ -403,15 +368,6 @@ impl Graph {
         if self.stub {
             return Ok(round);
         }
-        let unfinished =
-            |error, parent_builds: &[DerivationId]| UnfinishedRequestsError {
-                error,
-                unfinished: gradient_db::DependencyOutputSigningRequest {
-                    parent_build_derivation_ids_to_check_for_dependency_outputs_to_sign:
-                        parent_builds.iter().copied().collect(),
-                    ..Default::default()
-                },
-            };
         let Some(ctx) = self.ctx.get() else {
             return Err(UnfinishedRequestsError {
                 error: anyhow::anyhow!("graph writer never started"),
@@ -448,7 +404,8 @@ impl Graph {
             let parent_builds_per_page = self
                 .publish_failure_page_size_and_waiting_parent_builds
                 .lock()
-                .next_page_size_after_failures(maximum_parent_builds_per_page);
+                .parent_builds_per_page
+                .current_batch_size(maximum_parent_builds_per_page);
             let (page, rest) = remaining.split_at(parent_builds_per_page.min(remaining.len()));
             match self
                 .sign_parent_build_page_dependency_outputs_and_send_insert_to_graph_writer(
@@ -458,32 +415,22 @@ impl Graph {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(()) => {
                     self.publish_failure_page_size_and_waiting_parent_builds
                         .lock()
-                        .parent_builds_per_page = Some(
-                        parent_builds_per_page
-                            .saturating_mul(2)
-                            .min(maximum_parent_builds_per_page),
-                    );
+                        .parent_builds_per_page
+                        .double_on_success(parent_builds_per_page, maximum_parent_builds_per_page);
                     remaining = rest;
                 }
                 Err(failed_page) => {
                     round.failed_page_count += 1;
-                    match self.log_failed_publish_page_and_decide_round_next_step(
-                        failed_page,
-                        parent_builds_per_page,
-                        &mut round,
-                    ) {
-                        PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage(
-                            _,
-                        ) => {
+                    match self
+                        .log_failed_publish_page_and_decide_round_next_step(failed_page, &mut round)
+                    {
+                        PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage => {
                             remaining = rest;
                         }
                         PublishRoundChoiceAfterFailedPage::RetryFromSameCursorWithHalfPageSize => {}
-                        PublishRoundChoiceAfterFailedPage::StopPublishRoundWithError(error) => {
-                            return Err(unfinished(error, remaining));
-                        }
                     }
                 }
             }
@@ -491,30 +438,107 @@ impl Graph {
         Ok(round)
     }
 
-    async fn read_parent_build_page_sign_dependency_outputs_and_send_insert_to_graph_writer(
+    async fn sign_build_dependency_outputs_page(
         &self,
         ctx: &DbContext,
         after: DerivationId,
         upto: DerivationId,
-        parent_builds_per_page: usize,
+        maximum_parent_builds_per_page: usize,
         round: &mut DependencyOutputPublishRoundResult,
-    ) -> Result<Vec<DerivationId>, FailedPublishRoundPage> {
-        let page = claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
-            &ctx.worker_db,
-            after,
-            upto,
-            parent_builds_per_page,
-        )
-        .await
-        .map_err(|error| FailedPublishRoundPage {
-            page: Vec::new(),
-            published_parent_builds: Vec::new(),
-            error,
-        })?;
-        self.sign_parent_build_page_dependency_outputs_and_send_insert_to_graph_writer(
-            ctx, page, round,
-        )
-        .await
+    ) -> PageOutcome {
+        let (derivation_builds_per_page, parent_builds_per_page) = {
+            let failure_state = self
+                .publish_failure_page_size_and_waiting_parent_builds
+                .lock();
+            (
+                failure_state
+                    .derivation_builds_per_page
+                    .current_batch_size(claims::INITIAL_PARENT_BUILD_PAGE_ROWS),
+                failure_state
+                    .parent_builds_per_page
+                    .current_batch_size(maximum_parent_builds_per_page),
+            )
+        };
+        let parent_builds_page =
+            claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
+                &ctx.worker_db,
+                after,
+                upto,
+                derivation_builds_per_page,
+                parent_builds_per_page,
+            )
+            .await;
+        let (page, after_derivation_id) = match parent_builds_page {
+            Ok(parent_builds_page) => {
+                self.publish_failure_page_size_and_waiting_parent_builds
+                    .lock()
+                    .derivation_builds_per_page
+                    .double_on_success(
+                        derivation_builds_per_page,
+                        claims::INITIAL_PARENT_BUILD_PAGE_ROWS,
+                    );
+                parent_builds_page
+            }
+            Err(error) => {
+                round.failed_page_count += 1;
+                return self
+                    .halve_page_builds_after_read_failure(error, derivation_builds_per_page);
+            }
+        };
+        let last_handled_derivation_id = after_derivation_id.or_else(|| page.last().copied());
+        match self
+            .sign_parent_build_page_dependency_outputs_and_send_insert_to_graph_writer(
+                ctx, page, round,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.publish_failure_page_size_and_waiting_parent_builds
+                    .lock()
+                    .parent_builds_per_page
+                    .double_on_success(parent_builds_per_page, maximum_parent_builds_per_page);
+                round.last_handled_parent_build_id =
+                    last_handled_derivation_id.or(round.last_handled_parent_build_id);
+                PageOutcome::NextDerivationId(after_derivation_id)
+            }
+            Err(failed_page) => {
+                round.failed_page_count += 1;
+                match self.log_failed_publish_page_and_decide_round_next_step(failed_page, round) {
+                    PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage => {
+                        round.last_handled_parent_build_id =
+                            last_handled_derivation_id.or(round.last_handled_parent_build_id);
+                        PageOutcome::NextDerivationId(after_derivation_id)
+                    }
+                    PublishRoundChoiceAfterFailedPage::RetryFromSameCursorWithHalfPageSize => {
+                        PageOutcome::ReadPageAgain
+                    }
+                }
+            }
+        }
+    }
+
+    fn halve_page_builds_after_read_failure(
+        &self,
+        error: anyhow::Error,
+        rows_per_page: usize,
+    ) -> PageOutcome {
+        if rows_per_page <= 1 {
+            return PageOutcome::StopPublishWithError(error);
+        }
+        let half_examined_rows_per_page = self
+            .publish_failure_page_size_and_waiting_parent_builds
+            .lock()
+            .derivation_builds_per_page
+            .halve_size_on_failure(rows_per_page);
+        let (error_kind, sqlstate) =
+            gradient_db::database_error_kind_text_and_sqlstate_for_warning_log(&error);
+        tracing::warn!(
+            derivation_builds_per_page = half_examined_rows_per_page,
+            error_kind,
+            sqlstate = ?sqlstate,
+            "publish of dependency outputs: page read failed, retrying from the same cursor and examining fewer derivation_build rows per page"
+        );
+        PageOutcome::ReadPageAgain
     }
 
     async fn sign_parent_build_page_dependency_outputs_and_send_insert_to_graph_writer(
@@ -522,7 +546,7 @@ impl Graph {
         ctx: &DbContext,
         page: Vec<DerivationId>,
         round: &mut DependencyOutputPublishRoundResult,
-    ) -> Result<Vec<DerivationId>, FailedPublishRoundPage> {
+    ) -> Result<(), FailedPublishRoundPage> {
         let published_parent_builds = self
             .publish_failure_page_size_and_waiting_parent_builds
             .lock()
@@ -531,7 +555,7 @@ impl Graph {
                 Instant::now(),
             );
         if published_parent_builds.is_empty() {
-            return Ok(page);
+            return Ok(());
         }
         let publish = async {
             let signed_dependency_output_rows_to_insert =
@@ -549,20 +573,16 @@ impl Graph {
             }
             anyhow::Ok(())
         };
-        match publish.await {
-            Ok(()) => Ok(page),
-            Err(error) => Err(FailedPublishRoundPage {
-                page,
-                published_parent_builds,
-                error,
-            }),
-        }
+        publish.await.map_err(|error| FailedPublishRoundPage {
+            page,
+            published_parent_builds,
+            error,
+        })
     }
 
     fn log_failed_publish_page_and_decide_round_next_step(
         &self,
         failed_page: FailedPublishRoundPage,
-        parent_builds_per_page: usize,
         round: &mut DependencyOutputPublishRoundResult,
     ) -> PublishRoundChoiceAfterFailedPage {
         let FailedPublishRoundPage {
@@ -595,18 +615,11 @@ impl Graph {
                 sqlstate = ?sqlstate,
                 "publish of dependency outputs: failure in a page of one parent build. Set this parent build aside for a waiting period. Skip it and move on."
             );
-            return PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage(page);
+            return PublishRoundChoiceAfterFailedPage::SetAsideParentBuildAndMovePastPage;
         }
-        if page.is_empty() && parent_builds_per_page <= 1 {
-            return PublishRoundChoiceAfterFailedPage::StopPublishRoundWithError(error);
-        }
-        let failed_page_size = if page.is_empty() {
-            parent_builds_per_page
-        } else {
-            page.len()
-        };
-        let smaller_parent_builds_per_page = (failed_page_size / 2).max(1);
-        failure_state.parent_builds_per_page = Some(smaller_parent_builds_per_page);
+        let smaller_parent_builds_per_page = failure_state
+            .parent_builds_per_page
+            .halve_size_on_failure(page.len());
         tracing::warn!(
             parent_builds = ?&page[..page.len().min(MAX_PARENT_BUILDS_LISTED_IN_FAILED_PAGE_WARNING)],
             parent_build_count = page.len(),
@@ -866,7 +879,6 @@ mod tests {
                     published_parent_builds: page[..1].to_vec(),
                     error: anyhow::anyhow!(database_error_text),
                 },
-                1,
                 &mut round,
             );
             graph.log_failed_publish_page_and_decide_round_next_step(
@@ -875,7 +887,6 @@ mod tests {
                     published_parent_builds: page.clone(),
                     error: anyhow::anyhow!(database_error_text),
                 },
-                25,
                 &mut round,
             );
         });

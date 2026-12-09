@@ -1230,11 +1230,12 @@ async fn test_failed_signing_transaction_still_commits_demotion_of_completed_bui
         start_case_with_completed_dependency_without_stored_output_and_completed_dependency_with_stored_output()
             .await;
 
-    let parent_builds =
+    let (parent_builds, _) =
         crate::claims::read_page_of_parent_builds_with_dependency_outputs_to_publish(
             &case.ctx.worker_db,
             DerivationId::nil(),
             DerivationId::new(uuid::Uuid::max()),
+            crate::claims::INITIAL_PARENT_BUILD_PAGE_ROWS,
             gradient_db::caches::demotion::MAX_PUBLISHED_PARENT_BUILDS_PER_SIGNING_PASS,
         )
         .await
