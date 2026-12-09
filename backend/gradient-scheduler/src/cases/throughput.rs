@@ -698,8 +698,7 @@ async fn time_pass_steps(s: &crate::Scheduler, test: &str) {
     .await;
     median_of(test, "build history refresh", || async {
         s.scoring
-            .build_history
-            .refresh(&s.db.worker_db)
+            .refresh_build_history(&s.db.worker_db)
             .await
             .expect("history refresh");
         let _ = s.scoring.build_history.take_changes();
@@ -1058,8 +1057,7 @@ async fn seed_busy_evaluations_with_build_history(case: &SchedulerCase) {
 async fn time_m5_pass_steps(s: &crate::Scheduler) {
     let first_load = Instant::now();
     s.scoring
-        .build_history
-        .refresh(&s.db.worker_db)
+        .refresh_build_history(&s.db.worker_db)
         .await
         .expect("history loads");
     println!(

@@ -434,6 +434,88 @@ async fn fixed_secs_per_transfer(
     Ok(fixed_transfer_secs(row.small_spans, row.fixed_secs))
 }
 
+#[derive(Debug, FromQueryResult)]
+struct SlowdownPerBuildFitRow {
+    worker_id: Option<String>,
+    fit_row_count: i64,
+    slope: Option<f64>,
+}
+
+gradient_db::sql! {
+    CONCURRENT_BUILD_SLOWDOWN_FIT = r#"
+        WITH measured AS (
+          SELECT worker_id, architecture, pname, concurrent_builds,
+                 build_time_ms::float8 AS build_ms,
+                 MIN(concurrent_builds) OVER same_pname AS lowest_concurrency,
+                 MAX(concurrent_builds) OVER same_pname AS highest_concurrency
+          FROM derivation_metric
+          WHERE created_at >= $1 AND pname IS NOT NULL AND NOT oom_killed
+            AND build_time_ms > 0 AND concurrent_builds >= 0
+          WINDOW same_pname AS (PARTITION BY architecture, pname)
+        ),
+        relative AS (
+          SELECT worker_id, concurrent_builds::float8 AS concurrency,
+                 build_ms / AVG(build_ms) FILTER (WHERE concurrent_builds = lowest_concurrency)
+                   OVER (PARTITION BY architecture, pname) AS relative_build_time
+          FROM measured
+          WHERE lowest_concurrency < highest_concurrency
+        )
+        SELECT worker_id,
+               COUNT(*)::bigint AS fit_row_count,
+               regr_slope(relative_build_time, concurrency)::float8 AS slope
+        FROM relative
+        GROUP BY GROUPING SETS ((worker_id), ())
+    "#,
+        params = [Now];
+}
+
+const SLOWDOWN_HISTORY_WINDOW_HOURS: i64 = 24;
+const MIN_ROWS_FOR_SLOWDOWN_SLOPE: i64 = 20;
+const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LearnedBuildSlopes {
+    pub contention_per_worker: HashMap<String, f64>,
+    pub fallback_slowdown_per_extra_build: Option<f64>,
+}
+
+fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
+    if row.fit_row_count < MIN_ROWS_FOR_SLOWDOWN_SLOPE {
+        return None;
+    }
+    let slope = row.slope.filter(|s| s.is_finite())?;
+    Some(slope.clamp(0.0, MAX_BUILD_CONTENTION_PER_BUILD))
+}
+
+fn learned_build_slopes(rows: Vec<SlowdownPerBuildFitRow>) -> LearnedBuildSlopes {
+    let mut learned = LearnedBuildSlopes::default();
+    for row in rows {
+        let Some(slope) = trusted_slowdown_slope(&row) else {
+            continue;
+        };
+        match row.worker_id {
+            Some(worker_id) => {
+                learned.contention_per_worker.insert(worker_id, slope);
+            }
+            None => learned.fallback_slowdown_per_extra_build = Some(slope),
+        }
+    }
+    learned
+}
+
+async fn concurrent_build_slowdown_fit(
+    db: &impl ConnectionTrait,
+    now: chrono::NaiveDateTime,
+) -> Result<LearnedBuildSlopes, DbErr> {
+    let since = now - chrono::Duration::hours(SLOWDOWN_HISTORY_WINDOW_HOURS);
+    let rows = SlowdownPerBuildFitRow::find_by_statement(
+        CONCURRENT_BUILD_SLOWDOWN_FIT.bind([since.into()]),
+    )
+    .all(db)
+    .await?;
+    Ok(learned_build_slopes(rows))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LearnedTransfers {
     pub cost: StorageTransferCost,
@@ -598,6 +680,7 @@ pub struct LongWindowFits {
     pub uploads: CachedQuery<LearnedTransfers>,
     pub downloads: CachedQuery<LearnedTransfers>,
     pub compression_ratio: CachedQuery<Option<f64>>,
+    pub parallel_slowdown: CachedQuery<LearnedBuildSlopes>,
     eval_ram: CachedQuery<Vec<EvalHistoryRow>>,
     eval_durations: CachedQuery<Vec<EvalDurationRow>>,
 }
@@ -612,7 +695,22 @@ impl LongWindowFits {
     ) {
         self.refresh_stale_transfer_costs(db, now, reuse_period)
             .await;
+        self.refresh_stale_parallel_slowdown(db, now, reuse_period)
+            .await;
         self.refresh_stale_eval_history(db, now, reuse_period).await;
+    }
+
+    pub async fn refresh_stale_parallel_slowdown(
+        &mut self,
+        db: &impl ConnectionTrait,
+        now: chrono::NaiveDateTime,
+        reuse_period: std::time::Duration,
+    ) {
+        if self.parallel_slowdown.is_stale(now, reuse_period) {
+            let fit = concurrent_build_slowdown_fit(db, now).await;
+            self.parallel_slowdown
+                .store_or_keep(now, fit, "parallel build slowdown fit");
+        }
     }
 
     pub async fn refresh_stale_transfer_costs(
@@ -776,6 +874,11 @@ pub async fn compute_instance_context(
         download_slots: counts.download_slots,
         upload_slots: counts.upload_slots,
         storage_backlog_limit_secs: counts.storage_backlog_limit_secs,
+        contention_per_worker: fits.parallel_slowdown.value.contention_per_worker.clone(),
+        fallback_slowdown_per_extra_build: fits
+            .parallel_slowdown
+            .value
+            .fallback_slowdown_per_extra_build,
         ..Default::default()
     }
 }
@@ -1282,6 +1385,81 @@ mod tests {
         };
 
         assert_eq!(expected_ms(&history, task, FETCH), Some(10_000));
+    }
+
+    async fn insert_build_metrics(
+        conn: &impl ConnectionTrait,
+        builds: impl IntoIterator<Item = (&'static str, i32, i64)>,
+    ) {
+        use gradient_entity::derivation_metric;
+        use gradient_entity::ids::DerivationMetricId;
+        use gradient_types::ids::DerivationId;
+
+        for (pname, concurrent_builds, build_time_ms) in builds {
+            let row = derivation_metric::Model {
+                id: DerivationMetricId::now_v7(),
+                derivation: DerivationId::now_v7(),
+                architecture: "x86_64-linux".into(),
+                pname: Some(pname.into()),
+                worker_id: "w1".into(),
+                build_time_ms: Some(build_time_ms),
+                concurrent_builds: Some(concurrent_builds),
+                output_count: 1,
+                created_at: gradient_types::now() - chrono::Duration::minutes(10),
+                ..Default::default()
+            };
+            gradient_db::rows::insert::<derivation_metric::Entity, _>(conn, row)
+                .await
+                .expect("the metric row is written");
+        }
+    }
+
+    fn runs_of(
+        pname: &'static str,
+        concurrent_builds: i32,
+        build_time_ms: i64,
+    ) -> [(&'static str, i32, i64); 4] {
+        [(pname, concurrent_builds, build_time_ms); 4]
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_learns_eight_percent_per_build() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let fleet = learned
+            .fallback_slowdown_per_extra_build
+            .expect("a fleet slope");
+        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
+        let worker = learned.contention_per_worker["w1"];
+        assert!((0.075..=0.085).contains(&worker), "worker slope {worker}");
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_needs_two_concurrency_levels() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            insert_build_metrics(&conn, runs_of(pname, 5, ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 5, ms * 2)).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert_eq!(learned.fallback_slowdown_per_extra_build, None);
+        assert!(learned.contention_per_worker.is_empty());
+        db.finish().await;
     }
 
     const REUSE: std::time::Duration = std::time::Duration::from_secs(300);

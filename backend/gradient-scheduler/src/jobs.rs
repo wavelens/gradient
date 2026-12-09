@@ -635,17 +635,24 @@ fn reserves_ram_while_held(job: &PendingJob, now: chrono::NaiveDateTime) -> bool
         || held_secs >= gradient_pool::score::weights::HELD_BUILD_RESERVES_RAM_AFTER_SECS
 }
 
-fn worker_context_of(caps: Option<&WorkerCaps>) -> WorkerContext<'_> {
+fn worker_context_of<'a>(
+    worker_id: Option<&'a str>,
+    caps: Option<&'a WorkerCaps>,
+) -> WorkerContext<'a> {
     match caps {
         Some(c) => WorkerContext {
             architectures: &c.architectures,
             system_features: &c.system_features,
             fetches_flakes: c.capabilities.network,
             metrics: c.metrics,
+            worker_id,
             exec: c.exec.as_ref(),
             rejected_job_ids: None,
         },
-        None => WorkerContext::default(),
+        None => WorkerContext {
+            worker_id,
+            ..WorkerContext::default()
+        },
     }
 }
 
@@ -1142,7 +1149,7 @@ impl JobTracker {
         let rejected = self.rejected_job_ids(worker_id, Instant::now());
         let alone = WorkerContext {
             rejected_job_ids: Some(&rejected),
-            ..worker_context_of(caps)
+            ..worker_context_of(Some(worker_id), caps)
         };
         let waiting = builds
             .then(|| {
@@ -1420,7 +1427,7 @@ impl JobTracker {
             .map(|(other, rejected)| {
                 let alone = WorkerContext {
                     rejected_job_ids: Some(rejected),
-                    ..worker_context_of(other.caps.as_ref())
+                    ..worker_context_of(Some(&other.worker_id), other.caps.as_ref())
                 };
                 self.beside_waiting_build(&other.worker_id, alone)
             })
@@ -1584,7 +1591,7 @@ impl JobTracker {
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> AssignmentRecord {
-        let worker_ctx = worker_context_of(caps);
+        let worker_ctx = worker_context_of(None, caps);
         let score = score_worker_job_by_missing_inputs(local_store, job);
         let shares = self.project_work_shares(policy, instance);
         let sc = self.score_job(

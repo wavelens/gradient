@@ -32,4 +32,14 @@ impl Scoring {
             build_history: Arc::new(BuildHistory::new_with_retention_days(retention_days)),
         }
     }
+
+    pub(crate) async fn refresh_build_history(
+        &self,
+        db: &impl sea_orm::ConnectionTrait,
+    ) -> Result<(), sea_orm::DbErr> {
+        let slowdown_per_extra_build = self.instance.load().slowdown_per_extra_build(None);
+        self.build_history
+            .refresh(db, slowdown_per_extra_build)
+            .await
+    }
 }
