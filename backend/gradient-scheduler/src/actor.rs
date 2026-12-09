@@ -462,8 +462,7 @@ pub struct SchedulerCore {
     policy: Arc<dyn ScoringPolicy>,
     idle: crate::cluster::IdleSlots,
     reservation: Option<crate::cluster::Reservation>,
-    unmeasured_build_ram_mb: u64,
-    storage_backlog_limit_secs: u64,
+    latest_instance_snapshot: Arc<InstanceContext>,
     signal_idle_workers_after_message: bool,
 }
 
@@ -491,7 +490,9 @@ impl SchedulerCore {
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
         let left = self.pool.enter_stage(worker, job_id, stage);
-        if left == Some(BuildStage::Prefetch) && self.storage_backlog_limit_secs > 0 {
+        if left == Some(BuildStage::Prefetch)
+            && self.latest_instance_snapshot.storage_backlog_limit_secs > 0
+        {
             self.request_idle_worker_signal();
         }
     }
@@ -551,9 +552,22 @@ impl SchedulerCore {
         job_id: &str,
         kind: JobKind,
         ram_need: gradient_pool::score::RamNeed,
+        reserved_cpu_millicores: u32,
     ) {
-        let reserved_ram_mb = ram_need.reserved_mb(self.unmeasured_build_ram_mb);
-        self.pool.assign_job(worker, job_id, kind, reserved_ram_mb);
+        let reserved_ram_mb =
+            ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
+        self.pool.assign_job(
+            worker,
+            job_id,
+            kind,
+            reserved_ram_mb,
+            reserved_cpu_millicores,
+        );
+    }
+
+    fn expected_millicores_on(&self, worker: &str, job: &PendingJob) -> u32 {
+        let full_cores = self.pool.metrics_for(worker).map_or(0, |m| m.full_cores());
+        job.expected_millicores(&self.latest_instance_snapshot, full_cores)
     }
 
     fn return_to_pending(&mut self, job_ids: &[String]) {
@@ -705,12 +719,13 @@ impl SchedulerCore {
             let job_id = reattached.job_id.clone();
             let kind = reattached.job.job_kind();
             let ram_need = reattached.job.ram_need_with(None, false);
+            let millicores = self.expected_millicores_on(worker, &reattached.job);
             let held = match &reattached.job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
                 PendingJob::Eval(_) | PendingJob::Build(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
-                self.occupy(worker, &job_id, kind, ram_need);
+                self.occupy(worker, &job_id, kind, ram_need, millicores);
                 if let Some((devices, guest)) = held {
                     self.pool.hold_exec(worker, &job_id, devices, guest);
                 }
@@ -897,9 +912,8 @@ impl SchedulerCore {
             return AssignOutcome::Nothing;
         }
         let policy = Arc::clone(&self.policy);
-        let instance = self.with_live_transfers(instance);
-        self.unmeasured_build_ram_mb = instance.unmeasured_build_ram_mb();
-        self.storage_backlog_limit_secs = instance.storage_backlog_limit_secs;
+        let instance = Arc::new(self.with_live_transfers(instance));
+        self.latest_instance_snapshot = Arc::clone(&instance);
         let exec_peers = self.warm_exec_peers(worker, kind);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -933,11 +947,13 @@ impl SchedulerCore {
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
+                let millicores = self.expected_millicores_on(worker, &assignment.pending);
                 self.occupy(
                     worker,
                     assignment.job_id(),
                     assignment.pending.job_kind(),
                     assignment.ram_need,
+                    millicores,
                 );
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
                     self.pool.hold_exec(
@@ -1027,9 +1043,8 @@ impl SchedulerCore {
             .collect();
 
         let policy = Arc::clone(&self.policy);
-        let instance = self.with_live_transfers(instance);
-        self.unmeasured_build_ram_mb = instance.unmeasured_build_ram_mb();
-        self.storage_backlog_limit_secs = instance.storage_backlog_limit_secs;
+        let instance = Arc::new(self.with_live_transfers(instance));
+        self.latest_instance_snapshot = Arc::clone(&instance);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
@@ -1085,7 +1100,8 @@ impl SchedulerCore {
         for s in &seats {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
             let need = s.job.ram_need_with(s.record.choice, false);
-            self.occupy(&s.worker, &s.key, s.job.job_kind(), need);
+            let millicores = self.expected_millicores_on(&s.worker, &s.job);
+            self.occupy(&s.worker, &s.key, s.job.job_kind(), need, millicores);
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
                 self.pool.hold_exec(
                     &s.worker,
@@ -1224,8 +1240,7 @@ impl Actor for CoreActor {
             policy: args.policy,
             idle: Default::default(),
             reservation: None,
-            unmeasured_build_ram_mb: 0,
-            storage_backlog_limit_secs: 0,
+            latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
         })
     }
@@ -1530,7 +1545,7 @@ impl Actor for CoreActor {
                 let claimed = core.pool.has_capacity(&worker, &JobKind::Build);
                 if claimed {
                     let key = crate::input_waits::input_fetch_key(&fetch_id);
-                    core.pool.assign_job(&worker, &key, JobKind::Build, 0);
+                    core.pool.assign_job(&worker, &key, JobKind::Build, 0, 0);
                     core.pool.signal(&worker, signal);
                 }
                 let _ = reply.send(claimed);
@@ -1904,8 +1919,7 @@ mod tests {
             policy: gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware),
             idle: Default::default(),
             reservation: None,
-            unmeasured_build_ram_mb: 0,
-            storage_backlog_limit_secs: 0,
+            latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
         };
         let caps = GradientCapabilities {
@@ -2204,6 +2218,57 @@ mod tests {
             Some(&128_000),
             "The peak RAM of the lost build can't exceed the RAM that the worker reported."
         );
+    }
+
+    #[test]
+    fn reclaimed_running_build_keeps_its_core_reservation() {
+        use gradient_pool::score::Windowed;
+        let mut core = core_with_a_128_gb_worker();
+        let sixteen_cores = || gradient_pool::WorkerProfile {
+            architectures: vec!["x86_64-linux".into()],
+            max_concurrent_builds: 32,
+            cpu_count: 16,
+            ram_total_mb: 128_000,
+            ..Default::default()
+        };
+        core.pool.update_capabilities("w1", sixteen_cores());
+        core.pool.set_reclaims_jobs("w1", true);
+        pending_heavy_build(&mut core, 2_000);
+        let over_a_day = |mean| Windowed {
+            w24h: Some(mean),
+            ..Windowed::default()
+        };
+        let fleet_averaging_three_cores = InstanceContext {
+            cpu_time_ms: over_a_day(90_000.0),
+            build_time_ms: over_a_day(30_000.0),
+            ..InstanceContext::default()
+        };
+        let running_build_millicores = |core: &SchedulerCore| {
+            core.pool
+                .metrics_for("w1")
+                .map(|m| m.running_build_millicores)
+        };
+        let AssignOutcome::Assigned(assignment) =
+            core.assign("w1", &JobKind::Build, &fleet_averaging_three_cores)
+        else {
+            panic!("the build is assigned");
+        };
+        assert_eq!(running_build_millicores(&core), Some(3_000));
+
+        core.unregister("w1", Duration::from_secs(60), &HashSet::new());
+        let caps = GradientCapabilities {
+            build: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("w1".into(), caps, ProjectAccess::AllProjects, port().0);
+        core.pool.update_capabilities("w1", sixteen_cores());
+        let taken = core
+            .tracker
+            .take_reclaimable("w1", &[assignment.assignment_id()]);
+        core.restore("w1", taken.reattached);
+
+        assert_eq!(running_build_millicores(&core), Some(3_000));
     }
 
     #[test]

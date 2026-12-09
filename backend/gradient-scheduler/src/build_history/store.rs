@@ -277,6 +277,8 @@ mod tests {
                 cores: Some(cores),
                 peak_ram_mb: Some(100_000),
                 build_ms: (!oom).then_some(1.0),
+                reported_build_ms: (!oom).then_some(1.0),
+                cpu_time_ms: None,
                 output_nar_bytes: None,
                 upload_ms: None,
                 lower_bound: oom,

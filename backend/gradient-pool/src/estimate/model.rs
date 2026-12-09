@@ -23,16 +23,22 @@ enum Target {
     BuildTime,
     OutputNar,
     UploadTime,
+    AverageCores,
 }
 
 impl Target {
-    const ALL: [Self; 3] = [Self::Ram, Self::BuildTime, Self::OutputNar];
+    const ALL: [Self; 4] = [
+        Self::Ram,
+        Self::BuildTime,
+        Self::OutputNar,
+        Self::AverageCores,
+    ];
 
     const fn core_slope(self) -> f64 {
         match self {
             Self::Ram => RAM_CORE_SLOPE,
             Self::BuildTime => BUILD_TIME_CORE_SLOPE,
-            Self::OutputNar | Self::UploadTime => 0.0,
+            Self::OutputNar | Self::UploadTime | Self::AverageCores => 0.0,
         }
     }
 }
@@ -46,6 +52,8 @@ pub struct Sample {
     pub cores: Option<u32>,
     pub peak_ram_mb: Option<u64>,
     pub build_ms: Option<f64>,
+    pub reported_build_ms: Option<f64>,
+    pub cpu_time_ms: Option<u64>,
     pub output_nar_bytes: Option<u64>,
     pub upload_ms: Option<f64>,
     pub lower_bound: bool,
@@ -151,9 +159,17 @@ impl Sample {
             Target::BuildTime if !self.lower_bound => self.build_ms,
             Target::OutputNar if !self.lower_bound => self.output_nar_bytes.map(|b| b as f64),
             Target::UploadTime if !self.lower_bound => self.upload_ms,
-            Target::BuildTime | Target::OutputNar | Target::UploadTime => None,
+            Target::AverageCores if !self.lower_bound => self.average_cores(),
+            Target::BuildTime | Target::OutputNar | Target::UploadTime | Target::AverageCores => {
+                None
+            }
         };
         raw.filter(|v| *v > 0.0).map(f64::ln)
+    }
+
+    fn average_cores(&self) -> Option<f64> {
+        let build_ms = self.reported_build_ms.filter(|ms| *ms > 0.0)?;
+        Some(self.cpu_time_ms? as f64 / build_ms)
     }
 
     fn censored(&self, target: Target) -> bool {
@@ -349,6 +365,7 @@ impl Model {
             ram: curve(Target::Ram),
             build_time: blended(Target::BuildTime, build_time_prior),
             build_time_prior: build_time_prior.map(|(source, _)| source),
+            avg_cores: curve(Target::AverageCores).map(|c| c.median(REFERENCE_CORES)),
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,
@@ -476,6 +493,8 @@ mod tests {
             cores: Some(cores),
             peak_ram_mb: Some(ram),
             build_ms: Some(ms),
+            reported_build_ms: Some(ms),
+            cpu_time_ms: None,
             output_nar_bytes: Some(1_000_000),
             upload_ms: None,
             lower_bound: false,
@@ -856,6 +875,23 @@ mod tests {
             upload_ms: Some(upload_ms),
             ..built_days_ago(10_000.0, 0)
         }
+    }
+
+    #[test]
+    fn average_cores_learns_cpu_time_over_build_time() {
+        let builds: Vec<Sample> = (0..3)
+            .map(|_| Sample {
+                cpu_time_ms: Some(30_000),
+                reported_build_ms: Some(10_000.0),
+                ..sample("lib", &["cc"], 16, 1_000, 5_000.0)
+            })
+            .collect();
+        let model = Model::fit(&builds);
+        let key = builds[0].group();
+
+        let estimate = model.estimate(&key, &own(&builds, &key));
+
+        assert_near(estimate.avg_cores.unwrap(), 3.0);
     }
 
     #[test]

@@ -409,6 +409,19 @@ impl PendingJob {
         }
     }
 
+    pub fn expected_millicores(
+        &self,
+        instance: &gradient_pool::score::InstanceContext,
+        full_cores: u32,
+    ) -> u32 {
+        match self {
+            PendingJob::Build(j) if matches!(j.job.build.kind, BuildSpecKind::Build) => {
+                gradient_pool::estimate::expected_millicores(&j.estimate, instance, full_cores)
+            }
+            PendingJob::Build(_) | PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
+        }
+    }
+
     pub fn substitute_outputs(&self) -> Option<u32> {
         match self {
             PendingJob::Build(j) if j.substitute => Some(clamp_to_u32(j.job.build.outputs.len())),

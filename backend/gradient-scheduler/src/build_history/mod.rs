@@ -134,6 +134,8 @@ impl BuildHistory {
                 cores: Some(cores),
                 peak_ram_mb: Some(peak_ram_mb),
                 build_ms: None,
+                reported_build_ms: None,
+                cpu_time_ms: None,
                 output_nar_bytes: None,
                 upload_ms: None,
                 lower_bound: true,

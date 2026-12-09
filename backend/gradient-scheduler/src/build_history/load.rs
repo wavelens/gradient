@@ -19,7 +19,7 @@ gradient_db::sql! {
     BUILD_SAMPLES_SINCE = r#"
 SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') AS pname,
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
-       m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
+       m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
        m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.upload_ms
 FROM derivation_metric m
@@ -40,6 +40,7 @@ struct SampleRow {
     build_cores: Option<i32>,
     peak_ram_mb: Option<i64>,
     build_time_ms: Option<i64>,
+    cpu_time_ms: Option<i64>,
     concurrent_builds: Option<i32>,
     cpu_core_score: Option<i32>,
     oom_killed: bool,
@@ -101,6 +102,8 @@ impl SampleRow {
                 peak_ram_mb: positive(self.peak_ram_mb),
                 build_ms: reported_build_time
                     .map(|reported| reported.normalized_ms(slowdown_per_extra_build)),
+                reported_build_ms: positive(self.build_time_ms).map(|ms| ms as f64),
+                cpu_time_ms: positive(self.cpu_time_ms),
                 output_nar_bytes: positive(self.output_nar_bytes),
                 upload_ms: positive(self.upload_ms).map(|ms| ms as f64),
                 lower_bound: self.oom_killed || self.build_time_ms.is_none(),
@@ -449,7 +452,7 @@ mod tests {
         SAMPLES_READ_THROUGH_THE_DERIVATION = r#"
 SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') AS pname,
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
-       m.build_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
+       m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
        outputs.output_nar_bytes, outputs.output_count, d.prefer_local_build,
        coalesce((SELECT array_agg(s.name ORDER BY s.name COLLATE "C")

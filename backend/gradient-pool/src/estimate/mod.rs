@@ -7,7 +7,7 @@
 pub mod cores;
 pub mod model;
 
-pub use cores::{CoreChoice, choose_cores, core_steps, fewer_cores};
+pub use cores::{CoreChoice, choose_cores, core_steps, expected_millicores, fewer_cores};
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
 
 use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
@@ -53,6 +53,7 @@ pub struct BuildEstimate {
     pub ram: Option<LogCurve>,
     pub build_time: Option<LogCurve>,
     pub build_time_prior: Option<PriorSource>,
+    pub avg_cores: Option<f64>,
     pub output_nar_bytes: Option<u64>,
     pub output_nar_bytes_known: bool,
     pub own_upload_time: Option<OwnUploadTime>,
@@ -77,6 +78,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram: None,
     build_time: None,
     build_time_prior: None,
+    avg_cores: None,
     output_nar_bytes: None,
     output_nar_bytes_known: false,
     own_upload_time: None,

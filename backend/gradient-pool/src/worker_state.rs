@@ -42,6 +42,7 @@ pub struct AssignedJob {
     pub kind: JobKind,
     pub stage: Option<BuildStage>,
     pub reserved_ram_mb: u64,
+    pub reserved_cpu_millicores: u32,
     pub observed_ram_mb: u64,
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
@@ -111,6 +112,14 @@ impl WorkerShared {
             .values()
             .map(|job| job.reserved_ram_mb.max(job.observed_ram_mb))
             .sum()
+    }
+
+    pub fn cpu_reserved_millicores(&self) -> u32 {
+        self.assigned_jobs
+            .values()
+            .filter(|job| job.kind == JobKind::Build)
+            .map(|job| job.reserved_cpu_millicores)
+            .fold(0, u32::saturating_add)
     }
 
     pub fn ram_reserved_unused_mb(&self) -> Option<u64> {
