@@ -481,6 +481,21 @@ impl WorkerPool {
         }
     }
 
+    pub fn set_job_reserved_cpu_millicores(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        millicores: u32,
+    ) {
+        if let Some(job) = self
+            .workers
+            .get_mut(worker_id)
+            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
+        {
+            job.reserved_cpu_millicores = millicores;
+        }
+    }
+
     pub fn enter_stage(
         &mut self,
         worker_id: &str,
