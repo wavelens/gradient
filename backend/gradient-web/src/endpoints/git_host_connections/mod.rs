@@ -590,7 +590,7 @@ async fn update_auto_add_project(
     let updated = connections::write_all_columns_of_git_host_connection(&txn, connection).await?;
     txn.commit().await?;
     if scans_repositories {
-        ci.db.wake.run_installation_scan_now.notify_one();
+        ci.db.wake.create_untracked_repository_tasks.notify_one();
     }
     write_audit(audit, Action::GitHostConnectionUpdate, &updated).await;
     response(
