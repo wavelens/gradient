@@ -159,12 +159,12 @@ An installation can create a task for each new flake repository. A push to a new
 
 - **Events**: Gradient can add a task on a push from a repository without tasks. Gradient can also add a task on a pull request from a branch in the same repository. A repository added to the installation can get a task as well. Pull requests from forks create no task. New installations can add repositories only for connections that have existing projects. One example is the connection declared in `services.gradient.state`. A new installation from the UI starts without a project.
 - **Existing Repositories**: Gradient can scan all repositories of an installation at server start, once a day and right after project selection. Gradient can skip archived repositories.
-- **Conditions**: `flake.nix` is in the event commit or on the default branch of the repository. The Gradient check for `flake.nix` can start in the background after the webhook response.
+- **Conditions**: `flake.nix` is in the event commit or on the repository default branch. Gradient can check `flake.nix` on push or pull request before the event can reach a new task. Repositories added to the installation get a background check after the webhook response.
 - **Tasks**: The task name is the repository name. Wildcards, commit status and triggers come from the task settings of the connection below. The connection creator is the task creator and the creator of the repository grant for that task. The source of the repository grant is `Added for new repository`.
 - **First Evaluation**: The push or pull request that created the task. Gradient can evaluate repositories from a scan or repositories newly added to the installation only after the first push or pull request.
 - **Opt-out**: **Deactivate** on an added task can exclude the repository from CI. Gradient can add a removed task again on the next push or scan.
 - Existing tasks take precedence. Gradient cannot add a task in any project or any connection for a repository with an existing task on the instance.
-- **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no task.
+- **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no task. Added tasks fetch `https://github.com/<owner>/<repo>` with the credentials of the project, not with the installation token. A private repository needs [HTTPS credentials](../concepts/projects-and-tasks.md#repository-url) for `github.com` in the project. The SSH key of the project does not apply to `https` URLs.
 
 #### Task Settings for Added Tasks
 
