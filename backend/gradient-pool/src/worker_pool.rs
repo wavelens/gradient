@@ -346,6 +346,7 @@ impl WorkerPool {
                 upload_speed_mbps: s.upload_speed_mbps,
                 download_speed_mbps: s.download_speed_mbps,
                 running_builds: s.jobs_in(BuildStage::Build),
+                running_build_millicores: s.cpu_reserved_millicores(),
                 ram_reserved_mb: s.ram_reserved_mb(),
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
                 ram_reserved_for_waiting_build_mb: 0,
@@ -431,6 +432,7 @@ impl WorkerPool {
         job_id: &str,
         kind: JobKind,
         reserved_ram_mb: u64,
+        reserved_cpu_millicores: u32,
     ) {
         if let Some(slot) = self.workers.get_mut(worker_id) {
             let jobs = &mut slot.shared_mut().assigned_jobs;
@@ -444,6 +446,7 @@ impl WorkerPool {
                     kind,
                     stage: None,
                     reserved_ram_mb,
+                    reserved_cpu_millicores,
                     observed_ram_mb: 0,
                     devices,
                     guest,
@@ -468,6 +471,7 @@ impl WorkerPool {
                     kind: JobKind::Exec,
                     stage: None,
                     reserved_ram_mb: 0,
+                    reserved_cpu_millicores: 0,
                     observed_ram_mb: 0,
                     devices: Vec::new(),
                     guest: GuestSize::default(),
@@ -716,7 +720,7 @@ mod tests {
             "idle eval-only worker present"
         );
 
-        pool.assign_job("e1", "j1", JobKind::Flake, 0);
+        pool.assign_job("e1", "j1", JobKind::Flake, 0, 0);
         assert!(
             !pool.has_idle_eval_only_worker(),
             "eval-only worker is busy"
@@ -752,8 +756,8 @@ mod tests {
     fn test_unregister_returns_assigned_jobs() {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
-        pool.assign_job("w1", "j1", JobKind::Build, 0);
-        pool.assign_job("w1", "j2", JobKind::Build, 0);
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0);
+        pool.assign_job("w1", "j2", JobKind::Build, 0, 0);
 
         let mut jobs = pool.unregister("w1");
         jobs.sort();
@@ -1080,9 +1084,9 @@ mod tests {
         );
 
         assert!(pool.has_capacity("w1", &JobKind::Build), "0/2 has capacity");
-        pool.assign_job("w1", "j1", JobKind::Build, 0);
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0);
         assert!(pool.has_capacity("w1", &JobKind::Build), "1/2 has capacity");
-        pool.assign_job("w1", "j2", JobKind::Build, 0);
+        pool.assign_job("w1", "j2", JobKind::Build, 0, 0);
         assert!(
             !pool.has_capacity("w1", &JobKind::Build),
             "2/2 is at limit - must reject"
@@ -1104,12 +1108,12 @@ mod tests {
             },
         );
 
-        pool.assign_job("w1", "eval", JobKind::Flake, 0);
+        pool.assign_job("w1", "eval", JobKind::Flake, 0, 0);
         assert!(
             pool.has_capacity("w1", &JobKind::Build),
             "an evaluation waiting on its import still lets the import build here"
         );
-        pool.assign_job("w1", "import", JobKind::Build, 0);
+        pool.assign_job("w1", "import", JobKind::Build, 0, 0);
         assert!(!pool.has_capacity("w1", &JobKind::Build));
     }
 
@@ -1117,8 +1121,8 @@ mod tests {
     fn the_worker_info_counts_build_jobs_apart_from_eval_jobs() {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
-        pool.assign_job("w1", "eval", JobKind::Flake, 0);
-        pool.assign_job("w1", "build", JobKind::Build, 0);
+        pool.assign_job("w1", "eval", JobKind::Flake, 0, 0);
+        pool.assign_job("w1", "build", JobKind::Build, 0, 0);
 
         let info = &pool.all_workers()[0];
         assert_eq!(info.assigned_job_count, 2);
@@ -1130,10 +1134,10 @@ mod tests {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
 
-        pool.assign_job("w1", "j1", JobKind::Build, 0);
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0);
         assert_eq!(pool.all_workers()[0].assigned_job_count, 1);
 
-        pool.assign_job("w1", "j2", JobKind::Build, 0);
+        pool.assign_job("w1", "j2", JobKind::Build, 0, 0);
         assert_eq!(pool.all_workers()[0].assigned_job_count, 2);
 
         assert!(!pool.release_job("w1", "j1"));
@@ -1149,9 +1153,9 @@ mod tests {
         for id in ["w1", "w2"] {
             pool.register(id.into(), caps(), ProjectAccess::AllProjects, port().0);
         }
-        pool.assign_job("w1", "a", JobKind::Build, 0);
-        pool.assign_job("w1", "b", JobKind::Build, 0);
-        pool.assign_job("w2", "c", JobKind::Build, 0);
+        pool.assign_job("w1", "a", JobKind::Build, 0, 0);
+        pool.assign_job("w1", "b", JobKind::Build, 0, 0);
+        pool.assign_job("w2", "c", JobKind::Build, 0, 0);
         pool.enter_stage("w1", "a", BuildStage::Build);
         pool.enter_stage("w1", "b", BuildStage::Prefetch);
         pool.enter_stage("w2", "c", BuildStage::Prefetch);
@@ -1240,8 +1244,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        pool.assign_job("w1", "young", JobKind::Build, 50_000);
-        pool.assign_job("w1", "runaway", JobKind::Build, 2_000);
+        pool.assign_job("w1", "young", JobKind::Build, 50_000, 0);
+        pool.assign_job("w1", "runaway", JobKind::Build, 2_000, 0);
         assert_eq!(pool.metrics_for("w1").unwrap().ram_reserved_unused_mb, None);
 
         pool.observe_build_ram("w1", Some(vec![("runaway".into(), 30_000)]));
@@ -1275,9 +1279,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        pool.assign_job("w1", "a", JobKind::Build, 0);
-        pool.assign_job("w2", "b", JobKind::Build, 0);
-        pool.assign_job("w2", "not-started", JobKind::Build, 0);
+        pool.assign_job("w1", "a", JobKind::Build, 0, 0);
+        pool.assign_job("w2", "b", JobKind::Build, 0, 0);
+        pool.assign_job("w2", "not-started", JobKind::Build, 0, 0);
 
         pool.observe_build_ram("w1", Some(vec![("a".into(), 4_000)]));
         assert_eq!(pool.fleet_observed_build_ram(), None);
@@ -1307,9 +1311,9 @@ mod tests {
         );
         pool.update_metrics("w1", 0.0, 118_000, None, None, None);
 
-        pool.assign_job("w1", "clang", JobKind::Build, 54_000);
-        pool.assign_job("w1", "pinocchio", JobKind::Build, 67_000);
-        pool.assign_job("w1", "substitution", JobKind::Build, 0);
+        pool.assign_job("w1", "clang", JobKind::Build, 54_000, 0);
+        pool.assign_job("w1", "pinocchio", JobKind::Build, 67_000, 0);
+        pool.assign_job("w1", "substitution", JobKind::Build, 0, 0);
         let view = pool.metrics_for("w1").unwrap();
         assert_eq!(view.ram_reserved_mb, 121_000);
         assert_eq!(view.ram_available_mb(), Some(7_000));
@@ -1318,6 +1322,25 @@ mod tests {
         let view = pool.metrics_for("w1").unwrap();
         assert_eq!(view.ram_reserved_mb, 54_000);
         assert_eq!(view.ram_available_mb(), Some(74_000));
+    }
+
+    #[test]
+    fn assign_and_release_track_reserved_millicores() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let running_build_millicores =
+            |pool: &WorkerPool| pool.metrics_for("w1").map(|m| m.running_build_millicores);
+
+        pool.assign_job("w1", "clang", JobKind::Build, 0, 1_500);
+        pool.assign_job("w1", "hello", JobKind::Build, 0, 300);
+        pool.assign_job("w1", "eval", JobKind::Flake, 0, 700);
+        assert_eq!(running_build_millicores(&pool), Some(1_800));
+
+        pool.release_job("w1", "clang");
+        assert_eq!(running_build_millicores(&pool), Some(300));
+
+        pool.unregister("w1");
+        assert_eq!(running_build_millicores(&pool), None);
     }
 
     #[test]
@@ -1333,7 +1356,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        pool.assign_job("w1", "j1", JobKind::Build, 0);
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0);
         pool.mark_draining("w2");
 
         let mut workers = pool.all_workers();
@@ -1524,7 +1547,7 @@ mod tests {
             GuestSize::default(),
         );
         assert_eq!(free(&pool), Some(0));
-        pool.assign_job("w1", "exec:1", JobKind::Exec, 0);
+        pool.assign_job("w1", "exec:1", JobKind::Exec, 0, 0);
         assert_eq!(free(&pool), Some(0), "the assignment keeps the hold");
         pool.release_job("w1", "exec:1");
         assert_eq!(free(&pool), Some(8));
@@ -1562,7 +1585,7 @@ mod tests {
         );
         for job in ["exec:1", "exec:2"] {
             pool.hold_exec("w1", job, Vec::new(), GuestSize::default_request());
-            pool.assign_job("w1", job, JobKind::Exec, 500);
+            pool.assign_job("w1", job, JobKind::Exec, 500, 0);
         }
         let mut worker = pool.worker_caps("w1").unwrap();
         let inventory = worker.exec.clone().unwrap();

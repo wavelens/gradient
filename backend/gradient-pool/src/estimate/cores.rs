@@ -4,7 +4,38 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::score::{RamFit, RamNeed, WorkerMetricsView};
+use super::BuildEstimate;
+use crate::score::{InstanceContext, RamFit, RamNeed, WorkerMetricsView};
+
+const MILLICORES_PER_CORE: f64 = 1000.0;
+const MIN_RESERVED_MILLICORES: f64 = 100.0;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rounded and clamped to a positive u32 range"
+)]
+pub fn expected_millicores(
+    estimate: &BuildEstimate,
+    instance: &InstanceContext,
+    full_cores: u32,
+) -> u32 {
+    let cores = estimate
+        .avg_cores
+        .or_else(|| fleet_average_cores(instance))
+        .filter(|cores| *cores > 0.0);
+    cores.map_or(0, |cores| {
+        let most = (f64::from(full_cores) * MILLICORES_PER_CORE).max(MIN_RESERVED_MILLICORES);
+        (cores * MILLICORES_PER_CORE)
+            .round()
+            .clamp(MIN_RESERVED_MILLICORES, most) as u32
+    })
+}
+
+fn fleet_average_cores(instance: &InstanceContext) -> Option<f64> {
+    let build_time_ms = instance.build_time_ms.w24h.filter(|ms| *ms > 0.0)?;
+    Some(instance.cpu_time_ms.w24h? / build_time_ms)
+}
 
 pub fn fewer_cores(cores: u32) -> u32 {
     cores.saturating_sub(1).min((2 * cores).div_ceil(3)).max(1)
@@ -131,6 +162,7 @@ fn largest_fitting(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::score::Windowed;
 
     fn worker(total_mb: u64, free_mb: u64, reserved_mb: u64) -> WorkerMetricsView {
         WorkerMetricsView {
@@ -298,6 +330,67 @@ mod tests {
                 linear(2_000)
             ),
             choose_cores(&worker(128_000, 119_000, 0), None, 0, None, linear(2_000))
+        );
+    }
+
+    fn fleet(cpu_time_ms: Option<f64>, build_time_ms: Option<f64>) -> InstanceContext {
+        let over_a_day = |mean| Windowed {
+            w24h: mean,
+            ..Windowed::default()
+        };
+        InstanceContext {
+            cpu_time_ms: over_a_day(cpu_time_ms),
+            build_time_ms: over_a_day(build_time_ms),
+            ..InstanceContext::default()
+        }
+    }
+
+    fn averaging(cores: f64) -> BuildEstimate {
+        BuildEstimate {
+            avg_cores: Some(cores),
+            ..BuildEstimate::default()
+        }
+    }
+
+    #[test]
+    fn expected_millicores_falls_back_to_fleet_then_zero() {
+        let unknown = BuildEstimate::default();
+        let fleet_of_two = fleet(Some(60_000.0), Some(30_000.0));
+
+        assert_eq!(
+            expected_millicores(&averaging(2.5), &fleet_of_two, 16),
+            2_500
+        );
+        assert_eq!(
+            expected_millicores(&averaging(2.5), &fleet_of_two, 2),
+            2_000
+        );
+        assert_eq!(expected_millicores(&unknown, &fleet_of_two, 16), 2_000);
+        assert_eq!(
+            expected_millicores(&unknown, &fleet(None, Some(30_000.0)), 16),
+            0
+        );
+        assert_eq!(
+            expected_millicores(&unknown, &fleet(Some(0.0), Some(30_000.0)), 16),
+            0
+        );
+        assert_eq!(
+            expected_millicores(&unknown, &fleet(Some(60_000.0), Some(0.0)), 16),
+            0
+        );
+    }
+
+    #[test]
+    fn expected_millicores_is_at_least_a_tenth_core() {
+        let barely_busy = averaging(0.01);
+
+        assert_eq!(
+            expected_millicores(&barely_busy, &InstanceContext::default(), 16),
+            100
+        );
+        assert_eq!(
+            expected_millicores(&barely_busy, &InstanceContext::default(), 0),
+            100
         );
     }
 }
