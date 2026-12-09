@@ -133,6 +133,7 @@ Pull request events from the Git host activate this trigger. Push events don't a
 
 - **Action Names**: GitHub names stay as sent. GitLab names map to `opened`, `synchronize`, `reopened`, `closed` and `merged`.
 - **Missing Event**: Webhooks without a pull request event, or `actions` without `synchronize`, block evaluation for a push to a branch with a pull request.
+- **Other Actions**: Events with an action other than `actions` don't start an evaluation. The webhook response can list each skipped event with reason `pull_request_action_not_in_trigger`.
 
 Users with write permission to the repository can steer a pull request with comments. One command per comment. Quoted lines that start with `>` contain no command.
 

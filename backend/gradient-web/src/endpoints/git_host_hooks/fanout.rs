@@ -109,7 +109,7 @@ async fn trigger_task_repository_push(
                 if matches {
                     FilterResult::Fire
                 } else {
-                    FilterResult::SkipFilter
+                    FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter)
                 }
             }
             _ => FilterResult::Skip,
@@ -152,7 +152,7 @@ pub(super) async fn trigger_merge_group_for_connection(
             TriggerConfig::ReporterPush {
                 releases_only: false,
                 ..
-            } => FilterResult::SkipFilter,
+            } => FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter),
             _ => FilterResult::Skip,
         },
         None,
@@ -214,14 +214,16 @@ pub(super) async fn trigger_pr_for_connection(
                 ..
             } => {
                 if !pr_action_matches(actions, &action_owned) {
-                    return FilterResult::SkipFilter;
+                    return FilterResult::SkipFilter(
+                        TaskEvaluationNotStartedReason::PullRequestActionNotInTrigger,
+                    );
                 }
                 let matches = match branch_owned.as_deref() {
                     Some(b) => glob_matches(branches, b),
                     None => branches.is_empty(),
                 };
                 if !matches {
-                    return FilterResult::SkipFilter;
+                    return FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter);
                 }
                 FilterResult::FirePr {
                     require_approval: *require_approval,
@@ -284,7 +286,7 @@ pub(super) async fn trigger_release_for_connection(
                 if matches {
                     FilterResult::Fire
                 } else {
-                    FilterResult::SkipFilter
+                    FilterResult::SkipFilter(TaskEvaluationNotStartedReason::Filter)
                 }
             }
             _ => FilterResult::Skip,
@@ -321,7 +323,7 @@ impl EventCommit {
 enum FilterResult {
     Fire,
     FirePr { require_approval: bool },
-    SkipFilter,
+    SkipFilter(TaskEvaluationNotStartedReason),
     Skip,
 }
 
@@ -400,13 +402,8 @@ where
             .unwrap_or_default();
 
         let pr_require_approval = match filter_result {
-            FilterResult::SkipFilter => {
-                push_skipped(
-                    &mut outcome,
-                    &task,
-                    project_name,
-                    TaskEvaluationNotStartedReason::Filter,
-                );
+            FilterResult::SkipFilter(reason) => {
+                push_skipped(&mut outcome, &task, project_name, reason);
                 continue;
             }
             FilterResult::Fire => None,

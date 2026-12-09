@@ -26335,6 +26335,7 @@ components:
       enum:
       - same_commit
       - filter
+      - pull_request_action_not_in_trigger
       - no_changed_file_matches_path_filter
       - tag_not_found
       - concurrency

@@ -933,7 +933,7 @@ async fn git_host_webhook_branch_glob_no_match_skipped() {
     assert_eq!(skipped[0]["reason"], "filter");
     assert_eq!(
         skipped[0]["reason_text"],
-        "Branch not in trigger's branch list"
+        "The branch or tag doesn't match any of the trigger patterns."
     );
 }
 
@@ -1155,7 +1155,7 @@ async fn git_host_webhook_pr_action_mismatch_skipped() {
 
     let skipped = msg["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0]["reason"], "filter");
+    assert_eq!(skipped[0]["reason"], "pull_request_action_not_in_trigger");
 }
 
 #[tokio::test]

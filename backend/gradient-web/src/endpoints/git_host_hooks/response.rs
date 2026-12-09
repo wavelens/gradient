@@ -62,6 +62,7 @@ impl QueuedEvaluation {
 pub enum TaskEvaluationNotStartedReason {
     SameCommit,
     Filter,
+    PullRequestActionNotInTrigger,
     NoChangedFileMatchesPathFilter,
     TagNotFound,
     Concurrency,
@@ -76,7 +77,10 @@ impl TaskEvaluationNotStartedReason {
     pub fn text(self) -> &'static str {
         match self {
             Self::SameCommit => "The task already evaluated this commit.",
-            Self::Filter => "Branch not in trigger's branch list",
+            Self::Filter => "The branch or tag doesn't match any of the trigger patterns.",
+            Self::PullRequestActionNotInTrigger => {
+                "The trigger does not fire on this pull request action. Only the actions in the list start an evaluation."
+            }
             Self::NoChangedFileMatchesPathFilter => {
                 "Changed files don't match the trigger's path filter."
             }
