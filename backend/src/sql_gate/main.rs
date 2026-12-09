@@ -120,6 +120,7 @@ async fn bounded(url: &str) -> Result<DatabaseConnection> {
         pg.options([
             ("statement_timeout", statement_timeout.as_str()),
             ("lock_timeout", "2s"),
+            ("jit", "off"),
         ])
     });
 
