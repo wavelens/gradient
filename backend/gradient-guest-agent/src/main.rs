@@ -7,6 +7,7 @@
 mod channels;
 mod cli_config;
 mod context;
+mod exec_agent_location;
 mod http;
 mod listener;
 mod output;

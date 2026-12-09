@@ -22,13 +22,16 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
+use crate::exec_agent_location::ExecAgentLocation;
 use crate::output::OutputLog;
 use crate::phase::{PhaseRefusal, check_phase, phase_marker};
 use crate::upload::{UploadFailure, UploadSender, WorkerLink, output_refusal};
 
 const LOCAL_ADDRESS: &str = "127.0.0.1:7777";
+pub const AGENT_HTTP_SOCKET_ENV_VAR: &str = "GRADIENT_AGENT_HTTP_SOCKET";
+pub const AGENT_HTTP_SOCKET_PATH: &str = "/run/gradient/agent-http.sock";
 const NO_JOB: &str = "no job runs in this guest yet";
 const WORKER_TOO_OLD_FOR_SHUTDOWN: &str = "the worker does not end the job on a guest shutdown";
 
@@ -65,6 +68,13 @@ impl HttpState {
 }
 
 pub async fn serve(state: Arc<HttpState>) -> Result<()> {
+    if ExecAgentLocation::current().is_on_host() {
+        let _ = tokio::fs::remove_file(AGENT_HTTP_SOCKET_PATH).await;
+        let listener = UnixListener::bind(AGENT_HTTP_SOCKET_PATH)
+            .with_context(|| format!("listen on {AGENT_HTTP_SOCKET_PATH}"))?;
+        axum::serve(listener, router(state)).await?;
+        return Ok(());
+    }
     let listener = TcpListener::bind(LOCAL_ADDRESS)
         .await
         .with_context(|| format!("listen on {LOCAL_ADDRESS}"))?;
@@ -219,6 +229,10 @@ pub struct Answer {
     pub body: String,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The agent can set this variable in the environment of programs at launch."
+)]
 pub async fn post_file(route: &str, file: Option<&Path>) -> Result<Answer> {
     let body = match file {
         Some(file) => tokio::fs::read(file)
@@ -227,10 +241,27 @@ pub async fn post_file(route: &str, file: Option<&Path>) -> Result<Answer> {
         None => Vec::new(),
     };
     let uri = format!("http://{LOCAL_ADDRESS}{route}");
+    let socket = std::env::var_os(AGENT_HTTP_SOCKET_ENV_VAR);
+    match socket {
+        Some(socket) => {
+            let stream = UnixStream::connect(&socket)
+                .await
+                .context("the guest agent does not answer")?;
+            exchange(stream, uri, body).await
+        }
+        None => {
+            let stream = TcpStream::connect(LOCAL_ADDRESS)
+                .await
+                .context("the guest agent does not answer")?;
+            exchange(stream, uri, body).await
+        }
+    }
+}
 
-    let stream = TcpStream::connect(LOCAL_ADDRESS)
-        .await
-        .context("the guest agent does not answer")?;
+async fn exchange<S>(stream: S, uri: String, body: Vec<u8>) -> Result<Answer>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     let request = Request::post(uri)
