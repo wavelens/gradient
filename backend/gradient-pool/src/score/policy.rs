@@ -414,6 +414,42 @@ mod tests {
     }
 
     #[test]
+    fn a_leaf_at_the_wait_cap_outranks_a_fresh_capped_chain_step() {
+        let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let archs = vec!["x86_64-linux".to_string()];
+        let feats: Vec<String> = vec![];
+        let w = worker_ctx(&archs, &feats);
+        let n = now();
+        let build = |critical_path_seconds| {
+            ScoredJob::new_build(
+                "job",
+                ProjectId::now_v7(),
+                "x86_64-linux",
+                false,
+                false,
+                None,
+                None,
+                critical_path_seconds,
+                &NO_ESTIMATE,
+            )
+        };
+        let (leaf, chain_step) = (build(3.0), build(1.0e9));
+        let ctx = |job, waited_secs| JobContext {
+            job,
+            now: n,
+            queued_at: n - chrono::Duration::seconds(waited_secs),
+            ready_at: n - chrono::Duration::seconds(waited_secs),
+            ..Default::default()
+        };
+        let instance = InstanceContext::default();
+
+        let leaf_score = policy.score(&ctx(&leaf, 4000), &w, &instance);
+        let chain_step_score = policy.score(&ctx(&chain_step, 0), &w, &instance);
+
+        assert!(leaf_score > chain_step_score);
+    }
+
+    #[test]
     fn score_detailed_sums_to_total_and_names_rules() {
         let policy = policy_for(gradient_types::ScoringPolicy::Simple);
         let archs = vec!["x86_64-linux".to_string()];
