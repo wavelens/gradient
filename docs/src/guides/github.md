@@ -157,12 +157,59 @@ An installation can create a task for each new flake repository. A push to a new
     };
     ```
 
-- **Events**: Pushes or pull requests from repositories without tasks, and repositories that are added to the installation. A new installation can add repositories only for a connection with an existing project. One example is a connection declared in `services.gradient.state`. New installations from the UI start without a project.
-- **Conditions**: `flake.nix` is in the event commit, or on the default branch of the added repository. A Gradient check of `flake.nix` can start in the background after the webhook response. The delivery log can show the start of that check.
-- **Tasks**: tasks take their name from the repository and carry the default wildcard and triggers for push and pull request events. The connection creator is the author of the task and of the repository grant for that task.
-- **First evaluation**: the push or pull request that created the task. Added repositories get a queued evaluation.
-- **Opt-out**: **Deactivate** the added task to exclude the repository from CI. Gradient can add the deleted task again on the next push.
-- Existing tasks take priority. Gradient can never add a second task for a repository that tasks of this connection or of the chosen project already build. Tasks of other projects without this connection don't count.
+- **Events**: Gradient can add a task on a push from a repository without tasks. Gradient can also add a task on a pull request from a branch in the same repository. A repository added to the installation can get a task as well. Pull requests from forks create no task. New installations can add repositories only for connections that have existing projects. One example is the connection declared in `services.gradient.state`. A new installation from the UI starts without a project.
+- **Existing Repositories**: Gradient can scan all repositories of an installation at server start, once a day and right after project selection. Gradient can skip archived repositories.
+- **Conditions**: `flake.nix` is in the event commit or on the default branch of the repository. The Gradient check for `flake.nix` can start in the background after the webhook response.
+- **Tasks**: The task name is the repository name. Wildcards, commit status and triggers come from the task settings of the connection below. The connection creator is the task creator and the creator of the repository grant for that task. The source of the repository grant is `Added for new repository`.
+- **First Evaluation**: The push or pull request that created the task. Gradient can evaluate repositories from a scan or repositories newly added to the installation only after the first push or pull request.
+- **Opt-out**: **Deactivate** on an added task can exclude the repository from CI. Gradient can add a removed task again on the next push or scan.
+- Existing tasks take precedence. Gradient cannot add a task in any project or any connection for a repository with an existing task on the instance.
+- **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no task.
+
+#### Task Settings for Added Tasks
+
+A wildcard, commit status settings and triggers for added tasks belong to each connection. Changes affect only future tasks from Gradient. Existing tasks keep their values.
+
+| Setting | Default |
+|---|---|
+| Wildcard | `packages.*.*`, `checks.*.*`, `devShells.*.*`, `nixosConfigurations.*.config.system.build.toplevel` |
+| Commit status | on, when the connection also reports status |
+| Triggers | **Push (reporter)** and **Pull Request (reporter)** |
+
+`post_request` triggers need a secret. Added tasks can't use them.
+
+=== "UI"
+
+    The **Task settings** button next to the project selection can open the wildcard, the commit status and the push and pull request triggers of added tasks. Other triggers from the CLI or declarative state don't change.
+
+=== "Declarative"
+
+    ```nix
+    services.gradient.state.git_host_connections.github-acme = {
+      # ...
+      auto_add_project = "acme";
+      auto_add_task_defaults = {
+        wildcard = [ "packages.*.*" "checks.*.*" ];
+        report_status = true;
+        triggers = [
+          { type = "reporter_push"; config.branches = [ "main" ]; }
+          { type = "reporter_pull_request"; }
+        ];
+      };
+    };
+    ```
+
+=== "CLI"
+
+    ```sh
+    gradient project git-host-connection edit github-acme --owner instance \
+      --auto-add-project acme \
+      --wildcard 'packages.*.*' --wildcard 'checks.*.*' \
+      --trigger push --trigger pr \
+      --post-commit-status true
+    ```
+
+    Use `--auto-add-project ''` to disable the setting. `--wildcard` and `--trigger` can appear multiple times and they replace the whole list. Omitted flags keep their current value.
 
 ??? note "Registering the App by Hand"
     Use [GitHub's documentation](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) to register the App by hand if the manifest flow does not fit. Enter these values during registration.
