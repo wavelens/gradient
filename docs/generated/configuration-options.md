@@ -86,6 +86,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | Option | Type | Default | Env | Description |
 |---|---|---|---|---|
 | `exec.enable` | bool | `true` | `GRADIENT_EXEC_ENABLE` | Whether to enable exec jobs. When disabled, exec entry points fail with a message instead of starting a job. |
+| `exec.maxOutputBytesPerJob` | null or (unsigned int) | `null` | `GRADIENT_EXEC_MAX_OUTPUT_BYTES_PER_JOB` | The maximum total bytes that output from one exec job can occupy on the server. Output uploads that exceed this limit cause the job to fail. Use `null` for no limit. |
 
 ## `frontend`
 
@@ -448,6 +449,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.exec.guestMemoryMb` | null or (unsigned int) | `null` | `GRADIENT_WORKER_EXEC_GUEST_MEMORY_MB` | Memory in MB the running and warm guests of this worker share. An exec job waits until its `memoryMb` fits. `null` uses 80 % of the host memory. |
 | `worker.exec.guestStoreMb` | unsigned int | `20480` | `GRADIENT_WORKER_EXEC_GUEST_STORE_MB` | Size in MB of the writable `/nix/store` disk each guest boots with. It holds the paths an exec job copies into the guest store or builds there. The disk image is sparse and takes only the space the guest writes, outside of `worker.exec.guestDiskMb`. |
 | `worker.exec.image` | package | derived | `GRADIENT_WORKER_EXEC_IMAGE` | Guest image for exec jobs, built with `gradient.lib.mkWorkerImage`. |
+| `worker.exec.jobId` | null or string | `null` | `GRADIENT_WORKER_EXEC_JOB_ID` | UUID of the exec job that this worker was started for. The worker doesn't fetch other exec jobs. Use `null` to fetch any matching exec job. |
 | `worker.exec.labels` | list of string | `[ ]` | `GRADIENT_WORKER_EXEC_LABELS` | Labels an exec job can ask for. The worker ID is always a label too. |
 | `worker.exec.maxPreWarm` | unsigned int | `3` | `GRADIENT_WORKER_EXEC_MAX_PRE_WARM` | Most guests kept warm for upcoming exec jobs the server reports. The worker keeps the larger of `worker.exec.preWarm` and the reported count, capped at this value. `0` ignores the server count. |
 | `worker.exec.mounts` | list of (submodule) | `[ ]` | `GRADIENT_WORKER_EXEC_MOUNTS` | Host directories that exec jobs can ask for. |
@@ -459,6 +461,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.exec.nameservers` | list of string | `[ ]` | `GRADIENT_WORKER_EXEC_NAMESERVERS` | IPv4 addresses of the nameservers for guests with network access. An empty list uses the address of `worker.exec.bridge`, where the NixOS module runs a DNS forwarder. |
 | `worker.exec.noSwap` | bool | `false` | - | Whether to keep the worker service and `gradient-guests.slice` out of swap. Guest memory and the secrets in it then stay in RAM. Under memory pressure the kernel kills guests and worker processes instead of swapping them out. |
 | `worker.exec.preWarm` | unsigned int | `0` | `GRADIENT_WORKER_EXEC_PRE_WARM` | Guests booted from `worker.exec.image` and paused, waiting for a job. |
+| `worker.exec.runWithoutVm` | bool | `false` | `GRADIENT_WORKER_EXEC_RUN_WITHOUT_VM` | Whether to run exec jobs on the host instead of in a VM. The worker can run one job at a time. Each job can execute as user `gradient-exec` in a separate systemd service. That service can access the host network, devices and files. Only offer this worker to trusted projects. The worker doesn't need `worker.exec.image` or `worker.exec.subnet.v4` in this mode. Device, mount, port and warm guest options have no effect in this mode. |
 | `worker.exec.sops.files` | list of (submodule) | `[ ]` | `GRADIENT_WORKER_EXEC_SOPS_FILES` | Sops files that the worker can decrypt with `worker.exec.sops.keyFile`. Exec jobs fetch top-level values from a file by name, but only for jobs of projects in `projects` of that file. Values never reach the server. |
 | `worker.exec.sops.files.*.path` | path | - | - | Path of the sops file on the worker host. |
 | `worker.exec.sops.files.*.projects` | value "all" (singular enum) or list of string matching the pattern [0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12} | - | - | Projects with jobs that can use this entry: `"all"`, or a list of project UUIDs. This entry is not present for jobs in projects outside the list. |
@@ -502,6 +505,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.packages.cloudHypervisor` | package | derived | - | The cloud-hypervisor package to use. |
 | `worker.packages.git` | package | derived | - | Git package available to the worker for cloning repositories. |
 | `worker.packages.gradient` | package | derived | - | The gradient package to use. |
+| `worker.packages.guestAgent` | package | derived | - | A package for `gradient-guest-agent`. Set `worker.exec.runWithoutVm` and workers start this program on the host for each exec job. |
 | `worker.packages.ssh` | package | derived | - | OpenSSH package used as `GIT_SSH_COMMAND` to fetch private flake inputs. |
 | `worker.packages.usbip` | package | derived | - | USB/IP package with `usbipd` and `usbip`, for `worker.exec.devices` entries with `usb`. |
 | `worker.packages.virtiofsd` | package | derived | - | The virtiofsd package to use. |

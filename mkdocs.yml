@@ -97,6 +97,7 @@ nav:
       - exec/index.md
       - Turn On Exec Jobs: exec/enable.md
       - Set Up an Exec Worker: exec/worker.md
+      - Run Exec Jobs Without a VM: exec/without-vm.md
       - Declare an Exec App: exec/apps.md
       - Pass Secrets: exec/secrets.md
       - Open a Terminal: exec/terminals.md

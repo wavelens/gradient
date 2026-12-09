@@ -11,6 +11,7 @@ A worker starting every exec job in a fresh cloud-hypervisor guest.
 
 - A worker host with `/dev/kvm`, see [Add a Remote Worker](../guides/remote-worker.md)
 - Exec jobs turned on for the instance, see [Turn On Exec Jobs](enable.md)
+- Hosts without `/dev/kvm`, such as a Raspberry Pi, can start jobs without a VM instead, see [Run Exec Jobs Without a VM](without-vm.md)
 
 ## 1. Configure the Worker
 

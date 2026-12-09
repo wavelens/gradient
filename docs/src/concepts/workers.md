@@ -26,6 +26,7 @@ Workers declare their capabilities at the handshake. Capabilities cover the jobs
 
 - A worker with `network` can perform the fetch step for public repositories.
 - A worker with `network` and `build` can run fixed-output builds.
+- Exec workers start every job in a VM. Trusted hosts without `/dev/kvm` can start jobs on the host, see [Run Exec Jobs Without a VM](../exec/without-vm.md).
 - A worker with `network` alone can take substitutes and downloads. No Nix build is involved in either.
 - Workers without `secrets` never get an SSH key.
 - An evaluating worker never downloads an input itself. The server can hand each missing input to a worker with `network`, plus `secrets` for an SSH URL. The evaluation can then pull the input from the cache.
