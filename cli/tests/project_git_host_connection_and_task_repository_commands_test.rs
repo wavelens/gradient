@@ -1079,3 +1079,171 @@ async fn test_git_host_connection_tasks_lists_the_tasks_using_it() {
         "{output}"
     );
 }
+
+const INSTANCE_CONNECTIONS: &str = "/api/v1/admin/git-host-connections";
+
+fn github_connection(auto_add_project: Option<&str>) -> Value {
+    let mut connection = connection(OTHER_CONNECTION, None);
+    connection["owner"] = json!({"type": "instance"});
+    connection["git_host_type"] = json!("github");
+    connection["installation_id"] = json!(42);
+    connection["auto_add_project"] = json!(auto_add_project);
+    connection["auto_add_task_defaults"] = json!({
+        "wildcard": ["packages.*.*"],
+        "report_status": false,
+        "triggers": [{"type": "reporter_push"}]
+    });
+    connection
+}
+
+fn patch_body(request: &wiremock::Request) -> Value {
+    serde_json::from_slice(&request.body).unwrap()
+}
+
+#[tokio::test]
+async fn edit_replaces_only_the_given_defaults_of_added_tasks_and_keeps_the_rest() {
+    let server = MockServer::start().await;
+    let connection_path = format!("{INSTANCE_CONNECTIONS}/{OTHER_CONNECTION}");
+    Mock::given(method("GET"))
+        .and(path(connection_path.clone()))
+        .respond_with(ok(github_connection(Some("web"))))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(connection_path))
+        .and(|request: &wiremock::Request| {
+            let body = patch_body(request);
+            let defaults = &body["auto_add_task_defaults"];
+            body.get("auto_add_project").is_none()
+                && defaults["wildcard"] == json!(["checks.*.*", "devShells.*.*"])
+                && defaults["report_status"] == json!(false)
+                && defaults["triggers"].as_array().map(Vec::len) == Some(2)
+                && defaults["triggers"][0]["type"] == json!("time")
+                && defaults["triggers"][0]["cron"] == json!("0 3 * * *")
+                && defaults["triggers"][1]["type"] == json!("reporter_pull_request")
+        })
+        .respond_with(ok(github_connection(Some("web"))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    gradient(
+        &home,
+        true,
+        &[
+            "project",
+            "git-host-connection",
+            "edit",
+            OTHER_CONNECTION,
+            "--owner",
+            "instance",
+            "--wildcard",
+            "checks.*.*",
+            "--wildcard",
+            "devShells.*.*",
+            "--trigger",
+            "cron=0 3 * * *",
+            "--trigger",
+            "pr",
+        ],
+    )
+    .success();
+}
+
+#[tokio::test]
+async fn edit_with_an_empty_auto_add_project_turns_it_off_without_reading_the_defaults() {
+    let server = MockServer::start().await;
+    let connection_path = format!("{INSTANCE_CONNECTIONS}/{OTHER_CONNECTION}");
+    Mock::given(method("GET"))
+        .and(path(connection_path.clone()))
+        .respond_with(ok(github_connection(Some("web"))))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(connection_path))
+        .and(body_json(json!({"auto_add_project": null})))
+        .respond_with(ok(github_connection(None)))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    gradient(
+        &home,
+        true,
+        &[
+            "project",
+            "git-host-connection",
+            "edit",
+            OTHER_CONNECTION,
+            "--owner",
+            "instance",
+            "--auto-add-project",
+            "",
+        ],
+    )
+    .success();
+}
+
+#[tokio::test]
+async fn create_with_auto_add_flags_sets_them_on_the_new_connection_and_show_prints_them() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(INSTANCE_CONNECTIONS))
+        .respond_with(ok(github_connection(None)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("{INSTANCE_CONNECTIONS}/{OTHER_CONNECTION}")))
+        .and(|request: &wiremock::Request| {
+            let body = patch_body(request);
+            let defaults = &body["auto_add_task_defaults"];
+            body["auto_add_project"] == json!("web")
+                && defaults["wildcard"] == json!(["packages.*.*"])
+                && defaults["report_status"] == json!(true)
+                && defaults["triggers"][0]["type"] == json!("reporter_push")
+        })
+        .respond_with(ok(github_connection(Some("web"))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let home = home_with(&server);
+    let output = stdout_of(gradient(
+        &home,
+        false,
+        &[
+            "project",
+            "git-host-connection",
+            "create",
+            "--owner",
+            "instance",
+            "--name",
+            "github",
+            "--host-type",
+            "github",
+            "--installation-id",
+            "42",
+            "--auto-add-project",
+            "web",
+            "--post-commit-status",
+            "true",
+        ],
+    ));
+    assert!(
+        output.contains("Project for new repositories: web"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Wildcard of added tasks: packages.*.*"),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"Trigger of added tasks: {"type":"reporter_push""#),
+        "{output}"
+    );
+}
