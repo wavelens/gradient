@@ -131,7 +131,7 @@ pub async fn save_project_git_https_credential_for_host(
     summary = "Delete credentials for Git over HTTPS",
     description = "Delete the stored HTTPS credentials. Clones from that host then run without credentials. The `manageSshKey` permission on the project is necessary.",
     params(ProjectGitHttpsCredentialPathParameters),
-    responses((status = OK, description = "Credentials deleted", body = bool), WebError)
+    responses((status = OK, description = "Credentials deleted", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project_git_https_credential_by_id(
     ProjectScope {

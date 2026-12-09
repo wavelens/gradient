@@ -751,9 +751,17 @@ paths:
         '200':
           description: Notice deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -5065,9 +5073,17 @@ paths:
         '200':
           description: Notice deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -8934,9 +8950,17 @@ paths:
         '200':
           description: Credentials deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -9107,9 +9131,17 @@ paths:
         '200':
           description: Nix channel deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -9284,9 +9316,17 @@ paths:
         '200':
           description: Notice deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -9842,9 +9882,17 @@ paths:
         '200':
           description: Secret deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -10039,9 +10087,17 @@ paths:
         '200':
           description: Host key deleted
           content:
-            text/plain:
+            application/json:
               schema:
-                type: boolean
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: boolean
         default:
           $ref: '#/components/responses/Error'
       security:

@@ -199,7 +199,7 @@ pub async fn put_project_secret(
     summary = "Delete a project secret",
     description = "Deletes a secret. Secrets set by the declarative state cannot be deleted here.",
     params(ProjectSecretPath),
-    responses((status = OK, description = "Secret deleted", body = bool), WebError)
+    responses((status = OK, description = "Secret deleted", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn delete_project_secret(
     ProjectScope {

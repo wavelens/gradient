@@ -248,7 +248,7 @@ pub async fn update_notice(
     summary = "Delete a {owner} notice",
     description = "Delete a notice. Requests need {requires}.",
     params(("notice" = NoticeId, Path)),
-    responses((status = OK, description = "Notice deleted", body = bool), WebError)
+    responses((status = OK, description = "Notice deleted", body = bool, content_type = "application/json"), WebError)
 )]
 pub async fn delete_notice(
     State(state): ApiState,
