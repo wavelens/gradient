@@ -55,14 +55,14 @@ pub(super) trait InstallationRepositories {
     ) -> anyhow::Result<Vec<InstallationRepository>>;
 }
 
-pub(super) struct GithubAppRepoClient<'a> {
+pub(super) struct GitHubAppRepositoryClient<'a> {
     http: &'a HttpClientForUserSuppliedUrls,
     app: Option<&'a GitHubAppConfig>,
     installation_clients: Mutex<HashMap<i64, InstallationTokenClient>>,
     flake_nix_presence: &'a FlakeNixAnswerCache,
 }
 
-impl<'a> GithubAppRepoClient<'a> {
+impl<'a> GitHubAppRepositoryClient<'a> {
     pub(super) fn new(db: &'a DbContext, flake_nix_presence: &'a FlakeNixAnswerCache) -> Self {
         Self {
             http: &db.user_supplied_url_http_client,
@@ -104,7 +104,7 @@ impl<'a> GithubAppRepoClient<'a> {
     }
 }
 
-impl RepositoryHasFlakeFile for GithubAppRepoClient<'_> {
+impl RepositoryHasFlakeFile for GitHubAppRepositoryClient<'_> {
     async fn has_flake_nix(
         &self,
         installation_id: i64,
@@ -130,7 +130,7 @@ impl RepositoryHasFlakeFile for GithubAppRepoClient<'_> {
     }
 }
 
-impl InstallationRepositories for GithubAppRepoClient<'_> {
+impl InstallationRepositories for GitHubAppRepositoryClient<'_> {
     async fn installation_repositories(
         &self,
         installation_id: i64,
@@ -180,14 +180,14 @@ pub(super) fn can_create_task_for_untracked_repository(parsed: &ParsedPullReques
 }
 
 #[derive(Debug)]
-pub(super) enum RepoTaskOutcome {
-    NoProjectForNewRepo,
+pub(super) enum TaskCreationOutcome {
+    NoProjectForNewTasks,
     AlreadyTracked,
     NoFlakeNix,
     Created(Box<MTask>),
 }
 
-pub(super) async fn create_missing_repository_tasks(
+pub(super) async fn create_untracked_repository_tasks_from_webhook(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connections: &[GitHostConnectionId],
@@ -208,11 +208,11 @@ pub(super) async fn create_missing_repository_tasks(
         .iter()
         .filter(|connection| connections.contains(&connection.id))
     {
-        create_tasks_for_new_repositories(db, flake, connection, [repository.clone()]).await;
+        create_untracked_repository_tasks(db, flake, connection, [repository.clone()]).await;
     }
 }
 
-pub(super) fn spawn_added_repository_tasks(
+pub(super) fn spawn_untracked_repository_tasks(
     db: DbContext,
     flake_nix_presence: Arc<FlakeNixAnswerCache>,
     connection: MGitHostConnection,
@@ -223,8 +223,8 @@ pub(super) fn spawn_added_repository_tasks(
     }
     let shutdown = db.shutdown.clone();
     shutdown.spawn(async move {
-        let flake = GithubAppRepoClient::new(&db, &flake_nix_presence);
-        create_tasks_for_new_repositories(
+        let flake = GitHubAppRepositoryClient::new(&db, &flake_nix_presence);
+        create_untracked_repository_tasks(
             &db,
             &flake,
             &connection,
@@ -262,13 +262,13 @@ impl Pass for CreateUntrackedRepositoryTasks {
     }
 
     async fn run(&self) -> Result<(), PassError> {
-        let github = GithubAppRepoClient::new(&self.db, &self.flake_nix_presence);
-        create_tasks_for_untracked_repos(&self.db, &github).await?;
+        let github = GitHubAppRepositoryClient::new(&self.db, &self.flake_nix_presence);
+        create_untracked_repository_tasks_for_auto_add_connections(&self.db, &github).await?;
         Ok(())
     }
 }
 
-async fn create_tasks_for_untracked_repos(
+async fn create_untracked_repository_tasks_for_auto_add_connections(
     db: &DbContext,
     github: &(impl RepositoryHasFlakeFile + InstallationRepositories),
 ) -> Result<(), sea_orm::DbErr> {
@@ -283,7 +283,7 @@ async fn create_tasks_for_untracked_repos(
                 continue;
             }
         };
-        create_tasks_for_new_repositories(
+        create_untracked_repository_tasks(
             db,
             github,
             &connection,
@@ -300,34 +300,34 @@ async fn create_tasks_for_untracked_repos(
     Ok(())
 }
 
-async fn create_tasks_for_new_repositories(
+async fn create_untracked_repository_tasks(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: &MGitHostConnection,
     repositories: impl IntoIterator<Item = RepositoryToAdd>,
 ) {
     for repository in repositories {
-        if let Err(e) = create_task_for_new_repository(db, flake, connection, &repository).await {
+        if let Err(e) = create_untracked_repository_task(db, flake, connection, &repository).await {
             warn!(error = %e, repository = %repository.full_name, connection = %connection.id, "Failed to add a task for a repository that no task tracks.");
         }
     }
 }
 
-pub(super) async fn create_task_for_new_repository(
+pub(super) async fn create_untracked_repository_task(
     db: &DbContext,
     flake: &impl RepositoryHasFlakeFile,
     connection: &MGitHostConnection,
     repository: &RepositoryToAdd,
-) -> WebResult<RepoTaskOutcome> {
+) -> WebResult<TaskCreationOutcome> {
     let Some(installation_id) = connection.github_installation_id else {
-        return Ok(RepoTaskOutcome::NoProjectForNewRepo);
+        return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
     let url = repository.url();
     if !tasks_tracking_repository(&db.web_db, &url)
         .await?
         .is_empty()
     {
-        return Ok(RepoTaskOutcome::AlreadyTracked);
+        return Ok(TaskCreationOutcome::AlreadyTracked);
     }
     if !flake
         .has_flake_nix(
@@ -337,40 +337,39 @@ pub(super) async fn create_task_for_new_repository(
         )
         .await?
     {
-        return Ok(RepoTaskOutcome::NoFlakeNix);
+        return Ok(TaskCreationOutcome::NoFlakeNix);
     }
 
     let audit = Audit::new(db.clone(), RequestInfo::default());
     let tx = db.web_db.inner().begin().await?;
-    let outcome =
-        create_task_for_untracked_repository(&tx, db, &audit, connection.id, &url).await?;
+    let outcome = insert_task_if_repository_untracked(&tx, db, &audit, connection.id, &url).await?;
     tx.commit().await?;
-    if let RepoTaskOutcome::Created(task) = &outcome {
+    if let TaskCreationOutcome::Created(task) = &outcome {
         write_task_creation_audit_log(&audit, task).await;
         info!(task = %task.id, repository = %url, connection = %connection.id, "Added a task for a new repository from an installation of the GitHub App.");
     }
     Ok(outcome)
 }
 
-async fn create_task_for_untracked_repository(
+async fn insert_task_if_repository_untracked(
     tx: &DatabaseTransaction,
     db: &DbContext,
     audit: &Audit,
     connection: GitHostConnectionId,
     url: &str,
-) -> WebResult<RepoTaskOutcome> {
+) -> WebResult<TaskCreationOutcome> {
     let Some(connection) = lock_for_admin_change::<EGitHostConnection, _>(tx, connection).await?
     else {
-        return Ok(RepoTaskOutcome::NoProjectForNewRepo);
+        return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
     let Some(project) = connection.auto_add_project_id else {
-        return Ok(RepoTaskOutcome::NoProjectForNewRepo);
+        return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
     let Some(project) = by_id::<EProject, _>(tx, project).await? else {
-        return Ok(RepoTaskOutcome::NoProjectForNewRepo);
+        return Ok(TaskCreationOutcome::NoProjectForNewTasks);
     };
     if !tasks_tracking_repository(tx, url).await?.is_empty() {
-        return Ok(RepoTaskOutcome::AlreadyTracked);
+        return Ok(TaskCreationOutcome::AlreadyTracked);
     }
     let user = by_id::<EUser, _>(tx, connection.created_by)
         .await?
@@ -404,7 +403,7 @@ async fn create_task_for_untracked_repository(
         },
     )
     .await?;
-    Ok(RepoTaskOutcome::Created(Box::new(task)))
+    Ok(TaskCreationOutcome::Created(Box::new(task)))
 }
 
 async fn ensure_repository_grant(
@@ -595,18 +594,18 @@ mod tests {
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
         let created =
-            create_task_for_new_repository(&state, &github, &connection, &infra_at(Some("abc")))
+            create_untracked_repository_task(&state, &github, &connection, &infra_at(Some("abc")))
                 .await
                 .unwrap();
-        let again = create_task_for_new_repository(&state, &github, &connection, &infra_at(None))
+        let again = create_untracked_repository_task(&state, &github, &connection, &infra_at(None))
             .await
             .unwrap();
 
-        let RepoTaskOutcome::Created(task) = created else {
+        let TaskCreationOutcome::Created(task) = created else {
             panic!("expected a new task, got {created:?}");
         };
         assert!(
-            matches!(again, RepoTaskOutcome::AlreadyTracked),
+            matches!(again, TaskCreationOutcome::AlreadyTracked),
             "{again:?}"
         );
         assert_eq!(
@@ -673,7 +672,7 @@ mod tests {
             .unwrap();
         let state = state_of(&db);
 
-        let created = create_task_for_new_repository(
+        let created = create_untracked_repository_task(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -682,7 +681,7 @@ mod tests {
         .await
         .unwrap();
 
-        let RepoTaskOutcome::Created(task) = created else {
+        let TaskCreationOutcome::Created(task) = created else {
             panic!("expected a new task, got {created:?}");
         };
         assert_eq!(
@@ -710,12 +709,13 @@ mod tests {
         let state = state_of(&db);
         let github = FixedFlakeFileAnswerRecorder::answering(true);
 
-        let outcome = create_task_for_new_repository(&state, &github, &connection, &infra_at(None))
-            .await
-            .unwrap();
+        let outcome =
+            create_untracked_repository_task(&state, &github, &connection, &infra_at(None))
+                .await
+                .unwrap();
 
         assert!(
-            matches!(outcome, RepoTaskOutcome::AlreadyTracked),
+            matches!(outcome, TaskCreationOutcome::AlreadyTracked),
             "{outcome:?}"
         );
         assert!(github.asked().is_empty());
@@ -730,7 +730,7 @@ mod tests {
         let (project, connection) = insert_acme_auto_add_connection(&db, false).await;
         let state = state_of(&db);
 
-        let setting_off = create_task_for_new_repository(
+        let setting_off = create_untracked_repository_task(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -748,7 +748,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let no_flake = create_task_for_new_repository(
+        let no_flake = create_untracked_repository_task(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(false),
             &connection,
@@ -758,11 +758,11 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(setting_off, RepoTaskOutcome::NoProjectForNewRepo),
+            matches!(setting_off, TaskCreationOutcome::NoProjectForNewTasks),
             "{setting_off:?}"
         );
         assert!(
-            matches!(no_flake, RepoTaskOutcome::NoFlakeNix),
+            matches!(no_flake, TaskCreationOutcome::NoFlakeNix),
             "{no_flake:?}"
         );
         assert!(test_db.rows::<ETask>().await.is_empty());
@@ -776,7 +776,7 @@ mod tests {
         let (_, connection) = insert_acme_auto_add_connection(&db, true).await;
         let state = state_of(&db);
 
-        create_tasks_for_new_repositories(
+        create_untracked_repository_tasks(
             &state,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &connection,
@@ -813,7 +813,7 @@ mod tests {
             ..FixedFlakeFileAnswerRecorder::answering(true)
         };
 
-        create_tasks_for_untracked_repos(&state, &github)
+        create_untracked_repository_tasks_for_auto_add_connections(&state, &github)
             .await
             .unwrap();
 
@@ -863,7 +863,7 @@ mod tests {
             panic!("the push payload is parsed");
         };
 
-        create_missing_repository_tasks(
+        create_untracked_repository_tasks_from_webhook(
             &ci.db,
             &FixedFlakeFileAnswerRecorder::answering(true),
             &[connection.id],

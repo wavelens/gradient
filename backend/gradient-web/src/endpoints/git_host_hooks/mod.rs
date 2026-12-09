@@ -17,7 +17,7 @@ mod payloads;
 mod refusal;
 mod response;
 mod trigger_webhook;
-mod untracked_repo_tasks;
+mod untracked_repository_tasks;
 
 pub use response::{
     IncomingWebhookResponse, QueuedEvaluation, SkippedTask, TaskEvaluationNotStartedReason,
@@ -67,10 +67,10 @@ use installation::{
     handle_github_installation, link_installed_repositories, resolve_github_app_targets,
 };
 use payloads::GitHubInstallationRepositoriesPayload;
-pub(crate) use untracked_repo_tasks::CreateUntrackedRepositoryTasks;
-use untracked_repo_tasks::{
-    GithubAppRepoClient, can_create_task_for_untracked_repository, create_missing_repository_tasks,
-    spawn_added_repository_tasks,
+pub(crate) use untracked_repository_tasks::CreateUntrackedRepositoryTasks;
+use untracked_repository_tasks::{
+    GitHubAppRepositoryClient, can_create_task_for_untracked_repository,
+    create_untracked_repository_tasks_from_webhook, spawn_untracked_repository_tasks,
 };
 
 #[utoipa::path(
@@ -159,9 +159,9 @@ async fn handle_github_app_webhook(
             Some(PushOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
                 log.connections = github_app_connections(ci, body, client_ip, "push").await;
-                create_missing_repository_tasks(
+                create_untracked_repository_tasks_from_webhook(
                     &ci.db,
-                    &GithubAppRepoClient::new(&ci.db, flake_nix_presence),
+                    &GitHubAppRepositoryClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
                     &parsed.commit_hash,
@@ -178,9 +178,9 @@ async fn handle_github_app_webhook(
             let urls = parsed.repository_urls.clone();
             log.connections = github_app_connections(ci, body, client_ip, "pull_request").await;
             if can_create_task_for_untracked_repository(&parsed) {
-                create_missing_repository_tasks(
+                create_untracked_repository_tasks_from_webhook(
                     &ci.db,
-                    &GithubAppRepoClient::new(&ci.db, flake_nix_presence),
+                    &GitHubAppRepositoryClient::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
                     &parsed.commit_hash,
@@ -229,7 +229,7 @@ async fn handle_github_app_webhook(
                 {
                     warn!(error = %e, connection = %connection.id, "Failed to link existing tasks to the installation of the GitHub App that was added to the repository.");
                 }
-                spawn_added_repository_tasks(
+                spawn_untracked_repository_tasks(
                     ci.db.clone(),
                     Arc::clone(flake_nix_presence),
                     connection,
