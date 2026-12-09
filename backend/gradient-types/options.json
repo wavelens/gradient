@@ -1715,7 +1715,7 @@
     "flag": "exec-max-output-bytes-per-job",
     "env": "GRADIENT_EXEC_MAX_OUTPUT_BYTES_PER_JOB",
     "type": "Option<u64>",
-    "description": "The maximum total bytes that output from one exec job can occupy on the server. Output\nuploads that exceed this limit cause the job to fail. Use `null` for no limit.",
+    "description": "Maximum total bytes that output from one exec job can occupy on the server. The server can\nreject output uploads above this limit. Use `null` for no limit.",
     "default": null,
     "values": []
   }

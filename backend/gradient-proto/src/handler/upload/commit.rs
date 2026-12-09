@@ -35,6 +35,7 @@ use super::super::SessionHandles;
 use super::super::nar::{NarUploadRecord, NarUploadWorkerSession, mark_nar_stored};
 use super::super::socket::{ProtoWriter, send_server_msg};
 use super::super::store_paths::{check_nar_upload_metadata, unmapped_project};
+use super::output_bytes::OutputByteReservation;
 use super::table::{Transfer, UploadedStorePathDeriverChoice};
 use gradient_types::checked_uploader_stated_store_path_metadata::CheckedUploadedStorePathReferencesDeriverAndContentAddress;
 
@@ -52,6 +53,7 @@ pub(super) struct Commit {
     pub metadata: UploadMetadata,
     pub server_granted_upload_size_bytes: u64,
     pub permit: UploadPermit,
+    pub output_byte_reservation: Option<OutputByteReservation>,
 }
 
 pub(super) enum CommittedUpload {
@@ -114,6 +116,7 @@ pub(super) async fn run(c: Commit) {
             outcome
         }
     };
+    drop(c.output_byte_reservation);
     if !matches!(outcome, UploadOutcome::Ok) {
         warn!(peer_id = %c.peer_id, request_id = c.request_id, ?outcome, "upload commit did not land");
     }
@@ -853,6 +856,7 @@ mod tests {
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
@@ -924,6 +928,7 @@ mod tests {
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
@@ -984,6 +989,7 @@ mod tests {
             })),
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
@@ -1460,6 +1466,7 @@ mod tests {
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         });
         tokio::pin!(commit);
 
@@ -1520,6 +1527,7 @@ mod tests {
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
@@ -1649,6 +1657,7 @@ mod tests {
             },
             server_granted_upload_size_bytes,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
@@ -2018,6 +2027,7 @@ mod tests {
             metadata,
             server_granted_upload_size_bytes: 3,
             permit,
+            output_byte_reservation: None,
         })
         .await;
 
