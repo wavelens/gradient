@@ -7,12 +7,11 @@
 use super::TriggerError;
 use super::flake_snapshot::snapshot_flake_input_overrides;
 use super::new_evaluation::{copy_channel_pins, link_to_previous};
-use crate::abort::{AbortKind, abort_evaluation};
+use crate::abort::{AbortKind, abort_evaluation_without_report};
 use gradient_db::status::{
     EvaluationAbortReasonWithUserIdAndReplacementId, stamp_superseded_by_on_aborted_evaluations,
 };
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
-use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
@@ -24,15 +23,13 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel};
 /// cannot persist is no transient miss, and re-triggering would loop.
 pub async fn trigger_drv_recovery<C: ConnectionTrait>(
     db: &C,
-    bus: &EventBus,
     task: &MTask,
     stuck: &MEvaluation,
 ) -> Result<MEvaluation, TriggerError> {
     // The single-active-per-branch unique index is rejecting a second active row. The stuck
     // evaluation must leave the active set before the insert.
-    abort_evaluation(
+    abort_evaluation_without_report(
         db,
-        bus,
         stuck.id,
         AbortKind::Soft,
         EvaluationAbortReasonWithUserIdAndReplacementId::superseded(None),
@@ -62,7 +59,6 @@ pub async fn trigger_drv_recovery<C: ConnectionTrait>(
             .allows_project_credentials_and_privileged_actions,
         flake_generated: stuck.flake_generated,
         commit_was_branch_head: stuck.commit_was_branch_head,
-        is_manual: stuck.is_manual,
         ..Default::default()
     }
     .into_active_model();

@@ -13,7 +13,6 @@ use fixtures::{make_entry_point, make_eval, make_shared_build, make_task};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{self, EvaluationStatus, WalkMode};
 use gradient_fixtures::mock::{mock_db, raw_statements};
-use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::MockExecResult;
 
@@ -55,7 +54,6 @@ async fn trigger_records_the_requested_walk_mode() {
         None,
         WalkMode::Full,
         true,
-        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await
@@ -109,7 +107,6 @@ async fn trigger_evaluation_explicit_commit_sets_commit_was_branch_head_false() 
         None,
         None,
         WalkMode::Pruned,
-        false,
         false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
@@ -188,7 +185,6 @@ async fn trigger_drops_dangling_last_evaluation_pointer() {
         None,
         WalkMode::Pruned,
         true,
-        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;
@@ -219,7 +215,6 @@ async fn trigger_already_in_progress() {
         None,
         WalkMode::Pruned,
         true,
-        false,
         &EvaluationCodeTrust::CodeWithProjectCredentials,
     )
     .await;
@@ -812,7 +807,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
     )
     .await
     .expect("the retry is created");
-    let recovery = trigger_drv_recovery(&conn, &EventBus::default(), &task, &retry)
+    let recovery = trigger_drv_recovery(&conn, &task, &retry)
         .await
         .expect("the recovery is created");
 
@@ -833,4 +828,48 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
         );
     }
     db.finish().await;
+}
+
+#[tokio::test]
+async fn drv_recovery_skips_aborted_report() {
+    use gradient_fixtures::shape::shape;
+
+    let stuck = EvaluationId::now_v7();
+    let db = shape()
+        .evaluation(stuck)
+        .evaluation_status(EvaluationStatus::Building)
+        .into_database()
+        .await;
+    let task = db
+        .find::<gradient_entity::task::Entity>(db.task_of(stuck).await)
+        .await
+        .expect("the task");
+    let stuck_evaluation = db
+        .find::<evaluation::Entity>(stuck)
+        .await
+        .expect("the stuck evaluation");
+
+    let recovery = trigger_drv_recovery(&db.connection(), &task, &stuck_evaluation)
+        .await
+        .expect("the recovery is created");
+
+    let aborted = db
+        .find::<evaluation::Entity>(stuck)
+        .await
+        .expect("the stuck evaluation");
+    let deliveries = db.rows::<gradient_entity::pending_delivery::Entity>().await;
+    let aborted_phase_events = db
+        .rows::<gradient_entity::phase_event::Entity>()
+        .await
+        .into_iter()
+        .filter(|row| row.phase == i16::from(EvaluationStatus::Aborted))
+        .count();
+    db.finish().await;
+
+    assert_eq!(
+        (aborted.status, aborted.superseded_by),
+        (EvaluationStatus::Aborted, Some(recovery.id))
+    );
+    assert!(deliveries.is_empty(), "{deliveries:?}");
+    assert_eq!(aborted_phase_events, 0);
 }

@@ -54,12 +54,7 @@ async fn skips_when_same_commit_as_last_eval() {
             EvaluationStatus::Completed,
         )]])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
-        .append_query_results([vec![make_eval(
-            prev_eval_id,
-            task.id,
-            prev_commit_id,
-            EvaluationStatus::Completed,
-        )]])
+        .append_query_results([vec![make_commit(prev_commit_id, same_hash.clone())]])
         .into_connection();
 
     let trig = TaskTriggerId::now_v7();
@@ -84,7 +79,6 @@ async fn time_trigger_bypasses_same_commit_check() {
     let trig = TaskTriggerId::now_v7();
 
     let db = mock_database_returning_task_row_for_lock(&task)
-        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
@@ -140,6 +134,7 @@ async fn skip_concurrency_with_running_eval() {
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([Vec::<gradient_entity::commit::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .into_connection();
 
     let trig = TaskTriggerId::now_v7();
@@ -173,7 +168,7 @@ async fn polling_with_in_flight_same_commit_skips_without_aborting() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
-        .append_query_results([vec![running_eval.clone()]])
+        .append_query_results([vec![make_commit(running_commit_id, same_hash.clone())]])
         .into_connection();
 
     let trig = TaskTriggerId::now_v7();
@@ -287,7 +282,6 @@ async fn manual_bypasses_same_commit_check() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
-        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
     let db = with_eval_worker(with_writable_cache(db))
         .append_query_results([vec![make_eval(
@@ -340,6 +334,7 @@ async fn hard_abort_populates_aborted_fields() {
     let db = mock_database_returning_task_row_for_lock(&task)
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([Vec::<gradient_entity::commit::Model>::new()])
+        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([vec![running_eval.clone()]])
         .append_query_results([vec![running_eval.clone()]])
@@ -617,7 +612,6 @@ async fn a_trigger_not_honoring_the_skip_marker_still_creates_the_evaluation() {
     let trig = TaskTriggerId::now_v7();
 
     let db = mock_database_returning_task_row_for_lock(&task)
-        .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()])
         .append_query_results([Vec::<gradient_entity::evaluation::Model>::new()]);
@@ -904,7 +898,7 @@ async fn all_policy_trigger_keeps_queued_evaluations() {
 }
 
 #[tokio::test]
-async fn auto_policy_skips_automatic_trigger_for_evaluated_commit() {
+async fn auto_policy_skips_redelivery_without_aborting_newer_evaluation() {
     let (older, newer) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let main = branch_key::branch("main");
     let shape = setup_evaluation_with_concurrency_policy(older, ConcurrencyPolicy::Auto)
@@ -916,21 +910,110 @@ async fn auto_policy_skips_automatic_trigger_for_evaluated_commit() {
         .into_database()
         .await;
 
-    for hash in [0xB2, 0xB1] {
-        let outcome = apply_input_to_seeded_evaluation_task(
-            &db,
-            older,
-            apply_input_for_push(&main, hash, false),
-        )
-        .await;
-        assert!(
-            matches!(outcome, ApplyOutcome::SkippedSameCommit),
-            "{hash:#x}: expected SkippedSameCommit, got {outcome:?}"
-        );
-    }
+    let redelivered =
+        apply_input_to_seeded_evaluation_task(&db, older, apply_input_for_push(&main, 0xB2, false))
+            .await;
+    assert!(
+        matches!(redelivered, ApplyOutcome::SkippedSameCommit),
+        "expected SkippedSameCommit, got {redelivered:?}"
+    );
 
+    let (late, aborted) = apply_trigger_to_seeded_evaluation(&db, older, &main, 0xB1).await;
+
+    assert_eq!(aborted, []);
+    assert!(late.concurrent);
     assert_eq!(
         read_evaluation_status_and_superseded(&db, newer).await,
+        (EvaluationStatus::Queued, None)
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_creates_evaluation_after_superseding_evaluation_finishes() {
+    let (aborted_evaluation, replacement) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let main = branch_key::branch("main");
+    let shape =
+        setup_evaluation_with_concurrency_policy(aborted_evaluation, ConcurrencyPolicy::Auto)
+            .branch(&main)
+            .evaluation_status(EvaluationStatus::Aborted)
+            .evaluation_option(|e| e.superseded_by = Some(replacement))
+            .commit_hash(&[0xE1; 20]);
+    let db = add_evaluation_same_task(
+        shape,
+        replacement,
+        aborted_evaluation,
+        &main,
+        EvaluationStatus::Completed,
+        false,
+    )
+    .commit_hash(&[0xE2; 20])
+    .into_database()
+    .await;
+
+    let (evaluation, aborted) =
+        apply_trigger_to_seeded_evaluation(&db, aborted_evaluation, &main, 0xE1).await;
+
+    assert_eq!(aborted, []);
+    assert_eq!(
+        (evaluation.status, evaluation.concurrent),
+        (EvaluationStatus::Queued, false)
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_skips_late_webhook_for_aborted_commit() {
+    let (aborted_evaluation, replacement, queued) = (
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+    );
+    let main = branch_key::branch("main");
+    let shape =
+        setup_evaluation_with_concurrency_policy(aborted_evaluation, ConcurrencyPolicy::Auto)
+            .branch(&main)
+            .evaluation_status(EvaluationStatus::Aborted)
+            .evaluation_option(|e| e.superseded_by = Some(replacement))
+            .commit_hash(&[0xE1; 20]);
+    let shape = add_evaluation_same_task(
+        shape,
+        replacement,
+        aborted_evaluation,
+        &main,
+        EvaluationStatus::Building,
+        false,
+    )
+    .commit_hash(&[0xE2; 20]);
+    let db = add_evaluation_same_task(
+        shape,
+        queued,
+        aborted_evaluation,
+        &main,
+        EvaluationStatus::Queued,
+        true,
+    )
+    .commit_hash(&[0xE3; 20])
+    .into_database()
+    .await;
+
+    let outcome = apply_input_to_seeded_evaluation_task(
+        &db,
+        aborted_evaluation,
+        apply_input_for_push(&main, 0xE1, false),
+    )
+    .await;
+
+    assert!(
+        matches!(outcome, ApplyOutcome::SkippedSameCommit),
+        "expected SkippedSameCommit, got {outcome:?}"
+    );
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, replacement).await,
+        (EvaluationStatus::Building, None)
+    );
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, queued).await,
         (EvaluationStatus::Queued, None)
     );
     db.finish().await;
@@ -957,14 +1040,13 @@ async fn auto_policy_manual_run_keeps_queued_evaluations() {
         )
         .await;
         let ApplyOutcome::Created {
-            evaluation,
             aborted_evaluations,
+            ..
         } = outcome
         else {
             panic!("{hash:#x}: expected Created, got {outcome:?}");
         };
         assert_eq!(aborted_evaluations, [], "{hash:#x}");
-        assert!(evaluation.is_manual, "{hash:#x}");
     }
 
     assert_eq!(
@@ -975,36 +1057,30 @@ async fn auto_policy_manual_run_keeps_queued_evaluations() {
 }
 
 #[tokio::test]
-async fn auto_policy_keeps_manual_evaluation_queued() {
-    let (manual, automatic) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+async fn auto_policy_aborts_manual_queued_evaluation() {
+    let older = EvaluationId::now_v7();
     let main = branch_key::branch("main");
-    let shape = setup_evaluation_with_concurrency_policy(manual, ConcurrencyPolicy::Auto)
+    let db = setup_evaluation_with_concurrency_policy(older, ConcurrencyPolicy::Auto)
         .branch(&main)
-        .evaluation_status(EvaluationStatus::Queued)
-        .evaluation_option(|e| e.is_manual = true)
-        .commit_hash(&[0xD1; 20]);
-    let db = add_evaluation_same_task(
-        shape,
-        automatic,
-        manual,
-        &main,
-        EvaluationStatus::Queued,
-        true,
-    )
-    .commit_hash(&[0xD2; 20])
-    .into_database()
-    .await;
+        .evaluation_status(EvaluationStatus::Completed)
+        .commit_hash(&[0xD1; 20])
+        .into_database()
+        .await;
 
-    let (newest, aborted) = apply_trigger_to_seeded_evaluation(&db, manual, &main, 0xD3).await;
+    let ApplyOutcome::Created {
+        evaluation: manual, ..
+    } = apply_input_to_seeded_evaluation_task(&db, older, apply_input_for_push(&main, 0xD2, true))
+        .await
+    else {
+        panic!("expected the manual start to create an evaluation");
+    };
+    assert_eq!(manual.status, EvaluationStatus::Queued);
 
-    assert_eq!(aborted, [automatic]);
-    assert!(!newest.is_manual);
+    let (newest, aborted) = apply_trigger_to_seeded_evaluation(&db, older, &main, 0xD3).await;
+
+    assert_eq!(aborted, [manual.id]);
     assert_eq!(
-        read_evaluation_status_and_superseded(&db, manual).await,
-        (EvaluationStatus::Queued, None)
-    );
-    assert_eq!(
-        read_evaluation_status_and_superseded(&db, automatic).await,
+        read_evaluation_status_and_superseded(&db, manual.id).await,
         (EvaluationStatus::Aborted, Some(newest.id))
     );
     db.finish().await;

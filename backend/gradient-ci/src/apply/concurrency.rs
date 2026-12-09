@@ -6,7 +6,7 @@
 
 use super::ApplyInput;
 use crate::abort::{AbortKind, abort_evaluation};
-use gradient_db::evaluations::branch::active_on_branch;
+use gradient_db::evaluations::branch::{active_on_branch, evaluation_for_commit_on_branch};
 use gradient_db::status::EvaluationAbortReasonWithUserIdAndReplacementId;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_types::branch_key::NO_BRANCH;
@@ -25,13 +25,11 @@ pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
     bus: &EventBus,
     task: &MTask,
     input: &ApplyInput,
-    commit_is_new_to_branch: bool,
     mut in_flight: Option<MEvaluation>,
 ) -> Result<Option<ConcurrencyDecision>, sea_orm::DbErr> {
     let concurrency = task.concurrency;
 
-    let mut aborted_evaluations =
-        abort_superseded_queued_evaluations(db, bus, task, input, commit_is_new_to_branch).await?;
+    let mut aborted_evaluations = abort_superseded_queued_evaluations(db, bus, task, input).await?;
     if in_flight
         .as_ref()
         .is_some_and(|e| aborted_evaluations.iter().any(|(id, _)| *id == e.id))
@@ -70,22 +68,23 @@ pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
     }))
 }
 
-/// Only auto triggers for a new commit on a branch abort queued evaluations. Queued evaluations
-/// that someone started by hand remain untouched. Arrival order can mark the newer commit, same as
-/// in supersede.rs. Full checks of git ancestry need a network call. Those calls happen under a
-/// lock of the task row. Push timestamps and the before hash are missing or unreliable for polls,
-/// manual runs and force push.
+/// Only auto triggers abort the queued evaluations of a branch and only for a commit without an
+/// evaluation yet. Manual start never aborts a queued evaluation. A later push can abort a queued
+/// manual run. Newer and older follow arrival order, same as `supersede.rs`. Git ancestry checks
+/// need a network call while the lock on the task row is active. Push timestamps and the before
+/// hash are missing or unreliable for polling, manual runs and force pushes.
 async fn abort_superseded_queued_evaluations<C: ConnectionTrait>(
     db: &C,
     bus: &EventBus,
     task: &MTask,
     input: &ApplyInput,
-    commit_is_new_to_branch: bool,
 ) -> Result<Vec<(EvaluationId, bool)>, sea_orm::DbErr> {
-    if task.concurrency != ConcurrencyPolicy::Auto
-        || input.branch == NO_BRANCH
-        || input.manual
-        || !commit_is_new_to_branch
+    if task.concurrency != ConcurrencyPolicy::Auto || input.branch == NO_BRANCH || input.manual {
+        return Ok(Vec::new());
+    }
+    if evaluation_for_commit_on_branch(db, task.id, &input.branch, &input.commit_hash)
+        .await?
+        .is_some()
     {
         return Ok(Vec::new());
     }
@@ -94,7 +93,7 @@ async fn abort_superseded_queued_evaluations<C: ConnectionTrait>(
     for queued in active_on_branch(db, task.id, &input.branch)
         .await?
         .into_iter()
-        .filter(|e| e.status == EvaluationStatus::Queued && !e.is_manual)
+        .filter(|e| e.status == EvaluationStatus::Queued)
     {
         let superseded = EvaluationAbortReasonWithUserIdAndReplacementId::superseded(None);
         if abort_evaluation(db, bus, queued.id, AbortKind::Hard, superseded).await? {
