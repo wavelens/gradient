@@ -1493,6 +1493,7 @@ impl<'a> InboundContext<'a> {
         else {
             return;
         };
+        let project = self.active.session_project(&job_id);
         let shutdown = self.handles.db.shutdown.clone();
         for store_path in paths {
             let handles = self.handles.clone();
@@ -1508,7 +1509,7 @@ impl<'a> InboundContext<'a> {
                     return;
                 };
 
-                if let Err(e) = serve_nar_request(
+                match serve_nar_request(
                     &handles,
                     &writer,
                     &mapper,
@@ -1519,7 +1520,14 @@ impl<'a> InboundContext<'a> {
                 )
                 .await
                 {
-                    warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequest serve failed");
+                    Ok(served) => {
+                        if let Some(project) = project {
+                            served.record_worker_download(&handles, project);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequest serve failed")
+                    }
                 }
             });
         }
@@ -1540,6 +1548,7 @@ impl<'a> InboundContext<'a> {
         else {
             return;
         };
+        let project = self.active.session_project(&job_id);
         let handles = self.handles.clone();
         let writer = self.writer.clone();
         let permit = Arc::clone(self.nar_serve_semaphore);
@@ -1551,7 +1560,7 @@ impl<'a> InboundContext<'a> {
                 return;
             };
 
-            if let Err(e) = serve_nar_request(
+            match serve_nar_request(
                 &handles,
                 &writer,
                 &mapper,
@@ -1565,7 +1574,14 @@ impl<'a> InboundContext<'a> {
             )
             .await
             {
-                warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequestResume serve failed");
+                Ok(served) => {
+                    if let Some(project) = project {
+                        served.record_worker_download(&handles, project);
+                    }
+                }
+                Err(e) => {
+                    warn!(%peer_id, %job_id, %store_path, error = %e, "NarRequestResume serve failed")
+                }
             }
         });
     }
