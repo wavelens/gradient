@@ -644,7 +644,7 @@
     "flag": "exec-run-without-vm",
     "env": "GRADIENT_WORKER_EXEC_RUN_WITHOUT_VM",
     "type": "bool",
-    "description": "Whether to run exec jobs on the host instead of in a VM. The worker can run one job at a\ntime. Each job can run as user `gradient` in its own systemd service. Jobs can access the\nhost network, devices and files. Offer this worker only to trusted projects. The worker\ndoes not need {option}`services.gradient.worker.exec.image` or\n{option}`services.gradient.worker.exec.subnet.v4` in this mode. Options for devices,\nmounts, ports and warm guests have no effect in this mode.",
+    "description": "Whether to run exec jobs on the host instead of in a VM. The worker can run one job at a\ntime. Each job can execute as user `gradient-exec` in a separate systemd service. That\nservice can access the host network, devices and files. Only offer this worker to trusted\nprojects. The worker doesn't need {option}`services.gradient.worker.exec.image` or\n{option}`services.gradient.worker.exec.subnet.v4` in this mode. Device, mount, port and\nwarm guest options have no effect in this mode.",
     "default": "false",
     "values": [
       "true",

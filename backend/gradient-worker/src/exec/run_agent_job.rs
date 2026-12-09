@@ -31,7 +31,7 @@ use crate::proto::credentials::JobCredentials;
 
 const HOST_AGENT_SOURCES_DIR_NAME: &str = "host-agent-sources";
 const HOST_AGENT_OUTPUT_DIR_NAME: &str = "host-agent-outputs";
-const AGENT_SERVICE_UNIT_GLOB: &str = "gradient-host-agent@*.service";
+const EXEC_JOB_UNIT_GLOB: &str = "gradient-host-agent@*";
 
 pub struct HostExecUnits {
     control: SystemdUnitControl,
@@ -58,7 +58,7 @@ impl HostExecUnits {
     }
 
     pub async fn stop_leftover_agent_units(&self) {
-        match self.control.list(AGENT_SERVICE_UNIT_GLOB).await {
+        match self.control.list(EXEC_JOB_UNIT_GLOB).await {
             Ok(units) => {
                 for (unit, _) in units {
                     self.stop_unit(&unit).await;
