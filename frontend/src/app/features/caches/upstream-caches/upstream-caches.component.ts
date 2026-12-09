@@ -30,7 +30,7 @@ import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
 import { LabelHelpComponent } from '@shared/ui';
 import { ConfirmService } from '@shared/confirm';
-import { WritableDirective, SettingsAccessStateBadgeComponent, AccessService } from '@shared/access';
+import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService } from '@shared/access';
 import { injectCacheAccessTo } from '@core/resolvers/inject-access';
 import {
   UpstreamCacheItem,
@@ -162,6 +162,7 @@ const hasError = (errors: UpstreamErrors): boolean => Object.values(errors).some
     LoadStateComponent,
     MessageBannerComponent,
     WritableDirective,
+    ItemSettingsButtonComponent,
     SettingsAccessStateBadgeComponent,
     PageLayoutComponent,
     FormFieldComponent,

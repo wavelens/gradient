@@ -52,7 +52,7 @@
 
 <app-register-worker-dialog [(visible)]="showRegister" [team]="teamName" (workerRegistered)="load()" />
 
-<gr-dialog header="Edit Worker" [visible]="editing() !== null" (hide)="editing.set(null)" width="480px" [error]="editError()" [busy]="busy() === 'edit'">
+<gr-dialog [header]="editing()?.managed ? 'View Worker' : 'Edit Worker'" [readOnly]="!!editing()?.managed" [visible]="editing() !== null" (hide)="editing.set(null)" width="480px" [error]="editError()" [busy]="busy() === 'edit'">
   @if (editing(); as worker) {
     @if (!worker.gradient_ci) {
       <gr-form-field label="Display Name" for="team-worker-edit-name" [invalid]="!!editNameError()" [error]="editNameError() ?? ''">

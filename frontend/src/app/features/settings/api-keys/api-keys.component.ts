@@ -33,7 +33,7 @@ import {
   SelectComponent,
   TooltipDirective,
 } from '@gradient/ui/ui';
-import { ServerConfigurationManagedLockButtonComponent } from '@shared/access';
+import { ItemSettingsButtonComponent, ServerConfigurationManagedLockButtonComponent } from '@shared/access';
 import { ConfirmService } from '@shared/confirm';
 import { ApiKeyInfo, ApiKeyVisibleProjectsAndCachesWithPermissionsResponse, PatchApiKeyRequest, PermissionEntry } from '@core/models';
 import {
@@ -98,6 +98,7 @@ interface SelectOption {
     SelectButtonComponent,
     LoadStateComponent,
     ServerConfigurationManagedLockButtonComponent,
+    ItemSettingsButtonComponent,
     PageLayoutComponent,
     FormFieldComponent,
     BadgeComponent,

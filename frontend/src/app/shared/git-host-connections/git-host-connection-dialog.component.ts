@@ -57,7 +57,8 @@ interface SavedConnectionOutcome {
   imports: [ButtonComponent, CopyFieldComponent, DialogComponent, FormFieldComponent, MessageBannerComponent, SubmitDirective, GitHostConnectionFormComponent],
   template: `
     <gr-dialog #dialog [header]="header()" [visible]="open()" (visibleChange)="setOpen($event)" [error]="error()" [busy]="saving()"
-      [confirmDiscard]="!outcome() && formChanges.changed()" [closable]="!webhookSecret()" width="560px">
+      [confirmDiscard]="!outcome() && formChanges.changed()" [closable]="!webhookSecret()" [readOnly]="!outcome() && !!editing()?.managed"
+      width="560px">
       @if (outcome(); as outcome) {
         @switch (tokenCheckState()) {
           @case ('running') {
@@ -99,10 +100,8 @@ interface SavedConnectionOutcome {
           <button grButton label="Done" icon="check" (click)="setOpen(false)" data-testid="connection-done"></button>
         } @else {
           <button grButton label="Cancel" severity="secondary" (click)="dialog.close()" [disabled]="saving()"></button>
-          @if (!editing()?.managed) {
-            <button grButton [label]="editing() ? 'Save' : 'Create'" icon="check" (grSubmit)="save()" [loading]="saving()"
-              [disabled]="saving()" data-testid="save-connection"></button>
-          }
+          <button grButton [label]="editing() ? 'Save' : 'Create'" icon="check" (grSubmit)="save()" [loading]="saving()"
+            [disabled]="saving()" data-testid="save-connection"></button>
         }
       </div>
     </gr-dialog>
@@ -144,7 +143,9 @@ export class GitHostConnectionDialogComponent {
   });
   header = computed(() => {
     if (this.outcome()) return 'Git host connection saved';
-    return this.editing() ? 'Edit Git host connection' : 'New git host connection';
+    const editing = this.editing();
+    if (!editing) return 'New git host connection';
+    return editing.managed ? 'View Git host connection' : 'Edit Git host connection';
   });
 
   tokenCheckState = computed(() => {
@@ -211,7 +212,7 @@ export class GitHostConnectionDialogComponent {
     if (this.saving()) return;
     this.attempted.set(true);
     const target = this.editing();
-    if (target?.managed || Object.keys(gitHostConnectionFormErrors(this.form(), this.context())).length > 0) return;
+    if (Object.keys(gitHostConnectionFormErrors(this.form(), this.context())).length > 0) return;
     const tokenChanged = !!this.form().access_token.trim();
     const sentSecret = this.form().secret.trim();
     const request = target

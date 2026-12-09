@@ -28,6 +28,7 @@ import { GitHostConnectionsApi } from '@core/services/git-host-connections.servi
 import { NotifyService } from '@core/services/notify.service';
 import { ConfirmService } from '@shared/confirm';
 import { AccessService } from '@shared/access/access.service';
+import { ItemSettingsButtonComponent } from '@shared/access/item-settings-button.component';
 import { IncomingDeliveriesComponent, deliveryBadgeSeverity, deliverySummary, gitHostLabel } from '@shared/git';
 import { links } from '@shared/routing';
 import { CurrentTimeSignal, RelativeTimePipe } from '@shared/text';
@@ -53,6 +54,7 @@ import { RepositoryGrantsComponent } from './repository-grants.component';
     GitHostConnectionDialogComponent,
     GitHostOAuthReturnBannerComponent,
     RepositoryGrantsComponent,
+    ItemSettingsButtonComponent,
   ],
   templateUrl: './git-host-connection-list.component.html',
   styleUrl: './git-host-connection-list.component.scss',
@@ -136,8 +138,9 @@ export class GitHostConnectionListComponent implements OnInit {
     return this.isOwn(connection) && (connection.can_manage ?? false) && this.writable();
   }
 
-  canEditRow(connection: GitHostConnectionSummary): boolean {
-    return this.canManageRow(connection) && !connection.managed && connection.git_host_type !== 'github';
+  getRowAccessState(connection: GitHostConnectionSummary): AccessState | null {
+    if (!this.isOwn(connection) || !connection.can_manage || connection.git_host_type === 'github') return null;
+    return { managed: connection.managed ?? false, canEdit: this.writable(), canTrigger: false };
   }
 
   canReadDeliveries(connection: GitHostConnectionSummary): boolean {

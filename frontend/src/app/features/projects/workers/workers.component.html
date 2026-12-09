@@ -101,7 +101,8 @@
 
 <!-- Edit Worker Dialog -->
 <gr-dialog
-  header="Edit Worker"
+  [header]="access().managed ? 'View Worker' : 'Edit Worker'"
+  [readOnly]="access().managed"
   [(visible)]="showRenameDialog"
   [error]="renameError()"
   [busy]="renaming()"

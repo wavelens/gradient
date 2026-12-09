@@ -101,16 +101,7 @@
                   size="small"
                   (click)="openDeliveries(action.id)"
                 ></button>
-                <button
-                  *appWritable="access()"
-                  grButton
-                  label="Edit"
-                  icon="edit"
-                  severity="secondary"
-                  size="small"
-                  [disabled]="rowBusy()"
-                  (click)="startEdit(action)"
-                ></button>
+                <app-item-settings-button [access]="access()" size="small" [disabled]="rowBusy()" (editOrViewClick)="startEdit(action)" />
                 <button
                   *appWritable="access()"
                   grButton
@@ -146,6 +137,7 @@
 
 <app-action-form
   mode="edit"
+  [readOnly]="access().managed"
   [project]="projectName"
   [task]="taskName"
   [canGrantTeams]="memberAccess().canEdit"

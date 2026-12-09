@@ -9,6 +9,7 @@ export * from './writable.directive';
 export * from './managed-disable.directive';
 export * from './settings-access-state-badge.component';
 export * from './server-configuration-managed-lock-button.component';
+export * from './item-settings-button.component';
 export * from './team-access';
 export * from './missing-permission';
 export * from './request-if-member';

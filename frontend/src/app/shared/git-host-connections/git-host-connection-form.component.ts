@@ -125,7 +125,7 @@ export class GitHostConnectionFormComponent {
   advancedOpen = linkedSignal<boolean, boolean>({
     source: this.advancedHasShownErrors,
     computation: (hasErrors, previous) =>
-      hasErrors || (previous ? previous.value : untracked(() => this.focusWebhookSecret() || hasNonDefaultAdvancedSettings(this.value(), this.context()))),
+      hasErrors || (previous ? previous.value : untracked(() => this.focusWebhookSecret() || !!this.context().editing?.managed || hasNonDefaultAdvancedSettings(this.value(), this.context()))),
   });
 
   offersOAuthSignIn = computed(() => {

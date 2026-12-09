@@ -26,7 +26,7 @@ import { apiErrorMessage } from '@core/services/api.service';
 import { ConfirmService } from '@shared/confirm';
 import { LabelHelpComponent } from '@shared/ui';
 import { fieldChecks } from '@shared/forms';
-import { WritableDirective, SettingsAccessStateBadgeComponent, requestIfProjectMember } from '@shared/access';
+import { WritableDirective, SettingsAccessStateBadgeComponent, ItemSettingsButtonComponent, requestIfProjectMember } from '@shared/access';
 import { injectTaskAccess, injectTaskAccessData } from '@core/resolvers/inject-access';
 import { links } from '@shared/routing';
 import { FlakeInputOverrideOut, CreateFlakeInputOverrideRequest } from '@core/models';
@@ -65,6 +65,7 @@ const DEFAULT_FORM: FlakeInputFormState = {
     CheckboxComponent,
     LoadStateComponent,
     WritableDirective,
+    ItemSettingsButtonComponent,
     PageLayoutComponent,
     FormFieldComponent,
     BadgeComponent,

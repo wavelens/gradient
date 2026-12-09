@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Settings
 
-Settings exist at three levels. The levels are user, project, and cache. Fields of an entity from [Nix declaration](../guides/manage-with-nix.md) show as disabled and carry the hint **This item is managed by the server configuration and cannot be changed here.**
+Settings exist at three levels. The levels are user, project, and cache. The fields of [Nix declaration](../guides/manage-with-nix.md) entities show as disabled and carry hint **This item is managed by the server configuration and cannot be changed here.** Declared items display **View** rather than **Edit**. **View** can open the same dialog with disabled fields.
 
 ![Project Settings](../assets/screenshots/project_settings.png)
 

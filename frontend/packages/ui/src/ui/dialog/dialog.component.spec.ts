@@ -22,6 +22,7 @@ import { SelectComponent } from '../select/select.component';
       [error]="error()"
       [busy]="busy()"
       [confirmDiscard]="discard()"
+      [readOnly]="readOnly()"
       width="500px"
       (hide)="hidden.set(hidden() + 1)"
     >
@@ -43,6 +44,7 @@ class HostComponent {
   error = signal<string | null>(null);
   busy = signal(false);
   discard = signal(false);
+  readOnly = signal(false);
   hidden = signal(0);
   confirmDisabled = signal(false);
   withField = signal(false);
@@ -182,6 +184,26 @@ describe('DialogComponent', () => {
     fixture.detectChanges();
     expect(fixture.componentInstance.open()).toBe(false);
     expect(fixture.componentInstance.hidden()).toBe(1);
+  });
+
+  it('shows a read-only dialog with disabled fields and only a Close button', () => {
+    const fixture = render();
+    fixture.componentInstance.withField.set(true);
+    fixture.componentInstance.discard.set(true);
+    fixture.componentInstance.readOnly.set(true);
+    fixture.componentInstance.open.set(true);
+    fixture.detectChanges();
+
+    expect(panel()!.querySelector<HTMLInputElement>('.field')!.matches(':disabled')).toBe(true);
+    expect(panel()!.querySelector('.gr-dialog__footer .confirm')).toBeNull();
+    ctrlEnter();
+    expect(fixture.componentInstance.clicks).toEqual([]);
+
+    const footerButtons = panel()!.querySelectorAll<HTMLButtonElement>('.gr-dialog__footer button');
+    expect(Array.from(footerButtons, (b) => b.textContent?.trim())).toEqual(['Close']);
+    footerButtons[0].click();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.open()).toBe(false);
   });
 
   it('runs the step after closing once the dialog closes', () => {

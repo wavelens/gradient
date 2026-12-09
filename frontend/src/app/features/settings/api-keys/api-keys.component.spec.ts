@@ -166,10 +166,14 @@ describe('ApiKeysComponent - managed-key gating', () => {
     expect(rowMenuLabels(fixture)).toContain('revoke');
   });
 
-  it('shows a lock instead of Edit / Revoke / Delete on a managed key', () => {
-    const root = setup([managedKey]).nativeElement as HTMLElement;
+  it('shows a lock and View instead of Edit / Revoke / Delete on a managed key', () => {
+    const fixture = setup([managedKey]);
+    const root = fixture.nativeElement as HTMLElement;
     expect(root.querySelector('app-server-configuration-managed-lock-button')).not.toBeNull();
     expect(buttonsByText(root, 'edit').length).toBe(0);
+    const openEditDialog = vi.spyOn(fixture.componentInstance, 'openEditDialog');
+    buttonsByText(root, 'view')[0].click();
+    expect(openEditDialog).toHaveBeenCalledWith(managedKey);
     expect(buttonsByText(root, 'revoke').length).toBe(0);
     expect(buttonsByText(root, 'delete').length).toBe(0);
     expect(buttonsByText(root, 'more actions').length).toBe(0);

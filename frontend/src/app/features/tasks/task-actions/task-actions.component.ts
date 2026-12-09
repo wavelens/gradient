@@ -25,7 +25,7 @@ import {
   LoadStateComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
-import { WritableDirective, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember } from '@shared/access';
+import { WritableDirective, ItemSettingsButtonComponent, SettingsAccessStateBadgeComponent, AccessService, isViewerProjectMember, requestIfProjectMember } from '@shared/access';
 import { injectTaskAccessData, injectTaskAccessTo } from '@core/resolvers/inject-access';
 import {
   ACTION_TYPE_LABEL,
@@ -58,6 +58,7 @@ import { TaskSettingsNavigationComponent } from '../task-settings-navigation/tas
     ButtonComponent,
     LoadStateComponent,
     WritableDirective,
+    ItemSettingsButtonComponent,
     ActionFormComponent,
     OutgoingWebhookDeliveryListDialog,
     IconComponent,

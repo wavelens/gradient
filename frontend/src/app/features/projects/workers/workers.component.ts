@@ -166,9 +166,12 @@ export class WorkersComponent implements OnInit {
         ...(canEdit ? [testWorker] : []),
       ];
     }
-    if (!canEdit) return [];
+    const editOrView: MenuItem = managed
+      ? { label: 'View', icon: 'visibility', command: () => this.openRenameDialog(worker) }
+      : { label: 'Edit', icon: 'edit', disabled: busy || this.renaming(), command: () => this.openRenameDialog(worker) };
+    if (!canEdit) return managed ? [editOrView] : [];
     return [
-      ...(managed ? [] : [{ label: 'Edit', icon: 'edit', disabled: busy || this.renaming(), command: () => this.openRenameDialog(worker) }]),
+      editOrView,
       {
         label: worker.active ? 'Deactivate' : 'Activate',
         icon: worker.active ? 'pause' : 'play_arrow',
