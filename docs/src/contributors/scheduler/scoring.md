@@ -44,7 +44,7 @@ flowchart LR
 - Three fields `missing_count`, `missing_nar_size`, `outputs_present` are per worker. The server can compare the direct inputs and outputs of each job against the store summary for that worker (see [Store Summary](../proto/capabilities-and-dispatch.md#store-summary)). The server can count every input as missing and every output as absent for a worker with no summary.
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
 - `ready_at` marks the moment the dependencies finished. `WaitTimeRule` measures from that moment, not from `queued_at`.
-- `critical_path_seconds` is the estimated build time for the longest chain of incomplete builds that wait on a build. The build itself is part of that chain. `PendingBuildJob` can set the field. The `CriticalPathRule` score is 2 points per second, with a cap of 4000.
+- `critical_path_seconds` is the estimated build time for the longest chain of incomplete builds that wait on a build. The build itself is part of that chain. `PendingBuildJob` can set the field. The `CriticalPathRule` score is 2 points per second, with a cap of 2000.
 - `ifd` marks a build of an imported derivation and its unfinished dependencies while evaluations wait on the import. `import_lifted_shared_builds` can walk that set from the builds of the open import requests.
 - Every 5 s assignment timer tick (`BumpRescore`) adds one to `rescore_count`. Reactive kicks leave the count unchanged.
 - Pass `now` in as a caller. Rules never read the wall clock.
