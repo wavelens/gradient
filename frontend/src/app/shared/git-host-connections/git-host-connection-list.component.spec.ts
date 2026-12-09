@@ -7,7 +7,7 @@
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
 import { Subject, of, throwError } from 'rxjs';
-import type { AccessState, CompletedGitHostOAuthConnection, GitHostConnectionOwner, GitHostConnectionResponse, GitHostConnectionSummary } from '@core/models';
+import type { AccessState, AutoAddedTaskDefaults, CompletedGitHostOAuthConnection, GitHostConnectionOwner, GitHostConnectionResponse, GitHostConnectionSummary } from '@core/models';
 import { ApiError, ApiService } from '@core/services/api.service';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { NotifyService } from '@core/services/notify.service';
@@ -384,6 +384,49 @@ describe('GitHostConnectionListComponent', () => {
       ]);
       expect(component.connections()[0].auto_add_project).toBeNull();
       expect(notify.success).toHaveBeenCalledTimes(2);
+    });
+
+    describe('settings of added tasks', () => {
+      const defaults: AutoAddedTaskDefaults = {
+        wildcard: ['packages.*.*', 'checks.*.*'],
+        report_status: true,
+        triggers: [{ type: 'reporter_push', branches: ['main'] }, { type: 'time', cron: '0 0 3 * * *' }],
+      };
+      const addingInstallation = { ...installation, auto_add_project: 'web', auto_add_task_defaults: defaults };
+
+      it('shows the settings only while a project is chosen', () => {
+        const { el } = render(writable, [installation, { ...addingInstallation, id: 'c4' }], {}, {}, projectSummaries);
+        expect(rows(el, 'toggle-auto-add-task-settings')).toHaveLength(1);
+      });
+
+      it('fills the form from the defaults and saves the list, keeping other triggers', () => {
+        const patch = vi.fn(() => of({ ...full, auto_add_task_defaults: defaults }));
+        const { component, fixture, el } = render(writable, [addingInstallation], { patch }, {}, projectSummaries);
+        component.toggleTaskSettings(addingInstallation);
+        fixture.detectChanges();
+        expect(rows(el, 'auto-add-task-settings')).toHaveLength(1);
+        expect(component.autoAddTaskDefaultsFormValues).toEqual({ wildcard: 'packages.*.*,checks.*.*', reportStatus: true, push: true, pullRequest: false });
+        component.autoAddTaskDefaultsFormValues = { wildcard: 'checks.*.*, devShells.*.*', reportStatus: false, push: true, pullRequest: true };
+        component.patchAddedTaskSettings(addingInstallation);
+        expect(patch).toHaveBeenCalledWith(project, 'c3', {
+          auto_add_task_defaults: {
+            wildcard: ['checks.*.*', 'devShells.*.*'],
+            report_status: false,
+            triggers: [{ type: 'reporter_push', branches: ['main'] }, { type: 'reporter_pull_request' }, { type: 'time', cron: '0 0 3 * * *' }],
+          },
+        });
+        expect(component.openAutoAddTaskDefaultsConnectionId()).toBeNull();
+      });
+
+      it('sends nothing while the wildcard is invalid', () => {
+        const patch = vi.fn(() => of(full));
+        const { component } = render(writable, [addingInstallation], { patch }, {}, projectSummaries);
+        component.toggleTaskSettings(addingInstallation);
+        component.autoAddTaskDefaultsFormValues = { ...component.autoAddTaskDefaultsFormValues, wildcard: '' };
+        component.patchAddedTaskSettings(addingInstallation);
+        expect(component.wildcardErrorMessage).toBe('Enter a wildcard.');
+        expect(patch).not.toHaveBeenCalled();
+      });
     });
 
     it('offers no project select to members who cannot manage the connection', () => {

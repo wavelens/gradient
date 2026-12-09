@@ -81,7 +81,31 @@
                     [options]="getAutoAddProjectOptions(connection)" [ngModel]="connection.auto_add_project ?? null"
                     [disabled]="!!connection.managed || updatingConnectionId() === connection.id"
                     (ngModelChange)="setAutoAddProject(connection, $event)" />
+                  @if (connection.auto_add_project && connection.auto_add_task_defaults) {
+                    <button grButton text size="small" label="Task settings" [disabled]="!!connection.managed"
+                      [icon]="openAutoAddTaskDefaultsConnectionId() === connection.id ? 'expand_less' : 'expand_more'"
+                      [attr.aria-expanded]="openAutoAddTaskDefaultsConnectionId() === connection.id"
+                      (click)="toggleTaskSettings(connection)" data-testid="toggle-auto-add-task-settings"></button>
+                  }
                 </div>
+                @if (openAutoAddTaskDefaultsConnectionId() === connection.id) {
+                  <div class="connection-auto-add-task-settings" data-testid="auto-add-task-settings">
+                    <gr-form-field label="Flake outputs to build" [for]="'auto-add-wildcard-' + connection.id"
+                      [invalid]="!!wildcardErrorMessage" [error]="wildcardErrorMessage ?? ''">
+                      <input grInput [id]="'auto-add-wildcard-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.wildcard"
+                        (keyup.enter)="patchAddedTaskSettings(connection)" />
+                    </gr-form-field>
+                    <gr-checkbox [inputId]="'auto-add-push-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.push" label="Evaluate pushes" />
+                    <gr-checkbox [inputId]="'auto-add-pull-request-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.pullRequest"
+                      label="Evaluate pull requests" />
+                    <gr-checkbox [inputId]="'auto-add-report-status-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.reportStatus"
+                      label="Post commit status" />
+                    <div class="connection-actions">
+                      <button grButton label="Save" size="small" [disabled]="!!wildcardErrorMessage || updatingConnectionId() === connection.id"
+                        (click)="patchAddedTaskSettings(connection)" data-testid="save-auto-add-task-settings"></button>
+                    </div>
+                  </div>
+                }
               }
               @if (tasksShownFor() === connection.id) {
                 <ul class="connection-tasks" data-testid="connection-task-list">

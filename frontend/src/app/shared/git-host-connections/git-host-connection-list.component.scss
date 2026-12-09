@@ -94,3 +94,11 @@
 .connection-auto-add-project {
   min-width: 12rem;
 }
+
+.connection-auto-add-task-settings {
+  display: flex;
+  flex-direction: column;
+  gap: $spacing-sm;
+  max-width: 32rem;
+  padding: $spacing-sm 0;
+}
