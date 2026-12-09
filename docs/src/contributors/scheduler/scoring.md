@@ -57,6 +57,7 @@ flowchart LR
     - `Negligible` is a substitution, a fetch without a prediction or an evaluation. An evaluation can hold the worker while it waits on a build of an imported derivation.
 - `WorkerMetricsView::ram_available_mb` takes the lower of `ram_free_mb - ram_reserved_unused_mb` and `ram_total_mb - ram_reserved_mb`, then subtracts `ram_reserved_for_waiting_build_mb`. The measured value alone lags behind a burst of assignments.
 - `ResourceSaturationRule` can veto a build that fits `ram_total_mb` but not `ram_available_mb`, while `WorkerMetricsView::will_release_ram` is true.
+- `CoreSaturationRule` can reject a build on a worker with builds already assigned. The rejection can happen when reserved core count plus expected core count for that build exceed the CPU count on the worker. Learned slowdown can add a second limit. Another build must improve worker throughput by at least `MIN_PARALLEL_BUILD_GAIN` (5%). The scheduler can get the slowdown from `derivation_metric` per worker, otherwise across workers, otherwise from a fixed 4%.
 - `JobTracker` can keep the reserved RAM of a held build free on a worker, as `ram_reserved_for_waiting_build_mb`.
     - Prioritized builds qualify at once. Other builds qualify `HELD_BUILD_RESERVES_RAM_AFTER_SECS` (60 s) after `ready_at`.
     - Each worker can wait for a single build, and each build on a single worker. Prioritized builds go first, then the oldest `ready_at`.
@@ -235,7 +236,7 @@ Every `metrics.instanceIntervalSecs` (30 s), `instance_metrics_pass` can run and
 
 - The scheduler can sort the scored candidate list by the value of `total`. Ties resolve to the smaller job ID. Find the cap of the candidate list with [Assignment](../proto/capabilities-and-dispatch.md#assignment).
 - The scheduler will assign the first candidate passing `wins` as its check. A passing candidate is unvetoed, with `total >= ASSIGN_FLOOR` (0.0). A vetoed higher candidate will stay pending. The worker will idle this round without a passing candidate.
-- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule`, `TransferLimitRule` and `RecentRejectionRule` can cast vetoes.
+- Vetoes can keep a job pending regardless of total score. A large bonus cannot override a veto. `ResourceSaturationRule`, `CoreSaturationRule`, `TransferLimitRule` and `RecentRejectionRule` can cast vetoes.
 - The scheduler can score each eligible candidate build for the requesting worker, from best to worst, against every other worker with an active idle build slot and free build capacity (`OtherIdleWorker`, `SchedulerCore::other_idle_build_worker_ids`). A higher score from a different worker can let the requesting worker skip that candidate. Each other worker can take at most one skipped build per free build slot. The first candidate with no better worker is the winner. The requesting worker can keep that candidate on a tie. Builds reserved for the requesting worker during a wait for free RAM never receive a skip.
 - Every decision, rejected candidates included, will go into a 200-entry ring for the [Job Board](../../ui/job-board.md#job-inspection).
 
