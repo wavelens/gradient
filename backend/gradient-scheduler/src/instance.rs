@@ -445,7 +445,9 @@ gradient_db::sql! {
     CONCURRENT_BUILD_SLOWDOWN_FIT = r#"
         WITH measured AS (
           SELECT worker_id, architecture, pname, concurrent_builds,
-                 build_time_ms::float8 AS build_ms,
+                 build_time_ms::float8
+                   * CASE WHEN cpu_core_score > 0 THEN cpu_core_score::float8 ELSE $2::float8 END
+                   AS build_ms,
                  MIN(concurrent_builds) OVER same_pname AS lowest_concurrency,
                  MAX(concurrent_builds) OVER same_pname AS highest_concurrency
           FROM derivation_metric
@@ -462,11 +464,12 @@ gradient_db::sql! {
         )
         SELECT worker_id,
                COUNT(*)::bigint AS fit_row_count,
-               regr_slope(relative_build_time, concurrency)::float8 AS slope
+               (regr_slope(relative_build_time, concurrency)
+                 / NULLIF(regr_intercept(relative_build_time, concurrency), 0))::float8 AS slope
         FROM relative
         GROUP BY GROUPING SETS ((worker_id), ())
     "#,
-        params = [Now];
+        params = [Now, Int(4000)];
 }
 
 const SLOWDOWN_HISTORY_WINDOW_HOURS: i64 = 24;
@@ -508,9 +511,10 @@ async fn concurrent_build_slowdown_fit(
     now: chrono::NaiveDateTime,
 ) -> Result<LearnedBuildSlopes, DbErr> {
     let since = now - chrono::Duration::hours(SLOWDOWN_HISTORY_WINDOW_HOURS);
-    let rows = SlowdownPerBuildFitRow::find_by_statement(
-        CONCURRENT_BUILD_SLOWDOWN_FIT.bind([since.into()]),
-    )
+    let rows = SlowdownPerBuildFitRow::find_by_statement(CONCURRENT_BUILD_SLOWDOWN_FIT.bind([
+        since.into(),
+        gradient_pool::score::weights::REFERENCE_CORE_SCORE.into(),
+    ]))
     .all(db)
     .await?;
     Ok(learned_build_slopes(rows))
@@ -1391,6 +1395,15 @@ mod tests {
         conn: &impl ConnectionTrait,
         builds: impl IntoIterator<Item = (&'static str, i32, i64)>,
     ) {
+        insert_worker_build_metrics(conn, "w1", None, builds).await;
+    }
+
+    async fn insert_worker_build_metrics(
+        conn: &impl ConnectionTrait,
+        worker_id: &str,
+        cpu_core_score: Option<i32>,
+        builds: impl IntoIterator<Item = (&'static str, i32, i64)>,
+    ) {
         use gradient_entity::derivation_metric;
         use gradient_entity::ids::DerivationMetricId;
         use gradient_types::ids::DerivationId;
@@ -1401,7 +1414,8 @@ mod tests {
                 derivation: DerivationId::now_v7(),
                 architecture: "x86_64-linux".into(),
                 pname: Some(pname.into()),
-                worker_id: "w1".into(),
+                worker_id: worker_id.into(),
+                cpu_core_score,
                 build_time_ms: Some(build_time_ms),
                 concurrent_builds: Some(concurrent_builds),
                 output_count: 1,
@@ -1442,6 +1456,84 @@ mod tests {
         let worker = learned.contention_per_worker["w1"];
         assert!((0.075..=0.085).contains(&worker), "worker slope {worker}");
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_learns_the_same_slowdown_on_a_worker_twice_as_slow() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (worker_id, speed_factor) in [("w1", 1), ("w2", 2)] {
+            for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+                let alone_ms = alone_ms * speed_factor;
+                let runs = [
+                    runs_of(pname, 0, alone_ms),
+                    runs_of(pname, 10, alone_ms * 18 / 10),
+                ];
+                insert_worker_build_metrics(&conn, worker_id, None, runs.concat()).await;
+            }
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let fleet = learned
+            .fallback_slowdown_per_extra_build
+            .expect("a fleet slope");
+        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
+        for worker_id in ["w1", "w2"] {
+            let slope = learned.contention_per_worker[worker_id];
+            assert!(
+                (0.075..=0.085).contains(&slope),
+                "{worker_id} slope {slope}"
+            );
+        }
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_moves_build_times_to_the_reference_core_score() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            insert_worker_build_metrics(&conn, "fast", Some(4_000), runs_of(pname, 0, alone_ms))
+                .await;
+            let slow_beside_ten = alone_ms * 2 * 18 / 10;
+            insert_worker_build_metrics(
+                &conn,
+                "slow",
+                Some(2_000),
+                runs_of(pname, 10, slow_beside_ten),
+            )
+            .await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        let fleet = learned
+            .fallback_slowdown_per_extra_build
+            .expect("a fleet slope");
+        assert!((0.075..=0.085).contains(&fleet), "fleet slope {fleet}");
+        db.finish().await;
+    }
+
+    #[test]
+    fn a_trusted_slowdown_slope_needs_twenty_rows_and_stays_between_zero_and_a_half() {
+        let fit = |fit_row_count, slope| {
+            trusted_slowdown_slope(&SlowdownPerBuildFitRow {
+                worker_id: None,
+                fit_row_count,
+                slope: Some(slope),
+            })
+        };
+
+        assert_eq!(fit(19, 0.08), None);
+        assert_eq!(fit(20, 0.08), Some(0.08));
+        assert_eq!(fit(20, 0.9), Some(0.5));
+        assert_eq!(fit(20, -0.1), Some(0.0));
+        assert_eq!(fit(20, f64::NAN), None);
     }
 
     #[tokio::test]
