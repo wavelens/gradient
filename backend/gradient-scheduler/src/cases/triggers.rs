@@ -1020,6 +1020,116 @@ async fn t17_auto_keeps_the_older_evaluation_when_the_new_one_fails_to_evaluate(
 }
 
 #[tokio::test]
+async fn t40_auto_pushes_abort_older_queued_evaluations_of_same_pull_request() {
+    let (e1, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
+    let pull_request = branch_key::pull_request(1);
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .branch(&pull_request)
+            .task_option(|t| t.concurrency = ConcurrencyPolicy::Auto)
+            .trigger(
+                t1,
+                TriggerType::ReporterPullRequest,
+                serde_json::json!({}),
+                true,
+                None,
+            )
+            .into_cache(CacheId::now_v7())
+            .worker_registration("w-reg")
+            .startable(A, A_OUT),
+    )
+    .await;
+
+    let created = |outcome: ApplyOutcome, step: &str| match outcome {
+        ApplyOutcome::Created {
+            evaluation,
+            aborted_evaluations,
+        } => (
+            evaluation.id,
+            aborted_evaluations
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+        ),
+        other => panic!("{step}: the trigger creates an evaluation, got {other:?}"),
+    };
+
+    let (e2, aborted) = created(
+        case.apply_trigger(t1, &pull_request, &[1; 20]).await,
+        "after 1",
+    );
+    assert_eq!(aborted, [], "after 1: E1 builds and stays");
+    let k2 = eval_key(e2);
+    case.evalrun(W1, e2).await;
+    assert_eq!(
+        case.evaluation(e2).await.status,
+        EvaluationStatus::Queued,
+        "after 1: E2 is handed to W1 and not started yet"
+    );
+    case.signals(W1);
+    case.check("step 1").await;
+
+    let (other, aborted) = created(
+        case.apply_trigger(t1, &branch_key::pull_request(2), &[9; 20])
+            .await,
+        "after 2",
+    );
+    assert_eq!(aborted, [], "after 2: another pull request aborts nothing");
+    case.check("step 2").await;
+
+    let mut pushed = vec![e2];
+    for n in 2..=5 {
+        let step = format!("after push {n}");
+        let (newest, aborted) =
+            created(case.apply_trigger(t1, &pull_request, &[n; 20]).await, &step);
+        let previous = *pushed.last().expect("an earlier push");
+        assert_eq!(aborted, [previous], "{step}: the queued evaluation before");
+        pushed.push(newest);
+    }
+    let signals = case.signals(W1);
+    assert!(
+        signals
+            .iter()
+            .any(|s| matches!(s, SessionSignal::Abort { job_id, .. } if *job_id == k2)),
+        "after pushes: signals(W1) contains Abort{{{k2}}}, got {signals:?}"
+    );
+    for pair in pushed.windows(2) {
+        let superseded = case.evaluation(pair[0]).await;
+        assert_eq!(
+            (
+                superseded.status,
+                superseded.abort_reason,
+                superseded.superseded_by
+            ),
+            (
+                EvaluationStatus::Aborted,
+                Some(AbortReason::Superseded),
+                Some(pair[1])
+            ),
+            "after pushes: evaluation({})",
+            pair[0]
+        );
+    }
+    let latest = *pushed.last().expect("the latest push");
+    for (evaluation, status) in [
+        (e1, EvaluationStatus::Building),
+        (other, EvaluationStatus::Queued),
+        (latest, EvaluationStatus::Queued),
+    ] {
+        assert_eq!(
+            case.evaluation(evaluation).await.status,
+            status,
+            "after pushes: evaluation({evaluation}).status"
+        );
+    }
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn t18_hard_abort_leaves_the_evaluation_of_another_pull_request_running() {
     let (e1, t1) = (EvaluationId::now_v7(), TaskTriggerId::now_v7());
     let case = SchedulerCase::start(
