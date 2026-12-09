@@ -64,6 +64,7 @@ pub(super) async fn handle_github_installation(
         installation_id,
         Some(account_login),
         creator.id,
+        Default::default(),
     )
     .await
     {

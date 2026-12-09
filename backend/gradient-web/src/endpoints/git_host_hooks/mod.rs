@@ -69,8 +69,8 @@ use installation::{
 use payloads::GitHubInstallationRepositoriesPayload;
 pub(crate) use untracked_repo_tasks::CreateUntrackedRepositoryTasks;
 use untracked_repo_tasks::{
-    GithubAppRepoClient, can_create_task_for_untracked_repository,
-    create_missing_repository_tasks, spawn_added_repository_tasks,
+    GithubAppRepoClient, can_create_task_for_untracked_repository, create_missing_repository_tasks,
+    spawn_added_repository_tasks,
 };
 
 #[utoipa::path(

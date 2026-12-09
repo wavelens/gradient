@@ -241,6 +241,48 @@ async fn other_fields_unknown_projects_and_other_git_hosts_are_refused() {
 }
 
 #[tokio::test]
+async fn a_create_request_with_settings_for_new_repositories_is_checked_before_any_row_is_written()
+{
+    let instance = instance().await;
+    let create = |body: Value| {
+        instance
+            .server
+            .put("/api/v1/admin/git-host-connections")
+            .add_header("authorization", &instance.auth)
+            .json(&body)
+    };
+
+    let gitea = create(json!({
+        "name": "forge",
+        "git_host_type": "gitea",
+        "base_url": "https://gitea.example.com",
+        "auto_add_task_defaults": { "wildcard": ["packages.*.*"], "report_status": true, "triggers": [{ "type": "reporter_push" }] },
+    }))
+    .await;
+    let unknown_project = create(json!({
+        "name": "github",
+        "git_host_type": "github",
+        "installation_id": 4242,
+        "auto_add_project": "missing",
+    }))
+    .await;
+    let post_request_trigger = create(json!({
+        "name": "github",
+        "git_host_type": "github",
+        "installation_id": 4242,
+        "auto_add_task_defaults": { "wildcard": ["packages.*.*"], "report_status": true, "triggers": [{ "type": "post_request" }] },
+    }))
+    .await;
+
+    gitea.assert_status(StatusCode::BAD_REQUEST);
+    unknown_project.assert_status(StatusCode::NOT_FOUND);
+    post_request_trigger.assert_status(StatusCode::BAD_REQUEST);
+    let rows = instance.db.rows::<git_host_connection::Entity>().await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn an_admin_changes_the_defaults_of_added_tasks_and_invalid_defaults_are_refused() {
     let instance = instance().await;
     let defaults = json!({

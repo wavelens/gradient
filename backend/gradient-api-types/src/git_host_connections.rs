@@ -283,6 +283,12 @@ pub struct CreateGitHostConnectionRequest {
     pub allowed_ips: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<i64>,
+    /// Only connections to a GitHub App accept this field. API requests use the field to set the project where Gradient can add a task for each repository in an installation with a flake.nix file and no task yet. Callers need permission to create tasks in that project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_add_project: Option<String>,
+    /// Only GitHub App connections accept this field. This field can configure tasks that Gradient can add later to new repositories. Omit this field to use server defaults. `post_request` triggers need a secret and fail validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_add_task_defaults: Option<AutoAddedTaskDefaults>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Default, utoipa::ToSchema)]
