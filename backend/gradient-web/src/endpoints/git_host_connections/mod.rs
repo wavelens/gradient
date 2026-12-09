@@ -43,8 +43,8 @@ use gradient_git_host::repository_fit::GitHostConnectionAddress;
 use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 use gradient_types::git_host::{
-    GitHostConnectionCapabilities, GitHostConnectionOwner, MissingGitHostConnectionSetting,
-    check_auto_added_task_defaults,
+    AutoAddedTaskDefaults, GitHostConnectionCapabilities, GitHostConnectionOwner,
+    MissingGitHostConnectionSetting, check_auto_added_task_defaults,
 };
 use gradient_types::*;
 use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
@@ -153,7 +153,8 @@ pub(crate) async fn save_github_app_installation_and_link_tasks_when_new(
     installation_id: i64,
     account_login: Option<&str>,
     creator: UserId,
-) -> Result<MGitHostConnection, sea_orm::DbErr> {
+    auto_add_settings: AutoAddSettingsChange,
+) -> WebResult<MGitHostConnection> {
     let txn = db.begin().await?;
     let saved =
         gradient_ci::github_app_connection::upsert_github_app_installation_git_host_connection(
@@ -166,8 +167,11 @@ pub(crate) async fn save_github_app_installation_and_link_tasks_when_new(
     if saved.inserted {
         link_fitting_tasks_without_connection(&txn, &saved.connection).await?;
     }
+    let connection = auto_add_settings
+        .apply_defaults_to_connection(&txn, saved.connection)
+        .await?;
     txn.commit().await?;
-    Ok(saved.connection)
+    Ok(connection)
 }
 
 async fn link_fitting_tasks_without_connection(
@@ -347,14 +351,22 @@ fn encrypt(ci: &CiContext, plain: &str) -> WebResult<String> {
 async fn create_github_app_connection(
     ci: &CiContext,
     owner: GitHostConnectionOwnerByDatabaseId,
-    user: UserId,
-    installation_id: Option<i64>,
+    reader: &GitHostConnectionReaderScope<'_>,
+    body: CreateGitHostConnectionRequest,
 ) -> WebResult<MGitHostConnection> {
     if owner != GitHostConnectionOwnerByDatabaseId::Instance {
         return Err(GitHostConnectionRefusal::GitHubNeedsInstanceApp.into());
     }
-    let installation_id =
-        installation_id.ok_or(GitHostConnectionRefusal::InstallationIdRequired)?;
+    let installation_id = body
+        .installation_id
+        .ok_or(GitHostConnectionRefusal::InstallationIdRequired)?;
+    let auto_add_settings = AutoAddSettingsChange::try_new_for_project_name(
+        ci,
+        reader,
+        body.auto_add_project.map(Some),
+        body.auto_add_task_defaults,
+    )
+    .await?;
     let app = ci
         .db
         .config
@@ -374,13 +386,19 @@ async fn create_github_app_connection(
     .map_err(|e| GitHostConnectionRefusal::InvalidInstallationId {
         reason: e.to_string(),
     })?;
-    Ok(save_github_app_installation_and_link_tasks_when_new(
+    let scans_repositories = auto_add_settings.scans_repositories();
+    let connection = save_github_app_installation_and_link_tasks_when_new(
         ci.db.web_db.inner(),
         installation_id,
         Some(&account),
-        user,
+        reader.user.id,
+        auto_add_settings,
     )
-    .await?)
+    .await?;
+    if scans_repositories {
+        ci.db.wake.create_untracked_repository_tasks.notify_one();
+    }
+    Ok(connection)
 }
 
 pub(crate) async fn create(
@@ -394,9 +412,12 @@ pub(crate) async fn create(
     let git_host = parse_git_host(&body.git_host_type)?;
     let serve_url = &ci.db.config.server.serve_url;
     if git_host == GitHostType::GitHub {
-        let created = create_github_app_connection(ci, owner, user, body.installation_id).await?;
+        let created = create_github_app_connection(ci, owner, reader, body).await?;
         write_audit(audit, Action::GitHostConnectionCreate, &created).await;
         return response(&ci.db.web_db, reader, serve_url, created).await;
+    }
+    if body.auto_add_project.is_some() || body.auto_add_task_defaults.is_some() {
+        return Err(GitHostConnectionRefusal::NewRepositoriesNeedGitHubApp.into());
     }
 
     let name = body.name.into_inner();
@@ -559,7 +580,7 @@ async fn update_auto_add_project(
     ci: &CiContext,
     txn: sea_orm::DatabaseTransaction,
     reader: &GitHostConnectionReaderScope<'_>,
-    mut connection: MGitHostConnection,
+    connection: MGitHostConnection,
     body: PatchGitHostConnectionRequest,
     audit: &Audit,
 ) -> WebResult<GitHostConnectionResponse> {
@@ -579,15 +600,17 @@ async fn update_auto_add_project(
     else {
         return Err(GitHostConnectionRefusal::GitHubConnectionNotEditable.into());
     };
-    let scans_repositories = matches!(auto_add_project, Some(Some(_)));
-    if let Some(project) = auto_add_project {
-        connection.auto_add_project_id = find_auto_add_project_id(ci, reader, project).await?;
-    }
-    if let Some(defaults) = auto_add_task_defaults {
-        connection.auto_add_task_defaults =
-            check_auto_added_task_defaults(defaults).map_err(GitHostConnectionRefusal::from)?;
-    }
-    let updated = connections::write_all_columns_of_git_host_connection(&txn, connection).await?;
+    let auto_add_settings = AutoAddSettingsChange::try_new_for_project_name(
+        ci,
+        reader,
+        auto_add_project,
+        auto_add_task_defaults,
+    )
+    .await?;
+    let scans_repositories = auto_add_settings.scans_repositories();
+    let updated = auto_add_settings
+        .apply_defaults_to_connection(&txn, connection)
+        .await?;
     txn.commit().await?;
     if scans_repositories {
         ci.db.wake.create_untracked_repository_tasks.notify_one();
@@ -622,6 +645,60 @@ async fn find_auto_add_project_id(
     )
     .await?;
     Ok(Some(project.id))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AutoAddSettingsChange {
+    project: Option<Option<ProjectId>>,
+    task_defaults: Option<AutoAddedTaskDefaults>,
+}
+
+impl AutoAddSettingsChange {
+    async fn try_new_for_project_name(
+        ci: &CiContext,
+        reader: &GitHostConnectionReaderScope<'_>,
+        project: Option<Option<String>>,
+        task_defaults: Option<AutoAddedTaskDefaults>,
+    ) -> WebResult<Self> {
+        let task_defaults = task_defaults
+            .map(check_auto_added_task_defaults)
+            .transpose()
+            .map_err(GitHostConnectionRefusal::from)?;
+        let project = match project {
+            Some(name) => Some(find_auto_add_project_id(ci, reader, name).await?),
+            None => None,
+        };
+        Ok(Self {
+            project,
+            task_defaults,
+        })
+    }
+
+    fn project_and_defaults_unchanged(&self) -> bool {
+        self.project.is_none() && self.task_defaults.is_none()
+    }
+
+    fn scans_repositories(&self) -> bool {
+        matches!(self.project, Some(Some(_)))
+    }
+
+    async fn apply_defaults_to_connection(
+        self,
+        txn: &sea_orm::DatabaseTransaction,
+        mut connection: MGitHostConnection,
+    ) -> WebResult<MGitHostConnection> {
+        if self.project_and_defaults_unchanged() {
+            return Ok(connection);
+        }
+        reject_managed(&connection)?;
+        if let Some(project) = self.project {
+            connection.auto_add_project_id = project;
+        }
+        if let Some(task_defaults) = self.task_defaults {
+            connection.auto_add_task_defaults = task_defaults;
+        }
+        Ok(connections::write_all_columns_of_git_host_connection(txn, connection).await?)
+    }
 }
 
 pub(crate) async fn delete(

@@ -825,6 +825,8 @@ export interface CreateGitHostConnectionRequest {
   reports_status?: boolean;
   allowed_ips?: string[] | null;
   installation_id?: number | null;
+  auto_add_project?: string | null;
+  auto_add_task_defaults?: AutoAddedTaskDefaults | null;
 }
 
 export interface CreateNoticeRequest {
