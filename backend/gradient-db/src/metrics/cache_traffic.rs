@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{NaiveDateTime, Timelike};
-use gradient_entity::ids::CacheId;
+use gradient_entity::ids::{CacheId, CachedPathId, ProjectId};
 use gradient_util::supervision::{Pass, PassError};
 use gradient_util::sync::Mutex;
 use sea_orm::{ConnectionTrait, Statement};
@@ -21,6 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::DbContext;
+use crate::store_path_content_variant_trust::reading_subscription;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Traffic {
@@ -31,6 +32,14 @@ pub struct Traffic {
 #[derive(Debug, Default)]
 pub struct CacheTraffic {
     buckets: Mutex<HashMap<(CacheId, NaiveDateTime), Traffic>>,
+    worker_downloads: Mutex<HashMap<(NaiveDateTime, ProjectId, CachedPathId), Traffic>>,
+}
+
+impl Traffic {
+    fn add(&mut self, bytes: i64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.nars = self.nars.saturating_add(1);
+    }
 }
 
 impl CacheTraffic {
@@ -43,10 +52,25 @@ impl CacheTraffic {
     }
 
     pub fn record(&self, cache: CacheId, bucket: NaiveDateTime, bytes: i64) {
-        let mut buckets = self.buckets.lock();
-        let entry = buckets.entry((cache, bucket)).or_default();
-        entry.bytes = entry.bytes.saturating_add(bytes);
-        entry.nars = entry.nars.saturating_add(1);
+        self.buckets
+            .lock()
+            .entry((cache, bucket))
+            .or_default()
+            .add(bytes);
+    }
+
+    pub fn record_worker_download(
+        &self,
+        project: ProjectId,
+        content_variant: CachedPathId,
+        bucket: NaiveDateTime,
+        bytes: i64,
+    ) {
+        self.worker_downloads
+            .lock()
+            .entry((bucket, project, content_variant))
+            .or_default()
+            .add(bytes);
     }
 
     pub fn take(&self) -> Vec<(CacheId, NaiveDateTime, Traffic)> {
@@ -55,6 +79,19 @@ impl CacheTraffic {
             .drain()
             .map(|((cache, bucket), traffic)| (cache, bucket, traffic))
             .collect()
+    }
+
+    pub fn take_worker_downloads(
+        &self,
+    ) -> HashMap<NaiveDateTime, Vec<(ProjectId, CachedPathId, Traffic)>> {
+        let mut by_bucket: HashMap<NaiveDateTime, Vec<_>> = HashMap::new();
+        for ((bucket, project, content_variant), traffic) in self.worker_downloads.lock().drain() {
+            by_bucket
+                .entry(bucket)
+                .or_default()
+                .push((project, content_variant, traffic));
+        }
+        by_bucket
     }
 }
 
@@ -72,6 +109,15 @@ pub async fn flush(ctx: &DbContext, traffic: &CacheTraffic) {
             .await
         {
             warn!(error = %e, %cache, "cache metric flush failed");
+        }
+    }
+    for (bucket, downloads) in traffic.take_worker_downloads() {
+        if let Err(e) = ctx
+            .worker_db
+            .execute_raw(add_worker_download_traffic_stmt(bucket, downloads))
+            .await
+        {
+            warn!(error = %e, "cache metric flush of worker downloads failed");
         }
     }
 }
@@ -129,6 +175,27 @@ crate::sql! {
         params = [NewUuid, CacheId, Now, Int(4096), Int(1), Int(4096), Int(1)];
 }
 
+crate::sql_fn! {
+    ADD_WORKER_DOWNLOAD_TRAFFIC = || format!(
+        r#"INSERT INTO cache_metric (id, cache, bucket_time, bytes_sent, nar_count, external_bytes_sent, external_nar_count)
+           SELECT uuidv7(), served_from.cache, $5, sum(download.bytes), sum(download.nars), 0, 0
+           FROM unnest($1::uuid[], $2::uuid[], $3::int8[], $4::int8[]) AS download(project, cached_path, bytes, nars)
+           CROSS JOIN LATERAL (
+               SELECT signature.cache FROM cached_path_signature signature
+               JOIN cache ON cache.id = signature.cache AND cache.active
+               WHERE signature.cached_path = download.cached_path
+               ORDER BY EXISTS ({reads} AND trust_read.cache = signature.cache) DESC, signature.cache
+               LIMIT 1
+           ) served_from
+           GROUP BY served_from.cache
+           ON CONFLICT (cache, bucket_time)
+           DO UPDATE SET bytes_sent = cache_metric.bytes_sent + EXCLUDED.bytes_sent,
+                         nar_count  = cache_metric.nar_count  + EXCLUDED.nar_count"#,
+        reads = reading_subscription("download.project"),
+    ),
+        params = [RepeatedProjectIds(16), CachedPathIds(16), Ints(4096, 16), Ints(1, 16), Now];
+}
+
 fn add_traffic_stmt(cache: CacheId, bucket: NaiveDateTime, traffic: Traffic) -> Statement {
     ADD_TRAFFIC.bind([
         sea_orm::Value::Uuid(Some(Uuid::now_v7())),
@@ -138,6 +205,27 @@ fn add_traffic_stmt(cache: CacheId, bucket: NaiveDateTime, traffic: Traffic) -> 
         sea_orm::Value::BigInt(Some(traffic.nars)),
         sea_orm::Value::BigInt(Some(traffic.bytes)),
         sea_orm::Value::BigInt(Some(traffic.nars)),
+    ])
+}
+
+fn add_worker_download_traffic_stmt(
+    bucket: NaiveDateTime,
+    downloads: Vec<(ProjectId, CachedPathId, Traffic)>,
+) -> Statement {
+    let (mut projects, mut content_variants, mut bytes, mut nars) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (project, content_variant, traffic) in downloads {
+        projects.push(project.into_inner());
+        content_variants.push(content_variant.into_inner());
+        bytes.push(traffic.bytes);
+        nars.push(traffic.nars);
+    }
+    ADD_WORKER_DOWNLOAD_TRAFFIC.bind([
+        projects.into(),
+        content_variants.into(),
+        bytes.into(),
+        nars.into(),
+        sea_orm::Value::ChronoDateTime(Some(bucket)),
     ])
 }
 
@@ -240,6 +328,112 @@ mod tests {
             vec![(cache(1), bucket(34), Traffic { bytes: 7, nars: 1 })]
         );
         assert!(traffic.take().is_empty(), "a second flush has nothing left");
+    }
+
+    #[test]
+    fn worker_downloads_stay_out_of_user_traffic() {
+        let traffic = CacheTraffic::new();
+        let (project, content_variant) = (ProjectId::now_v7(), CachedPathId::now_v7());
+        traffic.record_worker_download(project, content_variant, bucket(34), 100);
+        traffic.record_worker_download(project, content_variant, bucket(34), 50);
+
+        assert!(traffic.take().is_empty(), "no user download was recorded");
+        assert_eq!(
+            traffic.take_worker_downloads(),
+            HashMap::from([(
+                bucket(34),
+                vec![(
+                    project,
+                    content_variant,
+                    Traffic {
+                        bytes: 150,
+                        nars: 2
+                    }
+                )]
+            )])
+        );
+        assert!(traffic.take_worker_downloads().is_empty());
+    }
+
+    #[tokio::test]
+    async fn worker_downloads_count_into_total_of_the_cache_the_project_reads() {
+        use gradient_fixtures::store_path_content_variants::{
+            FIRST_KEY, SECOND_KEY, UNTRUSTED, two_variants_of_one_hash_and_one_untrusted_hash,
+        };
+
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        readers
+            .db
+            .execute(&format!(
+                "INSERT INTO cached_path_signature (id, cached_path, cache, fetch_count, created_at) \
+                 SELECT uuidv7(), id, '{}'::uuid, 0, now() FROM cached_path WHERE hash = '{UNTRUSTED}'",
+                readers.cache_two
+            ))
+            .await;
+        let variant = |condition: String| {
+            let db = &readers.db;
+            async move {
+                let ids = db
+                    .texts(&format!(
+                        "SELECT id::text FROM cached_path WHERE {condition}"
+                    ))
+                    .await;
+                CachedPathId::new(ids[0].parse().expect("uuid"))
+            }
+        };
+        let in_both_caches = variant(format!("hash = '{UNTRUSTED}'")).await;
+        let only_in_cache_one = variant(format!("nar_object_storage_key = '{FIRST_KEY}'")).await;
+        let only_in_cache_two = variant(format!("nar_object_storage_key = '{SECOND_KEY}'")).await;
+        let (ctx, _pool) = crate::test_ctx::ctx(readers.db.connection()).await;
+        let traffic = CacheTraffic::new();
+
+        traffic.record_worker_download(readers.project_a, in_both_caches, bucket(34), 100);
+        traffic.record_worker_download(readers.project_b, in_both_caches, bucket(34), 10);
+        traffic.record_worker_download(readers.project_b, only_in_cache_one, bucket(34), 1);
+        traffic.record(readers.cache_one, bucket(34), 1000);
+        flush(&ctx, &traffic).await;
+
+        let (write_only, read_write, read_write_name) = if readers.cache_one < readers.cache_two {
+            (readers.cache_one, readers.cache_two, "two")
+        } else {
+            (readers.cache_two, readers.cache_one, "one")
+        };
+        readers
+            .db
+            .execute(&format!(
+                "INSERT INTO project_cache (id, project, cache, mode) \
+                 VALUES (uuidv7(), '{project}', '{}', 0) ON CONFLICT DO NOTHING; \
+                 UPDATE project_cache SET mode = 2 WHERE project = '{project}' AND cache = '{write_only}'; \
+                 UPDATE project_cache SET mode = 0 WHERE project = '{project}' AND cache = '{read_write}'; \
+                 DELETE FROM cached_path_signature WHERE cached_path = '{only_in_cache_two}'",
+                readers.cache_one,
+                project = readers.project_b,
+            ))
+            .await;
+        traffic.record_worker_download(readers.project_b, in_both_caches, bucket(35), 5);
+        traffic.record_worker_download(readers.project_b, only_in_cache_two, bucket(35), 7);
+        flush(&ctx, &traffic).await;
+
+        let rows = readers
+            .db
+            .texts(&format!(
+                "SELECT concat_ws(' ', extract(minute FROM bucket_time), \
+                 CASE cache WHEN '{}' THEN 'one' ELSE 'two' END, \
+                 bytes_sent, nar_count, external_bytes_sent, external_nar_count) \
+                 FROM cache_metric ORDER BY 1",
+                readers.cache_one
+            ))
+            .await;
+        assert_eq!(
+            rows,
+            vec![
+                "34 one 1101 3 1000 1".to_owned(),
+                "34 two 10 1 0 0".to_owned(),
+                format!("35 {read_write_name} 5 1 0 0"),
+            ]
+        );
+        crate::test_ctx::settle(ctx).await;
+        readers.db.finish().await;
     }
 
     #[test]

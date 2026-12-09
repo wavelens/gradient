@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gradient_db::metrics::cache_traffic::minute_bucket;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
@@ -15,6 +16,7 @@ use gradient_graph::Demotion;
 use gradient_storage::passthrough::{
     PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
 };
+use gradient_types::ids::{CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
 use gradient_util::telemetry::{GAUGES, Gauges};
 use gradient_wire::messages::ServerMessage;
@@ -75,6 +77,22 @@ impl Drop for ServeSlot {
     }
 }
 
+pub(super) struct ServedNar {
+    pub(super) bytes: u64,
+    pub(super) content_variant: CachedPathId,
+}
+
+impl ServedNar {
+    pub(super) fn record_worker_download(&self, handles: &SessionHandles, project: ProjectId) {
+        handles.cache_traffic.record_worker_download(
+            project,
+            self.content_variant,
+            minute_bucket(gradient_types::now()),
+            i64::try_from(self.bytes).unwrap_or(i64::MAX),
+        );
+    }
+}
+
 pub(super) struct NarStreamResume<'a> {
     pub(super) received_bytes: u64,
     pub(super) stream_token: &'a str,
@@ -88,7 +106,7 @@ pub(super) async fn serve_nar_request(
     job_id: &str,
     store_path: &str,
     resume: Option<NarStreamResume<'_>>,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<ServedNar> {
     let nar_cfg = &handles.db.config.nar;
     let limits = PassthroughLimits {
         open: Duration::from_secs(nar_cfg.storage_open_timeout_secs.get()),
@@ -126,7 +144,10 @@ pub(super) async fn serve_nar_request(
         client_token: resume.as_ref().map(|resume| resume.stream_token),
     };
     match send_nar(&handles.db.storage.nar_storage, writer, req, limits).await {
-        Ok(bytes) => Ok(bytes),
+        Ok(bytes) => Ok(ServedNar {
+            bytes,
+            content_variant: content_variant.id,
+        }),
         Err(PassthroughError::NotFound(reason)) => {
             unavailable(writer, job_id, &original, &reason).await;
             invalidate_content_variant(handles, &content_variant, store_path).await;

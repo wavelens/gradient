@@ -150,10 +150,10 @@ impl CacheSession {
                 )
                 .await
                 {
-                    Ok(bytes) => handles.cache_traffic.record(
+                    Ok(served) => handles.cache_traffic.record(
                         cache_id,
                         minute_bucket(gradient_types::now()),
-                        i64::try_from(bytes).unwrap_or(i64::MAX),
+                        i64::try_from(served.bytes).unwrap_or(i64::MAX),
                     ),
                     Err(e) => debug!(%store_path, error = %e, "cache NAR serve task failed"),
                 }
