@@ -211,13 +211,13 @@ pub struct DiskSpace {
     pub free_bytes: u64,
 }
 
-fn disk_space_of_dir(dir: &std::path::Path) -> Result<DiskSpace> {
+pub fn disk_space_of_dir(dir: &std::path::Path) -> Result<DiskSpace> {
     let stats = nix::sys::statvfs::statvfs(dir)
-        .with_context(|| format!("statvfs of NAR storage: {}", dir.display()))?;
-    let block = stats.fragment_size();
+        .with_context(|| format!("read the free space of {}", dir.display()))?;
+    let block = stats.fragment_size() as u64;
     Ok(DiskSpace {
-        total_bytes: stats.blocks() * block,
-        free_bytes: stats.blocks_available() * block,
+        total_bytes: (stats.blocks() as u64).saturating_mul(block),
+        free_bytes: (stats.blocks_available() as u64).saturating_mul(block),
     })
 }
 

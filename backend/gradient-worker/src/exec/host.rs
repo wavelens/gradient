@@ -150,9 +150,7 @@ impl ExecHost {
 fn host_resources(guests_dir: &Path) -> Result<HostResources> {
     std::fs::create_dir_all(guests_dir)
         .with_context(|| format!("create {}", guests_dir.display()))?;
-    let disk = nix::sys::statvfs::statvfs(guests_dir)
-        .with_context(|| format!("read the free space of {}", guests_dir.display()))?;
-    let free_bytes = disk.blocks_available().saturating_mul(disk.fragment_size());
+    let free_bytes = gradient_storage::disk_space_of_dir(guests_dir)?.free_bytes;
     let host = crate::metrics::host_static();
     Ok(HostResources {
         cpus: host.cpu_count,
