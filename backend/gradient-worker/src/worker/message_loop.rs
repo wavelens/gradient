@@ -234,9 +234,9 @@ impl MessageLoopState {
 
     #[cfg(feature = "exec")]
     fn spawn_vm_report(&self) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
-        let exec = self.executor.exec.as_ref()?;
+        let vm = self.executor.exec.as_ref()?.vm_resources()?;
         Some(super::vm_report::spawn_vm_report(
-            exec.pool.states(),
+            vm.pool.states(),
             Arc::clone(&self.jobs),
             self.writer.clone(),
         ))
@@ -324,8 +324,7 @@ impl MessageLoopState {
         match kind {
             JobKind::Flake => self.max_eval,
             JobKind::Build => self.max_build,
-            JobKind::Exec if self.executor.has_exec_host() => u32::MAX,
-            JobKind::Exec => 0,
+            JobKind::Exec => self.executor.max_exec_jobs(),
         }
     }
 
@@ -874,9 +873,10 @@ impl MessageLoopState {
             .exec
             .as_deref()
             .ok_or("this worker runs no exec jobs")?;
-        lease_guest_address(host)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        let vm = host.vm_resources().ok_or(
+            "This worker can run exec jobs without VMs. Cluster members lack guest addresses.",
+        )?;
+        lease_guest_address(vm).map(Some).map_err(|e| e.to_string())
     }
 
     #[expect(

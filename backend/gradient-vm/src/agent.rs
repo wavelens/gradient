@@ -35,9 +35,30 @@ impl fmt::Display for GuestBootError {
 impl std::error::Error for GuestBootError {}
 
 pub async fn wait_ready(vsock: &Path, deadline: Duration) -> Result<ReadyAgent, GuestBootError> {
+    connect_until_ready(deadline, || connect_vsock(vsock, AGENT_VSOCK_PORT)).await
+}
+
+pub async fn wait_ready_host(
+    socket: &Path,
+    deadline: Duration,
+) -> Result<ReadyAgent, GuestBootError> {
+    connect_until_ready(deadline, || async {
+        Ok(UnixStream::connect(socket).await?)
+    })
+    .await
+}
+
+async fn connect_until_ready<Connect, Connecting>(
+    deadline: Duration,
+    connect: Connect,
+) -> Result<ReadyAgent, GuestBootError>
+where
+    Connect: Fn() -> Connecting,
+    Connecting: Future<Output = Result<UnixStream>>,
+{
     let attempts = async {
         loop {
-            match ready_once(vsock).await {
+            match async { ready_once(connect().await?).await }.await {
                 Ok(ready) => return ready,
                 Err(e) => debug!(error = %e, "guest agent not ready yet"),
             }
@@ -52,8 +73,7 @@ pub async fn wait_ready(vsock: &Path, deadline: Duration) -> Result<ReadyAgent, 
     })
 }
 
-async fn ready_once(vsock: &Path) -> Result<ReadyAgent> {
-    let stream = connect_vsock(vsock, AGENT_VSOCK_PORT).await?;
+async fn ready_once(stream: UnixStream) -> Result<ReadyAgent> {
     let mut conn = GuestConnection::agree(stream).await?;
     match conn.recv::<AgentToWorker>().await? {
         Some(AgentToWorker::Ready { agent_version }) => Ok(ReadyAgent {

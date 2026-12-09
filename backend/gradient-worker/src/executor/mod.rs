@@ -364,36 +364,51 @@ impl JobExecutor {
         return self
             .exec
             .as_ref()
-            .is_some_and(|exec| !exec.config.stop_guests_with_worker);
+            .is_some_and(|exec| exec.exec_jobs_survive_stop());
         #[cfg(not(feature = "exec"))]
         false
     }
 
+    pub fn max_exec_jobs(&self) -> u32 {
+        #[cfg(feature = "exec")]
+        return self
+            .exec
+            .as_ref()
+            .map_or(0, |exec| exec.max_concurrent_jobs());
+        #[cfg(not(feature = "exec"))]
+        0
+    }
+
+    #[cfg(feature = "exec")]
+    fn guest_pool(&self) -> Option<&std::sync::Arc<gradient_vm::GuestPool>> {
+        Some(&self.exec.as_ref()?.vm_resources()?.pool)
+    }
+
     pub fn reopen_exec_pool(&self) {
         #[cfg(feature = "exec")]
-        if let Some(exec) = &self.exec {
-            exec.pool.reopen();
+        if let Some(pool) = self.guest_pool() {
+            pool.reopen();
         }
     }
 
     pub fn drain_pool(&self) {
         #[cfg(feature = "exec")]
-        if let Some(exec) = &self.exec {
-            exec.pool.set_draining();
+        if let Some(pool) = self.guest_pool() {
+            pool.set_draining();
         }
     }
 
     pub fn stop_warm_vms(&self) {
         #[cfg(feature = "exec")]
-        if let Some(exec) = &self.exec {
-            exec.pool.stop_warm_in_background();
+        if let Some(pool) = self.guest_pool() {
+            pool.stop_warm_in_background();
         }
     }
 
     pub fn pre_warm(&self, count: u32, sizes: Vec<WarmGuests>) {
         #[cfg(feature = "exec")]
-        if let Some(exec) = &self.exec {
-            exec.pool.want_warm_guests(wanted_warm_guests(count, sizes));
+        if let Some(pool) = self.guest_pool() {
+            pool.want_warm_guests(wanted_warm_guests(count, sizes));
             return;
         }
         #[cfg(not(feature = "exec"))]

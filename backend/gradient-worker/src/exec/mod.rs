@@ -29,6 +29,8 @@ pub mod keep_vm;
 #[cfg(feature = "exec")]
 pub mod reattach;
 #[cfg(feature = "exec")]
+pub mod run_agent_job;
+#[cfg(feature = "exec")]
 pub mod sops;
 #[cfg(feature = "exec")]
 pub mod state;

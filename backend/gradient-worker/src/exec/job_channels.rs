@@ -33,7 +33,7 @@ pub struct JobChannels {
     inbox: Option<GuestChannelInbox>,
     channel_read_totals_watch: Option<watch::Receiver<GuestChannelReadBytesByChannelId>>,
     mux: GuestChannelMux,
-    guest_supervisor_directory_path: PathBuf,
+    guest_supervisor_directory_path: Option<PathBuf>,
     console: Option<ConsoleLink>,
 }
 
@@ -42,7 +42,7 @@ impl JobChannels {
         inbox: GuestChannelInbox,
         channel_read_totals_watch: watch::Receiver<GuestChannelReadBytesByChannelId>,
         mux: GuestChannelMux,
-        guest_supervisor_directory_path: PathBuf,
+        guest_supervisor_directory_path: Option<PathBuf>,
     ) -> Self {
         Self {
             inbox: Some(inbox),
@@ -170,7 +170,11 @@ impl JobChannels {
                     }
                 }
                 MuxAction::ConnectConsole => {
-                    match ConsoleLink::connect(&self.guest_supervisor_directory_path).await {
+                    let linked = match &self.guest_supervisor_directory_path {
+                        Some(dir) => ConsoleLink::connect(dir).await,
+                        None => Err(anyhow::anyhow!("the exec job runs without a VM")),
+                    };
+                    match linked {
                         Ok(link) => self.console = Some(link),
                         Err(e) => {
                             debug!(error = %format!("{e:#}"), "no console link to the guest");

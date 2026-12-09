@@ -57,11 +57,11 @@ pub fn guest_id_of(unit: &str) -> Option<GuestId> {
 }
 
 #[derive(Clone)]
-pub struct GuestUnits {
+pub struct SystemdUnitControl {
     manager: SystemdManagerProxy<'static>,
 }
 
-impl GuestUnits {
+impl SystemdUnitControl {
     pub async fn connect() -> Result<Self> {
         let bus = zbus::Connection::system()
             .await
@@ -70,18 +70,16 @@ impl GuestUnits {
         Ok(Self { manager })
     }
 
-    pub async fn start(&self, id: &GuestId) -> Result<()> {
-        let name = unit_name(id);
+    pub async fn start(&self, name: &str) -> Result<()> {
         self.manager
-            .start_unit(&name, "fail")
+            .start_unit(name, "fail")
             .await
             .with_context(|| format!("start {name}"))?;
         Ok(())
     }
 
-    pub async fn stop(&self, id: &GuestId) -> Result<()> {
-        let name = unit_name(id);
-        match self.manager.stop_unit(&name, "replace").await {
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        match self.manager.stop_unit(name, "replace").await {
             Ok(_) => {}
             Err(zbus::Error::MethodError(error, _, _))
                 if error.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
@@ -90,19 +88,21 @@ impl GuestUnits {
             }
             Err(e) => return Err(e).with_context(|| format!("stop {name}")),
         }
-        self.wait_inactive(&name).await
+        self.wait_inactive(name).await
     }
 
-    pub async fn list(&self) -> Result<Vec<(GuestId, bool)>> {
-        let pattern = format!("{UNIT_PREFIX}*{UNIT_SUFFIX}");
+    pub async fn list(&self, pattern: &str) -> Result<Vec<(String, bool)>> {
         let units = self
             .manager
-            .list_units_by_patterns(&[], &[&pattern])
+            .list_units_by_patterns(&[], &[pattern])
             .await
-            .context("list guest units")?;
+            .with_context(|| format!("list the units {pattern}"))?;
         Ok(units
             .into_iter()
-            .filter_map(|unit| Some((guest_id_of(&unit.0)?, is_active(&unit.3))))
+            .map(|unit| {
+                let active = is_active(&unit.3);
+                (unit.0, active)
+            })
             .collect())
     }
 
@@ -118,6 +118,38 @@ impl GuestUnits {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct GuestUnits {
+    units: SystemdUnitControl,
+}
+
+impl GuestUnits {
+    pub async fn connect() -> Result<Self> {
+        Ok(Self {
+            units: SystemdUnitControl::connect().await?,
+        })
+    }
+
+    pub async fn start(&self, id: &GuestId) -> Result<()> {
+        self.units.start(&unit_name(id)).await
+    }
+
+    pub async fn stop(&self, id: &GuestId) -> Result<()> {
+        self.units.stop(&unit_name(id)).await
+    }
+
+    pub async fn list(&self) -> Result<Vec<(GuestId, bool)>> {
+        let units = self
+            .units
+            .list(&format!("{UNIT_PREFIX}*{UNIT_SUFFIX}"))
+            .await?;
+        Ok(units
+            .into_iter()
+            .filter_map(|(name, active)| Some((guest_id_of(&name)?, active)))
+            .collect())
     }
 }
 
