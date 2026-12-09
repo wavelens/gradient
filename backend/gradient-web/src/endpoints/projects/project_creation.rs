@@ -23,8 +23,9 @@ use crate::names::{
 use crate::resource::Resource;
 use anyhow::Context;
 use gradient_api_types::MakeTaskRequest;
-use gradient_core::ServerState;
+use gradient_core::CacheCreationLimit;
 use gradient_db::deliveries::trigger_fire::{TriggerFire, enqueue_trigger_fires};
+use gradient_db::{DbContext, WebDb};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_scheduler::Scheduler;
 use gradient_sources::generate_signing_key;
@@ -37,6 +38,12 @@ use sea_orm::{DatabaseTransaction, DbErr};
 pub(crate) struct ProjectNames {
     pub name: String,
     pub display_name: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct UserWithApiKey<'a> {
+    pub user: &'a MUser,
+    pub api_key: Option<&'a ApiKeyContext>,
 }
 
 pub(crate) struct CreatedTaskAndCacheSubscription {
@@ -159,18 +166,18 @@ pub(crate) async fn first_available_task_name(
 
 pub(crate) async fn create_repository_task_cache_and_evaluation(
     tx: &DatabaseTransaction,
-    state: &ServerState,
+    db: &DbContext,
+    cache_creation_limit: &dyn CacheCreationLimit,
     audit: &Audit,
-    user: &MUser,
-    api_key: Option<&ApiKeyContext>,
+    caller: UserWithApiKey<'_>,
     project: &MProject,
     repository_url: String,
 ) -> WebResult<CreatedTaskAndCacheSubscription> {
     let task = create_task_with_triggers(
         tx,
-        state,
+        db,
         audit,
-        user,
+        caller.user,
         project,
         MakeTaskRequest {
             name: Some(first_available_task_name(tx, project.id, &project.name).await?),
@@ -193,26 +200,27 @@ pub(crate) async fn create_repository_task_cache_and_evaluation(
         },
     )
     .await?;
-    let cache = ensure_writable_cache(tx, state, user, api_key, project).await?;
+    let cache = ensure_writable_cache(tx, db, cache_creation_limit, caller, project).await?;
     queue_first_evaluation(tx, &task).await?;
     Ok(CreatedTaskAndCacheSubscription { task, cache })
 }
 
 async fn ensure_writable_cache(
     tx: &DatabaseTransaction,
-    state: &ServerState,
-    user: &MUser,
-    api_key: Option<&ApiKeyContext>,
+    db: &DbContext,
+    cache_creation_limit: &dyn CacheCreationLimit,
+    caller: UserWithApiKey<'_>,
     project: &MProject,
 ) -> WebResult<Option<SubscribedCache>> {
-    let (cache, created_cache) =
-        match find_oldest_manageable_cache(tx, state, user, api_key).await? {
-            Some(cache) => (cache, None),
-            None => match create_cache_for_caller(tx, state, user, api_key).await? {
+    let (cache, created_cache) = match find_oldest_manageable_cache(tx, &db.web_db, caller).await? {
+        Some(cache) => (cache, None),
+        None => {
+            match create_cache_for_caller(tx, &db.config, cache_creation_limit, caller).await? {
                 Some(cache) => (cache.clone(), Some(cache)),
                 None => return Ok(None),
-            },
-        };
+            }
+        }
+    };
     let subscription =
         insert_project_cache_subscription(tx, project, &cache, CacheSubscriptionMode::ReadWrite)
             .await?;
@@ -224,9 +232,8 @@ async fn ensure_writable_cache(
 
 async fn find_oldest_manageable_cache(
     tx: &DatabaseTransaction,
-    state: &ServerState,
-    user: &MUser,
-    api_key: Option<&ApiKeyContext>,
+    web_db: &WebDb,
+    UserWithApiKey { user, api_key }: UserWithApiKey<'_>,
 ) -> WebResult<Option<MCache>> {
     let cache_ids = gradient_db::access::list_cache_ids_where_user_has_permission(
         tx,
@@ -239,7 +246,7 @@ async fn find_oldest_manageable_cache(
     caches.sort_by_key(|cache| cache.created_at);
     for cache in caches {
         if has_cache_permission(
-            &state.web_db,
+            web_db,
             user.id,
             cache.id,
             CachePermission::ManageCacheSubscriptions,
@@ -255,11 +262,15 @@ async fn find_oldest_manageable_cache(
 
 async fn create_cache_for_caller(
     tx: &DatabaseTransaction,
-    state: &ServerState,
-    user: &MUser,
-    api_key: Option<&ApiKeyContext>,
+    config: &RuntimeConfig,
+    cache_creation_limit: &dyn CacheCreationLimit,
+    UserWithApiKey { user, api_key }: UserWithApiKey<'_>,
 ) -> WebResult<Option<MCache>> {
-    if api_key.is_some() || cache_creation_refusal(state, user).await?.is_some() {
+    if api_key.is_some()
+        || cache_creation_refusal(config, cache_creation_limit, user)
+            .await?
+            .is_some()
+    {
         return Ok(None);
     }
     let name = first_available_name(
@@ -275,7 +286,7 @@ async fn create_cache_for_caller(
     let display_name = CacheDisplayName::try_from(user.username.clone())
         .map_or_else(|_| name.clone(), CacheDisplayName::into_inner);
     let (private_key, public_key) =
-        generate_signing_key(&state.config.secrets.crypt_file).context("generate signing key")?;
+        generate_signing_key(&config.secrets.crypt_file).context("generate signing key")?;
     let cache = insert_cache_with_upstream_and_admin(
         tx,
         MCache {
@@ -315,7 +326,7 @@ pub(crate) async fn queue_first_evaluation(
 }
 
 pub(crate) async fn after_create_from_repository_commit(
-    state: &ServerState,
+    db: &DbContext,
     scheduler: &Scheduler,
     audit: &Audit,
     created: CreatedTaskAndCacheSubscription,
@@ -327,7 +338,7 @@ pub(crate) async fn after_create_from_repository_commit(
     if let Some(new_cache) = &cache.created_cache {
         write_binary_cache_audit_log(audit, new_cache).await;
     }
-    on_cache_subscription_committed(state, scheduler, audit, &cache.subscription).await;
+    on_cache_subscription_committed(db, scheduler, audit, &cache.subscription).await;
 }
 
 #[cfg(test)]
