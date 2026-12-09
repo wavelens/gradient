@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,13 +17,16 @@ use gradient_wire::guest::{
     GUEST_USAGE_WINDOW_MESSAGE_AGENT_TO_WORKER_SINCE, GuestConnection, GuestSender, RunJob,
     WorkerToAgent,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
-use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener, VsockStream};
+use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
 use crate::channels::AgentChannels;
+use crate::exec_agent_location::ExecAgentLocation;
 use crate::http::HttpState;
 use crate::output::{OutputChunk, OutputReader, OutputReaders};
 use crate::redaction::JobSecrets;
@@ -34,6 +38,7 @@ use crate::terminal::{ProgramTerminal, SERIAL_CONSOLE, resize_console};
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(300);
+const SYSTEMD_FIRST_FD: std::os::fd::RawFd = 3;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Progress {
@@ -116,13 +121,56 @@ pub async fn listen(
         next_resource_usage_window_sequence_number: Arc::new(AtomicU32::new(0)),
         tasks,
     });
+    if ExecAgentLocation::current().is_on_host() {
+        let listener = systemd_socket()?;
+        tracing::info!("waiting for the worker on the socket from systemd");
+        return accept_workers(agent, || async {
+            listener
+                .accept()
+                .await
+                .map(|(stream, _)| (stream, "systemd socket".to_owned()))
+        })
+        .await;
+    }
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, AGENT_VSOCK_PORT))
         .context("listen on the agent vsock port")?;
     tracing::info!(port = AGENT_VSOCK_PORT, "waiting for the worker");
+    accept_workers(agent, || async {
+        listener
+            .accept()
+            .await
+            .map(|(stream, peer)| (stream, peer.to_string()))
+    })
+    .await
+}
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LISTEN_PID and LISTEN_FDS come from systemd"
+)]
+fn systemd_socket() -> Result<UnixListener> {
+    let for_this_process = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        == Some(std::process::id());
+    if !for_this_process || std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
+        anyhow::bail!("systemd did not pass exactly one socket to this process");
+    }
+    // SAFETY: systemd passes the listening socket as file descriptor 3 and nothing else owns it.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(SYSTEMD_FIRST_FD) };
+    listener.set_nonblocking(true)?;
+    Ok(UnixListener::from_std(listener)?)
+}
+
+async fn accept_workers<S, Accept, Accepted>(agent: Arc<Agent>, mut accept: Accept) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Accept: FnMut() -> Accepted,
+    Accepted: Future<Output = std::io::Result<(S, String)>>,
+{
     let mut current: Option<JoinHandle<()>> = None;
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let (stream, peer) = match accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot accept a worker connection");
@@ -161,7 +209,10 @@ async fn prepare_until_stopped(job: &RunJob, agent: &Agent) -> Result<PreparedJo
     }
 }
 
-async fn serve_connection(agent: Arc<Agent>, stream: VsockStream) -> Result<()> {
+async fn serve_connection<S>(agent: Arc<Agent>, stream: S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut conn = GuestConnection::agree(stream).await?;
     let sends_job_secrets = conn.version() >= GUEST_JOB_SECRETS_SINCE;
     conn.send(&AgentToWorker::Ready {
@@ -241,8 +292,8 @@ impl Drop for LinkedConnection {
     }
 }
 
-async fn write_to_worker(
-    mut sender: GuestSender<VsockStream>,
+async fn write_to_worker<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut sender: GuestSender<S>,
     mut to_send: mpsc::Receiver<AgentToWorker>,
 ) {
     while let Some(message) = to_send.recv().await {
@@ -278,6 +329,7 @@ fn start_job(agent: &Arc<Agent>, job: Box<RunJob>) -> Option<AgentToWorker> {
                     &prepared.program,
                     &job.groups,
                     prepared.redactor.clone(),
+                    ExecAgentLocation::current().clone(),
                 ));
                 let (started, started_rx) = oneshot::channel();
                 let mark_started = async {

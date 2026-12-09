@@ -23,6 +23,7 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 
 use crate::cli_config::write_cli_config;
 use crate::context::{context_env, context_json};
+use crate::exec_agent_location::ExecAgentLocation;
 use crate::redaction::job_redactor;
 use crate::run::{WORK_DIR, program_command};
 
@@ -37,6 +38,7 @@ const INTERFACE_WAIT: Duration = Duration::from_secs(60);
 const INTERFACE_POLL: Duration = Duration::from_millis(100);
 const NET_CLASS_DIR: &str = "/sys/class/net";
 const WORK_DISK: &str = "/dev/disk/by-id/virtio-work";
+const WORK_SOURCE_DIR: &str = "/run/gradient-work-source";
 
 pub struct PreparedJob {
     pub program: Command,
@@ -54,8 +56,12 @@ pub async fn prepare(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob, Stri
 }
 
 async fn prepare_steps(job: &RunJob, tasks: &Shutdown) -> Result<PreparedJob> {
+    let location = ExecAgentLocation::current();
     let env = job_env(job);
-    let program = program_command(job, &env)?;
+    let program = program_command(job, &env, location)?;
+    if location.is_on_host() {
+        copy_job_source_to_work(Path::new(WORK_SOURCE_DIR), Path::new(WORK_DIR)).await?;
+    }
     write_context(job).await?;
     write_cli_config(&job.context).await?;
     write_secrets(job).await?;
@@ -134,11 +140,53 @@ pub async fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
 }
 
 pub async fn give_to_program_user(path: &Path, mode: u32) -> Result<()> {
-    let user = User::from_name(PROGRAM_USER)?
-        .ok_or_else(|| anyhow!("user {PROGRAM_USER} does not exist"))?;
-    chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))
-        .with_context(|| format!("chown {}", path.display()))?;
+    if !ExecAgentLocation::current().is_on_host() {
+        let user = User::from_name(PROGRAM_USER)?
+            .ok_or_else(|| anyhow!("user {PROGRAM_USER} does not exist"))?;
+        chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))
+            .with_context(|| format!("chown {}", path.display()))?;
+    }
     tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
+    Ok(())
+}
+
+async fn copy_job_source_to_work(source: &Path, work: &Path) -> Result<()> {
+    let (source, work) = (source.to_owned(), work.to_owned());
+    tokio::task::spawn_blocking(move || {
+        clear_directory(&work)?;
+        copy_tree(&source, &work)
+    })
+    .await?
+    .with_context(|| "copy the job source into the work directory")
+}
+
+fn clear_directory(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() && !path.is_symlink() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let to = target.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &to)?;
+        } else if kind.is_dir() {
+            std::fs::create_dir(&to)?;
+            std::fs::set_permissions(&to, entry.metadata()?.permissions())?;
+            copy_tree(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
     Ok(())
 }
 
@@ -422,8 +470,50 @@ mod tests {
 
     use super::{
         GuestNetworkSetupStep, build_guest_network_setup_steps_from_network_message,
-        interface_with_mac, write_resolv_conf,
+        copy_job_source_to_work, interface_with_mac, write_resolv_conf,
     };
+
+    #[tokio::test]
+    async fn the_job_source_replaces_the_work_directory_with_links_and_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join(".git/refs")).unwrap();
+        std::fs::write(source.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(source.path().join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            source.path().join("run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("run.sh", source.path().join("start")).unwrap();
+        std::fs::write(work.path().join("stale"), "old").unwrap();
+
+        copy_job_source_to_work(source.path(), work.path())
+            .await
+            .unwrap();
+
+        let work = work.path();
+        assert!(!work.join("stale").exists());
+        assert_eq!(
+            std::fs::read_to_string(work.join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        assert!(work.join(".git/refs").is_dir());
+        assert_eq!(
+            std::fs::metadata(work.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_link(work.join("start")).unwrap(),
+            PathBuf::from("run.sh")
+        );
+    }
 
     fn build_example_guest_network_message_with_ipv4_and_optional_ipv6(
         ipv6_configuration: Option<GuestNetworkIpv6>,

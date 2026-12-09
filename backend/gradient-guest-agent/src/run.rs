@@ -23,7 +23,8 @@ use tokio::sync::{Mutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::context::{UnknownPlaceholder, resolve_placeholders};
-use crate::http::HttpState;
+use crate::exec_agent_location::ExecAgentLocation;
+use crate::http::{AGENT_HTTP_SOCKET_ENV_VAR, AGENT_HTTP_SOCKET_PATH, HttpState};
 use crate::output::OutputLog;
 use crate::setup::{PROGRAM_USER, PreparedJob};
 use crate::terminal::{
@@ -44,6 +45,7 @@ const KILLED: i32 = 128 + Signal::SIGTERM as i32;
 pub fn program_command(
     job: &RunJob,
     env: &BTreeMap<String, String>,
+    location: &ExecAgentLocation,
 ) -> Result<Command, UnknownPlaceholder> {
     let resolve = |text: &str| resolve_placeholders(text, &job.context, &job.secrets);
     let args = job
@@ -57,41 +59,58 @@ pub fn program_command(
         .map(|(name, value)| Ok((name.clone(), resolve(value)?)))
         .collect::<Result<BTreeMap<_, _>, UnknownPlaceholder>>()?;
 
-    let mut command = as_program_user(&job.groups, job.program_pty);
+    let mut command = as_program_user(&job.program, &job.groups, job.program_pty, location);
     command
-        .arg(&job.program)
         .args(args)
         .current_dir(Path::new(WORK_DIR).join(&job.flake_dir))
         .env_clear()
-        .env("PATH", SYSTEM_PATH)
+        .env("PATH", location.program_path())
         .env("HOME", format!("/home/{PROGRAM_USER}"))
         .envs(app_env)
         .envs(env);
+    if location.is_on_host() {
+        command.env(AGENT_HTTP_SOCKET_ENV_VAR, AGENT_HTTP_SOCKET_PATH);
+    }
     if job.program_pty {
         command.env("TERM", TERMINAL_TYPE);
     }
     Ok(command)
 }
 
-pub fn as_program_user(groups: &[String], terminal: bool) -> Command {
-    let groups = if groups.is_empty() {
-        "--clear-groups".to_owned()
-    } else {
-        format!("--groups={}", groups.join(","))
-    };
-    let mut command = if terminal {
-        let mut session = Command::new("setsid");
-        session.args(["--ctty", "setpriv"]);
-        session
-    } else {
-        Command::new("setpriv")
-    };
+pub fn as_program_user(
+    program: &str,
+    groups: &[String],
+    terminal: bool,
+    location: &ExecAgentLocation,
+) -> Command {
+    if location.is_on_host() {
+        return in_own_session(program, terminal);
+    }
+    let mut command = in_own_session("setpriv", terminal);
     command
         .arg(format!("--reuid={PROGRAM_USER}"))
         .arg(format!("--regid={PROGRAM_USER}"))
-        .arg(groups)
-        .arg("--");
+        .arg(group_argument(groups))
+        .arg("--")
+        .arg(program);
     command
+}
+
+fn in_own_session(program: &str, terminal: bool) -> Command {
+    if !terminal {
+        return Command::new(program);
+    }
+    let mut session = Command::new("setsid");
+    session.args(["--ctty", program]);
+    session
+}
+
+fn group_argument(groups: &[String]) -> String {
+    if groups.is_empty() {
+        "--clear-groups".to_owned()
+    } else {
+        format!("--groups={}", groups.join(","))
+    }
 }
 
 pub async fn run(
@@ -413,6 +432,9 @@ mod tests {
     use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
 
+    use crate::exec_agent_location::ExecAgentLocation;
+    use crate::http::{AGENT_HTTP_SOCKET_ENV_VAR, AGENT_HTTP_SOCKET_PATH};
+
     use super::{
         HttpState, KILLED, OutputLog, PreparedJob, exit_code, program_command, pump, run,
         run_program_on_terminal, spawn_piped, stream_until_exit,
@@ -437,7 +459,8 @@ mod tests {
 
     #[test]
     fn the_program_runs_as_gradient_with_the_device_groups() {
-        let command = program_command(&job(), &BTreeMap::new()).expect("command");
+        let command = program_command(&job(), &BTreeMap::new(), &ExecAgentLocation::WorkerVmGuest)
+            .expect("command");
         let command = command.as_std();
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
@@ -459,13 +482,45 @@ mod tests {
     }
 
     #[test]
+    fn on_a_host_the_program_runs_as_the_agent_user_with_the_unit_path() {
+        let location = ExecAgentLocation::OnHost {
+            path: "/nix/store/helpers/bin:/usr/bin".to_owned(),
+        };
+        let command = program_command(&job(), &BTreeMap::new(), &location).expect("command");
+        let command = command.as_std();
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .collect::<Vec<_>>();
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.map(OsStr::to_owned))
+        };
+
+        assert_eq!(
+            argv,
+            ["/nix/store/abc-train/bin/train", "--commit=abc"].map(OsStr::new)
+        );
+        assert_eq!(
+            env("PATH").as_deref(),
+            Some(OsStr::new("/nix/store/helpers/bin:/usr/bin"))
+        );
+        assert_eq!(env("HOME").as_deref(), Some(OsStr::new("/home/gradient")));
+        assert_eq!(
+            env(AGENT_HTTP_SOCKET_ENV_VAR).as_deref(),
+            Some(OsStr::new(AGENT_HTTP_SOCKET_PATH))
+        );
+    }
+
+    #[test]
     fn the_program_starts_in_the_flake_directory() {
         let cwd = |flake_dir: &str| {
             let job = RunJob {
                 flake_dir: flake_dir.to_owned(),
                 ..job()
             };
-            program_command(&job, &BTreeMap::new())
+            program_command(&job, &BTreeMap::new(), &ExecAgentLocation::WorkerVmGuest)
                 .expect("command")
                 .as_std()
                 .get_current_dir()
@@ -486,7 +541,7 @@ mod tests {
                 program_pty,
                 ..job()
             };
-            program_command(&job, &BTreeMap::new())
+            program_command(&job, &BTreeMap::new(), &ExecAgentLocation::WorkerVmGuest)
                 .expect("command")
                 .as_std()
                 .get_envs()
@@ -501,7 +556,8 @@ mod tests {
     #[test]
     fn gradient_variables_win_over_app_env() {
         let env = BTreeMap::from([("GRADIENT_JOB".to_owned(), "j1".to_owned())]);
-        let command = program_command(&job(), &env).expect("command");
+        let command =
+            program_command(&job(), &env, &ExecAgentLocation::WorkerVmGuest).expect("command");
         let job_var = command
             .as_std()
             .get_envs()

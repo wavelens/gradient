@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, Command};
 
+use crate::exec_agent_location::ExecAgentLocation;
 use crate::run::{SYSTEM_PATH, WORK_DIR, as_program_user};
 use crate::terminal::{
     DEFAULT_COLS, DEFAULT_ROWS, ProgramTerminal, PtyMaster, TERMINAL_TYPE, spawn_on_pty,
@@ -26,10 +27,16 @@ pub struct ShellContext {
     pub groups: Vec<String>,
     pub program: Option<ProgramTerminal>,
     pub redactor: SecretRedactor,
+    pub location: ExecAgentLocation,
 }
 
 impl ShellContext {
-    pub fn of(program: &Command, groups: &[String], redactor: SecretRedactor) -> Self {
+    pub fn of(
+        program: &Command,
+        groups: &[String],
+        redactor: SecretRedactor,
+        location: ExecAgentLocation,
+    ) -> Self {
         let env = program
             .as_std()
             .get_envs()
@@ -42,6 +49,7 @@ impl ShellContext {
             groups: groups.to_vec(),
             program: None,
             redactor,
+            location,
         }
     }
 }
@@ -54,12 +62,12 @@ pub struct Shell {
 }
 
 pub fn shell_command(context: &ShellContext, pty: bool) -> Command {
-    let mut command = as_program_user(&context.groups, pty);
-    command
-        .arg(format!("{SYSTEM_PATH}/bash"))
-        .current_dir(WORK_DIR)
-        .env_clear()
-        .envs(&context.env);
+    let bash = match context.location {
+        ExecAgentLocation::WorkerVmGuest => format!("{SYSTEM_PATH}/bash"),
+        ExecAgentLocation::OnHost { .. } => "bash".to_owned(),
+    };
+    let mut command = as_program_user(&bash, &context.groups, pty, &context.location);
+    command.current_dir(WORK_DIR).env_clear().envs(&context.env);
     if pty {
         command.env("TERM", TERMINAL_TYPE);
     }
