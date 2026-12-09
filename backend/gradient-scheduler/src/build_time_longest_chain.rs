@@ -129,8 +129,14 @@ pub(crate) async fn unfinished_build_edges_of_evaluation(
         .collect()
 }
 
+pub(crate) struct EvaluationCriticalPath {
+    build_count: usize,
+    estimated_build_seconds: HashMap<DerivationId, f64>,
+    critical_path_seconds: HashMap<DerivationId, f64>,
+}
+
 pub(crate) type EvaluationCriticalPathCache =
-    gradient_util::sync::Mutex<HashMap<EvaluationId, (usize, HashMap<DerivationId, f64>)>>;
+    gradient_util::sync::Mutex<HashMap<EvaluationId, EvaluationCriticalPath>>;
 
 pub(crate) async fn refresh_critical_paths<OwnSeconds>(
     db: &impl ConnectionTrait,
@@ -151,17 +157,31 @@ where
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
         };
-        if cache
-            .lock()
-            .get(evaluation)
-            .is_some_and(|(seen, _)| *seen >= named)
-        {
-            continue;
-        }
+        let mut known_secs = match cache.lock().get(evaluation) {
+            Some(entry) if entry.build_count >= named => continue,
+            Some(entry) => entry.estimated_build_seconds.clone(),
+            None => HashMap::new(),
+        };
         let edges = unfinished_build_edges_of_evaluation(db, *evaluation).await?;
-        let own_secs = own_build_seconds(endpoints(&edges), *project).await?;
-        let secs = critical_path_seconds(&own_secs, &edges);
-        cache.lock().insert(*evaluation, (named, secs));
+        let nodes = endpoints(&edges);
+        let unseen: Vec<DerivationId> = nodes
+            .iter()
+            .filter(|derivation| !known_secs.contains_key(derivation))
+            .copied()
+            .collect();
+        if !unseen.is_empty() {
+            known_secs.extend(own_build_seconds(unseen, *project).await?);
+        }
+        known_secs.retain(|derivation, _| nodes.contains(derivation));
+        let critical_path_seconds = critical_path_seconds(&known_secs, &edges);
+        cache.lock().insert(
+            *evaluation,
+            EvaluationCriticalPath {
+                build_count: named,
+                estimated_build_seconds: known_secs,
+                critical_path_seconds,
+            },
+        );
     }
     Ok(())
 }
@@ -187,12 +207,10 @@ async fn named_builds_of_evaluations_with_unfinished_builds(
         .collect())
 }
 
-fn endpoints(edges: &[(DerivationId, DerivationId)]) -> Vec<DerivationId> {
+fn endpoints(edges: &[(DerivationId, DerivationId)]) -> HashSet<DerivationId> {
     edges
         .iter()
         .flat_map(|(dependent, dependency)| [*dependent, *dependency])
-        .collect::<HashSet<_>>()
-        .into_iter()
         .collect()
 }
 
@@ -204,7 +222,13 @@ pub(crate) fn longest_over_evaluations(
     let cache = cache.lock();
     evaluations
         .iter()
-        .filter_map(|evaluation| cache.get(evaluation)?.1.get(&derivation).copied())
+        .filter_map(|evaluation| {
+            cache
+                .get(evaluation)?
+                .critical_path_seconds
+                .get(&derivation)
+                .copied()
+        })
         .reduce(f64::max)
 }
 
