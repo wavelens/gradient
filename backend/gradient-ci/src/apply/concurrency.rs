@@ -5,27 +5,35 @@
  */
 
 use crate::abort::{AbortKind, abort_evaluation};
+use gradient_db::evaluations::branch::active_on_branch;
 use gradient_db::status::EvaluationAbortReasonWithUserIdAndReplacementId;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_types::branch_key::NO_BRANCH;
 use gradient_types::triggers::ConcurrencyPolicy;
 use gradient_types::*;
 use sea_orm::ConnectionTrait;
 
 pub(super) struct ConcurrencyDecision {
     pub concurrent_flag: bool,
-    pub aborted_evaluation: Option<EvaluationId>,
-    pub hard_abort: bool,
+    pub aborted_evaluations: Vec<(EvaluationId, bool)>,
 }
 
 pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
     db: &C,
     task: &MTask,
-    in_flight: Option<MEvaluation>,
+    branch: &str,
+    mut in_flight: Option<MEvaluation>,
 ) -> Result<Option<ConcurrencyDecision>, sea_orm::DbErr> {
     let concurrency = task.concurrency;
 
-    let mut aborted_evaluation: Option<EvaluationId> = None;
-    let mut hard_abort = false;
+    let mut aborted_evaluations = abort_superseded_queued_evaluations(db, task, branch).await?;
+    if in_flight
+        .as_ref()
+        .is_some_and(|e| aborted_evaluations.iter().any(|(id, _)| *id == e.id))
+    {
+        in_flight = None;
+    }
+
     let concurrent_flag = match concurrency {
         ConcurrencyPolicy::All => true,
         ConcurrencyPolicy::Auto => in_flight.is_some(),
@@ -39,12 +47,13 @@ pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
         match concurrency {
             ConcurrencyPolicy::Skip => return Ok(None),
             ConcurrencyPolicy::HardAbort => {
-                hard_abort = abort_evaluation(db, running.id, AbortKind::Hard, superseded).await?;
-                aborted_evaluation = Some(running.id);
+                let hard_abort =
+                    abort_evaluation(db, running.id, AbortKind::Hard, superseded).await?;
+                aborted_evaluations.push((running.id, hard_abort));
             }
             ConcurrencyPolicy::SoftAbort => {
                 abort_evaluation(db, running.id, AbortKind::Soft, superseded).await?;
-                aborted_evaluation = Some(running.id);
+                aborted_evaluations.push((running.id, false));
             }
             ConcurrencyPolicy::All | ConcurrencyPolicy::Auto => {}
         }
@@ -52,9 +61,31 @@ pub(super) async fn resolve_concurrency<C: ConnectionTrait>(
 
     Ok(Some(ConcurrencyDecision {
         concurrent_flag,
-        aborted_evaluation,
-        hard_abort,
+        aborted_evaluations,
     }))
+}
+
+async fn abort_superseded_queued_evaluations<C: ConnectionTrait>(
+    db: &C,
+    task: &MTask,
+    branch: &str,
+) -> Result<Vec<(EvaluationId, bool)>, sea_orm::DbErr> {
+    if task.concurrency != ConcurrencyPolicy::Auto || branch == NO_BRANCH {
+        return Ok(Vec::new());
+    }
+
+    let mut aborted = Vec::new();
+    for queued in active_on_branch(db, task.id, branch)
+        .await?
+        .into_iter()
+        .filter(|e| e.status == EvaluationStatus::Queued)
+    {
+        let superseded = EvaluationAbortReasonWithUserIdAndReplacementId::superseded(None);
+        if abort_evaluation(db, queued.id, AbortKind::Hard, superseded).await? {
+            aborted.push((queued.id, true));
+        }
+    }
+    Ok(aborted)
 }
 
 pub(super) fn find_newest_waiting_evaluation_that_newer_trigger_can_replace(

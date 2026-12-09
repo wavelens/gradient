@@ -120,7 +120,9 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
         in_flight = None;
     }
 
-    let Some(decision) = concurrency::resolve_concurrency(db, task, in_flight).await? else {
+    let Some(decision) =
+        concurrency::resolve_concurrency(db, task, &input.branch, in_flight).await?
+    else {
         return Ok(ApplyOutcome::SkippedConcurrency);
     };
     let mut aborted_evaluations: Vec<(EvaluationId, bool)> = Vec::new();
@@ -129,11 +131,7 @@ async fn apply_trigger_in_transaction<C: ConnectionTrait>(
     {
         aborted_evaluations.push((waiting, true));
     }
-    aborted_evaluations.extend(
-        decision
-            .aborted_evaluation
-            .map(|id| (id, decision.hard_abort)),
-    );
+    aborted_evaluations.extend(decision.aborted_evaluations);
 
     let eval = match trigger_evaluation(
         db,

@@ -12,8 +12,12 @@ use fixtures::{
     mock_database_returning_task_row_for_lock, one_active_per_branch_violation, with_eval_worker,
     with_writable_cache,
 };
-use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::evaluation::{AbortReason, EvaluationStatus};
+use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::mock::empty_db;
+use gradient_fixtures::shape::{Shape, shape};
+use gradient_types::branch_key;
+use gradient_types::ids::CacheId;
 use gradient_types::triggers::TriggerType;
 use gradient_types::*;
 use sea_orm::MockExecResult;
@@ -611,4 +615,234 @@ async fn a_trigger_not_honoring_the_skip_marker_still_creates_the_evaluation() {
         matches!(res, ApplyOutcome::Created { .. }),
         "expected Created, got {res:?}"
     );
+}
+
+fn add_evaluation_same_task(
+    shape: Shape,
+    id: EvaluationId,
+    of: EvaluationId,
+    branch: &str,
+    status: EvaluationStatus,
+    concurrent: bool,
+) -> Shape {
+    shape
+        .evaluation(id)
+        .same_task_as(of)
+        .branch(branch)
+        .evaluation_status(status)
+        .evaluation_option(|e| e.concurrent = concurrent)
+}
+
+fn setup_evaluation_with_concurrency_policy(
+    first: EvaluationId,
+    policy: ConcurrencyPolicy,
+) -> Shape {
+    shape()
+        .evaluation(first)
+        .task_option(|t| t.concurrency = policy)
+        .into_cache(CacheId::now_v7())
+        .worker_registration("w-reg")
+}
+
+async fn apply_trigger_to_seeded_evaluation(
+    db: &TestDatabase,
+    seeded: EvaluationId,
+    branch: &str,
+    hash: u8,
+) -> (MEvaluation, Vec<EvaluationId>) {
+    let evaluation = db
+        .find::<EEvaluation>(seeded)
+        .await
+        .expect("the seeded evaluation");
+    let task = db
+        .find::<ETask>(evaluation.task.expect("the seeded evaluation has a task"))
+        .await
+        .expect("the task of the seeded evaluation");
+    let applied = ApplyInput {
+        trigger_id: None,
+        branch: branch.to_owned(),
+        ..input(
+            TaskTriggerId::now_v7(),
+            TriggerType::ReporterPush,
+            vec![hash; 20],
+            false,
+        )
+    };
+    match apply_trigger(&db.connection(), &task, applied)
+        .await
+        .expect("the trigger applies")
+    {
+        ApplyOutcome::Created {
+            evaluation,
+            aborted_evaluations,
+        } => (
+            evaluation,
+            aborted_evaluations.into_iter().map(|(id, _)| id).collect(),
+        ),
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+async fn read_evaluation_status_and_superseded(
+    db: &TestDatabase,
+    id: EvaluationId,
+) -> (EvaluationStatus, Option<EvaluationId>) {
+    let evaluation = db.find::<EEvaluation>(id).await.expect("the evaluation");
+    (evaluation.status, evaluation.superseded_by)
+}
+
+#[tokio::test]
+async fn auto_policy_new_trigger_aborts_queued_evaluations_of_same_pull_request() {
+    let (running, earlier_queued_evaluation_id, later_queued_evaluation_id) = (
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+        EvaluationId::now_v7(),
+    );
+    let (other_pull_request, no_branch) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let pull_request = branch_key::pull_request(1);
+    let shape = setup_evaluation_with_concurrency_policy(running, ConcurrencyPolicy::Auto)
+        .branch(&pull_request)
+        .evaluation_status(EvaluationStatus::Building);
+    let shape = add_evaluation_same_task(
+        shape,
+        earlier_queued_evaluation_id,
+        running,
+        &pull_request,
+        EvaluationStatus::Queued,
+        true,
+    );
+    let shape = add_evaluation_same_task(
+        shape,
+        later_queued_evaluation_id,
+        running,
+        &pull_request,
+        EvaluationStatus::Queued,
+        true,
+    );
+    let shape = add_evaluation_same_task(
+        shape,
+        other_pull_request,
+        running,
+        &branch_key::pull_request(2),
+        EvaluationStatus::Queued,
+        false,
+    );
+    let shape = add_evaluation_same_task(
+        shape,
+        no_branch,
+        running,
+        branch_key::NO_BRANCH,
+        EvaluationStatus::Queued,
+        false,
+    );
+    let db = shape.into_database().await;
+
+    let (newest, mut aborted) =
+        apply_trigger_to_seeded_evaluation(&db, running, &pull_request, 0xA1).await;
+
+    aborted.sort();
+    let mut expected = vec![earlier_queued_evaluation_id, later_queued_evaluation_id];
+    expected.sort();
+    assert_eq!(aborted, expected);
+    assert_eq!(
+        (newest.status, newest.concurrent),
+        (EvaluationStatus::Queued, true)
+    );
+    for id in [earlier_queued_evaluation_id, later_queued_evaluation_id] {
+        assert_eq!(
+            read_evaluation_status_and_superseded(&db, id).await,
+            (EvaluationStatus::Aborted, Some(newest.id)),
+            "{id}"
+        );
+        let row = db.find::<EEvaluation>(id).await.expect("the evaluation");
+        assert_eq!(row.abort_reason, Some(AbortReason::Superseded), "{id}");
+    }
+    for (id, status) in [
+        (running, EvaluationStatus::Building),
+        (other_pull_request, EvaluationStatus::Queued),
+        (no_branch, EvaluationStatus::Queued),
+    ] {
+        assert_eq!(
+            read_evaluation_status_and_superseded(&db, id).await,
+            (status, None),
+            "{id}"
+        );
+    }
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_aborts_queued_evaluation() {
+    let queued = EvaluationId::now_v7();
+    let main = branch_key::branch("main");
+    let db = setup_evaluation_with_concurrency_policy(queued, ConcurrencyPolicy::Auto)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Queued)
+        .into_database()
+        .await;
+
+    let (newest, aborted) = apply_trigger_to_seeded_evaluation(&db, queued, &main, 0xA2).await;
+
+    assert_eq!(aborted, [queued]);
+    assert_eq!(
+        (newest.status, newest.concurrent),
+        (EvaluationStatus::Queued, false)
+    );
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, queued).await,
+        (EvaluationStatus::Aborted, Some(newest.id))
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn auto_policy_none_branch_does_not_abort_queued_none_branch() {
+    let queued = EvaluationId::now_v7();
+    let db = setup_evaluation_with_concurrency_policy(queued, ConcurrencyPolicy::Auto)
+        .branch(branch_key::NO_BRANCH)
+        .evaluation_status(EvaluationStatus::Queued)
+        .into_database()
+        .await;
+
+    let (newest, aborted) =
+        apply_trigger_to_seeded_evaluation(&db, queued, branch_key::NO_BRANCH, 0xA3).await;
+
+    assert_eq!(aborted, []);
+    assert!(newest.concurrent);
+    assert_eq!(
+        read_evaluation_status_and_superseded(&db, queued).await,
+        (EvaluationStatus::Queued, None)
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn all_policy_trigger_keeps_queued_evaluations() {
+    let (queued, later_queued_evaluation_id) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let main = branch_key::branch("main");
+    let shape = setup_evaluation_with_concurrency_policy(queued, ConcurrencyPolicy::All)
+        .branch(&main)
+        .evaluation_status(EvaluationStatus::Queued);
+    let db = add_evaluation_same_task(
+        shape,
+        later_queued_evaluation_id,
+        queued,
+        &main,
+        EvaluationStatus::Queued,
+        true,
+    )
+    .into_database()
+    .await;
+
+    let (_, aborted) = apply_trigger_to_seeded_evaluation(&db, queued, &main, 0xA4).await;
+
+    assert_eq!(aborted, []);
+    for id in [queued, later_queued_evaluation_id] {
+        assert_eq!(
+            read_evaluation_status_and_superseded(&db, id).await,
+            (EvaluationStatus::Queued, None),
+            "{id}"
+        );
+    }
+    db.finish().await;
 }
