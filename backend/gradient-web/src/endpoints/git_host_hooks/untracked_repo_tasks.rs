@@ -251,6 +251,7 @@ impl CreateUntrackedRepositoryTasks {
 impl Pass for CreateUntrackedRepositoryTasks {
     const NAME: &'static str = "create_untracked_repository_tasks";
     const BUDGET: Duration = Duration::from_secs(30 * 60);
+    const RUN_AT_START: bool = true;
 
     fn period(&self) -> Duration {
         Duration::from_secs(24 * 60 * 60)

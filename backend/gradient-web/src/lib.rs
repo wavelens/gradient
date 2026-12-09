@@ -668,7 +668,6 @@ async fn start_background_services(
 ) -> std::io::Result<()> {
     scheduler.start();
     gradient_db::instance_event_batches::start_event_replication(&state.db());
-    state.wake.create_untracked_repository_tasks.notify_one();
     let mut services = vec![
         ChildSpec::pass(OncePerPeriodPass::new(
             FleetPass::Retention,
