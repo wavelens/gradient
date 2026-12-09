@@ -1668,3 +1668,117 @@ async fn m21_a_ready_build_goes_to_the_idle_worker_that_scores_it_higher_not_the
 fn breakdown(stored: &serde_json::Value) -> ScoreBreakdown {
     serde_json::from_value(stored.clone()).expect("a score breakdown")
 }
+
+#[tokio::test]
+async fn partially_walked_evaluation_is_recomputed_when_builds_arrive() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    let ready = case.sb(B).await;
+    assert_eq!(critical_path_seconds_of(&case, &ready).await, 2.0);
+    assert_eq!(
+        critical_path_seconds_of(&case, &ready).await,
+        2.0,
+        "an unchanged evaluation keeps its value"
+    );
+
+    add_build_depending_on(&case, e, C, A).await;
+
+    assert_eq!(critical_path_seconds_of(&case, &ready).await, 3.0);
+    case.finish().await;
+}
+
+async fn critical_path_seconds_of(
+    case: &SchedulerCase,
+    ready: &gradient_entity::derivation_build::Model,
+) -> f64 {
+    let jobs = crate::loops::pending_build_jobs(&case.scheduler, vec![ready.clone()])
+        .await
+        .expect("the ready build loads");
+    jobs[0].1.critical_path_seconds
+}
+
+async fn add_build_depending_on(case: &SchedulerCase, e: EvaluationId, path: &str, input: &str) {
+    use gradient_entity::ids::{BuildJobId, DerivationBuildId, DerivationId, EntryPointId};
+    use gradient_entity::{
+        build_job, derivation, derivation_build, derivation_dependency, entry_point, evaluation,
+    };
+    use sea_orm::EntityTrait;
+
+    let db = case.db.connection();
+    let task = evaluation::Entity::find_by_id(e)
+        .one(&db)
+        .await
+        .expect("the evaluation loads")
+        .and_then(|evaluation| evaluation.task)
+        .expect("the evaluation has a task");
+    let (hash, name) = path
+        .trim_end_matches(".drv")
+        .split_once('-')
+        .expect("a store path name");
+    let derivation = gradient_db::rows::insert::<derivation::Entity, _>(
+        &db,
+        derivation::Model {
+            id: DerivationId::now_v7(),
+            hash: hash.into(),
+            name: name.into(),
+            architecture: "x86_64-linux".into(),
+            walked: true,
+            created_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the arriving derivation inserts");
+    let shared_build = gradient_db::rows::insert::<derivation_build::Entity, _>(
+        &db,
+        derivation_build::Model {
+            id: DerivationBuildId::now_v7(),
+            derivation: derivation.id,
+            blocking_deps: 1,
+            wanted: true,
+            created_at: gradient_types::now(),
+            updated_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the arriving shared build inserts");
+    gradient_db::rows::insert::<build_job::Entity, _>(
+        &db,
+        build_job::Model {
+            id: BuildJobId::now_v7(),
+            evaluation: e,
+            derivation: derivation.id,
+            derivation_build: shared_build.id,
+            score_breakdown: serde_json::json!({}),
+            created_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the arriving build job inserts");
+    gradient_db::rows::insert::<entry_point::Entity, _>(
+        &db,
+        entry_point::Model {
+            id: EntryPointId::now_v7(),
+            task,
+            evaluation: e,
+            derivation: derivation.id,
+            eval: format!("pkg.{name}"),
+            created_at: gradient_types::now(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the arriving entry point inserts");
+    gradient_db::rows::insert::<derivation_dependency::Entity, _>(
+        &db,
+        derivation_dependency::Model {
+            derivation: derivation.id,
+            dependency: case.db.id_of(input).await,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the arriving edge inserts");
+}

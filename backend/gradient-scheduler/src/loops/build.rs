@@ -27,6 +27,9 @@ use tracing::{debug, error, warn};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
+use crate::build_time_longest_chain::{
+    estimated_build_seconds, longest_over_evaluations, refresh_critical_paths,
+};
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
@@ -306,6 +309,8 @@ struct BuildAssignMaps {
     computed_sizes: HashMap<DerivationId, i64>,
     estimates: HashMap<(DerivationId, ProjectId), (GroupKey, BuildEstimate)>,
     driving_eval: HashMap<DerivationBuildId, EvaluationId>,
+    jobs_by_shared_build: HashMap<DerivationBuildId, Vec<EvaluationId>>,
+    critical_path_seconds: HashMap<DerivationId, f64>,
     prioritized_by_eval: HashSet<DerivationBuildId>,
     build_request_by_eval: HashSet<DerivationBuildId>,
     ifd_lifted: HashSet<DerivationBuildId>,
@@ -408,48 +413,8 @@ impl BuildAssignMaps {
             gradient_db::scheduling::priority::import_lifted_shared_builds(db, waited_imports)
                 .await?;
 
-        let feature_edges = gradient_db::fetch_in_chunks(&drv_ids, |chunk| async move {
-            EDerivationFeature::find()
-                .filter(CDerivationFeature::Derivation.is_in(chunk))
-                .all(db)
-                .await
-        })
-        .await?;
-        let mut features_by_drv: HashMap<DerivationId, Vec<FeatureId>> = HashMap::new();
-        for e in &feature_edges {
-            features_by_drv
-                .entry(e.derivation)
-                .or_default()
-                .push(e.feature);
-        }
-        let feature_names: HashMap<FeatureId, String> = if feature_edges.is_empty() {
-            HashMap::new()
-        } else {
-            let feature_ids: Vec<FeatureId> = feature_edges.iter().map(|e| e.feature).collect();
-            gradient_db::fetch_in_chunks(&feature_ids, |chunk| async move {
-                EFeature::find()
-                    .filter(CFeature::Id.is_in(chunk))
-                    .filter(CFeature::Kind.eq(gradient_entity::feature::FeatureKind::Feature))
-                    .all(db)
-                    .await
-            })
-            .await?
-            .into_iter()
-            .map(|f| (f.id, f.name))
-            .collect()
-        };
-
-        let dep_edges = gradient_db::fetch_in_chunks(&drv_ids, |chunk| async move {
-            EDerivationDependency::find()
-                .filter(CDerivationDependency::Derivation.is_in(chunk))
-                .filter(
-                    CDerivationDependency::Kind
-                        .ne(gradient_entity::derivation_dependency::EdgeKind::Runtime),
-                )
-                .all(db)
-                .await
-        })
-        .await?;
+        let (features_by_drv, feature_names) = required_feature_ids_and_names(db, &drv_ids).await?;
+        let dep_edges = build_dependency_edges(db, &drv_ids).await?;
 
         let mut deps_by_drv: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
         let mut named_inputs: HashMap<(DerivationId, DerivationId), &[String]> = HashMap::new();
@@ -590,25 +555,16 @@ impl BuildAssignMaps {
                         Some((shared_build.derivation, *project))
                     })
                     .collect();
-                let traits_by_derivation: HashMap<DerivationId, DerivationTraits> = derivations
+                let output_counts: HashMap<DerivationId, usize> = self_outputs
                     .iter()
-                    .map(|(id, drv)| {
-                        let mut required_features: Vec<String> = features_by_drv
-                            .get(id)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|feature| feature_names.get(feature).cloned())
-                            .collect();
-                        required_features.sort_unstable();
-                        let outputs = self_outputs.get(id).map_or(0, Vec::len);
-                        let traits = DerivationTraits {
-                            required_features,
-                            prefer_local_build: drv.prefer_local_build,
-                            outputs: clamp_to_u32(outputs),
-                        };
-                        (*id, traits)
-                    })
+                    .map(|(id, outputs)| (*id, outputs.len()))
                     .collect();
+                let traits_by_derivation = traits_by_derivation(
+                    &derivations,
+                    &features_by_drv,
+                    &feature_names,
+                    &output_counts,
+                );
                 estimates_for(
                     db,
                     scoring,
@@ -639,6 +595,8 @@ impl BuildAssignMaps {
             computed_sizes,
             estimates,
             driving_eval,
+            jobs_by_shared_build,
+            critical_path_seconds: HashMap::new(),
             prioritized_by_eval,
             build_request_by_eval,
             ifd_lifted,
@@ -662,6 +620,13 @@ impl BuildAssignMaps {
             estimate.output_nar_bytes_known = true;
         }
         estimate
+    }
+
+    fn critical_path_seconds_of(&self, derivation: DerivationId, estimate: &BuildEstimate) -> f64 {
+        let own = estimated_build_seconds(estimate);
+        self.critical_path_seconds
+            .get(&derivation)
+            .map_or(own, |secs| secs.max(own))
     }
 
     fn outputs_to_produce(
@@ -810,6 +775,7 @@ impl BuildAssignMaps {
             .map(|output| stored_store_path_to_bloom_filter_probe_words(mapper, &output.path))
             .collect();
 
+        let estimate = self.estimate_of(shared_build.derivation, project_id);
         let prioritized =
             shared_build.prioritized || self.prioritized_by_eval.contains(&shared_build.id);
         let pending = PendingBuildJob {
@@ -825,6 +791,8 @@ impl BuildAssignMaps {
                 .get(&shared_build.derivation)
                 .copied()
                 .unwrap_or(0),
+            critical_path_seconds: self
+                .critical_path_seconds_of(shared_build.derivation, &estimate),
             closure_size: self
                 .closure_sizes
                 .get(&shared_build.derivation)
@@ -832,7 +800,7 @@ impl BuildAssignMaps {
                 .flatten(),
             prefer_local_build: derivation.prefer_local_build,
             is_fixed_output: derivation.is_fixed_output,
-            estimate: self.estimate_of(shared_build.derivation, project_id),
+            estimate,
             history_key: self
                 .estimates
                 .get(&(shared_build.derivation, project_id))
@@ -1154,7 +1122,218 @@ async fn assign_maps(
     maps.project_store_path_mappers = scheduler
         .resolve_store_path_mappers_for_projects(maps.tasks.values().copied())
         .await;
+    fill_critical_path_seconds(scheduler, shared_builds, &mut maps).await;
     Ok(maps)
+}
+
+async fn fill_critical_path_seconds(
+    scheduler: &Scheduler,
+    shared_builds: &[MDerivationBuild],
+    maps: &mut BuildAssignMaps,
+) {
+    let db = &scheduler.db.worker_db;
+    let scoring = scheduler
+        .scoring
+        .policy
+        .uses_history()
+        .then_some(&scheduler.scoring);
+    let live_evaluations: HashMap<EvaluationId, ProjectId> = maps
+        .evaluations
+        .iter()
+        .filter(|(_, evaluation)| !evaluation.status.is_terminal())
+        .filter_map(|(id, evaluation)| Some((*id, maps.resolve_project_id(evaluation)?)))
+        .collect();
+    let refreshed = refresh_critical_paths(
+        db,
+        &scheduler.critical_path_cache,
+        &live_evaluations,
+        |derivations, project| own_build_seconds(db, scoring, derivations, project),
+    )
+    .await;
+    if let Err(e) = refreshed {
+        warn!(error = %e, "failed to compute critical path seconds for the evaluation. ready builds use only their own estimated build time for priority.");
+    }
+
+    maps.critical_path_seconds = shared_builds
+        .iter()
+        .filter_map(|shared_build| {
+            let evaluations = maps.jobs_by_shared_build.get(&shared_build.id)?;
+            let secs = longest_over_evaluations(
+                &scheduler.critical_path_cache,
+                shared_build.derivation,
+                evaluations,
+            )?;
+            Some((shared_build.derivation, secs))
+        })
+        .collect();
+}
+
+async fn own_build_seconds(
+    db: &WorkerDb,
+    scoring: Option<&Scoring>,
+    derivations: Vec<DerivationId>,
+    project: ProjectId,
+) -> anyhow::Result<HashMap<DerivationId, f64>> {
+    let estimates = match scoring {
+        Some(scoring) => estimates_of_derivations(db, scoring, &derivations, project).await?,
+        None => HashMap::new(),
+    };
+    Ok(derivations
+        .iter()
+        .map(|derivation| {
+            let estimate = estimates
+                .get(&(*derivation, project))
+                .map_or(&gradient_pool::estimate::NO_ESTIMATE, |(_, estimate)| {
+                    estimate
+                });
+            (*derivation, estimated_build_seconds(estimate))
+        })
+        .collect())
+}
+
+async fn estimates_of_derivations(
+    db: &WorkerDb,
+    scoring: &Scoring,
+    drv_ids: &[DerivationId],
+    project: ProjectId,
+) -> anyhow::Result<HashMap<(DerivationId, ProjectId), (GroupKey, BuildEstimate)>> {
+    let derivations = gradient_db::graph::reachability::derivations_by_id(db, drv_ids).await?;
+    let (features_by_drv, feature_names) = required_feature_ids_and_names(db, drv_ids).await?;
+    let mut deps_by_drv: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
+    for edge in build_dependency_edges(db, drv_ids).await? {
+        deps_by_drv
+            .entry(edge.derivation)
+            .or_default()
+            .push(edge.dependency);
+    }
+    let dep_drv_ids: Vec<DerivationId> = deps_by_drv
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let output_counts = output_counts(db, drv_ids).await?;
+    let traits = traits_by_derivation(
+        &derivations,
+        &features_by_drv,
+        &feature_names,
+        &output_counts,
+    );
+    let projects: HashMap<DerivationId, ProjectId> =
+        drv_ids.iter().map(|id| (*id, project)).collect();
+
+    estimates_for(
+        db,
+        scoring,
+        &derivations,
+        &traits,
+        &projects,
+        &deps_by_drv,
+        &dep_drv_ids,
+    )
+    .await
+}
+
+async fn output_counts(
+    db: &WorkerDb,
+    drv_ids: &[DerivationId],
+) -> anyhow::Result<HashMap<DerivationId, usize>> {
+    let outputs = gradient_db::fetch_in_chunks(drv_ids, |chunk| async move {
+        EDerivationOutput::find()
+            .filter(CDerivationOutput::Derivation.is_in(chunk))
+            .all(db)
+            .await
+    })
+    .await?;
+    let mut counts: HashMap<DerivationId, usize> = HashMap::new();
+    for output in outputs {
+        *counts.entry(output.derivation).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+async fn required_feature_ids_and_names(
+    db: &WorkerDb,
+    drv_ids: &[DerivationId],
+) -> anyhow::Result<(
+    HashMap<DerivationId, Vec<FeatureId>>,
+    HashMap<FeatureId, String>,
+)> {
+    let feature_edges = gradient_db::fetch_in_chunks(drv_ids, |chunk| async move {
+        EDerivationFeature::find()
+            .filter(CDerivationFeature::Derivation.is_in(chunk))
+            .all(db)
+            .await
+    })
+    .await?;
+    let mut features_by_drv: HashMap<DerivationId, Vec<FeatureId>> = HashMap::new();
+    for e in &feature_edges {
+        features_by_drv
+            .entry(e.derivation)
+            .or_default()
+            .push(e.feature);
+    }
+    if feature_edges.is_empty() {
+        return Ok((features_by_drv, HashMap::new()));
+    }
+
+    let feature_ids: Vec<FeatureId> = feature_edges.iter().map(|e| e.feature).collect();
+    let feature_names = gradient_db::fetch_in_chunks(&feature_ids, |chunk| async move {
+        EFeature::find()
+            .filter(CFeature::Id.is_in(chunk))
+            .filter(CFeature::Kind.eq(gradient_entity::feature::FeatureKind::Feature))
+            .all(db)
+            .await
+    })
+    .await?
+    .into_iter()
+    .map(|f| (f.id, f.name))
+    .collect();
+    Ok((features_by_drv, feature_names))
+}
+
+async fn build_dependency_edges(
+    db: &WorkerDb,
+    drv_ids: &[DerivationId],
+) -> anyhow::Result<Vec<MDerivationDependency>> {
+    Ok(gradient_db::fetch_in_chunks(drv_ids, |chunk| async move {
+        EDerivationDependency::find()
+            .filter(CDerivationDependency::Derivation.is_in(chunk))
+            .filter(
+                CDerivationDependency::Kind
+                    .ne(gradient_entity::derivation_dependency::EdgeKind::Runtime),
+            )
+            .all(db)
+            .await
+    })
+    .await?)
+}
+
+fn traits_by_derivation(
+    derivations: &HashMap<DerivationId, MDerivation>,
+    features_by_drv: &HashMap<DerivationId, Vec<FeatureId>>,
+    feature_names: &HashMap<FeatureId, String>,
+    output_counts: &HashMap<DerivationId, usize>,
+) -> HashMap<DerivationId, DerivationTraits> {
+    derivations
+        .iter()
+        .map(|(id, drv)| {
+            let mut required_features: Vec<String> = features_by_drv
+                .get(id)
+                .into_iter()
+                .flatten()
+                .filter_map(|feature| feature_names.get(feature).cloned())
+                .collect();
+            required_features.sort_unstable();
+            let traits = DerivationTraits {
+                required_features,
+                prefer_local_build: drv.prefer_local_build,
+                outputs: clamp_to_u32(output_counts.get(id).copied().unwrap_or(0)),
+            };
+            (*id, traits)
+        })
+        .collect()
 }
 
 pub(crate) async fn pending_build_jobs(

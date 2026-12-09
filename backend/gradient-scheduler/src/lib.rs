@@ -8,6 +8,7 @@ pub mod actor;
 mod assessment_memo;
 pub mod build;
 pub mod build_history;
+pub mod build_time_longest_chain;
 pub mod buildability;
 pub mod cluster;
 pub mod connection_failures;
@@ -105,6 +106,7 @@ pub struct Scheduler {
         Arc<gradient_util::sync::Mutex<std::collections::HashMap<String, WorkerConnectionId>>>,
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
+    pub(crate) critical_path_cache: Arc<build_time_longest_chain::EvaluationCriticalPathCache>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -145,6 +147,7 @@ impl Scheduler {
             guest_channels: GuestChannels::new(),
             worker_connection_ids: Arc::default(),
             allowed_uri_prefixes: state.config.eval.allowed_uri_prefixes.clone().into(),
+            critical_path_cache: Arc::default(),
         }
     }
 
