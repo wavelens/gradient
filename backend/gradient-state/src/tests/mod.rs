@@ -321,6 +321,29 @@ fn gitlab_connection_without_base_url_passes_state_validation_with_status_report
 }
 
 #[test]
+fn auto_add_task_defaults_from_the_nix_module_pass_validation_and_only_github_may_set_them() {
+    let nix_module_defaults = r#"{
+        "wildcard": ["packages.*.*", "checks.*.*", "devShells.*.*", "nixosConfigurations.*.config.system.build.toplevel"],
+        "report_status": true,
+        "triggers": [{ "type": "reporter_push", "config": {} }, { "type": "reporter_pull_request", "config": {} }]
+    }"#;
+    let cfg = state_with_one_user_one_project_and_git_host_connections(&format!(
+        r#"{{
+            "gitea": {{ "name": "gitea", "owner": "instance", "git_host_type": "gitea", "base_url": "https://gitea.example.com", "secret_file": "/dev/null", "auto_add_task_defaults": null, "created_by": "alice" }},
+            "github": {{ "name": "github", "owner": "instance", "git_host_type": "github", "installation_id": 1, "account_login": "acme", "auto_add_task_defaults": {nix_module_defaults}, "created_by": "alice" }},
+            "forgejo": {{ "name": "forgejo", "owner": "instance", "git_host_type": "forgejo", "base_url": "https://forgejo.example.com", "secret_file": "/dev/null", "auto_add_task_defaults": {nix_module_defaults}, "created_by": "alice" }}
+        }}"#
+    ));
+    let errors = errors_of(&cfg);
+    let fields: Vec<_> = errors.iter().map(|(field, _)| field.as_str()).collect();
+    assert_eq!(
+        fields,
+        ["git_host_connections.forgejo.auto_add_task_defaults"],
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn gitlab_connection_without_base_url_with_reports_status_and_without_access_token_file_has_only_access_token_file_error()
  {
     let cfg = state_with_one_user_one_project_and_git_host_connections(

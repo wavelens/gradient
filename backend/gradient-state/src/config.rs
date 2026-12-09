@@ -210,7 +210,7 @@ pub struct StateGitHostConnection {
     #[serde(default)]
     pub auto_add_project: Option<String>,
     #[serde(default)]
-    pub auto_add_task_defaults: StateAutoAddedTaskDefaults,
+    pub auto_add_task_defaults: Option<StateAutoAddedTaskDefaults>,
     pub created_by: String,
 }
 
@@ -227,12 +227,6 @@ pub struct DefaultTrigger {
     pub trigger_type: TriggerType,
     #[serde(default)]
     pub config: serde_json::Value,
-}
-
-impl Default for StateAutoAddedTaskDefaults {
-    fn default() -> Self {
-        AutoAddedTaskDefaults::default().into()
-    }
 }
 
 impl From<AutoAddedTaskDefaults> for StateAutoAddedTaskDefaults {

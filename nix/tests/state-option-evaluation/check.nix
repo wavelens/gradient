@@ -122,9 +122,19 @@ assert (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; c
 assert (first_task_trigger_config_by_trigger { type = "polling"; }).config == { };
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; config.branches = "*"; }).config;
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_push"; config.branche = [ "main" ]; }).config;
-assert (githubConnectionAutoAddTaskDefaults { }).wildcard
+assert githubConnectionAutoAddTaskDefaults { } == null;
+assert (evaluateGradientStateModuleWithState {
+  git_host_connections.gitea-acme = {
+    git_host_type = "gitea";
+    owner = "instance";
+    created_by = "admin";
+    base_url = "https://gitea.example.com";
+  };
+}).services.gradient.state.git_host_connections.gitea-acme.auto_add_task_defaults == null;
+assert (githubConnectionAutoAddTaskDefaults { auto_add_task_defaults = { }; }).wildcard
   == [ "packages.*.*" "checks.*.*" "devShells.*.*" "nixosConfigurations.*.config.system.build.toplevel" ];
-assert map (trigger: trigger.type) (githubConnectionAutoAddTaskDefaults { }).triggers == [ "reporter_push" "reporter_pull_request" ];
+assert map (trigger: trigger.type) (githubConnectionAutoAddTaskDefaults { auto_add_task_defaults = { }; }).triggers
+  == [ "reporter_push" "reporter_pull_request" ];
 assert (builtins.head (githubConnectionAutoAddTaskDefaults {
   auto_add_task_defaults.triggers = [ { type = "reporter_push"; config.branches = [ "main" ]; } ];
 }).triggers).config == { branches = [ "main" ]; };

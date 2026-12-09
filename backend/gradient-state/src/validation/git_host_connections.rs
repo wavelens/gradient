@@ -5,7 +5,6 @@
  */
 
 use super::helpers::{EntityLookup, ErrorCollector};
-use crate::config::StateAutoAddedTaskDefaults;
 use gradient_types::git_host::{
     GitHostConnectionOwner, GitHostType, MissingGitHostConnectionSetting,
 };
@@ -137,18 +136,16 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
                 "Only connections with git_host_type 'github' can set auto_add_project.",
             );
         }
-        if !is_github && connection.auto_add_task_defaults != StateAutoAddedTaskDefaults::default()
-        {
-            errors.push(
-                field("auto_add_task_defaults"),
-                "Only connections with git_host_type 'github' can change auto_add_task_defaults.",
-            );
-        }
-        if let Err(e) = connection
-            .auto_add_task_defaults
-            .to_auto_added_task_defaults()
-        {
-            errors.push(field("auto_add_task_defaults"), e.to_string());
+        if let Some(defaults) = &connection.auto_add_task_defaults {
+            if !is_github {
+                errors.push(
+                    field("auto_add_task_defaults"),
+                    "Only connections with git_host_type 'github' can change auto_add_task_defaults.",
+                );
+            }
+            if let Err(e) = defaults.to_auto_added_task_defaults() {
+                errors.push(field("auto_add_task_defaults"), e.to_string());
+            }
         }
         if connection.installation_id.is_some()
             && !(is_github && owner == Some(GitHostConnectionOwner::Instance))
