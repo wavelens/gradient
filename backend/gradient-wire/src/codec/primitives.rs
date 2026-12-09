@@ -196,6 +196,21 @@ impl Proto for Ipv4Addr {
     }
 }
 
+impl Proto for uuid::Uuid {
+    fn encode(&self, _: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
+        out.put_slice(self.as_bytes());
+        Ok(())
+    }
+
+    fn decode(input: &mut Bytes, _: u16) -> Result<Self, DecodeError> {
+        uuid::Uuid::from_slice(&take(input, 16)?).map_err(|_| DecodeError::OutOfRange("uuid"))
+    }
+
+    fn describe(_: u16, out: &mut String) {
+        out.push_str("uuid");
+    }
+}
+
 impl<T: Proto> Proto for Option<T> {
     const OLDEST: u16 = T::OLDEST;
     const NEWEST: u16 = T::NEWEST;

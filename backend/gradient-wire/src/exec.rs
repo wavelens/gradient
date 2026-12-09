@@ -195,6 +195,15 @@ pub struct ExecInventory {
     #[proto(66, default)]
     #[serde(default)]
     pub project_release_by_resource_name: WorkerExecInventoryResourceProjectAccess,
+    #[proto(73, default)]
+    #[serde(default)]
+    pub pinned_exec_id: Option<Uuid>,
+}
+
+impl ExecInventory {
+    pub fn accepts_exec_job(&self, exec_job: Uuid) -> bool {
+        self.pinned_exec_id.is_none_or(|pinned| pinned == exec_job)
+    }
 }
 
 #[derive(

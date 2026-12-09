@@ -640,6 +640,16 @@
   },
   {
     "group": "exec",
+    "field": "job_id",
+    "flag": "exec-job-id",
+    "env": "GRADIENT_WORKER_EXEC_JOB_ID",
+    "type": "Option<uuid::Uuid>",
+    "description": "UUID of the exec job that this worker was started for. The worker doesn't fetch other\nexec jobs. Use `null` to fetch any matching exec job.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "exec",
     "field": "labels",
     "flag": "exec-labels",
     "env": "GRADIENT_WORKER_EXEC_LABELS",

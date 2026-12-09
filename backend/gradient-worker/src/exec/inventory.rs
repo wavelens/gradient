@@ -58,6 +58,7 @@ pub fn advertised(
         warm_guest_sizes,
         max_server_requested_warm_guests: Some(config.max_pre_warm.saturating_sub(config.pre_warm)),
         project_release_by_resource_name,
+        pinned_exec_id: config.job_id,
     }
 }
 

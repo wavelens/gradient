@@ -640,6 +640,23 @@ fn an_inventory_from_before_version_53_has_no_warm_guest_size() {
 }
 
 #[test]
+fn an_inventory_from_before_version_73_is_not_pinned_to_an_exec_job() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::ExecInventory;
+
+    let inventory = ExecInventory {
+        pinned_exec_id: Some(uuid::Uuid::now_v7()),
+        ..ExecInventory::default()
+    };
+    let decode = |version| {
+        from_bytes::<ExecInventory>(to_bytes(&inventory, version).unwrap(), version).unwrap()
+    };
+
+    assert_eq!(decode(73), inventory);
+    assert_eq!(decode(72).pinned_exec_id, None);
+}
+
+#[test]
 fn an_inventory_from_protocol_63_or_older_has_no_max_server_requested_warm_guests() {
     use crate::codec::{from_bytes, to_bytes};
     use crate::types::ExecInventory;

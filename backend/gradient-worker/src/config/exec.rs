@@ -73,6 +73,10 @@ pub struct ExecArgs {
     #[arg(default_value = "true")]
     pub stop_guests_with_worker: bool,
 
+    /// UUID of the exec job that this worker was started for. The worker doesn't fetch other
+    /// exec jobs. Use `null` to fetch any matching exec job.
+    pub job_id: Option<uuid::Uuid>,
+
     /// Labels an exec job can ask for. The worker ID is always a label too.
     #[arg(value_delimiter = ',')]
     pub labels: Vec<String>,
