@@ -112,7 +112,15 @@ impl InboundContext<'_> {
             }
             UploadObject::ExecOutput { job, path } => {
                 match self.exec_output_object(&job_id, job, path, size) {
-                    Ok(key) => (ObjectKey::Rest(key), None),
+                    Ok(key) => {
+                        if let Some(refusal) = self
+                            .admit_exec_output_upload_by_declared_size(&job_id, path, size)
+                            .await
+                        {
+                            return self.settle(request_id, refusal).await;
+                        }
+                        (ObjectKey::Rest(key), None)
+                    }
                     Err(reason) => {
                         return self
                             .settle(request_id, UploadOutcome::Rejected { reason })
@@ -544,6 +552,34 @@ impl InboundContext<'_> {
                 warn!(peer_id = %self.peer_id, %project, error = %e, "Storage limit check failed");
                 Some(UploadOutcome::Retry {
                     reason: "Failed to check the storage limit for the project caches. Retry the upload.".into(),
+                })
+            }
+        }
+    }
+
+    async fn admit_exec_output_upload_by_declared_size(
+        &self,
+        job_id: &str,
+        path: &str,
+        size: u64,
+    ) -> Option<UploadOutcome> {
+        let db = &self.handles.db;
+        let cap = db.config.exec.max_output_bytes_per_job?;
+        let exec_job = exec_job_of_key(job_id)?;
+        match gradient_db::exec_jobs::outputs::other_output_bytes(&db.worker_db, exec_job, path)
+            .await
+        {
+            Ok(stored) if stored.saturating_add(size) <= cap => None,
+            Ok(stored) => Some(UploadOutcome::Rejected {
+                reason: format!(
+                    "The {size} bytes of output for {path} go over the {cap}-byte cap for each exec job. The server already saved {stored} bytes."
+                ),
+            }),
+            Err(e) => {
+                warn!(peer_id = %self.peer_id, job_id, error = %e, "exec output size check failed");
+                Some(UploadOutcome::Retry {
+                    reason: "Failed to check the output limit of the exec job. Retry the upload."
+                        .into(),
                 })
             }
         }
@@ -1270,6 +1306,57 @@ mod tests {
             } => reason,
             other => panic!("expected a rejection, got {other:?}"),
         }
+    }
+
+    fn mock_database_with_exec_output_byte_sum(total: i64) -> sea_orm::DatabaseConnection {
+        mock_db()
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "total".to_owned(),
+                sea_orm::Value::BigInt(Some(total)),
+            )])]])
+            .into_connection()
+    }
+
+    async fn first_answer_to_exec_output_upload_with_900_bytes_stored_and_cap_1000(
+        size: u64,
+    ) -> Option<ServerMessage> {
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(mock_database_with_exec_output_byte_sum(900))
+            .config(|config| config.exec.max_output_bytes_per_job = Some(1000))
+            .build();
+        let (mut session, mut sent, _admitted) = TestSession::new(&state).await;
+        let (key, job) = running_exec_job(&session);
+        let (mut ctx, uploads) = session.split();
+
+        ctx.on_upload_request(key, 1, exec_output(&job, "model/w.bin"), size, uploads)
+            .await;
+
+        sent.try_recv().ok().map(decode)
+    }
+
+    #[tokio::test]
+    async fn an_exec_output_beyond_the_job_output_limit_is_rejected() {
+        let answer =
+            first_answer_to_exec_output_upload_with_900_bytes_stored_and_cap_1000(200).await;
+
+        assert!(
+            matches!(
+                answer,
+                Some(ServerMessage::UploadCommitted {
+                    outcome: UploadOutcome::Rejected { .. },
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exec_output_within_the_job_output_limit_is_not_rejected() {
+        let answer =
+            first_answer_to_exec_output_upload_with_900_bytes_stored_and_cap_1000(100).await;
+
+        assert!(answer.is_none(), "{answer:?}");
     }
 
     #[tokio::test]
