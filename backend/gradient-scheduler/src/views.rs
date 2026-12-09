@@ -210,6 +210,7 @@ mod tests {
             shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 3,
+            critical_path_seconds: 0.0,
             closure_size: Some(42),
             prefer_local_build: true,
             is_fixed_output: false,

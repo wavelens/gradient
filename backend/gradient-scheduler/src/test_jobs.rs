@@ -120,6 +120,7 @@ pub(crate) fn build_job(
         shared_direct_input_store_paths_with_probe_words_and_nar_sizes: Default::default(),
         output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
         dependency_count: 0,
+        critical_path_seconds: 1.0,
         closure_size: None,
         prefer_local_build: false,
         is_fixed_output: false,
