@@ -24,6 +24,7 @@ function render(
   getPublicProjects: () => Observable<unknown> = () => of(EMPTY_PAGE),
   signedIn = true,
   invitationCount = 0,
+  canCreate = true,
 ) {
   const projects = vi.fn(getProjects);
   TestBed.configureTestingModule({
@@ -33,10 +34,10 @@ function render(
       { provide: TeamsService, useValue: { list: () => of([]) } },
       { provide: PendingUserDecisionsService, useValue: { count: signal(invitationCount), invites: signal([...Array(invitationCount).fill({ kind: 'project' }), { kind: 'cache' }]) } },
       { provide: AuthService, useValue: { isAuthenticated: () => signedIn, user: () => (signedIn ? { superuser: false } : null) } },
-      { provide: ConfigService, useValue: { publicListing: true, createProject: 'everyone', canCreate: () => true } },
+      { provide: ConfigService, useValue: { publicListing: true, createProject: 'everyone', canCreate: () => canCreate } },
       {
         provide: ProjectsService,
-        useValue: { getProjects: projects, getPublicProjects, checkProjectNameAvailable: () => of(true) },
+        useValue: { getProjects: projects, getPublicProjects, checkProjectNameAvailable: () => of(true), createProject: vi.fn() },
       },
     ],
   });
@@ -46,8 +47,27 @@ function render(
 }
 
 describe('ProjectListComponent', () => {
-  it('offers to create the first project when the list is empty', () => {
-    expect(render(() => of(EMPTY_PAGE)).root.textContent).toContain('No projects yet');
+  it('leads an empty list with the repository URL and keeps an empty project as the second choice', () => {
+    const { root } = render(() => of(EMPTY_PAGE));
+    expect(root.textContent).toContain('No projects yet');
+    expect(root.querySelector('gr-empty-state app-add-repository #add-repository-url')).not.toBeNull();
+    expect(root.querySelector('gr-empty-state button[severity="secondary"]')?.textContent).toContain('Create empty project');
+  });
+
+  it('offers neither the repository URL nor an empty project to a user who cannot create projects', () => {
+    const { root } = render(() => of(EMPTY_PAGE), undefined, true, 0, false);
+    expect(root.textContent).toContain('Ask a project administrator');
+    expect(root.querySelector('app-add-repository')).toBeNull();
+    expect(root.textContent).not.toContain('Create empty project');
+  });
+
+  it('shows repository URL field above project cards', () => {
+    const page = { items: [{ id: 'p1', name: 'own', display_name: 'Own', role: 'Admin' }], total: 1, page: 1 };
+    const { root } = render(() => of(page));
+    const field = root.querySelector('[data-testid="projects-repository-url"]')!;
+    expect(field.querySelector('#add-repository-url')).not.toBeNull();
+    expect(field.compareDocumentPosition(root.querySelector('gr-card-grid')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.includes('Create empty project'))?.getAttribute('severity')).toBe('secondary');
   });
 
   it('mark only projects with a role below Admin', () => {
@@ -130,7 +150,7 @@ describe('ProjectListComponent', () => {
     const { root } = render(() => of(EMPTY_PAGE), () => of(publicPage));
     expect(root.textContent).toContain('No projects yet');
     expect(root.textContent).toContain('Nixpkgs');
-    expect(Array.from(root.querySelectorAll('button')).filter((b) => b.textContent?.includes('Create Project'))).toHaveLength(1);
+    expect(Array.from(root.querySelectorAll('button')).filter((b) => b.textContent?.includes('Create empty project'))).toHaveLength(1);
   });
 
   it('points a signed-in user with invitations to them above the list', () => {

@@ -32,13 +32,17 @@ fn built(evaluation: EvaluationId, search: Option<&str>) -> Select<EEntryPoint> 
     }
 }
 
-/// Failed builds come first, then builds with failed dependencies, then the rest. The first page can show what to fix.
+/// Failed packages and packages with a failed dependency lead the list. Running builds follow. The rest come last. Items to fix appear on the first page.
 fn failure_rank_sql() -> String {
     use gradient_entity::build::BuildStatus::*;
     format!(
-        "(SELECT CASE WHEN db.status IN ({failed}) THEN 0 WHEN db.status = {dependency_failed} THEN 1 ELSE 2 END \
-         FROM derivation_build db WHERE db.derivation = \"entry_point\".\"derivation\")",
+        "(SELECT CASE WHEN s.status IN ({failed}) THEN 0 WHEN s.status = {dependency_failed} THEN 1 \
+         WHEN s.status = {building} THEN 2 ELSE 3 END \
+         FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
+         CROSS JOIN LATERAL (SELECT COALESCE(bj.status_at_evaluation_end, db.status) AS status) s \
+         WHERE bj.evaluation = \"entry_point\".\"evaluation\" AND bj.derivation = \"entry_point\".\"derivation\")",
         failed = crate::sql::status::build_in(&[FailedPermanent, FailedTransient, FailedTimeout]),
+        building = i32::from(Building),
         dependency_failed = i32::from(DependencyFailed),
     )
 }
@@ -184,6 +188,10 @@ mod tests {
             .build_status(BuildStatus::DependencyFailed)
             .job()
             .entry_point("pkg.mid")
+            .derivation(&drv("e"))
+            .build_status(BuildStatus::Building)
+            .job()
+            .entry_point("pkg.running")
             .derivation(&drv("d"))
             .entry_point("pkg.hidden")
             .into_database()
@@ -207,8 +215,11 @@ mod tests {
             .unwrap();
         db.finish().await;
 
-        assert_eq!(attrs(everything), ["pkg.zeta", "pkg.mid", "pkg.alpha"]);
-        assert_eq!(blank, 3, "an entry point without a build job is not built");
+        assert_eq!(
+            attrs(everything),
+            ["pkg.zeta", "pkg.mid", "pkg.running", "pkg.alpha"]
+        );
+        assert_eq!(blank, 4, "an entry point without a build job is not built");
         assert_eq!(attrs(searched), ["pkg.alpha"]);
         assert_eq!(searched_count, 1);
         assert_eq!(attrs(second), ["pkg.mid"]);

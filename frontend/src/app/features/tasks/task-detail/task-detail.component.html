@@ -22,7 +22,9 @@
           <gr-live-status [connected]="false" />
         }
       </div>
-      <gr-copy-field inline [value]="projectName + '/' + taskName" copyLabel="Copy task path for CLI" />
+      @if (projectName !== taskName) {
+        <gr-copy-field inline [value]="projectName + '/' + taskName" copyLabel="Copy task path for CLI" />
+      }
     </div>
     <div class="head-actions phone-icon-buttons">
       @if (authService.isAuthenticated()) {
@@ -40,7 +42,7 @@
       }
       <a grButton label="Metrics" icon="show_chart" severity="secondary"
               [routerLink]="links.taskPage(projectName, taskName, 'metrics')"></a>
-      <button grButton label="Copy" icon="content_copy" severity="secondary" (click)="copyMenu.toggle($event)"></button>
+      <button grButton label="Copy link or CLI" icon="content_copy" severity="secondary" (click)="copyMenu.toggle($event)"></button>
       <gr-menu #copyMenu [model]="copyMenuModel()" />
       @if (authService.isAuthenticated()) {
         <gr-star-button labeled [target]="starTarget" [starredItemDisplayName]="proj.display_name" [(starred)]="starred" />
@@ -67,10 +69,10 @@
       @if (repo.flakeDir; as flakeDir) {
         <span class="chip mono" title="Flake directory"><gr-icon name="folder" size="sm" />dir {{ flakeDir }}</span>
       }
-      <button type="button" class="chip chip--link chip--wildcard mono" grTooltip="Show the full evaluation wildcard"
-              (click)="evaluationWildcardPopover.toggle($event)">{{ proj.wildcard }}</button>
+      <button type="button" class="chip chip--link chip--wildcard" grTooltip="Show the flake outputs to build"
+              (click)="evaluationWildcardPopover.toggle($event)"><gr-icon name="build" size="sm" />Builds {{ outputGroupsSummary() }}</button>
       <gr-popover #evaluationWildcardPopover>
-        <strong>Evaluation Wildcard</strong>
+        <strong>Flake outputs to build</strong>
         <ul class="wildcard-pattern-list mono">
           @for (pattern of evaluationWildcardPatterns(); track $index) {
             <li>{{ pattern }}</li>
@@ -84,7 +86,7 @@
         <span class="chip">checked {{ proj.last_check_at | serverDate }}</span>
       }
       @if (nextPollingTriggerCheckText(); as nextPoll) {
-        <span class="chip" grTooltip="Time until the polling trigger can check the repository for new commits"><gr-icon name="schedule" size="sm" />{{ nextPoll }}</span>
+        <span class="chip" grTooltip="Time until the next check of the repository for new commits"><gr-icon name="schedule" size="sm" />{{ nextPoll }}</span>
       }
     </div>
   </div>
@@ -92,6 +94,9 @@
   @if (proj.kind === 'build_and_publish_channel') {
     <app-task-channel-panel class="pad task-info" [project]="projectName" [task]="proj" />
   }
+
+  <app-task-setup-steps class="pad" [project]="projectName" [task]="taskName" [repository]="proj.repository"
+    [canEdit]="proj.permissions.includes('editTask') && !proj.managed" (taskLinked)="loadTaskData()" />
 
   @if (requestedEvaluationNotFound()) {
     <gr-message-banner class="pad" type="warning">Evaluation not found. Showing the latest evaluation.</gr-message-banner>
@@ -158,6 +163,9 @@
                 @if (getWaitingReasonTitleForEvaluationWithNonWaitingStatus(sel); as waitingTitle) {
                   <span class="waiting-reason"><gr-icon name="pause_circle" size="sm" /> {{ waitingTitle }}</span>
                 }
+                @if (mostBlockingFailedBuild(); as failed) {
+                  <a class="failed-build" data-testid="failed-build" [routerLink]="links.evaluationLog(projectName, sel.id, { build: failed.buildId })">{{ shortenHexRuns(failed.name) }} failed{{ failed.others ? ' (+' + failed.others + ' more)' : '' }}</a>
+                }
                 @if (getAbortedEvaluationExplanationWithReplacementIdFromLoadedCommitList(sel); as abort) {
                   @if (abort.replacementId) {
                     <a class="abort-reason" [routerLink]="links.task(projectName, taskName, abort.replacementId)">{{ abort.text }}</a>
@@ -196,7 +204,7 @@
                 @let tally = buildTally(sel.builds, sel.status);
                 @if (tally.overall > 0) {
                   <gr-segmented-bar class="eval-bar" [counts]="tally.counts" />
-                  <span [title]="buildCountTitle(tally)">@for (piece of getBuildCountTextPieces(tally); track piece.tone) {@if (!$first) { · }<span class="tally-{{ piece.tone }}">{{ piece.text }}</span>}</span>
+                  <span [title]="buildCountTitle(tally)">@for (piece of getBuildCountTextPieces(tally); track piece.tone) {@if (!$first) { · }@if (piece.tone === 'failed') {<a class="tally-failed commit-link" data-testid="failed-builds-link" [routerLink]="links.evaluationLog(projectName, sel.id)">{{ piece.text }}</a>} @else {<span class="tally-{{ piece.tone }}">{{ piece.text }}</span>}}</span>
                 }
               }
               @if (selectedRunningEvaluationProgressAndTimeLeft(); as progress) {
@@ -266,15 +274,20 @@
                   <div class="entry-row pkg" [attr.data-phase]="phase" [style.animation-delay.ms]="($index % staggeredRows) * 18"
                        (contextmenu)="openPkgContextMenu($event, ep, sel.id, pkgMenu)">
                     <a class="entry-link" [routerLink]="packageEvaluationLogLink(sel, ep)"
-                       [title]="ep.eval + ' - ' + ep.derivation_path + (ep.ifd ? ' (import from derivation: evaluation waited for this build)' : '')" [attr.aria-label]="row.label + (ep.ifd ? ' (import from derivation: evaluation waited for this build)' : '')"></a>
+                       [title]="ep.eval + ' - ' + ep.derivation_path + (ep.ifd ? ' (built during evaluation)' : '')" [attr.aria-label]="row.label + (ep.ifd ? ' (built during evaluation)' : '')"></a>
                     <gr-status-icon class="phase-swatch" [phase]="phase" [prioritized]="ep.prioritized" size="sm" />
                     <span class="pkg-name entry-name" [title]="row.label">@if (ep.ifd) { <gr-badge class="pkg-ifd" severity="info">IFD</gr-badge> }{{ row.label }}</span>
                     <span class="chip-arch mono">{{ ep.architecture }}</span>
                     @if (sel.only_evaluate) {
                       <span class="pkg-deps">Evaluated</span>
                     } @else {
-                      <gr-segmented-bar class="pkg-bar" [counts]="depTally.counts" />
-                      <span class="pkg-deps" [title]="buildCountTitle(depTally)">@for (piece of getBuildCountTextPieces(depTally); track piece.tone) {@if (!$first) { · }<span class="tally-{{ piece.tone }}">{{ piece.text }}</span>}</span>
+                      @if (ep.build_status === 'DependencyFailed') {
+                        @let blocker = ep.failed_dependency_name ? shortenHexRuns(ep.failed_dependency_name) : 'a failed dependency';
+                        <span class="pkg-blocked">Blocked by @if (ep.failed_dependency_build_job_id) {<a class="pkg-blocker" [routerLink]="packageEvaluationLogLink(sel, ep)">{{ blocker }}</a>} @else {<span>{{ blocker }}</span>}</span>
+                      } @else {
+                        <gr-segmented-bar class="pkg-bar" [counts]="depTally.counts" />
+                        <span class="pkg-deps" [title]="buildCountTitle(depTally)">@for (piece of getBuildCountTextPieces(depTally); track piece.tone) { <span class="tally-piece tally-{{ piece.tone }}">@if (!$first) {· }{{ piece.text }}</span>}</span>
+                      }
                       <span class="pkg-time">
                         {{ pkgDuration(sel, ep) }}
                         @if (ep.has_artefacts) { <gr-icon name="inventory_2" size="sm" /> }
@@ -296,7 +309,7 @@
               }
             </div>
           } @empty {
-            <div class="pkg-label"><h3>{{ selectedFetchRows().length && !searchTerm() ? 'Flake Inputs' : 'Packages' }}</h3></div>
+            <div class="pkg-label"><h3>{{ selectedFetchRows().length && !searchTerm() ? 'Sources' : 'Packages' }}</h3></div>
           }
           @if (entryPoints().length > 0 || matchingFailedAttributes().length > 0) {
             @if (moreEntryPointsError(); as moreError) {
@@ -312,10 +325,21 @@
             }
           } @else if (entryPointsError(); as loadError) {
             <gr-load-state flat [error]="loadError" errorTitle="Failed to load builds" (retry)="reloadEntryPoints()" />
-          } @else if (!entryPointsLoading() && searchTerm()) {
+          } @else if (entryPointsLoading()) {
+            <div class="entry-list" aria-busy="true" aria-label="Loading packages" data-testid="package-panel-loading">
+              @for (row of [1, 2, 3]; track row) {
+                <div class="entry-row pkg">
+                  <gr-skeleton class="phase-swatch" />
+                  <gr-skeleton class="pkg-name entry-name" />
+                  <gr-skeleton class="pkg-bar" height="7px" />
+                  <gr-skeleton class="pkg-deps" width="5rem" />
+                </div>
+              }
+            </div>
+          } @else if (searchTerm()) {
             <gr-empty-state flat icon="search_off" title="No matching packages"
               [message]="'No package of this evaluation contains &quot;' + searchTerm() + '&quot;.'" />
-          } @else if (!entryPointsLoading() && isRunning(sel.status)) {
+          } @else if (isRunning(sel.status)) {
             @if (selectedFetchRows().length) {
               <div class="entry-list">
                 @for (row of selectedFetchRows(); track row.name) {
@@ -338,15 +362,15 @@
               <gr-waiting-notice data-testid="package-panel-evaluation-pending" [reason]="sel.waiting_reason" [project]="projectName" [access]="waitingAccess()" />
             } @else {
               <gr-empty-state data-testid="package-panel-evaluation-pending" flat icon="hourglass_empty" title="Waiting for packages"
-                message="Packages appear as their entry points are found." />
+                message="Packages show up as the evaluation finds them." />
             }
           } @else if (selectedEvaluationErrorFirstLine(); as error) {
             <gr-empty-state flat icon="error" title="Evaluation failed" [message]="error" />
-          } @else if (!entryPointsLoading() && sel.status === 'Failed') {
+          } @else if (sel.status === 'Failed') {
             <gr-empty-state flat icon="error" title="Evaluation failed" />
-          } @else if (!entryPointsLoading() && sel.status === 'Aborted') {
+          } @else if (sel.status === 'Aborted') {
             <gr-empty-state flat icon="block" [title]="abortedWithoutBuildsTitle(sel.started_at)" />
-          } @else if (!entryPointsLoading()) {
+          } @else {
             <gr-empty-state flat icon="package_2" title="No packages" />
           }
           <app-exec-job-list [evaluation]="sel.id" [evaluationStatus]="sel.status" [project]="projectName" [task]="taskName" [canTrigger]="canTrigger()" />

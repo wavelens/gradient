@@ -5,7 +5,7 @@
  */
 
 import type { EvaluationStatus, EvaluationProgress, InputFetch } from '@core/models';
-import { formatBytes, formatCount } from '@shared/text';
+import { formatBytes } from '@shared/text';
 import type { BarSegment } from '../ui/segmented-bar/segmented-bar.component';
 import { ratioSegments } from '../ui/segmented-bar/ratio-segments';
 import { getEstimatedEvaluationRemainingMilliseconds } from './duration';
@@ -34,13 +34,15 @@ export function phaseProgress(
 export function thunkProgress(
   progress: EvaluationProgress | null | undefined,
   expected: number | null | undefined,
+  elapsedTime: string,
 ): ThunkProgress | null {
   if (progress?.kind !== 'evaluating') return null;
   const total = expected && progress.thunks <= expected ? expected : null;
+  const percent = total ? Math.round((progress.thunks / total) * 100) : null;
   return {
     segments: ratioSegments(progress.thunks, total),
-    percent: total ? Math.round((progress.thunks / total) * 100) : null,
-    label: thunkAmount(progress.thunks, total),
+    percent,
+    label: percent === null ? `${elapsedTime} elapsed` : `${percent}% · ${elapsedTime} elapsed`,
   };
 }
 
@@ -57,10 +59,6 @@ export function getRunningEvaluationProgress(
     percent: Math.round((elapsed / expected) * 100),
     label: `About ${Math.max(1, Math.round(left / 60_000))} min left`,
   };
-}
-
-export function thunkAmount(done: number, total: number | null): string {
-  return total ? `${formatCount(done)} / ${formatCount(total)} thunks` : `${formatCount(done)} thunks`;
 }
 
 export function inputFetchRatio(input: InputFetch): number | null {

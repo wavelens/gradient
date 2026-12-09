@@ -15,7 +15,7 @@ import { SegmentedBarComponent } from '../segmented-bar/segmented-bar.component'
   template: `
     <gr-segmented-bar class="thunk-bar" [segments]="progress().segments"
                       role="progressbar" aria-valuemin="0" aria-valuemax="100"
-                      aria-label="Thunks evaluated" [attr.aria-valuenow]="progress().percent"
+                      aria-label="Evaluation progress" [attr.aria-valuenow]="progress().percent"
                       [attr.aria-valuetext]="progress().label" />
     <span class="thunk-label" aria-hidden="true">{{ progress().label }}</span>
   `,

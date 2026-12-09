@@ -10,7 +10,7 @@ use super::repository::{
     check_git_host_connection_fits_task, choose_git_host_connection_for_new_task,
 };
 use super::triggers::{
-    build_task_trigger_row_from_config_and_flags,
+    build_task_trigger_row_from_config_and_flags, default_new_task_triggers,
     validate_trigger_config_and_return_config_to_store,
 };
 use crate::access::{Caller, ProjectAccess, caller_project_mask, load_project};
@@ -20,6 +20,9 @@ use crate::authorization::MaybeApiKey;
 use crate::endpoints::evals::task_run_history::get_last_n_evaluation_runs_by_latest_evaluation_id;
 use crate::endpoints::git_host_connections::github_repository_grant::{
     GitHubAppRepositoryGrant, GitHubPushGrantInputs,
+};
+use crate::endpoints::projects::project_creation::{
+    ProjectNames, first_available_task_name, repository_names_from_url,
 };
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Path, Query};
@@ -50,7 +53,7 @@ use gradient_types::wildcard::Wildcard;
 use gradient_types::*;
 use gradient_util::http_base_url::remove_user_name_and_password_from_urls_in_error_text;
 use sea_orm::ActiveValue::Set;
-use sea_orm::TransactionTrait;
+use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,14 +94,14 @@ fn warn_repository_check_failed_without_username_and_password(
     );
 }
 
-fn parse_task_repository_url(repository: &str) -> WebResult<RepositoryUrl> {
+pub(crate) fn parse_task_repository_url(repository: &str) -> WebResult<RepositoryUrl> {
     Ok(repository
         .trim()
         .parse::<RepositoryUrl>()
         .map_err(|e| TaskRefusal::InvalidRepositoryUrl(e.to_string()))?)
 }
 
-fn validated_repository(repository: String) -> WebResult<String> {
+pub(crate) fn validated_repository(repository: String) -> WebResult<String> {
     parse_task_repository_url(&repository)?;
     Ok(repository.trim().to_owned())
 }
@@ -206,7 +209,7 @@ pub async fn get(
     operation_id = "createTask",
     tag = "tasks",
     summary = "Create task",
-    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks with no `triggers` get one polling trigger for the default branch of the repository. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value.",
+    description = "Create a new task in a project. `wildcard` is a selector for an attribute in Nix, such as `packages.x86_64-linux` or `checks`. Entries in `triggers` list the triggers for the new task. The first entry is the default trigger. New tasks without `triggers` get push triggers and pull request triggers. The triggers apply when the selected connection to the Git host is an installation of the GitHub App. Events from GitHub arrive for every repository in that installation. All other cases get one polling trigger for the task. These cases include Gitea, Forgejo, and GitLab connections, where webhooks are added manually to each repository. That trigger can check the default branch of the repository every 300 seconds. Use an empty list to create a task with no triggers. `git_host_connection` selects the connection to the Git host. Without it, the task gets the one connection that fits the repository, if exactly one fits. Team or instance connections fit only projects with a repository grant for that connection and repository, for explicit selection through `git_host_connection` and for automatic selection. The instance GitHub App is the exception. Gradient creates the missing grant if the linked GitHub account of the caller can push to the repository. `report_status` defaults to whether that connection reports commit status. Valid values for `kind` are `build_only` (default) or `build_and_publish_channel`. Tasks of type `build_and_publish_channel` require `channel_branch`. Tasks of type `build_only` don't store the channel branch. They ignore the specified value. Requests without `name` get the repository name. The API can append a suffix like `-2` when tasks in the project already use that name. Requests without `display_name` also get the repository name as the display name. Responses include the name of the new task.",
     params(("project" = String, Path)),
     request_body = MakeTaskRequest,
     responses((status = OK, description = "Created a task.", body = CreatedEntityResponse), WebError)
@@ -219,7 +222,7 @@ pub async fn put(
     Path(project): Path<String>,
     JsonBody(body): JsonBody<MakeTaskRequest>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
-    let repository = validated_repository(body.repository.clone())?;
+    parse_task_repository_url(&body.repository)?;
 
     let project = load_project(
         &state.0.db(),
@@ -233,12 +236,36 @@ pub async fn put(
     )
     .await?;
 
-    let existing_task =
-        gradient_db::tasks::by_name(&state.web_db, project.id, body.name.as_str()).await?;
+    let tx = state.web_db.inner().begin().await?;
+    let task = create_task_with_triggers(&tx, &state, &audit, &user, &project, body).await?;
+    tx.commit().await?;
 
-    if existing_task.is_some() {
-        return Err(WebError::already_exists(Resource::TaskName));
-    }
+    write_task_creation_audit_log(&audit, &task).await;
+
+    Ok(ok_json(CreatedEntityResponse::new(
+        task.id,
+        task.name.clone(),
+        frontend_page_urls::task(&state.config.server.frontend_url, &project.name, &task.name),
+    )))
+}
+
+pub(crate) async fn create_task_with_triggers(
+    tx: &DatabaseTransaction,
+    state: &ServerState,
+    audit: &Audit,
+    user: &MUser,
+    project: &MProject,
+    body: MakeTaskRequest,
+) -> WebResult<MTask> {
+    let names = resolve_task_names(
+        tx,
+        project,
+        body.name,
+        body.display_name,
+        &parse_task_repository_url(&body.repository)?,
+    )
+    .await?;
+    let repository = validated_repository(body.repository)?;
 
     let wildcard = body
         .wildcard
@@ -247,18 +274,6 @@ pub async fn put(
         .map_err(|e| TaskRefusal::InvalidWildcard(e.to_string()))?
         .to_string();
 
-    let trigger_configs = match body.triggers {
-        None => vec![TriggerConfig::Polling {
-            interval_secs: 300,
-            branch: None,
-            path_filter: ChangedFilePathFilter::default(),
-        }],
-        Some(configs) => configs
-            .into_iter()
-            .map(|config| validate_trigger_config_and_return_config_to_store(&project, config))
-            .collect::<WebResult<Vec<_>>>()?,
-    };
-
     let kind = body.kind.unwrap_or_default();
     let channel_branch = kind
         .channel_branch_to_store(body.channel_branch.as_deref())
@@ -266,74 +281,106 @@ pub async fn put(
     let extra_allowed_uri_prefixes =
         validate_extra_allowed_uri_prefixes(body.extra_allowed_uri_prefixes.unwrap_or_default())?;
     let (git_host_connection, report_status) = choose_git_host_connection_for_new_task(
-        state.web_db.inner(),
+        tx,
         &GitHubPushGrantInputs {
             github: &GitHubAppRepositoryGrant::new(
                 &state.user_supplied_url_http_client,
                 &state.config,
             ),
-            audit: &audit,
+            audit,
             user: user.id,
         },
-        &project,
+        project,
         &repository,
         body.git_host_connection,
         body.report_status,
     )
     .await?;
 
-    let now = gradient_types::now();
-    let task = MTask {
-        id: TaskId::now_v7(),
-        project: project.id,
-        name: body.name.to_string(),
-        active: true,
-        display_name: body.display_name.trim().to_string(),
-        description: body.description.trim().to_string(),
-        repository,
-        wildcard,
-        last_check_at: *NULL_TIME,
-        created_by: user.id,
-        created_at: now,
-        keep_evaluations: state.config.eval.default_keep_evaluations(),
-        concurrency: body.concurrency.unwrap_or_default(),
-        wait_for_workers: body.wait_for_workers.unwrap_or(false),
-        retry_failed_builds: body.retry_failed_builds.unwrap_or(true),
-        multi_node_evaluation: body.multi_node_evaluation.unwrap_or(false),
-        exec_enabled: body.exec_enabled.unwrap_or(false),
-        restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
-        extra_allowed_uri_prefixes,
-        git_host_connection,
-        report_status,
-        kind,
-        channel_branch,
-        ..Default::default()
+    let trigger_configs = match body.triggers {
+        None => default_new_task_triggers(tx, git_host_connection).await?,
+        Some(configs) => configs
+            .into_iter()
+            .map(|config| validate_trigger_config_and_return_config_to_store(project, config))
+            .collect::<WebResult<Vec<_>>>()?,
     };
 
-    let txn = state.web_db.inner().begin().await?;
-    let task = gradient_db::tasks::insert(&txn, task)
-        .await
-        .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
+    let now = gradient_types::now();
+    let task = gradient_db::tasks::insert(
+        tx,
+        MTask {
+            id: TaskId::now_v7(),
+            project: project.id,
+            name: names.name,
+            active: true,
+            display_name: names.display_name.trim().to_string(),
+            description: body.description.trim().to_string(),
+            repository,
+            wildcard,
+            last_check_at: *NULL_TIME,
+            created_by: user.id,
+            created_at: now,
+            keep_evaluations: state.config.eval.default_keep_evaluations(),
+            concurrency: body.concurrency.unwrap_or_default(),
+            wait_for_workers: body.wait_for_workers.unwrap_or(false),
+            retry_failed_builds: body.retry_failed_builds.unwrap_or(true),
+            multi_node_evaluation: body.multi_node_evaluation.unwrap_or(false),
+            exec_enabled: body.exec_enabled.unwrap_or(false),
+            restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
+            extra_allowed_uri_prefixes,
+            git_host_connection,
+            report_status,
+            kind,
+            channel_branch,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
     for (position, config) in trigger_configs.iter().enumerate() {
         let row =
             build_task_trigger_row_from_config_and_flags(task.id, config, true, position == 0, now);
-        gradient_db::triggers::insert(&txn, row).await?;
+        gradient_db::triggers::insert(tx, row).await?;
     }
-    txn.commit().await?;
+    Ok(task)
+}
 
+async fn resolve_task_names(
+    tx: &DatabaseTransaction,
+    project: &MProject,
+    name: Option<TaskName>,
+    display_name: Option<TaskDisplayName>,
+    repository: &RepositoryUrl,
+) -> WebResult<ProjectNames> {
+    let derived = repository_names_from_url(repository);
+    let name = match name {
+        Some(name) => {
+            if gradient_db::tasks::by_name(tx, project.id, name.as_str())
+                .await?
+                .is_some()
+            {
+                return Err(WebError::already_exists(Resource::TaskName));
+            }
+            name.into_inner()
+        }
+        None => first_available_task_name(tx, project.id, &derived.name)
+            .await?
+            .into_inner(),
+    };
+    Ok(ProjectNames {
+        name,
+        display_name: display_name.map_or(derived.display_name, TaskDisplayName::into_inner),
+    })
+}
+
+pub(crate) async fn write_task_creation_audit_log(audit: &Audit, task: &MTask) {
     audit
         .write(
             Action::TaskCreate,
-            EventOwner::task(project.id, task.id),
+            EventOwner::task(task.project, task.id),
             serde_json::json!({ "task_id": task.id.to_string(), "name": task.name, }),
         )
         .await;
-
-    Ok(ok_json(CreatedEntityResponse::new(
-        task.id,
-        task.name.clone(),
-        frontend_page_urls::task(&state.config.server.frontend_url, &project.name, &task.name),
-    )))
 }
 
 #[utoipa::path(

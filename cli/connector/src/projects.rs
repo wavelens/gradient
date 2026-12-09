@@ -3,7 +3,7 @@
 
 use crate::api::{
     AddMemberRequest, AddNixChannelRequest, CacheSubscriptionItem, ChangeMemberRoleRequest,
-    CreateRoleRequest, CreatedEntityResponse, GrantProjectRequest, MakeProjectRequest, MemberItem,
+    CreateProjectResponse, CreateRoleRequest, GrantProjectRequest, MakeProjectRequest, MemberItem,
     Paginated, PatchProjectGrantRequest, PatchProjectNixChannelRequest, PatchProjectRequest,
     PatchRoleRequest, PendingInvitationItem, PersonWithAccessToProjectOrCache,
     ProjectNixChannelSummary, ProjectReadinessResponse, ProjectResponse, ProjectRoleOwner,
@@ -44,7 +44,7 @@ impl ProjectsApi<'_> {
     pub async fn create(
         &self,
         body: MakeProjectRequest,
-    ) -> Result<CreatedEntityResponse, ConnectorError> {
+    ) -> Result<CreateProjectResponse, ConnectorError> {
         let req = http::request(
             self.0.http(),
             self.0.base_url(),

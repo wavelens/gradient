@@ -111,7 +111,7 @@ pub async fn get_instance_git_host_connection(
     operation_id = "patchInstanceGitHostConnection",
     tag = "admin",
     summary = "Update instance git host connection",
-    description = "Update a connection to a Git host. Omitted fields keep their value. Use an empty `access_token` or `base_url` to clear that field. Changes to the scheme, host, or port of `base_url` remove the stored access token, its refresh token, its expiry, and the webhook secret. Changes to `git_host_type` remove those values too. Requests store `access_token` or `secret` that they carry. Connections that receive events and have no new `secret` get a new webhook secret. Responses show that secret once in `generated_secret`. Requests for GitHub App connections and for connections that declarative state manages fail.",
+    description = "Update a connection to a Git host. Omitted fields keep their current values. Use an empty `access_token` or `base_url` to clear that field. Changes to the scheme, host, or port in `base_url` remove the stored access token, its refresh token, its expiry, and the webhook secret. Changes to `git_host_type` also remove those values. Requests store the `access_token` or `secret` that they carry. Connections that receive events and have no new `secret` get a new webhook secret. Responses show that secret once in `generated_secret`. Requests to a GitHub App connection can change only `auto_add_project`. Requests to a connection that declarative state manages fail.",
     params(("id" = GitHostConnectionId, Path)),
     request_body = PatchGitHostConnectionRequest,
     responses((status = OK, description = "Connection updated", body = GitHostConnectionResponse), WebError)

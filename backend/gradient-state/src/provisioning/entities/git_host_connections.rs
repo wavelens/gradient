@@ -113,6 +113,18 @@ impl<'a> StateApplicator<'a> {
                 })
                 .transpose()?;
 
+            let auto_add_project_id = state_connection
+                .auto_add_project
+                .as_deref()
+                .map(|name| {
+                    project_map.get(name).copied().ok_or_else(|| {
+                        format!(
+                            "The project name in auto_add_project for Git host connection `{label}` is `{name}`. There is no project with that name."
+                        )
+                    })
+                })
+                .transpose()?;
+
             let display_name = state_connection
                 .display_name
                 .clone()
@@ -162,6 +174,7 @@ impl<'a> StateApplicator<'a> {
                 active.reports_status = Set(state_connection.reports_status());
                 active.github_installation_id = Set(github_installation_id);
                 active.account_login = Set(state_connection.account_login.clone());
+                active.auto_add_project_id = Set(auto_add_project_id);
                 active.created_by = Set(created_by_id);
                 active.managed = Set(true);
                 active.update(self.db).await?;
@@ -189,6 +202,7 @@ impl<'a> StateApplicator<'a> {
                     managed: true,
                     refused_signature_count: 0,
                     last_refused_signature_at: None,
+                    auto_add_project_id,
                 }
                 .into_active_model()
                 .insert(self.db)
@@ -292,6 +306,7 @@ mod tests {
             reports_status: None,
             installation_id: None,
             account_login: None,
+            auto_add_project: None,
             created_by: rows::user().username,
         }
     }
@@ -390,6 +405,37 @@ mod tests {
         assert_eq!(row.id, installed.id);
         assert!(row.managed);
         assert!(row.reports_status);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn auto_add_project_resolves_a_database_project_and_rejects_an_unknown_name() {
+        let db = database_with_user().await;
+        let project = rows::project()
+            .into_active_model()
+            .insert(&db.connection())
+            .await
+            .unwrap();
+        let github = |auto_add_project: &str| StateGitHostConnection {
+            git_host_type: "github".into(),
+            base_url: None,
+            installation_id: Some(42),
+            account_login: Some("acme".into()),
+            auto_add_project: Some(auto_add_project.into()),
+            ..state_connection("github", None)
+        };
+
+        apply(&db.connection(), github(&project.name))
+            .await
+            .unwrap();
+        let err = apply(&db.connection(), github("missing"))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`missing`"), "{err}");
+        let row = db.rows::<EGitHostConnection>().await.remove(0);
+        assert_eq!(row.auto_add_project_id, Some(project.id));
         db.finish().await;
     }
 

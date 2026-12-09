@@ -4,18 +4,34 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use super::payloads::GitHubInstallationPayload;
+use super::delivery_log::tasks_tracking_repository;
+use super::payloads::{GitHubInstallationPayload, GitHubRepository};
+use crate::audit::Audit;
+use crate::endpoints::git_host_connections::github_repository_grant::{
+    GITHUB_LOGIN_ISSUER, GitHubPushGrantInputs, RepositoryPushPermission,
+    create_repository_grant_from_github_push_access,
+};
+use crate::error::WebResult;
+use crate::helpers::OptionExt;
+use crate::permissions::{Permission, mask_grants};
+use crate::resource::Resource;
 use gradient_ci::parse_owner_repo;
 use gradient_db::WebDb;
+use gradient_db::lookup::by_id;
+use gradient_git_host::github_app::UserPushAccess;
 use gradient_types::*;
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 use tracing::{info, warn};
 
-pub(super) async fn handle_github_installation(db: &WebDb, body: &[u8]) {
+pub(super) async fn handle_github_installation(
+    db: &WebDb,
+    body: &[u8],
+) -> Option<MGitHostConnection> {
     let payload: GitHubInstallationPayload = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => {
             warn!(error = %e, "Failed to parse GitHub installation payload");
-            return;
+            return None;
         }
     };
     let installation_id = payload.installation.id;
@@ -27,7 +43,7 @@ pub(super) async fn handle_github_installation(db: &WebDb, body: &[u8]) {
         {
             warn!(error = %e, installation_id, "Failed to delete the Git host connection for the installation of the GitHub App");
         }
-        return;
+        return None;
     }
 
     let Some(creator) = gradient_db::access::superusers(db)
@@ -40,7 +56,7 @@ pub(super) async fn handle_github_installation(db: &WebDb, body: &[u8]) {
             installation_id,
             "No instance administrator for the connection to the Git host for the installation of the GitHub App. Skipping."
         );
-        return;
+        return None;
     };
     let account_login = payload.installation.account.login.as_str();
     match crate::endpoints::git_host_connections::save_github_app_installation_and_link_tasks_when_new(
@@ -53,11 +69,101 @@ pub(super) async fn handle_github_installation(db: &WebDb, body: &[u8]) {
     {
         Ok(connection) => {
             info!(installation_id, connection = %connection.id, account_login, "Stored a connection to the git host for the installation of the GitHub App.");
+            Some(connection)
         }
         Err(e) => {
-            warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App.")
+            warn!(error = %e, installation_id, "Failed to save the connection to the Git host for the installation of the GitHub App.");
+            None
         }
     }
+}
+
+struct InstallationPushPermission<'a> {
+    installer: u64,
+    repositories: &'a [String],
+}
+
+impl RepositoryPushPermission for InstallationPushPermission<'_> {
+    async fn user_can_push(
+        &self,
+        _installation_id: i64,
+        github_user_id: u64,
+        owner: &str,
+        repo: &str,
+    ) -> anyhow::Result<UserPushAccess> {
+        let full_name = format!("{owner}/{repo}").to_ascii_lowercase();
+        Ok(if !self.repositories.contains(&full_name) {
+            UserPushAccess::RepositoryNotInInstallation
+        } else if github_user_id == self.installer {
+            UserPushAccess::CanPush
+        } else {
+            UserPushAccess::NoPushAccess
+        })
+    }
+}
+
+pub(super) async fn link_installed_repositories(
+    db: &DatabaseConnection,
+    audit: &Audit,
+    connection: &MGitHostConnection,
+    installer: Option<u64>,
+    repositories: &[GitHubRepository],
+) -> WebResult<()> {
+    let Some(installer) = installer else {
+        return Ok(());
+    };
+    let Some(user) = gradient_db::user_identities::user_by_identity(
+        db,
+        GITHUB_LOGIN_ISSUER,
+        &installer.to_string(),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    let installed: Vec<String> = repositories
+        .iter()
+        .map(|repository| repository.full_name.to_ascii_lowercase())
+        .collect();
+    let github = InstallationPushPermission {
+        installer,
+        repositories: &installed,
+    };
+    let inputs = GitHubPushGrantInputs {
+        github: &github,
+        audit,
+        user: user.id,
+    };
+    for full_name in &installed {
+        let unlinked = tasks_tracking_repository(db, &format!("https://github.com/{full_name}"))
+            .await?
+            .into_iter()
+            .filter(|task| !task.managed && task.git_host_connection.is_none());
+        for task in unlinked {
+            if !may_edit_task(db, &user, &task).await? {
+                continue;
+            }
+            let project = by_id::<EProject, _>(db, task.project)
+                .await?
+                .or_not_found(Resource::Project)?;
+            create_repository_grant_from_github_push_access(
+                db,
+                &inputs,
+                connection,
+                &project,
+                &task.repository,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn may_edit_task(db: &impl ConnectionTrait, user: &MUser, task: &MTask) -> WebResult<bool> {
+    Ok(user.superuser
+        || gradient_db::access::project_permission_mask(db, task.project, user.id)
+            .await?
+            .is_some_and(|mask| mask_grants(mask, Permission::EditTask)))
 }
 
 pub(crate) fn repo_identity(url: &str) -> Option<String> {
@@ -169,5 +275,191 @@ mod tests {
     fn event_repo_unparsable_task_never_matches() {
         let event = ["https://github.com/NuschtOS/search".to_string()];
         assert!(!event_repo_matches_task(&event, "not-a-url"));
+    }
+
+    mod installed_repositories {
+        use super::super::*;
+        use crate::audit::RequestInfo;
+        use crate::endpoints::tasks::triggers::build_task_trigger_row_from_config_and_flags;
+        use gradient_entity::git_host_connection_repository_grant::Entity as EGrant;
+        use gradient_fixtures::database::TestDatabase;
+        use gradient_fixtures::ids::user_id;
+        use gradient_fixtures::{rows, test_date};
+        use gradient_test_support::state::TestState;
+        use gradient_types::consts::BASE_ROLE_WRITE_ID;
+        use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
+
+        fn polling_every(interval_secs: u32) -> TriggerConfig {
+            TriggerConfig::Polling {
+                interval_secs,
+                branch: None,
+                path_filter: ChangedFilePathFilter::default(),
+            }
+        }
+
+        async fn insert_task_with_trigger(
+            db: &DatabaseConnection,
+            project: ProjectId,
+            name: &str,
+            repository: &str,
+            trigger: TriggerConfig,
+        ) -> TaskId {
+            let task = gradient_db::rows::insert::<ETask, _>(
+                db,
+                MTask {
+                    id: TaskId::now_v7(),
+                    project,
+                    name: name.into(),
+                    repository: repository.into(),
+                    ..rows::task()
+                },
+            )
+            .await
+            .unwrap();
+            gradient_db::triggers::insert(
+                db,
+                build_task_trigger_row_from_config_and_flags(
+                    task.id,
+                    &trigger,
+                    true,
+                    true,
+                    test_date(),
+                ),
+            )
+            .await
+            .unwrap();
+            task.id
+        }
+
+        async fn trigger_active_flags(
+            db: &DatabaseConnection,
+            task: TaskId,
+        ) -> Vec<(TriggerType, bool)> {
+            let mut triggers = gradient_db::triggers::of_task(db, task).await.unwrap();
+            triggers.sort_by_key(|trigger| (!trigger.is_default, trigger.id));
+            triggers
+                .into_iter()
+                .map(|trigger| (trigger.trigger_type, trigger.active))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn installing_the_app_links_tasks_the_installer_can_edit_and_switches_only_unedited_polling()
+         {
+            let test_db = TestDatabase::create().await;
+            let db = test_db.connection();
+            gradient_db::rows::insert::<EUser, _>(&db, rows::user())
+                .await
+                .unwrap();
+            gradient_db::user_identities::insert(&db, user_id(), "https://github.com", "4242")
+                .await
+                .unwrap();
+            gradient_db::rows::insert::<ERole, _>(&db, rows::write_role())
+                .await
+                .unwrap();
+            let project = gradient_db::rows::insert::<EProject, _>(&db, rows::project())
+                .await
+                .unwrap();
+            gradient_db::rows::insert::<EProjectUser, _>(
+                &db,
+                rows::project_member(BASE_ROLE_WRITE_ID),
+            )
+            .await
+            .unwrap();
+            let foreign =
+                gradient_db::rows::insert::<EProject, _>(&db, rows::project_named("other"))
+                    .await
+                    .unwrap();
+            let untouched = insert_task_with_trigger(
+                &db,
+                project.id,
+                "infra",
+                "https://github.com/acme/infra",
+                polling_every(300),
+            )
+            .await;
+            let edited = insert_task_with_trigger(
+                &db,
+                project.id,
+                "infra-nix",
+                "https://github.com/acme/infra?dir=nix",
+                polling_every(60),
+            )
+            .await;
+            let not_editable = insert_task_with_trigger(
+                &db,
+                foreign.id,
+                "infra",
+                "https://github.com/acme/infra",
+                polling_every(300),
+            )
+            .await;
+            let connection = gradient_db::rows::insert::<EGitHostConnection, _>(
+                &db,
+                MGitHostConnection {
+                    id: GitHostConnectionId::now_v7(),
+                    name: "github-acme".into(),
+                    display_name: "GitHub".into(),
+                    git_host_type: GitHostType::GitHub,
+                    receives_events: true,
+                    reports_status: true,
+                    github_installation_id: Some(9999),
+                    account_login: Some("acme".into()),
+                    created_by: user_id(),
+                    created_at: test_date(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let state = TestState::new()
+                .web_db(db.clone())
+                .worker_db(db.clone())
+                .build();
+            let audit = Audit::new(state.db(), RequestInfo::default());
+
+            link_installed_repositories(
+                &db,
+                &audit,
+                &connection,
+                Some(4242),
+                &[GitHubRepository {
+                    full_name: "acme/infra".into(),
+                }],
+            )
+            .await
+            .unwrap();
+
+            let tasks = test_db.rows::<ETask>().await;
+            let connection_of = |task: TaskId| {
+                tasks
+                    .iter()
+                    .find(|row| row.id == task)
+                    .and_then(|row| row.git_host_connection)
+            };
+            assert_eq!(connection_of(untouched), Some(connection.id));
+            assert_eq!(connection_of(edited), Some(connection.id));
+            assert_eq!(connection_of(not_editable), None);
+            assert_eq!(
+                trigger_active_flags(&db, untouched).await,
+                [
+                    (TriggerType::ReporterPush, true),
+                    (TriggerType::Polling, false),
+                    (TriggerType::ReporterPullRequest, true)
+                ]
+            );
+            assert_eq!(
+                trigger_active_flags(&db, edited).await,
+                [(TriggerType::Polling, true)]
+            );
+            assert_eq!(
+                trigger_active_flags(&db, not_editable).await,
+                [(TriggerType::Polling, true)]
+            );
+            let grants = test_db.rows::<EGrant>().await;
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].project, project.id);
+            test_db.finish().await;
+        }
     }
 }

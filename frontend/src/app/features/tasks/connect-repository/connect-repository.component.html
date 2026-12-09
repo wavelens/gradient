@@ -19,9 +19,13 @@
         <a grButton label="Open task" icon="arrow_forward" [routerLink]="links.task(projectName, task.name)" data-testid="open-task"></a>
       </div>
     </gr-settings-section>
+  } @else if (!fullFormVisible()) {
+    <gr-settings-section title="Repository">
+      <app-add-repository [projectName]="projectName" autoFocusUrlInput />
+    </gr-settings-section>
   } @else {
     <ol class="connect-steps" aria-label="Steps">
-      @for (s of steps; track s.id; let i = $index) {
+      @for (s of steps(); track s.id; let i = $index) {
         <li [class.current]="s.id === step()" [class.done]="i < stepIndex()" [attr.aria-current]="s.id === step() ? 'step' : null">
           <span class="connect-steps__number">{{ i + 1 }}</span>{{ s.label }}
         </li>
@@ -31,8 +35,6 @@
     @switch (step()) {
       @case ('repository') {
         <gr-settings-section title="Repository">
-          <gr-project-readiness-card [project]="projectName" [projectPermissions]="project()?.permissions ?? []" [projectSettingsAreManagedByServer]="!!project()?.managed" />
-          <gr-divider />
           <gr-form-field label="Repository URL" for="connect-repo" required
             [invalid]="!!repositoryError" [error]="repositoryError ?? ''">
             <gr-label-help slot="label" doc="concepts/projects-and-tasks/#repository-url" title="Accepted forms: ssh://git@host/path, git@host:path, https://host/path, git://host/path" />
@@ -43,7 +45,7 @@
           <gr-form-field label="Branch" for="connect-branch" hint="Leave empty to build the default branch (HEAD) of the repository.">
             <input grInput id="connect-branch" [(ngModel)]="form.branch" (ngModelChange)="onBranchChange($event)" placeholder="HEAD (default branch)" (keyup.enter)="continueFromRepository()" />
           </gr-form-field>
-          <gr-form-field label="Evaluation Wildcard" for="connect-wildcard"
+          <gr-form-field label="Flake outputs to build" for="connect-wildcard"
             [invalid]="!!wildcardError" [error]="wildcardError ?? ''">
             <gr-label-help slot="label" doc="reference/wildcards/" title="Learn about evaluation wildcards" explanationText="Output pattern to evaluate" />
             @if (project()?.enable_nix_channels) {
@@ -129,9 +131,11 @@
       }
       @case ('access') {
         <gr-settings-section title="Repository Access">
-          <gr-form-field label="Repository URL">
-            <gr-copy-field [value]="form.repository.trim()" />
-          </gr-form-field>
+          @if (testing()) {
+            <gr-load-state [loading]="true" loadingMessage="Testing access to {{ form.repository.trim() }}..." data-testid="access-testing" />
+          } @else if (testError(); as error) {
+            <p class="text-secondary" role="alert">{{ error }}</p>
+          }
           @if (usesSsh()) {
             @if (deployKey(); as key) {
               <gr-form-field label="Deploy key" hint="Add this key to the repository as a read-only deploy key. Gradient can clone SSH repositories with the SSH key of the project.">
@@ -139,16 +143,12 @@
               </gr-form-field>
             }
           }
-          @if (repositoryAccessTestPassedForCurrentUrl()) {
-            <p class="text-secondary" role="status" data-testid="access-ok">Gradient can access this repository.</p>
-          }
-          @if (testError(); as error) {
-            <p class="text-secondary" role="alert">{{ error }}</p>
-          }
           <div class="gr-form-actions gr-form-actions--end">
             <button grButton label="Back" severity="secondary" (click)="back()"></button>
-            <button grButton severity="secondary" label="Test access" icon="lan" (click)="testAccess()" [loading]="testing()" [disabled]="testing()"></button>
-            <button grButton label="Continue" icon="arrow_forward" (click)="continueToTriggers()"></button>
+            @if (testError()) {
+              <button grButton severity="secondary" label="Test again" icon="refresh" (click)="testAccess()" data-testid="test-access-again"></button>
+            }
+            <button grButton label="Continue" icon="arrow_forward" (click)="continueToTriggers()" [disabled]="testing()"></button>
           </div>
         </gr-settings-section>
       }
@@ -171,13 +171,13 @@
                 [ngModel]="choice.selected" (ngModelChange)="toggleSuggestion(i, $event)" />
             </gr-form-field>
           }
-          <gr-form-field label="Cron Expression" for="connect-cron" hint="Optional cron schedule in UTC (for example, `0 2 * * *` for a daily run at 02:00). Leave blank for no schedule."
+          <gr-form-field label="Schedule (cron, UTC)" for="connect-cron" hint="Optional cron schedule in UTC (for example, `0 2 * * *` for a daily run at 02:00). Leave blank for no schedule."
             [invalid]="!!cronError" [error]="cronError ?? ''">
             <input grInput id="connect-cron" [(ngModel)]="form.cron" placeholder="0 2 * * *" />
           </gr-form-field>
           @if (config.execEnabled) {
             <gr-form-field>
-              <gr-checkbox inputId="connect-exec-enabled" [binary]="true" label="Run exec jobs" [(ngModel)]="form.exec_enabled" />
+              <gr-checkbox inputId="connect-exec-enabled" [binary]="true" label="Run exec jobs (flake apps with passthru.gradient) after each evaluation" [(ngModel)]="form.exec_enabled" />
             </gr-form-field>
           }
           <div class="gr-form-actions gr-form-actions--end">

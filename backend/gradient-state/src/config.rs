@@ -206,6 +206,8 @@ pub struct StateGitHostConnection {
     pub installation_id: Option<i64>,
     #[serde(default)]
     pub account_login: Option<String>,
+    #[serde(default)]
+    pub auto_add_project: Option<String>,
     pub created_by: String,
 }
 
@@ -470,7 +472,10 @@ fn default_true() -> bool {
 }
 
 fn default_wildcard() -> Vec<String> {
-    vec![DEFAULT_TASK_WILDCARD.to_string()]
+    DEFAULT_TASK_WILDCARD
+        .split(',')
+        .map(str::to_owned)
+        .collect()
 }
 
 fn default_upstream_caches() -> Vec<StateUpstream> {

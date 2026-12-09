@@ -29,7 +29,7 @@ fn task_facts_sql() -> String {
             EXISTS (SELECT 1 FROM user_task_star s WHERE s.\"user\" = $1 AND s.task = t.id) AS starred, \
             EXISTS (SELECT 1 FROM project_access ta WHERE ta.project = t.project AND ta.\"user\" = $1 AND ta.via_team) AS team, \
             l.id AS latest_id, l.status AS latest_status, encode(c.hash, 'hex') AS latest_commit, \
-            l.created_at AS latest_created_at, l.waiting_reason AS latest_waiting_reason, pv.id AS previous_id, \
+            l.created_at AS latest_created_at, l.waiting_reason AS latest_waiting_reason, l.graph_version AS latest_graph_version, pv.id AS previous_id, \
             coalesce(a.recent_14d, 0) AS recent_14d, sp.speed_ms \
         FROM viewer_tasks v JOIN task t ON t.id = v.id JOIN project p ON p.id = t.project \
         LEFT JOIN LATERAL ({current}) l ON true \
@@ -58,19 +58,23 @@ fn outcomes_sql() -> String {
         "SELECT o.evaluation AS id, \
             count(*) FILTER (WHERE o.ok)::bigint AS ok, \
             count(*) FILTER (WHERE o.failing)::bigint AS failing, \
+            count(*) FILTER (WHERE o.skipped)::bigint AS skipped, \
             count(*)::bigint AS total \
-        FROM (SELECT ep.evaluation, coalesce(db.status IN ({ok}), false) AS ok, \
-                coalesce(db.status IN ({failing}), false) AS failing \
+        FROM (SELECT ep.evaluation, coalesce(s.status IN ({ok}), false) AS ok, \
+                coalesce(s.status IN ({failing}), false) AS failing, \
+                coalesce(s.status = {skipped}, false) AS skipped \
             FROM entry_point ep \
             LEFT JOIN build_job bj ON bj.evaluation = ep.evaluation AND bj.derivation = ep.derivation \
             LEFT JOIN derivation_build db ON db.id = bj.derivation_build \
+            CROSS JOIN LATERAL (SELECT COALESCE(bj.status_at_evaluation_end, db.status) AS status) s \
             WHERE ep.evaluation = ANY($1::uuid[]) \
             UNION ALL \
-            SELECT x.evaluation, x.status = {exec_ok}, x.status = {exec_failing} \
+            SELECT x.evaluation, x.status = {exec_ok}, x.status = {exec_failing}, false \
             FROM exec_job x WHERE x.evaluation = ANY($1::uuid[])) o \
         GROUP BY o.evaluation",
         ok = crate::sql::status::build_in(&[Completed, Substituted]),
-        failing = crate::sql::status::build_in(&[FailedPermanent, DependencyFailed, FailedTimeout]),
+        failing = crate::sql::status::build_in(&[FailedPermanent, FailedTimeout]),
+        skipped = i32::from(DependencyFailed),
         exec_ok = crate::sql::status::exec(ExecJobStatus::Completed),
         exec_failing = crate::sql::status::exec(ExecJobStatus::Failed),
     )
@@ -124,6 +128,7 @@ pub struct LatestTaskEvaluationRow {
     pub commit: String,
     pub created_at: NaiveDateTime,
     pub waiting_reason: Option<WaitingReason>,
+    pub graph_version: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +169,7 @@ fn latest(r: &QueryResult) -> Result<Option<LatestTaskEvaluationRow>, DbErr> {
             status,
             waiting_reason.as_ref(),
         ),
+        graph_version: r.try_get("", "latest_graph_version")?,
     }))
 }
 
@@ -199,7 +205,7 @@ pub async fn task_facts<C: ConnectionTrait>(
 pub async fn entry_point_outcomes<C: ConnectionTrait>(
     db: &C,
     evaluations: &[EvaluationId],
-) -> Result<HashMap<EvaluationId, (i64, i64, i64)>, DbErr> {
+) -> Result<HashMap<EvaluationId, (i64, i64, i64, i64)>, DbErr> {
     let mut out = HashMap::with_capacity(evaluations.len());
     for chunk in evaluations.chunks(crate::IN_CHUNK_SIZE) {
         for r in db
@@ -212,6 +218,7 @@ pub async fn entry_point_outcomes<C: ConnectionTrait>(
                 (
                     r.try_get("", "ok")?,
                     r.try_get("", "failing")?,
+                    r.try_get("", "skipped")?,
                     r.try_get("", "total")?,
                 ),
             );
@@ -334,5 +341,38 @@ mod tests {
             [Some(head)]
         );
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn entry_points_blocked_by_a_failed_dependency_count_as_skipped_and_not_as_failing() {
+        let evaluation = EvaluationId::now_v7();
+        let drv = |letter: &str| format!("{}-{letter}.drv", letter.repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(evaluation)
+            .derivation(&drv("a"))
+            .build_status(BuildStatus::Completed)
+            .job()
+            .entry_point("pkg.built")
+            .derivation(&drv("b"))
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .entry_point("pkg.broken")
+            .derivation(&drv("c"))
+            .build_status(BuildStatus::DependencyFailed)
+            .job()
+            .entry_point("pkg.blocked")
+            .derivation(&drv("d"))
+            .build_status(BuildStatus::DependencyFailed)
+            .job()
+            .entry_point("pkg.also-blocked")
+            .into_database()
+            .await;
+
+        let outcomes = entry_point_outcomes(&db.connection(), &[evaluation])
+            .await
+            .expect("the outcomes are counted");
+        db.finish().await;
+
+        assert_eq!(outcomes.get(&evaluation), Some(&(1, 1, 2, 4)));
     }
 }

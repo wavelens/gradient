@@ -144,6 +144,7 @@ type SetupOverrides = Partial<{
   getEntryPoints: () => ReturnType<TasksService['getEntryPoints']>;
   getEvaluations: TasksService['getEvaluations'];
   getEvaluation: () => unknown;
+  getEvaluationSummary: () => unknown;
   extraEvals: EvaluationSummary[];
   primaryStatus: EvaluationSummary['status'];
   primary: Partial<EvaluationSummary>;
@@ -189,6 +190,7 @@ function setup(
   const tasksService = makeTasksService(access, serviceOverrides);
   const evaluationsService = {
     getEvaluation: serviceOverrides.getEvaluation ?? (() => of({ error: null })),
+    getEvaluationSummary: serviceOverrides.getEvaluationSummary ?? (() => of({ failures: [], failures_total: 0 })),
     prioritizeEvaluation: () => of('Success'),
     retryEvaluation: () => of('c68e2ded-bd0c-4c4e-82fd-ec8f86f50df2'),
     prioritizeBuild: () => of('Success'),
@@ -386,10 +388,10 @@ describe('TaskDetailComponent - loading', () => {
   it('shows the next poll only while no evaluation runs', () => {
     const task = { next_polling_trigger_check_at: new Date(Date.now() + 270_000).toISOString().slice(0, 19) };
     const idle = setup(access, { primaryStatus: 'Completed', task }).fixture.nativeElement as HTMLElement;
-    expect(idle.querySelector('.task-info')?.textContent).toContain('Next poll in 5m');
+    expect(idle.querySelector('.task-info')?.textContent).toContain('Next commit check in 5m');
     TestBed.resetTestingModule();
     const running = setup(access, { primaryStatus: 'Building', task }).fixture.nativeElement as HTMLElement;
-    expect(running.querySelector('.task-info')?.textContent).not.toContain('Next poll');
+    expect(running.querySelector('.task-info')?.textContent).not.toContain('Next commit check');
   });
 
   it('leaves the build queue to the evaluation tabs instead of repeating it in the header', () => {
@@ -409,13 +411,12 @@ describe('TaskDetailComponent - loading', () => {
     expect(crumbs.map((crumb) => crumb.getAttribute('href'))).toEqual(['/projects', '/project/acme', null]);
   });
 
-  it('leaves the packages empty under their heading until the entry points arrive', () => {
+  it('shows placeholder package rows under their heading until the entry points arrive', () => {
     const { fixture } = setup(access, { primaryStatus: 'Completed', getEntryPoints: () => NEVER });
     const root = fixture.nativeElement as HTMLElement;
     expect(root.querySelector('.pkg-label')?.textContent).toContain('Packages');
-    for (const sel of ['gr-loading-spinner', '.pkg', 'gr-empty-state']) {
-      expect(root.querySelector(sel)).toBeNull();
-    }
+    expect(root.querySelectorAll('[data-testid="package-panel-loading"] gr-skeleton.pkg-name')).toHaveLength(3);
+    expect(root.querySelector('gr-empty-state')).toBeNull();
   });
 });
 
@@ -826,11 +827,12 @@ describe('TaskDetailComponent - in-progress state (#452)', () => {
     expect(badge).toBeTruthy();
   });
 
-  it('counts built, failed, skipped and aborted builds against one total in the header', () => {
+  it('counts built, failed, blocked and aborted builds against one total in the header', () => {
     const { fixture } = setup({ managed: false, canEdit: true, canTrigger: true },
       { primaryStatus: 'Failed', primary: { builds: { ...zeroCounts(), completed: 1, failed: 1, dependency_failed: 1, aborted: 1, substituted: 2 } } });
     const counter = (fixture.nativeElement as HTMLElement).querySelector('.bar-line > span')?.textContent?.replace(/\s+/g, ' ').trim();
-    expect(counter).toBe('1 of 4 built · 1 failed · 1 skipped · 1 aborted');
+    expect(counter).toBe('1 of 4 built · 1 failed · 1 blocked · 1 aborted');
+    expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="failed-builds-link"]')?.getAttribute('href')).toBe('/project/acme/log/e1');
   });
 
   it('shows the time left and a filled bar from the expected duration of a running evaluation', () => {
@@ -904,7 +906,7 @@ describe('TaskDetailComponent - evaluation progress', () => {
     expect(row?.textContent).toContain('nixpkgs');
   });
 
-  it('titles the fetching inputs "Flake Inputs" and lists them by name below the downloading inputs', () => {
+  it('titles the fetching inputs "Sources" and lists them by name below the downloading inputs', () => {
     const inputs = [
       { name: 'zlib', state: 'Done' as const, downloaded_bytes: 1, expected_bytes: 0 },
       { name: 'nixpkgs', state: 'Fetching' as const, downloaded_bytes: 10, expected_bytes: 40 },
@@ -916,7 +918,7 @@ describe('TaskDetailComponent - evaluation progress', () => {
     });
     fixture.detectChanges();
     const panel = fixture.nativeElement.querySelector('.panel') as HTMLElement;
-    expect(panel.querySelector('.pkg-label h3')?.textContent).toBe('Flake Inputs');
+    expect(panel.querySelector('.pkg-label h3')?.textContent).toBe('Sources');
     expect(Array.from(panel.querySelectorAll('.pkg .pkg-name'), n => n.textContent?.trim())).toEqual(['nixpkgs', 'crane', 'zlib']);
   });
 
@@ -928,11 +930,11 @@ describe('TaskDetailComponent - evaluation progress', () => {
     const wait = fixture.nativeElement.querySelector('.panel [data-testid="package-panel-evaluation-pending"]');
     expect(wait?.textContent).toContain('Evaluating');
     expect(wait?.querySelector('gr-thunk-progress gr-segmented-bar')).toBeTruthy();
-    expect(wait?.textContent).toContain('1.23M thunks');
+    expect(wait?.textContent).toContain('elapsed');
     expect(fixture.nativeElement.querySelector('.panel .pkg')).toBeNull();
   });
 
-  it('hides the thunk count once the evaluation has packages', () => {
+  it('hides the evaluation progress once the evaluation has packages', () => {
     const { fixture, frames } = setup({ managed: false, canEdit: true, canTrigger: true }, {
       primaryStatus: 'EvaluatingDerivation',
       getEntryPoints: () => of({ entry_points: [epSummary('hello')], total: 1, failed_attributes: [] }),
@@ -940,7 +942,7 @@ describe('TaskDetailComponent - evaluation progress', () => {
     frames.next({ event: 'evaluation.activity', at: '', content: { evaluation_id: 'e1', progress: { kind: 'evaluating', thunks: 7 } } });
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('.pkg')).toBeTruthy();
-    expect(fixture.nativeElement.querySelector('.panel').textContent).not.toContain('thunks');
+    expect(fixture.nativeElement.querySelector('.panel').textContent).not.toContain('elapsed');
   });
 
   it('drops the input list once the evaluation moves past Fetching', () => {
@@ -959,7 +961,7 @@ describe('TaskDetailComponent - evaluation progress', () => {
     frames.next({ event: 'evaluation.activity', at: '', content: { evaluation_id: 'e1', progress: { kind: 'evaluating', thunks: 7 } } });
     fixture.detectChanges();
     expect(fixture.componentInstance.selectedProgress()).toBeNull();
-    expect(fixture.nativeElement.querySelector('.panel [data-testid="package-panel-evaluation-pending"]')?.textContent).not.toContain('thunks');
+    expect(fixture.nativeElement.querySelector('.panel [data-testid="package-panel-evaluation-pending"]')?.textContent).not.toContain('elapsed');
   });
 
   it('keeps the latest frame of each running evaluation apart', () => {
@@ -1166,6 +1168,25 @@ describe('TaskDetailComponent - evaluation selection', () => {
     expect(root.querySelector('.eval-only')?.textContent).toContain('Evaluation only');
   });
 
+  it('shows a package blocked by a failed dependency as failed and names that dependency', () => {
+    const { fixture } = setup(
+      { managed: false, canEdit: true, canTrigger: true },
+      {
+        primaryStatus: 'Failed',
+        getEntryPoints: () => of({
+          entry_points: [{ ...epSummary('a'), build_status: 'DependencyFailed', failed_dependency_name: 'stage0-posix-1.9.1-source' }],
+          total: 1,
+          failed_attributes: [],
+        }),
+      },
+    );
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('.entry-row.pkg')?.getAttribute('data-phase')).toBe('failure');
+    expect(root.querySelector('.pkg-blocked')?.textContent?.trim()).toBe('Blocked by stage0-posix-1.9.1-source');
+    expect(root.querySelector('.pkg-deps')).toBeNull();
+  });
+
   it('Keep the row of a finished app build green with the exec job queued or running.', () => {
     const { fixture } = setup(
       { managed: false, canEdit: true, canTrigger: true },
@@ -1260,7 +1281,7 @@ describe('TaskDetailComponent - evaluation selection', () => {
     expect(text).toContain('Waiting for a worker');
     expect(text).toContain('This project has no connected workers.');
     expect(text).toContain('aarch64-linux with feature kvm - 3 builds');
-    expect(fixture.nativeElement.querySelector('[data-testid="package-panel-evaluation-pending"] a[grButton]')?.getAttribute('href')).toBe('/project/acme/workers');
+    expect(fixture.nativeElement.querySelector('[data-testid="package-panel-evaluation-pending"] a[grButton]')?.getAttribute('href')).toBe('/project/acme/workers?next=%2F');
   });
 
   it('Show attributes that failed evaluation above built rows on the first page', () => {
@@ -1318,6 +1339,26 @@ describe('TaskDetailComponent - evaluation selection', () => {
     component.loadMoreEntryPoints();
 
     expect(component.entryPoints().map(e => e.id)).toEqual(['a', 'b']);
+  });
+
+  it('reloads the shown range when a status change moved rows past the next page so no placeholder row stays behind', () => {
+    const { fixture, tasksService } = setup(
+      { managed: false, canEdit: true, canTrigger: true },
+      { getEntryPoints: () => of({ entry_points: [epSummary('a'), epSummary('b')], total: 3, failed_attributes: [] }) },
+    );
+    const component = fixture.componentInstance;
+    const spy = vi.spyOn(tasksService, 'getEntryPoints').mockImplementation((_p, _t, _e, limit, offset) => of({
+      entry_points: offset === 0 ? [epSummary('c'), epSummary('a'), epSummary('b')].slice(0, limit) : [epSummary('b')],
+      total: 3,
+      failed_attributes: [],
+    }));
+    component.loadMoreEntryPoints();
+    const [, , , limit, offset] = spy.mock.calls.at(-1)!;
+
+    expect([limit, offset]).toEqual([27, 0]);
+    expect(component.entryPoints().map(e => e.id)).toEqual(['c', 'a', 'b']);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.pkg-more')).toBeNull();
   });
 
   /// The refreshed page is the server's own prefix, so anything not in it belongs
@@ -1833,6 +1874,31 @@ describe('TaskDetailComponent - #636 eval page', () => {
     fixture.detectChanges();
     const link = fixture.nativeElement.querySelector('.pkg a.entry-link') as HTMLAnchorElement;
     expect(link.getAttribute('href')).toBe('/project/acme/log/e1?filter=b-hello');
+  });
+
+  it('opens the log of the failed build that blocks a package, from the row and from its short name', () => {
+    const blocked = { ...epSummary('hello'), build_status: 'DependencyFailed' as const, failed_dependency_name: 'cb41cbfe717e2a9d0c1f4e3b5a6d7c8e9f0a1341.tar.gz', failed_dependency_build_job_id: 'b-source' };
+    const { fixture } = setup(access, {
+      primaryStatus: 'Failed',
+      getEntryPoints: () => of({ entry_points: [blocked], total: 1, failed_attributes: [] }),
+    });
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const blocker = root.querySelector('.pkg a.pkg-blocker') as HTMLAnchorElement;
+    expect(blocker.textContent?.trim()).toBe('cb41cbf.tar.gz');
+    expect(blocker.getAttribute('href')).toBe('/project/acme/log/e1?build=b-source&filter=b-hello');
+    expect(root.querySelector('.pkg a.entry-link')?.getAttribute('href')).toBe('/project/acme/log/e1?build=b-source&filter=b-hello');
+  });
+
+  it('names the failed build that blocks the most packages next to the status of a failed evaluation', () => {
+    const { fixture } = setup(access, {
+      primaryStatus: 'Failed',
+      getEvaluationSummary: () => of({ failures: [{ name: 'config.sub-948ae97', build_id: 'b-config' }], failures_total: 2 }),
+    });
+    fixture.detectChanges();
+    const link = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="failed-build"]');
+    expect(link?.textContent?.trim()).toBe('config.sub-948ae97 failed (+1 more)');
+    expect(link?.getAttribute('href')).toBe('/project/acme/log/e1?build=b-config');
   });
 
   it('loads the next page when the end of the list scrolls into view', () => {
@@ -2379,6 +2445,17 @@ describe('TaskDetailComponent evaluation wildcard chip', () => {
     fixture.detectChanges();
     const patterns = Array.from(document.querySelectorAll('.wildcard-pattern-list li')).map((item) => item.textContent?.trim());
     expect(patterns).toEqual(['packages.x86_64-linux.*', '!packages.x86_64-linux.docs']);
+  });
+
+  it('wildcard chip names output groups', () => {
+    const { fixture } = setup({ managed: false, canEdit: false, canTrigger: false });
+    const chipText = (wildcard: string) => {
+      fixture.componentInstance.task.update((task) => ({ ...task!, wildcard }));
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).querySelector('button.chip--wildcard')?.textContent?.trim();
+    };
+    expect(chipText('packages.x86_64-linux.**,checks.x86_64-linux.*,!checks.x86_64-linux.slow')).toContain('Builds packages, checks');
+    expect(chipText('*')).toContain('Builds all outputs');
   });
 });
 

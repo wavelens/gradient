@@ -175,8 +175,10 @@ pub struct UpdateFlakeInputOverrideRequest {
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct MakeTaskRequest {
-    pub name: TaskName,
-    pub display_name: TaskDisplayName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<TaskName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<TaskDisplayName>,
     pub description: String,
     pub repository: String,
     pub wildcard: String,
@@ -355,6 +357,8 @@ pub struct EntryPointSummary {
     pub build_started_at: Option<chrono::NaiveDateTime>,
     pub deps: BuildStatusCounts,
     pub deps_total: i64,
+    pub failed_dependency_name: Option<String>,
+    pub failed_dependency_build_job_id: Option<BuildJobId>,
     pub prioritized: bool,
     pub ifd: bool,
     pub created_at: chrono::NaiveDateTime,
@@ -644,7 +648,7 @@ pub struct UpdateTriggerRequest {
     pub active: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
 pub struct BuildStatusCounts {
     pub completed: i64,
     pub failed: i64,

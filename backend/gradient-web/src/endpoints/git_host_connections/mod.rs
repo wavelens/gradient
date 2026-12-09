@@ -21,10 +21,12 @@ pub(crate) use summaries::{
     VisibleWebhookDeliveryRepositoryUrlsByGitHostConnection, summaries, summaries_of_owner,
 };
 
+use crate::access::{Caller, ProjectAccess, load_project};
 use crate::audit::Audit;
 use crate::error::{WebError, WebResult};
 use crate::helpers::OptionExt;
 use crate::ip_allowlist::normalize_allowed_ips;
+use crate::permissions::Permission;
 use crate::refusal::{Change, SharedRefusal};
 use crate::resource::Resource;
 use anyhow::Context;
@@ -186,7 +188,7 @@ async fn link_fitting_tasks_without_connection(
     link_fitting_tasks_with_repository_grant(db, connection, candidates).await
 }
 
-async fn link_fitting_tasks_with_repository_grant(
+pub(crate) async fn link_fitting_tasks_with_repository_grant(
     db: &impl sea_orm::ConnectionTrait,
     connection: &MGitHostConnection,
     candidates: Vec<MTask>,
@@ -225,6 +227,8 @@ async fn link_fitting_tasks_with_repository_grant(
     let updated =
         connections::link_tasks_to_connection(db, &ids, connection.id, connection.reports_status)
             .await?;
+    crate::endpoints::tasks::triggers::replace_default_polling_triggers(db, connection, &updated)
+        .await?;
     Ok(linked
         .into_iter()
         .filter(|task| updated.contains(&task.id))
@@ -439,6 +443,7 @@ pub(crate) async fn create(
         managed: false,
         refused_signature_count: 0,
         last_refused_signature_at: None,
+        auto_add_project_id: None,
     };
     check_capabilities(&connection)?;
     let (created, _) = insert_and_link_fitting_tasks(ci.db.web_db.inner(), connection)
@@ -465,7 +470,10 @@ pub(crate) async fn patch(
         .or_not_found(Resource::GitHostConnection)?;
     reject_managed(&current)?;
     if current.github_installation_id.is_some() {
-        return Err(GitHostConnectionRefusal::GitHubConnectionNotEditable.into());
+        return update_auto_add_project(ci, txn, reader, current, body, audit).await;
+    }
+    if matches!(body.auto_add_project, Some(Some(_))) {
+        return Err(GitHostConnectionRefusal::NewRepositoriesNeedGitHubApp.into());
     }
 
     let mut next = current.clone();
@@ -543,6 +551,66 @@ pub(crate) async fn patch(
     .await?;
     out.generated_secret = generated_secret;
     Ok(out)
+}
+
+async fn update_auto_add_project(
+    ci: &CiContext,
+    txn: sea_orm::DatabaseTransaction,
+    reader: &GitHostConnectionReaderScope<'_>,
+    mut connection: MGitHostConnection,
+    body: PatchGitHostConnectionRequest,
+    audit: &Audit,
+) -> WebResult<GitHostConnectionResponse> {
+    let PatchGitHostConnectionRequest {
+        name: None,
+        display_name: None,
+        git_host_type: None,
+        base_url: None,
+        secret: None,
+        access_token: None,
+        allowed_ips: None,
+        receives_events: None,
+        reports_status: None,
+        auto_add_project,
+    } = body
+    else {
+        return Err(GitHostConnectionRefusal::GitHubConnectionNotEditable.into());
+    };
+    if let Some(project) = auto_add_project {
+        connection.auto_add_project_id = find_auto_add_project_id(ci, reader, project).await?;
+    }
+    let updated = connections::write_all_columns_of_git_host_connection(&txn, connection).await?;
+    txn.commit().await?;
+    write_audit(audit, Action::GitHostConnectionUpdate, &updated).await;
+    response(
+        &ci.db.web_db,
+        reader,
+        &ci.db.config.server.serve_url,
+        updated,
+    )
+    .await
+}
+
+async fn find_auto_add_project_id(
+    ci: &CiContext,
+    reader: &GitHostConnectionReaderScope<'_>,
+    project: Option<String>,
+) -> WebResult<Option<ProjectId>> {
+    let Some(name) = project else {
+        return Ok(None);
+    };
+    let project = load_project(
+        &ci.db,
+        Caller::User(reader.user),
+        None,
+        name,
+        ProjectAccess::Require {
+            permission: Permission::CreateTask,
+            reject_managed: true,
+        },
+    )
+    .await?;
+    Ok(Some(project.id))
 }
 
 pub(crate) async fn delete(

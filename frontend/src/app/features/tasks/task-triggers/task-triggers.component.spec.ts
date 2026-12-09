@@ -333,7 +333,7 @@ describe('TaskTriggersComponent - write failures', () => {
     failingService(fixture)['delete'] = remove;
     const success = vi.spyOn(TestBed.inject(NotifyService), 'success');
     findByText(fixture.nativeElement, 'delete')!.click();
-    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Delete Trigger', target: 'Polling: every 5 min' }));
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'Delete Trigger', target: 'New commits: every 5 min' }));
     expect(remove).toHaveBeenCalledWith('acme', 'demo', 't1');
     expect(success).toHaveBeenCalledWith('Trigger deleted');
   });
@@ -636,6 +636,6 @@ describe('TaskTriggersComponent - push triggers next to polling', () => {
     const fixture = setup(writer, [{ ...trigger, last_fired_at: new Date(Date.now() - 60_000).toISOString() }]);
     const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
     expect(findByText(fixture.nativeElement, 'poll now')).not.toBeNull();
-    expect(text).toContain('Next poll in 4m');
+    expect(text).toContain('Next commit check in 4m');
   });
 });

@@ -36,6 +36,7 @@ use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::TransactionTrait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
@@ -113,6 +114,8 @@ fn build_trigger_audit_log_json(trigger: &MTaskTrigger) -> serde_json::Value {
     })
 }
 
+pub(crate) const DEFAULT_PULL_REQUEST_ACTIONS: [&str; 3] = ["opened", "synchronize", "reopened"];
+
 fn default_push_and_pull_request_trigger_suggestions() -> Vec<TriggerConfig> {
     vec![
         TriggerConfig::ReporterPush {
@@ -124,13 +127,95 @@ fn default_push_and_pull_request_trigger_suggestions() -> Vec<TriggerConfig> {
         },
         TriggerConfig::ReporterPullRequest {
             branches: vec![],
-            actions: ["opened", "synchronize", "reopened"]
-                .map(String::from)
-                .to_vec(),
+            actions: DEFAULT_PULL_REQUEST_ACTIONS.map(String::from).to_vec(),
             require_approval: true,
             path_filter: ChangedFilePathFilter::default(),
         },
     ]
+}
+
+fn default_task_triggers(connection: Option<&MGitHostConnection>) -> Vec<TriggerConfig> {
+    if connection.is_some_and(|connection| {
+        connection.receives_events && connection.github_installation_id.is_some()
+    }) {
+        default_push_and_pull_request_trigger_suggestions()
+    } else {
+        vec![TriggerConfig::Polling {
+            interval_secs: 300,
+            branch: None,
+            path_filter: ChangedFilePathFilter::default(),
+        }]
+    }
+}
+
+pub(crate) async fn default_new_task_triggers(
+    db: &impl sea_orm::ConnectionTrait,
+    git_host_connection: Option<GitHostConnectionId>,
+) -> WebResult<Vec<TriggerConfig>> {
+    let connection = match git_host_connection {
+        Some(id) => gradient_db::lookup::by_id::<EGitHostConnection, _>(db, id).await?,
+        None => None,
+    };
+    Ok(default_task_triggers(connection.as_ref()))
+}
+
+pub(crate) async fn replace_default_polling_triggers(
+    db: &impl sea_orm::ConnectionTrait,
+    connection: &MGitHostConnection,
+    tasks: &[TaskId],
+) -> Result<(), sea_orm::DbErr> {
+    let polling_defaults = default_task_triggers(None);
+    let replacement = default_task_triggers(Some(connection));
+    if replacement == polling_defaults {
+        return Ok(());
+    }
+    let mut triggers_by_task: HashMap<TaskId, Vec<MTaskTrigger>> = HashMap::new();
+    for trigger in gradient_db::triggers::of_tasks(db, tasks).await? {
+        triggers_by_task
+            .entry(trigger.task)
+            .or_default()
+            .push(trigger);
+    }
+    let now = gradient_types::now();
+    for (task, mut triggers) in triggers_by_task {
+        triggers.sort_by_key(|trigger| trigger.id);
+        if !are_unedited_defaults(&triggers, &polling_defaults) {
+            continue;
+        }
+        for trigger in triggers {
+            let mut deactivated: ATaskTrigger = trigger.into();
+            deactivated.active = Set(false);
+            deactivated.is_default = Set(false);
+            deactivated.updated_at = Set(now);
+            gradient_db::triggers::update(db, deactivated).await?;
+        }
+        for (position, config) in replacement.iter().enumerate() {
+            let row = build_task_trigger_row_from_config_and_flags(
+                task,
+                config,
+                true,
+                position == 0,
+                now,
+            );
+            gradient_db::triggers::insert(db, row).await?;
+        }
+    }
+    Ok(())
+}
+
+fn are_unedited_defaults(triggers: &[MTaskTrigger], defaults: &[TriggerConfig]) -> bool {
+    triggers.len() == defaults.len()
+        && triggers
+            .iter()
+            .zip(defaults)
+            .enumerate()
+            .all(|(position, (trigger, default))| {
+                trigger.active
+                    && trigger.is_default == (position == 0)
+                    && trigger.encrypted_secret.is_none()
+                    && TriggerConfig::parse_row(trigger.trigger_type, &trigger.config)
+                        .is_ok_and(|config| &config == default)
+            })
 }
 
 #[derive(Deserialize, Debug, IntoParams)]

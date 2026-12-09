@@ -77,8 +77,13 @@ $linked-list-row-chevron-icon-width: 20px;
   display: none;
 }
 
-.failing {
+.tally-failed {
   color: var(--gr-status-danger);
+}
+
+.tally-blocked,
+.tally-aborted {
+  color: var(--gr-text-muted);
 }
 
 code {
@@ -116,12 +121,9 @@ code {
 }
 
 @media (max-width: $breakpoint-md) {
-  .name {
-    display: flex;
-  }
-
   .name,
   .meta {
+    display: flex;
     flex-wrap: wrap;
   }
 
@@ -131,6 +133,8 @@ code {
 
   .passed-on-phone {
     display: inline;
+    order: -1;
+    flex-basis: 100%;
   }
 
   .cells {

@@ -47,9 +47,10 @@ import { groupEntryPoints } from './entry-point-groups';
 import { firstLine } from '@features/evaluations/evaluation-summary/summary-text';
 import { ExecJobListComponent } from '@features/exec-jobs/exec-job-list/exec-job-list.component';
 import { TaskChannelPanelComponent } from '../task-channel-panel/task-channel-panel.component';
+import { TaskSetupStepsComponent } from './task-setup-steps.component';
 import { CopyMenuService, links } from '@shared/routing';
 import { removeAnsiEscapeSequences } from '@shared/log';
-import { CurrentTimeSignal, formatDuration, monthDayClockTime, plural, ServerTimestampToLocalDateTimePipe } from '@shared/text';
+import { CurrentTimeSignal, formatDuration, monthDayClockTime, plural, ServerTimestampToLocalDateTimePipe, shortenHexRuns } from '@shared/text';
 import {
   StarTarget,
   TaskDetailsResponse,
@@ -76,7 +77,7 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
     SegmentedBarComponent, ThunkProgressComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
     ExecJobListComponent, WaitingNoticeComponent,
-    RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent,
+    RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
   ],
   templateUrl: './task-detail.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
@@ -117,7 +118,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   entryPoints = signal<EntryPointSummary[]>([]);
   entryPointsTotal = signal(0);
   failedAttributes = signal<FailedAttributeSummary[]>([]);
-  entryPointsLoading = signal(false);
+  entryPointsLoading = signal(true);
   entryPointsError = signal<unknown>(null);
   moreEntryPointsError = signal<unknown>(null);
   // Mirrors the server's own page size and its hard cap, so "show more" pages with
@@ -192,7 +193,10 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     const p = this.selectedProgress();
     return p?.kind === 'fetching' ? inputFetchRows(p.inputs) : [];
   });
-  selectedThunkRow = computed(() => thunkProgress(this.selectedProgress(), this.selected()?.expected_thunks));
+  selectedThunkRow = computed(() => {
+    const selected = this.selected();
+    return selected ? thunkProgress(this.selectedProgress(), selected.expected_thunks, this.evalDuration(selected)) : null;
+  });
   private failedEvaluationId = computed(() => {
     const selected = this.selected();
     return selected?.status === 'Failed' ? selected.id : null;
@@ -200,6 +204,12 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   selectedEvaluationErrorFirstLine = toSignal(toObservable(this.failedEvaluationId).pipe(
     switchMap((id) => (id ? this.evaluationsService.getEvaluation(id).pipe(
       map((evaluation) => (evaluation.error ? firstLine(evaluation.error) : null)),
+      catchError(() => of(null)),
+    ) : of(null))),
+  ), { initialValue: null });
+  mostBlockingFailedBuild = toSignal(toObservable(this.failedEvaluationId).pipe(
+    switchMap((id) => (id ? this.evaluationsService.getEvaluationSummary(id).pipe(
+      map(({ failures: [first], failures_total }) => (first ? { name: first.name, buildId: first.build_id, others: failures_total - 1 } : null)),
       catchError(() => of(null)),
     ) : of(null))),
   ), { initialValue: null });
@@ -219,6 +229,10 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
 
   latestEvaluation = computed<EvaluationSummary | null>(() => this.evaluations()[0] ?? null);
   evaluationWildcardPatterns = computed(() => (this.task()?.wildcard ?? '').split(',').map((pattern) => pattern.trim()).filter(Boolean));
+  outputGroupsSummary = computed(() => {
+    const groups = new Set(this.evaluationWildcardPatterns().filter((pattern) => !pattern.startsWith('!')).map((pattern) => pattern.split('.')[0]));
+    return [...groups].some((group) => group.includes('*')) ? 'all outputs' : [...groups].join(', ');
+  });
   retryOrRerunLabelByEvaluationId = computed(() => {
     const list = this.evaluations();
     return new Map(list.map((evaluation, index) => [evaluation.id, evaluationRetryOrRerunLabel(evaluation, list.slice(index + 1))]));
@@ -334,7 +348,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     const statusChanged = this.lastFetchedEntryPointListEvaluationIdAndStatusKey !== this.getEvaluationStatusKey(shown);
     const wait = live && !statusChanged ? this.lastEntryPointsFetch + this.ENTRY_POINTS_LIVE_INTERVAL_MS - Date.now() : 0;
     if (wait <= 0) {
-      this.loadEntryPoints(shown?.id, statusChanged);
+      this.loadEntryPoints(shown?.id, statusChanged ? Math.max(TaskDetailComponent.ENTRY_POINTS_PAGE, this.entryPoints().length) : undefined);
     } else {
       this.entryPointsReloadTimer ??= setTimeout(() => this.loadEntryPoints(this.selected()?.id), wait);
     }
@@ -383,7 +397,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     return eps.map(e => `${e.id}:${e.build_status}:${e.prioritized}:${e.build_time_ms}:${e.has_artefacts}:${JSON.stringify(e.deps)}`).join('|');
   }
 
-  private loadEntryPoints(evaluationId?: string, reloadAllLoadedRows = false): void {
+  private loadEntryPoints(evaluationId?: string, reloadRowCount = TaskDetailComponent.ENTRY_POINTS_PAGE): void {
     clearTimeout(this.entryPointsReloadTimer);
     this.entryPointsReloadTimer = undefined;
     const shownPackageListIsFromDifferentEvaluation = this.entryPointsEvalId !== undefined && evaluationId !== this.entryPointsEvalId;
@@ -409,9 +423,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       this.moreEntryPointsError.set(null);
     }
     // Live refreshes reload only the first page. Returned entry points add one dependency closure each for the server to walk. Reloads of a 500-row window every 4 seconds cost 20 times as much. Rows after the first page take build status from live events instead. Reload the entire loaded range once on a change in evaluation status.
-    const limit = reloadAllLoadedRows && !switching
-      ? Math.max(TaskDetailComponent.ENTRY_POINTS_PAGE, this.entryPoints().length)
-      : TaskDetailComponent.ENTRY_POINTS_PAGE;
+    const limit = switching ? TaskDetailComponent.ENTRY_POINTS_PAGE : reloadRowCount;
     const term = this.searchTerm();
     this.tasksService.getEntryPoints(this.projectName, this.taskName, evaluationId, limit, 0, term).subscribe({
       next: (page) => {
@@ -468,7 +480,12 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
         this.entryPointsTotal.set(page.total);
         const shown = this.entryPoints();
         const seen = new Set(shown.map(e => e.id));
-        const next = [...shown, ...page.entry_points.filter(e => !seen.has(e.id))];
+        const added = page.entry_points.filter(e => !seen.has(e.id));
+        if (!added.length && page.entry_points.length) {
+          this.loadEntryPoints(evaluationId, offset + TaskDetailComponent.ENTRY_POINTS_PAGE);
+          return;
+        }
+        const next = [...shown, ...added];
         this.entryPointsEvalId = evaluationId;
         this.entryPointsSig = this.entryPointSignature(next);
         this.entryPoints.set(next);
@@ -754,9 +771,11 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     return phaseInFinishedEvaluation(entryPointPhase(entry), evaluation.status);
   }
 
+  protected readonly shortenHexRuns = shortenHexRuns;
+
   protected packageEvaluationLogLink(evaluation: EvaluationSummary, entry: EntryPointSummary): UrlTree {
     if (evaluation.only_evaluate) return links.evaluationLog(this.projectName, evaluation.id);
-    const build = entry.build_status === 'DependencyFailed' ? null : entry.build_id;
+    const build = entry.build_status === 'DependencyFailed' ? entry.failed_dependency_build_job_id ?? null : entry.build_id;
     return links.evaluationLog(this.projectName, evaluation.id, { filter: entry.build_id, build });
   }
 

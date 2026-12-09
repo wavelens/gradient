@@ -17,8 +17,8 @@ const HEAD_WINDOW: u32 = 50;
 /// Select the current evaluation for a task. The branch head commit is the commit with the newest first run. Prefer the latest run of that commit. Only the most recent 50 evaluations count. Pull request runs never count. A manual rerun of an older commit can never replace the branch head.
 pub(crate) fn task_current_evaluation_subquery_sql(task: &str) -> String {
     format!(
-        "SELECT r.id, r.status, r.commit, r.created_at, r.waiting_reason \
-        FROM (SELECT e.id, e.status, e.commit, e.created_at, e.waiting_reason FROM evaluation e \
+        "SELECT r.id, r.status, r.commit, r.created_at, r.waiting_reason, r.graph_version \
+        FROM (SELECT e.id, e.status, e.commit, e.created_at, e.waiting_reason, e.graph_version FROM evaluation e \
             LEFT JOIN task_trigger tt ON tt.id = e.\"trigger\" WHERE e.task = {task} AND {NON_PR} \
             ORDER BY e.created_at DESC LIMIT {HEAD_WINDOW}) r \
         ORDER BY (SELECT min(f.created_at) FROM evaluation f WHERE f.task = {task} AND f.commit = r.commit) DESC, \

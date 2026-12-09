@@ -5,7 +5,7 @@
  */
 
 import { Injectable, inject } from '@angular/core';
-import { Observable } from 'rxjs';
+import { EMPTY, Observable, expand, map, reduce } from 'rxjs';
 import { ApiService } from './api.service';
 import {
   Paginated,
@@ -28,7 +28,7 @@ import {
   CreateRoleRequest,
   PatchRoleRequest,
   PublicProjectSummary,
-  CreatedEntityResponse,
+  CreateProjectResponse,
   PersonWithAccessToProjectOrCache,
   AddMemberRequest,
   ProjectReadinessResponse,
@@ -41,6 +41,15 @@ export class ProjectsService {
 
   getProjects(page = 1, perPage = 50): Observable<Paginated<ProjectSummary[]>> {
     return this.api.get<Paginated<ProjectSummary[]>>(`projects?page=${page}&per_page=${perPage}`);
+  }
+
+  getAllProjects(): Observable<ProjectSummary[]> {
+    const perPage = 100;
+    return this.getProjects(1, perPage).pipe(
+      expand((paginated) => (paginated.page * perPage < paginated.total ? this.getProjects(paginated.page + 1, perPage) : EMPTY)),
+      map((paginated) => paginated.items),
+      reduce((all, items) => [...all, ...items], [] as ProjectSummary[]),
+    );
   }
 
   getPublicProjects(page = 1, perPage = 50): Observable<Paginated<PublicProjectSummary[]>> {
@@ -59,8 +68,8 @@ export class ProjectsService {
     return this.api.get<ProjectResponse>(`projects/${name}`);
   }
 
-  createProject(data: MakeProjectRequest): Observable<CreatedEntityResponse> {
-    return this.api.put<CreatedEntityResponse>('projects', data);
+  createProject(data: MakeProjectRequest): Observable<CreateProjectResponse> {
+    return this.api.put<CreateProjectResponse>('projects', data);
   }
 
   updateProject(

@@ -22,9 +22,9 @@ describe('next poll', () => {
   });
 
   it('reads as minutes until the poll and never as a past time', () => {
-    expect(nextPollText('2026-11-10 12:01:30', NOW)).toBe('Next poll in 2m');
-    expect(nextPollText('2026-11-10 13:30:00', NOW)).toBe('Next poll in 1h 30m');
-    expect(nextPollText('2026-11-10 11:00:00', NOW)).toBe('Next poll in 1m');
+    expect(nextPollText('2026-11-10 12:01:30', NOW)).toBe('Next commit check in 2m');
+    expect(nextPollText('2026-11-10 13:30:00', NOW)).toBe('Next commit check in 1h 30m');
+    expect(nextPollText('2026-11-10 11:00:00', NOW)).toBe('Next commit check in 1m');
     expect(nextPollText(null, NOW)).toBeNull();
   });
 });

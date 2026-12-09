@@ -17,7 +17,7 @@ import { ProjectsService } from '@core/services/projects.service';
 import { TeamsService } from '@core/services/teams.service';
 import { requestIfProjectMember } from '@shared/access/request-if-member';
 import { WritableDirective } from '@shared/access/writable.directive';
-import { links } from '@shared/routing';
+import { links, withNextPath } from '@shared/routing';
 import { formatEntityLabel } from '../entity-name/entity-name';
 import { EntityNameComponent } from '../entity-name/entity-name.component';
 
@@ -79,7 +79,7 @@ const badgeLabelAndSeverityByGitAccessStatus: Record<TaskRepositoryFetchStatus, 
                     [disabled]="teamNameWithGrantRequestInFlight() !== null"
                     [loading]="teamNameWithGrantRequestInFlight() === team.name" (click)="createTeamGrantForTeamWorkersOnly(team)"></button>
                 }
-                <a grButton size="small" severity="secondary" label="Register worker" icon="construction" [routerLink]="links.projectPage(project(), 'workers')"></a>
+                <a grButton size="small" severity="secondary" label="Register worker" icon="construction" [routerLink]="withNextPath(links.projectPage(project(), 'workers'), returnPath())"></a>
               }
             </ng-container>
           </gr-row>
@@ -101,7 +101,7 @@ const badgeLabelAndSeverityByGitAccessStatus: Record<TaskRepositoryFetchStatus, 
             </ng-container>
             <ng-container slot="actions" *appWritable="canManageSubscriptions()">
               @if (!r.cache.ready) {
-                <a grButton size="small" severity="secondary" label="Subscribe to cache" icon="database" [routerLink]="links.projectPage(project(), 'caches')"></a>
+                <a grButton size="small" severity="secondary" label="Subscribe to cache" icon="database" [routerLink]="withNextPath(links.projectPage(project(), 'caches'), returnPath())"></a>
               }
             </ng-container>
           </gr-row>
@@ -142,6 +142,7 @@ const badgeLabelAndSeverityByGitAccessStatus: Record<TaskRepositoryFetchStatus, 
 })
 export class ProjectReadinessCardComponent {
   protected readonly links = links;
+  protected readonly withNextPath = withNextPath;
   protected readonly formatEntityLabel = formatEntityLabel;
   private readonly projects = inject(ProjectsService);
   private readonly teams = inject(TeamsService);
@@ -153,6 +154,7 @@ export class ProjectReadinessCardComponent {
   readonly projectPermissions = input.required<readonly Permission[]>();
   readonly projectSettingsAreManagedByServer = input(false, { transform: booleanAttribute });
   readonly showOnlyProblemItems = input(false, { transform: booleanAttribute });
+  readonly returnPath = input<string | null>(null);
 
   protected readonly readiness = signal<ProjectReadinessResponse | null>(null);
   protected readonly readinessLoadError = signal<unknown>(null);

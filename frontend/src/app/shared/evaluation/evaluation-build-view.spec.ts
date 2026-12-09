@@ -15,6 +15,7 @@ describe('buildStatusToShowInEvaluation', () => {
     ['Queued', 'Failed', 'Aborted'],
     ['Created', 'Completed', 'Aborted'],
     ['FailedPermanent', 'Aborted', 'FailedPermanent'],
+    ['FailedTransient', 'Failed', 'FailedPermanent'],
     ['Building', 'Building', 'Building'],
   ])('shows %s in a %s evaluation as %s', (status, evaluationStatus, expected) => {
     expect(buildStatusToShowInEvaluation({ status }, { status: evaluationStatus })).toBe(expected);
@@ -24,6 +25,7 @@ describe('buildStatusToShowInEvaluation', () => {
     const build = { status: 'Completed', build_started_at: '2026-05-20T12:01:00', build_time_ms: 10 * 60_000 };
     expect(buildStatusToShowInEvaluation(build, aborted)).toBe('Aborted');
     expect(buildStatusToShowInEvaluation({ ...build, build_time_ms: 60_000 }, aborted)).toBe('Completed');
+    expect(buildStatusToShowInEvaluation(build, { ...aborted, status: 'Failed' })).toBe('Aborted');
   });
 });
 

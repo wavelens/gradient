@@ -16,7 +16,7 @@ flowchart LR
 
 | `type` | UI label | Fires on | Commit already evaluated |
 |---|---|---|---|
-| `polling` | Polling | A new head commit on the polled branch | Skipped |
+| `polling` | New commits | A new head commit on the polled branch | Skipped |
 | `time` | Time (cron) | Each time of the cron schedule | Evaluated again |
 | `reporter_push` | Push (reporter) | A push, a release or a merge queue entry | Skipped |
 | `reporter_pull_request` | Pull Request (reporter) | A pull request event or a `/gradient run` comment | Skipped, except for `/gradient run` |

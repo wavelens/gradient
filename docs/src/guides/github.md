@@ -51,13 +51,14 @@ Click **Install on GitHub** in the **GitHub App** section. Select the account th
 
 - Each installation is a connection named `github-<account>` with the instance as owner.
 - Tasks only use that connection, if they have [repository grant](../concepts/projects-and-tasks.md#repository-grants) for their repository. Superusers create grants. Declared tasks get grants from the state file. Users with a connected GitHub account get a grant at task creation for repositories that their GitHub account can push to. Connections receive events and report status.
-- Gradient links a new installation to every task that has no connection, a repository in the installation account and a repository grant for that repository. A new repository grant can link the same task later. That task is unmanaged. The task has no connection and has the target repository of the grant.
+- Gradient can link a new installation to all unmanaged tasks without a connection. Gradient can also link the repositories added to that installation to those tasks. The repository for each task is in that installation. Tasks need a repository grant for that repository. Users who install the App on GitHub get that grant for each editable task through a GitHub account that is connected to Gradient. A new repository grant can link the same tasks later.
+- Linked tasks that left the default trigger for polling unchanged get push and pull request triggers. These tasks keep the polling trigger as an inactive trigger, and past evaluations keep their trigger. Edited triggers don't change.
 - All installations appear under the App with their account, last event and task count.
 - Deletions of a GitHub installation remove the connection.
 
-Both the **Connect repository** page and the **Repository** page for a task show **Install on GitHub** when an App installation doesn't fit the repository. Any user who can create a task can use this button.
+The **Connect repository** page, the **Repository** page, and the overview page for a task show **Install on GitHub** when the App installation doesn't match the repository. Any user who can create tasks can use the button on the first two pages. Only a user who can edit the task can see the button on that overview page.
 
-Both pages open GitHub in the same tab. GitHub can then redirect the browser to `/github-app/installed`. That page can return to **Connect repository** and wait for the new installation. Instance admins who haven't opened **Connect repository** reach **Git host connections**. Instance admins of a server without a GitHub App can get **Set up GitHub App** at **Connect repository**.
+All three pages open GitHub in the same tab. GitHub can then redirect the browser to `/github-app/installed`. That page can return to the page with the button and wait for the new installation. Instance admins who haven't opened **Connect repository** reach **Git host connections**. Instance admins of a server without a GitHub App can get **Set up GitHub App** at **Connect repository**.
 
 ### 4. Choose the Connection on the Task
 
@@ -138,6 +139,30 @@ Merge queue entries count as a push to the target branch of the queue. A **Push 
 2. Enable **Require merge queue** on the same branch ruleset.
 
 GitHub can merge an entry after a passed check, or drop the entry after a failed one.
+
+### Add New Repositories Automatically
+
+An installation can create a task for each new flake repository. A push to a new repository can start CI without setup.
+
+=== "UI"
+
+    Choose a project in **Add new flake repositories to** on the installation under **Git host connections**. Choose **Off** to stop. Only projects where the current user can create tasks appear in the list.
+
+=== "Declarative"
+
+    ```nix
+    services.gradient.state.git_host_connections.github-acme = {
+      # ...
+      auto_add_project = "acme";
+    };
+    ```
+
+- **Events**: Pushes or pull requests from repositories without tasks, and repositories that are added to the installation. A new installation can add repositories only for a connection with an existing project. One example is a connection declared in `services.gradient.state`. New installations from the UI start without a project.
+- **Conditions**: `flake.nix` is in the event commit, or on the default branch of the added repository. A Gradient check of `flake.nix` can start in the background after the webhook response. The delivery log can show the start of that check.
+- **Tasks**: tasks take their name from the repository and carry the default wildcard and triggers for push and pull request events. The connection creator is the author of the task and of the repository grant for that task.
+- **First evaluation**: the push or pull request that created the task. Added repositories get a queued evaluation.
+- **Opt-out**: **Deactivate** the added task to exclude the repository from CI. Gradient can add the deleted task again on the next push.
+- Existing tasks take priority. Gradient can never add a second task for a repository that tasks of this connection or of the chosen project already build. Tasks of other projects without this connection don't count.
 
 ??? note "Registering the App by Hand"
     Use [GitHub's documentation](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) to register the App by hand if the manifest flow does not fit. Enter these values during registration.

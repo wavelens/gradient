@@ -373,13 +373,16 @@ pub async fn handle(cmd: Commands, out: Output) {
             match client
                 .projects()
                 .create(MakeProjectRequest {
-                    name: ProjectName::try_from(name.clone()).unwrap_or_else(|e| out.fail(e)),
-                    display_name: ProjectDisplayName::try_from(input.get("Display Name"))
-                        .unwrap_or_else(|e| out.fail(e)),
+                    name: Some(ProjectName::try_from(name.clone()).unwrap_or_else(|e| out.fail(e))),
+                    display_name: Some(
+                        ProjectDisplayName::try_from(input.get("Display Name"))
+                            .unwrap_or_else(|e| out.fail(e)),
+                    ),
                     description: input.get("Description"),
                     hide_build_requests: None,
                     public: None,
                     owner_team: owner_team.clone(),
+                    repository_url: None,
                 })
                 .await
             {

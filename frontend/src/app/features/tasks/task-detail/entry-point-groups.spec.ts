@@ -71,6 +71,25 @@ describe('groupEntryPoints', () => {
     expect(groups.map((g) => g.title)).toEqual(['Packages', 'Checks']);
   });
 
+  it('orders failed rows first, then blocked, then running, then the rest, and their set before sets without them', () => {
+    const built = (attr: string, build_status: EntryPointSummary['build_status']) => ({ ...ep(attr), build_status }) as EntryPointSummary;
+    const groups = groupEntryPoints([
+      built('checks.x86_64-linux.fmt', 'Completed'),
+      built('checks.x86_64-linux.lint', 'DependencyFailed'),
+      built('packages.x86_64-linux.done', 'Completed'),
+      built('packages.x86_64-linux.blocked', 'DependencyFailed'),
+      built('packages.x86_64-linux.compiling', 'Building'),
+      built('packages.x86_64-linux.broken', 'FailedPermanent'),
+      built('other.x86_64-linux.timeout', 'FailedTimeout'),
+    ]);
+
+    expect(groups.map((g) => [g.title, g.rows.map((r) => r.label)])).toEqual([
+      ['Packages', ['broken', 'blocked', 'compiling', 'done']],
+      ['Other', ['timeout']],
+      ['Checks', ['lint', 'fmt']],
+    ]);
+  });
+
   it('drops the system from a failed attribute as from its built siblings', () => {
     const groups = groupEntryPoints([ep('packages.x86_64-linux.ok')], [{ eval: 'packages.x86_64-linux.broken', message: 'boom' }]);
 

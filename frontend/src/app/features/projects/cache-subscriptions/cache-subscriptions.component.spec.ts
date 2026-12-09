@@ -112,6 +112,26 @@ describe('CacheSubscriptionsComponent - access gating', () => {
   });
 });
 
+describe('CacheSubscriptionsComponent - return to the waiting evaluation', () => {
+  const backLink = (root: HTMLElement) => root.querySelector('[data-testid="back-to-evaluation"]');
+
+  it('links back to the in-app page that sent the user here, with its query', async () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true }, { next: '/project/acme/task/web?eval=e1' });
+    await settled(fixture);
+    expect(backLink(fixture.nativeElement)?.getAttribute('href')).toBe('/project/acme/task/web?eval=e1');
+  });
+
+  it('offers no way back without a return path or with a path to another site', async () => {
+    const fixture = setup({ managed: false, canEdit: true, canTrigger: true });
+    await settled(fixture);
+    expect(backLink(fixture.nativeElement)).toBeNull();
+    TestBed.resetTestingModule();
+    const external = setup({ managed: false, canEdit: true, canTrigger: true }, { next: '//evil.example' });
+    await settled(external);
+    expect(backLink(external.nativeElement)).toBeNull();
+  });
+});
+
 describe('CacheSubscriptionsComponent - row actions', () => {
   it('opens the cache through its own button rather than the whole row', async () => {
     const fixture = setup({ managed: false, canEdit: true, canTrigger: true });

@@ -23,6 +23,7 @@ import { NoticeBannersComponent, StarButtonComponent, ProjectReadinessCardCompon
 import { CacheSubscriptionItem, StarTarget, ProjectResponse, TaskResponse } from '@core/models';
 import { ProjectAccessData } from '@core/resolvers/project-access.resolver';
 import { links } from '@shared/routing';
+import { AddRepositoryComponent } from '@shared/forms';
 import { canOpenProjectSettings, isViewerProjectMember } from '@shared/access';
 import { pagedList, runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { ProjectsService } from '@core/services/projects.service';
@@ -48,6 +49,7 @@ import { ProjectChannelTable } from '../project-channel-table/project-channel-ta
     ProjectReadinessCardComponent,
     TaskCardComponent,
     ProjectChannelTable,
+    AddRepositoryComponent,
   ],
   templateUrl: './project-detail.component.html',
   styleUrl: './project-detail.component.scss',

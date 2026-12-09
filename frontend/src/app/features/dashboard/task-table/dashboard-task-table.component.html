@@ -29,20 +29,20 @@
           @if (d.tasks.length) {
             <div class="columns" aria-hidden="true">
               <span></span>
-              <span>entry points</span>
+              <span>builds</span>
               <span>average time</span>
             </div>
           }
           @for (t of taskRowsWithNewestHistoryBarsThatFit(); track t.project + '/' + t.task) {
             @let waitingReason = newestEvaluationWaitingReasonTitle(t.project, t.latest);
-            @let label = t.project_display_name + ' / ' + t.task_display_name;
+            @let label = t.taskNameEqualsProjectName ? t.task_display_name : t.project_display_name + ' / ' + t.task_display_name;
             <gr-row [link]="links.task(t.project, t.task)" [linkLabel]="label">
               @if (t.latest; as l) {
                 <gr-status-icon slot="icon" size="sm" [phase]="phase(l.status, l.waiting_reason)" [label]="waitingReason ?? l.status" />
               } @else {
                 <gr-icon slot="icon" class="never-run" name="radio_button_unchecked" size="sm" label="Never run" />
               }
-              <span class="name" [title]="label + ' (' + t.project + '/' + t.task + ')'"><span class="project">{{ t.project_display_name }}</span><span class="separator">&nbsp;/&nbsp;</span><span class="task">{{ t.task_display_name }}</span></span>
+              <span class="name" [title]="label + ' (' + t.project + '/' + t.task + ')'">@if (!t.taskNameEqualsProjectName) {<span class="project">{{ t.project_display_name }}</span><span class="separator">&nbsp;/&nbsp;</span>}<span class="task">{{ t.task_display_name }}</span></span>
               <span slot="meta" class="meta">
                 @if (t.latest; as l) {
                   @if (waitingReason) {
@@ -51,8 +51,8 @@
                     <code [title]="l.commit">{{ l.commit.slice(0, 7) }}</code>
                   }
                   <span class="latest-evaluation-relative-time">&nbsp;· {{ l.created_at | relativeTime }}</span>
-                  @if (t.evaluationNoNumbersText === null && t.entryPointsPassedCountOfTotalText) {
-                    <span class="passed-on-phone">&nbsp;· {{ t.entryPointsPassedCountOfTotalText }} entry points passed@if (t.failedEntryPointCountText) { · <span class="failing">{{ t.failedEntryPointCountText }}</span>}</span>
+                  @if (t.evaluationNoNumbersText === null && t.builtOfTotalText) {
+                    <span class="passed-on-phone" [title]="t.buildCountLine">{{ t.builtOfTotalText }}@if (t.mostImportantSettledCount; as settled) {&nbsp;<span class="tally-{{ settled.tone }}">{{ settled.text }}</span>}</span>
                   }
                 } @else if (t.active) {
                   No evaluations yet
@@ -66,11 +66,11 @@
                   <span class="value"><b>{{ t.evaluationNoNumbersText }}</b></span>
                   <span class="value"></span>
                 } @else {
-                  <span class="value">
-                    <b>{{ t.entryPointsPassedCountOfTotalText }}</b>
-                    <small class="sr-only">Entry points passed</small>
-                    @if (t.failedEntryPointCountText) {
-                      <small class="failing">{{ t.failedEntryPointCountText }}</small>
+                  <span class="value" [title]="t.buildCountLine">
+                    <b>{{ t.builtOfTotalText }}</b>
+                    <small class="sr-only">builds built</small>
+                    @if (t.mostImportantSettledCount; as settled) {
+                      <small class="tally-{{ settled.tone }}">{{ settled.text }}</small>
                     }
                   </span>
                   <span class="value">

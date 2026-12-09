@@ -6,7 +6,7 @@
 
 import { ActivatedRouteSnapshot, Route, Routes, UrlTree, convertToParamMap } from '@angular/router';
 import { routes } from '../../app.routes';
-import { links,readBuildOrigin, readInAppNextPathFromRouteSnapshot } from './links';
+import { links, readBuildOrigin, readInAppNextPathFromRouteSnapshot, withNextPath } from './links';
 
 function matches(config: readonly Route[], segments: readonly string[]): boolean {
   return config.some((route) => {
@@ -43,6 +43,7 @@ const every: UrlTree[] = [
     .map((page) => links.projectPage('p', page)),
   links.workerMetrics('p', 'w'),
   links.connectRepositoryPath('p', 42),
+  links.connectRepositoryTaskCreate('p', 'https://github.com/acme/app'),
   links.subscribeToCache('p', 'c'),
   links.task('p', 't', 'e'),
   ...(['settings', 'triggers', 'actions', 'flake-inputs', 'metrics'] as const).map((page) => links.taskPage('p', 't', page)),
@@ -112,6 +113,11 @@ describe('links', () => {
     expect(String(links.evaluationLog('p', 'e1', { messages: true }))).toBe('/project/p/log/e1?eval=1');
   });
 
+  it('opens all task options of Connect repository even before the user typed a URL', () => {
+    expect(String(links.connectRepositoryTaskCreate('p', 'git@host:a/b'))).toBe('/project/p/connect?repository=git@host:a%2Fb');
+    expect(String(links.connectRepositoryTaskCreate('p', ''))).toBe('/project/p/connect?repository=');
+  });
+
   it('opens a new trigger dialog for a task with the specified trigger type', () => {
     expect(String(links.taskTriggerCreate('p', 't', 'reporter_push'))).toBe('/project/p/task/t/triggers?new_trigger=reporter_push');
   });
@@ -135,6 +141,11 @@ describe('links', () => {
   it('Read evaluation from old `evalId` query parameter of bookmarked links', () => {
     expect(readBuildOrigin(convertToParamMap({ evalId: 'e1' }))).toEqual({ task: null, evaluation: 'e1' });
     expect(readBuildOrigin(convertToParamMap({ eval: 'e2', evalId: 'e1' })).evaluation).toBe('e2');
+  });
+
+  it('adds an in-app return path to a link and keeps its query', () => {
+    expect(String(withNextPath(links.subscribeToCache('p', 'c'), '/project/p/task/t?eval=e'))).toBe('/project/p/caches?subscribe=c&next=%2Fproject%2Fp%2Ftask%2Ft%3Feval%3De');
+    expect(String(withNextPath(links.projectPage('p', 'workers'), '//evil.example'))).toBe('/project/p/workers');
   });
 
   it('rejects next paths that point to another site', () => {

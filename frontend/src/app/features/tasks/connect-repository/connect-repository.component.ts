@@ -7,9 +7,9 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, ElementRef, OnInit, computed, inject, signal, viewChild } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { Subscription, finalize } from 'rxjs';
+import { Subscription, distinctUntilChanged, finalize, map } from 'rxjs';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { links } from '@shared/routing';
+import { links, repositoryUrlParam } from '@shared/routing';
 import { createMissingPermissionLoadStateError, isViewerProjectMember } from '@shared/access';
 import { accessTo } from '@core/models/access.model';
 import { injectProject } from '@core/resolvers/project-access.resolver';
@@ -17,7 +17,6 @@ import {
   ButtonComponent,
   CheckboxComponent,
   CopyFieldComponent,
-  DividerComponent,
   FormFieldComponent,
   InputDirective,
   LoadStateComponent,
@@ -39,9 +38,17 @@ import { AuthService } from '@core/services/auth.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { NotifyService } from '@core/services/notify.service';
 import { apiErrorMessage } from '@core/services/api.service';
-import { NameFieldsComponent, fieldChecks, firstFieldError, injectRevealFirstInvalid, nameAvailability } from '@shared/forms';
+import {
+  AddRepositoryComponent,
+  DEFAULT_WILDCARD,
+  NameFieldsComponent,
+  fieldChecks,
+  firstFieldError,
+  injectRevealFirstInvalid,
+  nameAvailability,
+} from '@shared/forms';
 import { wildcardError } from '../wildcard-error';
-import { LabelHelpComponent, ProjectReadinessCardComponent } from '@shared/ui';
+import { LabelHelpComponent } from '@shared/ui';
 import { repositoryUrlError } from '@shared/text/repository-url';
 import { slugify } from '@shared/text';
 import { repositoryWebUrl } from '@shared/evaluation';
@@ -59,7 +66,6 @@ import {
 } from '@shared/git-host-connections/connect-repository-wizard-unfinished-input-session-storage';
 
 export const RESERVED_TASK_NAMES = ['build-request'];
-const DEFAULT_WILDCARD = 'packages.x86_64-linux.**';
 const DEFAULT_POLLING_INTERVAL_SECS = 300;
 const DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS = 3600;
 
@@ -100,12 +106,11 @@ export function buildTaskCreationTriggersFromWizardChoices(choices: {
   standalone: true,
   imports: [
     FormsModule,
-    ProjectReadinessCardComponent,
+    AddRepositoryComponent,
     RouterLink,
     ButtonComponent,
     CheckboxComponent,
     CopyFieldComponent,
-    DividerComponent,
     FormFieldComponent,
     InputDirective,
     LoadStateComponent,
@@ -145,13 +150,16 @@ export class ConnectRepositoryComponent implements OnInit {
   protected isInstanceSuperuser = computed(() => !!this.auth.user()?.superuser);
   protected canInstallGithubApp = computed(() => this.access().canEdit && !!this.config.githubAppInstallUrl);
 
-  readonly steps = STEPS;
   access = computed(() => accessTo(this.project(), 'createTask'));
   canManageIntegrations = computed(() => accessTo(this.project(), 'manageIntegrations').canEdit);
   missingPermission = computed(() => createMissingPermissionLoadStateError('project', isViewerProjectMember(this.project()), 'createTask'));
   projectName = '';
+  fullFormVisible = signal(false);
+  private restoredSavedInput = false;
   step = signal<ConnectRepositoryWizardStep>('repository');
-  stepIndex = computed(() => STEPS.findIndex((s) => s.id === this.step()));
+  skippedSteps = signal<ReadonlySet<ConnectRepositoryWizardStep>>(new Set());
+  steps = computed(() => STEPS.filter((s) => !this.skippedSteps().has(s.id)));
+  stepIndex = computed(() => this.steps().findIndex((s) => s.id === this.step()));
   breadcrumb = computed(() => this.crumbs.project(this.projectName, { label: 'Connect repository' }));
 
   protected names = nameAvailability(
@@ -181,7 +189,6 @@ export class ConnectRepositoryComponent implements OnInit {
 
   deployKey = signal<string | null>(null);
   testing = signal(false);
-  repositoryAccessTestPassedForCurrentUrl = signal(false);
   testError = signal<string | null>(null);
   suggestions = signal<SuggestedTriggerChoice[]>([]);
 
@@ -245,6 +252,21 @@ export class ConnectRepositoryComponent implements OnInit {
     if (this.step() === 'git-host' && installationId) {
       this.waitForInstallationConnection(installationId);
     }
+    this.route.queryParamMap
+      .pipe(map((query) => query.get(repositoryUrlParam)), distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
+      .subscribe((repository) => this.showFullFormForRepositoryFromQuery(repository));
+  }
+
+  private showFullFormForRepositoryFromQuery(repository: string | null): void {
+    if (repository === null) {
+      if (this.restoredSavedInput) return;
+      this.fullFormVisible.set(false);
+      this.step.set('repository');
+      this.skippedSteps.set(new Set());
+      return;
+    }
+    if (!this.fullFormVisible()) this.repositoryChanged(repository);
+    this.fullFormVisible.set(true);
   }
 
   private waitForInstallationConnection(installationId: number): void {
@@ -292,11 +314,12 @@ export class ConnectRepositoryComponent implements OnInit {
     if (savedStepIndex >= 2) this.loadProjectSshDeployKeyIfRepositoryUrlUsesSshAndNoKeyLoaded();
     if (savedStepIndex >= 3) this.fetchSuggestedPushAndPullRequestTriggers();
     this.step.set(saved.step);
+    this.restoredSavedInput = true;
+    this.fullFormVisible.set(true);
   }
 
   repositoryChanged(url: string): void {
     this.form.repository = url;
-    this.repositoryAccessTestPassedForCurrentUrl.set(false);
     this.testError.set(null);
     const previous = this.autofilledDisplayName;
     if (this.form.display_name !== previous || this.form.name !== slugify(previous)) return;
@@ -313,8 +336,25 @@ export class ConnectRepositoryComponent implements OnInit {
       this.revealFirstInvalid(() => this.host.nativeElement);
       return;
     }
+    this.skippedSteps.set(new Set());
     this.step.set('git-host');
-    this.loadConnections();
+    this.loadConnections(null, () => {
+      if (this.gitHostStepHasNothingToDecide()) this.skipStep('git-host', () => this.continueFromGitHost());
+    });
+  }
+
+  private gitHostStepHasNothingToDecide(): boolean {
+    const choices = this.connectionOptions().length;
+    if (choices === 2 && this.selectedConnectionId() && !this.selectedConnectionRequiringRepositoryGrant()) return true;
+    if (choices > 1) return false;
+    if (!this.gitHubAccount()) return !this.canManageIntegrations();
+    return this.config.githubAppEnabled ? !this.canInstallGithubApp() : !this.isInstanceSuperuser();
+  }
+
+  private skipStep(step: ConnectRepositoryWizardStep, continueToNextStep: () => void): void {
+    if (this.step() !== step) return;
+    this.skippedSteps.update((skipped) => new Set([...skipped, step]));
+    continueToNextStep();
   }
 
   repositoryHostName(): string {
@@ -327,7 +367,7 @@ export class ConnectRepositoryComponent implements OnInit {
     return web ? (new URL(web).pathname.split('/')[1] ?? null) : null;
   }
 
-  loadConnections(selectId: string | null = null): void {
+  loadConnections(selectId: string | null = null, onLoaded?: () => void): void {
     this.connections.set(null);
     this.connectionsError.set(null);
     this.connectionsRequest?.unsubscribe();
@@ -337,6 +377,7 @@ export class ConnectRepositoryComponent implements OnInit {
         const fitting = this.fittingConnections();
         const listed = list.some((connection) => connection.id === selectId);
         this.selectedConnectionId.set(listed ? selectId : fitting.length === 1 ? fitting[0].id : null);
+        onLoaded?.();
       },
       error: (error: unknown) => this.connectionsError.set(error),
     });
@@ -347,8 +388,10 @@ export class ConnectRepositoryComponent implements OnInit {
   }
 
   continueFromGitHost(): void {
+    this.skippedSteps.update((skipped) => new Set([...skipped].filter((step) => step !== 'access')));
     this.step.set('access');
     this.loadProjectSshDeployKeyIfRepositoryUrlUsesSshAndNoKeyLoaded();
+    this.testAccess();
   }
 
   private loadProjectSshDeployKeyIfRepositoryUrlUsesSshAndNoKeyLoaded(): void {
@@ -363,11 +406,10 @@ export class ConnectRepositoryComponent implements OnInit {
     if (this.testing()) return;
     this.testing.set(true);
     this.testError.set(null);
-    this.repositoryAccessTestPassedForCurrentUrl.set(false);
     this.tasks.testRepositoryCloneAccess(this.projectName, this.form.repository.trim()).subscribe({
       next: () => {
         this.testing.set(false);
-        this.repositoryAccessTestPassedForCurrentUrl.set(true);
+        this.skipStep('access', () => this.continueToTriggers());
       },
       error: (error: unknown) => {
         this.testing.set(false);
@@ -398,7 +440,7 @@ export class ConnectRepositoryComponent implements OnInit {
   }
 
   back(): void {
-    const previous = STEPS[this.stepIndex() - 1];
+    const previous = this.steps()[this.stepIndex() - 1];
     if (!previous) return;
     this.step.set(previous.id);
   }

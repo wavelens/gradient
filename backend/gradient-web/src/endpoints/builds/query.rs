@@ -119,7 +119,7 @@ pub async fn get_build(
     let build_with_outputs = BuildWithOutputs {
         id: build_job.id,
         evaluation: build_job.evaluation,
-        status: shared_build.status.for_api(),
+        status: gradient_db::build_jobs::build_status(&build_job, &shared_build),
         derivation_path: original_text(&mapper, derivation.drv_path()),
         architecture: derivation.architecture,
         worker,

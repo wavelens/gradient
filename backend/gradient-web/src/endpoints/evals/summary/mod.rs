@@ -31,7 +31,6 @@ use std::sync::Arc;
 pub use self::analysis::PackageCounts;
 use self::analysis::{Baseline, EvaluationGraph, Failure, Package};
 use super::EvalAccessContext;
-use super::shared_build_reuse_after_evaluation_abort::shared_build_status_for_evaluation;
 
 const FAILURES_SHOWN: usize = 100;
 const BLOCKED_SHOWN: usize = 20;
@@ -61,7 +60,7 @@ struct LoadedEvaluation {
     operation_id = "getEvaluationSummary",
     tag = "evals",
     summary = "Summarise what went wrong in an evaluation",
-    description = "Returns the builds that failed themselves, each with the packages it\nblocks, the attributes that failed to evaluate, and the packages fixed\nsince the previous evaluation. A build that only failed because a\ndependency failed is not listed; it is counted under the build that\ncaused it.\n\n`newly_failing` and `fixed` compare against the evaluation of `compared_with`. That evaluation is the most recent previous evaluation that wasn't aborted. `compared_with` is `null`, all `newly_failing` are `false` and `fixed` is empty when no such evaluation is present. Exec entry points don't count as packages. Exec jobs report them. A shared build can continue for another evaluation after an abort. Aborted evaluations mark such shared builds as aborted. Those shared builds count as unfinished. Use `unfinished_attributes` to get up to 100 package names with a build that hasn't finished. Use `packages.unfinished` to get the total count.",
+    description = "Returns the builds that failed themselves, each with the packages it\nblocks, the attributes that failed to evaluate, and the packages fixed\nsince the previous evaluation. A build that only failed because a\ndependency failed is not listed; it is counted under the build that\ncaused it.\n\n`newly_failing` and `fixed` compare against the evaluation of `compared_with`. That evaluation is the most recent previous evaluation that wasn't aborted. `compared_with` is `null`, all `newly_failing` are `false` and `fixed` is empty when no such evaluation is present. Exec entry points don't count as packages. Exec jobs report them. Finished evaluations report each build with the status that build had at the end of the evaluation. That status doesn't change. Later evaluations that retry or rebuild the same shared build don't change that status. Builds that don't complete by that point count as cancelled and unfinished. Use `unfinished_attributes` to get up to 100 package names with a build that hasn't finished. Use `packages.unfinished` to get the total count.",
     params(("evaluation" = EvaluationId, Path)),
     responses((status = OK, description = "Failure summary of the evaluation.", body = EvaluationFailureSummary), WebError)
 )]
@@ -117,7 +116,7 @@ impl LoadedEvaluation {
                 let build = shared.get(&j.derivation_build)?;
                 Some((
                     j.derivation,
-                    shared_build_status_for_evaluation(evaluation, build),
+                    gradient_db::build_jobs::build_status(j, build),
                 ))
             })
             .collect();

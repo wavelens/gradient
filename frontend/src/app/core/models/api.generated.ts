@@ -384,7 +384,7 @@ export interface BuildItem {
   depth: number;
   prioritized: boolean;
   ifd: boolean;
-  continued_in_evaluation?: EvaluationId | null;
+  continued_in_evaluation?: ContinuedEvaluation | null;
   entry_points: string[];
 }
 
@@ -768,6 +768,13 @@ export interface ConnectionResponse {
 
 export type ConnectionScope = "team" | "project";
 
+export interface ContinuedEvaluation {
+  project?: string | null;
+  evaluation?: EvaluationId | null;
+  build?: BuildJobId | null;
+  other_evaluation_finished: boolean;
+}
+
 export interface Counts {
   all: number;
   failing: number;
@@ -823,6 +830,13 @@ export interface CreateNoticeRequest {
 }
 
 export type CreatePermission = "none" | "superusers" | "everyone";
+
+export interface CreateProjectResponse {
+  id: string;
+  name: string;
+  url: string;
+  repository_task_name?: string | null;
+}
 
 export interface CreatePullRequestRequest {
   title: string;
@@ -1135,6 +1149,8 @@ export interface EntryPointSummary {
   build_started_at?: string | null;
   deps: BuildStatusCounts;
   deps_total: number;
+  failed_dependency_name?: string | null;
+  failed_dependency_build_job_id?: BuildJobId | null;
   prioritized: boolean;
   ifd: boolean;
   created_at: string;
@@ -1609,6 +1625,7 @@ export interface GitHostConnectionSummary {
   last_status_post?: TaskCommitStatusPostAttempt | null;
   task_count?: number;
   repository_fit?: RepositoryFit | null;
+  auto_add_project?: string | null;
 }
 
 export interface GitHostConnectionTaskResponse {
@@ -1959,17 +1976,18 @@ export interface MakeLoginRequest {
 }
 
 export interface MakeProjectRequest {
-  name: IndexName;
-  display_name: DisplayName;
-  description: string;
+  name?: IndexName | null;
+  display_name?: DisplayName | null;
+  description?: string;
   public?: boolean | null;
   hide_build_requests?: boolean | null;
   owner_team?: string | null;
+  repository_url?: string | null;
 }
 
 export interface MakeTaskRequest {
-  name: IndexName;
-  display_name: DisplayName;
+  name?: IndexName | null;
+  display_name?: DisplayName | null;
   description: string;
   repository: string;
   wildcard: string;
@@ -2200,12 +2218,6 @@ export type NoticeScope = "server" | "project" | "cache";
 
 export type NoticeSeverity = "info" | "warning" | "urgent";
 
-export interface Outcomes {
-  ok: number;
-  failing: number;
-  total: number;
-}
-
 export interface OutputArtefacts {
   name: string;
   store_path: string;
@@ -2317,6 +2329,7 @@ export interface PatchGitHostConnectionRequest {
   allowed_ips?: string[] | null;
   receives_events?: boolean | null;
   reports_status?: boolean | null;
+  auto_add_project?: string | null;
 }
 
 export type PatchHttpUpstreamCredentialRequest = {
@@ -3233,7 +3246,7 @@ export interface TaskRow {
   active: boolean;
   tier: Tier;
   latest?: Latest | null;
-  entry_points?: Outcomes | null;
+  latest_evaluation_build_counts?: BuildStatusCounts | null;
   delta?: number | null;
   speed_ms?: number | null;
   history: HistoryBar[];

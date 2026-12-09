@@ -10,7 +10,6 @@ import { Observable, Subject, of, throwError } from 'rxjs';
 import { TasksService } from '@core/services/tasks.service';
 import { ProjectsService } from '@core/services/projects.service';
 import { TeamsService } from '@core/services/teams.service';
-import type { ProjectReadinessResponse } from '@core/models';
 import { TriggersService } from '@core/services/triggers.service';
 import { ConfigService } from '@core/services/config.service';
 import { AuthService } from '@core/services/auth.service';
@@ -26,12 +25,7 @@ import { ConnectRepositoryComponent, buildTaskCreationTriggersFromWizardChoices 
 
 const pushSuggestion = { type: 'reporter_push' as const };
 const pullRequestSuggestion = { type: 'reporter_pull_request' as const };
-const MISSING_CACHE: ProjectReadinessResponse = {
-  ready: false,
-  workers: { ready: true, registered: 1, teams: [], teams_granted_without_workers: [], teams_you_can_grant: [] },
-  cache: { ready: false, subscriptions: [] },
-  repository: { status: 'unchecked', tasks: [] },
-};
+const WIZARD = { repository: '' };
 
 function render(query: Record<string, string>, tasks: object, projects: object = {}, permissions: string[] = ['createTask', 'editTask'], suggestions: unknown[] = [pushSuggestion, pullRequestSuggestion], connections: GitHostConnectionSummary[] = [], listConnections: () => Observable<GitHostConnectionSummary[]> = () => of(connections), config: object = {}, superuser = false, enableNixChannels = false) {
   const data = { projectAccess: { project: { managed: false, permissions, enable_nix_channels: enableNixChannels } } };
@@ -41,10 +35,14 @@ function render(query: Record<string, string>, tasks: object, projects: object =
       provideRouter([]),
       {
         provide: ActivatedRoute,
-        useValue: { data: of(data), snapshot: { data, paramMap: convertToParamMap({ project: 'acme' }), queryParamMap: convertToParamMap(query) } },
+        useValue: {
+          data: of(data),
+          queryParamMap: of(convertToParamMap(query)),
+          snapshot: { data, paramMap: convertToParamMap({ project: 'acme' }), queryParamMap: convertToParamMap(query) },
+        },
       },
-      { provide: TasksService, useValue: { checkTaskNameAvailable: () => of(true), ...tasks } },
-      { provide: ProjectsService, useValue: { getProjectReadiness: () => of(MISSING_CACHE), getProject: () => of({ display_name: 'Acme' }), getSSHKey: () => of('ssh-ed25519 AAAA'), ...projects } },
+      { provide: TasksService, useValue: { checkTaskNameAvailable: () => of(true), testRepositoryCloneAccess: () => of('abc123'), ...tasks } },
+      { provide: ProjectsService, useValue: { getProject: () => of({ display_name: 'Acme' }), getSSHKey: () => of('ssh-ed25519 AAAA'), ...projects } },
       { provide: TeamsService, useValue: {} },
       { provide: GitHostConnectionsApi, useValue: { list: listConnections } },
       { provide: ConfigService, useValue: { execEnabled: false, ...config } },
@@ -60,25 +58,32 @@ function render(query: Record<string, string>, tasks: object, projects: object =
 describe('ConnectRepositoryComponent', () => {
   afterEach(() => sessionStorage.clear());
 
-  it('creates nothing before the last step and then creates the task with exactly the chosen triggers', () => {
+  it('leads with the repository URL alone and opens all task options with the URL from the link', () => {
+    const quick = render({}, {}).nativeElement as HTMLElement;
+    expect(quick.querySelector('app-add-repository #add-repository-url')).not.toBeNull();
+    expect(quick.querySelector('#connect-repo')).toBeNull();
+    expect(quick.querySelector('.connect-steps')).toBeNull();
+    TestBed.resetTestingModule();
+    const fixture = render({ repository: 'https://github.com/acme/app' }, {});
+    expect(fixture.componentInstance.form).toEqual(expect.objectContaining({ repository: 'https://github.com/acme/app', name: 'app' }));
+    expect((fixture.nativeElement as HTMLElement).querySelector('#connect-repo')).not.toBeNull();
+  });
+
+  it('creates nothing before the last step, skips the steps without a decision and creates the task with exactly the chosen triggers', () => {
     const createTask = vi.fn(() => of({ id: 't1', name: 'my-app-1', url: '' }));
     const testRepositoryCloneAccess = vi.fn(() => of('abc123'));
     const getRepository = vi.fn(() => of({ repository: 'ssh://git@forgejo.example.com/acme/my-app.git', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }));
-    const fixture = render({}, { createTask, testRepositoryCloneAccess, getRepository });
+    const fixture = render(WIZARD, { createTask, testRepositoryCloneAccess, getRepository });
     const comp = fixture.componentInstance;
     comp.repositoryChanged('ssh://git@forgejo.example.com/acme/my-app.git');
     expect(comp.form.display_name).toBe('my-app');
     expect(comp.form.name).toBe('my-app');
     comp.form.branch = 'release';
     comp.continueFromRepository();
-    expect(comp.step()).toBe('git-host');
-    comp.continueFromGitHost();
-    expect(comp.step()).toBe('access');
-    expect(comp.deployKey()).toBe('ssh-ed25519 AAAA');
-    comp.testAccess();
     expect(testRepositoryCloneAccess).toHaveBeenCalledWith('acme', 'ssh://git@forgejo.example.com/acme/my-app.git');
-    expect(comp.repositoryAccessTestPassedForCurrentUrl()).toBe(true);
-    comp.continueToTriggers();
+    expect(comp.deployKey()).toBe('ssh-ed25519 AAAA');
+    expect(comp.step()).toBe('triggers');
+    expect(comp.steps().map((s) => s.label)).toEqual(['Repository', 'Triggers and Settings']);
     fixture.detectChanges();
     expect(createTask).not.toHaveBeenCalled();
 
@@ -121,7 +126,7 @@ describe('ConnectRepositoryComponent', () => {
 
   describe('task kind', () => {
     const renderWithNixChannels = (enabled: boolean, createTask = vi.fn(() => of({ id: 't1', name: 'my-app', url: '' }))) => {
-      const fixture = render({}, { createTask, getRepository: () => of({ repository: '', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }) }, {}, undefined, undefined, undefined, undefined, {}, false, enabled);
+      const fixture = render(WIZARD, { createTask, getRepository: () => of({ repository: '', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }) }, {}, undefined, undefined, undefined, undefined, {}, false, enabled);
       return { fixture, createTask, el: fixture.nativeElement as HTMLElement };
     };
     const fillRepository = (fixture: ReturnType<typeof render>) => fixture.componentInstance.repositoryChanged('https://git.example.com/acme/my-app.git');
@@ -163,7 +168,7 @@ describe('ConnectRepositoryComponent', () => {
       expect(comp.channelBranchError).toBe('Enter the branch for the channel.');
       comp.form.channel_branch = ' stable ';
       comp.continueFromRepository();
-      expect(comp.step()).toBe('git-host');
+      expect(comp.step()).not.toBe('repository');
       comp.createTaskWithTriggersAndOpenTask();
       expect(createTask).toHaveBeenCalledWith('acme', expect.objectContaining({ kind: 'build_and_publish_channel', channel_branch: 'stable' }));
     });
@@ -189,22 +194,31 @@ describe('ConnectRepositoryComponent', () => {
     });
   });
 
-  it('shows the reason of a failed access test and still lets the user continue', () => {
-    const fixture = render({}, { testRepositoryCloneAccess: () => throwError(() => new ApiError('Permission denied (publickey)', 400)) });
+  it('tests access on its own, offers a new test only after a failure and still lets the user continue', () => {
+    const result = new Subject<string>();
+    const fixture = render(WIZARD, { testRepositoryCloneAccess: () => result });
     const comp = fixture.componentInstance;
+    const el = fixture.nativeElement as HTMLElement;
     comp.repositoryChanged('ssh://git@forgejo.example.com/acme/app.git');
     comp.continueFromRepository();
-    comp.continueFromGitHost();
-    comp.testAccess();
     fixture.detectChanges();
-    expect((fixture.nativeElement as HTMLElement).querySelector('[role="alert"]')?.textContent).toContain('Permission denied (publickey)');
+    expect(comp.step()).toBe('access');
+    expect(el.querySelector('[data-testid="access-testing"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="test-access-again"]')).toBeNull();
+    result.error(new ApiError('Permission denied (publickey)', 400));
+    fixture.detectChanges();
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain('Permission denied (publickey)');
+    expect(el.querySelector('[data-testid="test-access-again"]')).not.toBeNull();
+    comp.back();
+    expect(comp.step()).toBe('repository');
+    comp.continueFromRepository();
     comp.continueToTriggers();
     expect(comp.step()).toBe('triggers');
   });
 
   it('needs no deploy key for HTTPS repositories', () => {
     const getSSHKey = vi.fn(() => of('ssh-ed25519 AAAA'));
-    const fixture = render({}, {}, { getSSHKey });
+    const fixture = render(WIZARD, {}, { getSSHKey });
     const comp = fixture.componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
@@ -216,7 +230,7 @@ describe('ConnectRepositoryComponent', () => {
 
   it('refuses a cron schedule with the wrong number of fields', () => {
     const createTask = vi.fn(() => of({ id: 't1', name: 'app', url: '' }));
-    const comp = render({}, { createTask }).componentInstance;
+    const comp = render(WIZARD, { createTask }).componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
     comp.continueToTriggers();
@@ -227,7 +241,7 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it('follows later URL edits until the user names the task', () => {
-    const comp = render({}, {}).componentInstance;
+    const comp = render(WIZARD, {}).componentInstance;
     comp.repositoryChanged('file:///etc');
     expect(comp.form.display_name).toBe('');
     comp.repositoryChanged('git://gradient.local/states');
@@ -239,7 +253,7 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it('refuses an invalid wildcard before the next step', () => {
-    const comp = render({}, {}).componentInstance;
+    const comp = render(WIZARD, {}).componentInstance;
     comp.repositoryChanged('ssh://git@forgejo.example.com/acme/my-app.git');
     comp.form.wildcard = 'packages.#';
     comp.continueFromRepository();
@@ -248,7 +262,7 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it('stays on the last step and shows the reason when creating fails', () => {
-    const fixture = render({}, { createTask: () => throwError(() => new ApiError('Task name taken', 409)) });
+    const fixture = render(WIZARD, { createTask: () => throwError(() => new ApiError('Task name taken', 409)) });
     const comp = fixture.componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
@@ -261,7 +275,7 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it('marks the empty display name and name fields on submit', () => {
-    const fixture = render({}, {});
+    const fixture = render(WIZARD, {});
     fixture.componentInstance.continueFromRepository();
     fixture.detectChanges();
     const errors = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.field-error')).map((e) => e.textContent?.trim());
@@ -269,24 +283,15 @@ describe('ConnectRepositoryComponent', () => {
     expect(fixture.componentInstance.step()).toBe('repository');
   });
 
-  it('shows the project readiness before the task exists, since creating it starts the first evaluation', () => {
-    const getProjectReadiness = vi.fn(() => of(MISSING_CACHE));
-    const el = render({}, {}, { getProjectReadiness }).nativeElement as HTMLElement;
-    expect(getProjectReadiness).toHaveBeenCalledWith('acme');
-    expect(el.querySelector('[data-testid="readiness-cache"]')?.textContent).toContain('None writable');
-    expect(el.querySelector('[data-testid="no-cache-banner"]')).toBeNull();
-  });
-
-  it('shows the no-access state instead of the form to a role that cannot create tasks, without a request', () => {
-    const getProjectReadiness = vi.fn(() => of(MISSING_CACHE));
-    const el = render({}, {}, { getProjectReadiness }, ['viewProject']).nativeElement as HTMLElement;
+  it('shows the no-access state instead of any form to a role that cannot create tasks', () => {
+    const el = render({}, {}, {}, ['viewProject']).nativeElement as HTMLElement;
     expect(el.querySelector('#connect-repo')).toBeNull();
+    expect(el.querySelector('app-add-repository')).toBeNull();
     expect(el.querySelector('gr-load-state')?.textContent).toContain('Only the members with Write or Admin on this project can view this.');
-    expect(getProjectReadiness).not.toHaveBeenCalled();
   });
 
   it('tells a visitor of a public project who can connect a repository, without permission names', () => {
-    const el = render({}, {}, {}, []).nativeElement as HTMLElement;
+    const el = render(WIZARD, {}, {}, []).nativeElement as HTMLElement;
     expect(el.querySelector('gr-load-state')?.textContent).toContain('Only the members of this project can view this.');
     expect(el.querySelector('gr-load-state')?.textContent).not.toContain('permission');
   });
@@ -296,7 +301,7 @@ describe('ConnectRepositoryComponent', () => {
       base_url: 'https://forgejo.example.com', repository_fit: { fits: true, can_be_selected: true } } as GitHostConnectionSummary;
     const other = { ...fits, id: 'c2', repository_fit: { fits: false, can_be_selected: false, reason: 'Other host' } };
     const createTask = vi.fn(() => of({ id: 't1', name: 'app', url: '' }));
-    const fixture = render({}, { createTask, getRepository: () => of({ repository: 'r', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }) }, {}, undefined, undefined, [fits, other]);
+    const fixture = render(WIZARD, { createTask, getRepository: () => of({ repository: 'r', chain: taskRepositoryStatusRepositoryReadableWithoutGitHostConnection }) }, {}, undefined, undefined, [fits, other]);
     const comp = fixture.componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
@@ -309,7 +314,7 @@ describe('ConnectRepositoryComponent', () => {
   it('does not offer or preselect connections on another host than the repository', () => {
     const forgejoConnectionOnDifferentHost = { id: 'c3', name: 'forge', display_name: 'Forge', owner: { type: 'project', name: 'acme' }, git_host_type: 'forgejo',
       base_url: 'https://other.example.com', repository_fit: { fits: false, can_be_selected: false, reason: 'Different host' } } as GitHostConnectionSummary;
-    const fixture = render({}, {}, {}, undefined, undefined, [forgejoConnectionOnDifferentHost]);
+    const fixture = render(WIZARD, {}, {}, undefined, undefined, [forgejoConnectionOnDifferentHost]);
     const comp = fixture.componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
@@ -320,7 +325,7 @@ describe('ConnectRepositoryComponent', () => {
   it('discards the connection list that a newer request replaced', () => {
     const requests = [new Subject<GitHostConnectionSummary[]>(), new Subject<GitHostConnectionSummary[]>()];
     const list = vi.fn(() => requests[list.mock.calls.length - 1]);
-    const comp = render({}, {}, {}, undefined, undefined, [], list).componentInstance;
+    const comp = render(WIZARD, {}, {}, undefined, undefined, [], list).componentInstance;
     comp.repositoryChanged('https://forgejo.example.com/acme/app');
     comp.continueFromRepository();
     comp.loadConnections();
@@ -331,7 +336,7 @@ describe('ConnectRepositoryComponent', () => {
 
   it('shows a failed connection list with a retry instead of an empty list', () => {
     const list = vi.fn(() => throwError(() => new Error('boom')));
-    const fixture = render({}, {}, {}, undefined, undefined, [], list);
+    const fixture = render(WIZARD, {}, {}, undefined, undefined, [], list);
     fixture.componentInstance.repositoryChanged('https://forgejo.example.com/acme/app');
     fixture.componentInstance.continueFromRepository();
     fixture.detectChanges();
@@ -343,15 +348,15 @@ describe('ConnectRepositoryComponent', () => {
   });
 
   it("shows which GitHub accounts don't have the app and offers a new connection for other hosts", () => {
-    const github = render({}, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], undefined, { githubAppEnabled: true });
+    const github = render(WIZARD, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], undefined, { githubAppEnabled: true, githubAppInstallUrl: 'https://github.com/apps/gradient-ci/installations/new' });
     github.componentInstance.repositoryChanged('https://github.com/acme/app');
     github.componentInstance.continueFromRepository();
     github.detectChanges();
     const githubEl = github.nativeElement as HTMLElement;
-    expect(githubEl.querySelector('[data-testid="no-connection"]')?.textContent).toContain('install the GitHub App on acme');
+    expect(githubEl.querySelector('[data-testid="no-connection"]')?.textContent).toContain('acme has no GitHub App installed');
     expect(githubEl.querySelector('[data-testid="new-connection"]')).toBeNull();
     TestBed.resetTestingModule();
-    const forgejo = render({}, {}, {}, ['createTask', 'manageIntegrations']);
+    const forgejo = render(WIZARD, {}, {}, ['createTask', 'manageIntegrations']);
     forgejo.componentInstance.repositoryChanged('https://forgejo.example.com/acme/app');
     forgejo.componentInstance.continueFromRepository();
     forgejo.detectChanges();
@@ -362,12 +367,12 @@ describe('ConnectRepositoryComponent', () => {
     const installUrl = 'https://github.com/apps/gradient-ci/installations/new';
 
     function gitHostStep(config: object, superuser: boolean, list = vi.fn(() => of<GitHostConnectionSummary[]>([]))) {
-      const fixture = render({}, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], list, config, superuser);
+      const fixture = render(WIZARD, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], list, config, superuser);
       fixture.componentInstance.repositoryChanged('https://github.com/acme/app');
       fixture.componentInstance.continueFromRepository();
       fixture.detectChanges();
       const el = fixture.nativeElement as HTMLElement;
-      return { el, list, notice: el.querySelector('[data-testid="no-connection"]')?.textContent ?? '', link: el.querySelector<HTMLAnchorElement>('[data-testid="github-app-install"]') };
+      return { el, list, step: fixture.componentInstance.step(), notice: el.querySelector('[data-testid="no-connection"]')?.textContent ?? '', link: el.querySelector<HTMLAnchorElement>('[data-testid="github-app-install"]') };
     }
 
     it('shows when the server has no GitHub App', () => {
@@ -395,10 +400,10 @@ describe('ConnectRepositoryComponent', () => {
       expect(link?.getAttribute('href')).toBe(installUrl);
     });
 
-    it('identifies the instance admin as the person who can install a GitHub App without a public install page', () => {
-      const { notice, link } = gitHostStep({ githubAppEnabled: true, githubAppInstallUrl: null }, false);
-      expect(notice).toContain('An instance admin can install the GitHub App on acme');
-      expect(link).toBeNull();
+    it('skips the Git Host step when nobody in the wizard can install the GitHub App', () => {
+      const { step, notice } = gitHostStep({ githubAppEnabled: true, githubAppInstallUrl: null }, false);
+      expect(step).toBe('triggers');
+      expect(notice).toBe('');
     });
 
     it('Save input only on exit through the link for the GitHub App', () => {
@@ -425,7 +430,7 @@ describe('ConnectRepositoryComponent', () => {
     it('Restore saved input once at the step that the user left', () => {
       const list = vi.fn(() => of<GitHostConnectionSummary[]>([]));
       saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
-      const comp = render({}, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], list).componentInstance;
+      const comp = render(WIZARD, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], list).componentInstance;
       expect(comp.step()).toBe('git-host');
       expect(comp.form).toEqual(expect.objectContaining({ repository: 'https://github.com/acme/app', display_name: 'App', wildcard: 'checks.**', branch: 'main', polling: false }));
       expect(list).toHaveBeenCalled();
@@ -434,11 +439,11 @@ describe('ConnectRepositoryComponent', () => {
 
     it('Delete saved input from another project or a project without access', () => {
       saveProjectWizardDraftToSessionStorage({ project: 'other', step: 'git-host', form: savedForm, selectedConnectionId: null });
-      expect(render({}, {}).componentInstance.step()).toBe('repository');
+      expect(render(WIZARD, {}).componentInstance.step()).toBe('repository');
       expect(readConnectRepositoryWizardInputFromSessionStorage()).toBeNull();
       TestBed.resetTestingModule();
       saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
-      expect(render({}, {}, {}, []).componentInstance.step()).toBe('repository');
+      expect(render(WIZARD, {}, {}, []).componentInstance.step()).toBe('repository');
       expect(readConnectRepositoryWizardInputFromSessionStorage()).toBeNull();
     });
 
@@ -446,7 +451,7 @@ describe('ConnectRepositoryComponent', () => {
       const fits = { id: 'c1', name: 'github', display_name: 'GitHub', owner: { type: 'instance' }, git_host_type: 'github',
         base_url: 'https://github.com', repository_fit: { fits: true, can_be_selected: true } } as GitHostConnectionSummary;
       saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: 'gone' });
-      expect(render({}, {}, {}, undefined, undefined, [fits]).componentInstance.selectedConnectionId()).toBe('c1');
+      expect(render(WIZARD, {}, {}, undefined, undefined, [fits]).componentInstance.selectedConnectionId()).toBe('c1');
     });
 
     function saveGitHostStepInputAndRenderWizardWithOneGithubAppInstallation(
@@ -457,7 +462,7 @@ describe('ConnectRepositoryComponent', () => {
       const installation = { id: 'c1', name: 'github', display_name: 'GitHub', owner, git_host_type: 'github',
         account_login: 'acme', repository_fit: { fits: true, can_be_selected: true, linked_account_can_grant: linkedAccountCanGrant } } as GitHostConnectionSummary;
       saveProjectWizardDraftToSessionStorage({ project: 'acme', step: 'git-host', form: savedForm, selectedConnectionId: null });
-      const fixture = render({}, {}, {}, undefined, undefined, [installation], undefined, {}, superuser);
+      const fixture = render(WIZARD, {}, {}, undefined, undefined, [installation], undefined, {}, superuser);
       fixture.detectChanges();
       return fixture.nativeElement as HTMLElement;
     }
@@ -529,7 +534,7 @@ describe('ConnectRepositoryComponent', () => {
     });
 
     it('Clear saved input on wizard cancel', () => {
-      const fixture = render({}, {});
+      const fixture = render(WIZARD, {});
       fixture.componentInstance.saveWizardInputAndStepToSessionStorage();
       const cancel = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll<HTMLAnchorElement>('a')).find((a) => a.textContent?.includes('Back'))!;
       vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);

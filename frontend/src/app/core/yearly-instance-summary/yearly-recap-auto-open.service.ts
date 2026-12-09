@@ -5,12 +5,17 @@
  */
 
 import { Injectable, effect, inject, signal, untracked } from '@angular/core';
-import { EMPTY, type Observable, catchError, of, tap } from 'rxjs';
+import { EMPTY, type Observable, catchError, map, of, tap } from 'rxjs';
 import type { YearlyRecapResponse } from '@core/models';
 import { ApiService } from '@core/services/api.service';
 import { AuthService } from '@core/services/auth.service';
 import { NotifyService } from '@core/services/notify.service';
 import { WhatsNewService } from '@core/whats-new/whats-new.service';
+
+function hasRecapActivity(recap: YearlyRecapResponse | null | undefined): recap is YearlyRecapResponse {
+  const totals = recap?.statistics.totals;
+  return !!(totals?.evaluations || totals?.builds || totals?.exec_jobs);
+}
 
 @Injectable({ providedIn: 'root' })
 export class YearlyRecapAutoOpenService {
@@ -32,7 +37,8 @@ export class YearlyRecapAutoOpenService {
     });
     effect(() => {
       const recap = this.recap();
-      if (!recap || recap.opened || this.hasAutoOpenedThisRecap || this.whatsNew.open()) return;
+      const returningUser = !!this.auth.user()?.last_seen_version;
+      if (!recap || recap.opened || !returningUser || this.hasAutoOpenedThisRecap || this.whatsNew.open()) return;
       this.hasAutoOpenedThisRecap = true;
       this.open.set(true);
     });
@@ -57,11 +63,12 @@ export class YearlyRecapAutoOpenService {
     const userId = this.recapLoadedForUserId;
     if (userId === null) return EMPTY;
     return this.api.get<YearlyRecapResponse | null>('user/yearly-recap').pipe(
+      map((recap) => (hasRecapActivity(recap) ? recap : null)),
       tap((recap) => {
         if (this.recapLoadedForUserId !== userId || recap?.year === this.recap()?.year) return;
         this.hasAutoOpenedThisRecap = false;
         this.hasSentRecapOpenedRequest = false;
-        this.recap.set(recap ?? null);
+        this.recap.set(recap);
         if (!recap) this.open.set(false);
       }),
     );
@@ -78,7 +85,7 @@ export class YearlyRecapAutoOpenService {
       .get<YearlyRecapResponse | null>('user/yearly-recap')
       .pipe(catchError(() => of(null)))
       .subscribe((recap) => {
-        if (this.recapLoadedForUserId === userId) this.recap.set(recap ?? null);
+        if (this.recapLoadedForUserId === userId) this.recap.set(hasRecapActivity(recap) ? recap : null);
       });
   }
 }

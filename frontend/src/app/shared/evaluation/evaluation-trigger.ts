@@ -8,7 +8,7 @@ import type { TriggerType } from '@core/models';
 
 export function getCiTriggerTypeLabel(type: TriggerType): string {
   switch (type) {
-    case 'polling': return 'Polling';
+    case 'polling': return 'New commits';
     case 'reporter_push': return 'Push';
     case 'reporter_pull_request': return 'Pull request';
     case 'time': return 'Schedule (cron)';

@@ -449,7 +449,7 @@ describe('BoardJobDetailComponent - pending route', () => {
       '/project/sandbox',
       '/project/sandbox/task/oktask?eval=e1',
       '/project/sandbox/log/e1',
-      '/project/sandbox/caches',
+      '/project/sandbox/caches?next=%2F',
     ]));
   });
 

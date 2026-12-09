@@ -24,7 +24,9 @@ import { OwnerTeamSelectComponent } from './owner-team-select.component';
 import { dialogFormChangesSinceOpen } from './unsaved-changes';
 import { injectRevealFirstInvalid } from './reveal-invalid';
 
-const EMPTY_PROJECT: MakeProjectRequest = { name: '', display_name: '', description: '', public: false };
+type ProjectForm = MakeProjectRequest & { name: string; display_name: string };
+
+const EMPTY_PROJECT: ProjectForm = { name: '', display_name: '', description: '', public: false };
 
 @Component({
   selector: 'app-create-project-dialog',
@@ -78,7 +80,7 @@ export class CreateProjectDialogComponent {
     { label: 'Public', value: true },
   ];
   protected names = nameAvailability((name) => this.projects.checkProjectNameAvailable(name));
-  protected project: MakeProjectRequest = { ...EMPTY_PROJECT };
+  protected project: ProjectForm = { ...EMPTY_PROJECT };
   protected creating = signal(false);
   protected error = signal<string | null>(null);
   protected submitAttempted = signal(false);

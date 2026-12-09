@@ -12,6 +12,9 @@ import type { Mock } from 'vitest';
 import { DashboardComponent } from './dashboard.component';
 import { signal } from '@angular/core';
 import { AuthService } from '@core/services/auth.service';
+import { ConfigService } from '@core/services/config.service';
+import { ProjectsService } from '@core/services/projects.service';
+import { TasksService } from '@core/services/tasks.service';
 import { DashboardService } from '@core/services/dashboard.service';
 import { StarsService } from '@core/services/stars.service';
 import { PendingUserDecisionsService } from '@core/services/pending-invites.service';
@@ -22,7 +25,7 @@ type RailStub = { projects: unknown[]; caches: unknown[] };
 
 let service: Record<'rail' | 'stats' | 'tasks' | 'activity', Mock>;
 
-function configure(rail: RailStub | Observable<RailStub>, pendingRequests = 0, recap: YearlyRecapResponse | null = null) {
+function configure(rail: RailStub | Observable<RailStub>, pendingRequests = 0, recap: YearlyRecapResponse | null = null, canCreateProject = true) {
   service = {
     rail: vi.fn(() => (rail instanceof Observable ? rail : of(rail))),
     stats: vi.fn(() => of({ cpu_time_ms: 0, cpu_time_ms_7d: 0, builds_completed: 0, cache_size_bytes: 0, workers: { used_build_slot_count: 0, total_build_slots: 0 }, queue_wait_p50_ms: 0 })),
@@ -36,14 +39,17 @@ function configure(rail: RailStub | Observable<RailStub>, pendingRequests = 0, r
       { provide: PendingUserDecisionsService, useValue: { count: () => pendingRequests } },
       { provide: StarsService, useValue: { set: () => of(true), changed$: NEVER } },
       { provide: DashboardService, useValue: service },
-      { provide: AuthService, useValue: { user: signal(null) } },
+      { provide: AuthService, useValue: { user: signal(null), isAuthenticated: () => true } },
+      { provide: ConfigService, useValue: { createProject: 'everyone', canCreate: () => canCreateProject } },
+      { provide: ProjectsService, useValue: {} },
+      { provide: TasksService, useValue: {} },
       { provide: YearlyRecapAutoOpenService, useValue: { recap: signal(recap), reopenRecapSlideShowFromDashboardCard: () => undefined } },
     ],
   });
 }
 
-function render(rail: RailStub | Observable<RailStub>, pendingRequests = 0, recap: YearlyRecapResponse | null = null) {
-  configure(rail, pendingRequests, recap);
+function render(rail: RailStub | Observable<RailStub>, pendingRequests = 0, recap: YearlyRecapResponse | null = null, canCreateProject = true) {
+  configure(rail, pendingRequests, recap, canCreateProject);
   const f = TestBed.createComponent(DashboardComponent);
   f.detectChanges();
   f.detectChanges();
@@ -62,18 +68,19 @@ async function renderAtUrl(url: string) {
 }
 
 describe('DashboardComponent', () => {
-  it('routes a new user to the first steps only', () => {
+  it('leads a new user with the repository URL input only', () => {
     const root = render({ projects: [], caches: [] });
-    expect(root.querySelector('app-dashboard-start')).not.toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"] app-add-repository')).not.toBeNull();
     expect(root.querySelector('app-dashboard-task-table')).toBeNull();
     expect(root.querySelector('app-dashboard-stats')).toBeNull();
     expect(root.querySelector('app-dashboard-rail')?.classList).toContain('hidden');
   });
 
-  it('sends the cache step to the cache list, where a user can create a cache or find a public one', () => {
-    const root = render({ projects: [], caches: [] });
-    const hrefs = Array.from(root.querySelectorAll('app-dashboard-start a')).map((a) => a.getAttribute('href'));
-    expect(hrefs).toContain('/caches');
+  it('tells a new user without permission to create projects whom to ask instead of offering the URL input', () => {
+    const root = render({ projects: [], caches: [] }, 0, null, false);
+    const start = root.querySelector('[data-testid="dashboard-start"]');
+    expect(start?.querySelector('app-add-repository')).toBeNull();
+    expect(start?.textContent).toContain('Ask a project administrator to add this account to a project.');
   });
 
   it('shows the router blocks once the user has something', () => {
@@ -81,21 +88,36 @@ describe('DashboardComponent', () => {
     for (const sel of ['app-dashboard-stats', 'app-dashboard-task-table', 'app-dashboard-activity', 'app-dashboard-rail']) {
       expect(root.querySelector(sel)).not.toBeNull();
     }
-    expect(root.querySelector('app-dashboard-start')).toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"]')).toBeNull();
   });
 
-  it('shows where to start while the user has caches but no project', () => {
+  it('puts the repository URL above the stats for a returning user who may create projects', () => {
+    const project = { name: 'p', display_name: 'P', starred: false, tier: 'member', status: null, task_count: 1 };
+    const root = render({ projects: [project], caches: [] });
+    const layout = root.querySelector('.layout')!;
+    expect(layout.firstElementChild?.getAttribute('data-testid')).toBe('dashboard-repository-url');
+    expect(layout.querySelector('#add-repository-url')).not.toBeNull();
+  });
+
+  it('leaves the repository URL off the dashboard of a returning user who may not create projects', () => {
+    const project = { name: 'p', display_name: 'P', starred: false, tier: 'member', status: null, task_count: 1 };
+    const root = render({ projects: [project], caches: [] }, 0, null, false);
+    expect(root.querySelector('app-add-repository')).toBeNull();
+    expect(root.querySelector('app-dashboard-task-table')).not.toBeNull();
+  });
+
+  it('leads with the repository URL input while the user has caches but no project', () => {
     const root = render({ projects: [], caches: [{ name: 'c', display_name: 'C', starred: false, nar_count: 0 }] });
     expect(root.querySelector('app-dashboard-stats')).toBeNull();
     expect(root.querySelector('app-dashboard-task-table')).toBeNull();
-    expect(root.querySelector('app-dashboard-start')).not.toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"] app-add-repository')).not.toBeNull();
   });
 
   it('loads the router blocks alongside the rail instead of waiting for it', () => {
     const root = render(NEVER);
     expect(root.querySelector('app-dashboard-stats')).not.toBeNull();
     expect(root.querySelector('app-dashboard-task-table')).not.toBeNull();
-    expect(root.querySelector('app-dashboard-start')).toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"]')).toBeNull();
     expect(root.querySelector('gr-loading-spinner')).toBeNull();
   });
 
@@ -179,10 +201,16 @@ describe('DashboardComponent', () => {
   });
 
   it('Display the Gradient Wrapped card while a recap is present', () => {
-    expect(render({ projects: [], caches: [] }).querySelector('app-dashboard-yearly-recap-card section')).toBeNull();
+    const rail = { projects: [{ name: 'p', display_name: 'P', starred: false, tier: 'member' as const, status: null, task_count: 1 }], caches: [] };
+    expect(render(rail).querySelector('app-dashboard-yearly-recap-card section')).toBeNull();
     TestBed.resetTestingModule();
     const recap = { year: 2026, created_at: '2026-12-01T00:00:00', data_since: '2026-01-01', opened: true, statistics: {} };
-    const root = render({ projects: [], caches: [] }, 0, recap);
+    const root = render(rail, 0, recap);
     expect(root.querySelector('app-dashboard-yearly-recap-card')?.textContent).toContain('Your Gradient Wrapped 2026');
+  });
+
+  it('keeps the Gradient Wrapped card away from the first steps of a new user', () => {
+    const recap = { year: 2026, created_at: '2026-12-01T00:00:00', data_since: '2026-01-01', opened: true, statistics: {} };
+    expect(render({ projects: [], caches: [] }, 0, recap).querySelector('app-dashboard-yearly-recap-card')).toBeNull();
   });
 });

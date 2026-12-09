@@ -14,7 +14,7 @@
         </span>
         @if (s.packages.total) {
           <span>
-            {{ plural(s.packages.total, 'package') }} (entry points)@if (totalBuildCount(); as builds) {
+            {{ plural(s.packages.total, 'package') }}@if (totalBuildCount(); as builds) {
               · <a [routerLink]="links.evaluationLog(project, ev.id)">{{ plural(builds, 'build') }}</a>
             }
           </span>

@@ -220,6 +220,15 @@ impl ImportWaits {
     }
 }
 
+pub(crate) fn import_failure_reason(status: BuildStatus) -> &'static str {
+    match status {
+        BuildStatus::FailedTimeout => "its build timed out",
+        BuildStatus::DependencyFailed => "a dependency of the needed build failed",
+        BuildStatus::Aborted | BuildStatus::Skipped => "the build did not complete",
+        _ => "its build failed",
+    }
+}
+
 fn outcome(
     wait: &ImportWait,
     statuses: &HashMap<DerivationBuildId, BuildStatus>,
@@ -235,7 +244,7 @@ fn outcome(
             failed = Some(ImportOutcome::Failed {
                 drv_path: build.drv_path.clone(),
                 build_id: build.build_id.to_string(),
-                status: format!("{status:?}"),
+                status: import_failure_reason(status).into(),
             });
         }
     }
@@ -293,7 +302,7 @@ mod tests {
             ImportOutcome::Failed {
                 drv_path: "b.drv".into(),
                 build_id: b.build_id.to_string(),
-                status: "DependencyFailed".into(),
+                status: "a dependency of the needed build failed".into(),
             }
         );
         assert!(waits.is_empty());

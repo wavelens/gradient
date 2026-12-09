@@ -8,7 +8,7 @@ import { ChangeDetectionStrategy, Component, computed, inject, signal, viewChild
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { EMPTY } from 'rxjs';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
-import { ButtonComponent, MessageBannerComponent } from '@gradient/ui/ui';
+import { ButtonComponent, EmptyStateComponent, MessageBannerComponent } from '@gradient/ui/ui';
 import { PendingUserDecisionsService } from '@core/services/pending-invites.service';
 import { links } from '@shared/routing';
 import { plural } from '@shared/text';
@@ -17,8 +17,8 @@ import { DashboardStatsComponent } from './stats/dashboard-stats.component';
 import { DashboardTaskTableComponent } from './task-table/dashboard-task-table.component';
 import { DashboardActivityComponent } from './activity/dashboard-activity.component';
 import { DashboardRailComponent } from './rail/dashboard-rail.component';
-import { NoticeBannersComponent } from '@shared/ui';
-import { DashboardStartComponent } from './start/dashboard-start.component';
+import { NoticeBannersComponent, entityKindToIconName } from '@shared/ui';
+import { AddRepositoryComponent, injectCanCreateProject } from '@shared/forms';
 import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard-yearly-recap-card.component';
 
 @Component({
@@ -33,7 +33,8 @@ import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard
     DashboardTaskTableComponent,
     DashboardActivityComponent,
     DashboardRailComponent,
-    DashboardStartComponent,
+    AddRepositoryComponent,
+    EmptyStateComponent,
     DashboardYearlyRecapCardComponent,
   ],
   templateUrl: './dashboard.component.html',
@@ -46,6 +47,8 @@ export class DashboardComponent {
   protected readonly pending = inject(PendingUserDecisionsService);
   protected readonly links = links;
   protected readonly plural = plural;
+  protected readonly entityKindToIconName = entityKindToIconName;
+  protected readonly canCreateProject = injectCanCreateProject();
 
   private stats = viewChild(DashboardStatsComponent);
   private tasks = viewChild(DashboardTaskTableComponent);

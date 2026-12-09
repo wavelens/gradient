@@ -42,10 +42,10 @@
         [class.selected]="selectedSection() === 'messages'"
         [class.has-errors]="errorMessages().length > 0"
       >
-        <button type="button" class="sidebar-row-link" aria-label="Messages"
+        <button type="button" class="sidebar-row-link" aria-label="Evaluation messages"
                 [attr.aria-pressed]="selectedSection() === 'messages'"
                 (click)="selectEvaluationSection()"></button>
-        <span class="sidebar-item-label">Messages</span>
+        <span class="sidebar-item-label">Evaluation messages</span>
         @if (errorMessages().length > 0) {
           <gr-badge severity="danger">{{ errorMessages().length }}</gr-badge>
         }
@@ -107,7 +107,7 @@
                 <span class="sidebar-group-count">{{ plural(group.builds.length, 'build') }}</span>
               </button>
               @for (build of group.collapsed ? [] : group.builds; track build.id) {
-                @let buildRowLabel = buildDisplayName(build.name) + (build.ifd ? ' (import from derivation: evaluation waited for this build)' : '');
+                @let buildRowLabel = buildDisplayName(build.name) + (build.ifd ? ' (built during evaluation)' : '');
                 <div
                   class="build-item"
                   [style.--build-status-color]="buildStatusColor(getBuildRowDisplayStatus(build))"
@@ -124,10 +124,11 @@
                           (keydown.arrowup)="$event.preventDefault(); selectAdjacentBuild(build.id, -1)"></button>
                   <span class="build-dot"></span>
                   @let nameParts = splitNameHeadAndTail(buildDisplayName(build.name));
-                  <span class="build-name"><span class="build-name-head">{{ nameParts.head }}</span><span class="build-name-tail">{{ nameParts.tail }}</span></span>
-                  @if (build.ifd) { <gr-badge severity="info">IFD</gr-badge> }
                   @let statusLabel = buildOutcomeLabel(getBuildRowDisplayStatus(build));
-                  @if (statusLabel !== group.label) { <span class="build-status-label">{{ statusLabel }}</span> }
+                  <span class="build-text">
+                    <span class="build-name"><span class="build-name-head">{{ nameParts.head }}</span><span class="build-name-tail">{{ nameParts.tail }}</span></span>
+                    @if (statusLabel !== group.label) { <span class="build-status-label">{{ statusLabel }}</span> }
+                  </span>
                   @if (getBuildElapsed(build)) {
                     <span class="build-elapsed" [class.build-elapsed--running]="getBuildRowDisplayStatus(build) === 'Building'">{{ getBuildElapsed(build) }}</span>
                   }
@@ -217,16 +218,16 @@
         @if (missingBuildId()) {
           <gr-message-banner type="warning">The linked build does not belong to this evaluation.</gr-message-banner>
         }
-        @if (selectedSection() !== 'messages' && selectedBuild(); as build) {
-          @if (getBuildRowDisplayStatus(build) !== build.status) {
-            <gr-message-banner type="info">This evaluation ended before the build finished. The build continued in
-              @if (build.continued_in_evaluation; as continuedIn) {
-                <a [routerLink]="links.evaluationLog(projectName, continuedIn)">a newer evaluation</a>.
-              } @else {
-                a newer evaluation.
-              }
-            </gr-message-banner>
-          }
+        @if (selectedSection() !== 'messages' && selectedBuild()?.continued_in_evaluation; as continued) {
+          <gr-message-banner type="info">
+            @let continues = continued.other_evaluation_finished ? 'continued' : 'continues';
+            @if (continued.project && continued.evaluation) {
+              Another evaluation {{ continues }} this build:
+              <a [routerLink]="links.evaluationLog(continued.project, continued.evaluation, { build: continued.build })">{{ continued.project === projectName ? 'newer evaluation' : 'evaluation in ' + continued.project }}</a>.
+            } @else {
+              An evaluation of another project {{ continues }} this build.
+            }
+          </gr-message-banner>
         }
         @if (ev.status === 'Waiting' && selectedSection() !== 'messages' && selectedBuildId()) {
           <gr-waiting-notice banner [reason]="ev.waiting_reason" [project]="projectName" [access]="waitingAccess()" [pendingJobLink]="pendingJobLink()" />
@@ -302,7 +303,7 @@
           <gr-loading-spinner message="Loading log..." />
         } @else if (logRequestError(); as error) {
           <gr-load-state flat [error]="error" errorTitle="Failed to load log" (retry)="retryLog()" />
-        } @else if (selectedBuild()?.status === 'Queued') {
+        } @else if (selectedBuild() && getBuildRowDisplayStatus(selectedBuild()!) === 'Queued') {
           <div class="queued-hint">
             <gr-icon name="schedule" class="queued-icon" size="xl" />
             <span class="queued-title">Build Queued</span>

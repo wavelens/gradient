@@ -13,8 +13,10 @@ use crate::extractors::Query;
 use crate::helpers::ok_json;
 use axum::extract::State;
 use axum::{Extension, Json};
+use gradient_api_types::BuildStatusCounts;
 use gradient_core::ServerState;
 use gradient_db::dashboard::{entry_point_outcomes, task_facts};
+use gradient_db::task_board::{BuildStatusCountsCache, cached_build_status_counts};
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
@@ -57,12 +59,19 @@ async fn outcomes_for<C: ConnectionTrait>(
     }
     let mut outcomes: HashMap<EvaluationId, Outcomes> =
         ids.iter().map(|id| (*id, Outcomes::default())).collect();
-    outcomes.extend(
-        entry_point_outcomes(db, &ids)
-            .await?
-            .into_iter()
-            .map(|(id, (ok, failing, total))| (id, Outcomes { ok, failing, total })),
-    );
+    outcomes.extend(entry_point_outcomes(db, &ids).await?.into_iter().map(
+        |(id, (ok, failing, skipped, total))| {
+            (
+                id,
+                Outcomes {
+                    ok,
+                    failing,
+                    skipped,
+                    total,
+                },
+            )
+        },
+    ));
     Ok(outcomes)
 }
 
@@ -84,8 +93,31 @@ async fn attach_history<C: ConnectionTrait>(
     Ok(())
 }
 
+async fn attach_build_counts<C: ConnectionTrait>(
+    db: &C,
+    build_status_counts: &BuildStatusCountsCache,
+    rows: &mut [TaskRow],
+) -> Result<(), DbErr> {
+    let latest: Vec<(EvaluationId, i64)> = rows
+        .iter()
+        .filter_map(|r| r.latest.as_ref().map(|l| (l.id, l.graph_version)))
+        .collect();
+    let mut by_latest = cached_build_status_counts(db, build_status_counts, &latest).await?;
+    for row in rows.iter_mut() {
+        if let Some(l) = &row.latest {
+            let mut counts = BuildStatusCounts::default();
+            for (status, n) in by_latest.remove(&l.id).unwrap_or_default() {
+                counts.add(status, n);
+            }
+            row.latest_evaluation_build_counts = Some(counts);
+        }
+    }
+    Ok(())
+}
+
 pub async fn load_page<C: ConnectionTrait>(
     db: &C,
+    build_status_counts: &BuildStatusCountsCache,
     user: UserId,
     filter: Option<Filter>,
     paging: Paging,
@@ -112,6 +144,7 @@ pub async fn load_page<C: ConnectionTrait>(
         .take(paging.limit)
         .collect();
     attach_history(db, &mut page, history).await?;
+    attach_build_counts(db, build_status_counts, &mut page).await?;
     Ok(TasksPage {
         filter,
         counts,
@@ -126,7 +159,7 @@ pub async fn load_page<C: ConnectionTrait>(
     operation_id = "getDashboardTasks",
     tag = "dashboard",
     summary = "Ranked task table of the current user",
-    description = "Tasks of the viewer's projects plus starred tasks of public projects, PR-triggered evaluations excluded.\nRanked by tier (`starred_active`, `active`, `starred`, `team`, `member`), then newest latest evaluation first.\nActive means a non-PR evaluation in the last 14 days. `counts` always covers every task; `total` is the number of tasks matching `filter`.\nTasks with a failed latest evaluation or a failed entrypoint appear under the failing filter. Tasks with an aborted latest evaluation don't count as failing.",
+    description = "Tasks of the viewer's projects plus starred tasks of public projects, PR-triggered evaluations excluded.\nRanked by tier (`starred_active`, `active`, `starred`, `team`, `member`), then newest latest evaluation first.\nActive means a non-PR evaluation in the last 14 days. `counts` always covers every task; `total` is the number of tasks matching `filter`.\nUse `failing` to filter for tasks whose latest evaluation failed, or tasks with entry points that failed or were blocked by a dependency failure. Tasks whose latest evaluation was cancelled don't count as failed. Use `latest_evaluation_build_counts` to get counts of all builds in the latest evaluation by status, same as the task page.",
     params(TasksQuery),
     responses((status = OK, description = "One page of ranked tasks", body = TasksPage), WebError)
 )]
@@ -139,6 +172,7 @@ pub async fn get_tasks(
     Ok(ok_json(
         load_page(
             &state.web_db,
+            &state.memory.build_status_counts,
             user.id,
             q.filter,
             paging,
@@ -181,6 +215,7 @@ mod tests {
                 "latest_created_at",
                 Value::ChronoDateTime(latest.map(|_| created_at)),
             ),
+            ("latest_graph_version", Value::BigInt(latest.map(|_| 1))),
             ("previous_id", Value::Uuid(previous)),
             ("recent_14d", Value::BigInt(Some(0))),
             ("speed_ms", Value::BigInt(None)),
@@ -195,6 +230,7 @@ mod tests {
 
         let page = load_page(
             &db,
+            &gradient_core::build_status_counts(),
             UserId::now_v7(),
             None,
             Paging::from_query(None, None),
@@ -218,6 +254,7 @@ mod tests {
 
         let page = load_page(
             &db,
+            &gradient_core::build_status_counts(),
             UserId::now_v7(),
             Some(Filter::All),
             Paging::from_query(Some(9), None),
@@ -240,6 +277,7 @@ mod tests {
 
         let page = load_page(
             &db,
+            &gradient_core::build_status_counts(),
             UserId::now_v7(),
             None,
             Paging::from_query(None, None),
@@ -264,11 +302,13 @@ mod tests {
                 vec![task],
                 Vec::<BTreeMap<&str, Value>>::new(),
                 Vec::<BTreeMap<&str, Value>>::new(),
+                Vec::<BTreeMap<&str, Value>>::new(),
             ])
             .into_connection();
 
         let page = load_page(
             &db,
+            &gradient_core::build_status_counts(),
             UserId::now_v7(),
             Some(Filter::All),
             Paging::from_query(None, None),
@@ -279,7 +319,10 @@ mod tests {
 
         let row = &page.tasks[0];
         assert_eq!(row.delta, Some(0));
-        assert_eq!(row.entry_points, Some(Outcomes::default()));
+        assert_eq!(
+            row.latest_evaluation_build_counts,
+            Some(BuildStatusCounts::default())
+        );
         assert!(row.history.is_empty());
     }
 }

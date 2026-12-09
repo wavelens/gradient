@@ -740,9 +740,13 @@ pub async fn handle(cmd: Commands, out: Output) {
                 .create(
                     &project,
                     MakeTaskRequest {
-                        name: TaskName::try_from(name.clone()).unwrap_or_else(|e| out.fail(e)),
-                        display_name: TaskDisplayName::try_from(input.get("Display Name"))
-                            .unwrap_or_else(|e| out.fail(e)),
+                        name: Some(
+                            TaskName::try_from(name.clone()).unwrap_or_else(|e| out.fail(e)),
+                        ),
+                        display_name: Some(
+                            TaskDisplayName::try_from(input.get("Display Name"))
+                                .unwrap_or_else(|e| out.fail(e)),
+                        ),
                         description: input.get("Description"),
                         repository,
                         wildcard: input.get("Wildcard"),

@@ -130,6 +130,12 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             };
             errors.push(field(key), message);
         }
+        if connection.auto_add_project.is_some() && !is_github {
+            errors.push(
+                field("auto_add_project"),
+                "Only connections with git_host_type 'github' can set auto_add_project.",
+            );
+        }
         if connection.installation_id.is_some()
             && !(is_github && owner == Some(GitHostConnectionOwner::Instance))
         {

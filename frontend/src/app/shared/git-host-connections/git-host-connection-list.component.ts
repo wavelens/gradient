@@ -5,6 +5,7 @@
  */
 
 import { ChangeDetectionStrategy, Component, Injector, OnInit, afterNextRender, computed, inject, input, signal, viewChild } from '@angular/core';
+import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import {
   BadgeComponent,
@@ -14,6 +15,8 @@ import {
   LoadStateComponent,
   MenuComponent,
   type MenuItem,
+  SelectComponent,
+  type SelectOption,
 } from '@gradient/ui/ui';
 import {
   AccessState,
@@ -26,6 +29,7 @@ import {
 } from '@core/models';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { NotifyService } from '@core/services/notify.service';
+import { ProjectsService } from '@core/services/projects.service';
 import { ConfirmService } from '@shared/confirm';
 import { AccessService } from '@shared/access/access.service';
 import { ItemSettingsButtonComponent } from '@shared/access/item-settings-button.component';
@@ -42,6 +46,7 @@ import { RepositoryGrantsComponent } from './repository-grants.component';
   selector: 'app-git-host-connection-list',
   standalone: true,
   imports: [
+    FormsModule,
     RouterLink,
     BadgeComponent,
     ButtonComponent,
@@ -50,6 +55,7 @@ import { RepositoryGrantsComponent } from './repository-grants.component';
     LoadStateComponent,
     MenuComponent,
     RelativeTimePipe,
+    SelectComponent,
     IncomingDeliveriesComponent,
     GitHostConnectionDialogComponent,
     GitHostOAuthReturnBannerComponent,
@@ -63,6 +69,7 @@ import { RepositoryGrantsComponent } from './repository-grants.component';
 export class GitHostConnectionListComponent implements OnInit {
   private api = inject(GitHostConnectionsApi);
   private notify = inject(NotifyService);
+  private projects = inject(ProjectsService);
   private confirm = inject(ConfirmService);
   private route = inject(ActivatedRoute);
   private injector = inject(Injector);
@@ -94,6 +101,8 @@ export class GitHostConnectionListComponent implements OnInit {
   linkedId = signal<string | null>(null);
   menuItems = signal<MenuItem[]>([]);
   expandedRepositoryGrantsConnectionId = signal<string | null>(null);
+  projectSelectOptions = signal<SelectOption[] | null>(null);
+  updatingConnectionId = signal<string | null>(null);
 
   writable = computed(() => this.accessService.isWritable(this.access()));
   private shownConnections = computed(() => {
@@ -117,6 +126,7 @@ export class GitHostConnectionListComponent implements OnInit {
         this.connections.set(list);
         this.loading.set(false);
         this.scrollToLinkedConnection();
+        if (list.some((connection) => this.canChooseProjectForNewRepos(connection))) this.loadProjectSelectOptions();
       },
       error: (error: unknown) => {
         this.loadError.set(error);
@@ -141,6 +151,34 @@ export class GitHostConnectionListComponent implements OnInit {
   getRowAccessState(connection: GitHostConnectionSummary): AccessState | null {
     if (!this.isOwn(connection) || !connection.can_manage || connection.git_host_type === 'github') return null;
     return { managed: connection.managed ?? false, canEdit: this.writable(), canTrigger: false };
+  }
+
+  canChooseProjectForNewRepos(connection: GitHostConnectionSummary): boolean {
+    return connection.git_host_type === 'github' && this.canManageRow(connection);
+  }
+
+  getAutoAddProjectOptions(connection: GitHostConnectionSummary): SelectOption[] {
+    const projects = this.projectSelectOptions() ?? [];
+    const current = connection.auto_add_project;
+    const options = current && !projects.some((option) => option['value'] === current) ? [...projects, { label: current, value: current }] : projects;
+    return [{ label: 'Off', value: null }, ...options];
+  }
+
+  setAutoAddProject(connection: GitHostConnectionSummary, project: string | null): void {
+    if ((connection.auto_add_project ?? null) === project || this.updatingConnectionId()) return;
+    this.updatingConnectionId.set(connection.id);
+    this.api.patch(this.gitHostConnectionOwner(), connection.id, { auto_add_project: project }).subscribe({
+      next: () => {
+        this.updatingConnectionId.set(null);
+        this.connections.update((list) => list.map((c) => (c.id === connection.id ? { ...c, auto_add_project: project } : c)));
+        this.notify.success(project ? `New flake repositories go to ${project}` : 'Stopped adding new repositories');
+      },
+      error: (error: unknown) => {
+        this.updatingConnectionId.set(null);
+        this.notify.failure("Couldn't change the project for new repositories", error);
+        this.load();
+      },
+    });
   }
 
   canReadDeliveries(connection: GitHostConnectionSummary): boolean {
@@ -239,6 +277,19 @@ export class GitHostConnectionListComponent implements OnInit {
         this.connections.update((list) => list.filter((c) => c.id !== connection.id));
         this.notify.success('Git host connection deleted');
       });
+  }
+
+  private loadProjectSelectOptions(): void {
+    if (this.projectSelectOptions()) return;
+    this.projects.getAllProjects().subscribe({
+      next: (projects) =>
+        this.projectSelectOptions.set(
+          projects
+            .filter((project) => !project.managed && project.permissions.includes('createTask'))
+            .map((project) => ({ label: project.display_name || project.name, value: project.name })),
+        ),
+      error: () => this.projectSelectOptions.set([]),
+    });
   }
 
   private scrollToLinkedConnection(): void {

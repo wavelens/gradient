@@ -126,7 +126,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     const ev = this.evaluation();
     return ev ? phaseProgress(ev.status, this.liveProgress(), ev.progress) : null;
   });
-  thunkRow = computed(() => thunkProgress(this.progress(), this.evaluation()?.expected_thunks));
+  thunkRow = computed(() => thunkProgress(this.progress(), this.evaluation()?.expected_thunks, this.duration()));
   fetchRows = computed(() => {
     const p = this.progress();
     return p?.kind === 'fetching' ? p.inputs : [];
@@ -447,8 +447,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
     { key: 'aborted', label: buildOutcomeLabel('Aborted'), members: ['aborted'], phase: 'aborted' },
     { key: 'queued', label: buildOutcomeLabel('Queued'), members: ['queued'], phase: 'queued' },
     { key: 'completed', label: buildOutcomeLabel('Completed'), members: ['completed'], phase: 'success' },
-    { key: 'substituted', label: buildOutcomeLabel('Substituted'), members: ['substituted'], phase: 'success' },
-    { key: 'skipped', label: buildOutcomeLabel('Skipped'), members: ['skipped'], phase: 'aborted' },
+    { key: 'not-built', label: 'From cache or skipped', members: ['substituted', 'skipped'], phase: 'aborted' },
     { key: 'other', label: 'Other', members: [], phase: 'aborted' },
   ];
 
@@ -497,9 +496,9 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
       case 'Substituted': return 'substituted';
       case 'Building': return 'building';
       case 'Queued':
-      case 'Created': return 'queued';
+      case 'Created':
+      case 'FailedTransient': return 'queued';
       case 'FailedPermanent':
-      case 'FailedTransient':
       case 'FailedTimeout': return 'failed';
       case 'DependencyFailed': return 'dependencyfailed';
       case 'Aborted': return 'aborted';
@@ -1005,6 +1004,7 @@ export class EvaluationLogComponent implements OnInit, OnDestroy {
   private fetchBuildAndScheduleReconnectIfQueuedOrBuilding(buildId: string): void {
     const scheduleReconnect = () => {
       if (this.selectedBuildId() !== buildId) return;
+      if (!this.isRunning()) return this.buildIdWithEndedLogStream.set(null);
       this.buildIdWithEndedLogStream.set(buildId);
       const delay = Math.min(1000 * 2 ** this.buildLogStreamReconnectAttemptsSinceLastOutput, 30_000);
       this.buildLogStreamReconnectAttemptsSinceLastOutput++;

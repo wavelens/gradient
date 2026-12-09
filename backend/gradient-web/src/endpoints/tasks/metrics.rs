@@ -252,7 +252,7 @@ pub async fn get_entry_point_metrics(
             evaluation_id: evaluation.id,
             build_id: build_job.id,
             created_at: evaluation.created_at,
-            build_status: shared_build.status.for_api(),
+            build_status: gradient_db::build_jobs::build_status(build_job, shared_build),
             build_time_ms,
             output_size_bytes: metrics.output_size_bytes,
             closure_size_bytes: metrics.closure_size_bytes,

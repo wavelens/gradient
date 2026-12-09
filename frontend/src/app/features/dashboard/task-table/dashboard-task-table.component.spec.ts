@@ -9,7 +9,11 @@ import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angul
 import { BehaviorSubject, NEVER, Observable, Subject, of, throwError } from 'rxjs';
 import { DashboardTaskTableComponent } from './dashboard-task-table.component';
 import { DashboardService } from '@core/services/dashboard.service';
-import { TaskRow, TasksPage } from '@core/models';
+import { BuildStatusCounts, TaskRow, TasksPage } from '@core/models';
+
+const builds = (counts: Partial<BuildStatusCounts>): BuildStatusCounts => ({
+  completed: 0, failed: 0, building: 0, queued: 0, substituted: 0, aborted: 0, dependency_failed: 0, ...counts,
+});
 
 const row = (task: string): TaskRow => ({
   project: 'infra',
@@ -20,7 +24,7 @@ const row = (task: string): TaskRow => ({
   active: true,
   tier: 'active',
   latest: { id: 'e1', status: 'Failed', commit: 'a1b2c3d4', created_at: '2026-09-23T10:00:00' },
-  entry_points: { ok: 41, failing: 4, total: 45 },
+  latest_evaluation_build_counts: builds({ completed: 41, failed: 4 }),
   delta: 3,
   speed_ms: 840_000,
   history: [],
@@ -90,21 +94,22 @@ describe('DashboardTaskTableComponent', () => {
     expect(root.querySelector('gr-status-icon')?.getAttribute('data-phase')).toBe('waiting');
   });
 
-  it('names failed entry points next to the passed count in danger text and on the phone meta line', async () => {
+  it('names failed builds next to the built count in danger text and on the phone meta line', async () => {
     const { f, root } = render(null, () => of(PAGE));
     await settle(f);
     const passed = root.querySelector('gr-row .value')!;
     expect(passed.querySelector('b')?.textContent).toBe('41 of 45');
     expect(passed.querySelector('b')?.classList).not.toContain('failing');
-    expect(passed.querySelector('small.failing')?.textContent).toBe('4 failed');
-    expect(root.querySelector('.meta .passed-on-phone')?.textContent).toContain('41 of 45 entry points passed · 4 failed');
+    expect(passed.querySelector('small.tally-failed')?.textContent).toBe('4 failed');
+    expect(root.querySelector('.meta .passed-on-phone')?.textContent?.replace(/\s+/g, ' ').trim()).toBe('41 of 45 4 failed');
+    expect(root.querySelector('.meta .passed-on-phone .tally-failed')?.textContent).toBe('4 failed');
     expect(root.querySelector('.meta code')?.getAttribute('title')).toBe('a1b2c3d4');
   });
 
   it('leaves the passed count and average time empty for a waiting evaluation', async () => {
     const waiting = row('hosts');
     waiting.latest = { ...waiting.latest!, status: 'Waiting' };
-    const { f, root } = render(null, () => of({ ...PAGE, tasks: [{ ...waiting, entry_points: { ok: 0, failing: 0, total: 0 } }] }));
+    const { f, root } = render(null, () => of({ ...PAGE, tasks: [{ ...waiting, latest_evaluation_build_counts: builds({}) }] }));
     await settle(f);
     const values = Array.from(root.querySelectorAll('gr-row .value')).map((c) => c.textContent?.trim());
     expect(values).toEqual(['', '']);
@@ -112,7 +117,7 @@ describe('DashboardTaskTableComponent', () => {
   });
 
   it('names an evaluation error in place of the passed count and average time', async () => {
-    const evaluationError = { ...row('hosts'), entry_points: { ok: 0, failing: 0, total: 0 }, delta: 0 };
+    const evaluationError = { ...row('hosts'), latest_evaluation_build_counts: builds({}), delta: 0 };
     const { f, root } = render(null, () => of({ ...PAGE, tasks: [evaluationError] }));
     await settle(f);
     const values = Array.from(root.querySelectorAll('gr-row .value')).map((c) => c.textContent?.trim());
@@ -120,7 +125,7 @@ describe('DashboardTaskTableComponent', () => {
   });
 
   it('shows only the status for an aborted newest evaluation, not its partial ratio and time', async () => {
-    const aborted = { ...row('hosts'), entry_points: { ok: 1, failing: 0, total: 3 } };
+    const aborted = { ...row('hosts'), latest_evaluation_build_counts: builds({ completed: 1, queued: 2 }) };
     aborted.latest = { ...aborted.latest!, status: 'Aborted' };
     const { f, root } = render(null, () => of({ ...PAGE, tasks: [aborted] }));
     await settle(f);
@@ -129,14 +134,14 @@ describe('DashboardTaskTableComponent', () => {
   });
 
   it('marks a deactivated task without evaluations as disabled', async () => {
-    const deactivated = { ...row('hosts'), active: false, latest: null, entry_points: null };
+    const deactivated = { ...row('hosts'), active: false, latest: null, latest_evaluation_build_counts: null };
     const { f, root } = render(null, () => of({ ...PAGE, tasks: [deactivated] }));
     await settle(f);
     expect(root.querySelector('gr-row .meta')?.textContent?.trim()).toBe('Inactive');
   });
 
   it('puts a neutral icon in the status slot of a task that never ran', async () => {
-    const neverRun = { ...row('hosts'), latest: null, entry_points: null };
+    const neverRun = { ...row('hosts'), latest: null, latest_evaluation_build_counts: null };
     const { f, root } = render(null, () => of({ ...PAGE, tasks: [neverRun, row('docs')] }));
     await settle(f);
     const [first, second] = Array.from(root.querySelectorAll('gr-row'));
@@ -207,12 +212,12 @@ describe('DashboardTaskTableComponent', () => {
   it('passed and duration labels appear once in header row', () => {
     const { root } = render(null, () => of(PAGE));
     const header = Array.from(root.querySelectorAll('.columns span')).map((s) => s.textContent?.trim());
-    expect(header).toEqual(['', 'entry points', 'average time']);
+    expect(header).toEqual(['', 'builds', 'average time']);
     const values = Array.from(root.querySelectorAll('gr-row .value')).map((c) => [
       c.querySelector('b')?.textContent?.trim(),
       c.querySelector('small.sr-only')?.textContent?.trim(),
     ]);
-    expect(values).toEqual([['41 of 45', 'Entry points passed'], ['14m 00s', 'average time']]);
+    expect(values).toEqual([['41 of 45', 'builds built'], ['14m 00s', 'average time']]);
   });
 
   it('names the project and task by display name and shows slugs only in the hover title', () => {
@@ -220,6 +225,23 @@ describe('DashboardTaskTableComponent', () => {
     expect(row.querySelector<HTMLElement>('.name')!.title).toBe('Infrastructure / hosts build (infra/hosts)');
     expect(row.querySelector('.name')!.textContent).not.toContain('infra ');
     expect(row.querySelector('a.row-link')!.getAttribute('href')).toBe('/project/infra/task/hosts');
+  });
+
+  it('shows the name once when the task has the name of its project', () => {
+    const same = { ...row('hosts'), project_display_name: 'treefmt-nix', task_display_name: 'treefmt-nix' };
+    const shown = render(null, () => of({ ...PAGE, tasks: [same] })).root.querySelector<HTMLElement>('gr-row .name')!;
+    expect(shown.textContent?.trim()).toBe('treefmt-nix');
+    expect(shown.title).toBe('treefmt-nix (infra/hosts)');
+  });
+
+  it('counts builds blocked by a failed dependency apart from failed builds', async () => {
+    const blocked = { ...row('hosts'), latest_evaluation_build_counts: builds({ dependency_failed: 224 }) };
+    const { f, root } = render(null, () => of({ ...PAGE, tasks: [blocked] }));
+    await settle(f);
+    const passed = root.querySelector('gr-row .value')!;
+    expect(passed.querySelector('small.tally-failed')).toBeNull();
+    expect(passed.querySelector('small.tally-blocked')?.textContent).toBe('224 blocked');
+    expect(root.querySelector('.meta .passed-on-phone .tally-blocked')?.textContent).toBe('224 blocked');
   });
 
   it('stretches one link over the row that opens the task', () => {

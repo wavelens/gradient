@@ -5,7 +5,7 @@
  */
 
 use crate::access::{Caller, ProjectItemAccessRequirement};
-use crate::authorization::{MaybeApiKey, MaybeUser};
+use crate::authorization::{ApiKeyContext, MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult};
 use crate::extractors::{Path, Query};
 use crate::helpers::ok_json;
@@ -14,6 +14,7 @@ use crate::store_paths::original_text;
 use axum::extract::State;
 use axum::{Extension, Json};
 use gradient_core::ServerState;
+use gradient_db::WebDb;
 use gradient_db::lookup::{by_id, by_ids};
 use gradient_types::input::vec_to_hex;
 use gradient_types::*;
@@ -21,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::shared_build_reuse_after_evaluation_abort::is_build_continued_after_aborted_evaluation_finished;
 use super::types::{
     BuildItem, BuildsQuery, EvaluationMessageResponse, EvaluationResponse, PaginatedBuilds,
 };
@@ -30,7 +30,7 @@ use crate::endpoints::evals::types::entry_point_brief_from_row_and_build_status;
 use crate::endpoints::evals::types::evaluation_message_response_from_message_row_and_entry_point_ids;
 use crate::endpoints::evals::types::new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration;
 use crate::endpoints::tasks::EvaluationTriggerSummary;
-use gradient_api_types::NixChannelPin;
+use gradient_api_types::{ContinuedEvaluation, NixChannelPin};
 use gradient_db::evaluation_channel_pins;
 use gradient_entity::build::BuildStatus;
 
@@ -94,20 +94,19 @@ pub async fn get_evaluation(
         vec![]
     } else {
         let drv_ids: Vec<DerivationId> = ep_rows.iter().map(|ep| ep.derivation).collect();
-        let status_by_drv: HashMap<DerivationId, gradient_entity::build::BuildStatus> =
-            gradient_db::derivation_builds::of_derivations(&state.web_db, &drv_ids)
-                .await?
-                .into_iter()
-                .map(|a| (a.derivation, a.status))
-                .collect();
+        let status_by_drv = gradient_db::build_jobs::evaluation_build_statuses(
+            &state.web_db,
+            evaluation.id,
+            &drv_ids,
+        )
+        .await?;
         ep_rows
             .into_iter()
             .map(|ep| {
                 let build_status = status_by_drv
                     .get(&ep.derivation)
-                    .cloned()
-                    .unwrap_or(gradient_entity::build::BuildStatus::Queued)
-                    .for_api();
+                    .copied()
+                    .unwrap_or(BuildStatus::Queued);
                 entry_point_brief_from_row_and_build_status(ep, build_status)
             })
             .collect()
@@ -221,6 +220,39 @@ pub async fn get_evaluation(
     Ok(Json(res))
 }
 
+fn continued_by_another_evaluation(job: &MBuildJob, shared_build: &MDerivationBuild) -> bool {
+    job.status_at_evaluation_end.is_some_and(|saved| {
+        matches!(saved, BuildStatus::Aborted | BuildStatus::DependencyFailed)
+            && saved != shared_build.status
+    })
+}
+
+async fn continued_evaluations_visible_to_caller(
+    db: &WebDb,
+    caller: Caller<'_>,
+    api_key: Option<&ApiKeyContext>,
+    evaluations: HashSet<EvaluationId>,
+) -> WebResult<HashMap<EvaluationId, Option<String>>> {
+    let mut visible = HashMap::with_capacity(evaluations.len());
+    for evaluation in evaluations {
+        let project = match EvalAccessContext::load(
+            db,
+            evaluation,
+            caller,
+            api_key,
+            ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
+        )
+        .await
+        {
+            Ok(ctx) => Some(ctx.project_name),
+            Err(WebError::NotFound(..)) => None,
+            Err(e) => return Err(e),
+        };
+        visible.insert(evaluation, project);
+    }
+    Ok(visible)
+}
+
 fn status_rank(status: BuildStatus) -> u32 {
     use gradient_entity::build::BuildStatus::*;
     match status {
@@ -308,7 +340,8 @@ pub async fn get_evaluation_builds(
         .iter()
         .filter_map(|j| {
             let drv = derivations.get(&j.derivation)?;
-            let status = shared_builds.get(&j.derivation_build)?.status.for_api();
+            let status =
+                gradient_db::build_jobs::build_status(j, shared_builds.get(&j.derivation_build)?);
             let layer = layers.get(&j.derivation).copied().unwrap_or(0);
             Some((status_rank(status), layer, drv.name.as_str(), j, status))
         })
@@ -373,27 +406,28 @@ pub async fn get_evaluation_builds(
         &page_shared_build_ids,
     )
     .await?;
-    let continued_shared_build_ids: Vec<DerivationBuildId> = page_shared_build_ids
+    let continued_shared_build_ids: Vec<DerivationBuildId> = page_slice
         .iter()
-        .copied()
-        .filter(|id| {
-            shared_builds.get(id).is_some_and(|build| {
-                is_build_continued_after_aborted_evaluation_finished(&evaluation, build)
-            })
+        .filter(|(_, _, _, j, _)| {
+            shared_builds
+                .get(&j.derivation_build)
+                .is_some_and(|build| continued_by_another_evaluation(j, build))
         })
+        .map(|(_, _, _, j, _)| j.derivation_build)
         .collect();
-    let continued_in = match evaluation.task {
-        Some(task) => {
-            gradient_db::build_jobs::newest_other_non_aborted_evaluation_by_shared_build_id(
-                &state.web_db,
-                task,
-                evaluation.id,
-                &continued_shared_build_ids,
-            )
-            .await?
-        }
-        None => HashMap::new(),
-    };
+    let continued_in = gradient_db::build_jobs::newest_build_jobs_in_later_evaluations(
+        &state.web_db,
+        &evaluation,
+        &continued_shared_build_ids,
+    )
+    .await?;
+    let continued_evaluations = continued_evaluations_visible_to_caller(
+        &state.web_db,
+        Caller::from(&maybe_user),
+        api_key.as_ref(),
+        continued_in.values().map(|job| job.evaluation).collect(),
+    )
+    .await?;
 
     let mut page = Vec::with_capacity(page_slice.len());
     for (_, layer, _, j, status) in &page_slice {
@@ -403,7 +437,10 @@ pub async fn get_evaluation_builds(
         let shared_build = shared_builds
             .get(&j.derivation_build)
             .expect("shared build hydrated above");
-        let attempt = attempts.get(&j.derivation_build);
+        let attempt = attempts.get(&j.derivation_build).filter(|_| {
+            j.status_at_evaluation_end
+                .is_none_or(|saved| saved == shared_build.status)
+        });
         let build_time_ms = attempt.and_then(|a| a.duration_ms());
 
         page.push(BuildItem {
@@ -418,7 +455,15 @@ pub async fn get_evaluation_builds(
             depth: *layer,
             prioritized: with_qos.contains(&j.derivation_build),
             ifd: drv.ifd,
-            continued_in_evaluation: continued_in.get(&j.derivation_build).copied(),
+            continued_in_evaluation: continued_in.get(&j.derivation_build).and_then(|job| {
+                let project = continued_evaluations.get(&job.evaluation)?;
+                Some(ContinuedEvaluation {
+                    project: project.clone(),
+                    evaluation: project.as_ref().map(|_| job.evaluation),
+                    build: project.as_ref().map(|_| job.id),
+                    other_evaluation_finished: job.status_at_evaluation_end.is_some(),
+                })
+            }),
             entry_points: entry_points.get(&j.derivation).cloned().unwrap_or_default(),
         });
     }

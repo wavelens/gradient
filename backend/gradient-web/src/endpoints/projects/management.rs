@@ -10,9 +10,14 @@ use crate::access::{
 };
 use crate::api_spec::ProjectPath;
 use crate::audit::{Audit, changed_fields};
-use crate::authorization::MaybeApiKey;
+use crate::authorization::{ApiKeyContext, MaybeApiKey};
 use crate::endpoints::access::{TeamNameAndDisplayName, team_names};
 use crate::endpoints::membership::load_permission_mask_by_role_id;
+use crate::endpoints::projects::project_creation::{
+    after_create_from_repository_commit, create_repository_task_cache_and_evaluation,
+    resolve_project_names,
+};
+use crate::endpoints::tasks::management::parse_task_repository_url;
 use crate::endpoints::teams::grants::{
     apply_owner_team_grant_change_to_workers,
     ensure_caller_can_remove_grant_removed_by_project_owner_team_change, grant_workers,
@@ -20,9 +25,9 @@ use crate::endpoints::teams::grants::{
 use crate::endpoints::teams::management::lookup_team_id_by_name_if_user_is_team_admin_or_superuser;
 use crate::error::{WebError, WebResult, require_create_permission};
 use crate::extractors::{JsonBody, Query};
-use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json, paginate};
+use crate::helpers::{OptionExt, ok_json, paginate};
 use crate::names::{ProjectDisplayName, ProjectName};
-use crate::permissions::{Permission, PermissionMask, mask_to_vec};
+use crate::permissions::{Permission, PermissionMask, mask_grants, mask_to_vec};
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
 use crate::scope::{ProjectScope, Readable, RequiresUnmanaged, can};
@@ -32,17 +37,19 @@ use gradient_types::events::EventOwner;
 use gradient_types::events::audit::Action;
 
 pub use gradient_api_types::{
-    MakeProjectRequest, PatchProjectRequest, ProjectResponse, ProjectSummary,
+    CreateProjectResponse, MakeProjectRequest, PatchProjectRequest, ProjectResponse, ProjectSummary,
 };
 use gradient_core::ServerState;
+use gradient_db::WebDb;
 use gradient_db::lookup::by_id;
 use gradient_db::projects::ProjectEvaluationProgressCounts;
+use gradient_db::teams::grants::OwnerTeamGrantChange;
 use gradient_scheduler::Scheduler;
 use gradient_sources::generate_ssh_key;
 use gradient_types::consts::BASE_ROLE_ADMIN_ID;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::TransactionTrait;
+use sea_orm::{DatabaseTransaction, TransactionTrait};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -221,9 +228,9 @@ pub async fn get(
     operation_id = "createProject",
     tag = "projects",
     summary = "Create project",
-    description = "Create a new project for the current user. The response fields list the project UUID, the project name, and the URL of the web page for the project. A signed-in session can call this endpoint. An API key with `createProject` and no project pinning can also call this endpoint. Use the `owner_team` field to name the team where the caller is Admin. Place the project in that team. Members of that team receive the default role for members of team projects.",
+    description = "Create a new project for the current user. Response fields include the UUID of the project, the project name, and the URL of the web page for the project. Response fields also include the name of the new task for a request with `repository_url`. A signed-in session can call this endpoint. An API key with `createProject` and no pinned project can also call this endpoint. Include `createTask`, `manageSubscriptions`, and `triggerEvaluation` in the API key for a request with `repository_url`. Set `owner_team` to a team where the caller is Admin. Put the project in that team. Members of that team receive the default role for members of the team project. The caller can omit `name` and `display_name` for a request with `repository_url`. Both names use the repository name as the default. Names that are already in use get a suffix such as `-2` or `-3`. Gradient can create one task for the repository of the project. The default wildcard and the default trigger apply to that task. Gradient can subscribe the project for read/write to the oldest active cache that the caller can manage. Gradient can create a cache for the caller if no such cache is available and the caller can create one. The queue can receive the first evaluation of the task. Gradient cannot create anything for an invalid repository URL. Set `name` and `display_name` for a request without `repository_url`.",
     request_body = MakeProjectRequest,
-    responses((status = OK, description = "Project created", body = CreatedEntityResponse), WebError)
+    responses((status = OK, description = "Project created", body = CreateProjectResponse), WebError)
 )]
 pub async fn put(
     state: State<Arc<ServerState>>,
@@ -232,24 +239,16 @@ pub async fn put(
     Extension(scheduler): Extension<Arc<Scheduler>>,
     Extension(MaybeApiKey(api_key)): Extension<MaybeApiKey>,
     JsonBody(body): JsonBody<MakeProjectRequest>,
-) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
-    if let Some(key) = api_key.as_ref()
-        && !key.may_create_projects()
-    {
-        return Err(if key.project.is_none() && key.cache_pin.is_none() {
-            AccessRefusal::MissingServerWidePermission(Permission::CreateProject).into()
-        } else {
-            SharedRefusal::MissingPermission.into()
-        });
+) -> WebResult<Json<BaseResponse<CreateProjectResponse>>> {
+    ensure_can_create_project(&state, &user, api_key.as_ref())?;
+    if body.repository_url.is_some() {
+        ensure_can_create_project_from_repository_url(api_key.as_ref())?;
     }
-    require_create_permission(state.config.permissions.create_project, &user)?;
-
-    let existing_project =
-        gradient_db::projects::by_name(&state.web_db, body.name.as_str()).await?;
-
-    if existing_project.is_some() {
-        return Err(WebError::already_exists(Resource::ProjectName));
-    }
+    let repository = body
+        .repository_url
+        .as_deref()
+        .map(parse_task_repository_url)
+        .transpose()?;
 
     let owner_team = match body.owner_team.as_deref() {
         Some(name) => Some(
@@ -266,13 +265,14 @@ pub async fn put(
         })?;
 
     let tx = state.web_db.inner().begin().await?;
-
-    let project = gradient_db::rows::insert::<EProject, _>(
+    let names =
+        resolve_project_names(&tx, body.name, body.display_name, repository.as_ref()).await?;
+    let created = insert_project_with_memberships(
         &tx,
         MProject {
             id: ProjectId::now_v7(),
-            name: body.name.to_string(),
-            display_name: body.display_name.trim().to_string(),
+            name: names.name,
+            display_name: names.display_name,
             description: body.description.trim().to_string(),
             public_key,
             private_key,
@@ -284,31 +284,136 @@ pub async fn put(
             ..Default::default()
         },
     )
-    .await
-    .map_err(|e| WebError::from_db_err(e, Resource::ProjectName))?;
+    .await?;
+    let repository_start = match body.repository_url {
+        Some(repository_url) => Some(
+            create_repository_task_cache_and_evaluation(
+                &tx,
+                &state,
+                &audit,
+                &user,
+                api_key.as_ref(),
+                &created.project,
+                repository_url,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    tx.commit().await?;
+
+    let project = record_project_creation_and_reauthenticate_workers(
+        &state.web_db,
+        &scheduler,
+        &audit,
+        created,
+    )
+    .await;
+    let repository_task_name = repository_start
+        .as_ref()
+        .map(|start| start.task.name.clone());
+    if let Some(repository_start) = repository_start {
+        after_create_from_repository_commit(&state, &scheduler, &audit, repository_start).await;
+    }
+
+    let url = frontend_page_urls::project(&state.config.server.frontend_url, &project.name);
+    Ok(ok_json(CreateProjectResponse {
+        id: project.id.to_string(),
+        name: project.name,
+        url,
+        repository_task_name,
+    }))
+}
+
+fn ensure_can_create_project_from_repository_url(api_key: Option<&ApiKeyContext>) -> WebResult<()> {
+    let Some(key) = api_key else {
+        return Ok(());
+    };
+    let missing = [
+        Permission::CreateTask,
+        Permission::ManageSubscriptions,
+        Permission::TriggerEvaluation,
+    ]
+    .into_iter()
+    .find(|permission| !mask_grants(key.mask, *permission));
+    match missing {
+        Some(permission) => Err(AccessRefusal::MissingServerWidePermission(permission).into()),
+        None => Ok(()),
+    }
+}
+
+fn ensure_can_create_project(
+    state: &ServerState,
+    user: &MUser,
+    api_key: Option<&ApiKeyContext>,
+) -> WebResult<()> {
+    if let Some(key) = api_key
+        && !key.may_create_projects()
+    {
+        return Err(if key.project.is_none() && key.cache_pin.is_none() {
+            AccessRefusal::MissingServerWidePermission(Permission::CreateProject).into()
+        } else {
+            SharedRefusal::MissingPermission.into()
+        });
+    }
+    require_create_permission(state.config.permissions.create_project, user)
+}
+
+pub(crate) struct NewProjectWithGrants {
+    pub project: MProject,
+    owner_grant: OwnerTeamGrantChange,
+    worker_grants: Vec<MTeamProject>,
+}
+
+pub(crate) async fn insert_project_with_memberships(
+    tx: &DatabaseTransaction,
+    project: MProject,
+) -> WebResult<NewProjectWithGrants> {
+    let project = gradient_db::rows::insert::<EProject, _>(tx, project)
+        .await
+        .map_err(|e| WebError::from_db_err(e, Resource::ProjectName))?;
 
     gradient_db::rows::insert::<EProjectUser, _>(
-        &tx,
+        tx,
         MProjectUser {
             id: ProjectUserId::now_v7(),
             project: project.id,
-            user: user.id,
+            user: project.created_by,
             role: BASE_ROLE_ADMIN_ID,
         },
     )
     .await?;
 
-    let owner_grant =
-        gradient_db::teams::grants::upsert_project_owner_team_grant(&tx, project.id, owner_team)
-            .await?;
+    let owner_grant = gradient_db::teams::grants::upsert_project_owner_team_grant(
+        tx,
+        project.id,
+        project.owner_team,
+    )
+    .await?;
     let worker_grants =
         gradient_db::teams::grants::insert_worker_grants_for_teams_that_grant_workers_on_every_new_project(
-            &tx, project.id,
+            tx, project.id,
         )
         .await?;
 
-    tx.commit().await?;
+    Ok(NewProjectWithGrants {
+        project,
+        owner_grant,
+        worker_grants,
+    })
+}
 
+pub(crate) async fn record_project_creation_and_reauthenticate_workers(
+    db: &WebDb,
+    scheduler: &Scheduler,
+    audit: &Audit,
+    created: NewProjectWithGrants,
+) -> MProject {
+    let NewProjectWithGrants {
+        project,
+        owner_grant,
+        worker_grants,
+    } = created;
     audit
         .write(
             Action::ProjectCreate,
@@ -319,23 +424,16 @@ pub async fn put(
 
     // A connected worker is learning about the new project only when it re-auths.
     if let Err(e) =
-        apply_owner_team_grant_change_to_workers(&state.web_db, &scheduler, project.id, owner_grant)
-            .await
+        apply_owner_team_grant_change_to_workers(db, scheduler, project.id, owner_grant).await
     {
         tracing::warn!(project = %project.id, error = %e, "Failed to read the workers of the team to request re-authentication for the new project");
     }
     for grant in worker_grants {
-        if let Err(e) = grant_workers(&state.web_db, &scheduler, grant.team, project.id).await {
+        if let Err(e) = grant_workers(db, scheduler, grant.team, project.id).await {
             tracing::warn!(team = %grant.team, error = %e, "Failed to read the workers of the team to request re-authentication for the new project");
         }
     }
-
-    let url = frontend_page_urls::project(&state.config.server.frontend_url, &project.name);
-    Ok(ok_json(CreatedEntityResponse::new(
-        project.id,
-        project.name,
-        url,
-    )))
+    project
 }
 
 type PaginatedPublicProjectSummary = Paginated<PublicProjectSummary>;

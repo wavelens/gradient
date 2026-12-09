@@ -73,13 +73,34 @@ export function groupEntryPoints(
   for (const failure of failed) add(failure.eval, undefined, { kind: 'failed', key: `failed:${failure.eval}`, failure });
   for (const entry of entryPoints) add(entry.eval, entry.architecture, { kind: 'build', key: entry.id, entry });
 
-  return [...sets].sort(([a], [b]) => Number(isOtherSet(a)) - Number(isOtherSet(b))).map(([set, members]) => {
-    const tail = sharedTail(members);
-    return {
-      title: headingOf(set),
-      rows: members.map(({ row, path }) => ({ ...row, label: withoutTail(path, tail).join('.') })),
-    };
+  const ranked = [...sets].map(([set, members]) => {
+    const rows = [...members].sort((a, b) => packageRowRank(a.row) - packageRowRank(b.row));
+    return { set, rows, rank: packageRowRank(rows[0].row) };
   });
+  return ranked
+    .sort((a, b) => a.rank - b.rank || Number(isOtherSet(a.set)) - Number(isOtherSet(b.set)))
+    .map(({ set, rows }) => {
+      const tail = sharedTail(rows);
+      return {
+        title: headingOf(set),
+        rows: rows.map(({ row, path }) => ({ ...row, label: withoutTail(path, tail).join('.') })),
+      };
+    });
+}
+
+function packageRowRank(row: Row): number {
+  if (row.kind === 'failed') return 0;
+  switch (row.entry.build_status) {
+    case 'FailedPermanent':
+    case 'FailedTimeout':
+      return 0;
+    case 'DependencyFailed':
+      return 1;
+    case 'Building':
+      return 2;
+    default:
+      return 3;
+  }
 }
 
 // A failure can stop partway down the path, so built rows alone decide the shared tail.

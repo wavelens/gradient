@@ -49,8 +49,11 @@ impl CacheSubscriptionMode {
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub struct MakeProjectRequest {
-    pub name: ProjectName,
-    pub display_name: ProjectDisplayName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<ProjectName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<ProjectDisplayName>,
+    #[serde(default)]
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<bool>,
@@ -58,6 +61,17 @@ pub struct MakeProjectRequest {
     pub hide_build_requests: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_team: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+pub struct CreateProjectResponse {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_task_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]

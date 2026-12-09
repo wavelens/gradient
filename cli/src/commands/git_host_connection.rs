@@ -539,6 +539,7 @@ pub async fn run_git_host_connection_subcommand(
                 secret: settings.secret,
                 receives_events: settings.receives_events,
                 reports_status: settings.reports_status,
+                auto_add_project: None,
             };
             let updated = connections
                 .update(&owner, &id, &body)

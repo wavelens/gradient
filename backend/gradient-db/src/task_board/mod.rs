@@ -29,15 +29,16 @@ struct EvalStatusCountRow {
 }
 
 crate::sql! {
-    BUILD_STATUS_COUNTS_BY_EVALUATION = "SELECT bj.evaluation AS evaluation, db.status AS status, COUNT(*) AS cnt \
+    BUILD_STATUS_COUNTS_BY_EVALUATION = "SELECT bj.evaluation AS evaluation, \
+                COALESCE(bj.status_at_evaluation_end, db.status) AS status, COUNT(*) AS cnt \
          FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build \
          WHERE bj.evaluation = ANY($1) \
-         GROUP BY bj.evaluation, db.status",
+         GROUP BY 1, 2",
         params = [EvaluationIds(64)],
         tier = Bulk;
 }
 
-pub async fn build_status_counts_by_evaluation<C: ConnectionTrait>(
+async fn build_status_counts_by_evaluation<C: ConnectionTrait>(
     db: &C,
     eval_ids: &[EvaluationId],
 ) -> Result<HashMap<EvaluationId, HashMap<BuildStatus, i64>>, DbErr> {
@@ -199,7 +200,7 @@ struct DepCountRow {
 /// `build_job` per closure row cost up to five buffers per job.
 const DEP_COUNTS_SQL: &str = "WITH RECURSIVE seeds(ep, root_drv) AS (SELECT * FROM unnest($1::uuid[], $2::uuid[])), \
     jobs AS MATERIALIZED ( \
-       SELECT bj.derivation, b.status FROM build_job bj \
+       SELECT bj.derivation, COALESCE(bj.status_at_evaluation_end, b.status) AS status FROM build_job bj \
        JOIN derivation_build b ON b.id = bj.derivation_build \
        WHERE bj.evaluation = $3 \
     ), \
@@ -376,5 +377,71 @@ mod tests {
             "the root, a dependency without a job and a job of another evaluation are not counted"
         );
         assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_evaluation_keeps_its_counts_after_another_evaluation_requeues_its_builds() {
+        use gradient_entity::evaluation::EvaluationStatus;
+        use gradient_fixtures::shape::shape;
+        use gradient_types::{CDerivationBuild, CEvaluation, EDerivationBuild, EEvaluation};
+        use sea_orm::sea_query::Expr;
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+        const FAILED: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-keyutils.drv";
+        const BLOCKED: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello.drv";
+        let (failed, retry) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(failed)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(FAILED)
+            .build_status(BuildStatus::FailedPermanent)
+            .job()
+            .derivation(BLOCKED)
+            .build_status(BuildStatus::DependencyFailed)
+            .depends_on(FAILED)
+            .job()
+            .evaluation(retry)
+            .same_task_as(failed)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(FAILED)
+            .job()
+            .derivation(BLOCKED)
+            .job()
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let set_status = |id: EvaluationId, status: EvaluationStatus| {
+            EEvaluation::update_many()
+                .col_expr(CEvaluation::Status, Expr::value(status))
+                .filter(CEvaluation::Id.eq(id))
+        };
+        set_status(failed, EvaluationStatus::Failed)
+            .exec(&conn)
+            .await
+            .expect("the evaluation fails");
+        let at_end = build_status_counts_by_evaluation(&conn, &[failed])
+            .await
+            .unwrap();
+
+        EDerivationBuild::update_many()
+            .col_expr(CDerivationBuild::Status, Expr::value(BuildStatus::Queued))
+            .exec(&conn)
+            .await
+            .expect("the retry requeues the shared builds");
+        let after_retry = build_status_counts_by_evaluation(&conn, &[failed, retry])
+            .await
+            .unwrap();
+        db.finish().await;
+
+        let expected = HashMap::from([
+            (BuildStatus::FailedPermanent, 1),
+            (BuildStatus::DependencyFailed, 1),
+        ]);
+        assert_eq!(at_end[&failed], expected);
+        assert_eq!(after_retry[&failed], expected);
+        assert_eq!(
+            after_retry[&retry],
+            HashMap::from([(BuildStatus::Queued, 2)])
+        );
     }
 }

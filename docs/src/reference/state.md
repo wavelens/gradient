@@ -115,7 +115,7 @@ services.gradient.state = {
 | `triggers.*.is_default` | bool | `false` | Whether the trigger is the default trigger of the task. The first trigger is the default when no trigger sets the flag. |
 | `triggers.*.secret_file` | null or path | `null` | Path to a file with the trigger secret. The `post_request` type needs this path. Other types reject it. An empty file can make `state apply` fail. |
 | `triggers.*.type` | one of `polling` `reporter_push` `reporter_pull_request` `time` `post_request` `nix_channel_polling` | - | The kind of trigger, which determines the expected `config` and how the trigger fires. |
-| `wildcard` | string | `"packages.x86_64-linux.**"` | Comma-separated Nix attribute paths to evaluate from the flake. A `*` segment matches any attribute name, `**` also matches a nested set below it, and `x86_64-*` matches part of a name. A pattern prefixed with `!` excludes matching paths. See [Evaluation Wildcards](wildcards.md). |
+| `wildcard` | string | `"packages.x86_64-linux.**,checks.x86_64-linux.*"` | Comma-separated Nix attribute paths to evaluate from the flake. A `*` segment matches any attribute name, `**` also matches a nested set below it, and `x86_64-*` matches part of a name. A pattern prefixed with `!` excludes matching paths. See [Evaluation Wildcards](wildcards.md). |
 
 ## `git_host_connections.<name>`
 
@@ -123,6 +123,7 @@ services.gradient.state = {
 |---|---|---|---|
 | `access_token_file` | null or path | `null` | Path to a file with an API token for the git host. Needed to post commit statuses and create pull requests. |
 | `account_login` | null or string | `null` | The GitHub user or organization that has the App installed. Required for `git_host_type = "github"`. Only repositories of this account fit this connection. |
+| `auto_add_project` | null or string | `null` | Name of the project for new repositories. Gradient can add tasks to this project for each repository with a `flake.nix` file and no tasks in the installation of the GitHub App. Only `git_host_type = "github"` can enable this. Create the project in `projects` or in the database first. See [Add new repositories automatically](../guides/github.md#add-new-repositories-automatically). |
 | `base_url` | null or string | `null` | Base URL for the Git host API (for example, `https://gitea.example.com`). A GitLab connection without `base_url` uses `https://gitlab.com`. |
 | `created_by` | string | - | Name of the user who created the connection. |
 | `display_name` | null or string | `null` | A human-readable name to display for the connection. |

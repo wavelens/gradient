@@ -15,7 +15,7 @@ async function createProjectThroughConnectRepositoryWizardAndReturnNewTaskPagePa
   const task = createUniqueTestEntityName('pw-task');
   const main = page.getByRole('main');
 
-  await main.getByRole('link', { name: 'Connect repository' }).click();
+  await main.getByRole('link', { name: 'More options' }).click();
   await main.getByRole('textbox', { name: 'Repository URL' }).fill('https://git.example.com/acme/app.git');
   await main.getByRole('textbox', { name: 'Display Name' }).fill(task);
   await expect(main.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue(task);

@@ -47,8 +47,11 @@ export class BreadcrumbsService {
 
   taskAt(project: string, task: string, evaluation: string | null | undefined, ...tail: Crumb[]): Crumb[] {
     const name = this.name(`task/${project}/${task}`, task, () => this.tasks.getTaskInfo(project, task));
+    const [projects, projectCrumb, taskCrumb, ...rest] = this.project(project, { label: name(), link: links.task(project, task, evaluation) }, ...tail);
 
-    return this.project(project, { label: name(), link: links.task(project, task, evaluation) }, ...tail);
+    return taskCrumb.label !== null && taskCrumb.label === projectCrumb.label
+      ? [projects, taskCrumb, ...rest]
+      : [projects, projectCrumb, taskCrumb, ...rest];
   }
 
   taskSettings(project: string, task: string, ...tail: Crumb[]): Crumb[] {

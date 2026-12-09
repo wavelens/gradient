@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ActivatedRouteSnapshot, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
+import { ActivatedRouteSnapshot, DefaultUrlSerializer, PRIMARY_OUTLET, Params, UrlSegment, UrlSegmentGroup, UrlTree } from '@angular/router';
 import type { GitHostConnectionOwner, TriggerType } from '@core/models';
 
 export type ProjectPage = 'settings' | 'members' | 'connect' | 'workers' | 'git-host-connections' | 'secrets' | 'nix-channels' | 'webhooks' | 'notices' | 'caches';
@@ -27,6 +27,8 @@ export interface BuildOrigin {
 
 type Query = Record<string, string | number | null | undefined>;
 
+export const repositoryUrlParam = 'repository';
+
 function url(path: readonly string[], query: Query = {}, fragment: string | null = null): UrlTree {
   const queryParams: Params = Object.fromEntries(
     Object.entries(query).filter(([, value]) => value !== null && value !== undefined && value !== ''),
@@ -48,6 +50,16 @@ export function readInAppNextPathFromRouteSnapshot(route: ActivatedRouteSnapshot
   return safeInAppPathOrNull(route.queryParamMap.get('next'));
 }
 
+export function readInAppNextUrlTreeFromRouteSnapshot(route: ActivatedRouteSnapshot): UrlTree | null {
+  const path = readInAppNextPathFromRouteSnapshot(route);
+  return path === null ? null : new DefaultUrlSerializer().parse(path);
+}
+
+export function withNextPath(tree: UrlTree, next: string | null | undefined): UrlTree {
+  const path = safeInAppPathOrNull(next);
+  return path ? new UrlTree(tree.root, { ...tree.queryParams, next: path }, tree.fragment) : tree;
+}
+
 export function getInAppReturnPathIfNotErrorPage(from: string | null | undefined): string | null {
   const path = safeInAppPathOrNull(from);
   return path && !path.startsWith('/error/') ? path : null;
@@ -66,6 +78,11 @@ export const links = {
   projectPage: (project: string, page: ProjectPage) => url(['project', project, page]),
   connectRepositoryPath: (project: string, installationId: number) =>
     url(['project', project, 'connect'], { installation_id: installationId }),
+  connectRepositoryTaskCreate: (project: string, repository: string) => {
+    const tree = url(['project', project, 'connect']);
+    tree.queryParams = { [repositoryUrlParam]: repository };
+    return tree;
+  },
   subscribeToCache: (project: string, cache: string) => url(['project', project, 'caches'], { subscribe: cache }),
   workerMetrics: (project: string, worker: string) => url(['project', project, 'workers', worker, 'metrics']),
 
