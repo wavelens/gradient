@@ -381,11 +381,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_evaluation_keeps_its_counts_after_another_evaluation_requeues_its_builds() {
+        use crate::status::{build_change, evaluation_change};
         use gradient_entity::evaluation::EvaluationStatus;
         use gradient_fixtures::shape::shape;
-        use gradient_types::{CDerivationBuild, CEvaluation, EDerivationBuild, EEvaluation};
-        use sea_orm::sea_query::Expr;
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use gradient_types::CEvaluation;
+        use sea_orm::{ColumnTrait, QueryFilter};
 
         const FAILED: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-keyutils.drv";
         const BLOCKED: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello.drv";
@@ -410,12 +410,8 @@ mod tests {
             .into_database()
             .await;
         let conn = db.connection();
-        let set_status = |id: EvaluationId, status: EvaluationStatus| {
-            EEvaluation::update_many()
-                .col_expr(CEvaluation::Status, Expr::value(status))
-                .filter(CEvaluation::Id.eq(id))
-        };
-        set_status(failed, EvaluationStatus::Failed)
+        evaluation_change(EvaluationStatus::Failed.report())
+            .filter(CEvaluation::Id.eq(failed))
             .exec(&conn)
             .await
             .expect("the evaluation fails");
@@ -423,8 +419,7 @@ mod tests {
             .await
             .unwrap();
 
-        EDerivationBuild::update_many()
-            .col_expr(CDerivationBuild::Status, Expr::value(BuildStatus::Queued))
+        build_change(BuildStatus::REQUEUE)
             .exec(&conn)
             .await
             .expect("the retry requeues the shared builds");
@@ -441,7 +436,7 @@ mod tests {
         assert_eq!(after_retry[&failed], expected);
         assert_eq!(
             after_retry[&retry],
-            HashMap::from([(BuildStatus::Queued, 2)])
+            HashMap::from([(BuildStatus::Created, 2)])
         );
     }
 }
