@@ -112,6 +112,7 @@
       default = gradient;
     } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       standalone-image = import ./nix/standalone/image.nix { inherit pkgs; };
+      host-agent-systemd-units = import ./nix/packages/host-agent-systemd-units.nix { inherit pkgs; };
     };
 
     devShells.default = with pkgs; mkShell {
