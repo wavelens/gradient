@@ -51,6 +51,7 @@ gradient-upload model.bin model/weights.bin
 - Job pages show every output and its size, live during the upload. Each path links to the download.
 - Downloads accept range requests. `curl -C -` can resume a large download, see [API](../reference/api.md).
 - Outputs go away with the evaluation of the job.
+- Outputs of one job have a total size limit from server option `exec.maxOutputBytesPerJob`. Uploads beyond that limit fail the job. No limit by default.
 - Binary outputs stay as uploaded. Secret masks apply to `gradient/continue.json` and `gradient/tree.patch` only.
 
 | Reserved path | Content |
