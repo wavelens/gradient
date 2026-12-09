@@ -38,11 +38,22 @@ trait SystemdManager {
 
     fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
 
+    fn get_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
+
     fn list_units_by_patterns(
         &self,
         states: &[&str],
         patterns: &[&str],
     ) -> zbus::Result<Vec<UnitStatus>>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Service",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait SystemdService {
+    #[zbus(property)]
+    fn control_group(&self) -> zbus::Result<String>;
 }
 
 pub fn unit_name(id: &GuestId) -> String {
@@ -89,6 +100,21 @@ impl SystemdUnitControl {
             Err(e) => return Err(e).with_context(|| format!("stop {name}")),
         }
         self.wait_inactive(name).await
+    }
+
+    pub async fn cgroup_path(&self, name: &str) -> Result<String> {
+        let unit = self
+            .manager
+            .get_unit(name)
+            .await
+            .with_context(|| format!("look up {name}"))?;
+        SystemdServiceProxy::builder(self.manager.inner().connection())
+            .path(unit)
+            .build()
+            .await?
+            .control_group()
+            .await
+            .with_context(|| format!("read the cgroup of {name}"))
     }
 
     pub async fn list(&self, pattern: &str) -> Result<Vec<(String, bool)>> {

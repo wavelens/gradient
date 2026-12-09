@@ -109,12 +109,12 @@ impl ExecJobAttempt {
             self.agent_instance_id
         ))
     }
+}
 
-    pub fn memory_events_path(&self) -> PathBuf {
-        Path::new("/sys/fs/cgroup/system.slice")
-            .join(self.systemd_service_unit_name())
-            .join("memory.events")
-    }
+fn memory_events_path(cgroup: &str) -> PathBuf {
+    Path::new("/sys/fs/cgroup")
+        .join(cgroup.trim_start_matches('/'))
+        .join("memory.events")
 }
 
 impl ExecRun<'_> {
@@ -143,7 +143,7 @@ impl ExecRun<'_> {
         let _program_root = self.realise_image(Path::new(&program)).await?;
         let abort = self.abort.clone();
         let started = self.start_agent_unit(units, attempt, credentials);
-        let mut agent = unless_aborted(&abort, started).await??;
+        let (mut agent, memory_events) = unless_aborted(&abort, started).await??;
         let mut mux = GuestChannelMux::new(false, Vec::new(), agent.version());
         mux.mask_console(&named_secrets_to_hide_in_exec_job_console_output(
             &self.secrets,
@@ -165,9 +165,7 @@ impl ExecRun<'_> {
                 ),
             ),
             keep_vm_running: KeepVmRunning::new(inbox.keep_vm_running, false, None),
-            out_of_memory: OutOfMemoryDetection::OomKillInMemoryEvents(
-                attempt.memory_events_path(),
-            ),
+            out_of_memory: OutOfMemoryDetection::OomKillInMemoryEvents(memory_events),
         };
         finish(&mut agent, &mut *self.updater, &mut job).await
     }
@@ -177,7 +175,7 @@ impl ExecRun<'_> {
         units: &HostExecUnits,
         attempt: &ExecJobAttempt,
         credentials: &JobCredentials,
-    ) -> Result<AgentClient> {
+    ) -> Result<(AgentClient, PathBuf)> {
         let flake_dir = flake_dir_of(&self.job.context.repository)?;
         tokio::fs::create_dir_all(&attempt.source_dir)
             .await
@@ -192,9 +190,15 @@ impl ExecRun<'_> {
             self.updater,
         )
         .await?;
+        let unit = attempt.systemd_service_unit_name();
         units
             .control
-            .start(&attempt.systemd_service_unit_name())
+            .start(&unit)
+            .await
+            .map_err(BuildError::transient)?;
+        let cgroup = units
+            .control
+            .cgroup_path(&unit)
             .await
             .map_err(BuildError::transient)?;
         let ready = wait_ready_host(&attempt.agent_socket_path(), GUEST_BOOT_TIMEOUT)
@@ -202,7 +206,7 @@ impl ExecRun<'_> {
             .map_err(BuildError::guest_boot)?;
         let mut agent = AgentClient::from(ready);
         info!(
-            unit = attempt.systemd_service_unit_name(),
+            unit,
             agent_version = agent.agent_version(),
             "agent on the worker host ready for the job"
         );
@@ -210,7 +214,7 @@ impl ExecRun<'_> {
         run_job.work_disk = false;
         agent.attach(0).await.map_err(BuildError::transient)?;
         agent.run(run_job).await.map_err(BuildError::transient)?;
-        Ok(agent)
+        Ok((agent, memory_events_path(&cgroup)))
     }
 }
 
@@ -250,7 +254,6 @@ mod tests {
             (
                 attempt.systemd_service_unit_name(),
                 attempt.agent_socket_path(),
-                attempt.memory_events_path(),
                 attempt.source_dir,
                 attempt.outputs_dir,
             ),
@@ -258,14 +261,23 @@ mod tests {
                 "gradient-host-agent@0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b.service".to_owned(),
                 PathBuf::from("/run/gradient-host-agent/0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b.sock"),
                 PathBuf::from(
-                    "/sys/fs/cgroup/system.slice/gradient-host-agent@0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b.service/memory.events"
-                ),
-                PathBuf::from(
                     "/var/lib/gradient-worker/host-agent-sources/0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b"
                 ),
                 PathBuf::from(
                     "/var/lib/gradient-worker/host-agent-outputs/0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b"
                 ),
+            )
+        );
+    }
+
+    #[test]
+    fn memory_events_live_in_the_cgroup_systemd_reports_for_the_unit() {
+        assert_eq!(
+            memory_events_path(
+                "/system.slice/system-gradient\\x2dhost\\x2dagent.slice/gradient-host-agent@0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b.service"
+            ),
+            PathBuf::from(
+                "/sys/fs/cgroup/system.slice/system-gradient\\x2dhost\\x2dagent.slice/gradient-host-agent@0f8e2c1a6b3d4e5f9a7b8c9d0e1f2a3b.service/memory.events"
             )
         );
     }
