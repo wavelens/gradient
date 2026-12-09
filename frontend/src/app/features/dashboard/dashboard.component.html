@@ -28,17 +28,17 @@
   <div class="layout" [class.layout--start]="newUser()">
     @if (newUser()) {
       <section class="start" data-testid="dashboard-start">
-        @if (canCreateProject()) {
-          <h2>Build your first repository</h2>
-          <app-add-repository autoFocusUrlInput />
-        } @else {
-          <gr-empty-state [icon]="entityKindToIconName.project" title="No projects yet" message="Ask a project administrator to add this account to a project." />
-        }
+        <gr-empty-state
+          [icon]="entityKindToIconName.project"
+          title="No projects yet"
+          [message]="canCreateProject() ? undefined : 'Ask a project administrator to add this account to a project.'"
+        >
+          @if (canCreateProject()) {
+            <a slot="action" grButton label="Create project" [routerLink]="links.createProject()"></a>
+          }
+        </gr-empty-state>
       </section>
     } @else {
-      @if (canCreateProject()) {
-        <app-add-repository class="add-repository__url--compact" data-testid="dashboard-repository-url" />
-      }
       <app-dashboard-stats />
       <app-dashboard-task-table />
     }

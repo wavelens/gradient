@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Component, OnInit, inject, signal, ChangeDetectionStrategy } from '@angular/core';
+import { Component, OnInit, inject, ChangeDetectionStrategy } from '@angular/core';
 import { EntityNameComponent, NoticeBannersComponent, entityKindToIconName, formatEntityLabel } from '@shared/ui';
-import { Router, RouterModule } from '@angular/router';
+import { RouterModule } from '@angular/router';
 import { ProjectsService } from '@core/services/projects.service';
 import { AuthService } from '@core/services/auth.service';
 import { ConfigService } from '@core/services/config.service';
@@ -20,7 +20,7 @@ import {
   NavCardComponent,
   PageLayoutComponent,
 } from '@gradient/ui/ui';
-import { AddRepositoryComponent, CreateProjectDialogComponent, injectCanCreateProject, openCreateDialogFromUrlIfAllowed } from '@shared/forms';
+import { injectCanCreateProject } from '@shared/forms';
 import { ProjectSummary, PublicProjectSummary } from '@core/models';
 import { links } from '@shared/routing';
 import { pagedList, runReloadIntervalWhileTabVisible } from '@shared/paging';
@@ -43,8 +43,6 @@ import { PendingInvitationsBannerComponent } from '@shared/access';
     BadgeComponent,
     EmptyStateComponent,
     LoadMoreComponent,
-    CreateProjectDialogComponent,
-    AddRepositoryComponent,
     PendingInvitationsBannerComponent,
   ],
   templateUrl: './project-list.component.html',
@@ -59,12 +57,10 @@ export class ProjectListComponent implements OnInit {
   private projectsService = inject(ProjectsService);
   protected authService = inject(AuthService);
   private config = inject(ConfigService);
-  private router = inject(Router);
 
   protected canCreateProject = injectCanCreateProject();
 
   projects = pagedList<ProjectSummary>('projects', (page) => this.projectsService.getProjects(page, 50));
-  showCreateDialog = signal(false);
 
   publicProjects = pagedList<PublicProjectSummary>('public projects', (page) => this.projectsService.getPublicProjects(page, 50));
 
@@ -73,20 +69,11 @@ export class ProjectListComponent implements OnInit {
       this.authService.isAuthenticated() ? this.projects.refreshFirstPageSilently() : EMPTY,
       this.config.publicListing ? this.publicProjects.refreshFirstPageSilently() : EMPTY,
     ));
-    openCreateDialogFromUrlIfAllowed(() => this.canCreateProject(), () => this.openCreateDialog());
   }
 
   ngOnInit(): void {
     if (this.authService.isAuthenticated()) this.projects.reload();
     if (this.config.publicListing) this.publicProjects.reload();
-  }
-
-  openCreateDialog(): void {
-    this.showCreateDialog.set(true);
-  }
-
-  openCreatedProject(name: string): void {
-    this.router.navigateByUrl(links.project(name));
   }
 
   get filteredPublicProjects(): PublicProjectSummary[] {

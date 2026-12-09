@@ -27,7 +27,7 @@ import { links } from '@shared/routing';
                      errorTitle="Failed to load projects" (retry)="load()"
                      [emptyIcon]="entityKindToIconName.project" emptyTitle="No projects where a cache subscription can be managed.">
         @if (canCreateProject()) {
-          <a slot="empty-action" grButton label="Create project" icon="add" [routerLink]="links.projects()"></a>
+          <a slot="empty-action" grButton label="Create project" icon="add" [routerLink]="links.createProject()"></a>
         }
         <gr-form-field label="Project" for="use-cache-project">
           <gr-select inputId="use-cache-project" [options]="projects()" optionLabel="display_name" optionValue="name"

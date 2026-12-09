@@ -74,6 +74,7 @@ export const links = {
   register: (next?: string | null) => url(['account', 'register'], { next }),
 
   projects: () => url(['projects']),
+  createProject: () => url(['projects', 'new']),
   project: (project: string) => url(['project', project]),
   projectPage: (project: string, page: ProjectPage) => url(['project', project, page]),
   connectRepositoryPath: (project: string, installationId: number) =>

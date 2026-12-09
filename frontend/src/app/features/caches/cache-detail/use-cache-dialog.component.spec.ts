@@ -44,13 +44,13 @@ describe('UseCacheDialogComponent', () => {
     expect(fixture.componentInstance.visible()).toBe(false);
   });
 
-  it('links to the project list to create one when the user has none', () => {
+  it('links to the create project page when the user has no project', () => {
     render([]);
-    expect(document.querySelector('.gr-dialog a[href="/projects"]')?.textContent).toContain('Create project');
+    expect(document.querySelector('.gr-dialog a[href="/projects/new"]')?.textContent).toContain('Create project');
   });
 
   it('offers no create link to someone who may not create projects', () => {
     render([], false);
-    expect(document.querySelector('.gr-dialog a[href="/projects"]')).toBeNull();
+    expect(document.querySelector('.gr-dialog a[href="/projects/new"]')).toBeNull();
   });
 });

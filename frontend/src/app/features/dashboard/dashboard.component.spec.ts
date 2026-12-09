@@ -13,8 +13,6 @@ import { DashboardComponent } from './dashboard.component';
 import { signal } from '@angular/core';
 import { AuthService } from '@core/services/auth.service';
 import { ConfigService } from '@core/services/config.service';
-import { ProjectsService } from '@core/services/projects.service';
-import { TasksService } from '@core/services/tasks.service';
 import { DashboardService } from '@core/services/dashboard.service';
 import { StarsService } from '@core/services/stars.service';
 import { PendingUserDecisionsService } from '@core/services/pending-invites.service';
@@ -41,8 +39,6 @@ function configure(rail: RailStub | Observable<RailStub>, pendingRequests = 0, r
       { provide: DashboardService, useValue: service },
       { provide: AuthService, useValue: { user: signal(null), isAuthenticated: () => true } },
       { provide: ConfigService, useValue: { createProject: 'everyone', canCreate: () => canCreateProject } },
-      { provide: ProjectsService, useValue: {} },
-      { provide: TasksService, useValue: {} },
       { provide: YearlyRecapAutoOpenService, useValue: { recap: signal(recap), reopenRecapSlideShowFromDashboardCard: () => undefined } },
     ],
   });
@@ -68,18 +64,18 @@ async function renderAtUrl(url: string) {
 }
 
 describe('DashboardComponent', () => {
-  it('leads a new user with the repository URL input only', () => {
+  it('leads a new user to the create project page only', () => {
     const root = render({ projects: [], caches: [] });
-    expect(root.querySelector('[data-testid="dashboard-start"] app-add-repository')).not.toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"] a[href="/projects/new"]')?.textContent).toContain('Create project');
     expect(root.querySelector('app-dashboard-task-table')).toBeNull();
     expect(root.querySelector('app-dashboard-stats')).toBeNull();
     expect(root.querySelector('app-dashboard-rail')?.classList).toContain('hidden');
   });
 
-  it('tells a new user without permission to create projects whom to ask instead of offering the URL input', () => {
+  it('tells a new user without permission to create projects whom to ask instead of linking to the create project page', () => {
     const root = render({ projects: [], caches: [] }, 0, null, false);
     const start = root.querySelector('[data-testid="dashboard-start"]');
-    expect(start?.querySelector('app-add-repository')).toBeNull();
+    expect(start?.querySelector('a[href="/projects/new"]')).toBeNull();
     expect(start?.textContent).toContain('Ask a project administrator to add this account to a project.');
   });
 
@@ -91,26 +87,18 @@ describe('DashboardComponent', () => {
     expect(root.querySelector('[data-testid="dashboard-start"]')).toBeNull();
   });
 
-  it('puts the repository URL above the stats for a returning user who may create projects', () => {
+  it('keeps the dashboard of a returning user free of a repository URL input', () => {
     const project = { name: 'p', display_name: 'P', starred: false, tier: 'member', status: null, task_count: 1 };
     const root = render({ projects: [project], caches: [] });
-    const layout = root.querySelector('.layout')!;
-    expect(layout.firstElementChild?.getAttribute('data-testid')).toBe('dashboard-repository-url');
-    expect(layout.querySelector('#add-repository-url')).not.toBeNull();
+    expect(root.querySelector('.layout')?.firstElementChild?.tagName.toLowerCase()).toBe('app-dashboard-stats');
+    expect(root.querySelector('#add-repository-url')).toBeNull();
   });
 
-  it('leaves the repository URL off the dashboard of a returning user who may not create projects', () => {
-    const project = { name: 'p', display_name: 'P', starred: false, tier: 'member', status: null, task_count: 1 };
-    const root = render({ projects: [project], caches: [] }, 0, null, false);
-    expect(root.querySelector('app-add-repository')).toBeNull();
-    expect(root.querySelector('app-dashboard-task-table')).not.toBeNull();
-  });
-
-  it('leads with the repository URL input while the user has caches but no project', () => {
+  it('leads to the create project page while the user has caches but no project', () => {
     const root = render({ projects: [], caches: [{ name: 'c', display_name: 'C', starred: false, nar_count: 0 }] });
     expect(root.querySelector('app-dashboard-stats')).toBeNull();
     expect(root.querySelector('app-dashboard-task-table')).toBeNull();
-    expect(root.querySelector('[data-testid="dashboard-start"] app-add-repository')).not.toBeNull();
+    expect(root.querySelector('[data-testid="dashboard-start"] a[href="/projects/new"]')).not.toBeNull();
   });
 
   it('loads the router blocks alongside the rail instead of waiting for it', () => {

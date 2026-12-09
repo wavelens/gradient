@@ -21,8 +21,8 @@ test('a repository URL pasted into a project without tasks opens the new task', 
   await expect(page.getByRole('link', { name: repository })).toBeVisible();
 });
 
-test('a repository URL pasted on the projects page creates a project and opens its task of the same name', async ({ page }) => {
-  await page.goto('/projects');
+test('a repository URL pasted on the create project page creates a project and opens its task of the same name', async ({ page }) => {
+  await page.goto('/projects/new');
   const url = page.getByRole('main').getByRole('textbox', { name: 'Repository URL' });
 
   await url.fill(repository);

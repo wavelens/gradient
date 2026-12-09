@@ -18,7 +18,7 @@ import { DashboardTaskTableComponent } from './task-table/dashboard-task-table.c
 import { DashboardActivityComponent } from './activity/dashboard-activity.component';
 import { DashboardRailComponent } from './rail/dashboard-rail.component';
 import { NoticeBannersComponent, entityKindToIconName } from '@shared/ui';
-import { AddRepositoryComponent, injectCanCreateProject } from '@shared/forms';
+import { injectCanCreateProject } from '@shared/forms';
 import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard-yearly-recap-card.component';
 
 @Component({
@@ -33,7 +33,6 @@ import { DashboardYearlyRecapCardComponent } from './yearly-recap-card/dashboard
     DashboardTaskTableComponent,
     DashboardActivityComponent,
     DashboardRailComponent,
-    AddRepositoryComponent,
     EmptyStateComponent,
     DashboardYearlyRecapCardComponent,
   ],

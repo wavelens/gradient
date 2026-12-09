@@ -26,10 +26,6 @@
     grid-column: 1;
   }
 
-  &:has(> app-add-repository) {
-    grid-template-rows: auto auto auto 1fr;
-  }
-
   &--start {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;
@@ -53,8 +49,7 @@
 }
 
 @media (max-width: $breakpoint-lg) {
-  .layout,
-  .layout:has(> app-add-repository) {
+  .layout {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: none;
   }
