@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Duration, NaiveDateTime, Timelike};
 use futures::StreamExt;
@@ -1685,6 +1685,46 @@ async fn partially_walked_evaluation_is_recomputed_when_builds_arrive() {
 
     assert_eq!(critical_path_seconds_of(&case, &ready).await, 3.0);
     case.finish().await;
+}
+
+#[tokio::test]
+async fn a_refresh_after_growth_estimates_only_new_derivations() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    let cache = crate::build_time_longest_chain::EvaluationCriticalPathCache::default();
+    let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
+    assert_eq!(
+        derivations_estimated_on_refresh(&case, &cache, e).await,
+        HashSet::from([a, b])
+    );
+
+    add_build_depending_on(&case, e, C, A).await;
+
+    assert_eq!(
+        derivations_estimated_on_refresh(&case, &cache, e).await,
+        HashSet::from([case.db.id_of(C).await])
+    );
+    case.finish().await;
+}
+
+async fn derivations_estimated_on_refresh(
+    case: &SchedulerCase,
+    cache: &crate::build_time_longest_chain::EvaluationCriticalPathCache,
+    e: EvaluationId,
+) -> HashSet<gradient_entity::ids::DerivationId> {
+    let estimated = gradient_util::sync::Mutex::<HashSet<_>>::default();
+    crate::build_time_longest_chain::refresh_critical_paths(
+        &case.db.connection(),
+        cache,
+        &HashMap::from([(e, gradient_entity::ids::ProjectId::now_v7())]),
+        |derivations, _| {
+            estimated.lock().extend(derivations.iter().copied());
+            async move { Ok(derivations.into_iter().map(|d| (d, 1.0)).collect()) }
+        },
+    )
+    .await
+    .expect("the critical paths refresh");
+    estimated.into_inner()
 }
 
 async fn critical_path_seconds_of(
