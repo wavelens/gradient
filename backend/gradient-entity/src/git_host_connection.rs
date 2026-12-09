@@ -9,6 +9,8 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub use gradient_api_types::AutoAddedTaskDefaults;
+
 use crate::ids::{GitHostConnectionId, ProjectId, TeamId, UserId};
 
 #[repr(i16)]
@@ -95,6 +97,8 @@ pub struct Model {
     pub refused_signature_count: i64,
     pub last_refused_signature_at: Option<NaiveDateTime>,
     pub auto_add_project_id: Option<ProjectId>,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub auto_add_task_defaults: AutoAddedTaskDefaults,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -150,6 +154,7 @@ impl std::fmt::Debug for Model {
             .field("refused_signature_count", &self.refused_signature_count)
             .field("last_refused_signature_at", &self.last_refused_signature_at)
             .field("auto_add_project_id", &self.auto_add_project_id)
+            .field("auto_add_task_defaults", &self.auto_add_task_defaults)
             .finish()
     }
 }

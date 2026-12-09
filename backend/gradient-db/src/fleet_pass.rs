@@ -54,6 +54,7 @@ pub enum FleetPass {
     SignatureBackfill = 17,
     DebugIndex = 18,
     EvalCacheSweep = 19,
+    RepositoryScan = 20,
 }
 
 impl FleetPass {

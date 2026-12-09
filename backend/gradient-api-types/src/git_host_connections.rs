@@ -91,6 +91,11 @@ pub enum RepositoryGrantSource {
         sea_orm(num_value = 3)
     )]
     WriteAccess = 3,
+    #[cfg_attr(
+        feature = "server-only-sea-orm-and-trait-derives",
+        sea_orm(num_value = 4)
+    )]
+    AutoAddProject = 4,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
@@ -173,6 +178,49 @@ pub struct GitHostConnectionSummary {
     pub task_count: u64,
     pub repository_fit: Option<RepositoryFit>,
     pub auto_add_project: Option<String>,
+    pub auto_add_task_defaults: Option<AutoAddedTaskDefaults>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+#[cfg_attr(
+    feature = "server-only-sea-orm-and-trait-derives",
+    derive(sea_orm::FromJsonQueryResult)
+)]
+pub struct AutoAddedTaskDefaults {
+    pub wildcard: Vec<String>,
+    pub report_status: bool,
+    pub triggers: Vec<crate::triggers::TriggerConfig>,
+}
+
+impl Default for AutoAddedTaskDefaults {
+    fn default() -> Self {
+        Self {
+            wildcard: [
+                "packages.*.*",
+                "checks.*.*",
+                "devShells.*.*",
+                "nixosConfigurations.*.config.system.build.toplevel",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            report_status: true,
+            triggers: vec![
+                crate::triggers::TriggerConfig::ReporterPush {
+                    branches: Vec::new(),
+                    tags: Vec::new(),
+                    releases_only: false,
+                    include_flake_inputs: false,
+                    path_filter: Default::default(),
+                },
+                crate::triggers::TriggerConfig::ReporterPullRequest {
+                    branches: Vec::new(),
+                    actions: crate::triggers::default_pr_actions(),
+                    require_approval: crate::triggers::default_require_approval(),
+                    path_filter: Default::default(),
+                },
+            ],
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
@@ -264,6 +312,9 @@ pub struct PatchGitHostConnectionRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_add_project: Option<Option<String>>,
+    /// Omit this field to keep the current defaults. Defaults in this field replace all three values of tasks that are later added by Gradient for new repositories. Existing tasks keep their values. `post_request` triggers need a secret, so they fail validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_add_task_defaults: Option<AutoAddedTaskDefaults>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

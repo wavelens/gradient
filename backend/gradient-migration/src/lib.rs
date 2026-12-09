@@ -44,6 +44,7 @@ mod m20270211_000000_add_nar_awaiting_store_path;
 mod m20270212_000000_add_cached_path_server_computed_store_path;
 mod m20270213_000000_add_git_host_connection_auto_add_project_id;
 mod m20270214_000000_add_build_job_saved_status;
+mod m20270215_000000_add_git_host_connection_auto_add_task_defaults;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -159,6 +160,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270212_000000_add_cached_path_server_computed_store_path::Migration),
             Box::new(m20270213_000000_add_git_host_connection_auto_add_project_id::Migration),
             Box::new(m20270214_000000_add_build_job_saved_status::Migration),
+            Box::new(m20270215_000000_add_git_host_connection_auto_add_task_defaults::Migration),
         ]
     }
 }

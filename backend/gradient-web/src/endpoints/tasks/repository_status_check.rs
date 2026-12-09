@@ -473,6 +473,7 @@ mod tests {
                 linked_account_can_grant: false,
             }),
             auto_add_project: None,
+            auto_add_task_defaults: None,
         }
     }
 

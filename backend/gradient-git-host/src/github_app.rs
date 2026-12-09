@@ -249,6 +249,39 @@ impl InstallationTokenClient {
     pub async fn has_flake_nix(&self, full_name: &str, git_ref: Option<&str>) -> Result<bool> {
         check_flake_nix_exists(&self.api, full_name, git_ref).await
     }
+
+    pub async fn list_installation_repositories(&self) -> Result<Vec<InstallationRepository>> {
+        #[derive(Deserialize)]
+        struct Page {
+            repositories: Vec<InstallationRepository>,
+        }
+        let mut repositories = Vec::new();
+        for page in 1.. {
+            let Page {
+                repositories: found,
+            } = self
+                .api
+                .get_json(&format!(
+                    "/installation/repositories?per_page={REPOSITORIES_PER_PAGE}&page={page}"
+                ))
+                .await?;
+            let last_page = found.len() < REPOSITORIES_PER_PAGE;
+            repositories.extend(found);
+            if last_page {
+                break;
+            }
+        }
+        Ok(repositories)
+    }
+}
+
+const REPOSITORIES_PER_PAGE: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct InstallationRepository {
+    pub full_name: String,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 async fn check_flake_nix_exists(
@@ -1023,6 +1056,49 @@ AwIDAQAB\n\
             !check_flake_nix_exists(&api, "acme/infra", None)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn installation_repositories_are_read_page_by_page_until_a_short_page() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        let full_page: Vec<_> = (0..REPOSITORIES_PER_PAGE)
+            .map(
+                |n| serde_json::json!({ "full_name": format!("acme/repo-{n}"), "archived": false }),
+            )
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/installation/repositories"))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "repositories": full_page })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/installation/repositories"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "repositories": [{ "full_name": "acme/old", "archived": true }]
+            })))
+            .mount(&server)
+            .await;
+        let client = InstallationTokenClient {
+            api: api_of_mock_server(&server),
+        };
+
+        let repositories = client.list_installation_repositories().await.unwrap();
+
+        assert_eq!(repositories.len(), REPOSITORIES_PER_PAGE + 1);
+        assert_eq!(
+            repositories.last(),
+            Some(&InstallationRepository {
+                full_name: "acme/old".into(),
+                archived: true,
+            })
         );
     }
 

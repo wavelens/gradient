@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-pub use gradient_api_types::GitHostConnectionOwner;
+pub use gradient_api_types::{AutoAddedTaskDefaults, GitHostConnectionOwner};
 pub use gradient_entity::git_host_connection::GitHostType;
 
 pub struct GitHostConnectionCapabilities {
@@ -21,6 +21,47 @@ pub enum MissingGitHostConnectionSetting {
     Capability,
     BaseUrlOrAccessTokenForStatus,
     WebhookSecretForEvents,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AutoAddedTaskDefaultsCheckError {
+    #[error("Invalid wildcard for the task that Gradient added to a new repository: {0}")]
+    InvalidWildcard(#[from] crate::input::InputError),
+    #[error("Gradient can add tasks to a new repository only with at least one trigger.")]
+    NoTrigger,
+    #[error(
+        "The `post_request` trigger type must have a secret. Gradient can add tasks for new repositories, but those tasks can't use this trigger type."
+    )]
+    PostRequestTrigger,
+    #[error("Invalid trigger for the task that Gradient can add for a new repository: {0}")]
+    InvalidTrigger(#[from] crate::triggers::TriggerConfigError),
+}
+
+pub fn check_auto_added_task_defaults(
+    defaults: AutoAddedTaskDefaults,
+) -> Result<AutoAddedTaskDefaults, AutoAddedTaskDefaultsCheckError> {
+    defaults
+        .wildcard
+        .join(",")
+        .parse::<crate::wildcard::Wildcard>()?;
+    if defaults.triggers.is_empty() {
+        return Err(AutoAddedTaskDefaultsCheckError::NoTrigger);
+    }
+    let triggers = defaults
+        .triggers
+        .into_iter()
+        .map(|trigger| {
+            if trigger.trigger_type() == crate::triggers::TriggerType::PostRequest {
+                return Err(AutoAddedTaskDefaultsCheckError::PostRequestTrigger);
+            }
+            trigger.validate_path_filter_pattern_limits()?;
+            Ok(trigger.validate_and_convert_cron_to_six_fields()?)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(AutoAddedTaskDefaults {
+        triggers,
+        ..defaults
+    })
 }
 
 impl GitHostConnectionCapabilities {

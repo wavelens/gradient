@@ -309,6 +309,7 @@ pub struct Wakeups {
     pub run_signature_sweep_now: Arc<Notify>,
     pub run_signature_backfill_now: Arc<Notify>,
     pub run_signature_placeholder_insert_now: Arc<Notify>,
+    pub run_installation_scan_now: Arc<Notify>,
 }
 
 #[derive(Clone, Debug, Default)]

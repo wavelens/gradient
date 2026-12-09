@@ -402,6 +402,7 @@ async fn complete_gitea_oauth2_connection_started_by_session_and_store_project_g
         refused_signature_count: 0,
         last_refused_signature_at: None,
         auto_add_project_id: None,
+        auto_add_task_defaults: Default::default(),
     };
     let (created, linked_tasks) =
         super::insert_and_link_fitting_tasks(db.web_db.inner(), connection)

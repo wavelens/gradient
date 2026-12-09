@@ -17964,6 +17964,23 @@ components:
         metadata: {}
         created_at:
           type: string
+    AutoAddedTaskDefaults:
+      type: object
+      required:
+      - wildcard
+      - report_status
+      - triggers
+      properties:
+        wildcard:
+          type: array
+          items:
+            type: string
+        report_status:
+          type: boolean
+        triggers:
+          type: array
+          items:
+            $ref: '#/components/schemas/TriggerConfig'
     AverageLoadBucket:
       type: object
       required:
@@ -22202,6 +22219,10 @@ components:
           type:
           - string
           - 'null'
+        auto_add_task_defaults:
+          oneOf:
+          - $ref: '#/components/schemas/AutoAddedTaskDefaults'
+          - type: 'null'
     GitHostConnectionTaskResponse:
       type: object
       required:
@@ -24252,6 +24273,11 @@ components:
           - string
           - 'null'
           description: Omitted fields leave settings unchanged. Set a project name to have Gradient add a task in that project for each repository in an installation of the GitHub App. Repositories with a flake.nix file and no existing task receive a task. Set JSON null to turn this off. Callers require permission to create tasks in that project.
+        auto_add_task_defaults:
+          oneOf:
+          - $ref: '#/components/schemas/AutoAddedTaskDefaults'
+            description: Omit this field to keep the current defaults. Defaults in this field replace all three values of tasks that are later added by Gradient for new repositories. Existing tasks keep their values. `post_request` triggers need a secret, so they fail validation.
+          - type: 'null'
     PatchHttpUpstreamCredentialRequest:
       oneOf:
       - type: object

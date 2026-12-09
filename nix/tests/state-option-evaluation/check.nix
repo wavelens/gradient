@@ -87,6 +87,16 @@ let
 
   defaultSystemConfig = evaluateGradientSystemConfig { };
 
+  githubConnectionAutoAddTaskDefaults = settings: (evaluateGradientStateModuleWithState {
+    git_host_connections.github-acme = {
+      git_host_type = "github";
+      owner = "instance";
+      created_by = "admin";
+      installation_id = 1;
+      account_login = "acme";
+    } // settings;
+  }).services.gradient.state.git_host_connections.github-acme.auto_add_task_defaults;
+
   taskWithWildcard = wildcard: {
     tasks.web = {
       project = "acme";
@@ -112,6 +122,15 @@ assert (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; c
 assert (first_task_trigger_config_by_trigger { type = "polling"; }).config == { };
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_pull_request"; config.branches = "*"; }).config;
 assert throws (first_task_trigger_config_by_trigger { type = "reporter_push"; config.branche = [ "main" ]; }).config;
+assert (githubConnectionAutoAddTaskDefaults { }).wildcard
+  == [ "packages.*.*" "checks.*.*" "devShells.*.*" "nixosConfigurations.*.config.system.build.toplevel" ];
+assert map (trigger: trigger.type) (githubConnectionAutoAddTaskDefaults { }).triggers == [ "reporter_push" "reporter_pull_request" ];
+assert (builtins.head (githubConnectionAutoAddTaskDefaults {
+  auto_add_task_defaults.triggers = [ { type = "reporter_push"; config.branches = [ "main" ]; } ];
+}).triggers).config == { branches = [ "main" ]; };
+assert throws (githubConnectionAutoAddTaskDefaults { auto_add_task_defaults.triggers = [ { type = "post_request"; } ]; }).triggers;
+assert throws (githubConnectionAutoAddTaskDefaults { auto_add_task_defaults.wildcard = "packages.*.*"; }).wildcard;
+assert throws (githubConnectionAutoAddTaskDefaults { auto_add_task_defaults.triggers = [ ]; }).triggers;
 assert environmentForConfig { s3 = cfg: cfg.storage.backend == "s3"; } { storage.backend = "s3"; s3.bucket = "b"; }
   == { GRADIENT_S3_BUCKET = "b"; };
 assert environmentForConfig { s3 = cfg: cfg.storage.backend == "s3"; } { storage.backend = "file"; s3.bucket = "b"; } == { };

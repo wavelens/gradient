@@ -54,10 +54,9 @@ use delivery_log::DeliveryLog;
 use refusal::GitHostHookRefusal;
 
 use crate::audit::{Audit, RequestInfo};
-use crate::endpoints::tasks::triggers::DEFAULT_PULL_REQUEST_ACTIONS;
 use fanout::{
     trigger_merge_group_for_connection, trigger_pr_for_connection, trigger_push_for_connection,
-    trigger_release_for_connection, trigger_task_repository_push,
+    trigger_release_for_connection,
 };
 use gradient_git_host::{
     MergeGroupOutcome, ParsedMergeGroupEvent, ParsedPullRequestEvent, ParsedPushEvent,
@@ -68,10 +67,10 @@ use installation::{
     handle_github_installation, link_installed_repositories, resolve_github_app_targets,
 };
 use payloads::GitHubInstallationRepositoriesPayload;
+pub(crate) use untracked_repo_tasks::UntrackedRepoTaskCreation;
 use untracked_repo_tasks::{
-    GitHubAppInstallationTokenApiCall, RepoTaskOutcome, auto_add_task_connections,
-    create_task_for_new_repository, repository_to_add_from_webhook,
-    spawn_added_repository_evaluations,
+    RepoFlakeFilePresence, can_create_task_for_untracked_repository,
+    create_missing_repository_tasks, spawn_added_repository_tasks,
 };
 
 #[utoipa::path(
@@ -160,17 +159,15 @@ async fn handle_github_app_webhook(
             Some(PushOutcome::Build(parsed)) => {
                 let urls = parsed.repository_urls.clone();
                 log.connections = github_app_connections(ci, body, client_ip, "push").await;
-                let outcome =
-                    route_github_app_push(ci, scheduler, &log.connections, parsed.clone()).await;
-                log.repository_task_check_started = auto_add_untracked_repository(
-                    ci,
-                    flake_nix_presence,
-                    scheduler,
+                create_missing_repository_tasks(
+                    &ci.db,
+                    &RepoFlakeFilePresence::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
-                    ParsedTaskCreatingEvent::Push(parsed),
+                    &parsed.commit_hash,
                 )
                 .await;
+                let outcome = route_github_app_push(ci, scheduler, &log.connections, parsed).await;
                 IncomingWebhookResponse::new("push", urls, outcome)
             }
         },
@@ -180,20 +177,17 @@ async fn handle_github_app_webhook(
             };
             let urls = parsed.repository_urls.clone();
             log.connections = github_app_connections(ci, body, client_ip, "pull_request").await;
-            let adds_tasks = DEFAULT_PULL_REQUEST_ACTIONS.contains(&parsed.action.as_str());
-            let outcome =
-                route_github_app_pr(ci, scheduler, &log.connections, parsed.clone()).await;
-            if adds_tasks {
-                log.repository_task_check_started = auto_add_untracked_repository(
-                    ci,
-                    flake_nix_presence,
-                    scheduler,
+            if can_create_task_for_untracked_repository(&parsed) {
+                create_missing_repository_tasks(
+                    &ci.db,
+                    &RepoFlakeFilePresence::new(&ci.db, flake_nix_presence),
                     &log.connections,
                     body,
-                    ParsedTaskCreatingEvent::PullRequest(parsed),
+                    &parsed.commit_hash,
                 )
                 .await;
             }
+            let outcome = route_github_app_pr(ci, scheduler, &log.connections, parsed).await;
             IncomingWebhookResponse::new("pull_request", urls, outcome)
         }
         "merge_group" => match ParsedMergeGroupEvent::from_github(body) {
@@ -235,7 +229,7 @@ async fn handle_github_app_webhook(
                 {
                     warn!(error = %e, connection = %connection.id, "Failed to link existing tasks to the installation of the GitHub App that was added to the repository.");
                 }
-                spawn_added_repository_evaluations(
+                spawn_added_repository_tasks(
                     ci.db.clone(),
                     Arc::clone(flake_nix_presence),
                     connection,
@@ -276,80 +270,6 @@ async fn handle_github_app_webhook(
     };
 
     Ok(response)
-}
-
-enum ParsedTaskCreatingEvent {
-    Push(ParsedPushEvent),
-    PullRequest(ParsedPullRequestEvent),
-}
-
-impl ParsedTaskCreatingEvent {
-    fn commit_hash(&self) -> &[u8] {
-        match self {
-            Self::Push(parsed) => &parsed.commit_hash,
-            Self::PullRequest(parsed) => &parsed.commit_hash,
-        }
-    }
-
-    async fn route_event_with_connection(
-        &self,
-        ci: &CiContext,
-        scheduler: &Arc<Scheduler>,
-        connection: GitHostConnectionId,
-    ) {
-        match self {
-            Self::Push(parsed) => {
-                trigger_task_repository_push(ci, scheduler, connection, parsed).await;
-            }
-            Self::PullRequest(parsed) => {
-                route_github_app_pr(ci, scheduler, &[connection], parsed.clone()).await;
-            }
-        }
-    }
-}
-
-async fn auto_add_untracked_repository(
-    ci: &CiContext,
-    flake_nix_presence: &Arc<FlakeNixAnswerCache>,
-    scheduler: &Arc<Scheduler>,
-    connections: &[GitHostConnectionId],
-    body: &[u8],
-    event: ParsedTaskCreatingEvent,
-) -> bool {
-    let Some(repository) = repository_to_add_from_webhook(body, event.commit_hash()) else {
-        return false;
-    };
-    let connections = match auto_add_task_connections(&ci.db.web_db, connections, &repository).await
-    {
-        Ok(connections) if !connections.is_empty() => connections,
-        Ok(_) => return false,
-        Err(e) => {
-            warn!(error = %e, repository = %repository.full_name, "Failed to look up connections that add tasks for new repositories.");
-            return false;
-        }
-    };
-    let ci = ci.clone();
-    let flake_nix_presence = Arc::clone(flake_nix_presence);
-    let scheduler = Arc::clone(scheduler);
-    let shutdown = ci.db.shutdown.clone();
-    shutdown.spawn(async move {
-        let flake = GitHubAppInstallationTokenApiCall::new(&ci.db, &flake_nix_presence);
-        for connection in connections {
-            match create_task_for_new_repository(&ci.db, &flake, connection, &repository).await {
-                // Concurrent events for the same repository can add the task first. That task didn't exist at routing time. This event must still reach that task.
-                Ok(RepoTaskOutcome::Created(_) | RepoTaskOutcome::AlreadyTracked) => {
-                    event
-                        .route_event_with_connection(&ci, &scheduler, connection)
-                        .await;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(error = %e, repository = %repository.full_name, %connection, "Failed to add a task for a repository that no task tracks.");
-                }
-            }
-        }
-    });
-    true
 }
 
 fn github_installation_id_from_body(body: &[u8]) -> Option<i64> {
