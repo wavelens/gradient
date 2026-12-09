@@ -676,7 +676,7 @@ assert project_connections["state-events"]["task_count"] == 1, project_connectio
 fitted_connections = {c["name"]: c for c in api(
     "GET", "projects/stateproject/git-host-connections?repository=" + quote("git@github.com:Wavelens/Gradient.git", safe=""), token=sa_token)}
 assert fitted_connections["state-events"]["repository_fit"] == {
-    "fits": False, "can_be_selected": False,
+    "fits": False, "can_be_selected": False, "linked_account_can_grant": False,
     "reason": "Repository host github.com and connection host gitea.example.com differ"}, fitted_connections
 state_repository = api("GET", "tasks/stateproject/statetask/repository", token=sa_token)
 assert state_repository["git_host_connection"]["name"] == "state-events", state_repository

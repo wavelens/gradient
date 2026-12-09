@@ -2883,11 +2883,24 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "WHERE b % 3 = 0 "
         "ON CONFLICT (cached_path_id) DO NOTHING;"
     )
+    sql(
+        "INSERT INTO cluster_job (id, status, retry_budget, attempts, created_at, updated_at) "
+        "SELECT gen_random_uuid(), 3, 0, 1, created_at, created_at FROM exec_job;"
+    )
+    sql(
+        "INSERT INTO cluster_attempt (id, cluster_job, created_at, started_at, finished_at, outcome) "
+        "SELECT gen_random_uuid(), id, created_at, created_at, created_at, 1 FROM cluster_job;"
+    )
+    sql(
+        "INSERT INTO cluster_member (id, cluster_job, exec_job, role, \"primary\") "
+        "SELECT gen_random_uuid(), c.id, j.id, 'gate', true "
+        "FROM cluster_job c CROSS JOIN LATERAL (SELECT id FROM exec_job LIMIT 1) j;"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "
         "--database-url postgresql://postgres@127.0.0.1/gradient "
-        "--max-unmeasured 31 2>/dev/console"
+        "--max-unmeasured 23 2>/dev/console"
     ))
 
     banner("E2E test PASSED")
