@@ -5,6 +5,7 @@
  */
 
 pub mod builtin;
+pub mod core_saturation;
 pub mod estimated_time;
 pub mod fair_share;
 pub mod qos;
@@ -13,6 +14,7 @@ pub mod resource;
 pub mod transfer_limit;
 
 pub use builtin::{ReserveFetchWorkersRule, WaitTimeRule};
+pub use core_saturation::CoreSaturationRule;
 pub use estimated_time::EstimatedTimeRule;
 pub use fair_share::FairShareRule;
 pub use qos::QosRule;

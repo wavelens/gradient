@@ -392,6 +392,7 @@ fn build_worker_caps_with_metrics(architecture: &str) -> WorkerCaps {
             upload_speed_mbps: Some(100.0),
             download_speed_mbps: Some(500.0),
             running_builds: 4,
+            assigned_build_job_count: 0,
             running_build_millicores: 0,
             ram_reserved_mb: 16_000,
             ram_reserved_unused_mb: None,

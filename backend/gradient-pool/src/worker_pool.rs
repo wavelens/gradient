@@ -346,6 +346,7 @@ impl WorkerPool {
                 upload_speed_mbps: s.upload_speed_mbps,
                 download_speed_mbps: s.download_speed_mbps,
                 running_builds: s.jobs_in(BuildStage::Build),
+                assigned_build_job_count: s.build_jobs(),
                 running_build_millicores: s.cpu_reserved_millicores(),
                 ram_reserved_mb: s.ram_reserved_mb(),
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
