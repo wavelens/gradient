@@ -8,10 +8,17 @@ use crate::commands::mcp_command_run_decisions::{
     McpToolCommandPermission::McpToolMayRunCommand,
     UNAVAILABLE_BECAUSE_COMMAND_REVEALS_OR_SETS_SECRET_VALUES,
 };
+use crate::commands::task::{
+    CommandLineTrigger, DEFAULT_POLLING_INTERVAL_SECS, parse_trigger_value,
+};
 use crate::input::{client_from_config, selected_project};
 use crate::output::{ExitKind, Output};
 use clap::{ArgGroup, Args, Subcommand};
 use connector::Client;
+use connector::api::{
+    AutoAddedTaskDefaults, ChangedFilePathFilter, TriggerConfig, default_pr_actions,
+    default_require_approval,
+};
 use connector::api::{
     CreateGitHostConnectionRequest, CreateRepositoryGrantRequest, GitHostConnectionId,
     GitHostConnectionOwner, GitHostConnectionRepositoryGrantId, GitHostConnectionResponse,
@@ -58,6 +65,96 @@ impl GitHostConnectionArgs {
     }
 }
 
+#[derive(Args, Debug)]
+pub struct NewRepositoryTaskArgs {
+    /// Name of the project where Gradient adds a task to each repository in a GitHub App installation. Repositories with a `flake.nix` file and no task yet qualify. Use an empty value to turn this off. Only connections to a GitHub App support the option.
+    #[arg(long)]
+    auto_add_project: Option<String>,
+    /// Wildcard for tasks from Gradient for new repositories (for example, `packages.*.*`). Repeat this flag for multiple patterns. Use this flag to replace the current list.
+    #[arg(long)]
+    wildcard: Vec<String>,
+    /// Post commit status from tasks added by Gradient to a new repository: true or false. The connection must also post commit status for this option to take effect.
+    #[arg(long)]
+    post_commit_status: Option<bool>,
+    /// Triggers for Gradient tasks added to a new repository are `polling`, `cron=<expression>`, `push`, `pr`, or `nix-channel[=<seconds>]`. Repeat this flag to specify multiple triggers. Calls to this flag replace the current list.
+    #[arg(long, value_parser = parse_trigger_value)]
+    trigger: Vec<CommandLineTrigger>,
+}
+
+impl NewRepositoryTaskArgs {
+    fn is_empty(&self) -> bool {
+        self.auto_add_project.is_none() && !self.should_merge_added_task_defaults()
+    }
+
+    fn should_merge_added_task_defaults(&self) -> bool {
+        !self.wildcard.is_empty() || self.post_commit_status.is_some() || !self.trigger.is_empty()
+    }
+
+    fn auto_add_project_patch(&self) -> Option<Option<String>> {
+        self.auto_add_project
+            .as_deref()
+            .map(str::trim)
+            .map(|project| (!project.is_empty()).then(|| project.to_owned()))
+    }
+
+    fn merge_added_task_defaults(
+        &self,
+        current: Option<&AutoAddedTaskDefaults>,
+    ) -> Option<AutoAddedTaskDefaults> {
+        if !self.should_merge_added_task_defaults() {
+            return None;
+        }
+        let mut defaults = current.cloned().unwrap_or_default();
+        if !self.wildcard.is_empty() {
+            defaults.wildcard = self.wildcard.clone();
+        }
+        if let Some(post_commit_status) = self.post_commit_status {
+            defaults.report_status = post_commit_status;
+        }
+        if !self.trigger.is_empty() {
+            defaults.triggers = self
+                .trigger
+                .iter()
+                .cloned()
+                .map(trigger_config_from_command_line_trigger)
+                .collect();
+        }
+        Some(defaults)
+    }
+}
+
+fn trigger_config_from_command_line_trigger(trigger: CommandLineTrigger) -> TriggerConfig {
+    match trigger {
+        CommandLineTrigger::Polling => TriggerConfig::Polling {
+            interval_secs: DEFAULT_POLLING_INTERVAL_SECS,
+            branch: None,
+            path_filter: ChangedFilePathFilter::default(),
+        },
+        CommandLineTrigger::Cron(cron) => TriggerConfig::Time { cron, branch: None },
+        CommandLineTrigger::Push => TriggerConfig::ReporterPush {
+            branches: Vec::new(),
+            tags: Vec::new(),
+            releases_only: false,
+            include_flake_inputs: false,
+            path_filter: ChangedFilePathFilter::default(),
+        },
+        CommandLineTrigger::PullRequest => TriggerConfig::ReporterPullRequest {
+            branches: Vec::new(),
+            actions: default_pr_actions(),
+            require_approval: default_require_approval(),
+            path_filter: ChangedFilePathFilter::default(),
+        },
+        CommandLineTrigger::PostRequest => TriggerConfig::PostRequest {
+            branch: None,
+            path_filter: ChangedFilePathFilter::default(),
+        },
+        CommandLineTrigger::NixChannelPolling(interval_secs) => TriggerConfig::NixChannelPolling {
+            interval_secs,
+            branch: None,
+        },
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum GitHostConnectionSubcommands {
     /// List connections to Git hosts that the owner can use.
@@ -77,6 +174,8 @@ pub enum GitHostConnectionSubcommands {
         installation_id: Option<i64>,
         #[command(flatten)]
         settings: GitHostConnectionArgs,
+        #[command(flatten)]
+        new_repository_tasks: Box<NewRepositoryTaskArgs>,
     },
     /// Display one connection to a Git host.
     #[command(add = McpToolMayRunCommand)]
@@ -97,6 +196,8 @@ pub enum GitHostConnectionSubcommands {
         host_type: Option<String>,
         #[command(flatten)]
         settings: GitHostConnectionArgs,
+        #[command(flatten)]
+        new_repository_tasks: Box<NewRepositoryTaskArgs>,
     },
     /// Remove the connection to the Git host. Tasks that use the connection stop reporting commit status.
     #[command(add = McpToolMayRunCommand)]
@@ -275,6 +376,25 @@ fn print_git_host_connection_fields(
         ));
     }
     out.human(format!("Tasks that use this: {}", connection.task_count));
+    if let Some(project) = &connection.auto_add_project {
+        out.human(format!("Project for new repositories: {project}"));
+    }
+    if let Some(defaults) = &connection.auto_add_task_defaults {
+        out.human(format!(
+            "Wildcard of added tasks: {}",
+            defaults.wildcard.join(", ")
+        ));
+        out.human(format!(
+            "Added tasks post commit status: {}",
+            on_off(defaults.report_status)
+        ));
+        for trigger in &defaults.triggers {
+            out.human(format!(
+                "Trigger of added tasks: {}",
+                serde_json::to_string(trigger).unwrap_or_default()
+            ));
+        }
+    }
     if connection.managed {
         out.human(
             "This connection is under declarative state management. Edits from the CLI fail.",
@@ -472,6 +592,7 @@ pub async fn run_git_host_connection_subcommand(
             host_type,
             installation_id,
             settings,
+            new_repository_tasks,
         } => {
             let body = CreateGitHostConnectionRequest {
                 name: IndexName::try_from(name).unwrap_or_else(|e| out.fail(e)),
@@ -485,10 +606,25 @@ pub async fn run_git_host_connection_subcommand(
                 reports_status: settings.reports_status.unwrap_or_default(),
                 installation_id,
             };
-            let created = connections
+            let mut created = connections
                 .create(&owner, &body)
                 .await
                 .unwrap_or_else(|e| out.fail(e));
+            if !new_repository_tasks.is_empty() {
+                let body = PatchGitHostConnectionRequest {
+                    auto_add_project: new_repository_tasks.auto_add_project_patch(),
+                    auto_add_task_defaults: new_repository_tasks.merge_added_task_defaults(
+                        created.connection.auto_add_task_defaults.as_ref(),
+                    ),
+                    ..Default::default()
+                };
+                let generated_secret = created.generated_secret.take();
+                created = connections
+                    .update(&owner, &created.connection.id.to_string(), &body)
+                    .await
+                    .unwrap_or_else(|e| out.fail(e));
+                created.generated_secret = generated_secret;
+            }
             out.ok(&created);
             out.human("Created a connection to the Git host.");
             print_git_host_connection_fields(out, &created);
@@ -521,6 +657,7 @@ pub async fn run_git_host_connection_subcommand(
             name,
             host_type,
             settings,
+            new_repository_tasks,
         } => {
             let id = resolve_git_host_connection_uuid_from_name_or_uuid(
                 &client,
@@ -529,6 +666,16 @@ pub async fn run_git_host_connection_subcommand(
                 out,
             )
             .await;
+            let current_defaults = if new_repository_tasks.should_merge_added_task_defaults() {
+                connections
+                    .get(&owner, &id)
+                    .await
+                    .unwrap_or_else(|e| out.fail(e))
+                    .connection
+                    .auto_add_task_defaults
+            } else {
+                None
+            };
             let body = PatchGitHostConnectionRequest {
                 name: name.map(|name| IndexName::try_from(name).unwrap_or_else(|e| out.fail(e))),
                 git_host_type: host_type,
@@ -539,7 +686,9 @@ pub async fn run_git_host_connection_subcommand(
                 secret: settings.secret,
                 receives_events: settings.receives_events,
                 reports_status: settings.reports_status,
-                auto_add_project: None,
+                auto_add_project: new_repository_tasks.auto_add_project_patch(),
+                auto_add_task_defaults: new_repository_tasks
+                    .merge_added_task_defaults(current_defaults.as_ref()),
             };
             let updated = connections
                 .update(&owner, &id, &body)

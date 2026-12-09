@@ -414,7 +414,7 @@ pub struct TaskCreateTriggerFlags {
     excluded_changed_file_path_patterns: Vec<String>,
 }
 
-const DEFAULT_POLLING_INTERVAL_SECS: u32 = 300;
+pub(crate) const DEFAULT_POLLING_INTERVAL_SECS: u32 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandLineTrigger {
@@ -426,7 +426,7 @@ pub enum CommandLineTrigger {
     NixChannelPolling(u32),
 }
 
-fn parse_trigger_value(value: &str) -> Result<CommandLineTrigger, String> {
+pub(crate) fn parse_trigger_value(value: &str) -> Result<CommandLineTrigger, String> {
     let unknown_trigger_error = || {
         format!(
             "Unknown trigger '{value}'. Accepted values are polling, cron=<expression>, push, pr, post-request, nix-channel[=<seconds>]."
