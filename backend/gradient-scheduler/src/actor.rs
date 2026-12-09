@@ -570,6 +570,24 @@ impl SchedulerCore {
         job.expected_millicores(&self.latest_instance_snapshot, full_cores)
     }
 
+    fn update_capabilities(&mut self, worker: &str, caps: WorkerCapabilities) {
+        self.pool.update_capabilities(worker, caps);
+        self.recompute_running_build_cpu(worker);
+    }
+
+    fn recompute_running_build_cpu(&mut self, worker: &str) {
+        let reservations: Vec<(String, u32)> = self
+            .tracker
+            .active_jobs()
+            .filter(|(_, on, _)| *on == worker)
+            .map(|(job_id, _, job)| (job_id.to_owned(), self.expected_millicores_on(worker, job)))
+            .collect();
+        for (job_id, millicores) in reservations {
+            self.pool
+                .set_job_reserved_cpu_millicores(worker, &job_id, millicores);
+        }
+    }
+
     fn return_to_pending(&mut self, job_ids: &[String]) {
         for job_id in job_ids {
             if self.tracker.release_to_pending(job_id) {
@@ -1389,7 +1407,7 @@ impl Actor for CoreActor {
                 caps,
                 reply,
             } => {
-                core.pool.update_capabilities(&worker, caps);
+                core.update_capabilities(&worker, caps);
                 core.request_idle_worker_signal();
                 let _ = reply.send(());
             }
@@ -2262,11 +2280,11 @@ mod tests {
         };
         core.pool
             .register("w1".into(), caps, ProjectAccess::AllProjects, port().0);
-        core.pool.update_capabilities("w1", sixteen_cores());
         let taken = core
             .tracker
             .take_reclaimable("w1", &[assignment.assignment_id()]);
         core.restore("w1", taken.reattached);
+        core.update_capabilities("w1", sixteen_cores());
 
         assert_eq!(running_build_millicores(&core), Some(3_000));
     }
