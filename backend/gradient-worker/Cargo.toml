@@ -15,6 +15,10 @@ publish     = false
 name = "gradient-worker"
 path = "src/main.rs"
 
+[features]
+default = ["exec"]
+exec    = ["dep:gradient-vm"]
+
 [lints]
 workspace = true
 
@@ -28,7 +32,7 @@ gradient-derivation = { workspace = true }
 gradient-derive = { workspace = true }
 gradient-util = { workspace = true }
 gradient-types = { workspace = true }
-gradient-vm = { workspace = true }
+gradient-vm = { workspace = true, optional = true }
 gradient-secret = { workspace = true }
 gradient-wire = { workspace = true }
 gradient-worker-client = { workspace = true }

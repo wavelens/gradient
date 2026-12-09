@@ -112,6 +112,7 @@ impl JobLog {
         }
     }
 
+    #[cfg(feature = "exec")]
     pub fn reopen(dir: &Path, job_id: &str, cap: u64) -> Result<Self> {
         let key = file_key(job_id);
         let file_len = match std::fs::metadata(dir.join(format!("{key}.log"))) {
@@ -130,6 +131,7 @@ impl JobLog {
         Ok(Self::with_state(dir, job_id, cap, true, state, accepted))
     }
 
+    #[cfg(feature = "exec")]
     pub fn accepted(&self) -> u64 {
         self.inner.accepted.load(Ordering::SeqCst)
     }
@@ -138,10 +140,12 @@ impl JobLog {
         self.add_to_batch(writer, &data, true).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_note(&self, writer: &impl LogChunkSender, data: Vec<u8>) -> Result<()> {
         self.add_to_batch(writer, &data, false).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn skip(&self, bytes: u64) -> Result<()> {
         let mut state = self.inner.state.lock().await;
         if state.batch.is_empty() {
@@ -343,6 +347,7 @@ impl JobLog {
     }
 }
 
+#[cfg(feature = "exec")]
 fn read_number(path: &Path) -> Result<u64> {
     match std::fs::read_to_string(path) {
         Ok(text) => text
@@ -506,6 +511,7 @@ mod tests {
         assert!(!dir.path().join("build_x.offset").exists());
     }
 
+    #[cfg(feature = "exec")]
     #[tokio::test]
     async fn notes_leave_the_accepted_count_and_skipped_bytes_join_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -523,6 +529,7 @@ mod tests {
         assert_eq!(stored, "8");
     }
 
+    #[cfg(feature = "exec")]
     #[tokio::test]
     async fn accepted_bytes_survive_a_reopen() {
         let dir = tempfile::tempdir().unwrap();

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gradient_util::sync::Mutex;
+#[cfg(feature = "exec")]
 use gradient_vm::AddressLease;
 use gradient_wire::messages::{
     ClientMessage, ClusterAddress, ClusterMembership, ClusterPeer, Job, JobKind,
@@ -29,14 +30,20 @@ pub(super) struct HeldJob {
     pub job: Job,
     pub kind: JobKind,
     pub credentials: JobCredentials,
+    #[cfg(feature = "exec")]
     pub address: Option<AddressLease>,
 }
 
+#[cfg(feature = "exec")]
 pub(crate) struct ClusterStart {
     pub attempt_id: String,
     pub inbox: ClusterInbox,
     pub address: AddressLease,
 }
+
+/// Workers without the exec feature never start an exec member of a cluster.
+#[cfg(not(feature = "exec"))]
+pub(crate) type ClusterStart = std::convert::Infallible;
 
 struct HeldAttempt {
     membership: ClusterMembership,
@@ -116,6 +123,10 @@ impl ClusterHolds {
     }
 }
 
+#[cfg_attr(
+    not(feature = "exec"),
+    expect(dead_code, reason = "only exec jobs read it")
+)]
 pub(crate) struct ClusterInbox {
     pub me: ClusterAddress,
     pub roster: Vec<ClusterPeer>,
@@ -128,6 +139,10 @@ pub(crate) struct ClusterInbox {
 
 struct Route {
     signals: mpsc::UnboundedSender<(ClusterAddress, Vec<u8>)>,
+    #[cfg_attr(
+        not(feature = "exec"),
+        expect(dead_code, reason = "only exec jobs read it")
+    )]
     inbox: Option<ClusterInbox>,
 }
 
@@ -159,6 +174,7 @@ impl ClusterRoutes {
             .is_some_and(|route| route.signals.send((from, payload)).is_ok())
     }
 
+    #[cfg(feature = "exec")]
     pub(super) fn take(&mut self, attempt: &str) -> Option<ClusterInbox> {
         self.routes.get_mut(attempt)?.inbox.take()
     }
@@ -191,6 +207,7 @@ impl ClusterChannels {
         self.routes.lock().deliver(attempt, from, payload)
     }
 
+    #[cfg(feature = "exec")]
     pub(crate) fn take(&self, attempt: &str) -> Option<ClusterInbox> {
         self.routes.lock().take(attempt)
     }
@@ -219,6 +236,7 @@ impl ClusterChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "exec")]
     use gradient_vm::{GuestAddresses, parse_guest_subnet};
     use gradient_wire::messages::{BuildJob, Job};
 
@@ -241,10 +259,12 @@ mod tests {
             }),
             kind: JobKind::Build,
             credentials: JobCredentials::default(),
+            #[cfg(feature = "exec")]
             address: None,
         }
     }
 
+    #[cfg(feature = "exec")]
     fn held_exec(address: Option<AddressLease>) -> HeldJob {
         HeldJob {
             kind: JobKind::Exec,
@@ -253,6 +273,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "exec")]
     #[test]
     fn a_released_hold_returns_its_address() {
         let guest_bridge_ipv4_subnet = parse_guest_subnet("10.233.0.0/30").unwrap();
@@ -326,6 +347,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "exec")]
     #[test]
     fn a_signal_reaches_its_attempt_inbox() {
         let mut routes = ClusterRoutes::default();

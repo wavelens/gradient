@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use gradient_redact::{SecretRedactor, StreamRedactor};
 use gradient_wire::guest::{
@@ -13,6 +13,8 @@ use gradient_wire::guest::{
 };
 use gradient_wire::messages::{GUEST_CHANNEL_CHUNK, GuestChannelKind};
 
+use super::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
+
 pub const CONSOLE_SCROLLBACK: usize = 64 * 1024;
 const READ_ONLY_NOTICE: &[u8] =
     b"\r\n[gradient] another viewer holds the console input, this view is read-only\r\n";
@@ -20,30 +22,6 @@ const SSH_DISABLED: &str = "the exec job was started with ssh = false";
 const NO_PROGRAM_TERMINAL: &str = "program has no terminal, set ssh = true";
 const AGENT_TOO_OLD: &str =
     "the guest agent is too old for shells, the next attempt gets a new guest";
-
-pub type GuestChannelReadBytesByChannelId = HashMap<u64, u64>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GuestChannelCommand {
-    Open {
-        channel_id: u64,
-        kind: GuestChannelKind,
-        max_unread_output_bytes: Option<u64>,
-    },
-    Data {
-        channel_id: u64,
-        data: Vec<u8>,
-    },
-    Resize {
-        channel_id: u64,
-        cols: u16,
-        rows: u16,
-    },
-    Close {
-        channel_id: u64,
-    },
-    CloseAll,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MuxAction {
@@ -417,6 +395,8 @@ impl ConsoleScrollback {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn mux() -> GuestChannelMux {

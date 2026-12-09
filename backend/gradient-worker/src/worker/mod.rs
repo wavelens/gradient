@@ -9,6 +9,7 @@ mod id;
 mod jobs;
 mod local_store_path_bloom_filter_sender;
 mod message_loop;
+#[cfg(feature = "exec")]
 mod vm_report;
 
 use std::marker::PhantomData;
@@ -21,7 +22,7 @@ use tracing::{info, warn};
 
 use crate::config::WorkerConfig;
 use crate::connection_state::{Connected, Disconnected};
-use crate::exec::host::ExecHost;
+#[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::{JobExecutor, WorkerEvaluator};
 use crate::nix::store::LocalNixStore;
@@ -64,7 +65,7 @@ impl Worker<Connected> {
             &config,
             Side::Inbound,
             Vec::new(),
-            executor.exec.as_deref(),
+            &executor,
             &*executor.store,
         )
         .await?;
@@ -82,17 +83,20 @@ impl Worker<Connected> {
 }
 
 impl Worker<Disconnected> {
-    pub fn start(config: WorkerConfig, executor: JobExecutor, resumed: Vec<ResumedJob>) -> Self {
-        let jobs = Arc::new(WorkerJobs::new(&config));
-        for job in resumed {
-            resume_exec_job(&jobs, &executor, job);
-        }
+    pub fn start(config: WorkerConfig, executor: JobExecutor) -> Self {
         Self {
+            jobs: Arc::new(WorkerJobs::new(&config)),
             config,
             executor,
-            jobs,
             conn_state: Disconnected,
             _marker: PhantomData,
+        }
+    }
+
+    #[cfg(feature = "exec")]
+    pub fn register_resumed_jobs(&self, resumed: Vec<ResumedJob>) {
+        for job in resumed {
+            resume_exec_job(&self.jobs, &self.executor, job);
         }
     }
 
@@ -103,7 +107,7 @@ impl Worker<Disconnected> {
             &self.config,
             Side::Outbound,
             self.jobs.running_assignments(),
-            self.executor.exec.as_deref(),
+            &self.executor,
             &*self.executor.store,
         )
         .await?;
@@ -191,10 +195,7 @@ impl Worker<Connected> {
     }
 }
 
-pub(crate) async fn build_executor(
-    config: &WorkerConfig,
-    exec: Option<Arc<ExecHost>>,
-) -> Result<JobExecutor> {
+pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor> {
     let store = LocalNixStore::connect(config.nix_daemon_max_connections().get())?;
     let evaluator = WorkerEvaluator::new(
         config.fork_workers(),
@@ -225,11 +226,11 @@ pub(crate) async fn build_executor(
             build_cores: config.build_cores(),
             cpu_core_score: config.cpu_core_score(),
         },
-    )
-    .with_exec(exec);
+    );
     Ok(executor)
 }
 
+#[cfg(feature = "exec")]
 fn resume_exec_job(jobs: &WorkerJobs, executor: &JobExecutor, resumed: ResumedJob) {
     let job_id = resumed.stored.job_id.clone();
     let assignment_id = resumed.stored.assignment_id.clone();
@@ -260,7 +261,7 @@ async fn perform_setup(
     config: &WorkerConfig,
     side: Side,
     running: Vec<RunningAssignment>,
-    exec: Option<&ExecHost>,
+    executor: &JobExecutor,
     store: &(impl WorkerStore + ?Sized),
 ) -> Result<HttpClientForUserSuppliedUrls> {
     let peer_id = load_or_generate_id(&config.base_dir, config.id.as_deref())
@@ -287,15 +288,16 @@ async fn perform_setup(
     );
     let http_client_for_git_urls_limited_to_allowed_destinations =
         parse_allowlist_entries_and_build_http_client(&handshake.user_url_destination_allowlist)?;
-    if let Some(exec) = exec {
-        exec.start_session();
-    }
+    executor.start_exec_session();
     conn.send(ClientMessage::RunningJobs {
         assignments: running,
     })
     .await?;
-    let exec = exec.filter(|_| handshake.negotiated.exec);
-    if handshake.negotiated.build || exec.is_some() {
+    let exec_inventory = executor
+        .exec_inventory()
+        .filter(|_| handshake.negotiated.exec);
+    let runs_exec = exec_inventory.is_some();
+    if handshake.negotiated.build || runs_exec {
         let architectures = if config.system.architectures.is_empty() {
             vec![crate::config::host_system()]
         } else {
@@ -327,7 +329,7 @@ async fn perform_setup(
             zone: config.zone.clone().filter(|z| !z.is_empty()),
             endpoint: config.endpoint.clone().filter(|e| !e.is_empty()),
             build_cores: config.build_cores().map(std::num::NonZeroU32::get),
-            exec: exec.map(|exec| Box::new(exec.inventory())),
+            exec: exec_inventory.map(Box::new),
         })
         .await?;
     }
@@ -346,7 +348,7 @@ async fn perform_setup(
         kind: JobKind::Build,
     })
     .await?;
-    if exec.is_some() {
+    if runs_exec {
         conn.send(ClientMessage::RequestJob {
             kind: JobKind::Exec,
         })
@@ -476,8 +478,16 @@ mod tests {
             .await
             .unwrap()
         };
+        let executor = test_executor(base.path());
         let (setup, filter) = tokio::join!(
-            perform_setup(&mut conn, &config, Side::Outbound, Vec::new(), None, &store),
+            perform_setup(
+                &mut conn,
+                &config,
+                Side::Outbound,
+                Vec::new(),
+                &executor,
+                &store
+            ),
             script
         );
         setup.unwrap();

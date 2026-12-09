@@ -82,6 +82,10 @@ pub struct JobCredentials {
     ssh_host_keys: Vec<GitServerSshHostKey>,
     https_git_credentials: Vec<HttpsGitCredential>,
     http_client_for_git_urls_limited_to_allowed_destinations: Option<HttpClientForUserSuppliedUrls>,
+    #[cfg_attr(
+        not(feature = "exec"),
+        expect(dead_code, reason = "only exec jobs read it")
+    )]
     secrets: BTreeMap<String, SecretBytes>,
 }
 
@@ -106,6 +110,7 @@ impl JobCredentials {
         ))
     }
 
+    #[cfg(feature = "exec")]
     pub fn secret_value_by_name(&self, name: &str) -> Option<SecretBytes> {
         self.secrets.get(name).cloned()
     }
@@ -124,6 +129,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(feature = "exec")]
     fn job_secret(job_id: &str, name: &str) -> CredentialKind {
         CredentialKind::JobSecret {
             job_id: job_id.into(),
@@ -196,6 +202,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "exec")]
     #[test]
     fn a_job_keeps_its_credentials_after_the_store_moves_on() {
         let mut store = CredentialStore::default();
@@ -321,6 +328,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "exec")]
     #[test]
     fn taking_one_job_leaves_the_secrets_of_another_job() {
         let mut store = CredentialStore::default();

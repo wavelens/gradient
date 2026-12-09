@@ -6,13 +6,12 @@
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use clap::{Args, Parser};
 use gradient_derive::config_group;
-use gradient_vm::{DeviceConfig, MountConfig, SopsSecretFileEntry, check_device, check_mount_list};
-use gradient_wire::types::PortRanges;
-use serde::de::DeserializeOwned;
+
+#[cfg(feature = "exec")]
+use super::exec::ExecArgs;
 
 /// CLI arguments and environment variables for `gradient-worker`.
 #[config_group(env = "worker", no_default)]
@@ -112,10 +111,12 @@ pub struct WorkerConfig {
     #[arg(hide = true)]
     pub eval_driver: Option<String>,
 
+    #[cfg(feature = "exec")]
     /// Run as the root supervisor of the guest in this directory (internal - do not set manually).
     #[arg(hide = true)]
     pub guest_supervisor: Option<PathBuf>,
 
+    #[cfg(feature = "exec")]
     /// Release the tap for the guest with this id after exit of the root supervisor and after a force-kill (internal - do not set manually).
     #[arg(hide = true)]
     pub release_guest_taps: Option<String>,
@@ -134,6 +135,7 @@ pub struct WorkerConfig {
     pub nar: NarArgs,
     #[command(flatten)]
     pub log: LogArgs,
+    #[cfg(feature = "exec")]
     #[command(flatten)]
     pub exec: ExecArgs,
 }
@@ -158,7 +160,9 @@ impl Default for WorkerConfig {
             max_lifetime: None,
             eval_subprocess: false,
             eval_driver: None,
+            #[cfg(feature = "exec")]
             guest_supervisor: None,
+            #[cfg(feature = "exec")]
             release_guest_taps: None,
             capabilities: CapabilitiesArgs::default(),
             system: SystemArgs::default(),
@@ -167,6 +171,7 @@ impl Default for WorkerConfig {
             build: BuildArgs::default(),
             nar: NarArgs::default(),
             log: LogArgs::default(),
+            #[cfg(feature = "exec")]
             exec: ExecArgs::default(),
         }
     }
@@ -347,185 +352,4 @@ pub struct LogArgs {
     /// Directory receiving every closed stage span of the worker and its eval subprocesses as
     /// JSON lines, one file per process. `null` disables span tracing.
     pub trace_dir: Option<PathBuf>,
-}
-
-#[config_group("exec", env = "worker_exec")]
-#[derive(Args, Debug, Clone)]
-pub struct ExecArgs {
-    /// Guest image from `gradient.lib.mkWorkerImage` that exec job guests boot.
-    pub image: Option<PathBuf>,
-
-    /// Guests booted from {option}`services.gradient.worker.exec.image` and paused, waiting
-    /// for a job.
-    #[arg(default_value_t = 0)]
-    pub pre_warm: u32,
-
-    /// Most guests kept warm for upcoming exec jobs the server reports. The worker keeps the
-    /// larger of {option}`services.gradient.worker.exec.preWarm` and the reported count, capped
-    /// at this value. `0` ignores the server count.
-    #[arg(default_value_t = 3)]
-    pub max_pre_warm: u32,
-
-    /// CPUs the running and warm guests of this worker share. An exec job waits until its
-    /// `cpus` fit. `null` uses the CPU count of the host.
-    pub guest_cpus: Option<u32>,
-
-    /// Memory in MB the running and warm guests of this worker share. An exec job waits
-    /// until its `memoryMb` fits. `null` uses 80 % of the host memory.
-    pub guest_memory_mb: Option<u64>,
-
-    /// Disk space in MB the {file}`/work` disks of the running guests share. An exec job
-    /// waits until its `diskMb` fits. `null` uses 80 % of the free space in
-    /// {file}`<services.gradient.worker.baseDir>/guests` when the worker starts.
-    pub guest_disk_mb: Option<u64>,
-
-    /// Size in MB of the writable {file}`/nix/store` disk each guest boots with. It holds the
-    /// paths an exec job copies into the guest store or builds there. The disk image is sparse
-    /// and takes only the space the guest writes, outside of
-    /// {option}`services.gradient.worker.exec.guestDiskMb`.
-    #[arg(default_value_t = 20480)]
-    pub guest_store_mb: u64,
-
-    /// Whether exec jobs may boot their own guest image instead of
-    /// {option}`services.gradient.worker.exec.image`.
-    #[arg(default_value = "false")]
-    pub allow_custom_images: bool,
-
-    /// Whether stopping or restarting the worker stops every guest. The server queues the
-    /// exec jobs of stopped guests again without using a retry. `false` keeps guests running
-    /// across a worker restart and the restarted worker reattaches to them.
-    #[arg(default_value = "true")]
-    pub stop_guests_with_worker: bool,
-
-    /// Labels an exec job can ask for. The worker ID is always a label too.
-    #[arg(value_delimiter = ',')]
-    pub labels: Vec<String>,
-
-    /// Host devices that exec jobs can request sit in a JSON list in an environment variable. Store `name`, `projects` (string `"all"`, or a list of project UUIDs that can request it) and exactly one source in each entry. PCI addresses that belong to `vfio-pci` go in `vfio`, one device each. Device nodes go in `dev`. Put the `vendor:product` ID in `usb`.
-    #[arg(value_parser = json_devices, default_value = "[]")]
-    pub devices: std::vec::Vec<DeviceConfig>,
-
-    /// Host directories that exec jobs can mount at {file}`/mnt/<name>`. A JSON list in the environment variable. An entry can contain `name`, `path`, `projects` (the string `"all"` or a list of project UUIDs that can mount the entry), `readOnly` and `perJob`. A `perJob` mount provides a new directory under `path` for each job.
-    #[arg(value_parser = parse_mounts_json_and_validate_mount_names, default_value = "[]")]
-    pub mounts: std::vec::Vec<MountConfig>,
-
-    /// Network bridge the guest tap devices join.
-    #[arg(default_value = "gradient-guests")]
-    pub bridge: String,
-
-    /// IPv4 subnet for {option}`services.gradient.worker.exec.bridge`. Set this option when {option}`services.gradient.worker.capabilities.exec` is on. Choose a subnet without overlap with other networks on the host. The bridge address is the first host address. Guests with network access get the lowest unused address after the bridge address. Exec jobs that span multiple nodes need a separate subnet on each Exec worker in the zone.
-    pub subnet_v4: Option<String>,
-
-    /// The IPv6 subnet for {option}`services.gradient.worker.exec.bridge`. Guests get no IPv6 address from `null`. Guests with network access get an address in this subnet with the same host offset as their IPv4 address in {option}`services.gradient.worker.exec.subnet.v4`. They can reach the internet through IPv6 masquerade. The bridge address is the first host address. The prefix length must fall between 64 and the {option}`services.gradient.worker.exec.subnet.v4` prefix length plus 96. Host bits must be zero. A random unique local `/64` (`fd00::/8`) can fit.
-    pub subnet_v6: Option<String>,
-
-    /// IPv4 addresses of the nameservers for guests with network access. An empty list uses the
-    /// address of {option}`services.gradient.worker.exec.bridge`, where the NixOS module runs
-    /// a DNS forwarder.
-    #[arg(value_delimiter = ',')]
-    pub nameservers: Vec<String>,
-
-    /// Path to the `virtiofsd` binary, resolved via `PATH` by default.
-    #[arg(default_value = "virtiofsd")]
-    pub virtiofsd_bin: String,
-
-    /// Whether exec jobs reach the network through
-    /// {option}`services.gradient.worker.exec.bridge`. The worker module adds steps to
-    /// `nftables.service` when `networking.nftables.enable` is on. Those steps restore the guest
-    /// filter after stop/start.
-    #[arg(default_value = "false")]
-    pub allow_network: bool,
-
-    /// Whether exec jobs may accept SSH sessions into their guest.
-    #[arg(default_value = "false")]
-    pub allow_ssh: bool,
-
-    /// Guest ports exec jobs may forward, as a comma-separated list of single ports and
-    /// `first-last` ranges such as `22,8000-8100`. An empty list allows none. `null` allows
-    /// ports 1024 to 65535.
-    #[arg(value_parser = PortRanges::from_str)]
-    pub allow_ports: Option<PortRanges>,
-
-    /// Most nodes an exec job may span.
-    #[arg(default_value_t = 1)]
-    pub allow_nodes: u32,
-
-    /// Device names from {option}`services.gradient.worker.exec.devices` exec jobs may
-    /// request. An empty list allows none.
-    #[arg(value_delimiter = ',')]
-    pub allow_devices: Vec<String>,
-
-    /// Mount names from {option}`services.gradient.worker.exec.mounts` exec jobs may
-    /// request. An empty list allows none.
-    #[arg(value_delimiter = ',')]
-    pub allow_mounts: Vec<String>,
-
-    /// Most seconds an exec job may run. The server lowers a larger request to this value.
-    /// `null` sets no cap.
-    pub allow_timeout: Option<u64>,
-
-    /// Most seconds an exec job may go without output. The server lowers a larger request to
-    /// this value. `null` sets no cap.
-    pub allow_max_silent: Option<u64>,
-
-    /// Most retries an exec job may request.
-    #[arg(default_value_t = 0)]
-    pub allow_retries: u32,
-
-    /// Whether an exec job that leaves `network` unset reaches the network.
-    #[arg(default_value = "false")]
-    pub defaults_network: bool,
-
-    /// Whether an exec job that leaves `ssh` unset accepts SSH sessions.
-    #[arg(default_value = "false")]
-    pub defaults_ssh: bool,
-
-    /// Mounts of an exec job that leaves `mounts` unset.
-    #[arg(value_delimiter = ',')]
-    pub defaults_mounts: Vec<String>,
-
-    /// Seconds without output after which an exec job that leaves `maxSilent` unset times
-    /// out. `null` sets no limit.
-    pub defaults_max_silent: Option<u64>,
-
-    /// List of sops files that the worker can decrypt with {option}`services.gradient.worker.exec.sops.keyFile`. Pass the list as JSON in the environment variable. Entries have `path` and `projects`. `"all"` is a string, or a list of project UUIDs that receive the values of that file. Exec jobs fetch top-level values by name. These values never reach the server.
-    #[arg(value_parser = parse_worker_sops_secret_files_json_and_validate_entries, default_value = "[]")]
-    pub sops_files: std::vec::Vec<SopsSecretFileEntry>,
-
-    /// SSH private key decrypting {option}`services.gradient.worker.exec.sops.files`, an
-    /// Ed25519 or RSA key. The age recipient derives from it. `null` decrypts no file.
-    pub sops_key_file: Option<PathBuf>,
-}
-
-fn json_list<T: DeserializeOwned>(s: &str) -> Result<Vec<T>, String> {
-    serde_json::from_str(s).map_err(|e| e.to_string())
-}
-
-fn parse_mounts_json_and_validate_mount_names(s: &str) -> Result<Vec<MountConfig>, String> {
-    let mounts: Vec<MountConfig> = json_list(s)?;
-    check_mount_list(&mounts)?;
-    Ok(mounts)
-}
-
-fn parse_worker_sops_secret_files_json_and_validate_entries(
-    s: &str,
-) -> Result<Vec<SopsSecretFileEntry>, String> {
-    let entries: Vec<serde_json::Value> = serde_json::from_str(s).map_err(|error| {
-        format!("The list of sops files is not a JSON list of entries with `path` and `projects` ({error}). The code stopped reading the old comma-separated path list.")
-    })?;
-    entries
-        .into_iter()
-        .enumerate()
-        .map(|(sops_file_entry_index, raw_sops_file_entry_json_value_for_error)| {
-            serde_json::from_value(raw_sops_file_entry_json_value_for_error.clone()).map_err(|error| {
-                format!("Sops file entry {sops_file_entry_index} {raw_sops_file_entry_json_value_for_error} is invalid: {error}. Each entry needs a path and projects, the string \"all\" or a list of project UUIDs.")
-            })
-        })
-        .collect()
-}
-
-fn json_devices(s: &str) -> Result<Vec<DeviceConfig>, String> {
-    let devices: Vec<DeviceConfig> = json_list(s)?;
-    devices.iter().try_for_each(check_device)?;
-    Ok(devices)
 }

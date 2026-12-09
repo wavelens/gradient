@@ -19,6 +19,7 @@ mod traits;
 mod worker;
 mod worker_pool;
 
+#[cfg(feature = "exec")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +31,11 @@ use tracing::{error, info, warn};
 
 use config::WorkerConfig;
 use connection_state::Disconnected;
+#[cfg(feature = "exec")]
 use exec::host::ExecHost;
+#[cfg(feature = "exec")]
 use exec::reattach::ResumedJob;
+#[cfg(feature = "exec")]
 use exec::sops::WorkerSecrets;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
 use gradient_util::logging::{LogSetup, LogWriter, TraceSetup};
@@ -68,23 +72,26 @@ fn main() -> Result<()> {
         None,
     );
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "GRADIENT_WORKER_EXEC_SUBNET is a removed Gradient option. Workers read the variable only to refuse to start when the option is still set."
-    )]
-    let removed_exec_subnet_env_var_value =
-        std::env::var_os(config::REMOVED_GRADIENT_WORKER_EXEC_SUBNET_ENV_VAR_NAME);
-    config::fail_on_removed_exec_subnet_env_var(removed_exec_subnet_env_var_value.as_deref())?;
+    #[cfg(feature = "exec")]
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "GRADIENT_WORKER_EXEC_SUBNET is a removed Gradient option. Workers read the variable only to refuse to start when the option is still set."
+        )]
+        let removed_exec_subnet_env_var_value =
+            std::env::var_os(config::REMOVED_GRADIENT_WORKER_EXEC_SUBNET_ENV_VAR_NAME);
+        config::fail_on_removed_exec_subnet_env_var(removed_exec_subnet_env_var_value.as_deref())?;
 
-    if let Some(guest_id) = &config.release_guest_taps {
-        return gradient_vm::release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop(
-            &guest_id.parse().map_err(anyhow::Error::msg)?,
-            &config.exec.supervisor_config()?,
-        );
-    }
+        if let Some(guest_id) = &config.release_guest_taps {
+            return gradient_vm::release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop(
+                &guest_id.parse().map_err(anyhow::Error::msg)?,
+                &config.exec.supervisor_config()?,
+            );
+        }
 
-    if let Some(dir) = &config.guest_supervisor {
-        return gradient_vm::run_supervisor(dir, config.exec.supervisor_config()?);
+        if let Some(dir) = &config.guest_supervisor {
+            return gradient_vm::run_supervisor(dir, config.exec.supervisor_config()?);
+        }
     }
 
     if config.eval_subprocess {
@@ -134,18 +141,30 @@ fn main() -> Result<()> {
 
         let stop = CancellationToken::new();
         install_signal_handler(stop.clone());
+        #[cfg(feature = "exec")]
         let (exec, resumed) = start_exec_host(&config, &stop).await?;
+        #[cfg(feature = "exec")]
         if let Some(exec) = &exec {
             install_reload_handler(Arc::clone(&exec.secrets));
         }
+        #[cfg(not(feature = "exec"))]
+        anyhow::ensure!(
+            !config.capabilities.exec,
+            "Builds of this worker leave out the exec feature, so the worker can't run exec jobs. Disable `capabilities.exec`, or use a worker that was built with the exec feature (Linux only)."
+        );
 
+        #[cfg(feature = "exec")]
         let kept_logs: Vec<String> = resumed.iter().map(|job| job.stored.job_id.clone()).collect();
+        #[cfg(not(feature = "exec"))]
+        let kept_logs: Vec<String> = Vec::new();
         if let Err(e) = worker::clear_job_logs(&config, &kept_logs) {
             warn!(error = %e, "could not empty the job log directory");
         }
 
         let sessions = TaskTracker::new();
-        let executor = worker::build_executor(&config, exec.clone()).await?;
+        let executor = worker::build_executor(&config).await?;
+        #[cfg(feature = "exec")]
+        let executor = executor.with_exec(exec.clone());
 
         if config.nar.partial_ttl_secs > 0 {
             let gc_config = config.clone();
@@ -205,10 +224,13 @@ fn main() -> Result<()> {
         sd_notify::notify(&[sd_notify::NotifyState::Ready])?;
         let served = match server_url {
             Some(server_url) => {
-                let worker = Worker::start(config.clone(), executor.clone(), resumed);
+                let worker = Worker::start(config.clone(), executor.clone());
+                #[cfg(feature = "exec")]
+                worker.register_resumed_jobs(resumed);
                 run_outbound(worker, &server_url, stop, &sessions, config.exit_limits()).await
             }
             None => {
+                #[cfg(feature = "exec")]
                 if let Some(exec) = &exec {
                     exec.stop_resumed(resumed).await;
                 }
@@ -217,6 +239,7 @@ fn main() -> Result<()> {
             }
         };
         executor.shutdown().await;
+        #[cfg(feature = "exec")]
         if let Some(exec) = &exec {
             exec.stop_with_worker().await;
         }
@@ -224,6 +247,7 @@ fn main() -> Result<()> {
     })
 }
 
+#[cfg(feature = "exec")]
 async fn start_exec_host(
     config: &WorkerConfig,
     stop: &CancellationToken,
@@ -362,6 +386,7 @@ fn install_signal_handler(stop: CancellationToken) {
     });
 }
 
+#[cfg(feature = "exec")]
 fn install_reload_handler(secrets: Arc<WorkerSecrets>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut hangup = match signal(SignalKind::hangup()) {

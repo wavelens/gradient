@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+#[cfg(feature = "exec")]
 use std::io::SeekFrom;
+#[cfg(feature = "exec")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,6 +23,7 @@ use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
     cache_query_with_timeout, known_derivations_with_timeout,
 };
+#[cfg(feature = "exec")]
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{debug, warn};
 
@@ -36,10 +39,12 @@ use crate::proto::progress::{
 };
 use gradient_wire::traits::{EvalProgressSink, InputProgressSink, JobReporter};
 use gradient_wire::types::{
-    BuildProgressPhase, BuildStage, EXEC_METRICS_SINCE, EvalShardOutcome, EvalShardSpec,
-    ExecMetrics, FinishedShard, GrantTarget, ImportOutcome, InputOutcome, NixChannelInputPinned,
-    Realisation, SegmentFetch, SegmentSource, UploadMetadata, UploadObject, UrlWithSecretQuery,
+    BuildProgressPhase, BuildStage, EvalShardOutcome, EvalShardSpec, FinishedShard, GrantTarget,
+    ImportOutcome, InputOutcome, NixChannelInputPinned, Realisation, SegmentFetch, SegmentSource,
+    UploadMetadata, UploadObject, UrlWithSecretQuery,
 };
+#[cfg(feature = "exec")]
+use gradient_wire::types::{EXEC_METRICS_SINCE, ExecMetrics};
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use gradient_worker_client::nar_recv::{NarPayload, NarReceiver, NarUnavailable};
 use gradient_worker_client::upload::UploadClient;
@@ -93,6 +98,7 @@ async fn passthrough_blob(
         .await
 }
 
+#[cfg(feature = "exec")]
 pub(crate) async fn passthrough_file(
     uploads: &UploadClient,
     request_id: u64,
@@ -130,6 +136,7 @@ pub(crate) async fn passthrough_file(
         .await
 }
 
+#[cfg(feature = "exec")]
 pub(crate) async fn push_exec_output(
     uploads: &UploadClient,
     job_id: &str,
@@ -681,29 +688,35 @@ impl JobUpdater {
         self.log.send(&self.writer, data).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_log_note(&self, line: &str) -> Result<()> {
         self.log
             .send_note(&self.writer, format!("\n{line}\n").into_bytes())
             .await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn skip_log_bytes(&self, bytes: u64) -> Result<()> {
         self.log.skip(bytes).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn report_program_started(&self) -> Result<()> {
         self.send_update(JobUpdateKind::ProgramStarted).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn report_program_exited(&self, code: i32) -> Result<()> {
         self.send_update(JobUpdateKind::ProgramExited { code })
             .await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn report_abort_requested(&self) -> Result<()> {
         self.send_update(JobUpdateKind::AbortRequested).await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_job_phase(&self, name: String, payload: Vec<u8>) -> Result<()> {
         self.writer
             .send(ClientMessage::JobPhase {
@@ -714,6 +727,7 @@ impl JobUpdater {
             .await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_exec_metrics(&self, metrics: ExecMetrics) -> Result<()> {
         if self
             .writer
@@ -730,12 +744,14 @@ impl JobUpdater {
             .await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_guest_channel_data(&self, channel_id: u64, data: Vec<u8>) -> Result<()> {
         self.writer
             .send_now(ClientMessage::GuestChannelData { channel_id, data })
             .await
     }
 
+    #[cfg(feature = "exec")]
     pub async fn send_guest_channel_closed(
         &self,
         channel_id: u64,
@@ -1416,6 +1432,7 @@ mod tests {
         pump.abort();
     }
 
+    #[cfg(feature = "exec")]
     fn build_sample_exec_metrics() -> ExecMetrics {
         ExecMetrics {
             sequence: 1,
@@ -1430,6 +1447,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "exec")]
     fn is_program_started_job_update(msg: &ClientMessage) -> bool {
         matches!(
             msg,
@@ -1440,6 +1458,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "exec")]
     #[tokio::test]
     async fn sending_usage_window_is_skipped_for_protocol_version_67_and_later_job_update_still_reaches_server()
      {
@@ -1469,6 +1488,7 @@ mod tests {
         assert!(is_program_started_job_update(&received), "got {received:?}");
     }
 
+    #[cfg(feature = "exec")]
     #[tokio::test]
     async fn a_usage_window_sent_while_disconnected_is_dropped_and_does_not_arrive_after_reconnect()
     {

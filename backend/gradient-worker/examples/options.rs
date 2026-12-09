@@ -8,6 +8,11 @@
 #[path = "../src/config/options.rs"]
 mod options;
 
+#[cfg(feature = "exec")]
+#[expect(dead_code, reason = "this binary only lists the options")]
+#[path = "../src/config/exec.rs"]
+mod exec;
+
 use clap::CommandFactory;
 use gradient_types::cli::options_json;
 use options::WorkerConfig;

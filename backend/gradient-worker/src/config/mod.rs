@@ -4,19 +4,20 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+#[cfg(feature = "exec")]
+mod exec;
 mod options;
 
+#[cfg(feature = "exec")]
+pub use exec::*;
 pub use options::*;
 
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gradient_eval::pool::MemoryGuard;
 use gradient_secret::SecretString;
-use gradient_vm::{SupervisorConfig, VmConfig};
-use gradient_wire::types::{ExecAllow, ExecDefaults, GradientCapabilities, GuestSize, PortRanges};
-use ipnet::Ipv6Net;
+use gradient_wire::types::GradientCapabilities;
 
 pub fn host_system() -> String {
     let arch = std::env::consts::ARCH;
@@ -166,118 +167,6 @@ impl WorkerConfig {
             exec: self.capabilities.exec,
         }
     }
-
-    pub fn guests_dir(&self) -> PathBuf {
-        self.base_dir.join("guests")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostResources {
-    pub cpus: u32,
-    pub memory_mb: u64,
-    pub guests_dir_free_mb: u64,
-}
-
-const DEFAULT_BUDGET_PERCENT: u64 = 80;
-
-fn budget_share(amount: u64) -> u64 {
-    amount / 100 * DEFAULT_BUDGET_PERCENT + amount % 100 * DEFAULT_BUDGET_PERCENT / 100
-}
-
-impl ExecArgs {
-    pub fn guest_budget(&self, host: &HostResources) -> GuestSize {
-        GuestSize {
-            cpus: self.guest_cpus.unwrap_or(host.cpus),
-            memory_mb: self
-                .guest_memory_mb
-                .unwrap_or_else(|| budget_share(host.memory_mb)),
-            disk_mb: self
-                .guest_disk_mb
-                .unwrap_or_else(|| budget_share(host.guests_dir_free_mb)),
-        }
-    }
-
-    pub fn allow(&self) -> ExecAllow {
-        ExecAllow {
-            network: self.allow_network,
-            ssh: self.allow_ssh,
-            ports: self
-                .allow_ports
-                .clone()
-                .unwrap_or_else(PortRanges::unprivileged),
-            nodes: self.allow_nodes,
-            devices: self.allow_devices.clone(),
-            mounts: self.allow_mounts.clone(),
-            custom_images: self.allow_custom_images,
-            timeout_secs: self.allow_timeout,
-            max_silent_secs: self.allow_max_silent,
-            retries: self.allow_retries,
-        }
-    }
-
-    pub fn defaults(&self) -> ExecDefaults {
-        ExecDefaults {
-            network: self.defaults_network,
-            ssh: self.defaults_ssh,
-            mounts: self.defaults_mounts.clone(),
-            max_silent_secs: self.defaults_max_silent,
-        }
-    }
-
-    pub fn vm_config(&self, guests_dir: PathBuf) -> VmConfig {
-        VmConfig {
-            image: self.image.clone().unwrap_or_default(),
-            pre_warm: self.pre_warm,
-            max_pre_warm: self.max_pre_warm,
-            guest_store_mb: self.guest_store_mb,
-            devices: self.devices.clone(),
-            mounts: self.mounts.clone(),
-            bridge: self.bridge.clone(),
-            virtiofsd_bin: self.virtiofsd_bin.clone(),
-            guests_dir,
-        }
-    }
-
-    pub fn parse_exec_subnet_v6(&self) -> anyhow::Result<Option<Ipv6Net>> {
-        let Some(subnet_v6) = self.subnet_v6.as_deref() else {
-            return Ok(None);
-        };
-        let Some(subnet_v4) = self.subnet_v4.as_deref() else {
-            anyhow::bail!("Set exec.subnet.v4 to use exec.subnet.v6.");
-        };
-        let guest_bridge_ipv4_subnet = gradient_vm::parse_guest_subnet(subnet_v4)?;
-        gradient_vm::parse_guest_subnet_v6(subnet_v6, guest_bridge_ipv4_subnet).map(Some)
-    }
-
-    pub fn supervisor_config(&self) -> anyhow::Result<SupervisorConfig> {
-        let guest_bridge_ipv4_subnet = self
-            .subnet_v4
-            .as_deref()
-            .map(gradient_vm::parse_guest_subnet)
-            .transpose()?;
-        Ok(SupervisorConfig {
-            virtiofsd_bin: self.virtiofsd_bin.clone(),
-            devices: self.devices.clone(),
-            mounts: self.mounts.clone(),
-            bridge: self.bridge.clone(),
-            guest_bridge_ipv4_subnet,
-            guest_bridge_ipv6_subnet: self.parse_exec_subnet_v6()?,
-        })
-    }
-}
-
-pub const REMOVED_GRADIENT_WORKER_EXEC_SUBNET_ENV_VAR_NAME: &str = "GRADIENT_WORKER_EXEC_SUBNET";
-
-pub fn fail_on_removed_exec_subnet_env_var(
-    removed_exec_subnet_env_var_value: Option<&std::ffi::OsStr>,
-) -> anyhow::Result<()> {
-    if removed_exec_subnet_env_var_value.is_some() {
-        anyhow::bail!(
-            "The worker won't start when the removed `GRADIENT_WORKER_EXEC_SUBNET` environment variable is set. Rename it to `GRADIENT_WORKER_EXEC_SUBNET_V4`."
-        );
-    }
-    Ok(())
 }
 
 fn parse_token_hashes(raw: &str) -> Vec<(String, String)> {
@@ -295,209 +184,11 @@ mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
 
-    fn parse(args: &[&str]) -> Result<WorkerConfig, clap::Error> {
+    pub(super) fn parse(args: &[&str]) -> Result<WorkerConfig, clap::Error> {
         WorkerConfig::try_parse_from(std::iter::once("gradient-worker").chain(args.iter().copied()))
     }
 
-    #[test]
-    fn devices_come_from_a_json_environment_value() {
-        let config = parse(&[
-            "--exec-devices",
-            r#"[{"name":"gpu:h100","projects":"all","vfio":["0000:17:00.0","0000:18:00.0"]},{"name":"camera","projects":[],"usb":"1d6b:0002"}]"#,
-        ])
-        .expect("valid devices");
-
-        assert_eq!(
-            config.exec.devices,
-            vec![
-                gradient_vm::DeviceConfig {
-                    name: "gpu:h100".into(),
-                    projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::EveryProject,
-                    vfio: vec!["0000:17:00.0".into(), "0000:18:00.0".into()],
-                    dev: None,
-                    usb: None,
-                },
-                gradient_vm::DeviceConfig {
-                    name: "camera".into(),
-                    projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::OnlyProjects(Default::default()),
-                    vfio: Vec::new(),
-                    dev: None,
-                    usb: Some("1d6b:0002".into()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn json_list_with_two_sops_files_parses_into_two_entries_with_paths_and_projects() {
-        let second_sops_file_project_uuid = uuid::Uuid::now_v7();
-        let sops_files_json_text_with_two_entries = format!(
-            r#"[{{"path":"/a.yaml","projects":"all"}},{{"path":"/b.yaml","projects":["{second_sops_file_project_uuid}"]}}]"#
-        );
-        let config = parse(&["--exec-sops-files", &sops_files_json_text_with_two_entries])
-            .expect("valid entries");
-        assert_eq!(
-            config.exec.sops_files,
-            [
-                gradient_vm::SopsSecretFileEntry {
-                    path: PathBuf::from("/a.yaml"),
-                    projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::EveryProject,
-                },
-                gradient_vm::SopsSecretFileEntry {
-                    path: PathBuf::from("/b.yaml"),
-                    projects: gradient_wire::host_resource_project_access::WorkerResourceProjectAccess::OnlyProjects(
-                        [second_sops_file_project_uuid].into()
-                    ),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn sops_file_entry_without_projects_is_rejected_with_entry_name() {
-        let sops_file_entry_without_projects_parse_error_text = parse(&[
-            "--exec-sops-files",
-            r#"[{"path":"/a.yaml","projects":"all"},{"path":"/b.yaml"}]"#,
-        ])
-        .expect_err("entry without projects")
-        .to_string();
-        assert!(
-            sops_file_entry_without_projects_parse_error_text.contains("entry 1")
-                && sops_file_entry_without_projects_parse_error_text.contains("projects"),
-            "{sops_file_entry_without_projects_parse_error_text}"
-        );
-    }
-
-    #[test]
-    fn rejects_old_comma_separated_sops_file_path_list() {
-        assert!(parse(&["--exec-sops-files", "/a.yaml,/b.yaml"]).is_err());
-        assert!(parse(&["--exec-sops-files", "/a.yaml"]).is_err());
-    }
-
-    #[test]
-    fn a_reversed_port_range_is_refused() {
-        assert!(parse(&["--exec-allow-ports", "65535-1024"]).is_err());
-    }
-
-    #[test]
-    fn allowed_ports_mix_single_ports_and_ranges() {
-        let port = |first, last| gradient_wire::types::PortRange { first, last };
-        let config = parse(&["--exec-allow-ports", "22,8000-8100,6006"]).expect("valid ports");
-        assert_eq!(
-            config.exec.allow().ports,
-            PortRanges(vec![port(22, 22), port(8000, 8100), port(6006, 6006)])
-        );
-        let none = parse(&["--exec-allow-ports", ""]).expect("an empty list");
-        assert_eq!(none.exec.allow().ports, PortRanges::default());
-        let unset = parse(&[]).expect("defaults");
-        assert_eq!(unset.exec.allow().ports, PortRanges::unprivileged());
-    }
-
-    #[test]
-    fn custom_images_follow_allow_custom_images() {
-        let allowed = parse(&["--exec-allow-custom-images"]).expect("valid flag");
-        assert!(allowed.exec.allow().custom_images);
-        assert!(!parse(&[]).expect("defaults").exec.allow().custom_images);
-    }
-
-    #[test]
-    fn the_guest_budget_defaults_follow_the_host() {
-        let host = HostResources {
-            cpus: 16,
-            memory_mb: 64_000,
-            guests_dir_free_mb: 100_000,
-        };
-        let defaults = parse(&[]).expect("defaults");
-        assert_eq!(
-            defaults.exec.guest_budget(&host),
-            GuestSize {
-                cpus: 16,
-                memory_mb: 51_200,
-                disk_mb: 80_000
-            }
-        );
-        let set = parse(&[
-            "--exec-guest-cpus",
-            "2",
-            "--exec-guest-memory-mb",
-            "1000",
-            "--exec-guest-disk-mb",
-            "4096",
-        ])
-        .expect("valid flags");
-        assert_eq!(
-            set.exec.guest_budget(&host),
-            GuestSize {
-                cpus: 2,
-                memory_mb: 1000,
-                disk_mb: 4096
-            }
-        );
-    }
-
-    #[test]
-    fn a_device_with_two_sources_is_refused() {
-        assert!(
-            parse(&[
-                "--exec-devices",
-                r#"[{"name":"gpu","vfio":["0000:17:00.0"],"dev":"/dev/kvm"}]"#,
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn worker_supervisor_config_includes_exec_subnet_v4_and_v6_from_env() {
-        let command = WorkerConfig::command();
-        for (long, env) in [
-            ("exec-subnet-v4", "GRADIENT_WORKER_EXEC_SUBNET_V4"),
-            ("exec-subnet-v6", "GRADIENT_WORKER_EXEC_SUBNET_V6"),
-        ] {
-            let arg = command
-                .get_arguments()
-                .find(|arg| arg.get_long() == Some(long))
-                .unwrap_or_else(|| panic!("--{long}"));
-            assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(env)));
-        }
-
-        let config = parse(&[
-            "--exec-subnet-v4",
-            "10.233.0.0/16",
-            "--exec-subnet-v6",
-            "fd00:ec2::/64",
-        ])
-        .unwrap();
-        let supervisor_config = config.exec.supervisor_config().unwrap();
-        assert_eq!(
-            supervisor_config.guest_bridge_ipv4_subnet,
-            Some("10.233.0.0/16".parse().unwrap())
-        );
-        assert_eq!(
-            supervisor_config.guest_bridge_ipv6_subnet,
-            Some("fd00:ec2::/64".parse().unwrap())
-        );
-    }
-
-    #[test]
-    fn supervisor_config_rejects_ipv6_subnet_when_ipv4_subnet_missing() {
-        let config = parse(&["--exec-subnet-v6", "fd00:ec2::/64"]).unwrap();
-        assert!(config.exec.supervisor_config().is_err());
-        assert!(config.exec.parse_exec_subnet_v6().is_err());
-    }
-
-    #[test]
-    fn worker_start_check_rejects_old_subnet_variable() {
-        let error = fail_on_removed_exec_subnet_env_var(Some("10.233.0.0/16".as_ref()))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("`GRADIENT_WORKER_EXEC_SUBNET`"), "{error}");
-        assert!(
-            error.contains("`GRADIENT_WORKER_EXEC_SUBNET_V4`"),
-            "{error}"
-        );
-        assert!(fail_on_removed_exec_subnet_env_var(None).is_ok());
-    }
-
+    #[cfg(feature = "exec")]
     #[test]
     fn checked_in_options_file_is_current() {
         let current =

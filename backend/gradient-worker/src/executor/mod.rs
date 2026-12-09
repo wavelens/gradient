@@ -25,12 +25,16 @@ mod progress_report;
 mod source;
 mod substitute;
 pub mod timeline;
+pub mod watchdog;
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+#[cfg(feature = "exec")]
+use anyhow::Context;
+use anyhow::Result;
 use gradient_util::sync::Mutex;
+#[cfg(feature = "exec")]
 use gradient_vm::wanted_warm_guests;
 use gradient_wire::messages::{
     BuildJob, BuildOutput, BuildProgressPhase, BuildSpec, BuildSpecKind, BuildStage, FlakeJob,
@@ -42,8 +46,10 @@ use tracing::instrument;
 use gradient_wire::messages::JobPhase;
 
 use crate::count::clamp_to_u32;
+use crate::exec::exec_messages::ExecInbox;
+#[cfg(feature = "exec")]
 use crate::exec::host::ExecHost;
-use crate::exec::keep_vm::ExecInbox;
+#[cfg(feature = "exec")]
 use crate::exec::reattach::ResumedJob;
 use crate::executor::timeline::PhaseGuard;
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
@@ -291,6 +297,7 @@ pub struct JobExecutor {
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
     pub(crate) log_fetch_from_store: bool,
     pub(crate) host: BuildHost,
+    #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
     locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath,
 }
@@ -317,27 +324,84 @@ impl JobExecutor {
             log_limits,
             log_fetch_from_store,
             host,
+            #[cfg(feature = "exec")]
             exec: None,
             locally_built_unuploaded_derivations: UnreportedBuildMetricsByDerivationPath::default(),
         }
     }
 
+    #[cfg(feature = "exec")]
     pub fn with_exec(self, exec: Option<Arc<ExecHost>>) -> Self {
         Self { exec, ..self }
     }
 
+    #[cfg(feature = "exec")]
     pub fn exec_inventory(&self) -> Option<ExecInventory> {
         self.exec.as_deref().map(ExecHost::inventory)
     }
 
-    pub fn pre_warm(&self, count: u32, sizes: Vec<WarmGuests>) {
-        match &self.exec {
-            Some(exec) => exec.pool.want_warm_guests(wanted_warm_guests(count, sizes)),
-            None => tracing::debug!(
-                count,
-                "pre-warm request ignored, this worker runs no guests"
-            ),
+    #[cfg(not(feature = "exec"))]
+    pub fn exec_inventory(&self) -> Option<ExecInventory> {
+        None
+    }
+
+    pub fn start_exec_session(&self) {
+        #[cfg(feature = "exec")]
+        if let Some(exec) = &self.exec {
+            exec.start_session();
         }
+    }
+
+    pub fn has_exec_host(&self) -> bool {
+        #[cfg(feature = "exec")]
+        return self.exec.is_some();
+        #[cfg(not(feature = "exec"))]
+        false
+    }
+
+    pub fn keeps_exec_jobs_running(&self) -> bool {
+        #[cfg(feature = "exec")]
+        return self
+            .exec
+            .as_ref()
+            .is_some_and(|exec| !exec.config.stop_guests_with_worker);
+        #[cfg(not(feature = "exec"))]
+        false
+    }
+
+    pub fn reopen_exec_pool(&self) {
+        #[cfg(feature = "exec")]
+        if let Some(exec) = &self.exec {
+            exec.pool.reopen();
+        }
+    }
+
+    pub fn drain_pool(&self) {
+        #[cfg(feature = "exec")]
+        if let Some(exec) = &self.exec {
+            exec.pool.set_draining();
+        }
+    }
+
+    pub fn stop_warm_vms(&self) {
+        #[cfg(feature = "exec")]
+        if let Some(exec) = &self.exec {
+            exec.pool.stop_warm_in_background();
+        }
+    }
+
+    pub fn pre_warm(&self, count: u32, sizes: Vec<WarmGuests>) {
+        #[cfg(feature = "exec")]
+        if let Some(exec) = &self.exec {
+            exec.pool.want_warm_guests(wanted_warm_guests(count, sizes));
+            return;
+        }
+        #[cfg(not(feature = "exec"))]
+        let _ = sizes;
+        tracing::debug!(
+            count,
+            "pre-warm request ignored, this worker runs no guests"
+        );
     }
 
     pub async fn shutdown(&self) {
@@ -756,6 +820,20 @@ impl JobExecutor {
         Ok(())
     }
 
+    #[cfg(not(feature = "exec"))]
+    pub async fn execute_exec_job(
+        &self,
+        _job: ExecJob,
+        _updater: &mut JobUpdater,
+        _credentials: &JobCredentials,
+        _abort: AbortSignal,
+        _inbox: ExecInbox,
+        _cluster: Option<ClusterStart>,
+    ) -> Result<()> {
+        anyhow::bail!("this worker runs no exec jobs")
+    }
+
+    #[cfg(feature = "exec")]
     #[instrument(skip_all, fields(job_id = %updater.job_id))]
     pub async fn execute_exec_job(
         &self,
@@ -786,6 +864,7 @@ impl JobExecutor {
         .await
     }
 
+    #[cfg(feature = "exec")]
     #[instrument(skip_all, fields(job_id = %updater.job_id))]
     pub async fn resume_exec_job(
         &self,

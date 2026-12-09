@@ -29,6 +29,11 @@
 let
   testStore = import ../scripts/store.nix { inherit pkgs; };
 
+  # macOS builds contain only the worker and no exec feature. Exec jobs run in Linux VMs. The
+  # server, daemon and guest agent need Linux.
+  workerOnly = stdenv.hostPlatform.isDarwin;
+  workerOnlyCargoArgs = "--locked -p gradient-worker --no-default-features";
+
   unfilteredRoot = ../../backend;
 
   depsSrc = lib.fileset.toSource {
@@ -82,7 +87,8 @@ let
       BINDGEN_EXTRA_CLANG_ARGS = "--sysroot=${stdenv.cc.libc.dev}";
     };
 
-    cargoExtraArgs = "--locked --features gradient-daemon/mock";
+    cargoExtraArgs =
+      if workerOnly then workerOnlyCargoArgs else "--locked --features gradient-daemon/mock";
 
     nativeBuildInputs = [
       installShellFiles
@@ -136,10 +142,14 @@ craneLib.buildPackage (commonArgs // rec {
   # The suite is its own check to keep full DWARF off the ~105 test targets.
   doCheck = false;
 
-  outputs = [ "out" "gate" "daemon" "guest" ];
-  cargoExtraArgs = "--locked --features sql-gate,api-spec,gradient-daemon/mock";
+  outputs = if workerOnly then [ "out" ] else [ "out" "gate" "daemon" "guest" ];
+  cargoExtraArgs =
+    if workerOnly then
+      workerOnlyCargoArgs
+    else
+      "--locked --features sql-gate,api-spec,gradient-daemon/mock";
 
-  postInstall = ''
+  postInstall = lib.optionalString (!workerOnly) ''
     mkdir -p $gate/bin $daemon/bin $guest/bin
     mv $out/bin/gradient-sql-gate $gate/bin/
     mv $out/bin/gradient-api-spec $gate/bin/
@@ -153,7 +163,8 @@ craneLib.buildPackage (commonArgs // rec {
   passthru = {
     clippy = craneLib.cargoClippy (commonArgs // {
       inherit cargoArtifacts;
-      cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+      cargoClippyExtraArgs =
+        lib.optionalString (!workerOnly) "--workspace " + "--all-targets -- -D warnings";
       doInstallCargoArtifacts = false;
     });
 
@@ -185,6 +196,6 @@ craneLib.buildPackage (commonArgs // rec {
     homepage = "https://github.com/wavelens/gradient";
     license = lib.licenses.agpl3Only;
     platforms = lib.platforms.unix;
-    mainProgram = "gradient-server";
+    mainProgram = if workerOnly then "gradient-worker" else "gradient-server";
   };
 })

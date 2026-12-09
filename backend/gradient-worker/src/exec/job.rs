@@ -34,20 +34,21 @@ use super::agent_client::AgentClient;
 use super::channels::GuestChannelMux;
 use super::checkout::{WorkSource, checkout_work};
 use super::context::{ClusterContext, cluster_context, context_layers};
+use super::exec_messages::ExecInbox;
 use super::guest_console_oom_kill_reporter::GuestKernelOutOfMemoryKillLogScanner;
 use super::host::ExecHost;
 use super::inventory::device_requests;
 use super::job_channels::JobChannels;
-use super::keep_vm::{ExecInbox, KeepVmRunning, marker_file};
+use super::keep_vm::{KeepVmRunning, marker_file};
 use super::sops::WorkerSecrets;
 use super::state::StoredJob;
 use super::uploads::{
     GuestUploads, OutputUpload, guest_upload_staging_bytes_from_requested_disk_mb,
 };
-use super::watchdog::{Watchdog, Watched};
 use super::work_disk::{WorkDiskError, build_work_disk};
 use crate::executor::AbortSignal;
 use crate::executor::failure::{BuildError, JobAborted};
+use crate::executor::watchdog::{Watchdog, Watched};
 use crate::nix::gcroots::{GcRootHandle, GcRootKeeper};
 use crate::nix::store::LocalNixStore;
 use crate::proto::credentials::JobCredentials;
@@ -1125,7 +1126,7 @@ mod tests {
     use tokio::net::UnixStream;
     use tokio::sync::{mpsc, watch};
 
-    use crate::exec::channels::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
+    use crate::exec::exec_messages::{GuestChannelCommand, GuestChannelReadBytesByChannelId};
 
     use super::*;
 

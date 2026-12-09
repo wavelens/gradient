@@ -11,19 +11,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use gradient_vm::{AddressLease, VmStateChange};
+#[cfg(feature = "exec")]
+use gradient_vm::AddressLease;
 use gradient_wire::messages::{
     BuildFailureKind, CachedPath, ClientMessage, ClusterAddress, ClusterMembership, ClusterPeer,
     GuestChannelKind, Job, JobKind, JobPhaseSpan, ServerMessage,
 };
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::config::WorkerConfig;
-use crate::exec::channels::GuestChannelCommand;
+use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
+#[cfg(feature = "exec")]
 use crate::exec::job::lease_guest_address;
-use crate::exec::keep_vm::ExecInbox;
 use crate::executor::eval_split::SplitMember;
 use crate::executor::timeline::{JobTimeline, TimelineSnapshot};
 use crate::executor::{AbortSignal, JobExecutor};
@@ -68,8 +68,8 @@ pub(super) async fn run_message_loop(
     let limits = state.config.exit_limits();
     let mut exit_check = tokio::time::interval(Duration::from_secs(1));
 
-    let mut vm_changes = state.vm_changes();
-    state.report_live_vms().await;
+    #[cfg(feature = "exec")]
+    let _vm_report = state.spawn_vm_report();
 
     info!("entering dispatch loop");
 
@@ -138,10 +138,6 @@ pub(super) async fn run_message_loop(
                         );
                     }));
                 }
-            }
-
-            change = super::vm_report::next_change(&mut vm_changes) => {
-                state.report_vm_state(change).await;
             }
 
             inbound = reader.recv() => {
@@ -236,30 +232,14 @@ impl MessageLoopState {
         }
     }
 
-    fn vm_changes(&self) -> Option<broadcast::Receiver<VmStateChange>> {
+    #[cfg(feature = "exec")]
+    fn spawn_vm_report(&self) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
         let exec = self.executor.exec.as_ref()?;
-        Some(exec.pool.states().subscribe())
-    }
-
-    async fn report_live_vms(&self) {
-        let Some(exec) = &self.executor.exec else {
-            return;
-        };
-        for change in exec.pool.states().live() {
-            self.report_vm_state(change).await;
-        }
-    }
-
-    async fn report_vm_state(&self, change: VmStateChange) {
-        let report = {
-            let registry = self.jobs.registry.lock();
-            super::vm_report::report_for_session(change, |job| registry.runs(job))
-        };
-        if let Some(report) = report
-            && let Err(e) = self.writer.send(report).await
-        {
-            debug!(error = %e, "VmState send failed");
-        }
+        Some(super::vm_report::spawn_vm_report(
+            exec.pool.states(),
+            Arc::clone(&self.jobs),
+            self.writer.clone(),
+        ))
     }
 
     fn report_busy(&self) {
@@ -286,8 +266,8 @@ impl MessageLoopState {
         self.draining = false;
         self.server_draining = false;
         let mut kinds = vec![JobKind::Flake, JobKind::Build];
-        if let Some(exec) = &self.executor.exec {
-            exec.pool.reopen();
+        if self.executor.has_exec_host() {
+            self.executor.reopen_exec_pool();
             kinds.push(JobKind::Exec);
         }
         for kind in kinds {
@@ -300,9 +280,7 @@ impl MessageLoopState {
         self.stopping = true;
         self.begin_drain().await?;
         self.fetches.abort_all();
-        if let Some(exec) = &self.executor.exec {
-            exec.pool.set_draining();
-        }
+        self.executor.drain_pool();
         let keep_exec_jobs = self.keeps_exec_jobs();
         let aborted = self.jobs.registry.lock().abort_for_stop(keep_exec_jobs);
         info!(
@@ -313,7 +291,7 @@ impl MessageLoopState {
     }
 
     fn keeps_exec_jobs(&self) -> bool {
-        !self.config.exec.stop_guests_with_worker
+        self.executor.keeps_exec_jobs_running()
     }
 
     fn idle_for_stop(&self) -> bool {
@@ -324,13 +302,13 @@ impl MessageLoopState {
     }
 
     fn stop_warm_guests_once_idle(&mut self) {
-        let Some(exec) = &self.executor.exec else {
+        if !self.executor.has_exec_host() {
             return;
-        };
+        }
         let exec_jobs = self.jobs.registry.lock().active(JobKind::Exec);
         if warm_guests_due_to_stop(self.server_draining, self.warm_guests_stopped, exec_jobs) {
             self.warm_guests_stopped = true;
-            exec.pool.stop_warm_in_background();
+            self.executor.stop_warm_vms();
         }
     }
 
@@ -346,7 +324,7 @@ impl MessageLoopState {
         match kind {
             JobKind::Flake => self.max_eval,
             JobKind::Build => self.max_build,
-            JobKind::Exec if self.executor.exec.is_some() => u32::MAX,
+            JobKind::Exec if self.executor.has_exec_host() => u32::MAX,
             JobKind::Exec => 0,
         }
     }
@@ -396,9 +374,7 @@ impl MessageLoopState {
                 info!("server is draining; finishing in-flight work then disconnecting");
                 self.draining = true;
                 self.server_draining = true;
-                if let Some(exec) = &self.executor.exec {
-                    exec.pool.set_draining();
-                }
+                self.executor.drain_pool();
                 self.stop_warm_guests_once_idle();
             }
             ServerMessage::DrainCancelled => {
@@ -814,6 +790,7 @@ impl MessageLoopState {
 
         if let Some(membership) = cluster {
             let attempt = membership.attempt.clone();
+            #[cfg(feature = "exec")]
             let address = match self.member_address(&job) {
                 Ok(address) => address,
                 Err(reason) => {
@@ -829,13 +806,17 @@ impl MessageLoopState {
                     return Ok(());
                 }
             };
+            #[cfg(feature = "exec")]
             let endpoint = address.as_ref().map(AddressLease::address);
+            #[cfg(not(feature = "exec"))]
+            let endpoint = None;
             let held = HeldJob {
                 job_id: job_id.clone(),
                 assignment_id,
                 job,
                 kind: kind.clone(),
                 credentials,
+                #[cfg(feature = "exec")]
                 address,
             };
             let accepted = self.holds.hold(membership, held, std::time::Instant::now());
@@ -883,6 +864,7 @@ impl MessageLoopState {
         Ok(())
     }
 
+    #[cfg(feature = "exec")]
     fn member_address(&self, job: &Job) -> Result<Option<AddressLease>, String> {
         let Job::Exec(_) = job else {
             return Ok(None);
@@ -999,6 +981,9 @@ impl MessageLoopState {
             index: membership.index,
         };
         self.channels.open(&attempt, me, roster);
+        #[cfg(not(feature = "exec"))]
+        let exec_member = None;
+        #[cfg(feature = "exec")]
         let exec_member = held.address.and_then(|address| {
             let inbox = self.channels.take(&attempt)?;
             Some(ClusterStart {
