@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, InstanceContext, WorkerMetricsView, policy_for,
+    BuildEstimate, ChainRank, InstanceContext, WorkerContext, WorkerMetricsView, policy_for,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
@@ -377,6 +377,18 @@ fn ready_chain_step_check_at_scale() {
     });
     let templates = build_worker_store_path_bloom_filters(&pool);
     let caps = build_worker_caps_for_arch("x86_64-linux");
+    let worker_ctx = WorkerContext {
+        metrics: Some(WorkerMetricsView {
+            cpu_count: 32,
+            assigned_build_job_count: 10,
+            ..WorkerMetricsView::default()
+        }),
+        ..WorkerContext::default()
+    };
+    let instance = InstanceContext {
+        fallback_slowdown_per_extra_build: Some(0.08),
+        ..InstanceContext::default()
+    };
 
     let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
         .allocation_count
@@ -388,6 +400,8 @@ fn ready_chain_step_check_at_scale() {
                 &ProjectAccess::AllProjects,
                 Some(&caps),
                 Some(&templates[worker % templates.len()]),
+                &worker_ctx,
+                &instance,
             )
         })
         .count();

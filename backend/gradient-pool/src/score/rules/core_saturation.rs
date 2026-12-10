@@ -92,17 +92,19 @@ pub fn can_take_chain_step_past_limit(
     })
 }
 
-fn chain_step_skips_throughput_limit(
+pub fn chain_step_skips_throughput_limit(
     job: &JobContext<'_>,
-    metrics: &WorkerMetricsView,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
-    job.job.build().is_some_and(ScoredBuild::is_chain_step)
-        && job.missing_count == 0
-        && can_take_chain_step_past_limit(worker, instance)
-        && parallel_slowdown_seconds(job, metrics, worker, instance)
-            .is_some_and(|seconds| seconds <= MAX_WORKER_EXTRA_SECONDS)
+    worker.metrics.as_ref().is_some_and(|metrics| {
+        job.job.build().is_some_and(ScoredBuild::is_chain_step)
+            && job.missing_count == 0
+            && can_take_chain_step_past_limit(worker, instance)
+            && !job_exceeds_cpu_capacity(metrics, job, instance)
+            && parallel_slowdown_seconds(job, metrics, worker, instance)
+                .is_some_and(|seconds| seconds <= MAX_WORKER_EXTRA_SECONDS)
+    })
 }
 
 impl ScoreRule for CoreSaturationRule {
@@ -133,7 +135,7 @@ impl ScoreRule for CoreSaturationRule {
             && metrics.assigned_build_job_count > 0
             && (job_exceeds_cpu_capacity(metrics, job, instance)
                 || (extra_build_gains_too_little(metrics, worker, instance)
-                    && !chain_step_skips_throughput_limit(job, metrics, worker, instance)))
+                    && !chain_step_skips_throughput_limit(job, worker, instance)))
     }
 
     fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
