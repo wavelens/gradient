@@ -1985,11 +1985,10 @@ pub(in crate::handler) mod fixture {
     }
 
     pub(in crate::handler) fn pending_build(derivation_build: DerivationBuildId) -> PendingJob {
-        let evaluation_id = EvaluationId::now_v7();
         PendingJob::Build(PendingBuildJob {
             derivation_build,
             derivation: DerivationId::now_v7(),
-            evaluation_id,
+            evaluation_id: EvaluationId::now_v7(),
             project_id: ProjectId::now_v7(),
             job: BuildJob {
                 build: BuildSpec::default(),
@@ -2000,7 +1999,6 @@ pub(in crate::handler) mod fixture {
             dependency_count: 0,
             critical_path_seconds: 0.0,
             chain: gradient_pool::score::ChainRank::default(),
-            waiting_evaluations: std::sync::Arc::from([evaluation_id]),
             closure_size: None,
             prefer_local_build: false,
             is_fixed_output: false,

@@ -135,7 +135,6 @@ pub(crate) fn build_job(
         dependency_count: 0,
         critical_path_seconds: 1.0,
         chain: gradient_pool::score::ChainRank::default(),
-        waiting_evaluations: Arc::from([evaluation_id]),
         closure_size: None,
         prefer_local_build: false,
         is_fixed_output: false,

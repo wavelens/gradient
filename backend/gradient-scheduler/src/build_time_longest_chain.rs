@@ -14,6 +14,8 @@ use gradient_types::ids::{DerivationId, EvaluationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 use tracing::warn;
 
+use crate::jobs::PendingBuildJob;
+
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
 pub fn critical_path_seconds(
@@ -132,10 +134,46 @@ pub(crate) async fn unfinished_build_edges_of_evaluation(
         .collect()
 }
 
+gradient_db::sql_fn! {
+    UNFINISHED_BUILD_DERIVATIONS_OF_EVALUATION = unfinished_build_derivations_of_evaluation_sql,
+        params = [EvaluationId],
+        tier = Bulk;
+}
+
+fn unfinished_build_derivations_of_evaluation_sql() -> String {
+    format!(
+        "SELECT DISTINCT bj.derivation FROM build_job bj \
+         JOIN derivation_build db ON db.id = bj.derivation_build \
+         WHERE bj.evaluation = $1 AND NOT bj.aborted AND db.status IN ({unfinished})",
+        unfinished =
+            gradient_db::sql::status::build_in(&gradient_db::graph::predicates::BUILDER_STATUSES),
+    )
+}
+
+async fn unfinished_build_derivations_of_evaluation(
+    db: &impl ConnectionTrait,
+    evaluation: EvaluationId,
+) -> Result<HashSet<DerivationId>, DbErr> {
+    let rows = db
+        .query_all_raw(
+            UNFINISHED_BUILD_DERIVATIONS_OF_EVALUATION
+                .bind([Value::Uuid(Some(evaluation.into_inner()))]),
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(DerivationId::new(
+                row.try_get::<uuid::Uuid>("", "derivation")?,
+            ))
+        })
+        .collect()
+}
+
 const MIN_CRITICAL_PATH_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(10);
 const BUILD_GROWTH_RECOMPUTE_FRACTION: f64 = 0.05;
 
 pub(crate) struct EvaluationCriticalPath {
+    project_id: ProjectId,
     build_count: usize,
     recomputed_at: Instant,
     estimated_build_seconds: HashMap<DerivationId, f64>,
@@ -147,6 +185,7 @@ pub(crate) struct EvaluationCriticalPath {
 impl EvaluationCriticalPath {
     pub(crate) fn new(
         previous: Option<&EvaluationCriticalPath>,
+        project_id: ProjectId,
         build_count: usize,
         estimated_build_seconds: HashMap<DerivationId, f64>,
         critical_path_seconds: HashMap<DerivationId, f64>,
@@ -156,6 +195,7 @@ impl EvaluationCriticalPath {
             .map_or(0.0, |previous| previous.longest_chain_seen)
             .max(longest_remaining_chain);
         Self {
+            project_id,
             build_count,
             recomputed_at: Instant::now(),
             estimated_build_seconds,
@@ -163,18 +203,6 @@ impl EvaluationCriticalPath {
             longest_remaining_chain,
             longest_chain_seen,
         }
-    }
-
-    fn chain_rank_for_derivation(&self, derivation: DerivationId, own_seconds: f64) -> ChainRank {
-        let seconds = self
-            .critical_path_seconds
-            .get(&derivation)
-            .map_or(own_seconds, |seconds| seconds.max(own_seconds));
-        ChainRank::of(
-            seconds,
-            self.longest_remaining_chain,
-            self.longest_chain_seen,
-        )
     }
 }
 
@@ -204,15 +232,21 @@ pub(crate) async fn refresh_critical_paths<OwnSeconds>(
 where
     OwnSeconds: Future<Output = anyhow::Result<HashMap<DerivationId, f64>>>,
 {
-    let named_builds =
-        named_builds_of_evaluations_with_unfinished_builds(db, cache, evaluations).await?;
+    let mut evaluations = evaluations.clone();
+    for (evaluation, entry) in cache.lock().iter() {
+        evaluations.entry(*evaluation).or_insert(entry.project_id);
+    }
+    if evaluations.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let named_builds = named_builds_of_evaluations_with_unfinished_builds(db, &evaluations).await?;
     cache
         .lock()
         .retain(|evaluation, _| named_builds.contains_key(evaluation));
 
     let now = Instant::now();
     let mut recomputed = HashSet::new();
-    for (evaluation, project) in evaluations {
+    for (evaluation, project) in &evaluations {
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
         };
@@ -250,7 +284,7 @@ where
         .map(|entry| entry.estimated_build_seconds.clone())
         .unwrap_or_default();
     let edges = unfinished_build_edges_of_evaluation(db, evaluation).await?;
-    let nodes = endpoints(&edges);
+    let nodes = unfinished_build_derivations_of_evaluation(db, evaluation).await?;
     let unseen: Vec<DerivationId> = nodes
         .iter()
         .filter(|derivation| !known_secs.contains_key(derivation))
@@ -264,6 +298,7 @@ where
     let mut cache = cache.lock();
     let refreshed = EvaluationCriticalPath::new(
         cache.get(&evaluation),
+        project,
         named,
         known_secs,
         critical_path_seconds,
@@ -274,17 +309,9 @@ where
 
 async fn named_builds_of_evaluations_with_unfinished_builds(
     db: &impl ConnectionTrait,
-    cache: &EvaluationCriticalPathCache,
     evaluations: &HashMap<EvaluationId, ProjectId>,
 ) -> Result<HashMap<EvaluationId, usize>, DbErr> {
-    let tracked: Vec<EvaluationId> = cache
-        .lock()
-        .keys()
-        .chain(evaluations.keys())
-        .copied()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let tracked: Vec<EvaluationId> = evaluations.keys().copied().collect();
     let counters = gradient_db::evaluations::counters::in_flight_counters(db, &tracked).await?;
     Ok(counters
         .into_iter()
@@ -293,46 +320,47 @@ async fn named_builds_of_evaluations_with_unfinished_builds(
         .collect())
 }
 
-fn endpoints(edges: &[(DerivationId, DerivationId)]) -> HashSet<DerivationId> {
-    edges
-        .iter()
-        .flat_map(|(dependent, dependency)| [*dependent, *dependency])
-        .collect()
-}
-
-pub(crate) fn longest_over_evaluations(
-    cache: &EvaluationCriticalPathCache,
-    derivation: DerivationId,
-    evaluations: &[EvaluationId],
-) -> Option<f64> {
-    let cache = cache.lock();
-    evaluations
-        .iter()
-        .filter_map(|evaluation| {
-            cache
-                .get(evaluation)?
-                .critical_path_seconds
-                .get(&derivation)
-                .copied()
-        })
-        .reduce(f64::max)
-}
-
-pub(crate) fn best_chain_rank(
+pub(crate) fn critical_path_and_rank(
     cache: &EvaluationCriticalPathCache,
     derivation: DerivationId,
     own_seconds: f64,
-    evaluations: &[EvaluationId],
-) -> ChainRank {
-    let cache = cache.lock();
-    evaluations
-        .iter()
-        .filter_map(|evaluation| cache.get(evaluation))
-        .map(|entry| entry.chain_rank_for_derivation(derivation, own_seconds))
-        .fold(ChainRank::default(), |best, rank| ChainRank {
-            priority: best.priority.max(rank.priority),
-            is_chain_step: best.is_chain_step || rank.is_chain_step,
+) -> (f64, ChainRank) {
+    cache
+        .lock()
+        .values()
+        .filter_map(|entry| {
+            let seconds = entry
+                .critical_path_seconds
+                .get(&derivation)?
+                .max(own_seconds);
+            let rank = ChainRank::of(
+                seconds,
+                entry.longest_remaining_chain,
+                entry.longest_chain_seen,
+            );
+            Some((seconds, rank))
         })
+        .fold(
+            (own_seconds, ChainRank::default()),
+            |(longest, best), (seconds, rank)| {
+                (
+                    longest.max(seconds),
+                    ChainRank {
+                        priority: best.priority.max(rank.priority),
+                        is_chain_step: best.is_chain_step || rank.is_chain_step,
+                    },
+                )
+            },
+        )
+}
+
+pub(crate) fn update_pending_build_rank(
+    build: &mut PendingBuildJob,
+    cache: &EvaluationCriticalPathCache,
+) {
+    let own_seconds = estimated_build_seconds(&build.estimate);
+    (build.critical_path_seconds, build.chain) =
+        critical_path_and_rank(cache, build.derivation, own_seconds);
 }
 
 #[cfg(test)]
@@ -350,7 +378,13 @@ mod tests {
     fn computed_for(build_count: usize, recomputed_at: Instant) -> EvaluationCriticalPath {
         EvaluationCriticalPath {
             recomputed_at,
-            ..EvaluationCriticalPath::new(None, build_count, HashMap::new(), HashMap::new())
+            ..EvaluationCriticalPath::new(
+                None,
+                ProjectId::now_v7(),
+                build_count,
+                HashMap::new(),
+                HashMap::new(),
+            )
         }
     }
 
@@ -381,69 +415,113 @@ mod tests {
     #[test]
     fn the_longest_chain_seen_keeps_the_maximum_over_refreshes() {
         let [a, b, c] = ids();
-        let first =
-            EvaluationCriticalPath::new(None, 2, HashMap::new(), own(&[(a, 645.0), (b, 642.0)]));
+        let first = EvaluationCriticalPath::new(
+            None,
+            ProjectId::now_v7(),
+            2,
+            HashMap::new(),
+            own(&[(a, 645.0), (b, 642.0)]),
+        );
         assert_eq!(first.longest_remaining_chain, 645.0);
         assert_eq!(first.longest_chain_seen, 645.0);
 
-        let second =
-            EvaluationCriticalPath::new(Some(&first), 2, HashMap::new(), own(&[(c, 30.0)]));
+        let second = EvaluationCriticalPath::new(
+            Some(&first),
+            ProjectId::now_v7(),
+            2,
+            HashMap::new(),
+            own(&[(c, 30.0)]),
+        );
         assert_eq!(second.longest_remaining_chain, 30.0);
         assert_eq!(second.longest_chain_seen, 645.0);
 
-        let third = EvaluationCriticalPath::new(Some(&second), 2, HashMap::new(), HashMap::new());
+        let third = EvaluationCriticalPath::new(
+            Some(&second),
+            ProjectId::now_v7(),
+            2,
+            HashMap::new(),
+            HashMap::new(),
+        );
         assert_eq!(third.longest_remaining_chain, 0.0);
         assert_eq!(third.longest_chain_seen, 645.0);
     }
 
+    fn critical_path_entry(
+        previous: Option<&EvaluationCriticalPath>,
+        critical_path_seconds: HashMap<DerivationId, f64>,
+    ) -> EvaluationCriticalPath {
+        EvaluationCriticalPath::new(
+            previous,
+            ProjectId::now_v7(),
+            critical_path_seconds.len(),
+            HashMap::new(),
+            critical_path_seconds,
+        )
+    }
+
     #[test]
-    fn a_shared_build_takes_its_highest_chain_rank_over_its_evaluations() {
-        let [d, other] = ids();
-        let [a, b, unknown] = std::array::from_fn(|_| EvaluationId::now_v7());
+    fn shared_derivation_uses_highest_chain_rank() {
+        let [d, other, elsewhere] = ids();
+        let [a, b] = std::array::from_fn(|_| EvaluationId::now_v7());
         let cache = cache_of([
-            (
-                a,
-                EvaluationCriticalPath::new(None, 1, HashMap::new(), own(&[(d, 600.0)])),
-            ),
+            (a, critical_path_entry(None, own(&[(d, 600.0)]))),
             (
                 b,
-                EvaluationCriticalPath::new(
-                    None,
-                    2,
-                    HashMap::new(),
-                    own(&[(d, 10.0), (other, 1000.0)]),
-                ),
+                critical_path_entry(None, own(&[(d, 10.0), (other, 1000.0)])),
             ),
         ]);
 
         assert_eq!(
-            best_chain_rank(&cache, d, 1.0, &[a, b]),
-            ChainRank {
-                priority: 1.0,
-                is_chain_step: true
-            }
+            critical_path_and_rank(&cache, d, 1.0),
+            (
+                600.0,
+                ChainRank {
+                    priority: 1.0,
+                    is_chain_step: true
+                }
+            )
         );
-        let only_b = best_chain_rank(&cache, d, 1.0, &[b]);
-        assert!((only_b.priority - 0.01).abs() < 1e-9);
-        assert!(!only_b.is_chain_step);
+
+        cache.lock().remove(&a);
+        let (seconds, rank) = critical_path_and_rank(&cache, d, 1.0);
+        assert_eq!(seconds, 10.0);
+        assert!((rank.priority - 0.01).abs() < 1e-9);
+        assert!(!rank.is_chain_step);
+
         assert_eq!(
-            best_chain_rank(&cache, d, 1.0, &[unknown]),
-            ChainRank::default()
+            critical_path_and_rank(&cache, elsewhere, 5.0),
+            (5.0, ChainRank::default())
         );
     }
 
     #[test]
-    fn a_build_outside_every_chain_is_ranked_by_its_own_seconds() {
-        let [d, other] = ids();
-        let b = EvaluationId::now_v7();
-        let cache = cache_of([(
-            b,
-            EvaluationCriticalPath::new(None, 1, HashMap::new(), own(&[(other, 1000.0)])),
-        )]);
+    fn stale_cache_rerank_changes_chain_step() {
+        let evaluation = EvaluationId::now_v7();
+        let build = crate::test_jobs::build_job(
+            evaluation,
+            ProjectId::now_v7(),
+            gradient_types::ids::DerivationBuildId::now_v7(),
+        );
+        let step = build.derivation;
+        let finished_predecessor = DerivationId::now_v7();
+        let stale = critical_path_entry(None, own(&[(step, 20.0), (finished_predecessor, 200.0)]));
+        let mut tracker = crate::jobs::JobTracker::new();
+        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Build(build));
+        let cache = cache_of([]);
+        let is_chain_step =
+            |tracker: &crate::jobs::JobTracker| match tracker.pending_job("build:step") {
+                Some(crate::jobs::PendingJob::Build(build)) => build.chain.is_chain_step,
+                _ => panic!("the step stays queued"),
+            };
 
-        let rank = best_chain_rank(&cache, d, 5.0, &[b]);
-        assert!((rank.priority - 0.005).abs() < 1e-9);
-        assert!(!rank.is_chain_step);
+        let recomputed = critical_path_entry(Some(&stale), own(&[(step, 20.0)]));
+        cache.lock().insert(evaluation, stale);
+        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &cache));
+        assert!(!is_chain_step(&tracker));
+
+        cache.lock().insert(evaluation, recomputed);
+        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &cache));
+        assert!(is_chain_step(&tracker));
     }
 
     #[test]

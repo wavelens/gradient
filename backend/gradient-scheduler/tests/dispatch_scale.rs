@@ -163,11 +163,10 @@ fn create_job_tracker_with_pending_builds(
         let ready_at = now - chrono::Duration::seconds((random() % 86_400) as i64);
         let derivation_build = DerivationBuildId::now_v7();
         let architecture = architectures[index % architectures.len()];
-        let evaluation_id = EvaluationId::now_v7();
         let job = PendingJob::Build(PendingBuildJob {
             derivation_build,
             derivation: DerivationId::now_v7(),
-            evaluation_id,
+            evaluation_id: EvaluationId::now_v7(),
             project_id: projects[index % NUMBER_OF_PROJECTS],
             job: BuildJob {
                 build: BuildSpec {
@@ -191,7 +190,6 @@ fn create_job_tracker_with_pending_builds(
             dependency_count: 0,
             critical_path_seconds: 0.0,
             chain: ChainRank::default(),
-            waiting_evaluations: std::sync::Arc::from([evaluation_id]),
             closure_size: None,
             prefer_local_build: false,
             is_fixed_output: false,

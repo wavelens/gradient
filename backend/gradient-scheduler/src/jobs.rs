@@ -145,7 +145,6 @@ pub struct PendingBuildJob {
     pub dependency_count: u32,
     pub critical_path_seconds: f64,
     pub chain: ChainRank,
-    pub waiting_evaluations: Arc<[EvaluationId]>,
     pub closure_size: Option<i64>,
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
@@ -3126,6 +3125,48 @@ mod tests {
         assert!(!lifted(&tracker, "dep"), "the lift ends with the import");
     }
 
+    #[test]
+    fn rerank_pending_builds_updates_changed_queued_and_waiting_cluster_members() {
+        let peer = ProjectId::now_v7();
+        let cluster = ClusterJobId::now_v7();
+        let (ranked, unranked, member_job) = (
+            build_job(peer, vec![]),
+            build_job(peer, vec![]),
+            build_job(peer, vec![]),
+        );
+        let derivation = |job: &PendingJob| match job {
+            PendingJob::Build(b) => b.derivation,
+            _ => unreachable!(),
+        };
+        let changed = HashSet::from([derivation(&ranked), derivation(&member_job)]);
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:ranked".into(), ranked);
+        tracker.add_pending("build:unranked".into(), unranked);
+        tracker.add_member(member(cluster, 2), "build:member".into(), member_job);
+        let rank = ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        };
+
+        tracker.rerank_pending_builds(|b| {
+            if changed.contains(&b.derivation) {
+                b.chain = rank;
+            }
+        });
+
+        let chain_of = |job: Option<&PendingJob>| match job {
+            Some(PendingJob::Build(b)) => b.chain,
+            _ => panic!("a queued build"),
+        };
+        assert_eq!(chain_of(tracker.pending_job("build:ranked")), rank);
+        assert_eq!(
+            chain_of(tracker.pending_job("build:unranked")),
+            ChainRank::default()
+        );
+        let waiting = tracker.waiting_cluster(cluster).expect("the cluster waits");
+        assert_eq!(chain_of(waiting.members[0].job.as_ref()), rank);
+    }
+
     fn keyed_build(tracker: &mut JobTracker, job_id: &str, pname: &str) -> DerivationId {
         let mut job = build_job(gradient_fixtures::ids::project_id(), vec![]);
         let PendingJob::Build(build) = &mut job else {
@@ -3351,11 +3392,10 @@ mod tests {
         required_features: Vec<String>,
     ) -> PendingJob {
         let derivation_build = DerivationBuildId::now_v7();
-        let evaluation_id = EvaluationId::now_v7();
         PendingJob::Build(PendingBuildJob {
             derivation_build,
             derivation: DerivationId::now_v7(),
-            evaluation_id,
+            evaluation_id: EvaluationId::now_v7(),
             project_id: peer,
             job: BuildJob {
                 build: BuildSpec {
@@ -3379,7 +3419,6 @@ mod tests {
             dependency_count: 0,
             critical_path_seconds: 0.0,
             chain: ChainRank::default(),
-            waiting_evaluations: Arc::from([evaluation_id]),
             closure_size: None,
             prefer_local_build: false,
             is_fixed_output: false,
