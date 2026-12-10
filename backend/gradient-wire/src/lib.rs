@@ -39,6 +39,9 @@ pub use self::build_output_metadata::BuildOutputMetadata;
 pub use self::cached_path_info::CachedPathInfo;
 pub use self::error::HandshakeError;
 pub use self::limiter::{PerIpLimiter, ProtoLimiter};
-pub use self::messages::{ClientMessage, PROTO_VERSIONS, ServerMessage};
+pub use self::messages::{
+    ClientMessage, JOB_LIMITS_SINCE, MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS, ServerMessage,
+    chunk_by_encoded_size,
+};
 pub use self::rejection::Rejection;
 pub use self::session::frame::WireMessage;

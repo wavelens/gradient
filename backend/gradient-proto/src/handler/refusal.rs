@@ -70,6 +70,7 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
         | ClientMessage::EvalProgress { .. }
         | ClientMessage::LogChunk { .. }
         | ClientMessage::RequestJob { .. }
+        | ClientMessage::JobLimit { .. }
         | ClientMessage::ClusterSignal { .. }
         | ClientMessage::EvalMessage { .. }
         | ClientMessage::UploadChunk { .. }

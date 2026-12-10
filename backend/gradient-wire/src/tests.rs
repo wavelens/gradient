@@ -566,6 +566,7 @@ fn an_accept_from_the_previous_version_carries_no_endpoint() {
         accepted: true,
         reason: None,
         endpoint: Some("10.233.0.2".into()),
+        job_limit_exceeded: false,
     };
     let newest = *PROTO_VERSIONS.end();
     assert_eq!(
@@ -1395,4 +1396,86 @@ fn run_job_guest_network_ipv6_configuration_is_present_from_guest_protocol_versi
         .unwrap(),
         build_guest_network(None)
     );
+}
+
+#[test]
+fn job_limit_and_job_demand_round_trip_at_job_limits_since() {
+    use crate::JOB_LIMITS_SINCE;
+    use crate::codec::{EncodeError, from_bytes, to_bytes};
+    use crate::messages::{ClientMessage, JobKind, ServerMessage};
+
+    let since = JOB_LIMITS_SINCE;
+    let limit = ClientMessage::JobLimit {
+        kind: JobKind::Build,
+        limit: 128,
+    };
+    let demand = ServerMessage::JobDemand {
+        kind: JobKind::Build,
+        ready: 7,
+    };
+
+    assert_eq!(
+        from_bytes::<ClientMessage>(to_bytes(&limit, since).unwrap(), since).unwrap(),
+        limit
+    );
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&demand, since).unwrap(), since).unwrap(),
+        demand
+    );
+    assert!(matches!(
+        to_bytes(&limit, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert!(matches!(
+        to_bytes(&demand, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert_eq!(limit.job_id(), None);
+    assert_eq!(limit.variant_name(), "JobLimit");
+    assert_eq!(demand.variant_name(), "JobDemand");
+}
+
+#[test]
+fn job_limit_exceeded_is_absent_below_job_limits_since() {
+    use crate::JOB_LIMITS_SINCE;
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ClientMessage;
+
+    let refused = ClientMessage::AssignJobResponse {
+        job_id: "build:b".into(),
+        accepted: false,
+        reason: Some("job limit reached".into()),
+        endpoint: None,
+        job_limit_exceeded: true,
+    };
+    let exceeded_at =
+        |version| match from_bytes::<ClientMessage>(to_bytes(&refused, version).unwrap(), version)
+            .unwrap()
+        {
+            ClientMessage::AssignJobResponse {
+                job_limit_exceeded, ..
+            } => job_limit_exceeded,
+            other => panic!("unexpected {other:?}"),
+        };
+
+    assert!(!exceeded_at(JOB_LIMITS_SINCE - 1));
+    assert!(exceeded_at(JOB_LIMITS_SINCE));
+}
+
+#[test]
+fn proto_versions_end_at_job_limits_since() {
+    use crate::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
+
+    assert_eq!(JOB_LIMITS_SINCE, 75);
+    assert_eq!(*PROTO_VERSIONS.end(), JOB_LIMITS_SINCE);
+}
+
+#[test]
+fn chunks_stay_within_the_byte_budget() {
+    use crate::{MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
+
+    let chunks = chunk_by_encoded_size(vec![3usize, 3, 3, 9, 1], 6, |n| *n);
+    assert_eq!(chunks, vec![vec![3, 3], vec![3], vec![9], vec![1]]);
+    assert!(chunk_by_encoded_size(Vec::<usize>::new(), 6, |n| *n).is_empty());
+    assert_eq!(MAX_PROTO_BATCH_BYTES, 4 * 1024 * 1024);
 }

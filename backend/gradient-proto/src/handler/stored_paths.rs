@@ -202,6 +202,7 @@ impl Worker {
                 accepted,
                 reason: None,
                 endpoint: None,
+                job_limit_exceeded: false,
             })
             .await;
             if accepted {

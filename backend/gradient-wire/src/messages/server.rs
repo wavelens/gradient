@@ -11,7 +11,7 @@ use crate::codec::Proto;
 use crate::types::{
     CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CredentialKind,
     EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey, GradientCapabilities, GrantTarget,
-    GuestChannelKind, HttpsGitCredential, ImportOutcome, InputOutcome, Job, UploadOutcome,
+    GuestChannelKind, HttpsGitCredential, ImportOutcome, InputOutcome, Job, JobKind, UploadOutcome,
     WarmGuests,
 };
 
@@ -245,6 +245,12 @@ pub enum ServerMessage {
 
     #[proto(62)]
     DrainCancelled,
+
+    #[proto(75)]
+    JobDemand {
+        kind: JobKind,
+        ready: u32,
+    },
 }
 
 impl ServerMessage {
@@ -276,6 +282,7 @@ impl ServerMessage {
             ServerMessage::Reject { .. } => "Reject",
             ServerMessage::Error { .. } => "Error",
             ServerMessage::Draining => "Draining",
+            ServerMessage::JobDemand { .. } => "JobDemand",
             ServerMessage::AssignJob { .. } => "AssignJob",
             ServerMessage::AbortJob { .. } => "AbortJob",
             ServerMessage::StartCluster { .. } => "StartCluster",

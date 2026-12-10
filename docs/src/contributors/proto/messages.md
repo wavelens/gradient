@@ -18,6 +18,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `Reject` | Decline the session and close it | `code`, `reason` |
 | `Error` | Protocol error | `code`, `message` |
 | `Draining` | Session will end soon. Send no more job requests | - |
+| `JobDemand` | Number of jobs of this kind that wait for a free worker slot (since 75) | `kind`, `ready` |
 | `AssignJob` | Give the job to the worker. Use `cluster` to mark the job as part of the cluster attempt. Workers hold the job until `StartCluster`. `ssh_key`, `ssh_host_keys` and `https_git_credentials` carry the project's Git credentials for this job only. | `job_id`, `assignment_id`, `job`, `cluster`, `ssh_key`, `ssh_host_keys`, `https_git_credentials` |
 | `AbortJob` | Cancel a job | `job_id`, `reason` |
 | `StartCluster` | All members accepted. Run the held jobs | `attempt`, `roster` |
@@ -59,7 +60,8 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `WorkerMetrics` | Heartbeat with current load. `lifetime_left_secs` caps the [reclaim grace](jobs.md#abort-and-lost-workers) | `cpu_usage_pct`, `ram_free_mb`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `build_peak_ram_mb` (since 33), `lifetime_left_secs` (since 42) |
 | `WorkerLocalStoreBloomFilterChunk` | One chunk of the store summary: a Bloom filter for store paths in a worker's local Nix store, max 1 MiB per chunk. Workers send the chunk after handshake, then resend hourly. | `bit_count`, `probe_count`, `offset`, `bits`, `is_final` |
 | `RequestJob` | Reserve one free slot of the specified kind. Unanswered requests stay open for 25 seconds as standing requests. Workers repeat this every 10 seconds while idle. | `kind` (`Flake`, `Build` or `Exec`) |
-| `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason` |
+| `JobLimit` | Set how many jobs of this kind the worker can receive concurrently (since 75). | `kind`, `limit` |
+| `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
 | `JobUpdate` | Reports job progress | `job_id`, `assignment_id`, `update` |
 | `JobCompleted` | Marks a job done and carries the phase timeline | `job_id`, `assignment_id`, `spans` |

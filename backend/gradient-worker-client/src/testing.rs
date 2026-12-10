@@ -178,6 +178,7 @@ impl ProtoPeer {
             accepted: true,
             reason: None,
             endpoint: None,
+            job_limit_exceeded: false,
         })
         .await?;
         Ok(assignment)

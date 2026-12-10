@@ -1211,6 +1211,7 @@ mod tests {
             accepted: false,
             reason: None,
             endpoint: None,
+            job_limit_exceeded: false,
         };
         ctx.handle(refused, uploads).await;
 

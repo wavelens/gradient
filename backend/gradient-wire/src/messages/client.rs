@@ -68,6 +68,8 @@ pub enum ClientMessage {
         reason: Option<String>,
         #[proto(49, default)]
         endpoint: Option<String>,
+        #[proto(75, default)]
+        job_limit_exceeded: bool,
     },
 
     JobUpdate {
@@ -287,6 +289,12 @@ pub enum ClientMessage {
         job_id: String,
         metrics: ExecMetrics,
     },
+
+    #[proto(75)]
+    JobLimit {
+        kind: JobKind,
+        limit: u32,
+    },
 }
 
 impl ClientMessage {
@@ -338,6 +346,7 @@ impl ClientMessage {
             ClientMessage::NarRequestResume { .. } => "NarRequestResume",
             ClientMessage::EvalCachePull { .. } => "EvalCachePull",
             ClientMessage::RequestJob { .. } => "RequestJob",
+            ClientMessage::JobLimit { .. } => "JobLimit",
             ClientMessage::ClusterSignal { .. } => "ClusterSignal",
             ClientMessage::CacheQuery { .. } => "CacheQuery",
             ClientMessage::EvalMessage { .. } => "EvalMessage",

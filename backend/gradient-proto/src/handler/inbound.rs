@@ -496,6 +496,7 @@ impl<'a> InboundContext<'a> {
                 accepted,
                 reason,
                 endpoint,
+                ..
             } => {
                 self.on_assign_job_response(job_id, accepted, reason, endpoint, uploads)
                     .await;
@@ -869,6 +870,7 @@ impl<'a> InboundContext<'a> {
                 self.on_exec_metrics(job_id, metrics).await;
                 true
             }
+            ClientMessage::JobLimit { .. } => true,
         }
     }
 

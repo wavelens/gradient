@@ -382,6 +382,7 @@ impl MessageLoopState {
             ServerMessage::PreWarmVms { count, sizes } => {
                 self.executor.pre_warm(count, sizes);
             }
+            ServerMessage::JobDemand { .. } => {}
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }
@@ -734,6 +735,7 @@ impl MessageLoopState {
                         accepted: true,
                         reason: None,
                         endpoint: None,
+                        job_limit_exceeded: false,
                     })
                     .await?;
                 return Ok(());
@@ -746,6 +748,7 @@ impl MessageLoopState {
                         accepted: false,
                         reason: Some("an aborted run of this job is still stopping".to_owned()),
                         endpoint: None,
+                        job_limit_exceeded: false,
                     })
                     .await?;
                 return Ok(());
@@ -761,6 +764,7 @@ impl MessageLoopState {
                     accepted: false,
                     reason: Some("worker is draining".to_owned()),
                     endpoint: None,
+                    job_limit_exceeded: false,
                 })
                 .await?;
             return Ok(());
@@ -782,6 +786,7 @@ impl MessageLoopState {
                     accepted: false,
                     reason: Some(format!("at capacity ({}/{})", active_count, max)),
                     endpoint: None,
+                    job_limit_exceeded: false,
                 })
                 .await?;
             return Ok(());
@@ -800,6 +805,7 @@ impl MessageLoopState {
                             accepted: false,
                             reason: Some(reason),
                             endpoint: None,
+                            job_limit_exceeded: false,
                         })
                         .await?;
                     return Ok(());
@@ -827,6 +833,7 @@ impl MessageLoopState {
                     reason: (!accepted)
                         .then(|| "already holds a member of this cluster attempt".to_owned()),
                     endpoint: endpoint.filter(|_| accepted),
+                    job_limit_exceeded: false,
                 })
                 .await?;
             if accepted && active_count + 1 < max {
@@ -842,6 +849,7 @@ impl MessageLoopState {
                 accepted: true,
                 reason: None,
                 endpoint: None,
+                job_limit_exceeded: false,
             })
             .await?;
 

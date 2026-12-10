@@ -53,6 +53,33 @@ pub const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 pub const SMALL_UPLOAD_BYTES: u64 = 1024 * 1024;
 
+pub const JOB_LIMITS_SINCE: u16 = 75;
+
+pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn chunk_by_encoded_size<T>(
+    items: Vec<T>,
+    budget: usize,
+    encoded_size: impl Fn(&T) -> usize,
+) -> Vec<Vec<T>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0usize;
+    for item in items {
+        let size = encoded_size(&item);
+        if !current.is_empty() && used.saturating_add(size) > budget {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(item);
+        used = used.saturating_add(size);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 pub fn is_small_upload(size: u64) -> bool {
     size <= SMALL_UPLOAD_BYTES
 }
