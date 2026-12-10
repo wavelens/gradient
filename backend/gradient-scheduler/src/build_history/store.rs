@@ -13,6 +13,8 @@ use gradient_pool::score::weights::{MIN_INPUT_OVERLAP, OWN_SAMPLE_WINDOW};
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
 use uuid::Uuid;
 
+const SLOWDOWN_CHANGE_RENORMALIZE_THRESHOLD: f64 = 0.002;
+
 pub(crate) struct LoadedSample {
     pub id: Uuid,
     pub oom_killed: bool,
@@ -126,21 +128,19 @@ impl SampleStore {
     }
 
     pub fn recompute_normalized_build_times(&mut self, slowdown_per_extra_build: f64) {
-        if self.slowdown_per_build == slowdown_per_extra_build {
+        if (self.slowdown_per_build - slowdown_per_extra_build).abs()
+            < SLOWDOWN_CHANGE_RENORMALIZE_THRESHOLD
+        {
             return;
         }
         self.slowdown_per_build = slowdown_per_extra_build;
         for row in &mut self.rows {
-            let Some(reported) = row.reported_build_time else {
-                continue;
-            };
-            let build_ms = Some(reported.normalized_ms(slowdown_per_extra_build));
-            if row.sample.build_ms != build_ms {
-                row.sample.build_ms = build_ms;
-                self.changes.record(&row.sample);
-                self.samples_changed_since_last_fit = true;
+            if let Some(reported) = row.reported_build_time {
+                row.sample.build_ms = Some(reported.normalized_ms(slowdown_per_extra_build));
             }
         }
+        self.changes = Changes::everything();
+        self.samples_changed_since_last_fit = true;
     }
 
     pub fn samples(&self) -> Vec<Sample> {
@@ -286,6 +286,38 @@ mod tests {
                 traits: Default::default(),
             },
         }
+    }
+
+    #[test]
+    fn only_a_slowdown_change_of_at_least_two_thousandths_renormalizes_every_sample() {
+        let mut store = SampleStore::default();
+        let mut reported = row(Uuid::now_v7(), DerivationId::now_v7(), 4, false);
+        reported.reported_build_time = Some(BuildTimeInputs {
+            build_time_ms: 18_000,
+            concurrent_builds: Some(10),
+            cpu_core_score: None,
+        });
+        store.add(vec![reported]);
+        store.recompute_normalized_build_times(0.08);
+        let normalized_at_eight_percent = store.samples()[0].build_ms;
+        let unrelated = GroupKey {
+            architecture: "aarch64-linux".into(),
+            pname: "zlib".into(),
+            input_pnames: Vec::new(),
+            traits: Default::default(),
+        };
+        store.changes = Changes::default();
+        store.samples_changed_since_last_fit = false;
+
+        store.recompute_normalized_build_times(0.0815);
+        assert!(store.changes.is_empty());
+        assert!(!store.samples_changed_since_last_fit);
+        assert_eq!(store.samples()[0].build_ms, normalized_at_eight_percent);
+
+        store.recompute_normalized_build_times(0.1);
+        assert!(store.changes.touches(&unrelated, DerivationId::now_v7()));
+        assert!(store.samples_changed_since_last_fit);
+        assert_ne!(store.samples()[0].build_ms, normalized_at_eight_percent);
     }
 
     #[test]
