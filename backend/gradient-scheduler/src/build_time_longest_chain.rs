@@ -224,6 +224,26 @@ pub(crate) fn remove_finished_derivation_from_cache(
     }
 }
 
+pub(crate) fn remove_evaluation_and_return_sharing_evaluations(
+    cache: &EvaluationCriticalPathCache,
+    evaluation: EvaluationId,
+) -> HashSet<EvaluationId> {
+    let mut cache = cache.lock();
+    let Some(removed) = cache.remove(&evaluation) else {
+        return HashSet::new();
+    };
+    cache
+        .iter()
+        .filter(|(_, entry)| {
+            removed
+                .critical_path_seconds
+                .keys()
+                .any(|derivation| entry.critical_path_seconds.contains_key(derivation))
+        })
+        .map(|(sharing, _)| *sharing)
+        .collect()
+}
+
 pub(crate) fn take_changed_evaluations(
     cache: &EvaluationCriticalPathCache,
 ) -> HashSet<EvaluationId> {
@@ -660,6 +680,43 @@ mod tests {
             critical_path_and_rank(&cache, elsewhere, 5.0),
             (5.0, ChainRank::default())
         );
+    }
+
+    #[test]
+    fn shared_derivation_takes_live_rank() {
+        let [live, aborted] = std::array::from_fn(|_| EvaluationId::now_v7());
+        let build = crate::test_jobs::build_job(
+            live,
+            ProjectId::now_v7(),
+            gradient_types::ids::DerivationBuildId::now_v7(),
+        );
+        let shared = build.derivation;
+        let longer = DerivationId::now_v7();
+        let mut tracker = crate::jobs::JobTracker::new();
+        tracker.add_pending("build:shared".into(), crate::jobs::PendingJob::Build(build));
+        let cache = cache_of([
+            (aborted, critical_path_entry(None, own(&[(shared, 600.0)]))),
+            (
+                live,
+                critical_path_entry(None, own(&[(shared, 10.0), (longer, 1000.0)])),
+            ),
+        ]);
+        let rerank = |tracker: &mut crate::jobs::JobTracker, evaluations| {
+            let ranks = derivation_rank_map(&cache, &evaluations);
+            tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
+            match tracker.pending_job("build:shared") {
+                Some(crate::jobs::PendingJob::Build(build)) => build.chain,
+                _ => panic!("the shared build stays queued"),
+            }
+        };
+        assert!(rerank(&mut tracker, HashSet::from([live, aborted])).is_chain_step);
+
+        let sharing = remove_evaluation_and_return_sharing_evaluations(&cache, aborted);
+
+        assert_eq!(sharing, HashSet::from([live]));
+        let rank = rerank(&mut tracker, sharing);
+        assert!(!rank.is_chain_step);
+        assert!((rank.priority - 0.01).abs() < 1e-9);
     }
 
     #[test]

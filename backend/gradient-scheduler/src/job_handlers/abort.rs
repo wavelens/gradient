@@ -66,14 +66,24 @@ impl Scheduler {
     }
 
     pub async fn stop_aborted_evaluation(&self, evaluation: EvaluationId, hard_abort: bool) {
-        self.drop_import_waits(evaluation).await;
-        self.drop_input_waits(evaluation);
+        self.clean_up_after_evaluation_abort(evaluation).await;
         let shared_builds = self
             .abort_evaluation_shared_builds(evaluation, hard_abort)
             .await;
 
         self.cancel_evaluation_jobs(evaluation, &shared_builds)
             .await;
+    }
+
+    async fn clean_up_after_evaluation_abort(&self, evaluation: EvaluationId) {
+        self.drop_import_waits(evaluation).await;
+        self.drop_input_waits(evaluation);
+        let sharing =
+            crate::build_time_longest_chain::remove_evaluation_and_return_sharing_evaluations(
+                &self.critical_path_cache,
+                evaluation,
+            );
+        crate::loops::update_pending_ranks(self, &sharing).await;
     }
 
     pub async fn abort_build(
@@ -296,8 +306,7 @@ impl Scheduler {
         evaluation_id: EvaluationId,
         aborted_shared_builds: Vec<DerivationBuildId>,
     ) -> Vec<(String, String)> {
-        self.drop_import_waits(evaluation_id).await;
-        self.drop_input_waits(evaluation_id);
+        self.clean_up_after_evaluation_abort(evaluation_id).await;
         let shared_build_keys: Vec<String> = aborted_shared_builds
             .iter()
             .copied()

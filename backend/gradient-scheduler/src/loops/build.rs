@@ -1179,7 +1179,10 @@ async fn refresh_critical_paths_and_rerank(
     }
 }
 
-async fn update_pending_ranks(scheduler: &Scheduler, evaluations: &HashSet<EvaluationId>) {
+pub(crate) async fn update_pending_ranks(
+    scheduler: &Scheduler,
+    evaluations: &HashSet<EvaluationId>,
+) {
     if evaluations.is_empty() {
         return;
     }
