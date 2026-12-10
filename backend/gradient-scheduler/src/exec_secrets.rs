@@ -77,6 +77,10 @@ pub enum SecretResolutionError {
         "This job runs code from a fork pull request that a maintainer has not approved. The server did not provide project Git credentials (the project SSH key and stored credentials for HTTPS Git), so fetches that need them fail. To run the commit with those credentials, comment `/gradient run <full 40-character commit hash>` on the pull request."
     )]
     ProjectGitCredentialsWithheldForUnapprovedForkPullRequest,
+    #[error(
+        "Input `{url}` needs SSH authorization, but the project has no SSH key. Fetch the input over HTTPS instead, for example with a `github:` or `git+https://` URL."
+    )]
+    SshPrivateKeyMissing { url: String },
 }
 
 pub fn resolve_sources(

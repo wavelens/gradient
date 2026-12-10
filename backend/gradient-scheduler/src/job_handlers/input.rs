@@ -76,13 +76,29 @@ impl Scheduler {
         };
 
         let allowed = job.allows_project_credentials_and_privileged_actions;
-        if parsed.needs_secrets && !allowed {
+        if parsed.ssh_git_url.is_some() && !allowed {
             let message =
                 SecretResolutionError::ProjectGitCredentialsWithheldForUnapprovedForkPullRequest
                     .to_string();
             self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
                 .await;
             return Ok(());
+        }
+        if let Some(url) = &parsed.ssh_git_url {
+            let message = match self.has_ssh_private_key(job.project_id).await {
+                Ok(true) => None,
+                Ok(false) => Some(
+                    SecretResolutionError::SshPrivateKeyMissing { url: url.clone() }.to_string(),
+                ),
+                Err(e) => Some(format!(
+                    "Server failed to read the project's SSH key for the input: {e}"
+                )),
+            };
+            if let Some(message) = message {
+                self.answer_inputs(vec![waiter], InputOutcome::Failed { message })
+                    .await;
+                return Ok(());
+            }
         }
         let (project_git_credentials, fetch_key) = match (needs_secrets, allowed) {
             (false, _) => (
@@ -123,13 +139,20 @@ impl Scheduler {
         Ok(())
     }
 
+    async fn has_ssh_private_key(&self, project: ProjectId) -> Result<bool, sea_orm::DbErr> {
+        Ok(EProject::find_by_id(project)
+            .one(&self.db.worker_db)
+            .await?
+            .is_some_and(|project| !project.private_key.is_empty()))
+    }
+
     async fn input_fetch_needs_secrets_capable_worker(
         &self,
         project: ProjectId,
         request: &InputRequest,
     ) -> Result<bool, sea_orm::DbErr> {
         let pairs = match request.https_git_host {
-            Some(_) if !request.needs_secrets => {
+            Some(_) if request.ssh_git_url.is_none() => {
                 gradient_db::project_git_https_credentials::list_project_host_pairs_with_https_git_credential_for_project_ids(
                     &self.db.worker_db,
                     &[project],
@@ -140,7 +163,7 @@ impl Scheduler {
         };
         Ok(fetch_needs_secrets_capability(
             project,
-            request.needs_secrets,
+            request.ssh_git_url.is_some(),
             request.https_git_host.as_deref(),
             &pairs,
         ))

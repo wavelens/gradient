@@ -94,7 +94,7 @@ pub enum InputError {
     )]
     InputTypeNotAllowed(String),
     #[error(
-        "Fetch URL `{0}` is not allowed. Use a remote http, https, ssh, or git URL with a host."
+        "Fetch URL `{0}` isn't allowed. Use a remote URL that includes a host, such as a `https://` URL."
     )]
     NotAllowedUrl(String),
     #[error(

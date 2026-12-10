@@ -12,7 +12,7 @@ use gradient_types::input::check_repository_url_is_ssh;
 pub struct InputRequest {
     pub fetch_key: String,
     pub canonical_input_request_json: String,
-    pub needs_secrets: bool,
+    pub ssh_git_url: Option<String>,
     pub https_git_host: Option<String>,
     pub content_hash_store_path: Option<String>,
     pub unpinned_tarball_url: Option<String>,
@@ -44,9 +44,10 @@ impl InputRequest {
             fetch_key: content_hash_store_path
                 .clone()
                 .unwrap_or_else(|| canonical_input_request_json.clone()),
-            needs_secrets: request
+            ssh_git_url: request
                 .url_to_fetch()
-                .is_some_and(check_repository_url_is_ssh),
+                .filter(|url| check_repository_url_is_ssh(url))
+                .map(str::to_owned),
             https_git_host,
             unpinned_tarball_url: request
                 .is_tarball_fetch_tree_without_nar_hash()
@@ -74,7 +75,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(first.fetch_key, second.fetch_key);
-        assert!(first.needs_secrets);
+        assert_eq!(
+            first.ssh_git_url.as_deref(),
+            Some("git+ssh://git@example.com/r")
+        );
     }
 
     const NAR_HASH: &str = "sha256-OXhFkURii0pxIkZ2DeaOUN+tybxn+ccJvfDKIsA2UXk=";
@@ -133,7 +137,7 @@ mod tests {
 
         assert_eq!(request.fetch_key, request.canonical_input_request_json);
         assert_eq!(request.content_hash_store_path, None);
-        assert!(!request.needs_secrets);
+        assert_eq!(request.ssh_git_url, None);
         assert!(InputRequest::parse(r#"{"builtin":"fetchTree"}"#).is_err());
     }
 
@@ -148,7 +152,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(!https.needs_secrets);
+        assert_eq!(https.ssh_git_url, None);
         assert_eq!(
             https.https_git_host.as_deref(),
             Some("git.example.org:8443")
