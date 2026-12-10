@@ -576,7 +576,7 @@ pub struct SchedulerCore {
 }
 
 impl SchedulerCore {
-    fn request_idle_worker_signal(&mut self) {
+    fn request_worker_fill(&mut self) {
         self.signal_idle_workers_after_message = true;
     }
 
@@ -598,16 +598,12 @@ impl SchedulerCore {
     }
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
-        let left = self.pool.enter_stage(worker, job_id, stage);
-        if left == Some(BuildStage::Prefetch)
-            && self.latest_instance_snapshot.storage_backlog_limit_secs > 0
-        {
-            self.request_idle_worker_signal();
-        }
+        self.pool.enter_stage(worker, job_id, stage);
+        self.request_worker_fill();
     }
 
     fn release_job(&mut self, worker: &str, job_id: &str) -> bool {
-        self.request_idle_worker_signal();
+        self.request_worker_fill();
         self.pool.release_job(worker, job_id)
     }
 
@@ -644,6 +640,25 @@ impl SchedulerCore {
             && (!self.vetoes_all_builds(worker, kind, instance)
                 || self.has_non_build_job(worker)
                 || self.can_take_chain_step_past_limit(worker, instance))
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a later task must read it on every free slot count"
+        )
+    )]
+    fn free_build_slots(&self, worker: &str, instance: &InstanceContext) -> u32 {
+        let full_cores = self.pool.metrics_for(worker).map_or(0, |m| m.full_cores());
+        let default_build_millicores = gradient_pool::estimate::cores::expected_millicores(
+            &gradient_pool::score::BuildEstimate::default(),
+            instance,
+            full_cores,
+        );
+        self.pool
+            .remaining_capacity(worker, &JobKind::Build)
+            .min(self.pool.free_build_slots(worker, default_build_millicores))
     }
 
     fn build_worker_score_input<'a>(&'a self, worker: &'a str) -> WorkerContext<'a> {
@@ -778,7 +793,7 @@ impl SchedulerCore {
     fn return_to_pending(&mut self, job_ids: &[String]) {
         for job_id in job_ids {
             if self.tracker.release_to_pending(job_id) {
-                self.request_idle_worker_signal();
+                self.request_worker_fill();
             }
         }
     }
@@ -802,7 +817,7 @@ impl SchedulerCore {
             held.seats_worker(worker)
                 && !core.every_seated_worker_can_run_its_assigned_member(&held.placement)
         });
-        self.request_idle_worker_signal();
+        self.request_worker_fill();
         aborted
             .into_iter()
             .map(|(_, assignment_id)| assignment_id)
@@ -819,7 +834,7 @@ impl SchedulerCore {
             .is_some_and(|held| release(self, held))
         {
             self.reservation = None;
-            self.request_idle_worker_signal();
+            self.request_worker_fill();
         }
     }
 
@@ -946,7 +961,7 @@ impl SchedulerCore {
 
     fn return_unreclaimed(&mut self, unreclaimed: &[(String, AwaitingReclaim)]) {
         if self.tracker.return_unreclaimed(unreclaimed) {
-            self.request_idle_worker_signal();
+            self.request_worker_fill();
         }
     }
 
@@ -1690,7 +1705,7 @@ impl CoreActor {
                 reply,
             } => {
                 core.update_capabilities(&worker, caps);
-                core.request_idle_worker_signal();
+                core.request_worker_fill();
                 let _ = reply.send(());
             }
             SchedulerMsg::UpdateWorkerLocalStoreBloomFilter {
@@ -1739,7 +1754,7 @@ impl CoreActor {
             } => core.enter_stage(&worker, &job_id, stage),
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);
-                core.request_idle_worker_signal();
+                core.request_worker_fill();
                 let _ = reply.send(());
             }
             SchedulerMsg::EnqueueMember {
@@ -1749,7 +1764,7 @@ impl CoreActor {
                 reply,
             } => {
                 core.tracker.add_member(of, key, job);
-                core.request_idle_worker_signal();
+                core.request_worker_fill();
                 let _ = reply.send(());
             }
             SchedulerMsg::ClusterSnapshot { reply } => {
@@ -2184,7 +2199,7 @@ impl CoreActor {
                 core.tracker.bump_rescore_counts();
                 let _ = reply.send(());
             }
-            SchedulerMsg::ReOffer => core.request_idle_worker_signal(),
+            SchedulerMsg::ReOffer => core.request_worker_fill(),
             SchedulerMsg::UpdateInstanceContext(instance) => {
                 core.set_instance_snapshot_recompute_cpu(&instance);
             }
@@ -2861,19 +2876,24 @@ mod tests {
     }
 
     #[test]
-    fn without_a_limit_every_build_starts_and_leaving_a_download_wakes_nobody() {
+    fn leaving_a_stage_requests_a_fill() {
         let mut core = core_with_a_128_gb_worker();
-        let instance = storage_of(1.0, 0);
-        for _ in 0..4 {
-            pending_upload(&mut core, 500 * MB, None, 0);
-        }
-        let started = assign_all(&mut core, &instance);
-        assert_eq!(started.len(), 4);
+        let job_id = pending_build(&mut core, 1_000, |_| {});
+        assert_eq!(assigned_build(&mut core, "w1"), Some(job_id.clone()));
 
         core.signal_idle_workers_after_message = false;
-        core.enter_stage("w1", &started[0], BuildStage::Prefetch);
-        core.enter_stage("w1", &started[0], BuildStage::Build);
-        assert!(!core.signal_idle_workers_after_message);
+        core.enter_stage("w1", &job_id, BuildStage::Upload);
+        assert!(core.signal_idle_workers_after_message);
+    }
+
+    #[test]
+    fn free_build_slots_are_the_fewer_of_granted_slots_and_builds_fitting_the_free_cores() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        let three_core_builds = fleet_averaging_three_cores();
+
+        assert_eq!(core.free_build_slots("net", &three_core_builds), 5);
+        core.pool.set_job_limit("net", &JobKind::Build, 2);
+        assert_eq!(core.free_build_slots("net", &three_core_builds), 2);
     }
 
     #[test]

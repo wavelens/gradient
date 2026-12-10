@@ -52,6 +52,13 @@ pub struct AssignedJob {
     pub allowed_over_limit: bool,
 }
 
+pub fn stage_reserves_cpu_cores(job: &AssignedJob) -> bool {
+    match job.stage {
+        None | Some(BuildStage::Build) => true,
+        Some(BuildStage::Prefetch | BuildStage::Upload) => false,
+    }
+}
+
 fn lower_by_held(capacity: &mut GuestCapacity, held: &GuestSize) {
     capacity.cpus.free = effective_free_amount(&capacity.cpus, u64::from(held.cpus));
     capacity.memory_mb.free = effective_free_amount(&capacity.memory_mb, held.memory_mb);
@@ -120,6 +127,7 @@ impl WorkerShared {
         self.assigned_jobs
             .values()
             .filter(|job| job.runs_build)
+            .filter(|job| stage_reserves_cpu_cores(job))
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
@@ -153,6 +161,7 @@ impl WorkerShared {
         self.assigned_jobs
             .values()
             .filter(|job| job.kind == JobKind::Build)
+            .filter(|job| stage_reserves_cpu_cores(job))
             .map(|job| job.reserved_cpu_millicores)
             .fold(0, u32::saturating_add)
     }

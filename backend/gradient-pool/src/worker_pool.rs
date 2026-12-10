@@ -19,7 +19,9 @@ use crate::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJobPolicy};
 use crate::project_access::ProjectAccess;
 use crate::score::WorkerMetricsView;
 use crate::session_port::{SessionPort, SessionSignal};
-use crate::worker_state::{Active, AssignedJob, Draining, TypedWorker, WorkerShared};
+use crate::worker_state::{
+    Active, AssignedJob, Draining, TypedWorker, WorkerShared, stage_reserves_cpu_cores,
+};
 pub use gradient_api_types::ExecOffer;
 
 pub enum WorkerSlot {
@@ -68,10 +70,15 @@ pub struct WorkerSlotFreeSoon {
     reason = "a CPU percentage fits in single precision"
 )]
 fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) -> WorkerMetricsView {
+    let freed_millicores = if stage_reserves_cpu_cores(build) {
+        build.reserved_cpu_millicores
+    } else {
+        0
+    };
     let freed_cpu_pct = if metrics.cpu_count == 0 {
         0.0
     } else {
-        f64::from(build.reserved_cpu_millicores) / (f64::from(metrics.cpu_count) * 10.0)
+        f64::from(freed_millicores) / (f64::from(metrics.cpu_count) * 10.0)
     };
     WorkerMetricsView {
         cpu_usage_pct: metrics
@@ -83,15 +90,15 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         running_builds: metrics
             .running_builds
             .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
-        assigned_build_job_count: metrics
-            .assigned_build_job_count
-            .saturating_sub(u32::from(build.runs_build)),
+        assigned_build_job_count: metrics.assigned_build_job_count.saturating_sub(u32::from(
+            build.runs_build && stage_reserves_cpu_cores(build),
+        )),
         chain_step_builds_over_limit: metrics
             .chain_step_builds_over_limit
             .saturating_sub(u32::from(build.allowed_over_limit)),
         running_build_millicores: metrics
             .running_build_millicores
-            .saturating_sub(build.reserved_cpu_millicores),
+            .saturating_sub(freed_millicores),
         ram_reserved_mb: metrics
             .ram_reserved_mb
             .saturating_sub(build.reserved_ram_mb.max(build.observed_ram_mb)),
@@ -469,6 +476,24 @@ impl WorkerPool {
         self.remaining_capacity(worker_id, kind) > 0
     }
 
+    pub fn free_build_slots(&self, worker_id: &str, millicores_per_build: u32) -> u32 {
+        let Some(worker) = self.workers.get(worker_id).map(WorkerSlot::shared) else {
+            return 0;
+        };
+        let total_millicores = worker.cpu_count.saturating_mul(1000);
+        if total_millicores == 0 {
+            return u32::MAX;
+        }
+        let unreserved_millicores =
+            total_millicores.saturating_sub(worker.cpu_reserved_millicores());
+        let builds_fit = unreserved_millicores / millicores_per_build.max(1);
+        if worker.assigned_cpu_build_jobs() == 0 {
+            builds_fit.max(1)
+        } else {
+            builds_fit
+        }
+    }
+
     pub fn workers_freeing_slot_within(
         &self,
         limit: Duration,
@@ -624,16 +649,14 @@ impl WorkerPool {
         }
     }
 
-    pub fn enter_stage(
-        &mut self,
-        worker_id: &str,
-        job_id: &str,
-        stage: BuildStage,
-    ) -> Option<BuildStage> {
-        self.workers
+    pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) {
+        if let Some(job) = self
+            .workers
             .get_mut(worker_id)
             .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-            .and_then(|current| current.stage.replace(stage))
+        {
+            job.stage = Some(stage);
+        }
     }
 
     pub fn fleet_jobs_in(&self, stage: BuildStage) -> u32 {
@@ -1581,6 +1604,87 @@ mod tests {
 
         pool.unregister("w1");
         assert_eq!(running_build_millicores(&pool), None);
+    }
+
+    fn pool_with_sixteen_core_worker(max_concurrent_builds: u32) -> WorkerPool {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                max_concurrent_builds,
+                cpu_count: 16,
+                ..Default::default()
+            },
+        );
+        pool
+    }
+
+    #[test]
+    fn jobs_in_prefetch_and_upload_reserve_no_cores() {
+        let mut pool = pool_with_sixteen_core_worker(32);
+        for build in ["fetching", "uploading", "assigned"] {
+            pool.assign_job("w1", build, JobKind::Build, 0, 4_000, None);
+        }
+        let reserved = |pool: &WorkerPool| {
+            pool.metrics_for("w1")
+                .map(|m| (m.running_build_millicores, m.assigned_build_job_count))
+        };
+
+        pool.enter_stage("w1", "fetching", BuildStage::Prefetch);
+        pool.enter_stage("w1", "uploading", BuildStage::Upload);
+        assert_eq!(reserved(&pool), Some((4_000, 1)));
+
+        pool.enter_stage("w1", "fetching", BuildStage::Build);
+        assert_eq!(reserved(&pool), Some((8_000, 2)));
+    }
+
+    #[test]
+    fn a_128_slot_worker_with_cores_for_two_builds_has_two_free_build_slots() {
+        let mut pool = pool_with_sixteen_core_worker(128);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
+        for (build, millicores) in [("clang", 8_000), ("llvm", 6_000)] {
+            pool.assign_job("w1", build, JobKind::Build, 0, millicores, None);
+            pool.enter_stage("w1", build, BuildStage::Build);
+        }
+
+        assert_eq!(pool.free_build_slots("w1", 1_000), 2);
+    }
+
+    #[test]
+    fn an_uploading_build_that_finishes_soon_frees_no_cores_of_the_running_builds() {
+        let mut pool = pool_with_sixteen_core_worker(32);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
+        let now = Instant::now();
+        pool.assign_job("w1", "clang", JobKind::Build, 0, 4_000, None);
+        pool.assign_job("w1", "uploading", JobKind::Build, 0, 6_000, Some(now));
+        pool.enter_stage("w1", "uploading", BuildStage::Upload);
+
+        let freeing: Vec<_> = pool
+            .workers_freeing_slot_within(Duration::from_secs(30), now)
+            .collect();
+        assert_eq!(freeing[0].metrics.assigned_build_job_count, 1);
+        assert_eq!(freeing[0].metrics.running_build_millicores, 4_000);
+    }
+
+    #[test]
+    fn free_build_slots_without_metrics_leave_the_count_to_the_job_limit() {
+        let mut pool = pool_with_build_worker(128);
+        pool.assign_job("w1", "clang", JobKind::Build, 0, 8_000, None);
+
+        assert_eq!(pool.free_build_slots("w1", 1_000), u32::MAX);
+    }
+
+    #[test]
+    fn free_build_slots_let_a_build_larger_than_the_worker_start_alone() {
+        let mut pool = pool_with_sixteen_core_worker(128);
+        pool.assign_job("w1", "fetching", JobKind::Build, 0, 16_000, None);
+        pool.enter_stage("w1", "fetching", BuildStage::Prefetch);
+
+        assert_eq!(pool.free_build_slots("w1", 32_000), 1);
+
+        pool.enter_stage("w1", "fetching", BuildStage::Build);
+        assert_eq!(pool.free_build_slots("w1", 32_000), 0);
     }
 
     #[test]
