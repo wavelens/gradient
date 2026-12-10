@@ -28,18 +28,14 @@ impl InstanceContext {
         mean.map_or(0, |mb| mb.max(0.0).trunc() as u64)
     }
 
-    pub fn learned_slowdown_per_extra_build(&self, worker_id: &str) -> Option<f64> {
-        self.contention_per_worker
-            .get(worker_id)
-            .copied()
+    pub fn learned_slowdown_per_extra_build(&self, worker_id: Option<&str>) -> Option<f64> {
+        worker_id
+            .and_then(|id| self.contention_per_worker.get(id).copied())
             .or(self.fallback_slowdown_per_extra_build)
     }
 
     pub fn slowdown_per_extra_build(&self, worker_id: Option<&str>) -> f64 {
-        worker_id
-            .map_or(self.fallback_slowdown_per_extra_build, |id| {
-                self.learned_slowdown_per_extra_build(id)
-            })
+        self.learned_slowdown_per_extra_build(worker_id)
             .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
     }
 

@@ -7,15 +7,12 @@
 use crate::estimate::cores::expected_millicores;
 use crate::score::context::{InstanceContext, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-use crate::score::weights::MIN_PARALLEL_BUILD_GAIN;
+use crate::score::weights::MIN_MARGINAL_THROUGHPUT;
 
-pub fn parallel_throughput_gain(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
-    if running_builds == 0 {
-        return f64::INFINITY;
-    }
+pub fn extra_build_throughput_share(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
     let n = f64::from(running_builds);
     let k = slowdown_per_extra_build;
-    (n + 1.0) / n * (1.0 + k * n) / (1.0 + k * (n + 1.0)) - 1.0
+    1.0 / ((1.0 + k * n) * (1.0 + k * (n + 1.0)))
 }
 
 #[derive(Debug, Default)]
@@ -40,14 +37,12 @@ fn extra_build_gains_too_little(
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
-    let slowdown = worker
-        .worker_id
-        .map_or(instance.fallback_slowdown_per_extra_build, |id| {
-            instance.learned_slowdown_per_extra_build(id)
-        });
-    slowdown.is_some_and(|k| {
-        parallel_throughput_gain(metrics.assigned_build_job_count, k) < MIN_PARALLEL_BUILD_GAIN
-    })
+    instance
+        .learned_slowdown_per_extra_build(worker.worker_id)
+        .is_some_and(|k| {
+            extra_build_throughput_share(metrics.assigned_build_job_count, k)
+                < MIN_MARGINAL_THROUGHPUT
+        })
 }
 
 impl ScoreRule for CoreSaturationRule {
@@ -81,7 +76,7 @@ impl ScoreRule for CoreSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Builds wait on a worker when reserved cores reach full capacity. Builds also wait where one more parallel build can raise throughput by less than 5 percent. Always allow the first build on a worker. Only the core limit can block a build if learned slowdown per extra build is absent."
+        "Builds wait on the worker after reserved cores fill up. A build can also wait if one more parallel build can add less than 30 percent of the throughput of one build alone. The worker can always allow its first build. Only the core limit can block a build when no learned slowdown per extra build is present."
     }
 }
 
@@ -159,10 +154,16 @@ mod tests {
     }
 
     #[test]
-    fn throughput_limit_stops_at_about_ten_builds_with_eight_percent_slowdown() {
+    fn throughput_limit_stops_at_ten_builds_with_eight_percent_slowdown() {
         let job = build_job(None);
         assert!(!vetoed(&job, worker_with(9, 0), Some(0.08)));
-        assert!(vetoed(&job, worker_with(11, 0), Some(0.08)));
+        assert!(vetoed(&job, worker_with(10, 0), Some(0.08)));
+    }
+
+    #[test]
+    fn no_slowdown_never_limits_parallel_builds() {
+        let job = build_job(None);
+        assert!(!vetoed(&job, worker_with(60, 0), Some(0.0)));
     }
 
     #[test]
@@ -172,9 +173,35 @@ mod tests {
     }
 
     #[test]
-    fn throughput_gain_boundary_at_four_percent() {
-        assert!(parallel_throughput_gain(12, 0.04) >= MIN_PARALLEL_BUILD_GAIN);
-        assert!(parallel_throughput_gain(13, 0.04) < MIN_PARALLEL_BUILD_GAIN);
+    fn marginal_throughput_boundary_at_four_percent() {
+        assert!(extra_build_throughput_share(20, 0.04) >= MIN_MARGINAL_THROUGHPUT);
+        assert!(extra_build_throughput_share(21, 0.04) < MIN_MARGINAL_THROUGHPUT);
+    }
+
+    #[test]
+    fn the_slowdown_learned_for_the_worker_overrides_the_fleet_slowdown() {
+        let job = build_job(None);
+        let ctx = JobContext {
+            job: &job,
+            ..Default::default()
+        };
+        let instance = InstanceContext {
+            contention_per_worker: [("slow".to_owned(), 0.08)].into(),
+            fallback_slowdown_per_extra_build: Some(0.0),
+            ..Default::default()
+        };
+        let vetoed_on = |worker_id| {
+            let worker = WorkerContext {
+                metrics: Some(worker_with(12, 0)),
+                worker_id: Some(worker_id),
+                ..Default::default()
+            };
+            let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
+            CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
+        };
+
+        assert!(vetoed_on("slow"));
+        assert!(!vetoed_on("other"));
     }
 
     #[test]
