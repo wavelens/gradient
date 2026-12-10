@@ -963,6 +963,7 @@ const DECISION_RING_CAP: usize = 200;
 const CANDIDATES_PER_DECISION: usize = 64;
 pub const MAX_SCORED_JOBS_PER_REQUEST: usize = 512;
 const MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST: usize = 4 * MAX_SCORED_JOBS_PER_REQUEST;
+const CHAIN_PRIORITY_BUILDS_PER_REQUEST: usize = 64;
 const REJECTION_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
 
 /// An idle worker can skip a build when another worker can get a higher score, such as an idle
@@ -1576,9 +1577,24 @@ impl JobTracker {
         authorized: &'a ProjectAccess,
         caps: Option<&'a WorkerCaps>,
     ) -> impl Iterator<Item = (&'a String, &'a PendingJob)> {
-        self.pending
-            .iter_pending_jobs_for_kind_in_dispatch_order(kind)
-            .filter(move |(_, job)| visible_to(job, authorized, caps))
+        let is_visible_to_worker =
+            move |(_, job): &(&String, &PendingJob)| visible_to(job, authorized, caps);
+        let chain_priority_builds: Vec<_> = self
+            .pending
+            .iter_pending_jobs_for_kind_in_chain_priority_order(kind)
+            .filter(is_visible_to_worker)
+            .take(CHAIN_PRIORITY_BUILDS_PER_REQUEST)
+            .collect();
+        let yielded_job_ids: HashSet<&String> =
+            chain_priority_builds.iter().map(|(id, _)| *id).collect();
+        chain_priority_builds
+            .into_iter()
+            .chain(
+                self.pending
+                    .iter_pending_jobs_for_kind_in_dispatch_order(kind)
+                    .filter(is_visible_to_worker)
+                    .filter(move |(id, _)| !yielded_job_ids.contains(id)),
+            )
             .take(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST)
     }
 
@@ -4343,6 +4359,109 @@ mod tests {
 
         assert_eq!(request_one_job_id_for_w1(&mut tracker), None);
         assert!(tracker.pending_job("late").is_some());
+    }
+
+    fn make_pending_build_job_with_ready_at_and_chain_priority(
+        peer: ProjectId,
+        ready_at: chrono::NaiveDateTime,
+        priority: f64,
+    ) -> PendingJob {
+        let mut job = make_pending_project_build_job_with_ready_at(peer, ready_at);
+        if let PendingJob::Build(build) = &mut job {
+            build.chain.priority = priority;
+        }
+        job
+    }
+
+    fn visible_build_job_ids(tracker: &JobTracker) -> Vec<String> {
+        tracker
+            .visible_pending_jobs(&JobKind::Build, &ProjectAccess::AllProjects, None)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_fresh_chain_step_behind_thousands_of_older_builds_is_visited_first() {
+        let mut tracker = JobTracker::new();
+        let peer = ProjectId::now_v7();
+        let older_build_ready_at = gradient_types::now() - chrono::Duration::hours(1);
+        for index in 0..3000 {
+            let job = make_pending_build_job_with_ready_at_and_chain_priority(
+                peer,
+                older_build_ready_at,
+                0.0,
+            );
+            tracker.add_pending(format!("old:{index:04}"), job);
+        }
+        let ready_chain_step_build = make_pending_build_job_with_ready_at_and_chain_priority(
+            peer,
+            gradient_types::now(),
+            1.0,
+        );
+        tracker.add_pending("chain-step".into(), ready_chain_step_build);
+
+        let visited = visible_build_job_ids(&tracker);
+
+        assert_eq!(visited[0], "chain-step");
+        assert_eq!(
+            visited.len(),
+            MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST
+        );
+        assert_eq!(visited.iter().collect::<HashSet<_>>().len(), visited.len());
+    }
+
+    #[test]
+    fn the_chain_prefix_holds_sixty_four_builds() {
+        let mut tracker = JobTracker::new();
+        let peer = ProjectId::now_v7();
+        let now = gradient_types::now();
+        for index in 0..100 {
+            let priority = f64::from(index + 1) / 100.0;
+            let job = make_pending_build_job_with_ready_at_and_chain_priority(peer, now, priority);
+            tracker.add_pending(format!("chain:{index:03}"), job);
+        }
+        for index in 0..10 {
+            let ready_at = now - chrono::Duration::hours(1) + chrono::Duration::seconds(index);
+            let job = make_pending_build_job_with_ready_at_and_chain_priority(peer, ready_at, 0.0);
+            tracker.add_pending(format!("leaf:{index}"), job);
+        }
+
+        let visited = visible_build_job_ids(&tracker);
+
+        let expected_top_priority_job_ids: Vec<String> =
+            (36..100).rev().map(|i| format!("chain:{i:03}")).collect();
+        assert_eq!(
+            visited[..CHAIN_PRIORITY_BUILDS_PER_REQUEST],
+            expected_top_priority_job_ids
+        );
+        assert_eq!(visited[CHAIN_PRIORITY_BUILDS_PER_REQUEST], "leaf:0");
+    }
+
+    #[test]
+    fn re_ranked_builds_move_in_the_chain_order() {
+        let mut tracker = JobTracker::new();
+        let peer = ProjectId::now_v7();
+        let now = gradient_types::now();
+        tracker.add_pending(
+            "chain".into(),
+            make_pending_build_job_with_ready_at_and_chain_priority(peer, now, 0.5),
+        );
+        for index in 0..3 {
+            let job = make_pending_build_job_with_ready_at_and_chain_priority(peer, now, 0.0);
+            tracker.add_pending(format!("leaf:{index}"), job);
+        }
+        let Some(PendingJob::Build(leaf_job)) = tracker.pending_job("leaf:2") else {
+            unreachable!()
+        };
+        let leaf_derivation_id = leaf_job.derivation;
+
+        tracker.rerank_pending_builds(|b| {
+            if b.derivation == leaf_derivation_id {
+                b.chain.priority = 1.0;
+            }
+        });
+
+        assert_eq!(visible_build_job_ids(&tracker)[0], "leaf:2");
     }
 
     #[test]

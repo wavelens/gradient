@@ -45,6 +45,7 @@ flowchart LR
 - `dependency_count` counts direct input derivations (`derivation_dependency` rows without runtime-only edges), not builds needing the derivation.
 - `ready_at` marks the moment the dependencies finished. `WaitTimeRule` measures from that moment, not from `queued_at`.
 - `critical_path_seconds` is the estimated build time for the longest chain of incomplete builds that wait on a build. The build itself is part of that chain. `PendingBuildJob` can set the field. The `CriticalPathRule` score is 2 points per second, with a cap of 2000.
+- Job requests from each worker first score the 64 pending builds with the highest chain priority (`CHAIN_PRIORITY_BUILDS_PER_REQUEST`). The same requests then score the `ready_at` oldest builds. Builds with chain priority 0 appear only in the second group.
 - `ifd` marks a build of an imported derivation and its unfinished dependencies while evaluations wait on the import. `import_lifted_shared_builds` can walk that set from the builds of the open import requests.
 - Every 5 s assignment timer tick (`BumpRescore`) adds one to `rescore_count`. Reactive kicks leave the count unchanged.
 - Pass `now` in as a caller. Rules never read the wall clock.
