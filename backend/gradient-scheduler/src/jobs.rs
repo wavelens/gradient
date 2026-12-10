@@ -29,7 +29,10 @@ use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
 };
 use crate::pending_jobs::PendingJobs;
-use gradient_pool::score::weights::REFERENCE_CORES;
+use gradient_pool::score::weights::{
+    ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS, NO_WAIT_DOWNSTREAM_BUILD_SECONDS,
+    REFERENCE_CORES,
+};
 use gradient_pool::score::{
     BuildEstimate, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredJob,
     ScoringPolicy, WorkerContext,
@@ -638,6 +641,37 @@ fn wins(sc: &ScoredCandidate) -> bool {
     !sc.vetoed && sc.total >= gradient_pool::score::weights::ASSIGN_FLOOR
 }
 
+fn wait_score(time_until_free: Option<Duration>) -> f64 {
+    time_until_free.unwrap_or_default().as_secs_f64() * ESTIMATED_TIME_POINTS_PER_SEC
+}
+
+fn can_wait_for_busy_worker(
+    job: &PendingJob,
+    own: &ScoredCandidate,
+    other: &ScoredCandidate,
+    time_until_free: Option<Duration>,
+) -> bool {
+    let Some(wait) = time_until_free else {
+        return true;
+    };
+    let PendingJob::Build(build) = job else {
+        return false;
+    };
+    let ready_for = (own.scored_at - build.ready_at)
+        .to_std()
+        .unwrap_or_default();
+    wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
+        && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS
+        && ready_for < Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS)
+}
+
+fn missing_input_fetch_secs(sc: &ScoredCandidate) -> f64 {
+    sc.rule_score_breakdown
+        .estimate
+        .as_ref()
+        .map_or(0.0, |estimate| estimate.download_secs + estimate.path_secs)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WaitingBuild {
     job_id: String,
@@ -920,14 +954,17 @@ pub const MAX_SCORED_JOBS_PER_REQUEST: usize = 512;
 const MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST: usize = 4 * MAX_SCORED_JOBS_PER_REQUEST;
 const REJECTION_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
 
-/// An idle worker can skip a build that another idle worker with a free build slot can score
-/// higher. Each build can go to the worker with the highest score, not the first worker to ask.
+/// An idle worker can skip a build when another worker can get a higher score, such as an idle
+/// worker with a free build slot or a busy worker with a slot that can become free within 30
+/// seconds and more of the build's inputs already in its local store. Builds go to the worker
+/// with the highest score, not to the worker that requested them first.
 pub struct OtherIdleWorker<'a> {
     pub worker_id: String,
     pub authorized: ProjectAccess,
     pub caps: Option<WorkerCaps>,
     pub local_store: Option<&'a WorkerStorePathBloomFilter>,
     pub available_build_slots: u32,
+    pub time_until_free: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -1485,9 +1522,25 @@ impl JobTracker {
                     );
                     (i, sc)
                 })
-                .filter(|(_, sc)| wins(sc) && sc.total > own.total)
-                .max_by(|(_, a), (_, b)| a.total.total_cmp(&b.total));
-            let Some((i, sc)) = better else {
+                .map(|(i, sc)| {
+                    (
+                        i,
+                        sc.total - wait_score(other_idle_workers[i].time_until_free),
+                        sc,
+                    )
+                })
+                .filter(|(i, score_after_wait, sc)| {
+                    wins(sc)
+                        && *score_after_wait > own.total
+                        && can_wait_for_busy_worker(
+                            job,
+                            own,
+                            sc,
+                            other_idle_workers[*i].time_until_free,
+                        )
+                })
+                .max_by(|(_, a, _), (_, b, _)| a.total_cmp(b));
+            let Some((i, _, sc)) = better else {
                 return Some(job_id.clone());
             };
             free_slots[i] -= 1;
@@ -1497,6 +1550,7 @@ impl JobTracker {
                 other = %other_idle_workers[i].worker_id,
                 own = own.total,
                 better = sc.total,
+                waits_secs = other_idle_workers[i].time_until_free.unwrap_or_default().as_secs_f64(),
                 "build left to an idle worker with a higher score"
             );
         }
@@ -5100,6 +5154,7 @@ mod tests {
             caps: None,
             local_store,
             available_build_slots,
+            time_until_free: None,
         }
     }
 
@@ -5124,6 +5179,144 @@ mod tests {
             &[other_idle_worker("w1", None, 1)],
         );
         assert_eq!(second.as_deref(), Some("build:a"));
+    }
+
+    fn store_path_hashes(count: usize) -> Vec<String> {
+        const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        (0..count)
+            .map(|i| {
+                let suffix = [NIX_BASE32[i / 32 % 32], NIX_BASE32[i % 32]];
+                format!(
+                    "0123456789abcdfghijklmnpqrsvwx{}",
+                    String::from_utf8_lossy(&suffix)
+                )
+            })
+            .collect()
+    }
+
+    fn build_with_inputs(
+        hashes: &[String],
+        nar_size: u64,
+        adjust: impl FnOnce(&mut PendingBuildJob),
+    ) -> PendingJob {
+        let inputs = hashes
+            .iter()
+            .map(|hash| PendingJobInputStorePath {
+                store_path_bloom_filter_probe_words: decode_store_path_hash_into_two_u64_words(
+                    hash,
+                ),
+                nar_size,
+            })
+            .collect();
+        let PendingJob::Build(mut build) = build_job(ProjectId::now_v7(), inputs) else {
+            unreachable!("build_job builds a build");
+        };
+        adjust(&mut build);
+        PendingJob::Build(build)
+    }
+
+    fn busy_worker<'a>(
+        worker_id: &str,
+        local_store: Option<&'a WorkerStorePathBloomFilter>,
+        frees_in_secs: u64,
+    ) -> OtherIdleWorker<'a> {
+        OtherIdleWorker {
+            time_until_free: Some(Duration::from_secs(frees_in_secs)),
+            ..other_idle_worker(worker_id, local_store, 1)
+        }
+    }
+
+    fn build_with_twenty_seconds_of_inputs(
+        adjust: impl FnOnce(&mut PendingBuildJob),
+    ) -> (PendingJob, WorkerStorePathBloomFilter) {
+        let hashes = store_path_hashes(50);
+        (
+            build_with_inputs(&hashes, 33_000_000, adjust),
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        )
+    }
+
+    #[test]
+    fn a_build_waits_for_a_busy_worker_that_holds_its_inputs_and_frees_soon() {
+        let mut tracker = JobTracker::new();
+        let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|_| {});
+        tracker.add_pending("build:a".into(), job);
+
+        let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
+        assert_eq!(take_build(&mut tracker, "w1", None, &busy), None);
+    }
+
+    #[test]
+    fn a_build_does_not_wait_longer_than_it_saves() {
+        let mut tracker = JobTracker::new();
+        let hashes = store_path_hashes(10);
+        tracker.add_pending(
+            "build:a".into(),
+            build_with_inputs(&hashes, 18_000_000, |build| {
+                build.estimate = BuildEstimate::fixed(None, Some(100_000), 3);
+            }),
+        );
+        let holds_inputs = WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes);
+        let builds_twice_as_fast = WorkerCaps {
+            metrics: Some(gradient_pool::score::WorkerMetricsView {
+                cpu_core_score: 8000,
+                ..Default::default()
+            }),
+            ..build_caps(&["x86_64-linux"], &[])
+        };
+        let busy = [OtherIdleWorker {
+            caps: Some(builds_twice_as_fast),
+            ..busy_worker("w2", Some(&holds_inputs), 25)
+        }];
+
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn a_build_on_the_critical_path_never_waits() {
+        let mut tracker = JobTracker::new();
+        let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
+            build.critical_path_seconds =
+                gradient_pool::score::weights::NO_WAIT_DOWNSTREAM_BUILD_SECONDS;
+        });
+        tracker.add_pending("build:a".into(), job);
+
+        let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn a_build_ready_longer_than_the_wait_limit_is_taken() {
+        let mut tracker = JobTracker::new();
+        let waited = gradient_pool::score::weights::MAX_BUSY_WORKER_WAIT_SECONDS + 1;
+        let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
+            build.ready_at -= chrono::Duration::seconds(waited as i64);
+        });
+        tracker.add_pending("build:a".into(), job);
+
+        let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn one_freed_slot_holds_back_one_build_only() {
+        let mut tracker = JobTracker::new();
+        let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|_| {});
+        tracker.add_pending("build:a".into(), job.clone());
+        tracker.add_pending("build:b".into(), job);
+        let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
+
+        assert!(take_build(&mut tracker, "w1", None, &busy).is_some());
+        assert_eq!(take_build(&mut tracker, "w1", None, &busy), None);
     }
 
     fn build_with_critical_path(critical_path_seconds: f64, waited_secs: i64) -> PendingJob {

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
-use gradient_pool::score::weights::{SMALL_TRANSFER_BYTES, is_large_transfer};
+use gradient_pool::score::weights::{
+    MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
+};
 use gradient_pool::score::{ExpectedUpload, InstanceContext, ScoringPolicy, StorageBacklog};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
@@ -944,21 +946,28 @@ impl SchedulerCore {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
-        let other_idle_workers_with_access: Vec<_> = self
-            .other_idle_build_worker_ids(worker, kind)
+        let idle_ids = self.other_idle_build_worker_ids(worker, kind);
+        let busy = self.other_busy_build_workers_freeing_soon(worker, kind, &idle_ids);
+        let other_idle_workers_with_access: Vec<_> = idle_ids
             .into_iter()
-            .map(|other| (self.auth_and_caps(&other), other))
+            .map(|other| (other, None))
+            .chain(busy.into_iter().map(|(other, until)| (other, Some(until))))
+            .map(|(other, time_until_free)| (self.auth_and_caps(&other), other, time_until_free))
             .collect();
         let pool = &self.pool;
         let other_idle_workers: Vec<_> = other_idle_workers_with_access
             .into_iter()
-            .map(|((authorized, caps), other)| OtherIdleWorker {
-                local_store: pool.worker_local_store_bloom_filter(&other),
-                available_build_slots: pool.available_build_slots(&other),
-                worker_id: other,
-                authorized,
-                caps,
-            })
+            .map(
+                |((authorized, caps), other, time_until_free)| OtherIdleWorker {
+                    local_store: pool.worker_local_store_bloom_filter(&other),
+                    available_build_slots: time_until_free
+                        .map_or_else(|| pool.available_build_slots(&other), |_| 1),
+                    time_until_free,
+                    worker_id: other,
+                    authorized,
+                    caps,
+                },
+            )
             .collect();
         match self.tracker.take_best_of_kind(
             worker,
@@ -1013,6 +1022,31 @@ impl SchedulerCore {
                         .is_some_and(|r| r.holds(other, *slot))
             })
             .map(|(other, _)| other.to_owned())
+            .collect()
+    }
+
+    fn other_busy_build_workers_freeing_soon(
+        &self,
+        worker: &str,
+        kind: &JobKind,
+        idle: &[String],
+    ) -> Vec<(String, Duration)> {
+        use crate::cluster::SlotKind;
+
+        if !matches!(kind, JobKind::Build) {
+            return Vec::new();
+        }
+        let limit = Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS);
+        self.pool
+            .workers_freeing_slot_within(limit, Instant::now())
+            .filter(|(other, _)| *other != worker && !idle.iter().any(|id| id == other))
+            .filter(|(other, _)| {
+                !self
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|r| r.holds(other, SlotKind::Build))
+            })
+            .map(|(other, until_free)| (other.to_owned(), until_free))
             .collect()
     }
 
@@ -1933,6 +1967,50 @@ mod tests {
         assert_eq!(estimated_end_instant(None), None);
         let end = estimated_end_instant(Some(30.0)).expect("a known duration gives an end");
         assert!(end >= before + Duration::from_secs(30));
+    }
+
+    #[test]
+    fn only_busy_workers_that_free_a_slot_soon_are_offered_a_wait() {
+        let mut core = core_with_a_128_gb_worker();
+        let now = Instant::now();
+        for (worker, frees_in_secs) in [("w2", 10), ("w3", 60)] {
+            core.pool.register(
+                worker.into(),
+                GradientCapabilities {
+                    build: true,
+                    ..GradientCapabilities::default()
+                },
+                ProjectAccess::AllProjects,
+                port().0,
+            );
+            core.pool.update_capabilities(
+                worker,
+                gradient_pool::WorkerProfile {
+                    architectures: vec!["x86_64-linux".into()],
+                    max_concurrent_builds: 1,
+                    ..Default::default()
+                },
+            );
+            core.pool.assign_job(
+                worker,
+                "build:running",
+                JobKind::Build,
+                0,
+                0,
+                Some(now + Duration::from_secs(frees_in_secs)),
+            );
+        }
+
+        let busy = core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &[]);
+        let ids: Vec<&str> = busy.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["w2"]);
+        assert!(busy[0].1 <= Duration::from_secs(10));
+
+        let idle = ["w2".to_owned()];
+        assert!(
+            core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &idle)
+                .is_empty()
+        );
     }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {
