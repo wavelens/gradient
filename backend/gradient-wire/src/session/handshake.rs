@@ -8,7 +8,9 @@ use anyhow::Context;
 use gradient_secret::SecretString;
 
 use crate::error::HandshakeError;
-use crate::messages::{ClientMessage, FailedPeer, GradientCapabilities, ServerMessage};
+use crate::messages::{
+    ClientMessage, FailedPeer, GradientCapabilities, JOB_LIMITS_SINCE, ServerMessage,
+};
 use crate::rejection::Rejection;
 use crate::session::frame::{ProtoSocket, recv_server_msg, send_client_msg};
 use crate::traits::{
@@ -232,6 +234,10 @@ where
         }
         Err(intent) => anyhow::bail!(HandshakeError::UnexpectedIntentDuringInit { intent }),
     };
+    if agreed_version(socket) < JOB_LIMITS_SINCE {
+        let claimed = Some(greeted.peer_id);
+        return Err(reject_peer(socket, Rejection::ProtocolVersionTooOld, claimed).await);
+    }
 
     let (challenge, challenge_peers) = authority
         .challenge(&greeted.peer_id)
@@ -391,6 +397,10 @@ async fn greet_dialed_worker(socket: &mut ProtoSocket, worker_id: &str) -> anyho
         }
         Err(intent) => anyhow::bail!(HandshakeError::UnexpectedIntentDuringInit { intent }),
     };
+    if agreed_version(socket) < JOB_LIMITS_SINCE {
+        let claimed = Some(greeted.peer_id);
+        return Err(reject_peer(socket, Rejection::ProtocolVersionTooOld, claimed).await);
+    }
     if greeted.peer_id != worker_id {
         let reason = format!("dialed worker answered as {}", greeted.peer_id);
         let _ = socket
@@ -485,8 +495,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::agreement::{agree, version_frame};
+    use crate::codec::{from_bytes, to_bytes};
     use crate::session::frame::FirstMessage;
     use crate::testing::loopback;
+    use futures::{SinkExt, StreamExt};
+    use std::ops::RangeInclusive;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
     #[test]
     fn opening_accepts_well_formed_init_connection() {
@@ -692,21 +709,14 @@ mod tests {
     #[tokio::test]
     async fn a_worker_dialed_handshake_fails_with_the_refusal_text_when_server_announces_only_version_66()
      {
-        use futures::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("ws://{}", listener.local_addr().expect("local addr"));
         let server = async {
             let (tcp, _) = listener.accept().await.expect("accept");
             let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
-            ws.send(Message::Binary(crate::codec::agreement::version_frame(
-                &(66..=66),
-            )))
-            .await
-            .expect("send the version frame");
+            ws.send(Message::Binary(version_frame(&(66..=66))))
+                .await
+                .expect("send the version frame");
             ws.next().await;
             ws.next().await;
         };
@@ -757,5 +767,156 @@ mod tests {
             dialed.expect("dialed handshake").authorized_peers,
             vec!["p1".to_string()]
         );
+    }
+
+    struct OldProtocolWorker {
+        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        offered: RangeInclusive<u16>,
+        version: Option<u16>,
+    }
+
+    impl OldProtocolWorker {
+        fn new(ws: WebSocketStream<MaybeTlsStream<TcpStream>>, newest: u16) -> Self {
+            Self {
+                ws,
+                offered: *crate::PROTO_VERSIONS.start()..=newest,
+                version: None,
+            }
+        }
+
+        async fn agree_version(&mut self) -> u16 {
+            if let Some(version) = self.version {
+                return version;
+            }
+            self.ws
+                .send(Message::Binary(version_frame(&self.offered)))
+                .await
+                .expect("send the version frame");
+            let Some(Ok(Message::Binary(frame))) = self.ws.next().await else {
+                panic!("expected the server's version frame");
+            };
+            let version = agree(&self.offered, &frame).expect("a shared version");
+            *self.version.insert(version)
+        }
+
+        async fn send(&mut self, msg: ClientMessage) {
+            let version = self.agree_version().await;
+            let bytes = to_bytes(&msg, version).expect("encode");
+            self.ws.send(Message::Binary(bytes)).await.expect("send");
+        }
+
+        async fn recv(&mut self) -> ServerMessage {
+            let version = self.agree_version().await;
+            let Some(Ok(Message::Binary(bytes))) = self.ws.next().await else {
+                panic!("expected a server message");
+            };
+            from_bytes(bytes, version).expect("decode")
+        }
+    }
+
+    async fn old_worker_dials_server(newest: u16) -> (ProtoSocket, OldProtocolWorker) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        let accept = async {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(MaybeTlsStream::Plain(tcp))
+                .await
+                .expect("upgrade");
+            ProtoSocket::tungstenite(ws)
+        };
+        let (server, worker) = tokio::join!(accept, tokio_tungstenite::connect_async(url));
+        (
+            server,
+            OldProtocolWorker::new(worker.expect("dial").0, newest),
+        )
+    }
+
+    async fn dial_version_limited_worker(newest: u16) -> (ProtoSocket, OldProtocolWorker) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        let accept = async {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            tokio_tungstenite::accept_async(MaybeTlsStream::Plain(tcp))
+                .await
+                .expect("upgrade")
+        };
+        let (worker, server) = tokio::join!(accept, crate::client::dial(&url));
+        (
+            server.expect("dial"),
+            OldProtocolWorker::new(worker, newest),
+        )
+    }
+
+    struct NoPeerTestAuthority;
+
+    #[async_trait::async_trait]
+    impl PeerAuthority for NoPeerTestAuthority {
+        type Challenge = ();
+
+        async fn challenge(&self, _: &str) -> anyhow::Result<((), Vec<String>)> {
+            Ok(((), vec![]))
+        }
+
+        async fn authorize(
+            &self,
+            _: &str,
+            (): (),
+            _: &[(String, SecretString)],
+            _: GradientCapabilities,
+        ) -> anyhow::Result<AuthOutcome> {
+            unreachable!()
+        }
+    }
+
+    fn init_connection() -> ClientMessage {
+        ClientMessage::InitConnection {
+            capabilities: GradientCapabilities::default(),
+            id: "w1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_below_job_limits_since_is_refused_after_its_greeting() {
+        let (mut server, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE - 1).await;
+        let worker = async move {
+            worker.send(init_connection()).await;
+            worker.recv().await
+        };
+
+        let (outcome, answer) =
+            tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
+        let rejected = rejection(outcome);
+        assert_eq!(rejected.code, 426);
+        assert_eq!(rejected.claimed.as_deref(), Some("w1"));
+        assert!(matches!(answer, ServerMessage::Reject { code: 426, .. }));
+    }
+
+    #[tokio::test]
+    async fn a_dialed_worker_below_job_limits_since_is_refused() {
+        let (mut server, mut worker) = dial_version_limited_worker(JOB_LIMITS_SINCE - 1).await;
+        let worker = async move {
+            let authenticate = worker.recv().await;
+            worker.send(init_connection()).await;
+            (authenticate, worker.recv().await)
+        };
+
+        let (credentials, authority) = (credentials(), Admits(vec!["p1".into()]));
+        let (outcome, (authenticate, answer)) =
+            tokio::join!(as_dialer(&mut server, &credentials, &authority), worker);
+        assert!(matches!(authenticate, ServerMessage::Authenticate { .. }));
+        assert_eq!(rejection(outcome).code, 426);
+        assert!(matches!(answer, ServerMessage::Reject { code: 426, .. }));
+    }
+
+    #[tokio::test]
+    async fn a_worker_at_job_limits_since_passes_the_version_check() {
+        let (mut server, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE).await;
+        let worker = async move {
+            worker.send(init_connection()).await;
+            worker.recv().await
+        };
+
+        let (_, answer) = tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
+        assert!(matches!(answer, ServerMessage::AuthChallenge { peers } if peers.is_empty()));
     }
 }
