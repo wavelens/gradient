@@ -1323,3 +1323,47 @@ async fn a_claim_batch_is_one_writer_transaction_and_an_abort_before_it_wins() {
     case.zero_drift("after the claim").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn t21_build_job_abort_of_a_failed_evaluation_aborts_its_builds_and_keeps_builds_another_evaluation_wants()
+ {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        chain(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .evaluation(e2)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(B)
+            .entry_point("pkg.b")
+            .job(),
+    )
+    .await;
+
+    case.transition(Transition::AbortEvaluationBuildJobs { evaluation: e1 })
+        .await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Created,
+        "after 1: a running evaluation keeps its builds"
+    );
+
+    case.set_evaluation_status(e1, EvaluationStatus::Failed)
+        .await;
+    case.transition(Transition::AbortEvaluationBuildJobs { evaluation: e1 })
+        .await;
+
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.status, a.wanted),
+        (BuildStatus::Aborted, false),
+        "after 2: sb(A)"
+    );
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.status, b.wanted),
+        (BuildStatus::Queued, true),
+        "after 2: sb(B) stays queued for E2"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}

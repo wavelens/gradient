@@ -4507,7 +4507,7 @@ async fn test_graph_writer_crash_between_report_batches_fails_evaluation_and_que
     use sea_orm::ConnectionTrait as _;
 
     let e1 = EvaluationId::now_v7();
-    let case = SchedulerCase::start(shape().evalq(e1).with_http_upstream()).await;
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
     let k1 = connect_worker_one_assign_evaluation_job_move_evaluation_to_evaluating_derivations_and_return_evaluation_job_key(&case, e1).await;
     let dep = store_derivation_as_evaluation_worker_content_variant_and_return_reported_derivation(
         &case,

@@ -213,16 +213,34 @@ impl Scheduler {
         self.log_aborted_jobs(evaluation_id, shared_builds).await;
     }
 
+    pub(crate) async fn abort_failed_evaluation(&self, evaluation: EvaluationId) {
+        let shared_builds = self
+            .send_abort_transition_and_cancel_jobs(
+                evaluation,
+                Transition::AbortEvaluationBuildJobs { evaluation },
+            )
+            .await;
+        self.log_aborted_jobs(evaluation, shared_builds).await;
+    }
+
     pub(crate) async fn abort_evaluation_shared_builds(
         &self,
         evaluation: EvaluationId,
         hard: bool,
     ) -> Vec<DerivationBuildId> {
-        match self
-            .graph
-            .transition(Transition::AbortEvaluationSharedBuilds { evaluation, hard })
-            .await
-        {
+        self.send_abort_transition_and_cancel_jobs(
+            evaluation,
+            Transition::AbortEvaluationSharedBuilds { evaluation, hard },
+        )
+        .await
+    }
+
+    async fn send_abort_transition_and_cancel_jobs(
+        &self,
+        evaluation: EvaluationId,
+        abort: Transition,
+    ) -> Vec<DerivationBuildId> {
+        match self.graph.transition(abort).await {
             Ok(report) => {
                 let keys: Vec<String> = report
                     .aborted_exec_jobs

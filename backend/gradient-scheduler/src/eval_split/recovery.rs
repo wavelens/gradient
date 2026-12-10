@@ -6,6 +6,7 @@
 
 use gradient_db::eval_shards::{FailedShard, MAX_SHARD_ATTEMPTS, requeue_shards_of};
 use gradient_graph::RecordBatch;
+use gradient_graph::writer::derivation_save_failure_user_message;
 use tracing::{info, warn};
 
 use crate::Scheduler;
@@ -69,6 +70,11 @@ impl Scheduler {
         };
         if let Err(e) = self.graph.record(batch).await {
             warn!(%evaluation, error = %e, "recording the errors of failed shards failed");
+            self.mark_evaluation_failed_with_message(
+                evaluation,
+                &derivation_save_failure_user_message(&e),
+            )
+            .await;
         }
     }
 }

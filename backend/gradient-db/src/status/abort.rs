@@ -54,6 +54,18 @@ pub async fn abort_eval_shared_builds(
     abort_shared_builds(ctx, evaluation, &to_abort).await
 }
 
+pub async fn abort_evaluation_build_jobs(
+    ctx: &DbContext,
+    evaluation: EvaluationId,
+) -> Result<(), sea_orm::DbErr> {
+    EBuildJob::update_many()
+        .col_expr(CBuildJob::Aborted, Expr::value(true))
+        .filter(CBuildJob::Evaluation.eq(evaluation))
+        .exec(&ctx.worker_db)
+        .await?;
+    Ok(())
+}
+
 /// The abort only moves abortable shared builds. A failed attempt waiting for its retry stays as
 /// it is, and its need has to go with the evaluation.
 #[tracing::instrument(level = "debug", skip_all)]

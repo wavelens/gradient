@@ -448,36 +448,59 @@ impl Scheduler {
         if let Err(error) = store_lost_report_batch_on_active_job_result {
             warn!(%evaluation_id, error = %error, "failed to record on the evaluation job that the scheduler did not save a report batch");
         }
-        self.mark_evaluation_failed_with_message(
-            evaluation_id,
-            &report_batch_not_saved_failure_message,
-        )
-        .await;
+        // The graph writer can be down at this point. That's why the builds abort later, when the evaluation job is over, not here.
+        if self
+            .set_failed_with_graph_insert_error(
+                evaluation_id,
+                &report_batch_not_saved_failure_message,
+            )
+            .await
+        {
+            self.cancel_evaluation_jobs(evaluation_id, &[]).await;
+        }
     }
 
-    async fn mark_evaluation_failed_with_message(
+    pub(crate) async fn mark_evaluation_failed_with_message(
         &self,
         evaluation_id: EvaluationId,
         message: &str,
     ) {
-        match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id).await {
-            Ok(Some(eval)) => {
-                if let Err(e) = update_evaluation_status_with_error(
-                    &self.db,
-                    eval,
-                    EvaluationStatus::Failed,
-                    &EvaluationFailure::GraphInsert(message),
-                )
-                .await
-                {
-                    warn!(error = %e, %evaluation_id, "failed to fail the evaluation");
-                    return;
-                }
-                self.cancel_evaluation_jobs(evaluation_id, &[]).await;
+        if self
+            .set_failed_with_graph_insert_error(evaluation_id, message)
+            .await
+        {
+            self.abort_failed_evaluation(evaluation_id).await;
+        }
+    }
+
+    async fn set_failed_with_graph_insert_error(
+        &self,
+        evaluation_id: EvaluationId,
+        message: &str,
+    ) -> bool {
+        let eval = match by_id::<EEvaluation, _>(&self.db.worker_db, evaluation_id).await {
+            Ok(Some(eval)) => eval,
+            Ok(None) => {
+                warn!(%evaluation_id, "evaluation not found for status update");
+                return false;
             }
-            Ok(None) => warn!(%evaluation_id, "evaluation not found for status update"),
             Err(e) => {
-                warn!(error = %e, %evaluation_id, "failed to fetch evaluation for status update")
+                warn!(error = %e, %evaluation_id, "failed to fetch evaluation for status update");
+                return false;
+            }
+        };
+        match update_evaluation_status_with_error(
+            &self.db,
+            eval,
+            EvaluationStatus::Failed,
+            &EvaluationFailure::GraphInsert(message),
+        )
+        .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(error = %e, %evaluation_id, "failed to fail the evaluation");
+                false
             }
         }
     }

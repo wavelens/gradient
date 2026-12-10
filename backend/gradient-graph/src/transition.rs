@@ -175,23 +175,19 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
                 return Ok(TransitionReport::default());
             };
 
-            let aborted_shared_builds = if hard {
-                gradient_db::status::abort_eval_shared_builds(ctx, &eval).await?
-            } else {
-                Vec::new()
+            abort_evaluation_shared_builds(ctx, &eval, hard).await
+        }
+        Transition::AbortEvaluationBuildJobs { evaluation } => {
+            let Some(eval) = EEvaluation::find_by_id(evaluation)
+                .one(&ctx.worker_db)
+                .await?
+                .filter(|eval| eval.status == EvaluationStatus::Failed)
+            else {
+                return Ok(TransitionReport::default());
             };
-            gradient_db::status::release_evaluation_need(ctx, eval.id).await?;
-            Ok(TransitionReport {
-                aborted_shared_builds,
-                aborted_exec_jobs: exec::abort_evaluation(ctx, eval.id).await?,
-                aborted_continuations:
-                    gradient_db::exec_jobs::continuations::fail_open_of_evaluation(
-                        &ctx.worker_db,
-                        eval.id,
-                    )
-                    .await?,
-                ..Default::default()
-            })
+
+            gradient_db::status::abort_evaluation_build_jobs(ctx, eval.id).await?;
+            abort_evaluation_shared_builds(ctx, &eval, true).await
         }
         Transition::PrioritizeEvaluation { evaluation } => Ok(TransitionReport {
             prioritized_shared_builds: gradient_db::scheduling::priority::prioritize_evaluation(
@@ -483,6 +479,29 @@ async fn eval_failed(
     }
 
     Ok(())
+}
+
+async fn abort_evaluation_shared_builds(
+    ctx: &DbContext,
+    eval: &MEvaluation,
+    hard: bool,
+) -> Result<TransitionReport> {
+    let aborted_shared_builds = if hard {
+        gradient_db::status::abort_eval_shared_builds(ctx, eval).await?
+    } else {
+        Vec::new()
+    };
+    gradient_db::status::release_evaluation_need(ctx, eval.id).await?;
+    Ok(TransitionReport {
+        aborted_shared_builds,
+        aborted_exec_jobs: exec::abort_evaluation(ctx, eval.id).await?,
+        aborted_continuations: gradient_db::exec_jobs::continuations::fail_open_of_evaluation(
+            &ctx.worker_db,
+            eval.id,
+        )
+        .await?,
+        ..Default::default()
+    })
 }
 
 const HEAL_WINDOW: chrono::Duration = chrono::Duration::hours(1);

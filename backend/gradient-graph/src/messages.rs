@@ -226,6 +226,9 @@ pub enum Transition {
         evaluation: EvaluationId,
         hard: bool,
     },
+    AbortEvaluationBuildJobs {
+        evaluation: EvaluationId,
+    },
     PrioritizeEvaluation {
         evaluation: EvaluationId,
     },
