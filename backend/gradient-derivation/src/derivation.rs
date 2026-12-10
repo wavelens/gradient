@@ -74,6 +74,35 @@ impl Derivation {
             .filter(|o| !o.path.is_empty() && requested.contains(&o.name))
             .map(|o| o.path.as_str())
     }
+
+    /// nixpkgs `requireFile` derivations build nothing. The `restrict-message` builder can only
+    /// show where to download the file and then exit with a failure.
+    pub fn manual_file(&self) -> Option<FileToAddByHand<'_>> {
+        let runs_restrict_message = std::iter::once(&self.builder)
+            .chain(&self.args)
+            .any(|program| program.ends_with("-restrict-message"));
+        let [output] = self.outputs.as_slice() else {
+            return None;
+        };
+        let DrvOutputSpec::FixedOutput { hash_algo, .. } = output.as_spec() else {
+            return None;
+        };
+        let (_, file_name) = output.path.rsplit('/').next()?.split_once('-')?;
+        runs_restrict_message.then(|| FileToAddByHand {
+            store_path: &output.path,
+            file_name,
+            hash_algo: hash_algo.strip_prefix("r:").unwrap_or(hash_algo),
+            recursive: hash_algo.starts_with("r:"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileToAddByHand<'d> {
+    pub store_path: &'d str,
+    pub file_name: &'d str,
+    pub hash_algo: &'d str,
+    pub recursive: bool,
 }
 
 pub struct DerivationAttributesWithStructuredJsonFallback<'d> {
@@ -448,6 +477,29 @@ mod tests {
 
         let bad = br#"Derive([("out","/nix/store/abc-hello","","")],[],[],"x86_64-linux","/nix/store/bash",[],[("name","x"),("timeout","forever")])"#;
         assert_eq!(parse_drv(bad).unwrap().build_meta().timeout_secs, None);
+    }
+
+    #[test]
+    fn manual_file_finds_the_file_of_a_require_file_derivation() {
+        let flat = br#"Derive([("out","/nix/store/abc-Tern-0.9.42.tar.gz","sha256","e3b0")],[],[],"x86_64-linux","/nix/store/bash",["-e","/nix/store/stdenv.sh","/nix/store/def-restrict-message"],[("name","Tern-0.9.42.tar.gz")])"#;
+        assert_eq!(
+            parse_drv(flat).unwrap().manual_file(),
+            Some(FileToAddByHand {
+                store_path: "/nix/store/abc-Tern-0.9.42.tar.gz",
+                file_name: "Tern-0.9.42.tar.gz",
+                hash_algo: "sha256",
+                recursive: false,
+            })
+        );
+
+        let recursive = br#"Derive([("out","/nix/store/abc-sdk","r:sha256","e3b0")],[],[],"x86_64-linux","/nix/store/def-restrict-message",[],[("name","sdk")])"#;
+        let drv = parse_drv(recursive).unwrap();
+        let file = drv.manual_file().unwrap();
+        assert_eq!((file.hash_algo, file.recursive), ("sha256", true));
+
+        let fetch = br#"Derive([("out","/nix/store/abc-src","sha256","e3b0")],[],[],"x86_64-linux","/nix/store/bash",["-e","/nix/store/builder.sh"],[("name","src")])"#;
+        assert_eq!(parse_drv(fetch).unwrap().manual_file(), None);
+        assert_eq!(parse_drv(EXAMPLE).unwrap().manual_file(), None);
     }
 
     #[test]

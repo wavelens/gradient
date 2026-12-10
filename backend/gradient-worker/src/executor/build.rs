@@ -37,7 +37,7 @@ use super::capped_regular_file_below_trusted_root_reader::{
     SizeCappedNoFollowReadError, open_regular_file_below_root_and_read_at_most_max_bytes,
 };
 pub use super::failure::BuildError;
-use super::failure::classify_build_error;
+use super::failure::{classify_build_error, upload_to_cache_hint};
 
 fn build_local_nix_daemon_client_options(build_cores: Option<NonZeroU32>) -> ClientOptions {
     let mut opts = ClientOptions::default();
@@ -227,10 +227,11 @@ impl ParsedDerivation {
                 let msg = String::from_utf8_lossy(&f.error_msg).to_string();
                 warn!(drv = %drv_path, error = %msg, "build failed");
                 let kind = classify_build_error(&msg, oom_kills);
-                Err(BuildError::new(
-                    kind,
-                    anyhow::anyhow!("{}", gradient_sources::strip_nix_log_tail(&msg)),
-                ))
+                let mut error = gradient_sources::strip_nix_log_tail(&msg);
+                if let Some(file) = self.drv.manual_file() {
+                    error = format!("{}\n\n{}", error.trim_end(), upload_to_cache_hint(&file));
+                }
+                Err(BuildError::new(kind, anyhow::anyhow!("{error}")))
             }
         }
     }
