@@ -52,7 +52,7 @@ fn smallest_build_exceeds_cpu_capacity(metrics: &WorkerMetricsView) -> bool {
     metrics.running_build_millicores > 0 && exceeds_cpu_capacity(metrics, MIN_RESERVED_MILLICORES)
 }
 
-pub fn extra_build_gains_too_little(
+fn extra_build_gains_too_little(
     metrics: &WorkerMetricsView,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
