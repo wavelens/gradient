@@ -19,6 +19,7 @@ use gradient_pool::score::{
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
+use gradient_util::telemetry::{MinuteStats, metric};
 use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -468,9 +469,99 @@ pub enum SchedulerMsg {
     UpdateInstanceContext(Arc<InstanceContext>),
 }
 
+impl SchedulerMsg {
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::Register(..) => "Register",
+            Self::Unregister { .. } => "Unregister",
+            Self::TakeUnreclaimed { .. } => "TakeUnreclaimed",
+            Self::ReturnUnreclaimed { .. } => "ReturnUnreclaimed",
+            Self::PutBackInReclaimHold { .. } => "PutBackInReclaimHold",
+            Self::Reclaim { .. } => "Reclaim",
+            Self::RestoreReclaimed { .. } => "RestoreReclaimed",
+            Self::TakeUnlisted { .. } => "TakeUnlisted",
+            Self::IsConnected { .. } => "IsConnected",
+            Self::WorkerPort { .. } => "WorkerPort",
+            Self::AuthorizedFor { .. } => "AuthorizedFor",
+            Self::ReplaceWorkerAuthorization { .. } => "ReplaceWorkerAuthorization",
+            Self::Reauth { .. } => "Reauth",
+            Self::UpdateCapabilities { .. } => "UpdateCapabilities",
+            Self::UpdateMetrics { .. } => "UpdateMetrics",
+            Self::UpdateWorkerLocalStoreBloomFilter { .. } => "UpdateWorkerLocalStoreBloomFilter",
+            Self::CancelDraining { .. } => "CancelDraining",
+            Self::MarkDraining { .. } => "MarkDraining",
+            Self::EnterStage { .. } => "EnterStage",
+            Self::Enqueue { .. } => "Enqueue",
+            Self::EnqueueMember { .. } => "EnqueueMember",
+            Self::ClusterSnapshot { .. } => "ClusterSnapshot",
+            Self::TakePlacement { .. } => "TakePlacement",
+            Self::RestoreCluster { .. } => "RestoreCluster",
+            Self::SignalWorkers { .. } => "SignalWorkers",
+            Self::ClaimInputFetch { .. } => "ClaimInputFetch",
+            Self::ReleaseInputFetch { .. } => "ReleaseInputFetch",
+            Self::DropCluster { .. } => "DropCluster",
+            Self::Reserve { .. } => "Reserve",
+            Self::ReleaseReservation { .. } => "ReleaseReservation",
+            Self::Reservation { .. } => "Reservation",
+            Self::DropWaiting { .. } => "DropWaiting",
+            Self::DropWaitingMembers { .. } => "DropWaitingMembers",
+            Self::IsAborting { .. } => "IsAborting",
+            Self::ReturnMember { .. } => "ReturnMember",
+            Self::Assign { .. } => "Assign",
+            Self::Rejected { .. } => "Rejected",
+            Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
+            Self::Release { .. } => "Release",
+            Self::AbortJob { .. } => "AbortJob",
+            Self::ReapOverdueAborts { .. } => "ReapOverdueAborts",
+            Self::AbortEvaluation { .. } => "AbortEvaluation",
+            Self::Prioritize { .. } => "Prioritize",
+            Self::CancelJobs { .. } => "CancelJobs",
+            Self::ActiveJob { .. } => "ActiveJob",
+            Self::MarkEvaluationJobReportBatchLost { .. } => "MarkEvaluationJobReportBatchLost",
+            Self::ActiveBuildDispatch { .. } => "ActiveBuildDispatch",
+            Self::AcceptFirstActiveBuildOutputReport { .. } => "AcceptFirstActiveBuildOutputReport",
+            Self::LimitReportedBuildMetricsToWorkerAdvertisedRamAndCoreCount { .. } => {
+                "LimitReportedBuildMetricsToWorkerAdvertisedRamAndCoreCount"
+            }
+            Self::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure { .. } => {
+                "UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure"
+            }
+            Self::ActiveExecAttempt { .. } => "ActiveExecAttempt",
+            Self::OwnsDispatch { .. } => "OwnsDispatch",
+            Self::PendingJob { .. } => "PendingJob",
+            Self::Untracked { .. } => "Untracked",
+            Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
+            Self::RerankPendingBuilds { .. } => "RerankPendingBuilds",
+            Self::PendingSharedBuilds { .. } => "PendingSharedBuilds",
+            Self::EstimatesToRefresh { .. } => "EstimatesToRefresh",
+            Self::LearnEstimates { .. } => "LearnEstimates",
+            Self::LiftImports { .. } => "LiftImports",
+            Self::HasIdleEvalOnlyWorker { .. } => "HasIdleEvalOnlyWorker",
+            Self::Workers { .. } => "Workers",
+            Self::WorkerCaps { .. } => "WorkerCaps",
+            Self::StaleWorkers { .. } => "StaleWorkers",
+            Self::Counts { .. } => "Counts",
+            Self::PendingSnapshot { .. } => "PendingSnapshot",
+            Self::BoardActiveJobs { .. } => "BoardActiveJobs",
+            #[cfg(test)]
+            Self::TrackedKeys { .. } => "TrackedKeys",
+            #[cfg(test)]
+            Self::ActiveWorker { .. } => "ActiveWorker",
+            #[cfg(test)]
+            Self::WaitingCluster { .. } => "WaitingCluster",
+            Self::RecentDecisions { .. } => "RecentDecisions",
+            Self::CandidateDetail { .. } => "CandidateDetail",
+            Self::BumpRescore { .. } => "BumpRescore",
+            Self::ReOffer => "ReOffer",
+            Self::UpdateInstanceContext(..) => "UpdateInstanceContext",
+        }
+    }
+}
+
 pub struct CoreArgs {
     pub policy: Arc<dyn ScoringPolicy>,
     pub job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
+    pub minute_stats: &'static MinuteStats,
 }
 
 pub struct SchedulerCore {
@@ -481,6 +572,7 @@ pub struct SchedulerCore {
     reservation: Option<crate::cluster::Reservation>,
     latest_instance_snapshot: Arc<InstanceContext>,
     signal_idle_workers_after_message: bool,
+    minute_stats: &'static MinuteStats,
 }
 
 impl SchedulerCore {
@@ -1423,6 +1515,7 @@ impl Actor for CoreActor {
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
+            minute_stats: args.minute_stats,
         })
     }
 
@@ -1431,6 +1524,32 @@ impl Actor for CoreActor {
         _myself: ActorRef<Self::Msg>,
         msg: Self::Msg,
         core: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        let stats = core.minute_stats;
+        handle_message(core, msg, stats).await
+    }
+}
+
+async fn handle_message(
+    core: &mut SchedulerCore,
+    msg: SchedulerMsg,
+    stats: &MinuteStats,
+) -> Result<(), ActorProcessingErr> {
+    let kind = msg.variant_name();
+    let started = Instant::now();
+    let result = CoreActor::apply_message(core, msg).await;
+    stats.record(
+        metric::SCHEDULER_MESSAGE_MS,
+        kind,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+    result
+}
+
+impl CoreActor {
+    async fn apply_message(
+        core: &mut SchedulerCore,
+        msg: SchedulerMsg,
     ) -> Result<(), ActorProcessingErr> {
         match msg {
             SchedulerMsg::Register(reg, reply) => {
@@ -2078,6 +2197,7 @@ impl Actor for CoreActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cases::count_of;
     use crate::test_jobs::{build_job, port};
 
     #[test]
@@ -2600,6 +2720,7 @@ mod tests {
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
+            minute_stats: Box::leak(Box::new(MinuteStats::default())),
         };
         let caps = GradientCapabilities {
             build: true,
@@ -3030,5 +3151,16 @@ mod tests {
             .and_then(|caps| caps.exec)
             .map(|exec| exec.devices[0].free);
         assert_eq!(free, Some(4));
+    }
+
+    #[tokio::test]
+    async fn handling_a_message_records_its_time_under_the_variant_name() {
+        let stats = MinuteStats::default();
+        let msg = SchedulerMsg::ReOffer;
+        assert_eq!(msg.variant_name(), "ReOffer");
+        handle_message(&mut core_with_a_128_gb_worker(), msg, &stats)
+            .await
+            .unwrap();
+        assert_eq!(count_of(&stats, metric::SCHEDULER_MESSAGE_MS, "ReOffer"), 1);
     }
 }

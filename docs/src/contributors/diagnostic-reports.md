@@ -60,6 +60,7 @@ The `report_manifest` table records, for each table, how many rows existed and h
 | This evaluation's exec jobs, with `include_exec` | `exec_job`, `exec_job_attempt`, `exec_job_phase`, `exec_job_continuation`, `exec_job_output`, `exec_job_pull_request` |
 | Shared builds | `build_attempt`, `phase_event`, `derivation`, `derivation_build`, `derivation_output`, `derivation_dependency`. Rows created for other evaluations of the same derivation, including older attempts |
 | Whole instance | `worker_registration`, `team_worker`, `upstream_metric` |
+| Whole instance, while this evaluation ran | `message_timing` |
 | This project | `team_project` |
 | This evaluation's derivations, while it ran | `derivation_metric` |
 | Workers of this evaluation | `worker_connection` and `worker_sample`, from worker creation until finish or until the report |

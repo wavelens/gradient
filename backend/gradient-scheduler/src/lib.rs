@@ -57,6 +57,7 @@ use gradient_entity::ids::WorkerConnectionId;
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
+use gradient_util::telemetry::{MinuteStats, STATS};
 use ractor::{Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
 use tokio::sync::Semaphore;
 
@@ -107,6 +108,7 @@ pub struct Scheduler {
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
     pub(crate) critical_path_cache: Arc<build_time_longest_chain::EvaluationCriticalPathCache>,
+    pub(crate) minute_stats: &'static MinuteStats,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -148,6 +150,7 @@ impl Scheduler {
             worker_connection_ids: Arc::default(),
             allowed_uri_prefixes: state.config.eval.allowed_uri_prefixes.clone().into(),
             critical_path_cache: Arc::default(),
+            minute_stats: &STATS,
         }
     }
 
@@ -158,6 +161,7 @@ impl Scheduler {
         let args = CoreArgs {
             policy: Arc::clone(&self.scoring.policy),
             job_policy: Arc::clone(&self.job_policy),
+            minute_stats: self.minute_stats,
         };
         let (actor, _) = match parent {
             Some(parent) => Actor::spawn_linked(None, CoreActor, args, parent).await?,

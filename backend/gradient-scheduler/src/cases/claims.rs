@@ -14,6 +14,7 @@ use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::shape;
 use gradient_graph::{NarCommit, Transition};
 use gradient_pool::session_port::SessionSignal;
+use gradient_util::telemetry::metric;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildRequirement, BuildSpec, BuildSpecKind, FlakeSource,
     FlakeStep, Job, JobKind, JobPhase,
@@ -22,9 +23,9 @@ use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_t
 
 use super::{
     A, A_DEV, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, SchedulerCase,
-    SlotKind, X, X_OUT, X86, ago, attr_of, build_output, drv, drv_path, eval_key, failure,
-    from_now, is_recent, jobs_available_signal_for_one_kind, narinfo, output_nar, span, store_path,
-    test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
+    SlotKind, X, X_OUT, X86, ago, attr_of, build_output, count_of, drv, drv_path, eval_key,
+    failure, from_now, is_recent, jobs_available_signal_for_one_kind, narinfo, output_nar, span,
+    store_path, test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
 };
 use crate::jobs::Assignment;
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
@@ -2503,5 +2504,45 @@ async fn c44_a_fleet_drain_refuses_claims_of_an_instance_with_a_stale_cache_and_
     second.check("step 4").await;
 
     second.finish().await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn c45_a_claim_whose_build_start_fails_counts_as_an_abandoned_claim() {
+    use sea_orm::ConnectionTrait;
+
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    assert!(case.pending(&a).await, "after 1: pending(build:A)");
+
+    let db = case.db.connection();
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_build_start() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse_build_start BEFORE UPDATE ON derivation_build \
+         FOR EACH ROW EXECUTE FUNCTION refuse_build_start();",
+    )
+    .await
+    .expect("the trigger installs");
+
+    assert!(
+        case.request_job(W1, JobKind::Build).await.is_none(),
+        "after 2: result == nothing"
+    );
+    let count = |label| {
+        count_of(
+            case.scheduler.minute_stats,
+            metric::ABANDONED_DISPATCH_CLAIMS,
+            label,
+        )
+    };
+    assert_eq!(count("error"), 1, "after 2: abandoned claims (error)");
+    assert_eq!(count("aborted"), 0, "after 2: abandoned claims (aborted)");
+
+    db.execute_unprepared("DROP TRIGGER refuse_build_start ON derivation_build;")
+        .await
+        .expect("the trigger drops");
     case.finish().await;
 }

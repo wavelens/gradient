@@ -118,8 +118,38 @@ def summary(conn: sqlite3.Connection) -> str:
             f"  {ATTEMPT_REASON.get(r['reason'], r['reason']):<22} {r['n']}" for r in reasons
         ]
 
+    if table_exists(conn, "message_timing"):
+        out += _message_timing_lines(conn)
+
     out += ["", manifest(conn)]
     return _lines(out)
+
+
+def _message_timing_lines(conn: sqlite3.Connection) -> list[str]:
+    out: list[str] = []
+    for heading, metric in (
+        ("graph writer time by message kind:", "graph.transaction_ms"),
+        ("scheduler time by message kind:", "scheduler.message_ms"),
+    ):
+        rows = conn.execute(
+            "SELECT message_kind, sum(count) AS n, sum(sum) AS total, max(max) AS peak "
+            "FROM message_timing WHERE metric = ? "
+            "GROUP BY message_kind ORDER BY total DESC LIMIT 15",
+            (metric,),
+        ).fetchall()
+        if rows:
+            out += ["", heading]
+            out += [
+                f"  {r['message_kind']:<18} n={r['n']} total={r['total']:.0f}ms "
+                f"mean={r['total'] / r['n']:.1f}ms max={r['peak']:.0f}ms"
+                for r in rows
+            ]
+    abandoned = conn.execute(
+        "SELECT COALESCE(sum(count), 0) FROM message_timing "
+        "WHERE metric = 'scheduler.abandoned_dispatch_claims'"
+    ).fetchone()[0]
+    out += ["", f"abandoned claims: {abandoned}"]
+    return out
 
 
 def manifest(conn: sqlite3.Connection) -> str:

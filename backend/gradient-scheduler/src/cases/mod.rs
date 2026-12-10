@@ -51,6 +51,7 @@ use gradient_pool::{EveryJobAllowed, ProjectAccess, WorkerJobPolicy};
 use gradient_test_support::state::TestState;
 use gradient_types::{BuildArgs, RuntimeConfig};
 use gradient_util::shutdown::Shutdown;
+use gradient_util::telemetry::MinuteStats;
 use gradient_wire::types::{GradientCapabilities, JobKind};
 use ractor::ActorRef;
 use tempfile::NamedTempFile;
@@ -442,7 +443,10 @@ fn instance(
         ctx: state.db(),
         started_at: state.started_at,
         shutdown: state.shutdown.clone(),
-        scheduler: Arc::new(Scheduler::new(state)),
+        scheduler: Arc::new(Scheduler {
+            minute_stats: Box::leak(Box::new(MinuteStats::default())),
+            ..Scheduler::new(state)
+        }),
     }
 }
 
@@ -498,4 +502,13 @@ pub(crate) fn jobs_available_signal_for_one_kind(kind: JobKind) -> SessionSignal
 
 fn new_port() -> (Arc<dyn SessionPort>, UnboundedReceiver<SessionSignal>) {
     test_jobs::port()
+}
+
+pub(crate) fn count_of(stats: &MinuteStats, metric: &str, label: &str) -> u64 {
+    stats
+        .snapshot()
+        .into_iter()
+        .filter(|(key, _)| key.metric == metric && key.label == label)
+        .map(|(_, agg)| agg.count as u64)
+        .sum()
 }

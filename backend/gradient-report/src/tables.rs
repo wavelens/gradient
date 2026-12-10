@@ -763,6 +763,21 @@ pub fn instance_tables() -> &'static [TableSpec] {
             ]
         ),
         spec!(
+            "message_timing",
+            "CREATE TABLE message_timing (metric TEXT, message_kind TEXT, minute TEXT, count INTEGER, sum REAL, min REAL, max REAL)",
+            "WITH w AS (SELECT created_at AS started, COALESCE(finished_at, (now() AT TIME ZONE \'UTC\')) AS ended FROM evaluation WHERE id = $1) SELECT m.metric::text, (m.scope->>\'label\')::text, m.bucket_start::text, m.count::text, m.sum::text, m.min::text, m.max::text FROM metric_rollup m, w WHERE m.granularity = 0 AND m.metric IN (\'graph.transaction_ms\', \'scheduler.message_ms\', \'scheduler.abandoned_dispatch_claims\') AND m.bucket_start BETWEEN date_trunc(\'minute\', w.started) AND w.ended",
+            "the whole instance, while this evaluation ran",
+            [
+                "metric",
+                "message_kind",
+                "minute",
+                "count",
+                "sum",
+                "min",
+                "max"
+            ]
+        ),
+        spec!(
             "team_worker",
             "CREATE TABLE team_worker (id TEXT, team TEXT, worker_id TEXT, display_name TEXT, url TEXT, active INTEGER, gradient_ci INTEGER, enable_network INTEGER, enable_secrets INTEGER, enable_exec INTEGER, enable_eval INTEGER, enable_build INTEGER, created_by TEXT, created_at TEXT)",
             "SELECT id::text, team::text, worker_id::text, display_name::text, url::text, active::int::text, gradient_ci::int::text, enable_network::int::text, enable_secrets::int::text, enable_exec::int::text, enable_eval::int::text, enable_build::int::text, created_by::text, created_at::text FROM team_worker WHERE $1 IS NOT NULL",

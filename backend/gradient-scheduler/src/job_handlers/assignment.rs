@@ -14,6 +14,7 @@ use tracing::{Instrument as _, info, warn};
 use gradient_db::DbContext;
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
+use gradient_util::telemetry::{MinuteStats, metric};
 use gradient_wire::types::JobKind;
 
 use crate::Scheduler;
@@ -68,6 +69,7 @@ impl Scheduler {
                 worker_id,
                 connection,
                 &a.assignment_record,
+                self.minute_stats,
             )
             .instrument(tracing::debug_span!("claim_dispatch"))
             .await
@@ -302,6 +304,7 @@ async fn claim(
     worker_id: &str,
     connection: Option<WorkerConnectionId>,
     rec: &AssignmentRecord,
+    stats: &MinuteStats,
 ) -> anyhow::Result<bool> {
     let Some(connection) = connection else {
         anyhow::bail!(
@@ -320,14 +323,20 @@ async fn claim(
     }
 
     let moved = assigned_transition(&db.config, graph, worker_id, rec).await;
-    if !matches!(moved, Ok(true))
-        && let Err(e) = gradient_db::scheduling::assignment_record::abandon_open_assignment(
+    if !matches!(moved, Ok(true)) {
+        stats.record(
+            metric::ABANDONED_DISPATCH_CLAIMS,
+            if moved.is_err() { "error" } else { "aborted" },
+            1.0,
+        );
+        if let Err(e) = gradient_db::scheduling::assignment_record::abandon_open_assignment(
             &db.worker_db,
             rec.assignment_id,
         )
         .await
-    {
-        warn!(error = %e, dispatch = %rec.assignment_id, "dispatch row left open after a failed transition");
+        {
+            warn!(error = %e, dispatch = %rec.assignment_id, "dispatch row left open after a failed transition");
+        }
     }
 
     moved

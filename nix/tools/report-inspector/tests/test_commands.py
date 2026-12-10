@@ -119,7 +119,17 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
             CREATE TABLE worker_connection (worker_id TEXT, connected_at TEXT,
                 disconnected_at TEXT, reason INTEGER);
             CREATE TABLE config_snapshot (key TEXT, value TEXT);
+            CREATE TABLE message_timing (metric TEXT, message_kind TEXT, minute TEXT,
+                count INTEGER, sum REAL, min REAL, max REAL);
             """
+        )
+        conn.executemany(
+            "INSERT INTO message_timing VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("graph.transaction_ms", "BuildOutput", "2026-12-10 10:00:00", 4, 200.0, 10.0, 90.0),
+                ("scheduler.message_ms", "Release", "2026-12-10 10:00:00", 10, 30.0, 1.0, 9.0),
+                ("scheduler.abandoned_dispatch_claims", "error", "2026-12-10 10:00:00", 3, 3.0, 1.0, 1.0),
+            ],
         )
         conn.execute(
             "INSERT INTO worker_registration VALUES ('w1', 'builder-1', 0, 0, 1, '2026-08-01')"
@@ -188,6 +198,24 @@ def test_summary_counts_builds_and_failure_reasons(report):
     out = commands.summary(report)
     assert "FailedPermanent" in out
     assert "InputsUnavailable" in out
+
+
+def test_summary_shows_server_time_and_abandoned_claims(report):
+    out = commands.summary(report)
+    assert "graph writer time by message kind:" in out
+    assert "  BuildOutput        n=4 total=200ms mean=50.0ms max=90ms" in out
+    assert "scheduler time by message kind:" in out
+    assert "  Release            n=10 total=30ms mean=3.0ms max=9ms" in out
+    assert "abandoned claims: 3" in out
+
+
+def test_summary_without_message_timing_table_prints_no_timing(tmp_path):
+    path = tmp_path / "eval-only.db"
+    build_report(path, with_instance=False)
+    out = commands.summary(open_report(path))
+    assert "graph writer time by message kind:" not in out
+    assert "scheduler time by message kind:" not in out
+    assert "abandoned claims:" not in out
 
 
 def test_manifest_shows_what_was_filtered_out(report):

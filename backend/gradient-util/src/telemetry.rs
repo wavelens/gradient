@@ -50,6 +50,8 @@ pub mod metric {
     pub const GRAPH_TRANSACTION_MS: &str = "graph.transaction_ms";
     pub const GRAPH_TRANSACTION_RETRIES: &str = "graph.transaction_retries";
     pub const GRAPH_LOCK_TIMEOUTS: &str = "graph.lock_timeouts";
+    pub const SCHEDULER_MESSAGE_MS: &str = "scheduler.message_ms";
+    pub const ABANDONED_DISPATCH_CLAIMS: &str = "scheduler.abandoned_dispatch_claims";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
