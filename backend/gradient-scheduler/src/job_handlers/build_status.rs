@@ -254,6 +254,10 @@ impl Scheduler {
                     shared_build: j.derivation_build,
                 })
                 .await?;
+                crate::build_time_longest_chain::remove_finished_derivation_from_cache(
+                    &self.critical_path_cache,
+                    j.derivation,
+                );
                 if worker_idle || self.has_import_waits().await {
                     self.build_kick.kick();
                 }

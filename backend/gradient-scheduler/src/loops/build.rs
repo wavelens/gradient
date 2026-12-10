@@ -28,8 +28,9 @@ use tracing::{debug, error, warn};
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::build_time_longest_chain::{
-    EvaluationCriticalPathCache, all_cached_evaluations, critical_path_and_rank,
-    derivation_rank_map, refresh_critical_paths, update_pending_build_rank,
+    CriticalPathRecomputeRule, EvaluationCriticalPathCache, all_cached_evaluations,
+    critical_path_and_rank, derivation_rank_map, refresh_critical_paths, take_changed_evaluations,
+    update_pending_build_rank,
 };
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
@@ -70,9 +71,17 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
-    refresh_critical_paths_and_rerank(
+    if resync {
+        refresh_critical_paths_and_rerank(
+            scheduler,
+            &all_cached_evaluations(&scheduler.critical_path_cache),
+            CriticalPathRecomputeRule::RecomputeAll,
+        )
+        .await;
+    }
+    update_pending_ranks(
         scheduler,
-        &all_cached_evaluations(&scheduler.critical_path_cache),
+        &take_changed_evaluations(&scheduler.critical_path_cache),
     )
     .await;
     settle_input_waits(scheduler).await;
@@ -1134,13 +1143,19 @@ async fn assign_maps(
     maps.project_store_path_mappers = scheduler
         .resolve_store_path_mappers_for_projects(maps.tasks.values().copied())
         .await;
-    refresh_critical_paths_and_rerank(scheduler, &maps.live_evaluations()).await;
+    refresh_critical_paths_and_rerank(
+        scheduler,
+        &maps.live_evaluations(),
+        CriticalPathRecomputeRule::NewOrIncreasedBuildCount,
+    )
+    .await;
     Ok(maps)
 }
 
 async fn refresh_critical_paths_and_rerank(
     scheduler: &Scheduler,
-    live_evaluations: &HashMap<EvaluationId, ProjectId>,
+    evaluations: &HashMap<EvaluationId, ProjectId>,
+    rule: CriticalPathRecomputeRule,
 ) {
     let db = &scheduler.db.worker_db;
     let scoring = scheduler
@@ -1151,22 +1166,27 @@ async fn refresh_critical_paths_and_rerank(
     let refreshed = refresh_critical_paths(
         db,
         &scheduler.critical_path_cache,
-        live_evaluations,
+        evaluations,
+        rule,
         |derivations, project| own_build_seconds(db, scoring, derivations, project),
     )
     .await;
     match refreshed {
-        Ok(recomputed) if recomputed.is_empty() => {}
-        Ok(_) => {
-            let ranks = derivation_rank_map(&scheduler.critical_path_cache);
-            scheduler
-                .rerank_pending_builds(move |build| update_pending_build_rank(build, &ranks))
-                .await;
-        }
+        Ok(recomputed) => update_pending_ranks(scheduler, &recomputed).await,
         Err(e) => {
-            warn!(error = %e, "failed to compute critical path seconds for the evaluation. ready builds use only their own estimated build time for priority.");
+            warn!(error = %e, "Failed to refresh critical path seconds. Pending builds keep their previous rank.");
         }
     }
+}
+
+async fn update_pending_ranks(scheduler: &Scheduler, evaluations: &HashSet<EvaluationId>) {
+    if evaluations.is_empty() {
+        return;
+    }
+    let ranks = derivation_rank_map(&scheduler.critical_path_cache, evaluations);
+    scheduler
+        .rerank_pending_builds(move |build| update_pending_build_rank(build, &ranks))
+        .await;
 }
 
 async fn own_build_seconds(
