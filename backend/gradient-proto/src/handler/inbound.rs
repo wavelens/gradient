@@ -2210,7 +2210,7 @@ pub(in crate::handler) mod fixture {
                 substitute: false,
                 output_names: vec![],
                 choice: None,
-                estimated_build_seconds: None,
+                slot_busy_seconds: None,
                 exec: None,
             },
             pending,

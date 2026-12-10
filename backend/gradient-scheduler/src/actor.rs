@@ -29,8 +29,8 @@ use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn estimated_end_instant(estimated_build_seconds: Option<f64>) -> Option<Instant> {
-    estimated_build_seconds
+fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
+    slot_busy_seconds
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
         .map(|duration| Instant::now() + duration)
 }
@@ -980,7 +980,7 @@ impl SchedulerCore {
                     assignment.pending.job_kind(),
                     assignment.ram_need,
                     millicores,
-                    estimated_end_instant(assignment.assignment_record.estimated_build_seconds),
+                    estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
                 );
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
                     self.pool.hold_exec(
@@ -1134,7 +1134,7 @@ impl SchedulerCore {
                 s.job.job_kind(),
                 need,
                 millicores,
-                estimated_end_instant(s.record.estimated_build_seconds),
+                estimated_end_instant(s.record.slot_busy_seconds),
             );
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
                 self.pool.hold_exec(
