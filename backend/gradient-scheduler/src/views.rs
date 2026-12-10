@@ -185,10 +185,11 @@ mod tests {
 
     fn build_pending() -> PendingJob {
         let now = gradient_types::now();
+        let evaluation_id = EvaluationId::now_v7();
         PendingJob::Build(crate::jobs::PendingBuildJob {
             derivation_build: DerivationBuildId::now_v7(),
             derivation: gradient_types::ids::DerivationId::now_v7(),
-            evaluation_id: EvaluationId::now_v7(),
+            evaluation_id,
             project_id: ProjectId::now_v7(),
             job: BuildJob {
                 build: BuildSpec {
@@ -211,6 +212,8 @@ mod tests {
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 3,
             critical_path_seconds: 0.0,
+            chain: gradient_pool::score::ChainRank::default(),
+            waiting_evaluations: std::sync::Arc::from([evaluation_id]),
             closure_size: Some(42),
             prefer_local_build: true,
             is_fixed_output: false,

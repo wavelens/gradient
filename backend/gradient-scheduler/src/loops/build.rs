@@ -28,7 +28,8 @@ use tracing::{debug, error, warn};
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::build_time_longest_chain::{
-    estimated_build_seconds, longest_over_evaluations, refresh_critical_paths,
+    EvaluationCriticalPathCache, best_chain_rank, estimated_build_seconds,
+    longest_over_evaluations, refresh_critical_paths,
 };
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
@@ -311,6 +312,7 @@ struct BuildAssignMaps {
     driving_eval: HashMap<DerivationBuildId, EvaluationId>,
     jobs_by_shared_build: HashMap<DerivationBuildId, Vec<EvaluationId>>,
     critical_path_seconds: HashMap<DerivationId, f64>,
+    critical_path_cache: Arc<EvaluationCriticalPathCache>,
     prioritized_by_eval: HashSet<DerivationBuildId>,
     build_request_by_eval: HashSet<DerivationBuildId>,
     ifd_lifted: HashSet<DerivationBuildId>,
@@ -339,6 +341,7 @@ impl BuildAssignMaps {
         shared_builds: &[MDerivationBuild],
         scoring: Option<&Scoring>,
         waited_imports: &[DerivationBuildId],
+        critical_path_cache: Arc<EvaluationCriticalPathCache>,
     ) -> anyhow::Result<Self> {
         // Every load below must propagate its error and abort the pass. Reading a failed query as
         // no rows was dispatching builds against phantom-empty inputs.
@@ -597,6 +600,7 @@ impl BuildAssignMaps {
             driving_eval,
             jobs_by_shared_build,
             critical_path_seconds: HashMap::new(),
+            critical_path_cache,
             prioritized_by_eval,
             build_request_by_eval,
             ifd_lifted,
@@ -776,6 +780,14 @@ impl BuildAssignMaps {
             .collect();
 
         let estimate = self.estimate_of(shared_build.derivation, project_id);
+        let waiting_evaluations: Arc<[EvaluationId]> =
+            Arc::from(self.jobs_by_shared_build[&shared_build.id].as_slice());
+        let chain = best_chain_rank(
+            &self.critical_path_cache,
+            shared_build.derivation,
+            estimated_build_seconds(&estimate),
+            &waiting_evaluations,
+        );
         let prioritized =
             shared_build.prioritized || self.prioritized_by_eval.contains(&shared_build.id);
         let pending = PendingBuildJob {
@@ -793,6 +805,8 @@ impl BuildAssignMaps {
                 .unwrap_or(0),
             critical_path_seconds: self
                 .critical_path_seconds_of(shared_build.derivation, &estimate),
+            chain,
+            waiting_evaluations,
             closure_size: self
                 .closure_sizes
                 .get(&shared_build.derivation)
@@ -1117,6 +1131,7 @@ async fn assign_maps(
             .uses_history()
             .then_some(&scheduler.scoring),
         &waited_imports,
+        Arc::clone(&scheduler.critical_path_cache),
     )
     .await?;
     maps.project_store_path_mappers = scheduler
@@ -1150,8 +1165,19 @@ async fn fill_critical_path_seconds(
         |derivations, project| own_build_seconds(db, scoring, derivations, project),
     )
     .await;
-    if let Err(e) = refreshed {
-        warn!(error = %e, "failed to compute critical path seconds for the evaluation. ready builds use only their own estimated build time for priority.");
+    match refreshed {
+        Ok(recomputed) if !recomputed.is_empty() => {
+            let cache = Arc::clone(&scheduler.critical_path_cache);
+            scheduler
+                .rerank_pending_builds(move |build| {
+                    update_pending_build_rank(build, &cache, &recomputed)
+                })
+                .await;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %e, "failed to compute critical path seconds for the evaluation. ready builds use only their own estimated build time for priority.");
+        }
     }
 
     maps.critical_path_seconds = shared_builds
@@ -1166,6 +1192,25 @@ async fn fill_critical_path_seconds(
             Some((shared_build.derivation, secs))
         })
         .collect();
+}
+
+fn update_pending_build_rank(
+    build: &mut PendingBuildJob,
+    cache: &EvaluationCriticalPathCache,
+    recomputed: &HashSet<EvaluationId>,
+) {
+    if !build
+        .waiting_evaluations
+        .iter()
+        .any(|evaluation| recomputed.contains(evaluation))
+    {
+        return;
+    }
+    let own = estimated_build_seconds(&build.estimate);
+    build.critical_path_seconds =
+        longest_over_evaluations(cache, build.derivation, &build.waiting_evaluations)
+            .map_or(own, |seconds| seconds.max(own));
+    build.chain = best_chain_rank(cache, build.derivation, own, &build.waiting_evaluations);
 }
 
 async fn own_build_seconds(
