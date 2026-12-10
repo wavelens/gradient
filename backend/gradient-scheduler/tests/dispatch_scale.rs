@@ -249,9 +249,11 @@ struct ScaleTestRunRecord {
 fn run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth_and_job_ids(
     worker_count: usize,
     requests_per_worker: usize,
+    rank_builds: fn(&mut JobTracker),
 ) -> ScaleTestRunRecord {
     let pool = build_deterministic_store_path_probe_word_pair_pool();
     let mut tracker = create_job_tracker_with_50000_pending_builds(&pool);
+    rank_builds(&mut tracker);
     let templates = build_worker_store_path_bloom_filters(&pool);
     let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
     let instance = InstanceContext::default();
@@ -301,22 +303,85 @@ fn run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "53 random bits become a share between 0 and 1."
+)]
+fn assign_random_chain_priority(tracker: &mut JobTracker) {
+    let state = Cell::new(3);
+    tracker.rerank_pending_builds(|build| {
+        let mut next = state.get();
+        let share = (next_splitmix64_u64(&mut next) >> 11) as f64 / (1_u64 << 53) as f64;
+        state.set(next);
+        build.chain = ChainRank::of(share * 600.0, 600.0, 600.0);
+    });
+}
+
 #[test]
 fn fifty_thousand_pending_builds_with_two_hundred_bloom_filter_workers_stay_within_time_and_memory_budgets()
  {
     let _serial = TEST_ALLOCATION_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    run_worker_rounds_within_budget(|_| {});
+}
+
+#[test]
+fn visible_builds_below_request_limit_are_returned_within_time() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    run_worker_rounds_within_budget(assign_random_chain_priority);
+
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let mut architectures = vec!["x86_64-linux"; 1_000];
+    architectures[0] = "riscv64-linux";
+    let mut tracker =
+        create_job_tracker_with_pending_builds(&pool, PENDING_BUILD_COUNT, &architectures, |_| {
+            BuildEstimate::default()
+        });
+    assign_random_chain_priority(&mut tracker);
+    let filter = build_worker_store_path_bloom_filters(&pool).swap_remove(0);
+    let caps = build_worker_caps_for_arch("riscv64-linux");
+    let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+    let started = Instant::now();
+    let assigned = (0..WORKER_COUNT)
+        .filter_map(|_| {
+            tracker.take_best_of_kind(
+                "riscv-worker",
+                &ProjectAccess::AllProjects,
+                Some(&caps),
+                Some(&filter),
+                &JobKind::Build,
+                &*policy,
+                &InstanceContext::default(),
+                &[],
+                &[],
+            )
+        })
+        .count();
+    let elapsed = started.elapsed();
+
+    assert_eq!(assigned, PENDING_BUILD_COUNT / architectures.len());
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "{WORKER_COUNT} requests of a worker with few visible builds took {elapsed:?}"
+    );
+}
+
+fn run_worker_rounds_within_budget(rank_builds: fn(&mut JobTracker)) {
     let all_workers =
         run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth_and_job_ids(
             WORKER_COUNT,
             WORKER_ONE_JOB_REQUEST_ROUND_COUNT,
+            rank_builds,
         );
     // A single worker can send the same number of requests as all 200 workers together. Both runs then keep the same decision log and the same assigned jobs. The extra Bloom filters alone create the memory difference.
     let one_worker =
         run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth_and_job_ids(
             1,
             WORKER_COUNT * WORKER_ONE_JOB_REQUEST_ROUND_COUNT,
+            rank_builds,
         );
 
     let elapsed = all_workers.total_requests_wall_clock_time;
@@ -358,23 +423,13 @@ fn fifty_thousand_pending_builds_with_two_hundred_bloom_filter_workers_stay_with
 }
 
 #[test]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "53 random bits become a share between 0 and 1."
-)]
 fn ready_chain_step_check_at_scale() {
     let _serial = TEST_ALLOCATION_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let pool = build_deterministic_store_path_probe_word_pair_pool();
     let mut tracker = create_job_tracker_with_50000_pending_builds(&pool);
-    let state = Cell::new(3);
-    tracker.rerank_pending_builds(|build| {
-        let mut next = state.get();
-        let share = (next_splitmix64_u64(&mut next) >> 11) as f64 / (1_u64 << 53) as f64;
-        state.set(next);
-        build.chain = ChainRank::of(share * 600.0, 600.0, 600.0);
-    });
+    assign_random_chain_priority(&mut tracker);
     let templates = build_worker_store_path_bloom_filters(&pool);
     let caps = build_worker_caps_for_arch("x86_64-linux");
     let worker_ctx = WorkerContext {
