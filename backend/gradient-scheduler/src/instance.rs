@@ -4,9 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use gradient_pool::score::{BuildEstimate, StorageTransferCost, SubstituteCost};
+use gradient_pool::score::{
+    BuildEstimate, RelativeBuildTimeCurve, StorageTransferCost, SubstituteCost,
+};
 use gradient_types::ids::TaskId;
 use gradient_wire::types::{FlakeStep, JobPhase};
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
@@ -485,6 +487,8 @@ const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
 pub struct LearnedBuildSlopes {
     pub contention_per_worker: HashMap<String, f64>,
     pub fallback_slowdown_per_extra_build: Option<f64>,
+    pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
+    pub fallback_measured_relative_build_time: Option<RelativeBuildTimeCurve>,
 }
 
 fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
@@ -516,18 +520,161 @@ fn learned_build_slopes(rows: Vec<SlowdownPerBuildFitRow>) -> LearnedBuildSlopes
     learned
 }
 
+#[derive(Debug, FromQueryResult)]
+struct BuildTimeByRunningBuildsRow {
+    worker_id: Option<String>,
+    architecture: String,
+    pname: String,
+    concurrent_builds: i32,
+    row_count: i64,
+    mean_log_build_ms: f64,
+}
+
+impl BuildTimeByRunningBuildsRow {
+    fn package(&self) -> (&str, &str) {
+        (&self.architecture, &self.pname)
+    }
+
+    fn concurrent_build_count(&self) -> u32 {
+        u32::try_from(self.concurrent_builds).unwrap_or_default()
+    }
+}
+
+gradient_db::sql! {
+    CONCURRENT_BUILD_MEAN_LOG_TIME = r#"
+        WITH measured AS (
+          SELECT worker_id, architecture, pname, concurrent_builds,
+                 build_time_ms::float8
+                   * CASE WHEN cpu_core_score > 0 THEN cpu_core_score::float8 ELSE $2::float8 END
+                   AS build_ms
+          FROM derivation_metric
+          WHERE created_at >= $1 AND pname IS NOT NULL AND NOT oom_killed
+            AND build_time_ms > 0 AND concurrent_builds >= 0 AND cpu_time_ms IS NOT NULL
+        )
+        SELECT worker_id, architecture, pname, concurrent_builds,
+               COUNT(*)::bigint AS row_count,
+               AVG(LN(build_ms))::float8 AS mean_log_build_ms
+        FROM measured
+        GROUP BY GROUPING SETS ((worker_id, architecture, pname, concurrent_builds),
+                                (architecture, pname, concurrent_builds))
+    "#,
+        params = [Now, Int(4000)];
+}
+
+const MIN_ROWS_PER_PARALLEL_BUILD_COUNT: i64 = 10;
+const ALTERNATING_MEANS_ITERATIONS: usize = 50;
+
+fn weighted_group_mean<'a, K: Eq + std::hash::Hash>(
+    cells: &[&'a BuildTimeByRunningBuildsRow],
+    key: impl Fn(&'a BuildTimeByRunningBuildsRow) -> K,
+    value: impl Fn(&BuildTimeByRunningBuildsRow) -> f64,
+) -> HashMap<K, f64> {
+    let mut group_accumulators: HashMap<K, (f64, f64)> = HashMap::new();
+    for &cell in cells {
+        let weight = cell.row_count as f64;
+        let (weighted_sum, total_weight) = group_accumulators.entry(key(cell)).or_default();
+        *weighted_sum += weight * value(cell);
+        *total_weight += weight;
+    }
+    group_accumulators
+        .into_iter()
+        .map(|(group, (weighted_sum, total_weight))| (group, weighted_sum / total_weight))
+        .collect()
+}
+
+fn fit_build_time_by_running_builds(cells: &[BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
+    let mut rows_by_other_build_count: HashMap<u32, i64> = HashMap::new();
+    for cell in cells {
+        *rows_by_other_build_count
+            .entry(cell.concurrent_build_count())
+            .or_default() += cell.row_count;
+    }
+    let cells: Vec<&BuildTimeByRunningBuildsRow> = cells
+        .iter()
+        .filter(|c| {
+            rows_by_other_build_count[&c.concurrent_build_count()]
+                >= MIN_ROWS_PER_PARALLEL_BUILD_COUNT
+        })
+        .collect();
+
+    let mut count_effect: HashMap<u32, f64> = cells
+        .iter()
+        .map(|c| (c.concurrent_build_count(), 0.0))
+        .collect();
+    for _ in 0..ALTERNATING_MEANS_ITERATIONS {
+        let package_effect =
+            weighted_group_mean(&cells, BuildTimeByRunningBuildsRow::package, |c| {
+                c.mean_log_build_ms - count_effect[&c.concurrent_build_count()]
+            });
+        count_effect = weighted_group_mean(
+            &cells,
+            BuildTimeByRunningBuildsRow::concurrent_build_count,
+            |c| c.mean_log_build_ms - package_effect[&c.package()],
+        );
+    }
+    count_effect.into_iter().collect()
+}
+
+fn fit_relative_build_time_slopes(
+    mut learned: LearnedBuildSlopes,
+    rows: Vec<BuildTimeByRunningBuildsRow>,
+) -> LearnedBuildSlopes {
+    let mut rows_by_worker: HashMap<Option<String>, Vec<BuildTimeByRunningBuildsRow>> =
+        HashMap::new();
+    for row in rows {
+        rows_by_worker
+            .entry(row.worker_id.clone())
+            .or_default()
+            .push(row);
+    }
+    let fleet_parallel_slowdown = learned.fallback_slowdown_per_extra_build;
+    for (worker_id, cells) in rows_by_worker {
+        let count_effects = fit_build_time_by_running_builds(&cells);
+        match worker_id {
+            Some(worker_id) => {
+                let slope = learned
+                    .contention_per_worker
+                    .get(&worker_id)
+                    .copied()
+                    .or(fleet_parallel_slowdown)
+                    .unwrap_or(0.0);
+                if let Some(curve) = RelativeBuildTimeCurve::new(&count_effects, slope) {
+                    learned
+                        .measured_relative_build_time_per_worker
+                        .insert(worker_id, curve);
+                }
+            }
+            None => {
+                learned.fallback_measured_relative_build_time = RelativeBuildTimeCurve::new(
+                    &count_effects,
+                    fleet_parallel_slowdown.unwrap_or(0.0),
+                );
+            }
+        }
+    }
+    learned
+}
+
 async fn concurrent_build_slowdown_fit(
     db: &impl ConnectionTrait,
     now: chrono::NaiveDateTime,
 ) -> Result<LearnedBuildSlopes, DbErr> {
     let since = now - chrono::Duration::hours(SLOWDOWN_HISTORY_WINDOW_HOURS);
-    let rows = SlowdownPerBuildFitRow::find_by_statement(CONCURRENT_BUILD_SLOWDOWN_FIT.bind([
-        since.into(),
-        gradient_pool::score::weights::REFERENCE_CORE_SCORE.into(),
-    ]))
+    let reference_core_score = gradient_pool::score::weights::REFERENCE_CORE_SCORE;
+    let rows = SlowdownPerBuildFitRow::find_by_statement(
+        CONCURRENT_BUILD_SLOWDOWN_FIT.bind([since.into(), reference_core_score.into()]),
+    )
     .all(db)
     .await?;
-    Ok(learned_build_slopes(rows))
+    let cells = BuildTimeByRunningBuildsRow::find_by_statement(
+        CONCURRENT_BUILD_MEAN_LOG_TIME.bind([since.into(), reference_core_score.into()]),
+    )
+    .all(db)
+    .await?;
+    Ok(fit_relative_build_time_slopes(
+        learned_build_slopes(rows),
+        cells,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -893,6 +1040,16 @@ pub async fn compute_instance_context(
             .parallel_slowdown
             .value
             .fallback_slowdown_per_extra_build,
+        measured_relative_build_time_per_worker: fits
+            .parallel_slowdown
+            .value
+            .measured_relative_build_time_per_worker
+            .clone(),
+        fallback_measured_relative_build_time: fits
+            .parallel_slowdown
+            .value
+            .fallback_measured_relative_build_time
+            .clone(),
         ..Default::default()
     }
 }
@@ -1627,6 +1784,93 @@ mod tests {
 
         assert_eq!(learned.fallback_slowdown_per_extra_build, None);
         assert!(learned.contention_per_worker.is_empty());
+        db.finish().await;
+    }
+
+    fn cell(pname: &str, count: i32, rows: i64, build_ms: f64) -> BuildTimeByRunningBuildsRow {
+        BuildTimeByRunningBuildsRow {
+            worker_id: None,
+            architecture: "x86_64-linux".into(),
+            pname: pname.into(),
+            concurrent_builds: count,
+            row_count: rows,
+            mean_log_build_ms: build_ms.ln(),
+        }
+    }
+
+    #[test]
+    fn the_fit_removes_package_size_without_anchoring_each_package() {
+        let effects = fit_build_time_by_running_builds(&[
+            cell("hello", 0, 10, 10_000.0),
+            cell("hello", 4, 10, 14_000.0),
+            cell("openssl", 4, 10, 420_000.0),
+            cell("openssl", 8, 10, 540_000.0),
+        ]);
+
+        let relative = |count| (effects[&count] - effects[&0]).exp();
+        assert!((relative(4) - 1.4).abs() < 1e-3, "r(4) = {}", relative(4));
+        assert!((relative(8) - 1.8).abs() < 1e-3, "r(8) = {}", relative(8));
+    }
+
+    #[test]
+    fn a_count_with_fewer_than_ten_rows_is_not_measured() {
+        let effects = fit_build_time_by_running_builds(&[
+            cell("hello", 0, 10, 10_000.0),
+            cell("hello", 4, 9, 14_000.0),
+        ]);
+
+        assert!(effects.contains_key(&0));
+        assert!(!effects.contains_key(&4));
+    }
+
+    async fn insert_build_time_metric_rows(conn: &impl ConnectionTrait) {
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000)] {
+            for others in [0, 2, 4, 6] {
+                let build_ms = alone_ms * (100 + 8 * i64::from(others)) / 100;
+                insert_build_metrics(conn, [(pname, others, build_ms); 10]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn measured_relative_build_time_follows_the_parallel_slowdown() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        insert_build_time_metric_rows(&conn).await;
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit queries run");
+
+        let worker = &learned.measured_relative_build_time_per_worker["w1"];
+        let fleet = learned
+            .fallback_measured_relative_build_time
+            .expect("a fleet curve");
+        for others in [0, 2, 4, 6] {
+            let expected = 1.0 + 0.08 * f64::from(others);
+            for curve in [worker, &fleet] {
+                let actual = curve.relative_build_time(others);
+                assert!((actual - expected).abs() < 0.02, "r({others}) = {actual}");
+            }
+        }
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn measured_relative_build_time_ignores_builds_without_cpu_metrics() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        insert_build_time_metric_rows(&conn).await;
+        conn.execute_unprepared("UPDATE derivation_metric SET cpu_time_ms = NULL")
+            .await
+            .expect("the cpu metrics are cleared");
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit queries run");
+
+        assert!(learned.measured_relative_build_time_per_worker.is_empty());
+        assert_eq!(learned.fallback_measured_relative_build_time, None);
         db.finish().await;
     }
 
