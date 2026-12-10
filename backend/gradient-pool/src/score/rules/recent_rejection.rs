@@ -48,8 +48,7 @@ impl ScoreRule for RecentRejectionRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::NO_ESTIMATE;
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{ScoredBuild, ScoredJob};
     use gradient_types::ids::ProjectId;
     use std::collections::HashSet;
 
@@ -57,12 +56,10 @@ mod tests {
         let job = ScoredJob::new_build(
             job_id,
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                ..Default::default()
+            },
         );
         let ctx = JobContext {
             job: &job,

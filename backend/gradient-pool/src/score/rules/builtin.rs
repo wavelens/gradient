@@ -96,19 +96,17 @@ impl ScoreRule for ReserveFetchWorkersRule {
 mod tests {
     use super::*;
     use crate::estimate::NO_ESTIMATE;
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{ScoredBuild, ScoredJob};
     use gradient_types::ids::ProjectId;
 
     fn build_job(arch: &'static str) -> ScoredJob<'static> {
         ScoredJob::new_build(
             "test",
             ProjectId::now_v7(),
-            arch,
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: arch,
+                ..Default::default()
+            },
         )
     }
 

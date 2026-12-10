@@ -384,15 +384,16 @@ impl ChainRank {
     }
 }
 
+#[derive(Default)]
 pub struct ScoredBuild<'a> {
     pub architecture: &'a str,
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
     pub pname: Option<&'a str>,
     pub build_kind: BuildSpecKind,
-    closure_size: Option<i64>,
-    chain: ChainRank,
-    estimate: &'a BuildEstimate,
+    pub closure_size: Option<i64>,
+    pub chain: ChainRank,
+    pub estimate: &'a BuildEstimate,
 }
 
 pub fn is_derivation_build(kind: BuildSpecKind, outputs_present: bool) -> bool {
@@ -410,14 +411,6 @@ impl<'a> ScoredBuild<'a> {
 
     pub fn is_fetch(&self) -> bool {
         self.is_fixed_output || self.architecture == gradient_types::BUILTIN_ARCH
-    }
-
-    pub fn closure_size(&self) -> Option<i64> {
-        self.closure_size
-    }
-
-    pub fn estimate(&self) -> &'a BuildEstimate {
-        self.estimate
     }
 }
 
@@ -449,48 +442,16 @@ impl<'a> ScoredJob<'a> {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
     pub fn new_build(
         job_id: &'a str,
         project_id: gradient_types::ids::ProjectId,
-        architecture: &'a str,
-        prefer_local_build: bool,
-        is_fixed_output: bool,
-        pname: Option<&'a str>,
-        closure_size: Option<i64>,
-        estimate: &'a BuildEstimate,
+        build: ScoredBuild<'a>,
     ) -> Self {
         Self {
             job_id,
             project_id,
-            kind: JobKindContext::Build(ScoredBuild {
-                architecture,
-                prefer_local_build,
-                is_fixed_output,
-                pname,
-                build_kind: BuildSpecKind::Build,
-                closure_size,
-                chain: ChainRank::default(),
-                estimate,
-            }),
+            kind: JobKindContext::Build(build),
         }
-    }
-
-    pub fn with_build_spec_kind(mut self, kind: BuildSpecKind) -> Self {
-        if let JobKindContext::Build(build) = &mut self.kind {
-            build.build_kind = kind;
-        }
-        self
-    }
-
-    pub fn with_chain_rank(mut self, chain: ChainRank) -> Self {
-        if let JobKindContext::Build(build) = &mut self.kind {
-            build.chain = chain;
-        }
-        self
     }
 
     pub fn kind(&self) -> &JobKindContext<'a> {
@@ -507,7 +468,7 @@ impl<'a> ScoredJob<'a> {
     pub fn estimate(&self) -> &'a BuildEstimate {
         match &self.kind {
             JobKindContext::Eval(e) => e.estimate,
-            JobKindContext::Build(b) => b.estimate(),
+            JobKindContext::Build(b) => b.estimate,
         }
     }
 }

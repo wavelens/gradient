@@ -15,7 +15,7 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId};
 use gradient_entity::worker_registration;
 use gradient_fixtures::shape::shape;
-use gradient_pool::score::context::{ScoredJob, WorkerMetricsView};
+use gradient_pool::score::context::{ScoredBuild, ScoredJob, WorkerMetricsView};
 use gradient_pool::score::rule::{CandidateEstimate, JobContext, WorkerContext};
 use gradient_pool::score::rules::estimated_time::{Fallback, TimeEstimate};
 use gradient_pool::score::weights::REFERENCE_CORES;
@@ -497,12 +497,11 @@ fn upload_estimate(
     let job = ScoredJob::new_build(
         "j",
         gradient_types::ids::ProjectId::now_v7(),
-        "x86_64-linux",
-        false,
-        false,
-        None,
-        None,
-        &estimate,
+        ScoredBuild {
+            architecture: "x86_64-linux",
+            estimate: &estimate,
+            ..Default::default()
+        },
     );
     let context = JobContext {
         job: &job,
@@ -877,12 +876,11 @@ fn download_estimate(
     let job = ScoredJob::new_build(
         "j",
         gradient_types::ids::ProjectId::now_v7(),
-        "x86_64-linux",
-        false,
-        false,
-        None,
-        None,
-        &estimate,
+        ScoredBuild {
+            architecture: "x86_64-linux",
+            estimate: &estimate,
+            ..Default::default()
+        },
     );
     let context = JobContext {
         job: &job,

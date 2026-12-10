@@ -116,8 +116,8 @@ impl ScoreRule for ResourceSaturationRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::{BuildEstimate, NO_ESTIMATE};
-    use crate::score::context::{ScoredJob, WorkerMetricsView};
+    use crate::estimate::BuildEstimate;
+    use crate::score::context::{ScoredBuild, ScoredJob, WorkerMetricsView};
     use crate::score::weights::RESOURCE_SATURATION_PENALTY as PENALTY;
     use gradient_types::ids::ProjectId;
 
@@ -125,12 +125,11 @@ mod tests {
         ScoredJob::new_build(
             "test",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            Box::leak(Box::new(estimate)),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(estimate)),
+                ..Default::default()
+            },
         )
     }
 
@@ -161,12 +160,10 @@ mod tests {
         ScoredJob::new_build(
             "test",
             ProjectId::now_v7(),
-            "builtin",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: "builtin",
+                ..Default::default()
+            },
         )
     }
 

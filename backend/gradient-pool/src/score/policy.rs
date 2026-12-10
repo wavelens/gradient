@@ -199,8 +199,8 @@ pub fn policy_for(policy: gradient_types::ScoringPolicy) -> std::sync::Arc<dyn S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::{BuildEstimate, NO_ESTIMATE};
-    use crate::score::context::{ChainRank, ScoredJob, Windowed};
+    use crate::estimate::BuildEstimate;
+    use crate::score::context::{ChainRank, ScoredBuild, ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
     use gradient_types::now;
 
@@ -208,12 +208,10 @@ mod tests {
         ScoredJob::new_build(
             "job",
             ProjectId::now_v7(),
-            arch,
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: arch,
+                ..Default::default()
+            },
         )
     }
 
@@ -268,17 +266,15 @@ mod tests {
         let chain_step = ScoredJob::new_build(
             "chain",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
-        )
-        .with_chain_rank(ChainRank {
-            priority: 1.0,
-            is_chain_step: true,
-        });
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                chain: ChainRank {
+                    priority: 1.0,
+                    is_chain_step: true,
+                },
+                ..Default::default()
+            },
+        );
         let plain = scored_job("x86_64-linux");
         let score = |ctx: JobContext<'_>| policy.score(&ctx, &w, &InstanceContext::default());
 
@@ -343,12 +339,11 @@ mod tests {
         let j = ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &estimate,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: &estimate,
+                ..Default::default()
+            },
         );
         let on = |missing_count, missing_nar_size| JobContext {
             job: &j,
@@ -388,12 +383,11 @@ mod tests {
         let j = ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &estimate,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: &estimate,
+                ..Default::default()
+            },
         );
         let on = |outputs_present, missing_count, missing_nar_size| JobContext {
             job: &j,
@@ -468,14 +462,12 @@ mod tests {
         let job = ScoredJob::new_build(
             "job",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
-        )
-        .with_chain_rank(rank);
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                chain: rank,
+                ..Default::default()
+            },
+        );
         let ctx = JobContext {
             job: &job,
             now: n,
@@ -613,12 +605,11 @@ mod tests {
         let build = ScoredJob::new_build(
             "build",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &estimate,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: &estimate,
+                ..Default::default()
+            },
         );
         let eval = ScoredJob::new_eval("eval", ProjectId::now_v7(), false, &estimate);
         let jobs = [
