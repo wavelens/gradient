@@ -9,6 +9,14 @@ mod id;
 mod jobs;
 mod local_store_path_bloom_filter_sender;
 mod message_loop;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "send JobLimit from these counts in the next change"
+    )
+)]
+mod slots;
 #[cfg(feature = "exec")]
 mod vm_report;
 
@@ -36,6 +44,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use id::load_or_generate_id;
 use jobs::WorkerJobs;
 use local_store_path_bloom_filter_sender::build_local_store_bloom_filter_chunks;
+pub(crate) use slots::JobSlotCounts;
+use slots::SessionSlots;
 
 pub(crate) use jobs::clear_job_logs;
 
@@ -47,6 +57,7 @@ pub struct Worker<S> {
     config: WorkerConfig,
     executor: JobExecutor,
     jobs: Arc<WorkerJobs>,
+    session_slots: SessionSlots,
     conn_state: S,
     _marker: PhantomData<S>,
 }
@@ -58,6 +69,7 @@ impl Worker<Connected> {
         >,
         config: WorkerConfig,
         executor: JobExecutor,
+        slot_counts: Arc<JobSlotCounts>,
     ) -> Result<Self> {
         let mut conn = ProtoConnection::from_accepted(ws);
         let http_client_for_git_urls_limited_to_allowed_destinations = perform_setup(
@@ -71,6 +83,7 @@ impl Worker<Connected> {
         .await?;
         Ok(Self {
             jobs: Arc::new(WorkerJobs::new(&config)),
+            session_slots: slot_counts.register_session(),
             config,
             executor,
             conn_state: Connected {
@@ -83,9 +96,14 @@ impl Worker<Connected> {
 }
 
 impl Worker<Disconnected> {
-    pub fn start(config: WorkerConfig, executor: JobExecutor) -> Self {
+    pub fn start(
+        config: WorkerConfig,
+        executor: JobExecutor,
+        slot_counts: Arc<JobSlotCounts>,
+    ) -> Self {
         Self {
             jobs: Arc::new(WorkerJobs::new(&config)),
+            session_slots: slot_counts.register_session(),
             config,
             executor,
             conn_state: Disconnected,
@@ -122,6 +140,7 @@ impl Worker<Disconnected> {
             config,
             executor,
             jobs,
+            session_slots,
             ..
         } = self;
 
@@ -129,6 +148,7 @@ impl Worker<Disconnected> {
             config,
             executor,
             jobs,
+            session_slots,
             conn_state: connected,
             _marker: PhantomData,
         }
@@ -141,6 +161,7 @@ impl Worker<Connected> {
             config,
             executor,
             jobs,
+            session_slots,
             conn_state:
                 Connected {
                     conn,
@@ -181,6 +202,7 @@ impl Worker<Connected> {
             config,
             executor,
             jobs,
+            session_slots,
             conn_state: Disconnected,
             _marker: PhantomData,
         };
@@ -408,6 +430,7 @@ mod tests {
         };
         Worker {
             jobs: Arc::new(WorkerJobs::new(&config)),
+            session_slots: JobSlotCounts::new(1, 1, 0).register_session(),
             executor: test_executor(base),
             config,
             conn_state: Disconnected,

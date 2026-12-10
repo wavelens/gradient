@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use gradient_wire::session::frame::{BULK_CHUNK_SIZE, MAX_PROTO_MESSAGE_SIZE};
 use tokio::net::TcpListener;
@@ -15,13 +17,14 @@ use tracing::{error, info, warn};
 
 use crate::config::WorkerConfig;
 use crate::executor::JobExecutor;
-use crate::worker::Worker;
+use crate::worker::{JobSlotCounts, Worker};
 
 pub async fn start_listener(
     config: WorkerConfig,
     stop: CancellationToken,
     sessions: TaskTracker,
     executor: JobExecutor,
+    slot_counts: Arc<JobSlotCounts>,
 ) -> Result<()> {
     let addr = format!("{}:{}", config.listen_addr, config.port);
     let listener = TcpListener::bind(&addr)
@@ -41,8 +44,9 @@ pub async fn start_listener(
                     let config = config.clone();
                     let conn_stop = stop.clone();
                     let executor = executor.clone();
+                    let slot_counts = Arc::clone(&slot_counts);
                     sessions.spawn(async move {
-                        if let Err(e) = handle_incoming(stream, config, conn_stop, executor).await {
+                        if let Err(e) = handle_incoming(stream, config, conn_stop, executor, slot_counts).await {
                             error!(%addr, error = %e, "incoming connection failed");
                         }
                     });
@@ -71,6 +75,7 @@ async fn handle_incoming(
     config: WorkerConfig,
     stop: CancellationToken,
     executor: JobExecutor,
+    slot_counts: Arc<JobSlotCounts>,
 ) -> Result<()> {
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_PROTO_MESSAGE_SIZE))
@@ -83,7 +88,7 @@ async fn handle_incoming(
     .await
     .context("upgrade the WebSocket")?;
 
-    let worker = Worker::from_accepted(ws, config, executor).await?;
+    let worker = Worker::from_accepted(ws, config, executor, slot_counts).await?;
     let (_disconnected, outcome) = worker.run(stop).await;
     outcome.map(|_| ())
 }

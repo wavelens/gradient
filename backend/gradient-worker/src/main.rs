@@ -42,7 +42,7 @@ use gradient_util::logging::{LogSetup, LogWriter, TraceSetup};
 use gradient_worker_client::reconnect::{
     RunOutcome, SessionEnd, backoff_after_session, retry_reconnect,
 };
-use worker::Worker;
+use worker::{JobSlotCounts, Worker};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -186,6 +186,12 @@ fn main() -> Result<()> {
             });
         }
 
+        let job_slot_counts = JobSlotCounts::new(
+            config.eval.max_concurrent.get(),
+            config.build.max_concurrent.get(),
+            executor.max_exec_jobs(),
+        );
+
         if config.discoverable {
             if config.accepted_server_tokens_file.is_none() {
                 warn!(
@@ -196,6 +202,7 @@ fn main() -> Result<()> {
             let listener_stop = stop.clone();
             let listener_sessions = sessions.clone();
             let listener_executor = executor.clone();
+            let listener_slot_counts = job_slot_counts.clone();
             #[expect(clippy::disallowed_methods, reason = "returns once the worker stops")]
             tokio::spawn(async move {
                 if let Err(e) = listener::start_listener(
@@ -203,6 +210,7 @@ fn main() -> Result<()> {
                     listener_stop,
                     listener_sessions,
                     listener_executor,
+                    listener_slot_counts,
                 )
                 .await
                 {
@@ -214,7 +222,7 @@ fn main() -> Result<()> {
         sd_notify::notify(&[sd_notify::NotifyState::Ready])?;
         let served = match server_url {
             Some(server_url) => {
-                let worker = Worker::start(config.clone(), executor.clone());
+                let worker = Worker::start(config.clone(), executor.clone(), job_slot_counts);
                 #[cfg(feature = "exec")]
                 worker.register_resumed_jobs(resumed);
                 run_outbound(worker, &server_url, stop, &sessions, config.exit_limits()).await
