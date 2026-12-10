@@ -5,8 +5,10 @@
  */
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::LogCurve;
@@ -99,6 +101,8 @@ unsafe impl GlobalAlloc for AllocatedByteCountingAllocator {
         moved
     }
 }
+
+static TEST_ALLOCATION_LOCK: Mutex<()> = Mutex::new(());
 
 #[global_allocator]
 static ALLOCATED_BYTE_COUNTING_ALLOCATOR: AllocatedByteCountingAllocator =
@@ -300,6 +304,9 @@ fn run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth
 #[test]
 fn fifty_thousand_pending_builds_with_two_hundred_bloom_filter_workers_stay_within_time_and_memory_budgets()
  {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let all_workers =
         run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth_and_job_ids(
             WORKER_COUNT,
@@ -347,6 +354,57 @@ fn fifty_thousand_pending_builds_with_two_hundred_bloom_filter_workers_stay_with
         distinct.len(),
         all_workers.assigned_job_ids.len(),
         "Job assigned twice"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "53 random bits become a share between 0 and 1."
+)]
+fn ready_chain_step_check_at_scale() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let mut tracker = create_job_tracker_with_50000_pending_builds(&pool);
+    let state = Cell::new(3);
+    tracker.rerank_pending_builds(|build| {
+        let mut next = state.get();
+        let share = (next_splitmix64_u64(&mut next) >> 11) as f64 / (1_u64 << 53) as f64;
+        state.set(next);
+        build.chain = ChainRank::of(share * 600.0, 600.0, 600.0);
+    });
+    let templates = build_worker_store_path_bloom_filters(&pool);
+    let caps = build_worker_caps_for_arch("x86_64-linux");
+
+    let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
+        .allocation_count
+        .load(Ordering::Relaxed);
+    let started = Instant::now();
+    let ready = (0..WORKER_COUNT)
+        .filter(|worker| {
+            tracker.has_ready_build(
+                &ProjectAccess::AllProjects,
+                Some(&caps),
+                Some(&templates[worker % templates.len()]),
+            )
+        })
+        .count();
+    let elapsed = started.elapsed();
+    let allocations = ALLOCATED_BYTE_COUNTING_ALLOCATOR
+        .allocation_count
+        .load(Ordering::Relaxed)
+        - allocations_before;
+
+    assert_eq!(ready, 0);
+    assert_eq!(
+        allocations, 0,
+        "The ready check allocated {allocations} times"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "{WORKER_COUNT} ready checks took {elapsed:?}"
     );
 }
 
