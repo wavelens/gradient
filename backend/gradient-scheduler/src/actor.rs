@@ -969,7 +969,7 @@ impl SchedulerCore {
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
         let idle_ids = self.other_idle_build_worker_ids(worker, kind);
-        let busy = self.other_busy_build_workers_freeing_soon(worker, kind, &idle_ids);
+        let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
         let other_idle_workers_with_access: Vec<_> = idle_ids
             .into_iter()
             .map(|other| (other, None))
@@ -1062,7 +1062,6 @@ impl SchedulerCore {
         &self,
         worker: &str,
         kind: &JobKind,
-        idle: &[String],
     ) -> Vec<WorkerSlotFreeSoon> {
         use crate::cluster::SlotKind;
 
@@ -1072,7 +1071,7 @@ impl SchedulerCore {
         let limit = Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS);
         self.pool
             .workers_freeing_slot_within(limit, Instant::now())
-            .filter(|soon| soon.worker_id != worker && !idle.contains(&soon.worker_id))
+            .filter(|soon| soon.worker_id != worker)
             .filter(|soon| {
                 !self
                     .reservation
@@ -2044,16 +2043,10 @@ mod tests {
         let overdue = now.checked_sub(Duration::from_secs(5)).expect("uptime");
         busy_one_slot_worker(&mut core, "w4", overdue, 0.0);
 
-        let busy = core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &[]);
+        let busy = core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build);
         let ids: Vec<&str> = busy.iter().map(|soon| soon.worker_id.as_str()).collect();
         assert_eq!(ids, ["w2"]);
         assert!(busy[0].time_until_free <= Duration::from_secs(10));
-
-        let idle = ["w2".to_owned()];
-        assert!(
-            core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &idle)
-                .is_empty()
-        );
     }
 
     #[test]
@@ -2071,6 +2064,61 @@ mod tests {
             WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
         );
         pending_build(&mut core, 1_000, |job| {
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
+                .iter()
+                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                    store_path_bloom_filter_probe_words:
+                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                    nar_size: 33_000_000,
+                })
+                .collect::<Vec<_>>()
+                .into();
+        });
+
+        assert_eq!(assigned_build(&mut core, "w1"), None);
+    }
+
+    #[test]
+    fn a_build_waits_for_an_idle_worker_whose_cores_are_full_until_its_next_build_ends() {
+        let mut core = core_with_a_128_gb_worker();
+        let caps = GradientCapabilities {
+            build: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("w2".into(), caps, ProjectAccess::AllProjects, port().0);
+        core.pool.update_capabilities(
+            "w2",
+            gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 32,
+                cpu_count: 16,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+        );
+        core.pool
+            .update_metrics("w2", 0.0, 118_000, None, None, None);
+        let now = Instant::now();
+        for i in 0..8 {
+            let ends_in = Duration::from_secs(if i == 0 { 5 } else { 600 });
+            core.pool.assign_job(
+                "w2",
+                &format!("build:running-{i}"),
+                JobKind::Build,
+                0,
+                2_000,
+                Some(now + ends_in),
+            );
+        }
+        core.idle.record("w2", crate::cluster::SlotKind::Build, now);
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w2",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        pending_build(&mut core, 1_000, |job| {
+            job.estimate.avg_cores = Some(2.0);
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
                 .iter()
                 .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
