@@ -321,7 +321,11 @@ async fn instance_metrics_pass(
         crate::instance::compute_instance_context(&scheduler.db.worker_db, counts, &fits, now)
             .await;
     let fleet_core_score = ctx.cpu_core_score_mean;
-    scheduler.scoring.instance.store(Arc::new(ctx));
+    let ctx = Arc::new(ctx);
+    scheduler.scoring.instance.store(Arc::clone(&ctx));
+    let _ = scheduler
+        .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(ctx))
+        .await;
 
     fits.refresh_stale_eval_history(&scheduler.db.worker_db, now, LONG_WINDOW_FITS_REUSE_PERIOD)
         .await;

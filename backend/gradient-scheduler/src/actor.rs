@@ -460,6 +460,7 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<()>,
     },
     ReOffer,
+    UpdateInstanceContext(Arc<InstanceContext>),
 }
 
 pub struct CoreArgs {
@@ -614,19 +615,27 @@ impl SchedulerCore {
 
     fn update_capabilities(&mut self, worker: &str, caps: WorkerCapabilities) {
         self.pool.update_capabilities(worker, caps);
-        self.recompute_running_build_cpu(worker);
+        self.recompute_running_build_cpu(|on| on == worker);
     }
 
-    fn recompute_running_build_cpu(&mut self, worker: &str) {
-        let reservations: Vec<(String, u32)> = self
+    fn set_instance_snapshot_recompute_cpu(&mut self, instance: &InstanceContext) {
+        self.latest_instance_snapshot = Arc::new(self.with_live_transfers(instance));
+        self.recompute_running_build_cpu(|_| true);
+    }
+
+    fn recompute_running_build_cpu(&mut self, on_worker: impl Fn(&str) -> bool) {
+        let reservations: Vec<(String, String, u32)> = self
             .tracker
             .active_jobs()
-            .filter(|(_, on, _)| *on == worker)
-            .map(|(job_id, _, job)| (job_id.to_owned(), self.expected_millicores_on(worker, job)))
+            .filter(|(_, worker, _)| on_worker(worker))
+            .map(|(job_id, worker, job)| {
+                let millicores = self.expected_millicores_on(worker, job);
+                (worker.to_owned(), job_id.to_owned(), millicores)
+            })
             .collect();
-        for (job_id, millicores) in reservations {
+        for (worker, job_id, millicores) in reservations {
             self.pool
-                .set_job_reserved_cpu_millicores(worker, &job_id, millicores);
+                .set_job_reserved_cpu_millicores(&worker, &job_id, millicores);
         }
     }
 
@@ -1995,6 +2004,9 @@ impl Actor for CoreActor {
                 let _ = reply.send(());
             }
             SchedulerMsg::ReOffer => core.request_idle_worker_signal(),
+            SchedulerMsg::UpdateInstanceContext(instance) => {
+                core.set_instance_snapshot_recompute_cpu(&instance);
+            }
         }
         core.send_requested_idle_worker_signal();
         Ok(())
@@ -2698,6 +2710,40 @@ mod tests {
             gone.observed_peak_ram_mb.get(&build),
             Some(&128_000),
             "The peak RAM of the lost build can't exceed the RAM that the worker reported."
+        );
+    }
+
+    #[test]
+    fn a_build_restored_before_the_first_instance_snapshot_reserves_cores_once_it_arrives() {
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        core.pool.set_reclaims_jobs("w1", true);
+        pending_heavy_build(&mut core, 2_000);
+        let AssignOutcome::Assigned(assignment) =
+            core.assign("w1", &JobKind::Build, &fleet_averaging_three_cores())
+        else {
+            panic!("the build is assigned");
+        };
+        core.unregister("w1", Duration::from_secs(60), &HashSet::new());
+        core.latest_instance_snapshot = Arc::default();
+        let caps = GradientCapabilities {
+            build: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("w1".into(), caps, ProjectAccess::AllProjects, port().0);
+        let taken = core
+            .tracker
+            .take_reclaimable("w1", &[assignment.assignment_id()]);
+        core.restore("w1", taken.reattached);
+        core.update_capabilities("w1", sixteen_core_profile());
+        assert_eq!(parallel_builds_and_millicores(&core, "w1"), Some((1, 0)));
+
+        core.set_instance_snapshot_recompute_cpu(&fleet_averaging_three_cores());
+
+        assert_eq!(
+            parallel_builds_and_millicores(&core, "w1"),
+            Some((1, 3_000))
         );
     }
 
