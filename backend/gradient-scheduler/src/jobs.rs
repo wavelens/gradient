@@ -419,11 +419,15 @@ impl PendingJob {
         full_cores: u32,
     ) -> u32 {
         match self {
-            PendingJob::Build(j) if matches!(j.job.build.kind, BuildSpecKind::Build) => {
+            PendingJob::Build(j) if self.is_derivation_build() => {
                 gradient_pool::estimate::expected_millicores(&j.estimate, instance, full_cores)
             }
             PendingJob::Build(_) | PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
         }
+    }
+
+    pub fn is_derivation_build(&self) -> bool {
+        matches!(self, PendingJob::Build(j) if matches!(j.job.build.kind, BuildSpecKind::Build))
     }
 
     pub fn substitute_outputs(&self) -> Option<u32> {

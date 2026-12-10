@@ -83,7 +83,9 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         running_builds: metrics
             .running_builds
             .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
-        assigned_build_job_count: metrics.assigned_build_job_count.saturating_sub(1),
+        assigned_build_job_count: metrics
+            .assigned_build_job_count
+            .saturating_sub(u32::from(build.runs_build)),
         running_build_millicores: metrics
             .running_build_millicores
             .saturating_sub(build.reserved_cpu_millicores),
@@ -389,7 +391,7 @@ impl WorkerPool {
                 upload_speed_mbps: s.upload_speed_mbps,
                 download_speed_mbps: s.download_speed_mbps,
                 running_builds: s.jobs_in(BuildStage::Build),
-                assigned_build_job_count: s.build_jobs(),
+                assigned_build_job_count: s.assigned_cpu_build_jobs(),
                 running_build_millicores: s.cpu_reserved_millicores(),
                 ram_reserved_mb: s.ram_reserved_mb(),
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
@@ -499,6 +501,49 @@ impl WorkerPool {
         reserved_cpu_millicores: u32,
         expected_end: Option<Instant>,
     ) {
+        let runs_build = kind == JobKind::Build;
+        self.insert_assigned_job(
+            worker_id,
+            job_id,
+            AssignedJob {
+                kind,
+                runs_build,
+                stage: None,
+                reserved_ram_mb,
+                reserved_cpu_millicores,
+                expected_end,
+                observed_ram_mb: 0,
+                devices: Vec::new(),
+                guest: GuestSize::default(),
+            },
+        );
+    }
+
+    pub fn assign_non_build_job(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        reserved_ram_mb: u64,
+        expected_end: Option<Instant>,
+    ) {
+        self.insert_assigned_job(
+            worker_id,
+            job_id,
+            AssignedJob {
+                kind: JobKind::Build,
+                runs_build: false,
+                stage: None,
+                reserved_ram_mb,
+                reserved_cpu_millicores: 0,
+                expected_end,
+                observed_ram_mb: 0,
+                devices: Vec::new(),
+                guest: GuestSize::default(),
+            },
+        );
+    }
+
+    fn insert_assigned_job(&mut self, worker_id: &str, job_id: &str, job: AssignedJob) {
         if let Some(slot) = self.workers.get_mut(worker_id) {
             let jobs = &mut slot.shared_mut().assigned_jobs;
             let (devices, guest) = jobs
@@ -508,14 +553,9 @@ impl WorkerPool {
             jobs.insert(
                 job_id.to_owned(),
                 AssignedJob {
-                    kind,
-                    stage: None,
-                    reserved_ram_mb,
-                    reserved_cpu_millicores,
-                    expected_end,
-                    observed_ram_mb: 0,
                     devices,
                     guest,
+                    ..job
                 },
             );
         }
@@ -535,6 +575,7 @@ impl WorkerPool {
                 .entry(job_id.to_owned())
                 .or_insert_with(|| AssignedJob {
                     kind: JobKind::Exec,
+                    runs_build: false,
                     stage: None,
                     reserved_ram_mb: 0,
                     reserved_cpu_millicores: 0,
@@ -1487,6 +1528,33 @@ mod tests {
 
         pool.unregister("w1");
         assert_eq!(running_build_millicores(&pool), None);
+    }
+
+    #[test]
+    fn a_substitution_holds_a_build_slot_but_is_no_parallel_build() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                max_concurrent_builds: 4,
+                ..Default::default()
+            },
+        );
+        let now = Instant::now();
+
+        pool.assign_job("w1", "clang", JobKind::Build, 0, 1_500, None);
+        pool.assign_non_build_job("w1", "substitution", 0, Some(now));
+
+        assert_eq!(pool.available_build_slots("w1"), 2);
+        assert_eq!(
+            pool.metrics_for("w1").map(|m| m.assigned_build_job_count),
+            Some(1)
+        );
+        let freeing: Vec<_> = pool
+            .workers_freeing_slot_within(Duration::from_secs(30), now)
+            .collect();
+        assert_eq!(freeing[0].metrics.assigned_build_job_count, 1);
     }
 
     #[test]

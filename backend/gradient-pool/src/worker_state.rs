@@ -41,6 +41,7 @@ impl WorkerMarker for Draining {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignedJob {
     pub kind: JobKind,
+    pub runs_build: bool,
     pub stage: Option<BuildStage>,
     pub reserved_ram_mb: u64,
     pub reserved_cpu_millicores: u32,
@@ -104,6 +105,15 @@ impl WorkerShared {
         self.assigned_jobs
             .values()
             .filter(|job| job.kind == JobKind::Build)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn assigned_cpu_build_jobs(&self) -> u32 {
+        self.assigned_jobs
+            .values()
+            .filter(|job| job.runs_build)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)

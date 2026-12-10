@@ -70,6 +70,7 @@ impl ScoreRule for CoreSaturationRule {
             return false;
         };
         job.job.build().is_some()
+            && !job.only_copies_outputs()
             && metrics.assigned_build_job_count > 0
             && (exceeds_cpu_capacity(metrics, job, instance)
                 || extra_build_gains_too_little(metrics, worker, instance))
@@ -202,6 +203,27 @@ mod tests {
 
         assert!(vetoed_on("slow"));
         assert!(!vetoed_on("other"));
+    }
+
+    #[test]
+    fn substitutions_are_never_vetoed() {
+        let job = build_job(Some(2.0));
+        let ctx = JobContext {
+            job: &job,
+            substitute_outputs: Some(1),
+            ..Default::default()
+        };
+        let worker = WorkerContext {
+            metrics: Some(worker_with(20, 16_000)),
+            ..Default::default()
+        };
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.5),
+            ..Default::default()
+        };
+        let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
+
+        assert!(!CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate));
     }
 
     #[test]

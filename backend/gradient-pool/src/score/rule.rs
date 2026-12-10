@@ -75,7 +75,7 @@ impl<'a> JobContext<'a> {
             return choose_cores(worker, None, unmeasured_mb, None, |_| RamNeed::Negligible);
         };
         let estimate = self.build_estimate();
-        let substitution = self.outputs_present || self.substitute_outputs.is_some();
+        let substitution = self.only_copies_outputs();
         choose_cores(
             worker,
             estimate.max_cores,
@@ -83,6 +83,10 @@ impl<'a> JobContext<'a> {
             self.largest_usable_worker_ram_mb,
             |cores| RamNeed::of_build(estimate.ram_mb(cores), substitution, build.is_fetch()),
         )
+    }
+
+    pub fn only_copies_outputs(&self) -> bool {
+        self.outputs_present || self.substitute_outputs.is_some()
     }
 
     pub fn core_choice_on_worker(
