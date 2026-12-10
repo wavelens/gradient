@@ -476,6 +476,7 @@ pub struct AssignmentRecord {
     pub substitute: bool,
     pub output_names: Vec<String>,
     pub choice: Option<CoreChoice>,
+    pub estimated_build_seconds: Option<f64>,
     pub exec: Option<ExecAssignment>,
 }
 
@@ -726,6 +727,12 @@ fn assignment_record_for(
         substitute: matches!(job, PendingJob::Build(b) if b.substitute),
         output_names,
         choice: sc.choice,
+        estimated_build_seconds: sc
+            .rule_score_breakdown
+            .estimate
+            .as_ref()
+            .map(|estimate| estimate.build_secs)
+            .filter(|secs| *secs > 0.0),
         exec: None,
     }
 }

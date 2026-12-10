@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
+use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
@@ -43,6 +44,7 @@ pub struct AssignedJob {
     pub stage: Option<BuildStage>,
     pub reserved_ram_mb: u64,
     pub reserved_cpu_millicores: u32,
+    pub expected_end: Option<Instant>,
     pub observed_ram_mb: u64,
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
@@ -105,6 +107,15 @@ impl WorkerShared {
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
+    }
+
+    pub fn earliest_build_end_in(&self, now: Instant) -> Option<Duration> {
+        self.assigned_jobs
+            .values()
+            .filter(|job| job.kind == JobKind::Build)
+            .filter_map(|job| job.expected_end)
+            .map(|end| end.saturating_duration_since(now))
+            .min()
     }
 
     pub fn ram_reserved_mb(&self) -> u64 {
