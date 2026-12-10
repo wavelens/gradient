@@ -262,6 +262,44 @@ mod tests {
     }
 
     #[test]
+    fn an_import_build_and_a_build_request_outrank_a_capped_chain_step() {
+        let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let archs = vec!["x86_64-linux".to_string()];
+        let w = worker_ctx(&archs, &[]);
+        let chain_step = ScoredJob::new_build(
+            "chain",
+            ProjectId::now_v7(),
+            "x86_64-linux",
+            false,
+            false,
+            None,
+            None,
+            1.0e9,
+            &NO_ESTIMATE,
+        );
+        let plain = scored_job("x86_64-linux");
+        let score = |ctx: JobContext<'_>| policy.score(&ctx, &w, &InstanceContext::default());
+
+        let chain = score(JobContext {
+            job: &chain_step,
+            ..Default::default()
+        });
+        let import = score(JobContext {
+            job: &plain,
+            ifd: true,
+            ..Default::default()
+        });
+        let request = score(JobContext {
+            job: &plain,
+            build_request: true,
+            ..Default::default()
+        });
+
+        assert!(import > chain, "import {import} chain {chain}");
+        assert!(request > chain, "request {request} chain {chain}");
+    }
+
+    #[test]
     fn simple_policy_long_waiting_build_overcomes_fresh_cached() {
         let policy = policy_for(gradient_types::ScoringPolicy::Simple);
         let archs = vec!["x86_64-linux".to_string()];
