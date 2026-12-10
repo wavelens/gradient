@@ -450,6 +450,7 @@ fn measure_one_request_per_worker(
             caps: Some(caps.clone()),
             local_store: scenario.workers_send_bloom_filters.then_some(filter),
             available_build_slots: 1,
+            time_until_free: None,
         })
         .collect();
     let started = Instant::now();

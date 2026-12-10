@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildMetrics, BuildStage, DeviceRequest, ExecInventory, GradientCapabilities, GuestSize,
@@ -417,6 +417,22 @@ impl WorkerPool {
             Some(WorkerSlot::Active(w)) => w.available_build_slots(),
             Some(WorkerSlot::Draining(_)) | None => 0,
         }
+    }
+
+    pub fn workers_freeing_slot_within(
+        &self,
+        limit: Duration,
+        now: Instant,
+    ) -> impl Iterator<Item = (&str, Duration)> + '_ {
+        self.workers
+            .iter()
+            .filter_map(move |(id, slot)| match slot {
+                WorkerSlot::Active(w) => w
+                    .earliest_build_end_in(now)
+                    .filter(|until_free| *until_free <= limit)
+                    .map(|until_free| (id.as_str(), until_free)),
+                WorkerSlot::Draining(_) => None,
+            })
     }
 
     pub fn has_idle_eval_only_worker(&self) -> bool {
