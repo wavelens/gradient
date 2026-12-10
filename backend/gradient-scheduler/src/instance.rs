@@ -452,7 +452,7 @@ gradient_db::sql! {
                  MAX(concurrent_builds) OVER same_pname AS highest_concurrency
           FROM derivation_metric
           WHERE created_at >= $1 AND pname IS NOT NULL AND NOT oom_killed
-            AND build_time_ms > 0 AND concurrent_builds >= 0
+            AND build_time_ms > 0 AND concurrent_builds >= 0 AND cpu_time_ms IS NOT NULL
           WINDOW same_pname AS (PARTITION BY architecture, pname)
         ),
         relative AS (
@@ -1417,6 +1417,7 @@ mod tests {
                 worker_id: worker_id.into(),
                 cpu_core_score,
                 build_time_ms: Some(build_time_ms),
+                cpu_time_ms: Some(build_time_ms),
                 concurrent_builds: Some(concurrent_builds),
                 output_count: 1,
                 created_at: gradient_types::now() - chrono::Duration::minutes(10),
@@ -1544,6 +1545,27 @@ mod tests {
             insert_build_metrics(&conn, runs_of(pname, 5, ms)).await;
             insert_build_metrics(&conn, runs_of(pname, 5, ms * 2)).await;
         }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert_eq!(learned.fallback_slowdown_per_extra_build, None);
+        assert!(learned.contention_per_worker.is_empty());
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_ignores_builds_without_cpu_metrics() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
+        }
+        conn.execute_unprepared("UPDATE derivation_metric SET cpu_time_ms = NULL")
+            .await
+            .expect("the cpu metrics are cleared");
 
         let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
             .await
