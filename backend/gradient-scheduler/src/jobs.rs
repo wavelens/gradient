@@ -436,6 +436,10 @@ impl PendingJob {
             if gradient_pool::score::is_derivation_build(j.job.build.kind, outputs_present))
     }
 
+    pub fn is_chain_step(&self) -> bool {
+        matches!(self, PendingJob::Build(j) if j.chain.is_chain_step)
+    }
+
     pub fn substitute_outputs(&self) -> Option<u32> {
         match self {
             PendingJob::Build(j) if j.substitute => Some(clamp_to_u32(j.job.build.outputs.len())),
@@ -1608,6 +1612,19 @@ impl JobTracker {
             .any(|(_, job)| !job.is_derivation_build(outputs_present(local_store, job)))
     }
 
+    pub fn has_ready_build(
+        &self,
+        authorized: &ProjectAccess,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+    ) -> bool {
+        self.visible_pending_jobs(&JobKind::Build, authorized, caps)
+            .any(|(_, job)| {
+                job.is_chain_step()
+                    && score_worker_job_by_missing_inputs(local_store, job).missing_count == 0
+            })
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "arg-heavy; refactor tracked in #503"
@@ -1629,10 +1646,15 @@ impl JobTracker {
 
         let mut scored = Vec::new();
         let mut not_vetoed = 0;
+        let no_chain_step_over_limit = worker_ctx
+            .metrics
+            .is_some_and(|metrics| metrics.chain_step_builds_over_limit == 0);
         let eligible = self
             .visible_pending_jobs(kind, authorized, caps)
             .filter(|(_, job)| {
-                !veto_all_builds || !job.is_derivation_build(outputs_present(local_store, job))
+                !veto_all_builds
+                    || !job.is_derivation_build(outputs_present(local_store, job))
+                    || (no_chain_step_over_limit && job.is_chain_step())
             });
         for (id, job) in eligible {
             let score = score_worker_job_by_missing_inputs(local_store, job);
@@ -2620,6 +2642,7 @@ pub(crate) fn test_eval_job(peer: ProjectId) -> PendingJob {
 mod tests {
     use super::*;
     use crate::test_jobs::store_path_hashes;
+    use gradient_pool::score::InstanceContext;
     use gradient_pool::score::rules::estimated_time::TimeEstimate;
     use gradient_wire::types::{
         BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep,
@@ -5338,8 +5361,9 @@ mod tests {
         worker: &str,
         local_store: Option<&WorkerStorePathBloomFilter>,
         higher_scoring_workers: &[HigherScoringWorker<'_>],
+        instance: &InstanceContext,
     ) -> Option<String> {
-        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple);
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
         tracker
             .take_best_of_kind(
                 worker,
@@ -5348,7 +5372,7 @@ mod tests {
                 local_store,
                 &JobKind::Build,
                 &*policy,
-                &gradient_pool::score::InstanceContext::default(),
+                instance,
                 &[],
                 higher_scoring_workers,
             )
@@ -5381,6 +5405,7 @@ mod tests {
             "w1",
             None,
             &[higher_scoring_worker("w2", Some(&holds_inputs), 1)],
+            &InstanceContext::default(),
         );
         assert_eq!(first, None);
 
@@ -5389,6 +5414,7 @@ mod tests {
             "w2",
             Some(&holds_inputs),
             &[higher_scoring_worker("w1", None, 1)],
+            &InstanceContext::default(),
         );
         assert_eq!(second.as_deref(), Some("build:a"));
     }
@@ -5442,7 +5468,10 @@ mod tests {
         tracker.add_pending("build:a".into(), job);
 
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
-        assert_eq!(take_build(&mut tracker, "w1", None, &busy), None);
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()),
+            None
+        );
     }
 
     #[test]
@@ -5469,7 +5498,7 @@ mod tests {
         }];
 
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
     }
@@ -5485,7 +5514,7 @@ mod tests {
 
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
     }
@@ -5501,7 +5530,7 @@ mod tests {
 
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &busy).as_deref(),
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
     }
@@ -5514,8 +5543,52 @@ mod tests {
         tracker.add_pending("build:b".into(), job);
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
 
-        assert!(take_build(&mut tracker, "w1", None, &busy).is_some());
-        assert_eq!(take_build(&mut tracker, "w1", None, &busy), None);
+        assert!(take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()).is_some());
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_chain_step_is_left_to_the_saturated_worker_holding_its_inputs() {
+        let (chain_step, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
+            build.chain = ChainRank {
+                priority: 1.0,
+                is_chain_step: true,
+            };
+        });
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.08),
+            ..InstanceContext::default()
+        };
+        let saturated = |chain_step_builds_over_limit| {
+            let caps = WorkerCaps {
+                metrics: Some(gradient_pool::score::WorkerMetricsView {
+                    cpu_count: 16,
+                    ram_total_mb: 128_000,
+                    assigned_build_job_count: 10,
+                    chain_step_builds_over_limit,
+                    ..Default::default()
+                }),
+                ..build_caps(&["x86_64-linux"], &[])
+            };
+            [HigherScoringWorker {
+                caps: Some(caps),
+                ..higher_scoring_worker("w2", Some(&holds_inputs), 1)
+            }]
+        };
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:chain".into(), chain_step);
+
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &saturated(0), &instance),
+            None
+        );
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &saturated(1), &instance).as_deref(),
+            Some("build:chain")
+        );
     }
 
     fn build_with_chain_rank(chain: ChainRank, waited_secs: i64) -> PendingJob {
@@ -5542,7 +5615,7 @@ mod tests {
         );
 
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:chain")
         );
     }
@@ -5555,9 +5628,24 @@ mod tests {
         let holds_inputs = WorkerStorePathBloomFilter::from_store_path_hash_parts(&INPUT_HASHES);
         let better = [higher_scoring_worker("w2", Some(&holds_inputs), 1)];
 
-        let first = take_build(&mut tracker, "w1", None, &better);
+        let first = take_build(
+            &mut tracker,
+            "w1",
+            None,
+            &better,
+            &InstanceContext::default(),
+        );
         assert!(first.is_some());
-        assert_eq!(take_build(&mut tracker, "w1", None, &better), None);
+        assert_eq!(
+            take_build(
+                &mut tracker,
+                "w1",
+                None,
+                &better,
+                &InstanceContext::default()
+            ),
+            None
+        );
     }
 
     fn connect_build_workers(tracker: &mut JobTracker, worker_ids: &[&str]) {
@@ -5580,12 +5668,12 @@ mod tests {
         let mut tracker = JobTracker::new();
         connect_build_workers(&mut tracker, &["w1"]);
         tracker.add_pending("build:a".into(), build_with_large_inputs());
-        take_build(&mut tracker, "w1", None, &[]);
+        take_build(&mut tracker, "w1", None, &[], &InstanceContext::default());
         tracker.record_rejection("w1", "build:a", Instant::now());
         tracker.release_to_pending("build:a");
 
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
     }
@@ -5596,13 +5684,13 @@ mod tests {
         connect_build_workers(&mut tracker, &["w1", "w2"]);
         tracker.add_pending("build:a".into(), build_with_large_inputs());
         for worker in ["w1", "w2"] {
-            take_build(&mut tracker, worker, None, &[]);
+            take_build(&mut tracker, worker, None, &[], &InstanceContext::default());
             tracker.record_rejection(worker, "build:a", Instant::now());
             tracker.release_to_pending("build:a");
         }
 
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
     }
@@ -5613,7 +5701,7 @@ mod tests {
         connect_build_workers(&mut tracker, &["w1", "w2"]);
         tracker.add_pending("build:a".into(), build_with_large_inputs());
         assert_eq!(
-            take_build(&mut tracker, "w1", None, &[]).as_deref(),
+            take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
 
@@ -5621,9 +5709,12 @@ mod tests {
         tracker.record_rejection("w1", "build:a", rejected_at);
         tracker.release_to_pending("build:a");
 
-        assert_eq!(take_build(&mut tracker, "w1", None, &[]), None);
         assert_eq!(
-            take_build(&mut tracker, "w2", None, &[]).as_deref(),
+            take_build(&mut tracker, "w1", None, &[], &InstanceContext::default()),
+            None
+        );
+        assert_eq!(
+            take_build(&mut tracker, "w2", None, &[], &InstanceContext::default()).as_deref(),
             Some("build:a")
         );
         assert!(

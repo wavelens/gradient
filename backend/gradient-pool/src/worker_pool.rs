@@ -86,6 +86,9 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         assigned_build_job_count: metrics
             .assigned_build_job_count
             .saturating_sub(u32::from(build.runs_build)),
+        chain_step_builds_over_limit: metrics
+            .chain_step_builds_over_limit
+            .saturating_sub(u32::from(build.allowed_over_limit)),
         running_build_millicores: metrics
             .running_build_millicores
             .saturating_sub(build.reserved_cpu_millicores),
@@ -396,6 +399,7 @@ impl WorkerPool {
                 ram_reserved_mb: s.ram_reserved_mb(),
                 ram_reserved_unused_mb: s.ram_reserved_unused_mb(),
                 ram_reserved_for_waiting_build_mb: 0,
+                chain_step_builds_over_limit: s.assigned_over_limit_jobs(),
             }
         })
     }
@@ -515,6 +519,7 @@ impl WorkerPool {
                 observed_ram_mb: 0,
                 devices: Vec::new(),
                 guest: GuestSize::default(),
+                allowed_over_limit: false,
             },
         );
     }
@@ -539,6 +544,7 @@ impl WorkerPool {
                 observed_ram_mb: 0,
                 devices: Vec::new(),
                 guest: GuestSize::default(),
+                allowed_over_limit: false,
             },
         );
     }
@@ -583,6 +589,7 @@ impl WorkerPool {
                     observed_ram_mb: 0,
                     devices: Vec::new(),
                     guest: GuestSize::default(),
+                    allowed_over_limit: false,
                 });
             held.devices = devices;
             held.guest = guest;
@@ -602,6 +609,16 @@ impl WorkerPool {
             .filter(|job| job.runs_build)
         {
             job.reserved_cpu_millicores = millicores;
+        }
+    }
+
+    pub fn mark_job_over_throughput_limit(&mut self, worker_id: &str, job_id: &str) {
+        if let Some(job) = self
+            .workers
+            .get_mut(worker_id)
+            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
+        {
+            job.allowed_over_limit = true;
         }
     }
 
@@ -1556,6 +1573,26 @@ mod tests {
             .workers_freeing_slot_within(Duration::from_secs(30), now)
             .collect();
         assert_eq!(freeing[0].metrics.assigned_build_job_count, 1);
+    }
+
+    #[test]
+    fn only_a_marked_build_counts_past_the_limit_until_released() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        let past_the_limit = |pool: &WorkerPool| {
+            pool.metrics_for("w1")
+                .map(|m| m.chain_step_builds_over_limit)
+        };
+
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0, None);
+        pool.assign_job("w1", "j2", JobKind::Build, 0, 0, None);
+        assert_eq!(past_the_limit(&pool), Some(0));
+
+        pool.mark_job_over_throughput_limit("w1", "j2");
+        assert_eq!(past_the_limit(&pool), Some(1));
+
+        pool.release_job("w1", "j2");
+        assert_eq!(past_the_limit(&pool), Some(0));
     }
 
     #[test]

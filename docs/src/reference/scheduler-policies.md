@@ -47,7 +47,7 @@ The saturation check can use live worker load and the predicted peak memory. The
 | Rule | Kind | Effect |
 |---|---|---|
 | `ResourceSaturationRule` | Penalty, up to -17200, and veto | Worker above 80% CPU (90% for `builtin` jobs) or below 10% free memory, or a build above the free memory |
-| `CoreSaturationRule` | Veto | Derivation builds only. Substitutions, downloads and builds with outputs already on the worker never match. A worker with running builds and no free CPU core relative to reserved cores and expected cores. Also a worker where one more parallel build can add less than 30% of single-build throughput. |
+| `CoreSaturationRule` | Veto | Derivation builds only. Substitutions, downloads and builds with outputs already on the worker never match. A worker with running builds and no free CPU core relative to reserved cores and expected cores. Also a worker where one more parallel build can add less than 30% of single-build throughput. A chain step on a worker with all inputs can pass the throughput limit when its cost after the slowdown is 10 seconds or less. Each worker can run one such build. The core limit can still block a build. |
 | `FairShareRule` | Penalty, disabled | Would slow projects holding a large share of running work |
 
 - To compute the free memory of a worker, take the measured value and subtract the memory reserved by jobs already assigned to that worker.

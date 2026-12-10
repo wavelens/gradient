@@ -15,6 +15,12 @@ use serde::Serialize;
 
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
+pub fn estimated_build_seconds(estimate: &BuildEstimate) -> f64 {
+    estimate
+        .build_ms(REFERENCE_CORES)
+        .map_or(1.0, |ms| ms / MILLISECONDS_PER_SECOND)
+}
+
 pub fn log_cores(cores: u32) -> f64 {
     (f64::from(cores.max(1)) / f64::from(REFERENCE_CORES)).ln()
 }

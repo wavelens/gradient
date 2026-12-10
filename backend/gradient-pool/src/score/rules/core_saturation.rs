@@ -5,9 +5,10 @@
  */
 
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
-use crate::score::context::{InstanceContext, WorkerMetricsView};
+use crate::estimate::estimated_build_seconds;
+use crate::score::context::{InstanceContext, ScoredBuild, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-use crate::score::weights::MIN_MARGINAL_THROUGHPUT;
+use crate::score::weights::{MAX_WORKER_EXTRA_SECONDS, MIN_MARGINAL_THROUGHPUT};
 
 pub fn extra_build_throughput_share(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
     let n = f64::from(running_builds);
@@ -66,6 +67,31 @@ pub fn extra_build_gains_too_little(
         .is_some_and(|k| extra_build_throughput_share(running_builds, k) < MIN_MARGINAL_THROUGHPUT)
 }
 
+fn parallel_slowdown_seconds(
+    job: &JobContext<'_>,
+    metrics: &WorkerMetricsView,
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+) -> Option<f64> {
+    let alone = instance.relative_build_time(worker.worker_id, 0)?;
+    let beside_running_builds =
+        instance.relative_build_time(worker.worker_id, metrics.assigned_build_job_count)?;
+    Some(estimated_build_seconds(job.build_estimate()) * (beside_running_builds / alone - 1.0))
+}
+
+fn chain_step_skips_throughput_limit(
+    job: &JobContext<'_>,
+    metrics: &WorkerMetricsView,
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+) -> bool {
+    job.job.build().is_some_and(ScoredBuild::is_chain_step)
+        && job.missing_count == 0
+        && metrics.chain_step_builds_over_limit == 0
+        && parallel_slowdown_seconds(job, metrics, worker, instance)
+            .is_some_and(|seconds| seconds <= MAX_WORKER_EXTRA_SECONDS)
+}
+
 impl ScoreRule for CoreSaturationRule {
     fn name(&self) -> &'static str {
         Self::NAME
@@ -93,7 +119,8 @@ impl ScoreRule for CoreSaturationRule {
         job.is_derivation_build()
             && metrics.assigned_build_job_count > 0
             && (job_exceeds_cpu_capacity(metrics, job, instance)
-                || extra_build_gains_too_little(metrics, worker, instance))
+                || (extra_build_gains_too_little(metrics, worker, instance)
+                    && !chain_step_skips_throughput_limit(job, metrics, worker, instance)))
     }
 
     fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
@@ -105,7 +132,7 @@ impl ScoreRule for CoreSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Builds wait on the worker after reserved cores fill up. A build can also wait if one more parallel build can add less than 30 percent of the throughput of one build alone. The worker can always allow its first build. Only the core limit can block a build without a measured curve of build times or a learned slowdown per extra build."
+        "Build jobs wait on workers after reserved cores are full. Build jobs can also wait if one more parallel build would add less than 30 percent of single-build throughput. A worker can always accept the first build. Only the core limit can block a build without a measured curve of build time or a learned slowdown for each extra build. A worker can let a chain step with all inputs pass the throughput limit. The condition is a slowdown that can cost at most 10 seconds for that step. Each worker can accept one such build. The core limit can still block builds."
     }
 }
 
@@ -113,7 +140,7 @@ impl ScoreRule for CoreSaturationRule {
 mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
-    use crate::score::context::{RelativeBuildTimeCurve, ScoredJob};
+    use crate::score::context::{ChainRank, RelativeBuildTimeCurve, ScoredJob};
     use gradient_types::ids::ProjectId;
     use gradient_wire::types::BuildSpecKind;
 
@@ -360,6 +387,95 @@ mod tests {
 
         assert!(!vetoed_with_curves(&instance, "w1", 3));
         assert!(vetoed_with_curves(&instance, "other", 3));
+    }
+
+    fn chain_step(build_ms: u64) -> ScoredJob<'static> {
+        let estimate = BuildEstimate::fixed(None, Some(build_ms), 3);
+        ScoredJob::new_build(
+            "chain",
+            ProjectId::now_v7(),
+            "x86_64-linux",
+            false,
+            false,
+            None,
+            None,
+            Box::leak(Box::new(estimate)),
+        )
+        .with_chain_rank(ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        })
+    }
+
+    fn vetoed_with_missing_inputs(
+        job: &ScoredJob<'_>,
+        metrics: WorkerMetricsView,
+        missing_count: u32,
+    ) -> bool {
+        let ctx = JobContext {
+            job,
+            missing_count,
+            ..Default::default()
+        };
+        let worker = WorkerContext {
+            metrics: Some(metrics),
+            ..Default::default()
+        };
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.08),
+            ..Default::default()
+        };
+        let estimate = CandidateEstimate::new(&ctx, &worker, &instance);
+        CoreSaturationRule.veto(&ctx, &worker, &instance, &estimate)
+    }
+
+    #[test]
+    fn a_chain_step_holding_all_inputs_passes_the_throughput_limit() {
+        assert!(!vetoed_with_missing_inputs(
+            &chain_step(10_000),
+            worker_with(10, 0),
+            0
+        ));
+    }
+
+    #[test]
+    fn a_chain_step_losing_more_than_ten_seconds_is_vetoed() {
+        assert!(vetoed_with_missing_inputs(
+            &chain_step(20_000),
+            worker_with(10, 0),
+            0
+        ));
+    }
+
+    #[test]
+    fn a_chain_step_missing_an_input_is_vetoed() {
+        assert!(vetoed_with_missing_inputs(
+            &chain_step(10_000),
+            worker_with(10, 0),
+            1
+        ));
+    }
+
+    #[test]
+    fn a_worker_takes_one_chain_step_past_its_limit() {
+        let one_past_the_limit = WorkerMetricsView {
+            chain_step_builds_over_limit: 1,
+            ..worker_with(10, 0)
+        };
+        assert!(vetoed_with_missing_inputs(
+            &chain_step(10_000),
+            one_past_the_limit,
+            0
+        ));
+    }
+
+    #[test]
+    fn a_chain_step_never_passes_the_core_limit() {
+        let job = build_job(Some(2.0)).with_chain_rank(ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        });
+        assert!(vetoed_with_missing_inputs(&job, worker_with(1, 15_000), 0));
     }
 
     #[test]
