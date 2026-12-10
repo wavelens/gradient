@@ -15,9 +15,10 @@ pub mod weights;
 pub use crate::estimate::{BuildEstimate, CoreChoice};
 pub use breakdown::ScoreBreakdown;
 pub use context::{
-    ChainRank, DerivationRef, EvalContext, ExpectedUpload, InstanceContext, JobKindContext, RamFit,
-    RamNeed, RelativeBuildTimeCurve, ScoredBuild, ScoredJob, StorageBacklog, StorageTransferCost,
-    SubstituteCost, Windowed, WorkerMetricsView, is_derivation_build,
+    BuildTimeEffect, ChainRank, DerivationRef, EvalContext, ExpectedUpload, InstanceContext,
+    JobKindContext, RamFit, RamNeed, RelativeBuildTimeCurve, ScoredBuild, ScoredJob,
+    StorageBacklog, StorageTransferCost, SubstituteCost, Windowed, WorkerMetricsView,
+    is_derivation_build,
 };
 pub use policy::{RulePolicy, ScoringPolicy, policy_for, rule_catalog};
 pub use rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};

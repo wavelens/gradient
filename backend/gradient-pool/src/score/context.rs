@@ -89,15 +89,38 @@ pub struct RelativeBuildTimeCurve {
     slowdown_per_extra_build: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildTimeEffect {
+    pub parallel_count_log_effect: f64,
+    pub metric_row_count: u64,
+}
+
+const PRIOR_WEIGHT_ROWS: f64 = 100.0;
+
 impl RelativeBuildTimeCurve {
-    pub fn new(count_effects: &BTreeMap<u32, f64>, slope: f64) -> Option<Self> {
-        let (&lowest, &lowest_effect) = count_effects.first_key_value()?;
+    pub fn new(
+        measured: &BTreeMap<u32, BuildTimeEffect>,
+        slope: f64,
+        prior: Option<&RelativeBuildTimeCurve>,
+    ) -> Option<Self> {
+        let (&lowest, lowest_effect) = measured.first_key_value()?;
         let anchor = 1.0 + slope * f64::from(lowest);
+        let prior_time = |count: u32| {
+            prior.map_or(1.0 + slope * f64::from(count), |prior| {
+                prior.relative_build_time(count)
+            })
+        };
         let mut highest = 0.0_f64;
-        let time_by_parallel_count = count_effects
+        let time_by_parallel_count = measured
             .iter()
-            .map(|(&count, &effect)| {
-                highest = highest.max(anchor * (effect - lowest_effect).exp());
+            .map(|(&count, effect)| {
+                let rows = effect.metric_row_count as f64;
+                let measured_time = anchor
+                    * (effect.parallel_count_log_effect - lowest_effect.parallel_count_log_effect)
+                        .exp();
+                let shrunk_time = (rows * measured_time + PRIOR_WEIGHT_ROWS * prior_time(count))
+                    / (rows + PRIOR_WEIGHT_ROWS);
+                highest = highest.max(shrunk_time);
                 (count, highest)
             })
             .collect();
@@ -580,9 +603,57 @@ mod tests {
         assert_eq!(ChainRank::of(10.0, 0.0, 0.0), ChainRank::default());
     }
 
+    fn measured_curve(
+        points: &[(u32, f64, u64)],
+        slope: f64,
+        prior: Option<&RelativeBuildTimeCurve>,
+    ) -> RelativeBuildTimeCurve {
+        let measured = points
+            .iter()
+            .map(|&(count, r, metric_row_count)| {
+                let effect = BuildTimeEffect {
+                    parallel_count_log_effect: r.ln(),
+                    metric_row_count,
+                };
+                (count, effect)
+            })
+            .collect();
+        RelativeBuildTimeCurve::new(&measured, slope, prior).expect("a measured curve")
+    }
+
     fn curve(points: &[(u32, f64)], slope: f64) -> RelativeBuildTimeCurve {
-        let count_effects = points.iter().map(|&(count, r)| (count, r.ln())).collect();
-        RelativeBuildTimeCurve::new(&count_effects, slope).expect("a measured curve")
+        let points: Vec<_> = points
+            .iter()
+            .map(|&(count, r)| (count, r, 1_000_000_000_000))
+            .collect();
+        measured_curve(&points, slope, None)
+    }
+
+    #[test]
+    fn ten_rows_shrink_noisy_build_time_to_prior() {
+        let noisy = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 10)], 0.05, None);
+        let prior = 1.2;
+        let raw_deviation = 2.0 - prior;
+
+        assert!((noisy.relative_build_time(4) - prior).abs() < 0.1 * raw_deviation);
+    }
+
+    #[test]
+    fn parallel_build_time_stays_within_5_percent() {
+        let measured = measured_curve(&[(0, 1.0, 1_000_000), (4, 2.0, 2000)], 0.05, None);
+
+        assert!((measured.relative_build_time(4) - 2.0).abs() < 0.05 * 2.0);
+    }
+
+    #[test]
+    fn worker_curve_uses_fleet_prior() {
+        let fleet = curve(&[(0, 1.0), (4, 1.8)], 0.05);
+        let worker = measured_curve(&[(0, 1.0, 10), (4, 1.1, 10)], 0.05, Some(&fleet));
+
+        for count in [0, 2, 4] {
+            let gap = (worker.relative_build_time(count) - fleet.relative_build_time(count)).abs();
+            assert!(gap < 0.1 * (1.8 - 1.1), "r({count}) is {gap} off the fleet");
+        }
     }
 
     fn assert_relative_build_times(curve: &RelativeBuildTimeCurve, expected: &[(u32, f64)]) {
@@ -619,7 +690,7 @@ mod tests {
     #[test]
     fn an_empty_fit_gives_no_curve() {
         assert_eq!(
-            RelativeBuildTimeCurve::new(&std::collections::BTreeMap::new(), 0.05),
+            RelativeBuildTimeCurve::new(&std::collections::BTreeMap::new(), 0.05, None),
             None
         );
     }

@@ -140,7 +140,7 @@ impl ScoreRule for CoreSaturationRule {
 mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
-    use crate::score::context::{ChainRank, RelativeBuildTimeCurve, ScoredJob};
+    use crate::score::context::{BuildTimeEffect, ChainRank, RelativeBuildTimeCurve, ScoredJob};
     use gradient_types::ids::ProjectId;
     use gradient_wire::types::BuildSpecKind;
 
@@ -323,8 +323,17 @@ mod tests {
     }
 
     fn curve(points: &[(u32, f64)], slope: f64) -> RelativeBuildTimeCurve {
-        let count_effects = points.iter().map(|&(count, r)| (count, r.ln())).collect();
-        RelativeBuildTimeCurve::new(&count_effects, slope).expect("a measured curve")
+        let measured = points
+            .iter()
+            .map(|&(count, r)| {
+                let effect = BuildTimeEffect {
+                    parallel_count_log_effect: r.ln(),
+                    metric_row_count: 1_000_000_000_000,
+                };
+                (count, effect)
+            })
+            .collect();
+        RelativeBuildTimeCurve::new(&measured, slope, None).expect("a measured curve")
     }
 
     fn jump_at_three_others() -> RelativeBuildTimeCurve {
