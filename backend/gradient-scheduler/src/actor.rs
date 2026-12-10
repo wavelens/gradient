@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use gradient_pool::score::rules::core_saturation::extra_build_gains_too_little;
 use gradient_pool::score::weights::{
     MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
 };
@@ -548,7 +549,27 @@ impl SchedulerCore {
 
     fn can_take_job(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
         self.pool.has_capacity(worker, kind)
-            && (!self.vetoes_all_builds(worker, kind, instance) || self.has_non_build_job(worker))
+            && (!self.vetoes_all_builds(worker, kind, instance)
+                || self.has_non_build_job(worker)
+                || self.can_take_chain_build_over_limit(worker))
+    }
+
+    fn has_no_chain_step_builds_over_limit(&self, worker: &str) -> bool {
+        self.pool
+            .metrics_for(worker)
+            .is_some_and(|metrics| metrics.chain_step_builds_over_limit == 0)
+    }
+
+    fn can_take_chain_build_over_limit(&self, worker: &str) -> bool {
+        if !self.has_no_chain_step_builds_over_limit(worker) {
+            return false;
+        }
+        let (authorized, caps) = self.auth_and_caps(worker);
+        self.tracker.has_ready_build(
+            &authorized,
+            caps.as_ref(),
+            self.pool.worker_local_store_bloom_filter(worker),
+        )
     }
 
     fn vetoes_all_builds(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
@@ -602,6 +623,14 @@ impl SchedulerCore {
             return;
         }
         let reserved_cpu_millicores = self.expected_millicores_on(worker, job);
+        let chain_step_over_throughput_limit = job.is_chain_step()
+            && self.pool.metrics_for(worker).is_some_and(|metrics| {
+                let ctx = WorkerContext {
+                    worker_id: Some(worker),
+                    ..WorkerContext::default()
+                };
+                extra_build_gains_too_little(&metrics, &ctx, &self.latest_instance_snapshot)
+            });
         self.pool.assign_job(
             worker,
             job_id,
@@ -610,6 +639,9 @@ impl SchedulerCore {
             reserved_cpu_millicores,
             expected_end,
         );
+        if chain_step_over_throughput_limit {
+            self.pool.mark_job_over_throughput_limit(worker, job_id);
+        }
     }
 
     fn expected_millicores_on(&self, worker: &str, job: &PendingJob) -> u32 {
@@ -1081,7 +1113,8 @@ impl SchedulerCore {
                         .reservation
                         .as_ref()
                         .is_some_and(|r| r.holds(other, *slot))
-                    && !self.vetoes_all_builds(other, kind, instance)
+                    && (!self.vetoes_all_builds(other, kind, instance)
+                        || self.has_no_chain_step_builds_over_limit(other))
             })
             .map(|(other, _)| other.to_owned())
             .collect()
@@ -2198,18 +2231,67 @@ mod tests {
     }
 
     #[test]
-    fn only_idle_workers_below_their_parallel_build_limit_can_score_higher() {
+    fn idle_workers_score_higher_until_they_run_a_build_past_their_limit() {
         let instance = eight_percent_slowdown();
-        let idle_others = |running| {
-            core_with_running_builds(running).other_idle_build_worker_ids(
-                "w2",
-                &JobKind::Build,
-                &instance,
-            )
+        let idle_others = |core: &SchedulerCore| {
+            core.other_idle_build_worker_ids("w2", &JobKind::Build, &instance)
         };
+        let mut at_limit = core_with_running_builds(10);
 
-        assert_eq!(idle_others(9), ["w1"]);
-        assert!(idle_others(10).is_empty());
+        assert_eq!(idle_others(&core_with_running_builds(9)), ["w1"]);
+        assert_eq!(idle_others(&at_limit), ["w1"]);
+
+        at_limit
+            .pool
+            .mark_job_over_throughput_limit("w1", "build:0");
+        assert!(idle_others(&at_limit).is_empty());
+    }
+
+    #[test]
+    fn a_saturated_worker_takes_one_chain_step_it_holds_the_inputs_for() {
+        let mut core = core_with_running_builds(10);
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w1",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        let inputs: Arc<[_]> = hashes
+            .iter()
+            .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                store_path_bloom_filter_probe_words:
+                    gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                nar_size: 33_000_000,
+            })
+            .collect();
+        let chain_steps: Vec<String> = (0..2)
+            .map(|_| {
+                pending_build(&mut core, 1_000, |job| {
+                    job.chain = gradient_pool::score::ChainRank {
+                        priority: 1.0,
+                        is_chain_step: true,
+                    };
+                    job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                        Arc::clone(&inputs);
+                })
+            })
+            .collect();
+
+        assert!(
+            core.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
+                .contains_key("w1")
+        );
+        let taken = assigned_build_with(&mut core, "w1", &eight_percent_slowdown());
+        assert!(taken.is_some_and(|job_id| chain_steps.contains(&job_id)));
+        assert_eq!(
+            core.pool
+                .metrics_for("w1")
+                .map(|m| m.chain_step_builds_over_limit),
+            Some(1)
+        );
+        assert_eq!(
+            assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
+            None
+        );
     }
 
     #[test]

@@ -29,8 +29,7 @@ use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::build_time_longest_chain::{
     EvaluationCriticalPathCache, all_cached_evaluations, critical_path_and_rank,
-    derivation_rank_map, estimated_build_seconds, refresh_critical_paths,
-    update_pending_build_rank,
+    derivation_rank_map, refresh_critical_paths, update_pending_build_rank,
 };
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
@@ -39,7 +38,7 @@ use crate::pending_job_input_store_paths::{
 };
 use crate::scoring::Scoring;
 use gradient_entity::store_path_mapping::StorePathMapper;
-use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey};
+use gradient_pool::estimate::{BuildEstimate, DerivationTraits, GroupKey, estimated_build_seconds};
 use gradient_wire::types::{
     BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CacheInfo, DerivationOutput, Realisation,
     RequiredPath,

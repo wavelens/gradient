@@ -49,6 +49,7 @@ pub struct AssignedJob {
     pub observed_ram_mb: u64,
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
+    pub allowed_over_limit: bool,
 }
 
 fn lower_by_held(capacity: &mut GuestCapacity, held: &GuestSize) {
@@ -114,6 +115,15 @@ impl WorkerShared {
         self.assigned_jobs
             .values()
             .filter(|job| job.runs_build)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn assigned_over_limit_jobs(&self) -> u32 {
+        self.assigned_jobs
+            .values()
+            .filter(|job| job.allowed_over_limit)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)

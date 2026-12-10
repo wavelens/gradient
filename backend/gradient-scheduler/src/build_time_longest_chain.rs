@@ -7,16 +7,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gradient_pool::estimate::BuildEstimate;
+use gradient_pool::estimate::estimated_build_seconds;
 use gradient_pool::score::ChainRank;
-use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_types::ids::{DerivationId, EvaluationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
 use tracing::warn;
 
 use crate::jobs::PendingBuildJob;
-
-const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
 pub fn critical_path_seconds(
     own_secs: &HashMap<DerivationId, f64>,
@@ -86,12 +83,6 @@ fn dependent_counts(
         *counts.entry(*dependency).or_insert(0) += 1;
     }
     counts
-}
-
-pub(crate) fn estimated_build_seconds(estimate: &BuildEstimate) -> f64 {
-    estimate
-        .build_ms(REFERENCE_CORES)
-        .map_or(1.0, |ms| ms / MILLISECONDS_PER_SECOND)
 }
 
 gradient_db::sql_fn! {
