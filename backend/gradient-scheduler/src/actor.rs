@@ -977,7 +977,7 @@ impl SchedulerCore {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
-        let idle_ids = self.other_idle_build_worker_ids(worker, kind);
+        let idle_ids = self.other_idle_build_worker_ids(worker, kind, &instance);
         let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
         let higher_scoring_workers_with_access: Vec<_> = idle_ids
             .into_iter()
@@ -1048,7 +1048,12 @@ impl SchedulerCore {
         }
     }
 
-    fn other_idle_build_worker_ids(&self, worker: &str, kind: &JobKind) -> Vec<String> {
+    fn other_idle_build_worker_ids(
+        &self,
+        worker: &str,
+        kind: &JobKind,
+        instance: &InstanceContext,
+    ) -> Vec<String> {
         use crate::cluster::SlotKind;
 
         if !matches!(kind, JobKind::Build) {
@@ -1063,6 +1068,7 @@ impl SchedulerCore {
                         .reservation
                         .as_ref()
                         .is_some_and(|r| r.holds(other, *slot))
+                    && !self.vetoes_all_builds(other, kind, instance)
             })
             .map(|(other, _)| other.to_owned())
             .collect()
@@ -2169,6 +2175,21 @@ mod tests {
         core.idle
             .record(worker, crate::cluster::SlotKind::Build, Instant::now());
         pending_heavy_build(core, 1_000);
+    }
+
+    #[test]
+    fn only_idle_workers_below_their_parallel_build_limit_can_score_higher() {
+        let instance = eight_percent_slowdown();
+        let idle_others = |running| {
+            core_with_running_builds(running).other_idle_build_worker_ids(
+                "w2",
+                &JobKind::Build,
+                &instance,
+            )
+        };
+
+        assert_eq!(idle_others(9), ["w1"]);
+        assert!(idle_others(10).is_empty());
     }
 
     #[test]
