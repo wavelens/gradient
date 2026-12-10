@@ -16703,13 +16703,13 @@ paths:
           type: string
       responses:
         '302':
-          description: Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz`
+          description: Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.zst`
         default:
           $ref: '#/components/responses/Error'
       security:
       - {}
       - cacheBasic: []
-  /channel/{project}/{task}/updates/{update}/nixexprs.tar.xz:
+  /channel/{project}/{task}/updates/{update}/nixexprs.tar.zst:
     get:
       tags:
       - nix-channel
@@ -16736,7 +16736,7 @@ paths:
         '200':
           description: Tarball stream
           content:
-            application/x-xz:
+            application/zstd:
               schema:
                 $ref: '#/components/schemas/Binary'
         '304':

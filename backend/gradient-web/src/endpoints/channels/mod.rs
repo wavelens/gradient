@@ -43,7 +43,7 @@ pub(crate) fn task_channel_url(serve_url: &str, project: &str, task: &str) -> St
 }
 
 pub(crate) fn channel_update_tarball_url(channel_url: &str, update: ChannelUpdateId) -> String {
-    format!("{channel_url}/updates/{update}/nixexprs.tar.xz")
+    format!("{channel_url}/updates/{update}/nixexprs.tar.zst")
 }
 
 pub(crate) fn channel_branch_evaluation_from_parts(
@@ -186,7 +186,7 @@ pub async fn get_channel_task_state(
     summary = "Channel tarball",
     description = "The response is a 302 redirect to the tarball URL of the current update. That URL never changes. A flake can lock that URL in the tarball input through the `Link: <url>; rel=\"immutable\"` header.",
     params(TaskPath),
-    responses((status = FOUND, description = "Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz`"), WebError)
+    responses((status = FOUND, description = "Redirect to `/channel/{project}/{task}/updates/{update}/nixexprs.tar.zst`"), WebError)
 )]
 pub async fn redirect_to_current_tarball(
     state: State<Arc<ServerState>>,
@@ -257,14 +257,14 @@ pub async fn get_channel_git_revision(
 
 #[utoipa::path(
     get,
-    path = "/channel/{project}/{task}/updates/{update}/nixexprs.tar.xz",
+    path = "/channel/{project}/{task}/updates/{update}/nixexprs.tar.zst",
     operation_id = "getChannelUpdateTarball",
     tag = "nix-channel",
     summary = "Channel update tarball",
     description = "URLs of this form return the stored tarball of one channel update. The bytes at this URL never change. Retention policies store tarballs for the latest 20 updates. Older updates return 410.",
     params(("project" = String, Path), ("task" = String, Path), ("update" = ChannelUpdateId, Path)),
     responses(
-        (status = OK, description = "Tarball stream", body = Binary, content_type = "application/x-xz"),
+        (status = OK, description = "Tarball stream", body = Binary, content_type = "application/zstd"),
         (status = NOT_MODIFIED, description = "`If-None-Match` names this update"),
         WebError
     )
@@ -314,7 +314,7 @@ pub async fn stream_channel_update_tarball(
     Response::builder()
         .header(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-xz"),
+            HeaderValue::from_static("application/zstd"),
         )
         .header(header::CONTENT_LENGTH, size)
         .header(header::ETAG, etag)
