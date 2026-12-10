@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gradient_pool::score::{
-    BuildEstimate, RelativeBuildTimeCurve, StorageTransferCost, SubstituteCost,
+    BuildEstimate, BuildTimeEffect, RelativeBuildTimeCurve, StorageTransferCost, SubstituteCost,
 };
 use gradient_types::ids::TaskId;
 use gradient_wire::types::{FlakeStep, JobPhase};
@@ -562,7 +562,9 @@ gradient_db::sql! {
 }
 
 const MIN_ROWS_PER_PARALLEL_BUILD_COUNT: i64 = 10;
-fn fit_build_time_by_running_builds(cells: &[BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
+fn fit_build_time_by_running_builds(
+    cells: &[BuildTimeByRunningBuildsRow],
+) -> BTreeMap<u32, BuildTimeEffect> {
     let cells = keep_lowest_count_component(drop_sparse_cells(cells));
     estimate_count_effects(&cells)
 }
@@ -623,7 +625,9 @@ fn keep_lowest_count_component(
         .collect()
 }
 
-fn estimate_count_effects(cells: &[&BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
+fn estimate_count_effects(
+    cells: &[&BuildTimeByRunningBuildsRow],
+) -> BTreeMap<u32, BuildTimeEffect> {
     let counts: BTreeSet<u32> = cells.iter().map(|c| c.concurrent_build_count()).collect();
     let counts: Vec<u32> = counts.into_iter().collect();
     let Some((&lowest, unknown_other_counts)) = counts.split_first() else {
@@ -643,7 +647,6 @@ fn estimate_count_effects(cells: &[&BuildTimeByRunningBuildsRow]) -> BTreeMap<u3
             .push(cell);
     }
 
-    // Package effects drop out analytically. The resulting system is L·β = b. L is a Laplacian over counts weighted by row counts.
     let unknowns = unknown_other_counts.len();
     let mut weighted_count_laplacian = vec![vec![0.0; unknowns]; unknowns];
     let mut right_hand_side = vec![0.0; unknowns];
@@ -676,8 +679,21 @@ fn estimate_count_effects(cells: &[&BuildTimeByRunningBuildsRow]) -> BTreeMap<u3
     let Some(effects) = solve_linear_system(weighted_count_laplacian, right_hand_side) else {
         return BTreeMap::new();
     };
+    let mut rows_by_count: HashMap<u32, u64> = HashMap::new();
+    for cell in cells {
+        *rows_by_count
+            .entry(cell.concurrent_build_count())
+            .or_default() += u64::try_from(cell.row_count).unwrap_or_default();
+    }
     std::iter::once((lowest, 0.0))
         .chain(unknown_other_counts.iter().copied().zip(effects))
+        .map(|(count, parallel_count_log_effect)| {
+            let effect = BuildTimeEffect {
+                parallel_count_log_effect,
+                metric_row_count: rows_by_count[&count],
+            };
+            (count, effect)
+        })
         .collect()
 }
 
@@ -708,7 +724,7 @@ fn solve_linear_system(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Option<V
     Some(solution)
 }
 
-fn fit_relative_build_time_slopes(
+fn build_relative_build_time_curves(
     mut learned: LearnedBuildSlopes,
     rows: Vec<BuildTimeByRunningBuildsRow>,
 ) -> LearnedBuildSlopes {
@@ -721,30 +737,34 @@ fn fit_relative_build_time_slopes(
             .push(row);
     }
     let fleet_parallel_slowdown = learned.fallback_slowdown_per_extra_build;
+    let fleet_curve = rows_by_worker.remove(&None).and_then(|cells| {
+        RelativeBuildTimeCurve::new(
+            &fit_build_time_by_running_builds(&cells),
+            fleet_parallel_slowdown.unwrap_or(0.0),
+            None,
+        )
+    });
     for (worker_id, cells) in rows_by_worker {
-        let count_effects = fit_build_time_by_running_builds(&cells);
-        match worker_id {
-            Some(worker_id) => {
-                let slope = learned
-                    .contention_per_worker
-                    .get(&worker_id)
-                    .copied()
-                    .or(fleet_parallel_slowdown)
-                    .unwrap_or(0.0);
-                if let Some(curve) = RelativeBuildTimeCurve::new(&count_effects, slope) {
-                    learned
-                        .measured_relative_build_time_per_worker
-                        .insert(worker_id, curve);
-                }
-            }
-            None => {
-                learned.fallback_measured_relative_build_time = RelativeBuildTimeCurve::new(
-                    &count_effects,
-                    fleet_parallel_slowdown.unwrap_or(0.0),
-                );
-            }
+        let Some(worker_id) = worker_id else {
+            continue;
+        };
+        let slope = learned
+            .contention_per_worker
+            .get(&worker_id)
+            .copied()
+            .or(fleet_parallel_slowdown)
+            .unwrap_or(0.0);
+        if let Some(curve) = RelativeBuildTimeCurve::new(
+            &fit_build_time_by_running_builds(&cells),
+            slope,
+            fleet_curve.as_ref(),
+        ) {
+            learned
+                .measured_relative_build_time_per_worker
+                .insert(worker_id, curve);
         }
     }
+    learned.fallback_measured_relative_build_time = fleet_curve;
     learned
 }
 
@@ -764,7 +784,7 @@ async fn concurrent_build_slowdown_fit(
     )
     .all(db)
     .await?;
-    Ok(fit_relative_build_time_slopes(
+    Ok(build_relative_build_time_curves(
         learned_build_slopes(rows),
         cells,
     ))
@@ -1900,7 +1920,10 @@ mod tests {
             cell("openssl", 8, 10, 540_000.0),
         ]);
 
-        let relative = |count| (effects[&count] - effects[&0]).exp();
+        let relative = |count| {
+            (effects[&count].parallel_count_log_effect - effects[&0].parallel_count_log_effect)
+                .exp()
+        };
         assert!((relative(4) - 1.4).abs() < 1e-3, "r(4) = {}", relative(4));
         assert!((relative(8) - 1.8).abs() < 1e-3, "r(8) = {}", relative(8));
     }
@@ -1931,8 +1954,8 @@ mod tests {
         cell(pname, others as i32, rows, slowed(alone_ms, others))
     }
 
-    fn relative(effects: &BTreeMap<u32, f64>, count: u32, base: u32) -> f64 {
-        (effects[&count] - effects[&base]).exp()
+    fn relative(effects: &BTreeMap<u32, BuildTimeEffect>, count: u32, base: u32) -> f64 {
+        (effects[&count].parallel_count_log_effect - effects[&base].parallel_count_log_effect).exp()
     }
 
     #[test]
