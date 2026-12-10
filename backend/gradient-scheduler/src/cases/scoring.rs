@@ -1736,6 +1736,7 @@ async fn a_pass_refresh_keeps_cached_evaluations_outside_the_pass() {
         &case.db.connection(),
         &cache,
         &every_cached,
+        crate::build_time_longest_chain::CriticalPathRecomputeRule::RecomputeAll,
         |derivations, _| async move { Ok(derivations.into_iter().map(|d| (d, 1.0)).collect()) },
     )
     .await
@@ -1755,6 +1756,7 @@ async fn derivations_estimated_on_refresh(
         &case.db.connection(),
         cache,
         &HashMap::from([(e, gradient_entity::ids::ProjectId::now_v7())]),
+        crate::build_time_longest_chain::CriticalPathRecomputeRule::NewOrIncreasedBuildCount,
         |derivations, _| {
             estimated.lock().extend(derivations.iter().copied());
             async move { Ok(derivations.into_iter().map(|d| (d, 1.0)).collect()) }

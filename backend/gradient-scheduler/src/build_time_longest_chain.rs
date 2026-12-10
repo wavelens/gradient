@@ -5,7 +5,6 @@
  */
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::estimated_build_seconds;
 use gradient_pool::score::ChainRank;
@@ -160,17 +159,20 @@ async fn unfinished_build_derivations_of_evaluation(
         .collect()
 }
 
-const MIN_CRITICAL_PATH_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(10);
 const BUILD_GROWTH_RECOMPUTE_FRACTION: f64 = 0.05;
 
 pub(crate) struct EvaluationCriticalPath {
     project_id: ProjectId,
     build_count: usize,
-    recomputed_at: Instant,
     estimated_build_seconds: HashMap<DerivationId, f64>,
     critical_path_seconds: HashMap<DerivationId, f64>,
     longest_remaining_chain: f64,
     longest_chain_seen: f64,
+    longest_chain_changed: bool,
+}
+
+fn longest_of(critical_path_seconds: &HashMap<DerivationId, f64>) -> f64 {
+    critical_path_seconds.values().copied().fold(0.0, f64::max)
 }
 
 impl EvaluationCriticalPath {
@@ -181,43 +183,83 @@ impl EvaluationCriticalPath {
         estimated_build_seconds: HashMap<DerivationId, f64>,
         critical_path_seconds: HashMap<DerivationId, f64>,
     ) -> Self {
-        let longest_remaining_chain = critical_path_seconds.values().copied().fold(0.0, f64::max);
+        let longest_remaining_chain = longest_of(&critical_path_seconds);
         let longest_chain_seen = previous
             .map_or(0.0, |previous| previous.longest_chain_seen)
             .max(longest_remaining_chain);
         Self {
             project_id,
             build_count,
-            recomputed_at: Instant::now(),
             estimated_build_seconds,
             critical_path_seconds,
             longest_remaining_chain,
             longest_chain_seen,
+            longest_chain_changed: false,
         }
+    }
+
+    fn remove_derivation_recompute_chain(&mut self, derivation: DerivationId) {
+        self.estimated_build_seconds.remove(&derivation);
+        let Some(seconds) = self.critical_path_seconds.remove(&derivation) else {
+            return;
+        };
+        if seconds < self.longest_remaining_chain {
+            return;
+        }
+        let longest = longest_of(&self.critical_path_seconds);
+        self.longest_chain_changed |= longest != self.longest_remaining_chain;
+        self.longest_remaining_chain = longest;
     }
 }
 
 pub(crate) type EvaluationCriticalPathCache =
     gradient_util::sync::Mutex<HashMap<EvaluationId, EvaluationCriticalPath>>;
 
+pub(crate) fn remove_finished_derivation_from_cache(
+    cache: &EvaluationCriticalPathCache,
+    derivation: DerivationId,
+) {
+    for entry in cache.lock().values_mut() {
+        entry.remove_derivation_recompute_chain(derivation);
+    }
+}
+
+pub(crate) fn take_changed_evaluations(
+    cache: &EvaluationCriticalPathCache,
+) -> HashSet<EvaluationId> {
+    cache
+        .lock()
+        .iter_mut()
+        .filter_map(|(evaluation, entry)| {
+            std::mem::take(&mut entry.longest_chain_changed).then_some(*evaluation)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CriticalPathRecomputeRule {
+    NewOrIncreasedBuildCount,
+    RecomputeAll,
+}
+
 fn critical_path_needs_recompute(
     entry: Option<&EvaluationCriticalPath>,
     named: usize,
-    now: Instant,
+    rule: CriticalPathRecomputeRule,
 ) -> bool {
-    let Some(entry) = entry else {
+    let (Some(entry), CriticalPathRecomputeRule::NewOrIncreasedBuildCount) = (entry, rule) else {
         return true;
     };
     let grown_fraction =
         named.saturating_sub(entry.build_count) as f64 / entry.build_count.max(1) as f64;
     grown_fraction > BUILD_GROWTH_RECOMPUTE_FRACTION
-        || now.duration_since(entry.recomputed_at) >= MIN_CRITICAL_PATH_RECOMPUTE_INTERVAL
 }
 
 pub(crate) async fn refresh_critical_paths<OwnSeconds>(
     db: &impl ConnectionTrait,
     cache: &EvaluationCriticalPathCache,
     evaluations: &HashMap<EvaluationId, ProjectId>,
+    rule: CriticalPathRecomputeRule,
     own_build_seconds: impl Fn(Vec<DerivationId>, ProjectId) -> OwnSeconds,
 ) -> anyhow::Result<HashSet<EvaluationId>>
 where
@@ -231,13 +273,12 @@ where
         !evaluations.contains_key(evaluation) || named_builds.contains_key(evaluation)
     });
 
-    let now = Instant::now();
     let mut recomputed = HashSet::new();
     for (evaluation, project) in evaluations {
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
         };
-        if !critical_path_needs_recompute(cache.lock().get(evaluation), named, now) {
+        if !critical_path_needs_recompute(cache.lock().get(evaluation), named, rule) {
             continue;
         }
         match refresh_critical_path(db, cache, *evaluation, *project, named, &own_build_seconds)
@@ -366,10 +407,22 @@ pub(crate) fn critical_path_and_rank(
     final_build_rank(cached, own_seconds)
 }
 
-pub(crate) fn derivation_rank_map(cache: &EvaluationCriticalPathCache) -> DerivationChainRanks {
+pub(crate) fn derivation_rank_map(
+    cache: &EvaluationCriticalPathCache,
+    evaluations: &HashSet<EvaluationId>,
+) -> DerivationChainRanks {
+    let cache = cache.lock();
+    let derivations: HashSet<DerivationId> = evaluations
+        .iter()
+        .filter_map(|evaluation| cache.get(evaluation))
+        .flat_map(|entry| entry.critical_path_seconds.keys().copied())
+        .collect();
     let mut ranks = DerivationChainRanks::new();
-    for entry in cache.lock().values() {
+    for entry in cache.values() {
         for (derivation, seconds) in &entry.critical_path_seconds {
+            if !derivations.contains(derivation) {
+                continue;
+            }
             let rank = derivation_seconds_and_chain_rank(entry, *seconds);
             ranks
                 .entry(*derivation)
@@ -381,9 +434,10 @@ pub(crate) fn derivation_rank_map(cache: &EvaluationCriticalPathCache) -> Deriva
 }
 
 pub(crate) fn update_pending_build_rank(build: &mut PendingBuildJob, ranks: &DerivationChainRanks) {
-    let own_seconds = estimated_build_seconds(&build.estimate);
-    (build.critical_path_seconds, build.chain) =
-        final_build_rank(ranks.get(&build.derivation).copied(), own_seconds);
+    if let Some(cached) = ranks.get(&build.derivation) {
+        let own_seconds = estimated_build_seconds(&build.estimate);
+        (build.critical_path_seconds, build.chain) = final_build_rank(Some(*cached), own_seconds);
+    }
 }
 
 #[cfg(test)]
@@ -398,19 +452,6 @@ mod tests {
         pairs.iter().copied().collect()
     }
 
-    fn computed_for(build_count: usize, recomputed_at: Instant) -> EvaluationCriticalPath {
-        EvaluationCriticalPath {
-            recomputed_at,
-            ..EvaluationCriticalPath::new(
-                None,
-                ProjectId::now_v7(),
-                build_count,
-                HashMap::new(),
-                HashMap::new(),
-            )
-        }
-    }
-
     fn cache_of(
         entries: impl IntoIterator<Item = (EvaluationId, EvaluationCriticalPath)>,
     ) -> EvaluationCriticalPathCache {
@@ -418,21 +459,109 @@ mod tests {
     }
 
     #[test]
-    fn an_evaluation_without_critical_paths_is_computed_at_once() {
-        assert!(critical_path_needs_recompute(None, 1, Instant::now()));
+    fn cache_recomputes_on_new_growth_or_always() {
+        use CriticalPathRecomputeRule::{NewOrIncreasedBuildCount, RecomputeAll};
+        let entry = EvaluationCriticalPath::new(
+            None,
+            ProjectId::now_v7(),
+            1000,
+            HashMap::new(),
+            HashMap::new(),
+        );
+
+        assert!(critical_path_needs_recompute(
+            None,
+            1,
+            NewOrIncreasedBuildCount
+        ));
+        assert!(!critical_path_needs_recompute(
+            Some(&entry),
+            1000,
+            NewOrIncreasedBuildCount
+        ));
+        assert!(!critical_path_needs_recompute(
+            Some(&entry),
+            1050,
+            NewOrIncreasedBuildCount
+        ));
+        assert!(critical_path_needs_recompute(
+            Some(&entry),
+            1051,
+            NewOrIncreasedBuildCount
+        ));
+        assert!(critical_path_needs_recompute(
+            Some(&entry),
+            1000,
+            RecomputeAll
+        ));
     }
 
     #[test]
-    fn recomputes_every_ten_seconds_or_on_growth() {
-        let computed = Instant::now();
-        let entry = computed_for(1000, computed);
-        let after = |secs| computed + Duration::from_secs(secs);
+    fn finish_head_lowers_longest_chain_without_query() {
+        let evaluation = EvaluationId::now_v7();
+        let build = crate::test_jobs::build_job(
+            evaluation,
+            ProjectId::now_v7(),
+            gradient_types::ids::DerivationBuildId::now_v7(),
+        );
+        let step = build.derivation;
+        let head = DerivationId::now_v7();
+        let mut tracker = crate::jobs::JobTracker::new();
+        tracker.add_pending("build:step".into(), crate::jobs::PendingJob::Build(build));
+        let cache = cache_of([(
+            evaluation,
+            critical_path_entry(None, own(&[(head, 200.0), (step, 20.0)])),
+        )]);
+        let is_chain_step =
+            |tracker: &crate::jobs::JobTracker| match tracker.pending_job("build:step") {
+                Some(crate::jobs::PendingJob::Build(build)) => build.chain.is_chain_step,
+                _ => panic!("the step stays queued"),
+            };
+        let rerank = |tracker: &mut crate::jobs::JobTracker| {
+            let ranks = derivation_rank_map(&cache, &take_changed_evaluations(&cache));
+            tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
+        };
+        let all = HashSet::from([evaluation]);
+        let ranks = derivation_rank_map(&cache, &all);
+        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
+        assert!(!is_chain_step(&tracker));
 
-        assert!(critical_path_needs_recompute(Some(&entry), 1000, after(60)));
-        assert!(!critical_path_needs_recompute(Some(&entry), 1000, after(9)));
-        assert!(!critical_path_needs_recompute(Some(&entry), 1050, after(9)));
-        assert!(critical_path_needs_recompute(Some(&entry), 1050, after(10)));
-        assert!(critical_path_needs_recompute(Some(&entry), 1051, after(0)));
+        remove_finished_derivation_from_cache(&cache, head);
+
+        assert_eq!(cache.lock()[&evaluation].longest_remaining_chain, 20.0);
+        assert_eq!(cache.lock()[&evaluation].longest_chain_seen, 200.0);
+        rerank(&mut tracker);
+        assert!(is_chain_step(&tracker));
+        assert!(take_changed_evaluations(&cache).is_empty());
+    }
+
+    #[test]
+    fn shared_derivation_removal_reports_changed_chains() {
+        let [shared, rest, longer] = ids();
+        let [a, b] = std::array::from_fn(|_| EvaluationId::now_v7());
+        let cache = cache_of([
+            (
+                a,
+                critical_path_entry(None, own(&[(shared, 300.0), (rest, 30.0)])),
+            ),
+            (
+                b,
+                critical_path_entry(None, own(&[(shared, 50.0), (longer, 500.0)])),
+            ),
+        ]);
+
+        remove_finished_derivation_from_cache(&cache, shared);
+
+        let cache_entries = cache.lock();
+        assert!(
+            cache_entries
+                .values()
+                .all(|entry| !entry.critical_path_seconds.contains_key(&shared))
+        );
+        assert_eq!(cache_entries[&a].longest_remaining_chain, 30.0);
+        assert_eq!(cache_entries[&b].longest_remaining_chain, 500.0);
+        drop(cache_entries);
+        assert_eq!(take_changed_evaluations(&cache), HashSet::from([a]));
     }
 
     #[test]
@@ -505,7 +634,9 @@ mod tests {
             )
         );
         assert_eq!(
-            derivation_rank_map(&cache).get(&d).copied(),
+            derivation_rank_map(&cache, &HashSet::from([a, b]))
+                .get(&d)
+                .copied(),
             Some(critical_path_and_rank(&cache, d, 1.0))
         );
 
@@ -515,10 +646,15 @@ mod tests {
         assert!((rank.priority - 0.01).abs() < 1e-9);
         assert!(!rank.is_chain_step);
         assert_eq!(
-            derivation_rank_map(&cache).get(&d).copied(),
+            derivation_rank_map(&cache, &HashSet::from([b]))
+                .get(&d)
+                .copied(),
             Some((seconds, rank))
         );
-        assert_eq!(derivation_rank_map(&cache).get(&elsewhere), None);
+        assert_eq!(
+            derivation_rank_map(&cache, &HashSet::from([b])).get(&elsewhere),
+            None
+        );
 
         assert_eq!(
             critical_path_and_rank(&cache, elsewhere, 5.0),
@@ -548,12 +684,12 @@ mod tests {
 
         let recomputed = critical_path_entry(Some(&stale), own(&[(step, 20.0)]));
         cache.lock().insert(evaluation, stale);
-        let ranks = derivation_rank_map(&cache);
+        let ranks = derivation_rank_map(&cache, &HashSet::from([evaluation]));
         tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
         assert!(!is_chain_step(&tracker));
 
         cache.lock().insert(evaluation, recomputed);
-        let ranks = derivation_rank_map(&cache);
+        let ranks = derivation_rank_map(&cache, &HashSet::from([evaluation]));
         tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
         assert!(is_chain_step(&tracker));
     }
