@@ -6,7 +6,7 @@
 
 use crate::score::context::InstanceContext;
 use crate::score::rule::{JobContext, ScoreRule, WorkerContext};
-use crate::score::weights::{CRITICAL_PATH_SCORE_CAP, CRITICAL_PATH_WAIT_TIME_GAIN};
+use crate::score::weights::CRITICAL_PATH_SCORE_CAP;
 
 #[derive(Debug)]
 pub struct CriticalPathRule;
@@ -22,12 +22,11 @@ impl ScoreRule for CriticalPathRule {
         _worker: &WorkerContext<'_>,
         _instance: &InstanceContext,
     ) -> f64 {
-        let seconds = job.job.build().map_or(0.0, |b| b.critical_path_seconds());
-        (CRITICAL_PATH_WAIT_TIME_GAIN * seconds).min(CRITICAL_PATH_SCORE_CAP)
+        CRITICAL_PATH_SCORE_CAP * job.job.build().map_or(0.0, |b| b.chain_priority())
     }
 
     fn description(&self) -> &'static str {
-        "The score can increase with the estimated build time in seconds of the longest chain of unfinished builds that wait on this build (itself included). The scheduler can then start the build with the most work waiting on it first. A cap lower than the priority lift of the Quality of Service rule can keep user-prioritized builds prioritized."
+        "Scores follow each build's share of the longest remaining chain in the evaluation, counted from that build. A larger share can give a higher score. A depth weight can also multiply the score. That depth weight can equal 1 at 2 minutes for the longest chain seen in the evaluation. The scheduler can then start steps of long chains earlier, up to chain completion. Shallow evaluations show little improvement. A cap can preserve the priority of user-prioritized builds. Set the cap below the priority boost from the Quality of Service rule."
     }
 }
 
@@ -35,11 +34,11 @@ impl ScoreRule for CriticalPathRule {
 mod tests {
     use super::*;
     use crate::estimate::NO_ESTIMATE;
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{ChainRank, ScoredJob};
     use crate::score::rules::qos::QosRule;
     use gradient_types::ids::ProjectId;
 
-    fn build_job(critical_path_seconds: f64) -> ScoredJob<'static> {
+    fn build_job(chain: ChainRank) -> ScoredJob<'static> {
         ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
@@ -48,9 +47,16 @@ mod tests {
             false,
             None,
             None,
-            critical_path_seconds,
             &NO_ESTIMATE,
         )
+        .with_chain_rank(chain)
+    }
+
+    fn chain_rank(priority: f64) -> ChainRank {
+        ChainRank {
+            priority,
+            is_chain_step: false,
+        }
     }
 
     fn score(job: &ScoredJob<'_>) -> f64 {
@@ -62,15 +68,15 @@ mod tests {
     }
 
     #[test]
-    fn points_grow_with_seconds_and_cap() {
-        assert!(score(&build_job(3.0)) < score(&build_job(300.0)));
-        assert_eq!(score(&build_job(1.0e9)), CRITICAL_PATH_SCORE_CAP);
-        assert_eq!(score(&build_job(2.0e9)), CRITICAL_PATH_SCORE_CAP);
+    fn points_are_the_cap_times_chain_priority() {
+        assert_eq!(score(&build_job(chain_rank(0.0))), 0.0);
+        assert_eq!(score(&build_job(chain_rank(0.5))), 1000.0);
+        assert_eq!(score(&build_job(chain_rank(1.0))), CRITICAL_PATH_SCORE_CAP);
     }
 
     #[test]
     fn prioritized_build_still_wins() {
-        let job = build_job(1.0e9);
+        let job = build_job(chain_rank(1.0));
         let ctx = JobContext {
             job: &job,
             prioritized: true,

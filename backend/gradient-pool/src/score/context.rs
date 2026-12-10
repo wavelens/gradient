@@ -306,7 +306,6 @@ pub struct ScoredBuild<'a> {
     pub pname: Option<&'a str>,
     pub build_kind: BuildSpecKind,
     closure_size: Option<i64>,
-    critical_path_seconds: f64,
     chain: ChainRank,
     estimate: &'a BuildEstimate,
 }
@@ -316,10 +315,6 @@ pub fn is_derivation_build(kind: BuildSpecKind, outputs_present: bool) -> bool {
 }
 
 impl<'a> ScoredBuild<'a> {
-    pub fn critical_path_seconds(&self) -> f64 {
-        self.critical_path_seconds
-    }
-
     pub fn chain_priority(&self) -> f64 {
         self.chain.priority
     }
@@ -381,7 +376,6 @@ impl<'a> ScoredJob<'a> {
         is_fixed_output: bool,
         pname: Option<&'a str>,
         closure_size: Option<i64>,
-        critical_path_seconds: f64,
         estimate: &'a BuildEstimate,
     ) -> Self {
         Self {
@@ -394,7 +388,6 @@ impl<'a> ScoredJob<'a> {
                 pname,
                 build_kind: BuildSpecKind::Build,
                 closure_size,
-                critical_path_seconds,
                 chain: ChainRank::default(),
                 estimate,
             }),

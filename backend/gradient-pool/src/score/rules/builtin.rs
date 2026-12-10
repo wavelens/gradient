@@ -108,7 +108,6 @@ mod tests {
             false,
             None,
             None,
-            0.0,
             &NO_ESTIMATE,
         )
     }

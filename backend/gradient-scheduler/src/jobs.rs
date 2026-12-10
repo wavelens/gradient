@@ -1682,7 +1682,6 @@ impl JobTracker {
                 b.is_fixed_output,
                 b.pname.as_deref(),
                 b.closure_size,
-                b.critical_path_seconds,
                 &b.estimate,
             )
             .with_build_spec_kind(b.job.build.kind)
@@ -5519,11 +5518,11 @@ mod tests {
         assert_eq!(take_build(&mut tracker, "w1", None, &busy), None);
     }
 
-    fn build_with_critical_path(critical_path_seconds: f64, waited_secs: i64) -> PendingJob {
+    fn build_with_chain_rank(chain: ChainRank, waited_secs: i64) -> PendingJob {
         let PendingJob::Build(mut build) = build_job(ProjectId::now_v7(), vec![]) else {
             unreachable!("build_job builds a build");
         };
-        build.critical_path_seconds = critical_path_seconds;
+        build.chain = chain;
         build.ready_at = gradient_types::now() - chrono::Duration::seconds(waited_secs);
         PendingJob::Build(build)
     }
@@ -5534,10 +5533,13 @@ mod tests {
         for leaf in 0..200 {
             tracker.add_pending(
                 format!("build:leaf{leaf}"),
-                build_with_critical_path(3.0, 60),
+                build_with_chain_rank(ChainRank::of(3.0, 2500.0, 2500.0), 60),
             );
         }
-        tracker.add_pending("build:chain".into(), build_with_critical_path(2500.0, 0));
+        tracker.add_pending(
+            "build:chain".into(),
+            build_with_chain_rank(ChainRank::of(2500.0, 2500.0, 2500.0), 0),
+        );
 
         assert_eq!(
             take_build(&mut tracker, "w1", None, &[]).as_deref(),

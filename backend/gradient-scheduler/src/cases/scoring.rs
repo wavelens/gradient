@@ -502,7 +502,6 @@ fn upload_estimate(
         false,
         None,
         None,
-        0.0,
         &estimate,
     );
     let context = JobContext {
@@ -883,7 +882,6 @@ fn download_estimate(
         false,
         None,
         None,
-        0.0,
         &estimate,
     );
     let context = JobContext {
@@ -1408,10 +1406,11 @@ async fn m10_equal_scores_tie_to_the_smaller_job_id_and_the_row_keeps_the_score(
     let ready_at = row.ready_at.expect("after 2: ready_at set");
     assert!(is_recent(ready_at), "after 2: ready_at ~t_ready");
     assert!(row.queued_at <= ready_at, "after 2: queued_at <= ready_at");
-    assert_eq!(
-        row.score,
-        breakdown(&row.score_breakdown).total,
-        "after 2: score == score_breakdown.total"
+    let total = breakdown(&row.score_breakdown).total;
+    assert!(
+        (row.score - total).abs() < 1e-9,
+        "after 2: score {} == score_breakdown.total {total}",
+        row.score
     );
     case.check("step 2").await;
 

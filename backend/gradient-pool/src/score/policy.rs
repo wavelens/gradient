@@ -200,7 +200,7 @@ pub fn policy_for(policy: gradient_types::ScoringPolicy) -> std::sync::Arc<dyn S
 mod tests {
     use super::*;
     use crate::estimate::{BuildEstimate, NO_ESTIMATE};
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{ChainRank, ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
     use gradient_types::now;
 
@@ -213,7 +213,6 @@ mod tests {
             false,
             None,
             None,
-            0.0,
             &NO_ESTIMATE,
         )
     }
@@ -274,9 +273,12 @@ mod tests {
             false,
             None,
             None,
-            1.0e9,
             &NO_ESTIMATE,
-        );
+        )
+        .with_chain_rank(ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        });
         let plain = scored_job("x86_64-linux");
         let score = |ctx: JobContext<'_>| policy.score(&ctx, &w, &InstanceContext::default());
 
@@ -346,7 +348,6 @@ mod tests {
             false,
             None,
             None,
-            0.0,
             &estimate,
         );
         let on = |missing_count, missing_nar_size| JobContext {
@@ -392,7 +393,6 @@ mod tests {
             false,
             None,
             None,
-            0.0,
             &estimate,
         );
         let on = |outputs_present, missing_count, missing_nar_size| JobContext {
@@ -460,40 +460,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_leaf_at_the_wait_cap_outranks_a_fresh_capped_chain_step() {
+    fn score(rank: ChainRank, waited_secs: i64, instance: &InstanceContext) -> f64 {
         let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
         let archs = vec!["x86_64-linux".to_string()];
         let feats: Vec<String> = vec![];
-        let w = worker_ctx(&archs, &feats);
         let n = now();
-        let build = |critical_path_seconds| {
-            ScoredJob::new_build(
-                "job",
-                ProjectId::now_v7(),
-                "x86_64-linux",
-                false,
-                false,
-                None,
-                None,
-                critical_path_seconds,
-                &NO_ESTIMATE,
-            )
-        };
-        let (leaf, chain_step) = (build(3.0), build(1.0e9));
-        let ctx = |job, waited_secs| JobContext {
-            job,
+        let job = ScoredJob::new_build(
+            "job",
+            ProjectId::now_v7(),
+            "x86_64-linux",
+            false,
+            false,
+            None,
+            None,
+            &NO_ESTIMATE,
+        )
+        .with_chain_rank(rank);
+        let ctx = JobContext {
+            job: &job,
             now: n,
             queued_at: n - chrono::Duration::seconds(waited_secs),
             ready_at: n - chrono::Duration::seconds(waited_secs),
             ..Default::default()
         };
+        policy.score(&ctx, &worker_ctx(&archs, &feats), instance)
+    }
+
+    #[test]
+    fn a_leaf_at_the_wait_cap_outranks_a_fresh_capped_chain_step() {
+        let chain_step = ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        };
+        let leaf = ChainRank::of(3.0, 3.0, 645.0);
         let instance = InstanceContext::default();
 
-        let leaf_score = policy.score(&ctx(&leaf, 4000), &w, &instance);
-        let chain_step_score = policy.score(&ctx(&chain_step, 0), &w, &instance);
+        assert!(score(leaf, 4000, &instance) > score(chain_step, 0, &instance));
+    }
 
-        assert!(leaf_score > chain_step_score);
+    #[test]
+    fn chain_steps_outrank_a_leaf_below_the_chain_cap_except_the_last_two() {
+        let instance = InstanceContext {
+            wait_secs: Windowed {
+                w1h: Some(60.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for step in 0..213 {
+            let remaining = 3.0 * f64::from(215 - step);
+            let chain_step = ChainRank::of(remaining, remaining, 645.0);
+            let leaf = ChainRank::of(3.0, remaining, 645.0);
+            assert!(
+                score(chain_step, 0, &instance) > score(leaf, 1000, &instance),
+                "step {step}"
+            );
+        }
     }
 
     #[test]
@@ -596,7 +618,6 @@ mod tests {
             false,
             None,
             None,
-            0.0,
             &estimate,
         );
         let eval = ScoredJob::new_eval("eval", ProjectId::now_v7(), false, &estimate);
