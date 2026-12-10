@@ -1204,9 +1204,9 @@ pub fn exec_output_key(job: uuid::Uuid, path: &str) -> String {
     format!("{EXEC_OUTPUTS_DIR}/{job}/{path}")
 }
 
-/// The object key for a channel tarball is `channel-tarballs/{task}/{update}.tar.xz`. `task` is the channel task ID. `update` is the ID of a `channel_update` row. `channel_update.tarball` stores the key.
+/// The object key for the channel tarball is `channel-tarballs/{task}/{update}.tar.zst`. `task` is the ID of the channel task. `update` is the ID of the `channel_update` row. The key is in `channel_update.tarball`.
 pub fn channel_tarball_key(task: uuid::Uuid, update: uuid::Uuid) -> String {
-    format!("{CHANNEL_TARBALLS_DIR}/{task}/{update}.tar.xz")
+    format!("{CHANNEL_TARBALLS_DIR}/{task}/{update}.tar.zst")
 }
 
 const CHANNEL_TARBALLS_DIR: &str = "channel-tarballs";

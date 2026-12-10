@@ -90,8 +90,9 @@ A retry of the head evaluation can advance the channel. A retry or manual run wi
 | `/channel/<project>/<task>` | JSON with the current commit and update |
 | `/channel/<project>/<task>/nixexprs.tar.xz` | `302` to the tarball of the current update, with a `Link: <...>; rel="immutable"` header |
 | `/channel/<project>/<task>/git-revision` | Commit hash as plain text |
-| `/channel/<project>/<task>/updates/<update>/nixexprs.tar.xz` | Tarball of one update. `410` once retention removed it |
+| `/channel/<project>/<task>/updates/<update>/nixexprs.tar.zst` | Tarball of one update. `410` once retention removed it |
 
+- Tarballs use zstd compression. The current tarball path must keep the name `nixexprs.tar.xz`, because `nix-channel` can only request that name. Nix can detect compression from file contents.
 - Tarballs contain one directory `<task>-<short commit>` with the whole repository tree. Generated `flake.nix` and `flake.lock` don't appear in a tarball.
 - Tasks keep tarballs for the latest 20 updates. Older updates remain in history without a tarball.
 - A tarball without `default.nix` at the root can work only as a flake input. Task pages show a note for that case.

@@ -106,7 +106,7 @@ async fn create_channel_route_test_fixtures(
     let nar_storage = NarStore::local(&cli.server.base_dir).unwrap();
     let staged = cli.server.base_dir.join("tarball.partial");
     std::fs::write(&staged, TARBALL).unwrap();
-    let key = "channel-tarballs/test-task/current.tar.xz";
+    let key = "channel-tarballs/test-task/current.tar.zst";
     nar_storage.upload_tarball(key, &staged).await.unwrap();
 
     let current = ChannelUpdateId::now_v7();
@@ -182,7 +182,7 @@ fn basic_auth_header(raw: &str) -> String {
 }
 
 fn update_tarball_url(update: ChannelUpdateId) -> String {
-    format!("http://127.0.0.1:3000{CHANNEL}/updates/{update}/nixexprs.tar.xz")
+    format!("http://127.0.0.1:3000{CHANNEL}/updates/{update}/nixexprs.tar.zst")
 }
 
 #[tokio::test]
@@ -243,7 +243,7 @@ async fn private_project_channel_basic_auth() {
     for path in [
         CHANNEL.to_owned(),
         format!("{CHANNEL}/nixexprs.tar.xz"),
-        format!("{CHANNEL}/updates/{}/nixexprs.tar.xz", setup.current),
+        format!("{CHANNEL}/updates/{}/nixexprs.tar.zst", setup.current),
         "/channel/missing-project/test-task".to_owned(),
     ] {
         let refused = setup.server.get(&path).await;
@@ -268,7 +268,7 @@ async fn private_project_channel_basic_auth() {
     let tarball = setup
         .server
         .get(&format!(
-            "{CHANNEL}/updates/{}/nixexprs.tar.xz",
+            "{CHANNEL}/updates/{}/nixexprs.tar.zst",
             setup.current
         ))
         .add_header("authorization", basic_auth_header(API_KEY))
@@ -288,7 +288,7 @@ async fn removed_tarball_url_returns_gone() {
     setup
         .server
         .get(&format!(
-            "{CHANNEL}/updates/{}/nixexprs.tar.xz",
+            "{CHANNEL}/updates/{}/nixexprs.tar.zst",
             setup.removed
         ))
         .await
@@ -296,7 +296,7 @@ async fn removed_tarball_url_returns_gone() {
     setup
         .server
         .get(&format!(
-            "{CHANNEL}/updates/{}/nixexprs.tar.xz",
+            "{CHANNEL}/updates/{}/nixexprs.tar.zst",
             ChannelUpdateId::now_v7()
         ))
         .await
@@ -646,7 +646,7 @@ async fn basic_auth_key_for_other_scope_redirects_to_public_tarball() {
         let tarball = setup
             .server
             .get(&format!(
-                "{CHANNEL}/updates/{}/nixexprs.tar.xz",
+                "{CHANNEL}/updates/{}/nixexprs.tar.zst",
                 setup.current
             ))
             .add_header("authorization", basic_auth_header(raw))
@@ -683,7 +683,7 @@ async fn private_project_non_member_api_key_404_unknown_api_key_401_basic() {
     )
     .await;
 
-    let tarball = format!("{CHANNEL}/updates/{}/nixexprs.tar.xz", setup.current);
+    let tarball = format!("{CHANNEL}/updates/{}/nixexprs.tar.zst", setup.current);
     for path in [
         CHANNEL.to_owned(),
         format!("{CHANNEL}/nixexprs.tar.xz"),

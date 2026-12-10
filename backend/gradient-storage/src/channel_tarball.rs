@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::mpsc;
 
-const XZ_PRESET_LEVEL: u32 = 6;
+const ZSTD_LEVEL: i32 = 19;
 const NAR_TO_TARBALL_QUEUE_CAPACITY: usize = 32;
 const NAR_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -36,7 +36,7 @@ enum NarToTarMessage {
     FileChunk(Bytes),
 }
 
-/// Write the source tree from the NAR stream to a tar.xz file with one top-level directory. Return the temporary file. Reading and compression run at the same time and keep the tree out of memory. Exclude paths in `excluded_paths` from the output. These paths are relative to the root of the tree.
+/// Write a source tree from a NAR stream to a tar.zst file. Keep one top-level directory. Return a temporary file. Read and compress at the same time, without holding the tree in memory. Exclude the paths in `excluded_paths` from the output. Those paths are relative to the root of the tree.
 pub async fn write_tarball_from_nar<R>(
     nar: R,
     top_level_dir_name: &str,
@@ -200,10 +200,7 @@ fn write_tar_messages(
     mut receiver: mpsc::Receiver<NarToTarMessage>,
     file: std::fs::File,
 ) -> Result<()> {
-    let mut builder = tar::Builder::new(xz2::write::XzEncoder::new(
-        io::BufWriter::new(file),
-        XZ_PRESET_LEVEL,
-    ));
+    let mut builder = tar::Builder::new(zstd::Encoder::new(io::BufWriter::new(file), ZSTD_LEVEL)?);
     builder.mode(tar::HeaderMode::Deterministic);
     while let Some(message) = receiver.blocking_recv() {
         match message {
@@ -297,7 +294,7 @@ mod tests {
 
     fn entries_of(tarball: &Path) -> BTreeMap<String, (tar::EntryType, Vec<u8>)> {
         let file = std::fs::File::open(tarball).unwrap();
-        let mut archive = tar::Archive::new(xz2::read::XzDecoder::new(file));
+        let mut archive = tar::Archive::new(zstd::Decoder::new(file).unwrap());
         archive
             .entries()
             .unwrap()

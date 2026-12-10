@@ -209,7 +209,7 @@ async fn channel_returns_current_update_and_history() {
     let update = serde_json::json!({
         "id": "7e000000-0000-0000-0000-0000000000aa", "evaluation": "550e8400-e29b-41d4-a716-446655440001", "commit": "abc123",
         "advanced_at": "2026-12-01T10:00:00", "has_default_nix": true,
-        "tarball_url": "https://ci.example/channel/proj/nightly/updates/7e000000-0000-0000-0000-0000000000aa/nixexprs.tar.xz"
+        "tarball_url": "https://ci.example/channel/proj/nightly/updates/7e000000-0000-0000-0000-0000000000aa/nixexprs.tar.zst"
     });
     Mock::given(method("GET"))
         .and(path("/api/v1/tasks/proj/nightly/channel"))
