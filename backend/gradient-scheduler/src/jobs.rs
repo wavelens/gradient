@@ -84,23 +84,27 @@ impl PendingEvalJob {
     }
 }
 
+fn store_holds(local_store: Option<&WorkerStorePathBloomFilter>, words: Option<[u64; 2]>) -> bool {
+    local_store
+        .zip(words)
+        .is_some_and(|(filter, words)| filter.probably_contains_probe_words(words))
+}
+
+fn outputs_present(local_store: Option<&WorkerStorePathBloomFilter>, job: &PendingJob) -> bool {
+    let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
+    !outputs.is_empty() && outputs.iter().all(|words| store_holds(local_store, *words))
+}
+
 pub fn score_worker_job_by_missing_inputs(
     local_store: Option<&WorkerStorePathBloomFilter>,
     job: &PendingJob,
 ) -> WorkerJobScore {
-    let holds = |words: Option<[u64; 2]>| {
-        local_store
-            .zip(words)
-            .is_some_and(|(filter, words)| filter.probably_contains_probe_words(words))
-    };
-    let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
-    let outputs_present = !outputs.is_empty() && outputs.iter().all(|words| holds(*words));
     job.direct_inputs()
         .iter()
-        .filter(|input| !holds(input.store_path_bloom_filter_probe_words))
+        .filter(|input| !store_holds(local_store, input.store_path_bloom_filter_probe_words))
         .fold(
             WorkerJobScore {
-                outputs_present,
+                outputs_present: outputs_present(local_store, job),
                 ..WorkerJobScore::default()
             },
             |score, input| WorkerJobScore {
@@ -1215,7 +1219,8 @@ impl JobTracker {
             rejected_job_ids: Some(&rejected),
             ..worker_context_of(Some(worker_id), caps)
         };
-        let waiting = builds
+        let veto_all_builds = builds && policy.vetoes_all_builds(&alone, instance);
+        let waiting = (builds && !veto_all_builds)
             .then(|| {
                 self.recheck_waiting_build(
                     worker_id,
@@ -1238,6 +1243,7 @@ impl JobTracker {
             instance,
             &worker_ctx,
             exec_peers,
+            veto_all_builds,
         );
         let waiting_wins = waiting
             .as_ref()
@@ -1563,6 +1569,28 @@ impl JobTracker {
         None
     }
 
+    fn visible_pending_jobs<'a>(
+        &'a self,
+        kind: &'a JobKind,
+        authorized: &'a ProjectAccess,
+        caps: Option<&'a WorkerCaps>,
+    ) -> impl Iterator<Item = (&'a String, &'a PendingJob)> {
+        self.pending
+            .iter_pending_jobs_for_kind_in_dispatch_order(kind)
+            .filter(move |(_, job)| visible_to(job, authorized, caps))
+            .take(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST)
+    }
+
+    pub fn has_non_build_job(
+        &self,
+        authorized: &ProjectAccess,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+    ) -> bool {
+        self.visible_pending_jobs(&JobKind::Build, authorized, caps)
+            .any(|(_, job)| !job.is_derivation_build(outputs_present(local_store, job)))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "arg-heavy; refactor tracked in #503"
@@ -1577,6 +1605,7 @@ impl JobTracker {
         instance: &gradient_pool::score::InstanceContext,
         worker_ctx: &WorkerContext<'_>,
         exec_peers: &[ExecPeer],
+        veto_all_builds: bool,
     ) -> Vec<(String, ScoredCandidate)> {
         let shares = self.project_work_shares(policy, instance);
         let now = gradient_types::now();
@@ -1584,10 +1613,10 @@ impl JobTracker {
         let mut scored = Vec::new();
         let mut not_vetoed = 0;
         let eligible = self
-            .pending
-            .iter_pending_jobs_for_kind_in_dispatch_order(kind)
-            .filter(|(_, job)| visible_to(job, authorized, caps))
-            .take(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST);
+            .visible_pending_jobs(kind, authorized, caps)
+            .filter(|(_, job)| {
+                !veto_all_builds || !job.is_derivation_build(outputs_present(local_store, job))
+            });
         for (id, job) in eligible {
             let score = score_worker_job_by_missing_inputs(local_store, job);
             let candidate = self.score_job(

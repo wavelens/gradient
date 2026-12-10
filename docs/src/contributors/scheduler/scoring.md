@@ -62,7 +62,7 @@ flowchart LR
     - Core limit: reserved millicores plus the estimated millicores for the build exceed 1000 × the CPU count.
     - Throughput limit: one more parallel build must add at least `MIN_MARGINAL_THROUGHPUT` (30%) of the throughput of one build alone. The added fraction is `1 / ((1 + k n)(1 + k (n + 1)))` for `n` assigned builds and a learned slowdown `k` per additional build. A slowdown of 8% can give 10 parallel builds.
     - Slowdown source: `CONCURRENT_BUILD_SLOWDOWN_FIT` over `derivation_metric` rows with `cpu_time_ms` values from the last 24 hours. The scheduler can compute the slowdown per worker first and then across all workers. Workers without build metrics produce rows without `cpu_time_ms`. Only the core limit can apply when there is no learned slowdown.
-    - Workers at capacity (`ScoringPolicy::vetoes_all_builds`) exceed the limits even for the smallest build (100 millicores). The scheduler can skip scoring for those workers and send no signal to them after a release.
+    - Workers at capacity (`ScoringPolicy::vetoes_all_builds`) exceed the limit even with the smallest build (100 millicores). The scheduler can score only jobs that aren't derivation builds for those workers, such as substitutions. The scheduler can skip scoring when no such pending jobs exist. Those workers then get no signal after release.
 - `JobTracker` can keep the reserved RAM of a held build free on a worker, as `ram_reserved_for_waiting_build_mb`.
     - Prioritized builds qualify at once. Other builds qualify `HELD_BUILD_RESERVES_RAM_AFTER_SECS` (60 s) after `ready_at`.
     - Each worker can wait for a single build, and each build on a single worker. Prioritized builds go first, then the oldest `ready_at`.

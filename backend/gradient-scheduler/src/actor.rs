@@ -542,18 +542,26 @@ impl SchedulerCore {
     }
 
     fn can_take_job(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
-        if !self.pool.has_capacity(worker, kind) {
-            return false;
-        }
-        let at_core_limit = || {
-            let ctx = WorkerContext {
-                worker_id: Some(worker),
-                metrics: self.pool.metrics_for(worker),
-                ..WorkerContext::default()
-            };
-            self.policy.vetoes_all_builds(&ctx, instance)
+        self.pool.has_capacity(worker, kind)
+            && (!self.vetoes_all_builds(worker, kind, instance) || self.has_non_build_job(worker))
+    }
+
+    fn vetoes_all_builds(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
+        let ctx = WorkerContext {
+            worker_id: Some(worker),
+            metrics: self.pool.metrics_for(worker),
+            ..WorkerContext::default()
         };
-        !matches!(kind, JobKind::Build) || !at_core_limit()
+        matches!(kind, JobKind::Build) && self.policy.vetoes_all_builds(&ctx, instance)
+    }
+
+    fn has_non_build_job(&self, worker: &str) -> bool {
+        let (authorized, caps) = self.auth_and_caps(worker);
+        self.tracker.has_non_build_job(
+            &authorized,
+            caps.as_ref(),
+            self.pool.worker_local_store_bloom_filter(worker),
+        )
     }
 
     fn abort_running(&mut self, keep: impl Fn(&str, &PendingJob) -> bool) -> Vec<(String, String)> {
@@ -2148,15 +2156,47 @@ mod tests {
                 ..Default::default()
             },
         );
+        saturate_with_running_builds(&mut core, "w1", running);
+        core
+    }
+
+    fn saturate_with_running_builds(core: &mut SchedulerCore, worker: &str, running: u32) {
         for i in 0..running {
             core.pool
-                .assign_job("w1", &format!("build:{i}"), JobKind::Build, 0, 0, None);
+                .assign_job(worker, &format!("build:{i}"), JobKind::Build, 0, 0, None);
         }
         core.latest_instance_snapshot = Arc::new(eight_percent_slowdown());
         core.idle
-            .record("w1", crate::cluster::SlotKind::Build, Instant::now());
-        pending_heavy_build(&mut core, 1_000);
-        core
+            .record(worker, crate::cluster::SlotKind::Build, Instant::now());
+        pending_heavy_build(core, 1_000);
+    }
+
+    #[test]
+    fn a_worker_at_its_parallel_build_limit_still_takes_a_substitution() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        saturate_with_running_builds(&mut core, "net", 10);
+        let signalled = |core: &SchedulerCore| {
+            core.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
+                .contains_key("net")
+        };
+        assert!(!signalled(&core));
+
+        let shared_build = DerivationBuildId::now_v7();
+        let substitution_id = crate::jobs::build_job_key(shared_build);
+        let substitution =
+            crate::test_jobs::substitution_job(ProjectId::now_v7(), shared_build, Vec::new());
+        core.tracker
+            .add_pending(substitution_id.clone(), PendingJob::Build(substitution));
+
+        assert!(signalled(&core));
+        assert_eq!(
+            assigned_build_with(&mut core, "net", &eight_percent_slowdown()),
+            Some(substitution_id)
+        );
+        assert_eq!(
+            assigned_build_with(&mut core, "net", &eight_percent_slowdown()),
+            None
+        );
     }
 
     fn eight_percent_slowdown() -> InstanceContext {
