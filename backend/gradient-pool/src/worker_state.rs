@@ -109,13 +109,12 @@ impl WorkerShared {
             .unwrap_or(u32::MAX)
     }
 
-    pub fn earliest_build_end_in(&self, now: Instant) -> Option<Duration> {
+    pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &AssignedJob)> {
         self.assigned_jobs
             .values()
             .filter(|job| job.kind == JobKind::Build)
-            .filter_map(|job| job.expected_end)
-            .map(|end| end.saturating_duration_since(now))
-            .min()
+            .filter_map(|job| Some((job.expected_end?.checked_duration_since(now)?, job)))
+            .min_by_key(|(until_end, _)| *until_end)
     }
 
     pub fn ram_reserved_mb(&self) -> u64 {

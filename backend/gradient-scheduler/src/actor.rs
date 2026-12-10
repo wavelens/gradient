@@ -27,6 +27,7 @@ use crate::jobs::{
     RefusedAndRevokedReattachedJobs, visible_to, worker_capability_flags_allow_job,
 };
 use gradient_pool::session_port::{SessionPort, SessionSignal};
+use gradient_pool::worker_pool::WorkerSlotFreeSoon;
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -951,23 +952,36 @@ impl SchedulerCore {
         let other_idle_workers_with_access: Vec<_> = idle_ids
             .into_iter()
             .map(|other| (other, None))
-            .chain(busy.into_iter().map(|(other, until)| (other, Some(until))))
-            .map(|(other, time_until_free)| (self.auth_and_caps(&other), other, time_until_free))
+            .chain(
+                busy.into_iter()
+                    .map(|soon| (soon.worker_id.clone(), Some(soon))),
+            )
+            .map(|(other, freeing)| (self.auth_and_caps(&other), other, freeing))
             .collect();
         let pool = &self.pool;
         let other_idle_workers: Vec<_> = other_idle_workers_with_access
             .into_iter()
-            .map(
-                |((authorized, caps), other, time_until_free)| OtherIdleWorker {
+            .map(|((authorized, caps), other, freeing)| match freeing {
+                None => OtherIdleWorker {
                     local_store: pool.worker_local_store_bloom_filter(&other),
-                    available_build_slots: time_until_free
-                        .map_or_else(|| pool.available_build_slots(&other), |_| 1),
-                    time_until_free,
+                    available_build_slots: pool.available_build_slots(&other),
+                    time_until_free: None,
                     worker_id: other,
                     authorized,
                     caps,
                 },
-            )
+                Some(soon) => OtherIdleWorker {
+                    local_store: pool.worker_local_store_bloom_filter(&other),
+                    available_build_slots: 1,
+                    time_until_free: Some(soon.time_until_free),
+                    worker_id: other,
+                    authorized,
+                    caps: caps.map(|caps| WorkerCaps {
+                        metrics: Some(soon.metrics),
+                        ..caps
+                    }),
+                },
+            })
             .collect();
         match self.tracker.take_best_of_kind(
             worker,
@@ -1030,7 +1044,7 @@ impl SchedulerCore {
         worker: &str,
         kind: &JobKind,
         idle: &[String],
-    ) -> Vec<(String, Duration)> {
+    ) -> Vec<WorkerSlotFreeSoon> {
         use crate::cluster::SlotKind;
 
         if !matches!(kind, JobKind::Build) {
@@ -1039,14 +1053,13 @@ impl SchedulerCore {
         let limit = Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS);
         self.pool
             .workers_freeing_slot_within(limit, Instant::now())
-            .filter(|(other, _)| *other != worker && !idle.iter().any(|id| id == other))
-            .filter(|(other, _)| {
+            .filter(|soon| soon.worker_id != worker && !idle.contains(&soon.worker_id))
+            .filter(|soon| {
                 !self
                     .reservation
                     .as_ref()
-                    .is_some_and(|r| r.holds(other, SlotKind::Build))
+                    .is_some_and(|r| r.holds(&soon.worker_id, SlotKind::Build))
             })
-            .map(|(other, until_free)| (other.to_owned(), until_free))
             .collect()
     }
 
@@ -1969,48 +1982,91 @@ mod tests {
         assert!(end >= before + Duration::from_secs(30));
     }
 
+    fn busy_one_slot_worker(
+        core: &mut SchedulerCore,
+        worker: &str,
+        running_build_ends_at: Instant,
+        cpu_usage_pct: f32,
+    ) {
+        core.pool.register(
+            worker.into(),
+            GradientCapabilities {
+                build: true,
+                ..GradientCapabilities::default()
+            },
+            ProjectAccess::AllProjects,
+            port().0,
+        );
+        core.pool.update_capabilities(
+            worker,
+            gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 1,
+                cpu_count: 8,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+        );
+        core.pool
+            .update_metrics(worker, cpu_usage_pct, 118_000, None, None, None);
+        core.pool.assign_job(
+            worker,
+            "build:running",
+            JobKind::Build,
+            0,
+            8_000,
+            Some(running_build_ends_at),
+        );
+    }
+
     #[test]
     fn only_busy_workers_that_free_a_slot_soon_are_offered_a_wait() {
         let mut core = core_with_a_128_gb_worker();
         let now = Instant::now();
-        for (worker, frees_in_secs) in [("w2", 10), ("w3", 60)] {
-            core.pool.register(
-                worker.into(),
-                GradientCapabilities {
-                    build: true,
-                    ..GradientCapabilities::default()
-                },
-                ProjectAccess::AllProjects,
-                port().0,
-            );
-            core.pool.update_capabilities(
-                worker,
-                gradient_pool::WorkerProfile {
-                    architectures: vec!["x86_64-linux".into()],
-                    max_concurrent_builds: 1,
-                    ..Default::default()
-                },
-            );
-            core.pool.assign_job(
-                worker,
-                "build:running",
-                JobKind::Build,
-                0,
-                0,
-                Some(now + Duration::from_secs(frees_in_secs)),
-            );
-        }
+        busy_one_slot_worker(&mut core, "w2", now + Duration::from_secs(10), 0.0);
+        busy_one_slot_worker(&mut core, "w3", now + Duration::from_secs(60), 0.0);
+        let overdue = now.checked_sub(Duration::from_secs(5)).expect("uptime");
+        busy_one_slot_worker(&mut core, "w4", overdue, 0.0);
 
         let busy = core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &[]);
-        let ids: Vec<&str> = busy.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: Vec<&str> = busy.iter().map(|soon| soon.worker_id.as_str()).collect();
         assert_eq!(ids, ["w2"]);
-        assert!(busy[0].1 <= Duration::from_secs(10));
+        assert!(busy[0].time_until_free <= Duration::from_secs(10));
 
         let idle = ["w2".to_owned()];
         assert!(
             core.other_busy_build_workers_freeing_soon("w1", &JobKind::Build, &idle)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_build_waits_for_a_busy_worker_whose_cores_are_full_until_its_build_ends() {
+        let mut core = core_with_a_128_gb_worker();
+        busy_one_slot_worker(
+            &mut core,
+            "w2",
+            Instant::now() + Duration::from_secs(5),
+            100.0,
+        );
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w2",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        pending_build(&mut core, 1_000, |job| {
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
+                .iter()
+                .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                    store_path_bloom_filter_probe_words:
+                        gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                    nar_size: 33_000_000,
+                })
+                .collect::<Vec<_>>()
+                .into();
+        });
+
+        assert_eq!(assigned_build(&mut core, "w1"), None);
     }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {

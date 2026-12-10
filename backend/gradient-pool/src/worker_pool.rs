@@ -17,6 +17,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use crate::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJobPolicy};
 use crate::project_access::ProjectAccess;
+use crate::score::WorkerMetricsView;
 use crate::session_port::{SessionPort, SessionSignal};
 use crate::worker_state::{Active, AssignedJob, Draining, TypedWorker, WorkerShared};
 pub use gradient_api_types::ExecOffer;
@@ -52,6 +53,44 @@ impl std::fmt::Debug for WorkerSlot {
             Self::Active(w) => f.debug_tuple("Active").field(&w.shared).finish(),
             Self::Draining(w) => f.debug_tuple("Draining").field(&w.shared).finish(),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerSlotFreeSoon {
+    pub worker_id: String,
+    pub time_until_free: Duration,
+    pub metrics: WorkerMetricsView,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a CPU percentage fits in single precision"
+)]
+fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) -> WorkerMetricsView {
+    let freed_cpu_pct = if metrics.cpu_count == 0 {
+        0.0
+    } else {
+        f64::from(build.reserved_cpu_millicores) / (f64::from(metrics.cpu_count) * 10.0)
+    };
+    WorkerMetricsView {
+        cpu_usage_pct: metrics
+            .cpu_usage_pct
+            .map(|pct| (f64::from(pct) - freed_cpu_pct).max(0.0) as f32),
+        ram_free_mb: metrics
+            .ram_free_mb
+            .map(|free| free.saturating_add(build.observed_ram_mb)),
+        running_builds: metrics
+            .running_builds
+            .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
+        assigned_build_job_count: metrics.assigned_build_job_count.saturating_sub(1),
+        running_build_millicores: metrics
+            .running_build_millicores
+            .saturating_sub(build.reserved_cpu_millicores),
+        ram_reserved_mb: metrics
+            .ram_reserved_mb
+            .saturating_sub(build.reserved_ram_mb.max(build.observed_ram_mb)),
+        ..metrics
     }
 }
 
@@ -423,16 +462,20 @@ impl WorkerPool {
         &self,
         limit: Duration,
         now: Instant,
-    ) -> impl Iterator<Item = (&str, Duration)> + '_ {
-        self.workers
-            .iter()
-            .filter_map(move |(id, slot)| match slot {
-                WorkerSlot::Active(w) => w
-                    .earliest_build_end_in(now)
-                    .filter(|until_free| *until_free <= limit)
-                    .map(|until_free| (id.as_str(), until_free)),
-                WorkerSlot::Draining(_) => None,
+    ) -> impl Iterator<Item = WorkerSlotFreeSoon> + '_ {
+        self.workers.iter().filter_map(move |(id, slot)| {
+            let WorkerSlot::Active(w) = slot else {
+                return None;
+            };
+            let (time_until_free, ending) = w
+                .next_build_to_finish(now)
+                .filter(|(time_until_free, _)| *time_until_free <= limit)?;
+            Some(WorkerSlotFreeSoon {
+                worker_id: id.clone(),
+                time_until_free,
+                metrics: remove_build_from_metrics(self.metrics_for(id)?, ending),
             })
+        })
     }
 
     pub fn has_idle_eval_only_worker(&self) -> bool {
@@ -1132,26 +1175,64 @@ mod tests {
     }
 
     #[test]
-    fn earliest_build_end_is_the_soonest_running_build() {
-        use std::time::Duration;
-
+    fn the_next_build_to_finish_is_the_soonest_build_not_yet_overdue() {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
         let now = Instant::now();
         let in_secs = |secs| Some(now + Duration::from_secs(secs));
-        let earliest =
-            |pool: &WorkerPool, at| pool.workers["w1"].shared().earliest_build_end_in(at);
-        assert_eq!(earliest(&pool, now), None);
+        let next = |pool: &WorkerPool, at| {
+            pool.workers["w1"]
+                .shared()
+                .next_build_to_finish(at)
+                .map(|(until_end, job)| (until_end, job.reserved_cpu_millicores))
+        };
+        assert_eq!(next(&pool, now), None);
 
-        pool.assign_job("w1", "slow", JobKind::Build, 0, 0, in_secs(40));
-        pool.assign_job("w1", "fast", JobKind::Build, 0, 0, in_secs(10));
+        pool.assign_job("w1", "slow", JobKind::Build, 0, 4_000, in_secs(40));
+        pool.assign_job("w1", "fast", JobKind::Build, 0, 1_000, in_secs(10));
         pool.assign_job("w1", "unknown", JobKind::Build, 0, 0, None);
         pool.assign_job("w1", "eval", JobKind::Flake, 0, 0, in_secs(1));
-        assert_eq!(earliest(&pool, now), Some(Duration::from_secs(10)));
+        assert_eq!(next(&pool, now), Some((Duration::from_secs(10), 1_000)));
         assert_eq!(
-            earliest(&pool, now + Duration::from_secs(25)),
-            Some(Duration::ZERO)
+            next(&pool, now + Duration::from_secs(25)),
+            Some((Duration::from_secs(15), 4_000))
         );
+    }
+
+    #[test]
+    fn a_worker_freeing_a_slot_reports_its_load_without_the_ending_build() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                cpu_count: 8,
+                max_concurrent_builds: 2,
+                ..Default::default()
+            },
+        );
+        pool.update_metrics("w1", 100.0, 1_000, None, None, None);
+        let now = Instant::now();
+        pool.assign_job("w1", "fast", JobKind::Build, 2_000, 4_000, Some(now));
+        pool.assign_job(
+            "w1",
+            "slow",
+            JobKind::Build,
+            2_000,
+            4_000,
+            Some(now + Duration::from_secs(60)),
+        );
+
+        let freeing: Vec<_> = pool
+            .workers_freeing_slot_within(Duration::from_secs(30), now)
+            .collect();
+        assert_eq!(freeing.len(), 1);
+        let metrics = &freeing[0].metrics;
+        assert_eq!(freeing[0].time_until_free, Duration::ZERO);
+        assert_eq!(metrics.assigned_build_job_count, 1);
+        assert_eq!(metrics.running_build_millicores, 4_000);
+        assert_eq!(metrics.ram_reserved_mb, 2_000);
+        assert_eq!(metrics.cpu_usage_pct, Some(50.0));
     }
 
     #[test]
