@@ -9,13 +9,6 @@ mod id;
 mod jobs;
 mod local_store_path_bloom_filter_sender;
 mod message_loop;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "send JobLimit from these counts in the next change"
-    )
-)]
 mod slots;
 #[cfg(feature = "exec")]
 mod vm_report;
@@ -24,7 +17,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use gradient_wire::messages::{ClientMessage, JobKind, RunningAssignment};
+use gradient_wire::messages::{ClientMessage, RunningAssignment};
 use gradient_wire::traits::WorkerStore;
 use tracing::{info, warn};
 
@@ -178,15 +171,17 @@ impl Worker<Connected> {
                 warn!(error = %e, "the new session closed before the queued job reports went out");
                 NO_JOB_SESSION
             });
-        let state = message_loop::MessageLoopState::new(
+        let mut state = message_loop::MessageLoopState::new(
             writer,
             &jobs,
+            session_slots,
             config.clone(),
             executor.clone(),
             http_client_for_git_urls_limited_to_allowed_destinations,
         );
         let outcome =
-            message_loop::run_message_loop(state, reader, job_session, stop.clone()).await;
+            message_loop::run_message_loop(&mut state, reader, job_session, stop.clone()).await;
+        let session_slots = state.into_session_slots();
         jobs.end_session();
 
         // Only background tasks can still hold a writer clone at this point.
@@ -362,20 +357,6 @@ async fn perform_setup(
     {
         conn.send(chunk.into()).await?;
     }
-    conn.send(ClientMessage::RequestJob {
-        kind: JobKind::Flake,
-    })
-    .await?;
-    conn.send(ClientMessage::RequestJob {
-        kind: JobKind::Build,
-    })
-    .await?;
-    if runs_exec {
-        conn.send(ClientMessage::RequestJob {
-            kind: JobKind::Exec,
-        })
-        .await?;
-    }
     Ok(http_client_for_git_urls_limited_to_allowed_destinations)
 }
 
@@ -416,7 +397,7 @@ mod tests {
     use super::*;
     use gradient_test_support::prelude::{FakeWorkerStore, MockProtoServer};
     use gradient_util::nix_hash::nix32_encode;
-    use gradient_wire::messages::{BuildFailureKind, GradientCapabilities, ServerMessage};
+    use gradient_wire::messages::{BuildFailureKind, GradientCapabilities, JobKind, ServerMessage};
     use gradient_wire::worker_store_path_bloom_filter::{
         BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
         decode_store_path_hash_into_two_u64_words,
@@ -597,8 +578,9 @@ mod tests {
             sc.recv_until(|msg| {
                 matches!(
                     msg,
-                    ClientMessage::RequestJob {
-                        kind: JobKind::Build
+                    ClientMessage::JobLimit {
+                        kind: JobKind::Build,
+                        limit: 1
                     }
                 )
                 .then_some(())
@@ -607,14 +589,14 @@ mod tests {
             .unwrap();
             sc.send(ServerMessage::Draining).await.unwrap();
             sc.send(ServerMessage::DrainCancelled).await.unwrap();
-            let kind = sc
+            let reopened = sc
                 .recv_until(|msg| match msg {
-                    ClientMessage::RequestJob { kind } => Some(kind),
+                    ClientMessage::JobLimit { kind, limit } if limit > 0 => Some(kind),
                     _ => None,
                 })
                 .await
                 .unwrap();
-            assert_eq!(kind, JobKind::Flake);
+            assert_eq!(reopened, JobKind::Flake);
             sc.close().await;
         };
         let ((_, ended), ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {

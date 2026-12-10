@@ -10,12 +10,12 @@ use crate::executor::input_fetch::{
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 #[cfg(feature = "exec")]
 use gradient_vm::AddressLease;
 use gradient_wire::messages::{
     BuildFailureKind, CachedPath, ClientMessage, ClusterAddress, ClusterMembership, ClusterPeer,
-    GuestChannelKind, Job, JobKind, JobPhaseSpan, ServerMessage,
+    GuestChannelKind, JOB_LIMITS_SINCE, Job, JobKind, JobPhaseSpan, ServerMessage,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -37,6 +37,7 @@ use gradient_worker_client::correlation::AssignmentHandle;
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
 use super::jobs::{Readoption, WorkerJobs, report_when_drained};
 use super::local_store_path_bloom_filter_sender::BloomFilterRebuildLastStartAndRunningTaskHandle;
+use super::slots::{SessionSlots, job_kind_index};
 
 const STOP_BUDGET: Duration = Duration::from_secs(5);
 const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -48,7 +49,7 @@ pub(super) struct LoopEnd {
 }
 
 pub(super) async fn run_message_loop(
-    mut state: MessageLoopState,
+    state: &mut MessageLoopState,
     mut reader: ProtoReader,
     job_session: u64,
     stop: CancellationToken,
@@ -74,6 +75,7 @@ pub(super) async fn run_message_loop(
     info!("entering dispatch loop");
 
     loop {
+        state.send_changed_job_limits().await?;
         tokio::select! {
             biased;
 
@@ -124,9 +126,9 @@ pub(super) async fn run_message_loop(
                 state.on_heartbeat().await?;
             }
 
-            Some(_) = state.fetches.join_next(), if !state.fetches.is_empty() => {
-                state.on_input_fetch_ended().await?;
-            }
+            Some(_) = state.fetches.join_next(), if !state.fetches.is_empty() => {}
+
+            () = state.session_slots.changed() => {}
 
             _ = build_ram_sample_interval.tick(), if daemon_cgroup.is_some() => {
                 if let Some(daemon_cgroup) = daemon_cgroup.clone()
@@ -180,8 +182,9 @@ pub(super) struct MessageLoopState {
     jobs: Arc<WorkerJobs>,
     holds: ClusterHolds,
     channels: ClusterChannels,
-    max_eval: u32,
-    max_build: u32,
+    session_slots: SessionSlots,
+    last_sent_job_limits: [Option<u32>; 3],
+    requested_job_kinds: [bool; 3],
     credentials: CredentialStore,
     executor: JobExecutor,
     downloader: Arc<dyn InputDownloader>,
@@ -200,18 +203,21 @@ impl MessageLoopState {
     pub(super) fn new(
         writer: ProtoWriter,
         jobs: &Arc<WorkerJobs>,
+        session_slots: SessionSlots,
         config: WorkerConfig,
         executor: JobExecutor,
         http_client_for_git_urls_limited_to_allowed_destinations: HttpClientForUserSuppliedUrls,
     ) -> Self {
         let channels = ClusterChannels::new(writer.clone());
+        session_slots.mark_connected();
         Self {
             writer,
             jobs: Arc::clone(jobs),
             holds: ClusterHolds::default(),
             channels,
-            max_eval: config.eval.max_concurrent.get(),
-            max_build: config.build.max_concurrent.get(),
+            session_slots,
+            last_sent_job_limits: [None; 3],
+            requested_job_kinds: [false; 3],
             credentials: CredentialStore::new_with_git_connection_http_client(
                 http_client_for_git_urls_limited_to_allowed_destinations,
             ),
@@ -229,6 +235,67 @@ impl MessageLoopState {
             exiting: false,
             hourly_store_bloom_filter_resend_scheduler:
                 BloomFilterRebuildLastStartAndRunningTaskHandle::new(),
+        }
+    }
+
+    pub(super) fn into_session_slots(self) -> SessionSlots {
+        self.session_slots.clear_demand();
+        self.session_slots
+    }
+
+    async fn send_changed_job_limits(&mut self) -> Result<()> {
+        let kinds = [JobKind::Flake, JobKind::Build, JobKind::Exec];
+        for kind in &kinds {
+            self.session_slots
+                .set_used_job_count(kind, self.occupied(kind.clone()));
+        }
+        if self.writer.version() >= JOB_LIMITS_SINCE {
+            for kind in kinds {
+                let limit = self.job_limit_for_kind(&kind);
+                let last_sent = &mut self.last_sent_job_limits[job_kind_index(&kind)];
+                if *last_sent != Some(limit) {
+                    *last_sent = Some(limit);
+                    self.writer
+                        .send(ClientMessage::JobLimit { kind, limit })
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+        for kind in kinds {
+            let index = job_kind_index(&kind);
+            if !self.requested_job_kinds[index]
+                && self.job_limit_for_kind(&kind) > self.occupied(kind.clone())
+            {
+                self.requested_job_kinds[index] = true;
+                self.session_slots.set_request_job_unanswered(&kind, true);
+                self.writer.send(ClientMessage::RequestJob { kind }).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn job_limit_for_kind(&self, kind: &JobKind) -> u32 {
+        if self.draining {
+            0
+        } else if self.writer.version() >= JOB_LIMITS_SINCE {
+            self.session_slots.job_limit_for_kind(kind)
+        } else {
+            self.session_slots.job_limit_for_kind_with_one_request(kind)
+        }
+    }
+
+    fn clear_unanswered_requests(&mut self) {
+        for kind in [JobKind::Flake, JobKind::Build, JobKind::Exec] {
+            self.clear_unanswered_request(&kind);
+        }
+    }
+
+    fn clear_unanswered_request(&mut self, kind: &JobKind) {
+        let requested = &mut self.requested_job_kinds[job_kind_index(kind)];
+        if *requested {
+            *requested = false;
+            self.session_slots.set_request_job_unanswered(kind, false);
         }
     }
 
@@ -250,6 +317,7 @@ impl MessageLoopState {
 
     async fn begin_drain(&mut self) -> Result<()> {
         self.draining = true;
+        self.clear_unanswered_requests();
         let held = self.holds.release_all();
         self.report_released(held, "worker draining").await?;
         self.writer.send(ClientMessage::Draining).await
@@ -265,13 +333,9 @@ impl MessageLoopState {
         info!("The server canceled the drain. Job requests resume.");
         self.draining = false;
         self.server_draining = false;
-        let mut kinds = vec![JobKind::Flake, JobKind::Build];
+        self.clear_unanswered_requests();
         if self.executor.has_exec_host() {
             self.executor.reopen_exec_pool();
-            kinds.push(JobKind::Exec);
-        }
-        for kind in kinds {
-            self.writer.send(ClientMessage::RequestJob { kind }).await?;
         }
         Ok(())
     }
@@ -320,14 +384,6 @@ impl MessageLoopState {
         self.jobs.registry.lock().active(kind.clone()) + self.holds.held(&kind) + fetches
     }
 
-    fn max_for(&self, kind: JobKind) -> u32 {
-        match kind {
-            JobKind::Flake => self.max_eval,
-            JobKind::Build => self.max_build,
-            JobKind::Exec => self.executor.max_exec_jobs(),
-        }
-    }
-
     async fn route(&mut self, msg: ServerMessage) -> Result<()> {
         match msg {
             ServerMessage::AssignJob {
@@ -373,6 +429,7 @@ impl MessageLoopState {
                 info!("server is draining; finishing in-flight work then disconnecting");
                 self.draining = true;
                 self.server_draining = true;
+                self.clear_unanswered_requests();
                 self.executor.drain_pool();
                 self.stop_warm_guests_once_idle();
             }
@@ -382,7 +439,9 @@ impl MessageLoopState {
             ServerMessage::PreWarmVms { count, sizes } => {
                 self.executor.pre_warm(count, sizes);
             }
-            ServerMessage::JobDemand { .. } => {}
+            ServerMessage::JobDemand { kind, ready } => {
+                self.session_slots.set_ready_job_count(&kind, ready);
+            }
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }
@@ -606,20 +665,11 @@ impl MessageLoopState {
             }
             Err(e) => {
                 let failed = self.failure_report(job_id, assignment_id, &e, spans, elapsed_ms);
-                self.jobs
-                    .send_final_report(completed_kind.clone(), failed)
-                    .await;
+                self.jobs.send_final_report(completed_kind, failed).await;
             }
         }
 
         self.stop_warm_guests_once_idle();
-        if !self.draining {
-            let kind = completed_kind;
-            if self.occupied(kind.clone()) < self.max_for(kind.clone()) {
-                self.writer.send(ClientMessage::RequestJob { kind }).await?;
-            }
-        }
-
         Ok(())
     }
 
@@ -673,47 +723,7 @@ impl MessageLoopState {
             .await?;
         self.hourly_store_bloom_filter_resend_scheduler
             .start_rebuild_and_send_if_due_and_not_running(&self.executor.store, &self.writer);
-        if self.draining {
-            return Ok(());
-        }
-        let active_eval = self.occupied(JobKind::Flake);
-        let active_build = self.occupied(JobKind::Build);
-        let want_eval = active_eval < self.max_eval;
-        let want_build = active_build < self.max_build;
-        debug!(
-            active_eval,
-            max_eval = self.max_eval,
-            active_build,
-            max_build = self.max_build,
-            request_eval = want_eval,
-            request_build = want_build,
-            "heartbeat tick"
-        );
-        if want_eval {
-            self.writer
-                .send(ClientMessage::RequestJob {
-                    kind: JobKind::Flake,
-                })
-                .await
-                .context("heartbeat RequestJob Flake")?;
-        }
-        if want_build {
-            self.writer
-                .send(ClientMessage::RequestJob {
-                    kind: JobKind::Build,
-                })
-                .await
-                .context("heartbeat RequestJob Build")?;
-        }
-        if self.occupied(JobKind::Exec) < self.max_for(JobKind::Exec) {
-            self.writer
-                .send(ClientMessage::RequestJob {
-                    kind: JobKind::Exec,
-                })
-                .await
-                .context("heartbeat RequestJob Exec")?;
-        }
-
+        self.clear_unanswered_requests();
         Ok(())
     }
 
@@ -725,6 +735,12 @@ impl MessageLoopState {
         cluster: Option<ClusterMembership>,
         credentials: JobCredentials,
     ) -> Result<()> {
+        let kind = match &job {
+            Job::Flake(_) => JobKind::Flake,
+            Job::Build(_) => JobKind::Build,
+            Job::Exec(_) => JobKind::Exec,
+        };
+        self.clear_unanswered_request(&kind);
         let readoption = self.jobs.registry.lock().readopt(&job_id, &assignment_id);
         match readoption {
             Readoption::Readopted => {
@@ -758,38 +774,19 @@ impl MessageLoopState {
 
         if self.draining {
             warn!(%job_id, "rejecting assigned job - draining");
-            self.writer
-                .send(ClientMessage::AssignJobResponse {
-                    job_id,
-                    accepted: false,
-                    reason: Some("worker is draining".to_owned()),
-                    endpoint: None,
-                    job_limit_exceeded: false,
-                })
-                .await?;
-            return Ok(());
+            return self
+                .reject_job_at_limit(job_id, &kind, "worker is draining".to_owned())
+                .await;
         }
 
-        let kind = match &job {
-            Job::Flake(_) => JobKind::Flake,
-            Job::Build(_) => JobKind::Build,
-            Job::Exec(_) => JobKind::Exec,
-        };
-        let active_count = self.occupied(kind.clone());
-        let max = self.max_for(kind.clone());
-
-        if active_count >= max {
-            warn!(%job_id, ?kind, active = active_count, limit = max, "rejecting assigned job - at capacity");
-            self.writer
-                .send(ClientMessage::AssignJobResponse {
-                    job_id,
-                    accepted: false,
-                    reason: Some(format!("at capacity ({}/{})", active_count, max)),
-                    endpoint: None,
-                    job_limit_exceeded: false,
-                })
-                .await?;
-            return Ok(());
+        let occupied = self.occupied(kind.clone());
+        self.session_slots.set_used_job_count(&kind, occupied);
+        let limit = self.job_limit_for_kind(&kind);
+        if occupied >= limit {
+            warn!(%job_id, ?kind, occupied, limit, "rejecting assigned job - at capacity");
+            return self
+                .reject_job_at_limit(job_id, &kind, format!("at capacity ({occupied}/{limit})"))
+                .await;
         }
 
         if let Some(membership) = cluster {
@@ -826,7 +823,8 @@ impl MessageLoopState {
             };
             let accepted = self.holds.hold(membership, held, std::time::Instant::now());
             info!(%job_id, %attempt, accepted, ?endpoint, "cluster member assigned - holding its slot");
-            self.writer
+            return self
+                .writer
                 .send(ClientMessage::AssignJobResponse {
                     job_id,
                     accepted,
@@ -835,11 +833,7 @@ impl MessageLoopState {
                     endpoint: endpoint.filter(|_| accepted),
                     job_limit_exceeded: false,
                 })
-                .await?;
-            if accepted && active_count + 1 < max {
-                self.writer.send(ClientMessage::RequestJob { kind }).await?;
-            }
-            return Ok(());
+                .await;
         }
 
         info!(%job_id, ?kind, "job assigned - accepting");
@@ -855,7 +849,7 @@ impl MessageLoopState {
 
         self.spawn_job(
             job_id.clone(),
-            kind.clone(),
+            kind,
             assignment_id,
             job,
             None,
@@ -864,11 +858,25 @@ impl MessageLoopState {
             credentials,
         );
 
-        if active_count + 1 < max {
-            self.writer.send(ClientMessage::RequestJob { kind }).await?;
-        }
-
         Ok(())
+    }
+
+    async fn reject_job_at_limit(
+        &mut self,
+        job_id: String,
+        kind: &JobKind,
+        reason: String,
+    ) -> Result<()> {
+        self.last_sent_job_limits[job_kind_index(kind)] = None;
+        self.writer
+            .send(ClientMessage::AssignJobResponse {
+                job_id,
+                accepted: false,
+                reason: Some(reason),
+                endpoint: None,
+                job_limit_exceeded: true,
+            })
+            .await
     }
 
     #[cfg(feature = "exec")]
@@ -935,17 +943,6 @@ impl MessageLoopState {
             .await;
             report_when_drained(log, &writer, done_tx, (job_id, result)).await;
         });
-    }
-
-    async fn on_input_fetch_ended(&mut self) -> Result<()> {
-        if !self.draining && self.occupied(JobKind::Build) < self.max_for(JobKind::Build) {
-            self.writer
-                .send(ClientMessage::RequestJob {
-                    kind: JobKind::Build,
-                })
-                .await?;
-        }
-        Ok(())
     }
 
     fn on_fetch_input(&mut self, fetch: InputFetchJob) {
@@ -1019,14 +1016,6 @@ impl MessageLoopState {
         let running = self.jobs.registry.lock().abort_attempt(&attempt);
         self.channels.close(&attempt);
         warn!(%attempt, %reason, held = held.is_some(), running, "cluster attempt aborted by server");
-        if let Some(job) = held
-            && !self.draining
-        {
-            self.writer
-                .send(ClientMessage::RequestJob { kind: job.kind })
-                .await?;
-        }
-
         Ok(())
     }
 
@@ -1054,13 +1043,7 @@ impl MessageLoopState {
     async fn on_abort_job(&mut self, job_id: String, reason: String) -> Result<()> {
         warn!(%job_id, %reason, "job aborted by server");
         if let Some(held) = self.holds.drop_job(&job_id) {
-            let kind = held.kind.clone();
-            self.report_released(vec![held], "aborted by server")
-                .await?;
-            if !self.draining {
-                self.writer.send(ClientMessage::RequestJob { kind }).await?;
-            }
-            return Ok(());
+            return self.report_released(vec![held], "aborted by server").await;
         }
         if !self.jobs.abort_job(&job_id) {
             debug!(%job_id, "abort for a job this worker does not run");
@@ -1290,6 +1273,9 @@ mod tests {
     use super::*;
     use crate::executor::failure::JobAborted;
     use crate::proto::credentials::parse_allowlist_entries_and_build_http_client;
+    use crate::worker::JobSlotCounts;
+    use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
+    use gradient_wire::PROTO_VERSIONS;
 
     #[test]
     fn stopping_worker_reports_aborted_and_transient_failures_as_canceled_keeps_permanent_failures_and_does_not_remap_when_not_stopping()
@@ -1381,36 +1367,112 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test stands in for the server by hand"
-    )]
-    async fn an_input_fetch_runs_while_the_eval_pool_is_full() {
-        let server = gradient_test_support::prelude::MockProtoServer::bind().await;
-        let url = server.url().to_owned();
-        let answered = tokio::spawn(async move {
-            let mut sc = server.accept().await;
-            sc.recv().await
-        });
-        let conn = gradient_worker_client::connection::ProtoConnection::open(&url)
-            .await
-            .unwrap();
-        let (writer, _reader, _flush) = conn.split();
+    async fn start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+        user_url_destination_allowlist: &[String],
+        max_protocol_version: u16,
+    ) -> (
+        MessageLoopState,
+        MockServerConn,
+        Arc<JobSlotCounts>,
+        tempfile::TempDir,
+    ) {
+        let server = MockProtoServer::bind().await;
+        let (server_conn, conn) = tokio::join!(
+            server.accept_worker_websocket_with_max_protocol_version(max_protocol_version),
+            gradient_worker_client::connection::ProtoConnection::open(server.url())
+        );
+        let (writer, _reader, _flush) = conn.unwrap().split();
         let gcroots = tempfile::tempdir().unwrap();
-        let mut config = WorkerConfig {
+        let config = WorkerConfig {
             base_dir: gcroots.path().to_owned(),
             ..WorkerConfig::default()
         };
-        config.eval.max_concurrent = std::num::NonZeroU32::MIN;
+        let executor = super::super::test_executor(gcroots.path());
+        let slot_counts = JobSlotCounts::new(
+            config.eval.max_concurrent.get(),
+            config.build.max_concurrent.get(),
+            executor.max_exec_jobs(),
+        );
         let jobs = Arc::new(WorkerJobs::new(&config));
-        let mut state = MessageLoopState::new(
+        let state = MessageLoopState::new(
             writer,
             &jobs,
+            slot_counts.register_session(),
             config,
-            super::super::test_executor(gcroots.path()),
-            parse_allowlist_entries_and_build_http_client(&[]).unwrap(),
+            executor,
+            parse_allowlist_entries_and_build_http_client(user_url_destination_allowlist).unwrap(),
         );
+        (state, server_conn, slot_counts, gcroots)
+    }
+
+    async fn read_messages_until_end_marker(
+        state: &MessageLoopState,
+        server: &mut MockServerConn,
+    ) -> Vec<ClientMessage> {
+        let end_marker = ClientMessage::RunningJobs {
+            assignments: Vec::new(),
+        };
+        state.writer.send(end_marker.clone()).await.unwrap();
+        let mut messages = Vec::new();
+        loop {
+            let message = server.recv().await.unwrap();
+            if message == end_marker {
+                return messages;
+            }
+            messages.push(message);
+        }
+    }
+
+    fn build_job_assignment_message(job_id: &str) -> ServerMessage {
+        ServerMessage::AssignJob {
+            job_id: job_id.to_owned(),
+            assignment_id: format!("dispatch-{job_id}"),
+            job: Job::Build(gradient_wire::messages::BuildJob {
+                build: Default::default(),
+                requirement: Default::default(),
+            }),
+            cluster: None,
+            ssh_key: None,
+            ssh_host_keys: Vec::new(),
+            https_git_credentials: Vec::new(),
+        }
+    }
+
+    fn connect_job_limits(state: &MessageLoopState, build: u32) -> Vec<ClientMessage> {
+        vec![
+            ClientMessage::JobLimit {
+                kind: JobKind::Flake,
+                limit: state.config.eval.max_concurrent.get(),
+            },
+            ClientMessage::JobLimit {
+                kind: JobKind::Build,
+                limit: build,
+            },
+            ClientMessage::JobLimit {
+                kind: JobKind::Exec,
+                limit: state.executor.max_exec_jobs(),
+            },
+        ]
+    }
+
+    fn request_job_kinds(messages: Vec<ClientMessage>) -> Vec<JobKind> {
+        messages
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::RequestJob { kind } => Some(kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_input_fetch_runs_while_the_eval_pool_is_full() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
         state.downloader = Arc::new(OfflineDownloader);
         let _running = state.jobs.register(
             "eval:e1".to_owned(),
@@ -1420,7 +1482,7 @@ mod tests {
         );
         assert_eq!(
             state.occupied(JobKind::Flake),
-            state.max_for(JobKind::Flake)
+            state.config.eval.max_concurrent.get()
         );
 
         state
@@ -1438,10 +1500,9 @@ mod tests {
             .await
             .unwrap();
 
-        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), answered)
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), server.recv())
             .await
             .expect("the fetch answers while every eval slot is taken")
-            .unwrap()
             .unwrap();
         assert_eq!(
             sent,
@@ -1456,101 +1517,61 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test stands in for the server by hand"
-    )]
     async fn an_ended_input_fetch_requests_a_build_job_for_the_freed_slot() {
-        let server = gradient_test_support::prelude::MockProtoServer::bind().await;
-        let (mut sc, conn) = tokio::join!(
-            server.accept(),
-            gradient_worker_client::connection::ProtoConnection::open(server.url())
-        );
-        let (writer, reader, _flush) = conn.unwrap().split();
-        let gcroots = tempfile::tempdir().unwrap();
-        let config = WorkerConfig {
-            base_dir: gcroots.path().to_owned(),
-            ..WorkerConfig::default()
-        };
-        let jobs = Arc::new(WorkerJobs::new(&config));
-        let job_session = jobs.start_session(writer.clone()).await.unwrap();
-        let mut state = MessageLoopState::new(
-            writer,
-            &jobs,
-            config,
-            super::super::test_executor(gcroots.path()),
-            parse_allowlist_entries_and_build_http_client(&[]).unwrap(),
-        );
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                JOB_LIMITS_SINCE - 1,
+            )
+            .await;
         state.downloader = Arc::new(OfflineDownloader);
-        let stop = CancellationToken::new();
-        let running = tokio::spawn(run_message_loop(state, reader, job_session, stop.clone()));
-
-        sc.send(ServerMessage::FetchInput {
-            fetch_id: "f1".into(),
-            project: "p1".into(),
-            request: r#"{"builtin":"fetchTree","args":{"type":"github","owner":"o","repo":"r"}}"#
-                .into(),
-            ssh_key: None,
-            ssh_host_keys: Vec::new(),
-            https_git_credentials: Vec::new(),
-            needs_pure_eval_off: false,
-        })
-        .await
-        .unwrap();
-        sc.recv_until(|msg| matches!(msg, ClientMessage::InputFetched { .. }).then_some(()))
+        let max_build = state.config.build.max_concurrent.get();
+        for n in 1..max_build {
+            let _running = state.jobs.register(
+                format!("build:b{n}"),
+                JobKind::Build,
+                format!("dispatch-{n}"),
+                None,
+            );
+        }
+        state
+            .route(ServerMessage::FetchInput {
+                fetch_id: "f1".into(),
+                project: "p1".into(),
+                request:
+                    r#"{"builtin":"fetchTree","args":{"type":"github","owner":"o","repo":"r"}}"#
+                        .into(),
+                ssh_key: None,
+                ssh_host_keys: Vec::new(),
+                https_git_credentials: Vec::new(),
+                needs_pure_eval_off: false,
+            })
             .await
             .unwrap();
+        state.send_changed_job_limits().await.unwrap();
         assert_eq!(
-            sc.recv().await.unwrap(),
-            ClientMessage::RequestJob {
-                kind: JobKind::Build
-            },
-            "the worker asks for a build job right after the fetch, before its next heartbeat"
+            request_job_kinds(read_messages_until_end_marker(&state, &mut server).await),
+            vec![JobKind::Flake],
+            "the running fetch takes the last build slot"
         );
 
-        stop.cancel();
-        running.await.unwrap().unwrap();
-    }
+        state.on_heartbeat().await.unwrap();
+        state.fetches.join_next().await;
+        state.send_changed_job_limits().await.unwrap();
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test stands in for the server by hand"
-    )]
-    async fn start_fake_protocol_server_connect_worker_and_make_message_loop_state(
-        user_url_destination_allowlist: &[String],
-    ) -> (MessageLoopState, tempfile::TempDir) {
-        let server = gradient_test_support::prelude::MockProtoServer::bind().await;
-        let url = server.url().to_owned();
-        tokio::spawn(async move {
-            let _conn = server.accept().await;
-            std::future::pending::<()>().await
-        });
-        let conn = gradient_worker_client::connection::ProtoConnection::open(&url)
-            .await
-            .unwrap();
-        let (writer, _reader, _flush) = conn.split();
-        let gcroots = tempfile::tempdir().unwrap();
-        let config = WorkerConfig {
-            base_dir: gcroots.path().to_owned(),
-            ..WorkerConfig::default()
-        };
-        let jobs = Arc::new(WorkerJobs::new(&config));
-        let state = MessageLoopState::new(
-            writer,
-            &jobs,
-            config,
-            super::super::test_executor(gcroots.path()),
-            parse_allowlist_entries_and_build_http_client(user_url_destination_allowlist).unwrap(),
+        assert_eq!(
+            request_job_kinds(read_messages_until_end_marker(&state, &mut server).await),
+            vec![JobKind::Flake, JobKind::Build]
         );
-        (state, gcroots)
     }
 
     #[tokio::test]
     async fn test_two_job_assignments_get_session_git_connection_allowlist() {
         let session_allowlist = vec!["10.0.0.0/8".to_owned(), "git.internal".to_owned()];
-        let (mut state, _gcroots) =
+        let (mut state, _server, _slot_counts, _gcroots) =
             start_fake_protocol_server_connect_worker_and_make_message_loop_state(
                 &session_allowlist,
+                *PROTO_VERSIONS.end(),
             )
             .await;
 
@@ -1573,8 +1594,12 @@ mod tests {
 
     #[tokio::test]
     async fn two_job_assignments_do_not_share_ssh_key_or_git_credential() {
-        let (mut state, _gcroots) =
-            start_fake_protocol_server_connect_worker_and_make_message_loop_state(&[]).await;
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
 
         let first = state.take_credentials_for_job_assignment(
             "build:1",
@@ -1605,34 +1630,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test stands in for the server by hand"
-    )]
     async fn a_running_input_fetch_occupies_a_build_slot() {
-        let server = gradient_test_support::prelude::MockProtoServer::bind().await;
-        let url = server.url().to_owned();
-        let _accepted = tokio::spawn(async move {
-            let _sc = server.accept().await;
-            std::future::pending::<()>().await
-        });
-        let conn = gradient_worker_client::connection::ProtoConnection::open(&url)
-            .await
-            .unwrap();
-        let (writer, _reader, _flush) = conn.split();
-        let gcroots = tempfile::tempdir().unwrap();
-        let config = WorkerConfig {
-            base_dir: gcroots.path().to_owned(),
-            ..WorkerConfig::default()
-        };
-        let jobs = Arc::new(WorkerJobs::new(&config));
-        let mut state = MessageLoopState::new(
-            writer,
-            &jobs,
-            config,
-            super::super::test_executor(gcroots.path()),
-            parse_allowlist_entries_and_build_http_client(&[]).unwrap(),
-        );
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
         state.downloader = Arc::new(StalledDownloader);
         let _running = state.jobs.register(
             "build:b1".to_owned(),
@@ -1662,6 +1666,222 @@ mod tests {
             state.occupied(JobKind::Build),
             1,
             "an ended fetch frees its slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_sends_its_job_limits_once_and_no_job_request() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let max_build = state.config.build.max_concurrent.get();
+
+        state.send_changed_job_limits().await.unwrap();
+        assert_eq!(
+            read_messages_until_end_marker(&state, &mut server).await,
+            connect_job_limits(&state, max_build)
+        );
+
+        state.send_changed_job_limits().await.unwrap();
+        assert_eq!(
+            read_messages_until_end_marker(&state, &mut server).await,
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_does_not_resend_an_unchanged_limit() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state.send_changed_job_limits().await.unwrap();
+        read_messages_until_end_marker(&state, &mut server).await;
+
+        let _running = state.jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-b1".to_owned(),
+            None,
+        );
+        state.send_changed_job_limits().await.unwrap();
+        state
+            .on_job_done("build:b1".to_owned(), Ok(()))
+            .await
+            .unwrap();
+        state.send_changed_job_limits().await.unwrap();
+
+        assert_eq!(
+            read_messages_until_end_marker(&state, &mut server).await,
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn draining_sends_job_limit_zero_and_cancelling_resends_the_limits() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let max_eval = state.config.eval.max_concurrent.get();
+        let max_build = state.config.build.max_concurrent.get();
+        assert_eq!(
+            state.executor.max_exec_jobs(),
+            0,
+            "the exec limit stays 0 and is not sent again"
+        );
+        state.send_changed_job_limits().await.unwrap();
+        read_messages_until_end_marker(&state, &mut server).await;
+
+        state.begin_drain().await.unwrap();
+        state.send_changed_job_limits().await.unwrap();
+        let drained = read_messages_until_end_marker(&state, &mut server).await;
+
+        state.on_drain_cancelled().await.unwrap();
+        state.send_changed_job_limits().await.unwrap();
+        let resumed = read_messages_until_end_marker(&state, &mut server).await;
+
+        assert_eq!(
+            drained,
+            vec![
+                ClientMessage::Draining,
+                ClientMessage::JobLimit {
+                    kind: JobKind::Flake,
+                    limit: 0
+                },
+                ClientMessage::JobLimit {
+                    kind: JobKind::Build,
+                    limit: 0
+                },
+            ]
+        );
+        assert_eq!(
+            resumed,
+            vec![
+                ClientMessage::JobLimit {
+                    kind: JobKind::Flake,
+                    limit: max_eval
+                },
+                ClientMessage::JobLimit {
+                    kind: JobKind::Build,
+                    limit: max_build
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_assignment_past_the_limit_is_rejected_and_a_job_limit_follows() {
+        let (mut state, mut server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let other = slot_counts.register_session();
+        other.set_used_job_count(&JobKind::Build, state.config.build.max_concurrent.get());
+        state.send_changed_job_limits().await.unwrap();
+        read_messages_until_end_marker(&state, &mut server).await;
+
+        state
+            .route(build_job_assignment_message("build:b1"))
+            .await
+            .unwrap();
+        state.send_changed_job_limits().await.unwrap();
+
+        let sent = read_messages_until_end_marker(&state, &mut server).await;
+        assert!(
+            matches!(
+                &sent[0],
+                ClientMessage::AssignJobResponse {
+                    accepted: false,
+                    job_limit_exceeded: true,
+                    ..
+                }
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(
+            sent[1..],
+            [ClientMessage::JobLimit {
+                kind: JobKind::Build,
+                limit: 0
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn job_demand_of_another_session_lowers_this_sessions_limit() {
+        let (mut state, mut server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let max_build = state.config.build.max_concurrent.get();
+        state.send_changed_job_limits().await.unwrap();
+        read_messages_until_end_marker(&state, &mut server).await;
+
+        let other = slot_counts.register_session();
+        other.mark_connected();
+        other.set_ready_job_count(&JobKind::Build, 9);
+        state
+            .route(ServerMessage::JobDemand {
+                kind: JobKind::Build,
+                ready: 1,
+            })
+            .await
+            .unwrap();
+        state.send_changed_job_limits().await.unwrap();
+
+        let sent = read_messages_until_end_marker(&state, &mut server).await;
+        assert!(
+            sent.iter().any(|message| matches!(
+                message,
+                ClientMessage::JobLimit { kind: JobKind::Build, limit } if *limit < max_build
+            )),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_below_job_limits_since_requests_jobs_only_within_its_share() {
+        let (mut state, mut server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                JOB_LIMITS_SINCE - 1,
+            )
+            .await;
+
+        state.send_changed_job_limits().await.unwrap();
+        let first = read_messages_until_end_marker(&state, &mut server).await;
+        assert_eq!(
+            first,
+            vec![
+                ClientMessage::RequestJob {
+                    kind: JobKind::Flake
+                },
+                ClientMessage::RequestJob {
+                    kind: JobKind::Build
+                },
+            ]
+        );
+
+        let other = slot_counts.register_session();
+        other.set_used_job_count(&JobKind::Build, state.config.build.max_concurrent.get());
+        state.on_heartbeat().await.unwrap();
+        state.send_changed_job_limits().await.unwrap();
+
+        assert_eq!(
+            request_job_kinds(read_messages_until_end_marker(&state, &mut server).await),
+            vec![JobKind::Flake]
         );
     }
 }

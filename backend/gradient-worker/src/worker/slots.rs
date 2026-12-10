@@ -19,9 +19,15 @@ struct SessionJobSlotDemand {
     demand: u32,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct SessionSlotEntry {
+    connected: bool,
+    kinds: [SessionJobSlotDemand; 3],
+}
+
 pub(crate) struct JobSlotCounts {
     max_jobs_per_kind: [u32; 3],
-    sessions: Mutex<BTreeMap<u64, [SessionJobSlotDemand; 3]>>,
+    sessions: Mutex<BTreeMap<u64, SessionSlotEntry>>,
     next_session_id: AtomicU64,
     counts_changed_sender: watch::Sender<()>,
 }
@@ -67,29 +73,59 @@ impl SessionSlots {
         self.change_kind_counts_and_notify(kind, |counts| counts.demand = u32::from(unanswered));
     }
 
+    pub(crate) fn mark_connected(&self) {
+        self.change_entry_and_notify(|entry| entry.connected = true);
+    }
+
+    pub(crate) fn clear_demand(&self) {
+        self.change_entry_and_notify(|entry| {
+            entry.connected = false;
+            for counts in &mut entry.kinds {
+                counts.demand = 0;
+            }
+        });
+    }
+
     pub(crate) fn job_limit_for_kind(&self, kind: &JobKind) -> u32 {
-        let index = job_kind_index(kind);
-        let sessions = self.shared_counts.sessions.lock();
-        let Some(own) = sessions.keys().position(|id| *id == self.session_id) else {
-            return 0;
-        };
-        let kind_counts: Vec<SessionJobSlotDemand> =
-            sessions.values().map(|counts| counts[index]).collect();
-        let used_by_all = kind_counts
-            .iter()
-            .map(|counts| counts.used)
-            .fold(0, u32::saturating_add);
-        let free = self.shared_counts.max_jobs_per_kind[index].saturating_sub(used_by_all);
-        let own_used = kind_counts[own].used;
-        if kind_counts.len() == 1 {
-            return own_used.saturating_add(free);
-        }
-        let demand: Vec<u32> = kind_counts.iter().map(|counts| counts.demand).collect();
-        own_used.saturating_add(split_free_slots_by_demand(free, &demand)[own])
+        self.job_limit(kind, None)
+    }
+
+    pub(crate) fn job_limit_for_kind_with_one_request(&self, kind: &JobKind) -> u32 {
+        self.job_limit(kind, Some(1))
     }
 
     pub(crate) async fn changed(&mut self) {
         let _ = self.change_receiver.changed().await;
+    }
+
+    fn job_limit(&self, kind: &JobKind, own_demand: Option<u32>) -> u32 {
+        let index = job_kind_index(kind);
+        let sessions = self.shared_counts.sessions.lock();
+        let Some(own) = sessions.get(&self.session_id) else {
+            return 0;
+        };
+        let own_used = own.kinds[index].used;
+        let used_by_all = sessions
+            .values()
+            .map(|entry| entry.kinds[index].used)
+            .fold(0, u32::saturating_add);
+        let free = self.shared_counts.max_jobs_per_kind[index].saturating_sub(used_by_all);
+        let connected: Vec<(u64, u32)> = sessions
+            .iter()
+            .filter(|(_, entry)| entry.connected)
+            .map(|(id, entry)| (*id, entry.kinds[index].demand))
+            .collect();
+        let Some(own_position) = connected.iter().position(|(id, _)| *id == self.session_id) else {
+            return own_used;
+        };
+        if connected.len() == 1 {
+            return own_used.saturating_add(free);
+        }
+        let mut demand: Vec<u32> = connected.iter().map(|(_, demand)| *demand).collect();
+        if let Some(own_demand) = own_demand {
+            demand[own_position] = own_demand;
+        }
+        own_used.saturating_add(split_free_slots_by_demand(free, &demand)[own_position])
     }
 
     fn change_kind_counts_and_notify(
@@ -97,14 +133,17 @@ impl SessionSlots {
         kind: &JobKind,
         change: impl FnOnce(&mut SessionJobSlotDemand),
     ) {
+        self.change_entry_and_notify(|entry| change(&mut entry.kinds[job_kind_index(kind)]));
+    }
+
+    fn change_entry_and_notify(&self, change: impl FnOnce(&mut SessionSlotEntry)) {
         let mut sessions = self.shared_counts.sessions.lock();
-        let Some(counts) = sessions.get_mut(&self.session_id) else {
+        let Some(entry) = sessions.get_mut(&self.session_id) else {
             return;
         };
-        let kind_counts = &mut counts[job_kind_index(kind)];
-        let before = *kind_counts;
-        change(kind_counts);
-        let changed = *kind_counts != before;
+        let before = *entry;
+        change(entry);
+        let changed = *entry != before;
         drop(sessions);
         if changed {
             self.shared_counts.counts_changed_sender.send_replace(());
@@ -119,7 +158,7 @@ impl Drop for SessionSlots {
     }
 }
 
-fn job_kind_index(kind: &JobKind) -> usize {
+pub(crate) fn job_kind_index(kind: &JobKind) -> usize {
     match kind {
         JobKind::Flake => 0,
         JobKind::Build => 1,
@@ -166,6 +205,26 @@ mod tests {
     use gradient_wire::messages::JobKind::Build;
     use std::time::Duration;
 
+    fn connected_session(counts: &Arc<JobSlotCounts>) -> SessionSlots {
+        let session = counts.register_session();
+        session.mark_connected();
+        session
+    }
+
+    #[test]
+    fn a_disconnected_session_keeps_its_used_slots_but_not_its_demand() {
+        let counts = JobSlotCounts::new(4, 8, 0);
+        let outbound = connected_session(&counts);
+        let dialled = connected_session(&counts);
+        outbound.set_ready_job_count(&Build, 5);
+        outbound.set_used_job_count(&Build, 2);
+        dialled.set_used_job_count(&Build, 1);
+
+        outbound.clear_demand();
+
+        assert_eq!(dialled.job_limit_for_kind(&Build), 1 + (8 - 2 - 1));
+    }
+
     #[test]
     fn split_gives_every_session_with_demand_at_least_one_slot() {
         assert_eq!(split_free_slots_by_demand(3, &[100, 1, 1]), vec![1, 1, 1]);
@@ -177,8 +236,8 @@ mod tests {
     #[test]
     fn two_sessions_never_exceed_the_maximum_together() {
         let counts = JobSlotCounts::new(4, 8, 0);
-        let a = counts.register_session();
-        let b = counts.register_session();
+        let a = connected_session(&counts);
+        let b = connected_session(&counts);
         a.set_ready_job_count(&Build, 50);
         b.set_ready_job_count(&Build, 50);
         a.set_used_job_count(&Build, 3);
@@ -193,8 +252,8 @@ mod tests {
     #[test]
     fn the_only_session_with_demand_gets_all_free_slots() {
         let counts = JobSlotCounts::new(4, 8, 0);
-        let a = counts.register_session();
-        let b = counts.register_session();
+        let a = connected_session(&counts);
+        let b = connected_session(&counts);
         a.set_ready_job_count(&Build, 5);
         b.set_ready_job_count(&Build, 0);
 
@@ -205,7 +264,7 @@ mod tests {
     #[test]
     fn a_single_session_gets_the_full_maximum_without_demand() {
         let counts = JobSlotCounts::new(4, 8, 0);
-        let a = counts.register_session();
+        let a = connected_session(&counts);
 
         assert_eq!(a.job_limit_for_kind(&Build), 8);
     }
@@ -213,8 +272,8 @@ mod tests {
     #[test]
     fn an_old_protocol_session_with_an_unanswered_request_shares_with_a_new_session() {
         let counts = JobSlotCounts::new(4, 8, 0);
-        let old = counts.register_session();
-        let new = counts.register_session();
+        let old = connected_session(&counts);
+        let new = connected_session(&counts);
         old.set_request_job_unanswered(&Build, true);
         new.set_ready_job_count(&Build, 99);
 
@@ -228,8 +287,8 @@ mod tests {
     #[tokio::test]
     async fn an_ended_session_returns_its_slots() {
         let counts = JobSlotCounts::new(4, 8, 0);
-        let mut a = counts.register_session();
-        let b = counts.register_session();
+        let mut a = connected_session(&counts);
+        let b = connected_session(&counts);
         a.set_ready_job_count(&Build, 3);
         b.set_used_job_count(&Build, 6);
         a.changed().await;
