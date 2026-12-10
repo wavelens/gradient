@@ -492,7 +492,7 @@ mod tests {
             priority: 1.0,
             is_chain_step: true,
         };
-        let leaf = ChainRank::of(3.0, 3.0, 645.0);
+        let leaf = ChainRank::of(3.0, 645.0, 645.0);
         let instance = InstanceContext::default();
 
         assert!(score(leaf, 4000, &instance) > score(chain_step, 0, &instance));
