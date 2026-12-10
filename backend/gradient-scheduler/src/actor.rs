@@ -559,17 +559,22 @@ impl SchedulerCore {
         &mut self,
         worker: &str,
         job_id: &str,
-        kind: JobKind,
+        job: &PendingJob,
         ram_need: gradient_pool::score::RamNeed,
-        reserved_cpu_millicores: u32,
         expected_end: Option<Instant>,
     ) {
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
+        if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build() {
+            self.pool
+                .assign_non_build_job(worker, job_id, reserved_ram_mb, expected_end);
+            return;
+        }
+        let reserved_cpu_millicores = self.expected_millicores_on(worker, job);
         self.pool.assign_job(
             worker,
             job_id,
-            kind,
+            job.job_kind(),
             reserved_ram_mb,
             reserved_cpu_millicores,
             expected_end,
@@ -746,15 +751,14 @@ impl SchedulerCore {
     ) -> Vec<(String, DispatchedJobId)> {
         for reattached in reattached {
             let job_id = reattached.job_id.clone();
-            let kind = reattached.job.job_kind();
-            let ram_need = reattached.job.ram_need_with(None, false);
-            let millicores = self.expected_millicores_on(worker, &reattached.job);
-            let held = match &reattached.job {
+            let job = reattached.job.clone();
+            let ram_need = job.ram_need_with(None, false);
+            let held = match &job {
                 PendingJob::Exec(exec) => Some((exec.spec.devices.clone(), exec.spec.guest)),
                 PendingJob::Eval(_) | PendingJob::Build(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
-                self.occupy(worker, &job_id, kind, ram_need, millicores, None);
+                self.occupy(worker, &job_id, &job, ram_need, None);
                 if let Some((devices, guest)) = held {
                     self.pool.hold_exec(worker, &job_id, devices, guest);
                 }
@@ -996,13 +1000,11 @@ impl SchedulerCore {
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
-                let millicores = self.expected_millicores_on(worker, &assignment.pending);
                 self.occupy(
                     worker,
                     assignment.job_id(),
-                    assignment.pending.job_kind(),
+                    &assignment.pending,
                     assignment.ram_need,
-                    millicores,
                     estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
                 );
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
@@ -1174,13 +1176,11 @@ impl SchedulerCore {
         for s in &seats {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
             let need = s.job.ram_need_with(s.record.choice, false);
-            let millicores = self.expected_millicores_on(&s.worker, &s.job);
             self.occupy(
                 &s.worker,
                 &s.key,
-                s.job.job_kind(),
+                &s.job,
                 need,
-                millicores,
                 estimated_end_instant(s.record.slot_busy_seconds),
             );
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
@@ -1626,8 +1626,7 @@ impl Actor for CoreActor {
                 let claimed = core.pool.has_capacity(&worker, &JobKind::Build);
                 if claimed {
                     let key = crate::input_waits::input_fetch_key(&fetch_id);
-                    core.pool
-                        .assign_job(&worker, &key, JobKind::Build, 0, 0, None);
+                    core.pool.assign_non_build_job(&worker, &key, 0, None);
                     core.pool.signal(&worker, signal);
                 }
                 let _ = reply.send(claimed);
@@ -2067,6 +2066,40 @@ mod tests {
         });
 
         assert_eq!(assigned_build(&mut core, "w1"), None);
+    }
+
+    #[test]
+    fn an_assigned_substitution_holds_a_slot_but_is_no_parallel_build() {
+        let mut core = core_with_a_128_gb_worker();
+        let network = GradientCapabilities {
+            build: true,
+            network: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("net".into(), network, ProjectAccess::AllProjects, port().0);
+        core.pool.update_capabilities(
+            "net",
+            gradient_pool::WorkerProfile {
+                max_concurrent_builds: 4,
+                ..Default::default()
+            },
+        );
+        let shared_build = DerivationBuildId::now_v7();
+        let job_id = crate::jobs::build_job_key(shared_build);
+        let substitution =
+            crate::test_jobs::substitution_job(ProjectId::now_v7(), shared_build, Vec::new());
+        core.tracker
+            .add_pending(job_id.clone(), PendingJob::Build(substitution));
+
+        assert_eq!(assigned_build(&mut core, "net"), Some(job_id));
+        assert_eq!(core.pool.available_build_slots("net"), 3);
+        assert_eq!(
+            core.pool
+                .metrics_for("net")
+                .map(|m| m.assigned_build_job_count),
+            Some(0)
+        );
     }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {
