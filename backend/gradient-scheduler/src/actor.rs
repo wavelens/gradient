@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use gradient_pool::score::weights::{
     MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
 };
-use gradient_pool::score::{ExpectedUpload, InstanceContext, ScoringPolicy, StorageBacklog};
+use gradient_pool::score::{
+    ExpectedUpload, InstanceContext, ScoringPolicy, StorageBacklog, WorkerContext,
+};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
@@ -532,11 +534,26 @@ impl SchedulerCore {
         let mut by_worker: BTreeMap<String, Vec<JobKind>> = BTreeMap::new();
         for (worker, slot) in live {
             let kind = slot.job_kind();
-            if self.pool.has_capacity(worker, &kind) {
+            if self.can_take_job(worker, &kind, &self.latest_instance_snapshot) {
                 by_worker.entry(worker.to_owned()).or_default().push(kind);
             }
         }
         by_worker
+    }
+
+    fn can_take_job(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
+        if !self.pool.has_capacity(worker, kind) {
+            return false;
+        }
+        let at_core_limit = || {
+            let ctx = WorkerContext {
+                worker_id: Some(worker),
+                metrics: self.pool.metrics_for(worker),
+                ..WorkerContext::default()
+            };
+            self.policy.vetoes_all_builds(&ctx, instance)
+        };
+        !matches!(kind, JobKind::Build) || !at_core_limit()
     }
 
     fn abort_running(&mut self, keep: impl Fn(&str, &PendingJob) -> bool) -> Vec<(String, String)> {
@@ -932,7 +949,7 @@ impl SchedulerCore {
         instance: &InstanceContext,
     ) -> AssignOutcome {
         let slot = crate::cluster::SlotKind::from(kind);
-        if !self.pool.has_capacity(worker, kind) {
+        if !self.can_take_job(worker, kind, instance) {
             debug!(%worker, ?kind, "RequestJob kept as an idle slot until the worker has free capacity");
             return AssignOutcome::AtCapacity;
         }
@@ -2066,6 +2083,68 @@ mod tests {
         });
 
         assert_eq!(assigned_build(&mut core, "w1"), None);
+    }
+
+    fn core_with_running_builds(running: u32) -> SchedulerCore {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.update_capabilities(
+            "w1",
+            gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 32,
+                cpu_count: 16,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+        );
+        for i in 0..running {
+            core.pool
+                .assign_job("w1", &format!("build:{i}"), JobKind::Build, 0, 0, None);
+        }
+        core.latest_instance_snapshot = Arc::new(eight_percent_slowdown());
+        core.idle
+            .record("w1", crate::cluster::SlotKind::Build, Instant::now());
+        pending_heavy_build(&mut core, 1_000);
+        core
+    }
+
+    fn eight_percent_slowdown() -> InstanceContext {
+        InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.08),
+            ..InstanceContext::default()
+        }
+    }
+
+    #[test]
+    fn a_worker_at_its_parallel_build_limit_is_at_capacity_without_scoring() {
+        let mut core = core_with_running_builds(10);
+
+        let outcome = core.try_assign_best_pending_job_to_worker(
+            "w1",
+            &JobKind::Build,
+            &eight_percent_slowdown(),
+        );
+
+        assert!(matches!(outcome, AssignOutcome::AtCapacity));
+        assert!(core.tracker.recent_decisions().is_empty());
+    }
+
+    #[test]
+    fn a_release_signals_only_workers_below_their_parallel_build_limit() {
+        let now = Instant::now();
+        let at_limit = core_with_running_builds(10);
+        let below_limit = core_with_running_builds(9);
+
+        assert!(
+            at_limit
+                .job_kinds_by_worker_with_idle_slot_and_free_capacity(now)
+                .is_empty()
+        );
+        assert!(
+            below_limit
+                .job_kinds_by_worker_with_idle_slot_and_free_capacity(now)
+                .contains_key("w1")
+        );
     }
 
     #[test]

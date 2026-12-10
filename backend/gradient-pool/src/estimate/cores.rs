@@ -8,7 +8,7 @@ use super::BuildEstimate;
 use crate::score::{InstanceContext, RamFit, RamNeed, WorkerMetricsView};
 
 const MILLICORES_PER_CORE: f64 = 1000.0;
-const MIN_RESERVED_MILLICORES: f64 = 100.0;
+pub(crate) const MIN_RESERVED_MILLICORES: u32 = 100;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -25,10 +25,11 @@ pub fn expected_millicores(
         .or_else(|| fleet_average_cores(instance))
         .filter(|cores| *cores > 0.0);
     cores.map_or(0, |cores| {
-        let most = (f64::from(full_cores) * MILLICORES_PER_CORE).max(MIN_RESERVED_MILLICORES);
+        let most =
+            (f64::from(full_cores) * MILLICORES_PER_CORE).max(f64::from(MIN_RESERVED_MILLICORES));
         (cores * MILLICORES_PER_CORE)
             .round()
-            .clamp(MIN_RESERVED_MILLICORES, most) as u32
+            .clamp(f64::from(MIN_RESERVED_MILLICORES), most) as u32
     })
 }
 

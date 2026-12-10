@@ -41,6 +41,9 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
     fn uses_project_work_share(&self) -> bool {
         false
     }
+    fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>, _instance: &InstanceContext) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -113,6 +116,12 @@ impl ScoringPolicy for RulePolicy {
 
     fn uses_project_work_share(&self) -> bool {
         self.uses_project_work_share
+    }
+
+    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.vetoes_all_builds(worker, instance))
     }
 }
 

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::estimate::cores::expected_millicores;
+use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
 use crate::score::context::{InstanceContext, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights::MIN_MARGINAL_THROUGHPUT;
@@ -22,14 +22,22 @@ impl CoreSaturationRule {
     pub const NAME: &'static str = "CoreSaturationRule";
 }
 
-fn exceeds_cpu_capacity(
+fn exceeds_cpu_capacity(metrics: &WorkerMetricsView, extra_millicores: u32) -> bool {
+    let capacity = u64::from(metrics.cpu_count) * 1000;
+    u64::from(metrics.running_build_millicores) + u64::from(extra_millicores) > capacity
+}
+
+fn job_exceeds_cpu_capacity(
     metrics: &WorkerMetricsView,
     job: &JobContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
     let expected = expected_millicores(job.build_estimate(), instance, metrics.full_cores());
-    let capacity = u64::from(metrics.cpu_count) * 1000;
-    u64::from(metrics.running_build_millicores) + u64::from(expected) > capacity
+    exceeds_cpu_capacity(metrics, expected)
+}
+
+fn smallest_build_exceeds_cpu_capacity(metrics: &WorkerMetricsView) -> bool {
+    metrics.running_build_millicores > 0 && exceeds_cpu_capacity(metrics, MIN_RESERVED_MILLICORES)
 }
 
 fn extra_build_gains_too_little(
@@ -72,8 +80,16 @@ impl ScoreRule for CoreSaturationRule {
         job.job.build().is_some()
             && !job.only_copies_outputs()
             && metrics.assigned_build_job_count > 0
-            && (exceeds_cpu_capacity(metrics, job, instance)
+            && (job_exceeds_cpu_capacity(metrics, job, instance)
                 || extra_build_gains_too_little(metrics, worker, instance))
+    }
+
+    fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
+        worker.metrics.as_ref().is_some_and(|metrics| {
+            metrics.assigned_build_job_count > 0
+                && (smallest_build_exceeds_cpu_capacity(metrics)
+                    || extra_build_gains_too_little(metrics, worker, instance))
+        })
     }
 
     fn description(&self) -> &'static str {
@@ -203,6 +219,36 @@ mod tests {
 
         assert!(vetoed_on("slow"));
         assert!(!vetoed_on("other"));
+    }
+
+    fn vetoes_all(metrics: WorkerMetricsView, slowdown: Option<f64>) -> bool {
+        let worker = WorkerContext {
+            metrics: Some(metrics),
+            ..Default::default()
+        };
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: slowdown,
+            ..Default::default()
+        };
+        CoreSaturationRule.vetoes_all_builds(&worker, &instance)
+    }
+
+    #[test]
+    fn a_worker_vetoes_all_builds_when_no_build_fits_its_cores_or_throughput() {
+        assert!(vetoes_all(worker_with(10, 0), Some(0.08)));
+        assert!(!vetoes_all(worker_with(9, 0), Some(0.08)));
+        assert!(vetoes_all(worker_with(2, 15_950), None));
+        assert!(!vetoes_all(worker_with(2, 15_900), None));
+        assert!(!vetoes_all(worker_with(0, 0), Some(0.5)));
+    }
+
+    #[test]
+    fn without_build_metrics_a_worker_never_vetoes_all_builds() {
+        let unmeasured = WorkerMetricsView {
+            assigned_build_job_count: 40,
+            ..Default::default()
+        };
+        assert!(!vetoes_all(unmeasured, None));
     }
 
     #[test]
