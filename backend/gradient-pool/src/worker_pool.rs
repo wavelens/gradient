@@ -90,6 +90,9 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
         ram_reserved_mb: metrics
             .ram_reserved_mb
             .saturating_sub(build.reserved_ram_mb.max(build.observed_ram_mb)),
+        ram_reserved_unused_mb: metrics.ram_reserved_unused_mb.map(|unused| {
+            unused.saturating_sub(build.reserved_ram_mb.saturating_sub(build.observed_ram_mb))
+        }),
         ..metrics
     }
 }
@@ -1207,13 +1210,15 @@ mod tests {
             "w1",
             WorkerProfile {
                 cpu_count: 8,
+                ram_total_mb: 64_000,
                 max_concurrent_builds: 2,
                 ..Default::default()
             },
         );
-        pool.update_metrics("w1", 100.0, 1_000, None, None, None);
+        pool.update_metrics("w1", 100.0, 20_000, None, None, None);
         let now = Instant::now();
-        pool.assign_job("w1", "fast", JobKind::Build, 2_000, 4_000, Some(now));
+        pool.assign_job("w1", "fast", JobKind::Build, 48_000, 4_000, Some(now));
+        pool.observe_build_ram("w1", Some(vec![("fast".into(), 10_000)]));
         pool.assign_job(
             "w1",
             "slow",
@@ -1232,6 +1237,7 @@ mod tests {
         assert_eq!(metrics.assigned_build_job_count, 1);
         assert_eq!(metrics.running_build_millicores, 4_000);
         assert_eq!(metrics.ram_reserved_mb, 2_000);
+        assert_eq!(metrics.ram_available_mb(), Some(28_000));
         assert_eq!(metrics.cpu_usage_pct, Some(50.0));
     }
 
