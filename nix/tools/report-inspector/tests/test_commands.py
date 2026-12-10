@@ -21,7 +21,7 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
     conn.executescript(
         """
         CREATE TABLE report_meta (schema_version INTEGER, gradient_version TEXT,
-            generated_at TEXT, evaluation TEXT, anonymize_identities INTEGER,
+            gradient_commit_hash TEXT, generated_at TEXT, evaluation TEXT, anonymize_identities INTEGER,
             anonymize_packages INTEGER, include_logs INTEGER, include_instance INTEGER);
         CREATE TABLE report_manifest ("table" TEXT, rows_included INTEGER,
             rows_available INTEGER, filter TEXT, redactions TEXT);
@@ -46,7 +46,8 @@ def build_report(path, *, schema_version: int = SUPPORTED_SCHEMA, with_instance:
         """
     )
     conn.execute(
-        "INSERT INTO report_meta VALUES (?, '1.3.0', '2026-09-01T00:00:00', ?, 1, 0, 1, 1)",
+        "INSERT INTO report_meta VALUES (?, '1.3.0', '9fceb02d0ae598e95dc970b74767f19372d61af8',"
+        " '2026-09-01T00:00:00', ?, 1, 0, 1, 1)",
         (schema_version, EVAL_ID),
     )
     # The real case this was built for: Aborted, but never settled.
@@ -177,6 +178,10 @@ def test_summary_flags_a_terminal_status_that_never_settled(report):
     out = commands.summary(report)
     assert "Aborted" in out
     assert "terminal status with no finished_at" in out
+
+
+def test_summary_names_the_commit_that_wrote_the_report(report):
+    assert "Gradient 1.3.0 (commit 9fceb02d0ae598e95dc970b74767f19372d61af8)" in commands.summary(report)
 
 
 def test_summary_counts_builds_and_failure_reasons(report):

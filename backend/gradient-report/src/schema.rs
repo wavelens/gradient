@@ -12,7 +12,7 @@ use rusqlite::Connection;
 /// Bump this whenever an exported table's shape or scope changes. `report-inspector` is pinning the
 /// one version it reads and refusing other files. Its derivation is reading both constants and
 /// failing evaluation when they disagree.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ReportOptions {
@@ -43,6 +43,7 @@ pub fn open_report(path: &Path) -> Result<Connection> {
         CREATE TABLE report_meta (
             schema_version INTEGER NOT NULL,
             gradient_version TEXT NOT NULL,
+            gradient_commit_hash TEXT,
             generated_at TEXT NOT NULL,
             evaluation TEXT NOT NULL,
             anonymize_identities INTEGER NOT NULL,
@@ -65,12 +66,18 @@ pub fn open_report(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn write_meta(conn: &Connection, evaluation: &str, opts: &ReportOptions) -> Result<()> {
+pub fn write_meta(
+    conn: &Connection,
+    evaluation: &str,
+    gradient_commit_hash: Option<&str>,
+    opts: &ReportOptions,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO report_meta VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO report_meta VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             SCHEMA_VERSION,
             env!("CARGO_PKG_VERSION"),
+            gradient_commit_hash,
             gradient_types::now().to_string(),
             evaluation,
             opts.anonymize_identities as i64,
@@ -121,12 +128,24 @@ mod tests {
     fn meta_records_version_and_the_options_used() {
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = open_report(&dir.path().join("r.db")).expect("open");
-        write_meta(&conn, "01a05a38-3276-7252-bc05-c139d9c8a015", &opts()).expect("meta");
+        let commit = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+        write_meta(
+            &conn,
+            "01a05a38-3276-7252-bc05-c139d9c8a015",
+            Some(commit),
+            &opts(),
+        )
+        .expect("meta");
 
-        let version: i64 = conn
-            .query_row("SELECT schema_version FROM report_meta", [], |r| r.get(0))
+        let (version, stored_commit): (i64, String) = conn
+            .query_row(
+                "SELECT schema_version, gradient_commit_hash FROM report_meta",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .expect("version");
         assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(stored_commit, commit);
 
         let packages: i64 = conn
             .query_row("SELECT anonymize_packages FROM report_meta", [], |r| {

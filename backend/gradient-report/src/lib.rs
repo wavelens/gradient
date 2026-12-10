@@ -69,7 +69,12 @@ pub async fn generate_report<C: ConnectionTrait>(
 
     tokio::task::spawn_blocking(move || {
         let conn = open_report(&path)?;
-        write_meta(&conn, &evaluation, &opts)?;
+        write_meta(
+            &conn,
+            &evaluation,
+            config.server.source_commit_hash.as_deref(),
+            &opts,
+        )?;
 
         let redactor = Redactor::new(opts);
         let mut manifest = Vec::with_capacity(fetched.len() + 1);

@@ -72,8 +72,9 @@ def summary(conn: sqlite3.Connection) -> str:
     meta = conn.execute("SELECT * FROM report_meta").fetchone()
     ev = conn.execute("SELECT * FROM evaluation").fetchone()
 
+    commit = f" (commit {meta['gradient_commit_hash']})" if meta["gradient_commit_hash"] else ""
     out = [
-        f"report schema {meta['schema_version']} from Gradient {meta['gradient_version']}",
+        f"report schema {meta['schema_version']} from Gradient {meta['gradient_version']}{commit}",
         f"generated {meta['generated_at']}",
         "",
     ]
