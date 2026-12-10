@@ -1388,6 +1388,41 @@ async fn evaluation_without_project_credentials_gets_failure_for_input_needing_p
 }
 
 #[tokio::test]
+async fn ssh_input_without_key_fails_without_fetch_or_wait() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_then(shape().evalq(e1), async |case| {
+        case.db.execute("UPDATE project SET private_key = ''").await;
+    })
+    .await;
+    evaluating(&case, W1, e1).await;
+    case.connect(W2, w_fetch()).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let expected = crate::exec_secrets::SecretResolutionError::SshPrivateKeyMissing {
+        url: "git+ssh://git@example.invalid/input.git".into(),
+    }
+    .to_string();
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SessionSignal::InputResult {
+                request_id,
+                outcome: InputOutcome::Failed { message },
+                ..
+            }] if request_id == "r1" && *message == expected
+        ),
+        "after 1: W1 gets a refusal, got {answers:?}"
+    );
+    assert_eq!(fetches_of(&case, &[W2]), vec![], "after 1: no fetch");
+    assert_eq!(case.input_waits(), 0, "after 1: no wait opened");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn unapproved_fork_pull_request_https_input_fetches_without_stored_credentials() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;

@@ -227,7 +227,7 @@ fn sends_input_ssh_key(
 ) -> bool {
     fetch.needs_secrets
         && caps.is_some_and(|c| c.secrets)
-        && request.is_some_and(|r| r.needs_secrets)
+        && request.is_some_and(|r| r.ssh_git_url.is_some())
 }
 
 async fn load_https_git_credentials_for_fetch_input(
