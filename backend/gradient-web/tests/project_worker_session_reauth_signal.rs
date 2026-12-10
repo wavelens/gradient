@@ -65,6 +65,7 @@ async fn register_test_project_allowed_worker_and_return_session_signal_receiver
                 reclaims_jobs: false,
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
             },
+            tokio::sync::mpsc::unbounded_channel().0,
         )
         .await
         .expect("the worker registers");

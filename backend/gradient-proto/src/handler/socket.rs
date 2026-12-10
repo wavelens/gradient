@@ -665,6 +665,7 @@ mod tests {
                     reclaims_jobs: false,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");

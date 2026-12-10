@@ -1013,6 +1013,25 @@ pub struct HigherScoringWorker<'a> {
     pub time_until_free: Option<Duration>,
 }
 
+pub struct RankedCandidates {
+    worker_id: String,
+    scored: Vec<(String, ScoredCandidate)>,
+    first_job_id: Option<String>,
+    rejected_job_ids: HashSet<String>,
+    exec_peers: Vec<ExecPeer>,
+    free_slots_by_worker: HashMap<String, u32>,
+    jobs_left_to_others: HashSet<String>,
+    worker_context: serde_json::Value,
+    instance_context: serde_json::Value,
+}
+
+impl RankedCandidates {
+    fn take_scored_candidate(&mut self, job_id: &str) -> Option<ScoredCandidate> {
+        let position = self.scored.iter().position(|(id, _)| id == job_id)?;
+        Some(self.scored.remove(position).1)
+    }
+}
+
 #[derive(Debug)]
 struct ActiveJob {
     worker: String,
@@ -1249,6 +1268,43 @@ impl JobTracker {
         exec_peers: &[ExecPeer],
         higher_scoring_workers: &[HigherScoringWorker<'_>],
     ) -> Option<Assignment> {
+        let mut ranked = self.rank_jobs_of_kind(
+            worker_id,
+            authorized,
+            caps,
+            local_store,
+            kind,
+            policy,
+            instance,
+            exec_peers,
+            higher_scoring_workers,
+        );
+        self.assign_next_passing_candidate(
+            &mut ranked,
+            caps,
+            local_store,
+            higher_scoring_workers,
+            policy,
+            instance,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub fn rank_jobs_of_kind(
+        &mut self,
+        worker_id: &str,
+        authorized: &ProjectAccess,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        kind: &JobKind,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+        exec_peers: &[ExecPeer],
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
+    ) -> RankedCandidates {
         let builds = matches!(kind, JobKind::Build);
         let rejected = self.rejected_job_ids(worker_id, Instant::now());
         let alone = WorkerContext {
@@ -1292,21 +1348,37 @@ impl JobTracker {
             }
         }
         sort_scored_candidates_by_total_score_then_job_id(&mut scored);
-        let winner_id = waiting_wins.or_else(|| {
+        let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
+            &worker_ctx,
+            caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
+        ))
+        .unwrap_or(serde_json::Value::Null);
+        let mut ranked = RankedCandidates {
+            worker_id: worker_id.to_owned(),
+            scored,
+            first_job_id: None,
+            rejected_job_ids: HashSet::new(),
+            exec_peers: exec_peers.to_vec(),
+            free_slots_by_worker: HashMap::new(),
+            jobs_left_to_others: HashSet::new(),
+            worker_context,
+            instance_context: serde_json::to_value(instance).unwrap_or(serde_json::Value::Null),
+        };
+        ranked.first_job_id = waiting_wins.or_else(|| {
             self.first_build_no_better_idle_worker(
-                worker_id,
-                &scored,
+                &mut ranked,
                 higher_scoring_workers,
                 policy,
                 instance,
             )
         });
         if builds {
-            self.choose_waiting_build(worker_id, &scored, instance);
+            self.choose_waiting_build(worker_id, &ranked.scored, instance);
             self.latest_storage_backlog = StorageBacklogSnapshot {
                 download_secs: instance.storage_backlog.download_secs,
                 upload_secs: instance.storage_backlog.upload_secs,
-                builds_held_by_transfer_limit: scored
+                builds_held_by_transfer_limit: ranked
+                    .scored
                     .iter()
                     .filter(|(_, sc)| {
                         let breakdown = &sc.rule_score_breakdown;
@@ -1321,36 +1393,89 @@ impl JobTracker {
             };
         }
 
-        let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
-            &worker_ctx,
-            caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
-        ))
-        .unwrap_or(serde_json::Value::Null);
-        let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
-
         self.record_decision(
             worker_id,
             kind,
-            winner_id.as_deref(),
-            &scored,
-            &worker_context,
-            &instance_context,
+            ranked.first_job_id.as_deref(),
+            &ranked.scored,
+            &ranked.worker_context,
+            &ranked.instance_context,
         );
+        ranked.rejected_job_ids = rejected;
+        ranked
+    }
 
-        let job_id = winner_id?;
-        let (_, winner_sc) = scored
-            .into_iter()
-            .find(|(id, _)| *id == job_id)
-            .expect("the winner is a scored candidate");
+    pub fn assign_next_passing_candidate(
+        &mut self,
+        ranked: &mut RankedCandidates,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> Option<Assignment> {
+        if let Some(job_id) = ranked.first_job_id.take() {
+            let sc = ranked.take_scored_candidate(&job_id)?;
+            return self.assign_candidate(ranked, &job_id, &sc, caps, local_store);
+        }
+        loop {
+            let job_id = self.first_build_no_better_idle_worker(
+                ranked,
+                higher_scoring_workers,
+                policy,
+                instance,
+            )?;
+            ranked.take_scored_candidate(&job_id);
+            let Some(job) = self.pending.get(&job_id) else {
+                continue;
+            };
+            let worker_now = self.beside_waiting_build(
+                &ranked.worker_id,
+                WorkerContext {
+                    rejected_job_ids: Some(&ranked.rejected_job_ids),
+                    ..worker_context_of(Some(&ranked.worker_id), caps)
+                },
+            );
+            let recomputed_job_score = self.score_job(
+                &job_id,
+                job,
+                &score_worker_job_by_missing_inputs(local_store, job),
+                &self.project_work_shares(policy, instance),
+                policy,
+                instance,
+                &worker_now,
+                &ranked.exec_peers,
+                gradient_types::now(),
+            );
+            if wins(&recomputed_job_score) {
+                return self.assign_candidate(
+                    ranked,
+                    &job_id,
+                    &recomputed_job_score,
+                    caps,
+                    local_store,
+                );
+            }
+        }
+    }
+
+    fn assign_candidate(
+        &mut self,
+        ranked: &RankedCandidates,
+        job_id: &str,
+        sc: &ScoredCandidate,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+    ) -> Option<Assignment> {
         let record = assignment_record_for(
-            &job_id,
-            self.pending.get(&job_id)?,
+            job_id,
+            self.pending.get(job_id)?,
             DispatchedJobId::now_v7(),
-            &winner_sc,
-            worker_context,
-            instance_context,
+            sc,
+            ranked.worker_context.clone(),
+            ranked.instance_context.clone(),
         );
-        let upload_expected_at = winner_sc
+        let upload_expected_at = sc
             .rule_score_breakdown
             .estimate
             .as_ref()
@@ -1358,11 +1483,37 @@ impl JobTracker {
             .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
             .and_then(|secs| Instant::now().checked_add(secs));
 
-        let assignment = self.assign_pending(worker_id, &job_id, record, caps, local_store)?;
-        if let Some(active) = self.active.get_mut(&job_id) {
+        let assignment =
+            self.assign_pending(&ranked.worker_id, job_id, record, caps, local_store)?;
+        if let Some(active) = self.active.get_mut(job_id) {
             active.upload_expected_at = upload_expected_at;
         }
         Some(assignment)
+    }
+
+    pub(crate) fn job_fits_worker(
+        &self,
+        job: &PendingJob,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        worker_ctx: &WorkerContext<'_>,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> bool {
+        let sc = self.score_job(
+            &job.job_key(),
+            job,
+            &score_worker_job_by_missing_inputs(local_store, job),
+            &self.project_work_shares(policy, instance),
+            policy,
+            instance,
+            worker_ctx,
+            &[],
+            gradient_types::now(),
+        );
+        !sc.rule_score_breakdown.vetoes.iter().any(|veto| {
+            veto == gradient_pool::score::rules::ResourceSaturationRule::NAME
+                || veto == gradient_pool::score::rules::CoreSaturationRule::NAME
+        })
     }
 
     #[expect(
@@ -1512,13 +1663,21 @@ impl JobTracker {
 
     fn first_build_no_better_idle_worker(
         &self,
-        worker_id: &str,
-        scored: &[(String, ScoredCandidate)],
+        ranked: &mut RankedCandidates,
         higher_scoring_workers: &[HigherScoringWorker<'_>],
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> Option<String> {
-        let mut passing = scored.iter().filter(|(_, sc)| wins(sc));
+        let RankedCandidates {
+            worker_id,
+            scored,
+            free_slots_by_worker,
+            jobs_left_to_others,
+            ..
+        } = ranked;
+        let mut passing = scored
+            .iter()
+            .filter(|(id, sc)| wins(sc) && !jobs_left_to_others.contains(id));
         if higher_scoring_workers.is_empty() {
             return passing.next().map(|(id, _)| id.clone());
         }
@@ -1540,9 +1699,16 @@ impl JobTracker {
             .collect();
         let mut free_slots: Vec<u32> = higher_scoring_workers
             .iter()
-            .map(|other| other.available_build_slots)
+            .map(|other| {
+                free_slots_by_worker
+                    .get(&other.worker_id)
+                    .copied()
+                    .unwrap_or(other.available_build_slots)
+            })
             .collect();
         let shares = self.project_work_shares(policy, instance);
+        let mut skipped_job_ids = Vec::new();
+        let mut first_available_build_job_id = None;
 
         for (job_id, own) in passing {
             let Some(job) = self.pending.get(job_id) else {
@@ -1589,11 +1755,14 @@ impl JobTracker {
                 })
                 .max_by(|(_, a, _), (_, b, _)| a.total_cmp(b));
             let Some((i, _, sc)) = better else {
-                return Some(job_id.clone());
+                first_available_build_job_id = Some(job_id.clone());
+                break;
             };
             free_slots[i] -= 1;
+            free_slots_by_worker.insert(higher_scoring_workers[i].worker_id.clone(), free_slots[i]);
+            skipped_job_ids.push(job_id.clone());
             tracing::debug!(
-                worker = worker_id,
+                worker = %worker_id,
                 job = %job_id,
                 other = %higher_scoring_workers[i].worker_id,
                 own = own.total,
@@ -1602,7 +1771,8 @@ impl JobTracker {
                 "build left to a worker with a higher score"
             );
         }
-        None
+        jobs_left_to_others.extend(skipped_job_ids);
+        first_available_build_job_id
     }
 
     fn visible_pending_jobs<'a>(

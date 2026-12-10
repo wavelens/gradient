@@ -150,6 +150,7 @@ impl Actor for SessionActor {
                 ProjectAccess::OnlyListedProjects(authorized_peers.clone()),
                 port,
                 connection,
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
         {
@@ -531,6 +532,7 @@ impl Actor for SessionActor {
                         port,
                         active,
                         st.connection,
+                        tokio::sync::mpsc::unbounded_channel().0,
                     )
                     .await
                 {

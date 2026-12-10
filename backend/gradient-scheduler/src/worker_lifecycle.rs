@@ -14,13 +14,13 @@ use sea_orm::{EntityTrait, IntoActiveModel};
 use tracing::{debug, info, warn};
 
 use gradient_types::ids::ProjectId;
-use gradient_wire::types::{BuildStage, GradientCapabilities};
+use gradient_wire::types::{BuildStage, GradientCapabilities, JobKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use crate::Scheduler;
 use crate::actor::{Registered, Registration, SchedulerMsg, WorkerCapabilities, WorkerMetrics};
 use crate::build;
-use crate::jobs::{AwaitingReclaim, LostMember, reclaim_grace};
+use crate::jobs::{Assignment, AwaitingReclaim, LostMember, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::cross_instance_worker_commands::{
@@ -127,6 +127,7 @@ impl Scheduler {
         project_access: ProjectAccess,
         session: Arc<dyn SessionPort>,
         connection: ConnectionFacts,
+        assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
     ) -> Result<Registered> {
         let reclaims_jobs = connection.reclaims_jobs;
         let caps_json = serde_json::to_value(&capabilities).unwrap_or(serde_json::Value::Null);
@@ -145,6 +146,7 @@ impl Scheduler {
             protocol_version: connection.protocol_version,
             held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
             is_new_worker_connection: true,
+            assignment_sender,
         };
         let mut registered = self
             .send_worker_registration_and_apply_last_reported_state(
@@ -211,6 +213,10 @@ impl Scheduler {
         self.build_kick.kick();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
     pub async fn reattach_worker(
         &self,
         worker_id: &str,
@@ -219,6 +225,7 @@ impl Scheduler {
         session: Arc<dyn SessionPort>,
         active: Vec<crate::jobs::Reattached>,
         connection: ConnectionFacts,
+        assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
     ) -> Result<Registered> {
         let reports = self.workers.reports(worker_id);
         let authorization =
@@ -239,6 +246,7 @@ impl Scheduler {
             protocol_version: connection.protocol_version,
             held_jobs_wait_deadline: self.held_jobs_wait_deadline(),
             is_new_worker_connection: false,
+            assignment_sender,
         };
         self.send_worker_registration_and_apply_last_reported_state(registration, reports)
             .await
@@ -404,6 +412,16 @@ impl Scheduler {
         debug!(%worker_id, "worker capabilities updated");
         self.build_kick.kick();
         self.refresh_pre_warm().await;
+    }
+
+    pub async fn update_job_limit(&self, worker_id: &str, kind: JobKind, limit: u32) {
+        let _ = self
+            .cast(SchedulerMsg::UpdateJobLimit {
+                worker: worker_id.to_owned(),
+                kind,
+                limit,
+            })
+            .await;
     }
 
     pub async fn update_worker_metrics(&self, worker_id: &str, metrics: WorkerMetrics) {

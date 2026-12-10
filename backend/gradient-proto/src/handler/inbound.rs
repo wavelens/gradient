@@ -3148,6 +3148,7 @@ mod running_jobs_tests {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");
@@ -3163,6 +3164,7 @@ mod running_jobs_tests {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the reconnecting worker registers");
@@ -3288,6 +3290,7 @@ mod exec_report_tests {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");
@@ -3379,6 +3382,7 @@ mod exec_report_tests {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");
@@ -3759,6 +3763,7 @@ mod eval_shard_request_tests {
                     reclaims_jobs: true,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                tokio::sync::mpsc::unbounded_channel().0,
             )
             .await
             .expect("the worker registers");

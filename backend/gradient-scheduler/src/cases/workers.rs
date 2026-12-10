@@ -2281,6 +2281,7 @@ async fn w40_second_connection_for_live_worker_id_is_refused_and_first_session_k
                 reclaims_jobs: true,
                 protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
             },
+            tokio::sync::mpsc::unbounded_channel().0,
         )
         .await;
     assert!(

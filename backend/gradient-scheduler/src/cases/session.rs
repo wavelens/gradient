@@ -147,6 +147,7 @@ impl SchedulerCase {
         reclaims_jobs: bool,
     ) {
         let port = self.port_of(worker);
+        let (assignment_sender, assignment_receiver) = tokio::sync::mpsc::unbounded_channel();
         let registered = self
             .scheduler
             .register_worker(
@@ -158,9 +159,11 @@ impl SchedulerCase {
                     reclaims_jobs,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                assignment_sender,
             )
             .await
             .expect("the worker registers");
+        lock(&self.assignment_receivers).insert(worker.to_owned(), assignment_receiver);
         if let Some(hardware) = profile.hardware {
             self.scheduler
                 .update_worker_capabilities(worker, hardware)
@@ -771,6 +774,7 @@ impl SchedulerCase {
                 std::sync::Arc::clone(&session.port),
             )
         };
+        let (assignment_sender, assignment_receiver) = tokio::sync::mpsc::unbounded_channel();
         let registered = self
             .scheduler
             .reattach_worker(
@@ -783,9 +787,11 @@ impl SchedulerCase {
                     reclaims_jobs: false,
                     protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
                 },
+                assignment_sender,
             )
             .await
             .expect("the worker reattaches");
+        lock(&self.assignment_receivers).insert(worker.to_owned(), assignment_receiver);
         if let Some(session) = lock(&self.sessions).get_mut(worker) {
             session.last_seen = registered.last_seen;
         }

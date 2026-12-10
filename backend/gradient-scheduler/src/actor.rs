@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
@@ -35,11 +35,26 @@ use gradient_pool::worker_pool::WorkerSlotFreeSoon;
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_JOBS_PER_WORKER_PER_FILL: usize = 8;
+const ASSIGN_PENDING_WORK_INTERVAL: Duration = Duration::from_secs(1);
 
 fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
     slot_busy_seconds
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
         .map(|duration| Instant::now() + duration)
+}
+
+fn attach_local_store_filters<'p>(
+    pool: &'p WorkerPool,
+    others: Vec<HigherScoringWorker<'static>>,
+) -> Vec<HigherScoringWorker<'p>> {
+    others
+        .into_iter()
+        .map(|other| HigherScoringWorker {
+            local_store: pool.worker_local_store_bloom_filter(&other.worker_id),
+            ..other
+        })
+        .collect()
 }
 
 pub struct Registration {
@@ -52,6 +67,7 @@ pub struct Registration {
     pub protocol_version: u16,
     pub held_jobs_wait_deadline: Instant,
     pub is_new_worker_connection: bool,
+    pub assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
 }
 
 pub struct Registered {
@@ -467,6 +483,12 @@ pub enum SchedulerMsg {
     },
     ReOffer,
     UpdateInstanceContext(Arc<InstanceContext>),
+    UpdateJobLimit {
+        worker: String,
+        kind: JobKind,
+        limit: u32,
+    },
+    AssignPendingWork,
 }
 
 impl SchedulerMsg {
@@ -554,6 +576,8 @@ impl SchedulerMsg {
             Self::BumpRescore { .. } => "BumpRescore",
             Self::ReOffer => "ReOffer",
             Self::UpdateInstanceContext(..) => "UpdateInstanceContext",
+            Self::UpdateJobLimit { .. } => "UpdateJobLimit",
+            Self::AssignPendingWork => "AssignPendingWork",
         }
     }
 }
@@ -573,6 +597,7 @@ pub struct SchedulerCore {
     latest_instance_snapshot: Arc<InstanceContext>,
     signal_idle_workers_after_message: bool,
     minute_stats: &'static MinuteStats,
+    assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Assignment>>,
 }
 
 impl SchedulerCore {
@@ -580,21 +605,61 @@ impl SchedulerCore {
         self.signal_idle_workers_after_message = true;
     }
 
-    fn send_requested_idle_worker_signal(&mut self) {
+    fn fill_requested_workers(&mut self) -> bool {
         if !std::mem::take(&mut self.signal_idle_workers_after_message)
             || !self.tracker.has_pending()
         {
-            return;
+            return false;
         }
-        let waiting = self.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now());
-        for (worker, requested_job_kinds_with_new_work) in waiting {
-            self.pool.signal(
-                &worker,
-                SessionSignal::JobsAvailableForRequestedKinds {
-                    requested_job_kinds_with_new_work,
-                },
-            );
+        let mut workers: Vec<String> = self
+            .pool
+            .all_workers()
+            .into_iter()
+            .filter(|w| !w.draining && self.assignment_senders.contains_key(&w.id))
+            .map(|w| w.id)
+            .collect();
+        workers.sort_unstable();
+        let mut fill_limit_hit = false;
+        for worker in workers {
+            if !self.has_free_slot_for_any_job(&worker) {
+                continue;
+            }
+            let instance = Arc::clone(&self.latest_instance_snapshot);
+            let picked = self.assign_pending_jobs(&worker, &instance);
+            let reached_fill_limit = picked.len() == MAX_JOBS_PER_WORKER_PER_FILL;
+            fill_limit_hit |= self.send_assignments(&worker, picked) && reached_fill_limit;
         }
+        fill_limit_hit
+    }
+
+    fn has_free_slot_for_any_job(&self, worker: &str) -> bool {
+        [JobKind::Build, JobKind::Flake, JobKind::Exec]
+            .iter()
+            .any(|kind| self.pool.remaining_capacity(worker, kind) > 0)
+    }
+
+    fn send_assignments(&mut self, worker: &str, picked: Vec<Assignment>) -> bool {
+        let mut failed_assignment_job_ids = Vec::new();
+        for assignment in picked {
+            let send_result = match self.assignment_senders.get(worker) {
+                Some(sender) => sender.send(assignment),
+                None => Err(tokio::sync::mpsc::error::SendError(assignment)),
+            };
+            if let Err(tokio::sync::mpsc::error::SendError(assignment)) = send_result {
+                failed_assignment_job_ids.push(assignment.job_id().to_owned());
+            }
+        }
+        if failed_assignment_job_ids.is_empty() {
+            return true;
+        }
+        self.assignment_senders.remove(worker);
+        for job_id in failed_assignment_job_ids {
+            self.pool.release_job(worker, &job_id);
+            if let Some(job) = self.tracker.remove_active(&job_id) {
+                self.tracker.add_pending(job_id, job);
+            }
+        }
+        false
     }
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
@@ -617,22 +682,6 @@ impl SchedulerCore {
         } else {
             warn!(%worker, %job_id, "Rejection from a worker that doesn't run the job. Ignored.");
         }
-    }
-
-    fn job_kinds_by_worker_with_idle_slot_and_free_capacity(
-        &self,
-        now: Instant,
-    ) -> BTreeMap<String, Vec<JobKind>> {
-        let mut live: Vec<_> = self.idle.live(now).collect();
-        live.sort_unstable();
-        let mut by_worker: BTreeMap<String, Vec<JobKind>> = BTreeMap::new();
-        for (worker, slot) in live {
-            let kind = slot.job_kind();
-            if self.can_take_job(worker, &kind, &self.latest_instance_snapshot) {
-                by_worker.entry(worker.to_owned()).or_default().push(kind);
-            }
-        }
-        by_worker
     }
 
     fn can_take_job(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
@@ -666,6 +715,122 @@ impl SchedulerCore {
             worker_id: Some(worker),
             metrics: self.pool.metrics_for(worker),
             ..WorkerContext::default()
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Later tasks check one build per worker.")
+    )]
+    fn worker_can_take_build(
+        &self,
+        worker: &str,
+        job: &PendingJob,
+        instance: &InstanceContext,
+    ) -> bool {
+        self.tracker.job_fits_worker(
+            job,
+            self.pool.worker_local_store_bloom_filter(worker),
+            &self.build_worker_score_input(worker),
+            &*self.policy,
+            instance,
+        )
+    }
+
+    fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
+        let policy = Arc::clone(&self.policy);
+        let instance = Arc::new(self.with_live_transfers(instance));
+        self.latest_instance_snapshot = Arc::clone(&instance);
+        self.tracker.replace_connected_workers(
+            self.collect_connected_non_draining_worker_access_and_capabilities(),
+        );
+        let mut picked = Vec::new();
+        for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+            let slot = crate::cluster::SlotKind::from(&kind);
+            if self
+                .reservation
+                .as_ref()
+                .is_some_and(|r| r.holds(worker, slot))
+                || !self.can_take_job(worker, &kind, &instance)
+            {
+                continue;
+            }
+            let (authorized, caps) = self.auth_and_caps(worker);
+            let exec_peers = self.warm_exec_peers(worker, &kind);
+            let higher_scoring_workers = attach_local_store_filters(
+                &self.pool,
+                self.list_higher_scoring_workers(worker, &kind, &instance),
+            );
+            let mut ranked = self.tracker.rank_jobs_of_kind(
+                worker,
+                &authorized,
+                caps.as_ref(),
+                self.pool.worker_local_store_bloom_filter(worker),
+                &kind,
+                &*policy,
+                &instance,
+                &exec_peers,
+                &higher_scoring_workers,
+            );
+            while picked.len() < MAX_JOBS_PER_WORKER_PER_FILL
+                && self.pool.remaining_capacity(worker, &kind) > 0
+            {
+                if matches!(kind, JobKind::Build) && !self.can_take_job(worker, &kind, &instance) {
+                    break;
+                }
+                let caps = self.pool.worker_caps(worker);
+                let higher_scoring_workers = attach_local_store_filters(
+                    &self.pool,
+                    self.list_higher_scoring_workers(worker, &kind, &instance),
+                );
+                let Some(assignment) = self.tracker.assign_next_passing_candidate(
+                    &mut ranked,
+                    caps.as_ref(),
+                    self.pool.worker_local_store_bloom_filter(worker),
+                    &higher_scoring_workers,
+                    &*policy,
+                    &instance,
+                ) else {
+                    break;
+                };
+                self.reserve_assignment_on_worker(worker, &assignment, &instance);
+                picked.push(assignment);
+            }
+        }
+        picked
+    }
+
+    fn reserve_assignment_on_worker(
+        &mut self,
+        worker: &str,
+        assignment: &Assignment,
+        instance: &InstanceContext,
+    ) {
+        let over_throughput_limit = self.would_exceed_throughput_limit(
+            worker,
+            &assignment.pending,
+            assignment.outputs_present,
+            instance,
+        );
+        self.occupy(
+            worker,
+            assignment.job_id(),
+            &assignment.pending,
+            assignment.ram_need,
+            assignment.outputs_present,
+            estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
+        );
+        if over_throughput_limit {
+            self.pool
+                .mark_job_over_throughput_limit(worker, assignment.job_id());
+        }
+        if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
+            self.pool.hold_exec(
+                worker,
+                assignment.job_id(),
+                exec.requirement.devices.clone(),
+                exec.requirement.guest,
+            );
         }
     }
 
@@ -903,6 +1068,7 @@ impl SchedulerCore {
         let observed_peak_ram_mb = self.pool.observed_build_ram(worker);
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
         let orphaned = self.pool.unregister(worker);
+        self.assignment_senders.remove(worker);
         self.idle.forget_worker(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
@@ -1137,42 +1303,10 @@ impl SchedulerCore {
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
         );
-        let idle_ids = self.other_idle_build_worker_ids(worker, kind, &instance);
-        let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
-        let higher_scoring_workers_with_access: Vec<_> = idle_ids
-            .into_iter()
-            .map(|other| (other, None))
-            .chain(
-                busy.into_iter()
-                    .map(|soon| (soon.worker_id.clone(), Some(soon))),
-            )
-            .map(|(other, freeing)| (self.auth_and_caps(&other), other, freeing))
-            .collect();
-        let pool = &self.pool;
-        let higher_scoring_workers: Vec<_> = higher_scoring_workers_with_access
-            .into_iter()
-            .map(|((authorized, caps), other, freeing)| match freeing {
-                None => HigherScoringWorker {
-                    local_store: pool.worker_local_store_bloom_filter(&other),
-                    available_build_slots: pool.remaining_capacity(&other, &JobKind::Build),
-                    time_until_free: None,
-                    worker_id: other,
-                    authorized,
-                    caps,
-                },
-                Some(soon) => HigherScoringWorker {
-                    local_store: pool.worker_local_store_bloom_filter(&other),
-                    available_build_slots: 1,
-                    time_until_free: Some(soon.time_until_free),
-                    worker_id: other,
-                    authorized,
-                    caps: caps.map(|caps| WorkerCaps {
-                        metrics: Some(soon.metrics),
-                        ..caps
-                    }),
-                },
-            })
-            .collect();
+        let higher_scoring_workers = attach_local_store_filters(
+            &self.pool,
+            self.list_higher_scoring_workers(worker, kind, &instance),
+        );
         match self.tracker.take_best_of_kind(
             worker,
             &authorized,
@@ -1186,36 +1320,55 @@ impl SchedulerCore {
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
-                let over_throughput_limit = self.would_exceed_throughput_limit(
-                    worker,
-                    &assignment.pending,
-                    assignment.outputs_present,
-                    &instance,
-                );
-                self.occupy(
-                    worker,
-                    assignment.job_id(),
-                    &assignment.pending,
-                    assignment.ram_need,
-                    assignment.outputs_present,
-                    estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
-                );
-                if over_throughput_limit {
-                    self.pool
-                        .mark_job_over_throughput_limit(worker, assignment.job_id());
-                }
-                if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
-                    self.pool.hold_exec(
-                        worker,
-                        assignment.job_id(),
-                        exec.requirement.devices.clone(),
-                        exec.requirement.guest,
-                    );
-                }
+                self.reserve_assignment_on_worker(worker, &assignment, &instance);
                 AssignOutcome::Assigned(assignment)
             }
             None => AssignOutcome::Nothing,
         }
+    }
+
+    fn list_higher_scoring_workers(
+        &self,
+        worker: &str,
+        kind: &JobKind,
+        instance: &InstanceContext,
+    ) -> Vec<HigherScoringWorker<'static>> {
+        let idle_ids = self.other_idle_build_worker_ids(worker, kind, instance);
+        let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
+        idle_ids
+            .into_iter()
+            .map(|other| (other, None))
+            .chain(
+                busy.into_iter()
+                    .map(|soon| (soon.worker_id.clone(), Some(soon))),
+            )
+            .map(|(other, freeing)| {
+                let (authorized, caps) = self.auth_and_caps(&other);
+                match freeing {
+                    None => HigherScoringWorker {
+                        local_store: None,
+                        available_build_slots: self
+                            .pool
+                            .remaining_capacity(&other, &JobKind::Build),
+                        time_until_free: None,
+                        worker_id: other,
+                        authorized,
+                        caps,
+                    },
+                    Some(soon) => HigherScoringWorker {
+                        local_store: None,
+                        available_build_slots: 1,
+                        time_until_free: Some(soon.time_until_free),
+                        worker_id: other,
+                        authorized,
+                        caps: caps.map(|caps| WorkerCaps {
+                            metrics: Some(soon.metrics),
+                            ..caps
+                        }),
+                    },
+                }
+            })
+            .collect()
     }
 
     fn other_idle_build_worker_ids(
@@ -1518,9 +1671,12 @@ impl Actor for CoreActor {
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
+        myself.send_after(ASSIGN_PENDING_WORK_INTERVAL, || {
+            SchedulerMsg::AssignPendingWork
+        });
         let tracker = JobTracker::new();
         Ok(SchedulerCore {
             pool: WorkerPool::with_job_policy(args.job_policy),
@@ -1531,17 +1687,28 @@ impl Actor for CoreActor {
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
             minute_stats: args.minute_stats,
+            assignment_senders: HashMap::new(),
         })
     }
 
     async fn handle(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         msg: Self::Msg,
         core: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         let stats = core.minute_stats;
-        handle_message(core, msg, stats).await
+        let is_assign_pending_work_timer = matches!(msg, SchedulerMsg::AssignPendingWork);
+        let result = handle_message(core, msg, stats).await;
+        if is_assign_pending_work_timer {
+            myself.send_after(ASSIGN_PENDING_WORK_INTERVAL, || {
+                SchedulerMsg::AssignPendingWork
+            });
+        }
+        if matches!(result, Ok(true)) {
+            let _ = myself.cast(SchedulerMsg::ReOffer);
+        }
+        result.map(|_| ())
     }
 }
 
@@ -1549,7 +1716,7 @@ async fn handle_message(
     core: &mut SchedulerCore,
     msg: SchedulerMsg,
     stats: &MinuteStats,
-) -> Result<(), ActorProcessingErr> {
+) -> Result<bool, ActorProcessingErr> {
     let kind = msg.variant_name();
     let started = Instant::now();
     let result = CoreActor::apply_message(core, msg).await;
@@ -1565,14 +1732,17 @@ impl CoreActor {
     async fn apply_message(
         core: &mut SchedulerCore,
         msg: SchedulerMsg,
-    ) -> Result<(), ActorProcessingErr> {
+    ) -> Result<bool, ActorProcessingErr> {
         match msg {
             SchedulerMsg::Register(reg, reply) => {
                 if reg.is_new_worker_connection && core.pool.is_connected(&reg.worker) {
                     warn!(worker = %reg.worker, "Rejected second connection for an already registered worker");
                     let _ = reply.send(None);
-                    return Ok(());
+                    return Ok(false);
                 }
+                core.assignment_senders
+                    .insert(reg.worker.clone(), reg.assignment_sender);
+                core.request_worker_fill();
                 let last_seen = core.pool.register(
                     reg.worker.clone(),
                     reg.capabilities,
@@ -1715,6 +1885,7 @@ impl CoreActor {
             } => {
                 core.pool
                     .replace_worker_local_store_bloom_filter(&worker, filter);
+                core.request_worker_fill();
                 let _ = reply.send(());
             }
             SchedulerMsg::UpdateMetrics {
@@ -1739,6 +1910,7 @@ impl CoreActor {
             }
             SchedulerMsg::CancelDraining { worker, reply } => {
                 core.pool.cancel_draining(&worker);
+                core.request_worker_fill();
                 let _ = reply.send(core.pool.signal(&worker, SessionSignal::DrainCancelled));
             }
             SchedulerMsg::MarkDraining { worker, reply } => {
@@ -2199,13 +2371,20 @@ impl CoreActor {
                 core.tracker.bump_rescore_counts();
                 let _ = reply.send(());
             }
-            SchedulerMsg::ReOffer => core.request_worker_fill(),
+            SchedulerMsg::ReOffer | SchedulerMsg::AssignPendingWork => core.request_worker_fill(),
             SchedulerMsg::UpdateInstanceContext(instance) => {
                 core.set_instance_snapshot_recompute_cpu(&instance);
             }
+            SchedulerMsg::UpdateJobLimit {
+                worker,
+                kind,
+                limit,
+            } => {
+                core.pool.set_job_limit(&worker, &kind, limit);
+                core.request_worker_fill();
+            }
         }
-        core.send_requested_idle_worker_signal();
-        Ok(())
+        Ok(core.fill_requested_workers())
     }
 }
 
@@ -2417,10 +2596,7 @@ mod tests {
             .map(|_| add_pending_chain_step(&mut core, &hashes, 10_000))
             .collect();
 
-        assert!(
-            core.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
-                .contains_key("w1")
-        );
+        assert!(core.can_take_job("w1", &JobKind::Build, &core.latest_instance_snapshot));
         let taken = assigned_build_with(&mut core, "w1", &eight_percent_slowdown());
         assert!(taken.is_some_and(|job_id| chain_steps.contains(&job_id)));
         assert_eq!(
@@ -2445,11 +2621,7 @@ mod tests {
         );
         add_pending_chain_step(&mut core, &hashes, 20_000);
 
-        assert!(
-            !core
-                .job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
-                .contains_key("w1")
-        );
+        assert!(!core.can_take_job("w1", &JobKind::Build, &core.latest_instance_snapshot));
         let outcome = core.try_assign_best_pending_job_to_worker(
             "w1",
             &JobKind::Build,
@@ -2533,8 +2705,7 @@ mod tests {
         let mut core = core_with_a_sixteen_core_network_worker();
         saturate_with_running_builds(&mut core, "net", 10);
         let signalled = |core: &SchedulerCore| {
-            core.job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
-                .contains_key("net")
+            core.can_take_job("net", &JobKind::Build, &core.latest_instance_snapshot)
         };
         assert!(!signalled(&core));
 
@@ -2579,20 +2750,15 @@ mod tests {
 
     #[test]
     fn a_release_signals_only_workers_below_their_parallel_build_limit() {
-        let now = Instant::now();
         let at_limit = core_with_running_builds(10);
         let below_limit = core_with_running_builds(9);
 
-        assert!(
-            at_limit
-                .job_kinds_by_worker_with_idle_slot_and_free_capacity(now)
-                .is_empty()
-        );
-        assert!(
-            below_limit
-                .job_kinds_by_worker_with_idle_slot_and_free_capacity(now)
-                .contains_key("w1")
-        );
+        assert!(!at_limit.can_take_job("w1", &JobKind::Build, &at_limit.latest_instance_snapshot));
+        assert!(below_limit.can_take_job(
+            "w1",
+            &JobKind::Build,
+            &below_limit.latest_instance_snapshot
+        ));
     }
 
     #[test]
@@ -2741,6 +2907,7 @@ mod tests {
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
+            assignment_senders: HashMap::new(),
         };
         let caps = GradientCapabilities {
             build: true,
@@ -2884,6 +3051,194 @@ mod tests {
         core.signal_idle_workers_after_message = false;
         core.enter_stage("w1", &job_id, BuildStage::Upload);
         assert!(core.signal_idle_workers_after_message);
+    }
+
+    fn assignment_channel(
+        core: &mut SchedulerCore,
+        worker: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Assignment> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        core.assignment_senders.insert(worker.to_owned(), sender);
+        receiver
+    }
+
+    fn received(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Assignment>) -> Vec<String> {
+        std::iter::from_fn(|| receiver.try_recv().ok())
+            .map(|assignment| assignment.job_id().to_owned())
+            .collect()
+    }
+
+    fn fill(core: &mut SchedulerCore) -> bool {
+        core.request_worker_fill();
+        core.fill_requested_workers()
+    }
+
+    #[test]
+    fn a_limit_of_n_assigns_n_builds_without_a_request() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        for _ in 0..5 {
+            pending_heavy_build(&mut core, 1_000);
+        }
+        core.pool.set_job_limit("w1", &JobKind::Build, 3);
+
+        fill(&mut core);
+
+        assert_eq!(received(&mut assignments).len(), 3);
+        assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
+    }
+
+    #[test]
+    fn one_fill_assigns_at_most_eight_jobs_per_worker_and_asks_for_another_pass() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        for _ in 0..20 {
+            pending_heavy_build(&mut core, 1_000);
+        }
+
+        assert!(fill(&mut core));
+        assert_eq!(
+            received(&mut assignments).len(),
+            MAX_JOBS_PER_WORKER_PER_FILL
+        );
+    }
+
+    #[test]
+    fn flake_and_exec_fill_stops_at_the_granted_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        let evaluator = GradientCapabilities {
+            build: true,
+            eval: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .replace_worker_authorization("w1", ProjectAccess::AllProjects, evaluator);
+        let mut assignments = assignment_channel(&mut core, "w1");
+        for _ in 0..4 {
+            let evaluation = PendingJob::Eval(crate::test_jobs::eval_job(ProjectId::now_v7()));
+            core.tracker.add_pending(evaluation.job_key(), evaluation);
+        }
+        core.pool.set_job_limit("w1", &JobKind::Flake, 2);
+
+        fill(&mut core);
+
+        assert_eq!(received(&mut assignments).len(), 2);
+    }
+
+    #[test]
+    fn every_pick_rechecks_the_vetoes_the_previous_pick_changed() {
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        let mut assignments = assignment_channel(&mut core, "w1");
+        let builds: Vec<String> = (0..6)
+            .map(|_| {
+                pending_build(&mut core, 1_000, |job| {
+                    job.estimate.avg_cores = Some(6.0);
+                })
+            })
+            .collect();
+
+        fill(&mut core);
+
+        let assigned = received(&mut assignments);
+        assert_eq!(assigned.len(), 2, "a third build exceeds the 16 cores");
+        let still_pending = builds
+            .iter()
+            .filter(|id| core.tracker.pending_job(id).is_some())
+            .count();
+        assert_eq!(still_pending, 4);
+    }
+
+    #[test]
+    fn a_ram_reservation_of_one_pick_blocks_the_next() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        pending_heavy_build(&mut core, 100_000);
+        pending_heavy_build(&mut core, 100_000);
+
+        fill(&mut core);
+
+        assert_eq!(received(&mut assignments).len(), 1);
+    }
+
+    #[test]
+    fn a_fill_for_a_worker_without_a_session_channel_returns_the_jobs_to_pending() {
+        let mut core = core_with_a_128_gb_worker();
+        drop(assignment_channel(&mut core, "w1"));
+        let builds = [
+            pending_heavy_build(&mut core, 1_000),
+            pending_heavy_build(&mut core, 1_000),
+        ];
+        let free_before = core.pool.remaining_capacity("w1", &JobKind::Build);
+
+        fill(&mut core);
+
+        assert!(!core.assignment_senders.contains_key("w1"));
+        assert_eq!(
+            core.pool.remaining_capacity("w1", &JobKind::Build),
+            free_before
+        );
+        assert!(
+            builds
+                .iter()
+                .all(|id| core.tracker.pending_job(id).is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lowered_limit_stops_the_fill() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        core.pool.set_job_limit("w1", &JobKind::Build, 3);
+        pending_heavy_build(&mut core, 1_000);
+        fill(&mut core);
+        assert_eq!(received(&mut assignments).len(), 1);
+
+        let lowered = SchedulerMsg::UpdateJobLimit {
+            worker: "w1".into(),
+            kind: JobKind::Build,
+            limit: 1,
+        };
+        pending_heavy_build(&mut core, 1_000);
+        handle_message(&mut core, lowered, &stats).await.unwrap();
+
+        assert!(received(&mut assignments).is_empty());
+    }
+
+    #[test]
+    fn one_worker_can_take_a_build_only_within_its_ram_cores_and_throughput_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        let instance = InstanceContext::default();
+        let can_take = |core: &SchedulerCore, job_id: &str, instance: &InstanceContext| {
+            let job = core.tracker.pending_job(job_id).expect("pending");
+            core.worker_can_take_build("w1", job, instance)
+        };
+        let small = pending_heavy_build(&mut core, 1_000);
+        assert!(can_take(&core, &small, &instance));
+
+        core.pool
+            .assign_job("w1", "build:running", JobKind::Build, 100_000, 0, None);
+        let heavy = pending_heavy_build(&mut core, 50_000);
+        assert!(!can_take(&core, &heavy, &instance));
+
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        core.pool
+            .assign_job("w1", "build:all-cores", JobKind::Build, 0, 16_000, None);
+        let one_core = pending_build(&mut core, 1_000, |job| job.estimate.avg_cores = Some(1.0));
+        assert!(!can_take(&core, &one_core, &instance));
+
+        let mut core = core_with_running_builds(10);
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w1",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        let chain_step = add_pending_chain_step(&mut core, &hashes, 10_000);
+        assert!(can_take(&core, &chain_step, &eight_percent_slowdown()));
+        core.pool.mark_job_over_throughput_limit("w1", "build:0");
+        assert!(!can_take(&core, &chain_step, &eight_percent_slowdown()));
     }
 
     #[test]
