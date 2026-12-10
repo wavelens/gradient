@@ -156,12 +156,18 @@ impl ScoreRule for CoreSaturationRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::{BuildEstimate, NO_ESTIMATE};
-    use crate::score::context::{BuildTimeEffect, ChainRank, RelativeBuildTimeCurve, ScoredJob};
+    use crate::estimate::BuildEstimate;
+    use crate::score::context::{
+        BuildTimeEffect, ChainRank, RelativeBuildTimeCurve, ScoredBuild, ScoredJob,
+    };
     use gradient_types::ids::ProjectId;
     use gradient_wire::types::BuildSpecKind;
 
     fn build_job(avg_cores: Option<f64>) -> ScoredJob<'static> {
+        build_job_with(avg_cores, ScoredBuild::default())
+    }
+
+    fn build_job_with(avg_cores: Option<f64>, build: ScoredBuild<'static>) -> ScoredJob<'static> {
         let estimate = BuildEstimate {
             avg_cores,
             ..Default::default()
@@ -169,12 +175,11 @@ mod tests {
         ScoredJob::new_build(
             "test",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            Box::leak(Box::new(estimate)),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(estimate)),
+                ..build
+            },
         )
     }
 
@@ -333,7 +338,13 @@ mod tests {
     #[test]
     fn only_derivation_builds_are_vetoed() {
         let vetoed_as = |kind: BuildSpecKind, outputs_present: bool| {
-            let job = build_job(Some(2.0)).with_build_spec_kind(kind);
+            let job = build_job_with(
+                Some(2.0),
+                ScoredBuild {
+                    build_kind: kind,
+                    ..Default::default()
+                },
+            );
             let ctx = JobContext {
                 job: &job,
                 outputs_present,
@@ -443,17 +454,16 @@ mod tests {
         ScoredJob::new_build(
             "chain",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            Box::leak(Box::new(estimate)),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                chain: ChainRank {
+                    priority: 1.0,
+                    is_chain_step: true,
+                },
+                estimate: Box::leak(Box::new(estimate)),
+                ..Default::default()
+            },
         )
-        .with_chain_rank(ChainRank {
-            priority: 1.0,
-            is_chain_step: true,
-        })
     }
 
     fn vetoed_with_missing_inputs(
@@ -501,17 +511,15 @@ mod tests {
         let job = ScoredJob::new_build(
             "chain",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
-        )
-        .with_chain_rank(ChainRank {
-            priority: 1.0,
-            is_chain_step: true,
-        });
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                chain: ChainRank {
+                    priority: 1.0,
+                    is_chain_step: true,
+                },
+                ..Default::default()
+            },
+        );
         assert!(vetoed_with_missing_inputs(&job, worker_with(10, 0), 0));
     }
 
@@ -539,10 +547,16 @@ mod tests {
 
     #[test]
     fn a_chain_step_never_passes_the_core_limit() {
-        let job = build_job(Some(2.0)).with_chain_rank(ChainRank {
-            priority: 1.0,
-            is_chain_step: true,
-        });
+        let job = build_job_with(
+            Some(2.0),
+            ScoredBuild {
+                chain: ChainRank {
+                    priority: 1.0,
+                    is_chain_step: true,
+                },
+                ..Default::default()
+            },
+        );
         assert!(vetoed_with_missing_inputs(&job, worker_with(1, 15_000), 0));
     }
 

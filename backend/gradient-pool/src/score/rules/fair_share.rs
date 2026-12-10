@@ -55,8 +55,7 @@ impl ScoreRule for FairShareRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::NO_ESTIMATE;
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{ScoredBuild, ScoredJob};
     use crate::score::rules::builtin::WaitTimeRule;
     use gradient_types::ids::ProjectId;
     use gradient_types::now;
@@ -65,12 +64,10 @@ mod tests {
         ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                ..Default::default()
+            },
         )
     }
 

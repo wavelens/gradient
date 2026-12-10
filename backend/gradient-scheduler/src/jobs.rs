@@ -37,8 +37,8 @@ use gradient_pool::score::weights::{
     NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES,
 };
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredJob,
-    ScoringPolicy, WorkerContext,
+    BuildEstimate, ChainRank, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredBuild,
+    ScoredJob, ScoringPolicy, WorkerContext,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
 
@@ -111,15 +111,17 @@ fn build_scored_job<'a>(job_id: &'a str, build: &'a PendingBuildJob) -> ScoredJo
     ScoredJob::new_build(
         job_id,
         build.project_id,
-        build.job.requirement.architecture.as_str(),
-        build.prefer_local_build,
-        build.is_fixed_output,
-        build.pname.as_deref(),
-        build.closure_size,
-        &build.estimate,
+        ScoredBuild {
+            architecture: build.job.requirement.architecture.as_str(),
+            prefer_local_build: build.prefer_local_build,
+            is_fixed_output: build.is_fixed_output,
+            pname: build.pname.as_deref(),
+            build_kind: build.job.build.kind,
+            closure_size: build.closure_size,
+            chain: build.chain,
+            estimate: &build.estimate,
+        },
     )
-    .with_build_spec_kind(build.job.build.kind)
-    .with_chain_rank(build.chain)
 }
 
 pub fn score_worker_job_by_missing_inputs(

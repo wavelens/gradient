@@ -536,7 +536,7 @@ impl ScoreRule for EstimatedTimeRule {
 mod tests {
     use super::*;
     use crate::estimate::{NO_ESTIMATE, OwnUploadTime};
-    use crate::score::context::{ScoredJob, Windowed};
+    use crate::score::context::{ScoredBuild, ScoredJob, Windowed};
     use gradient_types::ids::ProjectId;
 
     fn estimate(
@@ -719,12 +719,11 @@ mod tests {
         ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            Box::leak(Box::new(estimate)),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(estimate)),
+                ..Default::default()
+            },
         )
     }
 

@@ -33,8 +33,7 @@ impl ScoreRule for CriticalPathRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::NO_ESTIMATE;
-    use crate::score::context::{ChainRank, ScoredJob};
+    use crate::score::context::{ChainRank, ScoredBuild, ScoredJob};
     use crate::score::rules::qos::QosRule;
     use gradient_types::ids::ProjectId;
 
@@ -42,14 +41,12 @@ mod tests {
         ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            &NO_ESTIMATE,
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                chain,
+                ..Default::default()
+            },
         )
-        .with_chain_rank(chain)
     }
 
     fn chain_rank(priority: f64) -> ChainRank {

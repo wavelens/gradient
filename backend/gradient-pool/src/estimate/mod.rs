@@ -80,6 +80,12 @@ impl OwnUploadTime {
     }
 }
 
+impl Default for &BuildEstimate {
+    fn default() -> Self {
+        &NO_ESTIMATE
+    }
+}
+
 pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram: None,
     build_time: None,

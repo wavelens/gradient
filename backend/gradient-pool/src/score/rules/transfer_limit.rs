@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
     use crate::score::context::{
-        ExpectedUpload, ScoredJob, StorageBacklog, StorageTransferCost, Windowed,
+        ExpectedUpload, ScoredBuild, ScoredJob, StorageBacklog, StorageTransferCost, Windowed,
     };
     use gradient_types::ids::ProjectId;
 
@@ -140,15 +140,14 @@ mod tests {
         ScoredJob::new_build(
             "j",
             ProjectId::now_v7(),
-            "x86_64-linux",
-            false,
-            false,
-            None,
-            None,
-            Box::leak(Box::new(BuildEstimate {
-                output_nar_bytes: output_nar_size,
-                ..BuildEstimate::default()
-            })),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(BuildEstimate {
+                    output_nar_bytes: output_nar_size,
+                    ..BuildEstimate::default()
+                })),
+                ..Default::default()
+            },
         )
     }
 
