@@ -490,7 +490,10 @@ pub async fn init_state(
         }
     }
 
-    let upstream_query_concurrency = config.cache.upstream_query_concurrency.get();
+    let upstream_query = Arc::new(crate::upstream::UpstreamQueryLimits::new(
+        config.cache.upstream_query_concurrency.get(),
+        config.cache.upstream_http2_query_concurrency.get(),
+    ));
     let nar_downloads = config.nar.max_concurrent_downloads.get();
     let upload_limits = gradient_storage::admission::Limits {
         concurrency: config.upload.concurrency.get(),
@@ -531,7 +534,7 @@ pub async fn init_state(
             github_app_page_url: Default::default(),
             manifest_state: Default::default(),
             pending_credentials: Default::default(),
-            upstream_query: Arc::new(tokio::sync::Semaphore::new(upstream_query_concurrency)),
+            upstream_query,
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
         },

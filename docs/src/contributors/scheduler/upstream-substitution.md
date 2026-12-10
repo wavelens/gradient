@@ -87,8 +87,8 @@ Misses follow the gain walk (`gain_need`). Builds that are newly available in th
 | Order | Hit rate first, then average latency over the last 60 min of `upstream_metric`. Upstream caches without measurements rank last |
 | At most 4 upstream caches | Queried in parallel. The fastest hit wins |
 | More than 4 | Queried in order. The first hit wins |
-| Timeout | 2 s per narinfo request. 30 s for a `upstream_query` semaphore permit |
-| Concurrency | `GRADIENT_CACHE_UPSTREAM_QUERY_CONCURRENCY` (default 32), server-wide |
+| Timeout | 2 s per narinfo request. 30 s to wait for a free lookup slot |
+| Concurrency | Upstream caches with `WantMassQuery: 1` in `nix-cache-info` and no `http1_only` each get a separate pool of `cache.upstreamHttp2QueryConcurrency` lookup slots (default 128). All other upstream caches share one pool of `cache.upstreamQueryConcurrency` slots (default 32). The probe can reread `nix-cache-info` once per hour (`refresh_stale_upstream_cache_info`). |
 
 **Breaker:** 3 consecutive errors trip an upstream for 60 s. Transport failures count, as do any status codes outside 2xx except 404. After the cooldown, requests pass again and a single further error trips the breaker again. A 404 counts as a miss and resets the error count. Breakers live process-wide and the cache narinfo endpoint shares them.
 

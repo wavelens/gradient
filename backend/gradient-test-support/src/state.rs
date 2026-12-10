@@ -177,7 +177,9 @@ impl TestState {
                 github_app_page_url: Default::default(),
                 manifest_state: Default::default(),
                 pending_credentials: Default::default(),
-                upstream_query: Arc::new(tokio::sync::Semaphore::new(32)),
+                upstream_query: Arc::new(gradient_core::upstream::UpstreamQueryLimits::new(
+                    32, 128,
+                )),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_admission: gradient_storage::admission::UploadAdmission::new(
                     gradient_storage::admission::Limits {

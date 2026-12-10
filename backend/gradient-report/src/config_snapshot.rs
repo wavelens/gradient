@@ -49,6 +49,10 @@ pub fn write_config_snapshot(conn: &Connection, config: &RuntimeConfig) -> Resul
             "upstream_query_concurrency",
             config.cache.upstream_query_concurrency.to_string(),
         ),
+        (
+            "upstream_http2_query_concurrency",
+            config.cache.upstream_http2_query_concurrency.to_string(),
+        ),
         ("upload_concurrency", config.upload.concurrency.to_string()),
         (
             "upload_bytes_budget",

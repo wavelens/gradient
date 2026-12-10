@@ -53,6 +53,7 @@ mod worker_queued_job_counts;
 use std::sync::Arc;
 
 use gradient_core::ServerState;
+use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_db::DbContext;
 use gradient_entity::ids::{EvaluationId, ProjectId, WorkerConnectionId};
 use gradient_graph::Graph;
@@ -60,7 +61,6 @@ use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, STATS};
 use ractor::{Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
-use tokio::sync::Semaphore;
 
 use actor::{CALL_TIMEOUT, CoreActor, CoreArgs, Counts, SchedulerMsg};
 use cluster::ClusterAttempts;
@@ -87,7 +87,7 @@ pub struct Scheduler {
     pub(crate) waiting_refresh_state_between_passes:
         Arc<gradient_util::sync::Mutex<waiting_state::WaitingRefreshStateBetweenPasses>>,
     pub graph: Arc<Graph>,
-    pub(crate) upstream_query: Arc<Semaphore>,
+    pub(crate) upstream_query: Arc<UpstreamQueryLimits>,
     pub(crate) job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
     core: Arc<tokio::sync::watch::Sender<Option<ActorRef<SchedulerMsg>>>>,
     pub cluster: ClusterAttempts,

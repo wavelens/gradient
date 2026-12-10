@@ -285,16 +285,50 @@ impl ProbeResult {
     }
 }
 
+#[derive(Debug)]
+pub struct UpstreamQueryLimits {
+    shared: Arc<Semaphore>,
+    mass_query_permits: usize,
+    per_upstream: Mutex<HashMap<CacheUpstreamId, Arc<Semaphore>>>,
+}
+
+impl UpstreamQueryLimits {
+    pub fn new(shared_permits: usize, mass_query_permits: usize) -> Self {
+        Self {
+            shared: Arc::new(Semaphore::new(shared_permits)),
+            mass_query_permits,
+            per_upstream: Mutex::default(),
+        }
+    }
+
+    pub fn lookup_semaphore(&self, endpoint: &UpstreamEndpoint) -> Arc<Semaphore> {
+        if !endpoint.want_mass_query || endpoint.http1_only {
+            return Arc::clone(&self.shared);
+        }
+        Arc::clone(
+            self.per_upstream
+                .lock()
+                .entry(endpoint.id)
+                .or_insert_with(|| Arc::new(Semaphore::new(self.mass_query_permits))),
+        )
+    }
+}
+
 async fn probe_one(
     http: &HttpClientForUserSuppliedUrls,
-    pool: &Arc<Semaphore>,
+    upstream_query_limits: &UpstreamQueryLimits,
     ep: &UpstreamEndpoint,
     mapper: &StorePathMapper,
     hash: &str,
     store_path: &str,
 ) -> (f64, SampleKind, Option<VerifiedPath>) {
     let permit_wait = Instant::now();
-    let _permit = match tokio::time::timeout(PERMIT_ACQUIRE_TIMEOUT, pool.acquire()).await {
+    let _permit = match tokio::time::timeout(
+        PERMIT_ACQUIRE_TIMEOUT,
+        upstream_query_limits.lookup_semaphore(ep).acquire_owned(),
+    )
+    .await
+    {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) | Err(_) => {
             return (
@@ -511,7 +545,7 @@ pub fn inbound_cached_path(
 pub async fn lookup_upstream_narinfo(
     http: &HttpClientForUserSuppliedUrls,
     endpoints: Arc<Vec<UpstreamEndpoint>>,
-    pool: Arc<Semaphore>,
+    upstream_query_limits: Arc<UpstreamQueryLimits>,
     mapper: StorePathMapper,
     target: StorePath,
 ) -> ProbeResult {
@@ -544,10 +578,11 @@ pub async fn lookup_upstream_narinfo(
         let mut futs: FuturesUnordered<_> = endpoints
             .iter()
             .map(|ep| {
-                let pool = Arc::clone(&pool);
-                let (mapper, hash, path) = (&mapper, &hash, &store_path);
+                let (upstream_query_limits, mapper, hash, path) =
+                    (&upstream_query_limits, &mapper, &hash, &store_path);
                 async move {
-                    let (latency, kind, hit) = probe_one(http, &pool, ep, mapper, hash, path).await;
+                    let (latency, kind, hit) =
+                        probe_one(http, upstream_query_limits, ep, mapper, hash, path).await;
                     (ep, latency, kind, hit)
                 }
             })
@@ -567,7 +602,15 @@ pub async fn lookup_upstream_narinfo(
     }
 
     for ep in endpoints.iter() {
-        let (latency, kind, hit) = probe_one(http, &pool, ep, &mapper, &hash, &store_path).await;
+        let (latency, kind, hit) = probe_one(
+            http,
+            &upstream_query_limits,
+            ep,
+            &mapper,
+            &hash,
+            &store_path,
+        )
+        .await;
         samples.push(ProbeSample {
             upstream: ep.id,
             latency_ms: latency,
@@ -600,7 +643,7 @@ pub struct BatchProbe {
 async fn probe_batch(
     http: &HttpClientForUserSuppliedUrls,
     mut endpoints: Vec<UpstreamEndpoint>,
-    pool: Arc<Semaphore>,
+    upstream_query_limits: Arc<UpstreamQueryLimits>,
     mapper: StorePathMapper,
     targets: Vec<StorePath>,
 ) -> BatchProbe {
@@ -618,11 +661,12 @@ async fn probe_batch(
     let mut iter = targets.into_iter();
     let push = |futs: &mut FuturesUnordered<_>, target: StorePath| {
         let eps = Arc::clone(&endpoints);
-        let pool = Arc::clone(&pool);
+        let upstream_query_limits = Arc::clone(&upstream_query_limits);
         let mapper = mapper.clone();
         futs.push(async move {
             let hash = target.hash().to_owned();
-            let res = lookup_upstream_narinfo(http, eps, pool, mapper, target).await;
+            let res =
+                lookup_upstream_narinfo(http, eps, upstream_query_limits, mapper, target).await;
             (hash, res)
         });
     };
@@ -669,7 +713,7 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
     db: &C,
     http: &HttpClientForUserSuppliedUrls,
     mut endpoints: Vec<UpstreamEndpoint>,
-    pool: Arc<Semaphore>,
+    upstream_query_limits: Arc<UpstreamQueryLimits>,
     mapper: StorePathMapper,
     targets: Vec<StorePath>,
 ) -> BatchProbe {
@@ -715,7 +759,14 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
         }
     }
 
-    let probe_result = probe_batch(http, endpoints, pool, mapper, uncached_store_paths).await;
+    let probe_result = probe_batch(
+        http,
+        endpoints,
+        upstream_query_limits,
+        mapper,
+        uncached_store_paths,
+    )
+    .await;
     let hits = probe_result.found.iter().filter_map(|(hash, found)| {
         Some(StoredNarinfoAnswer {
             upstream: found.verified_by,
@@ -1070,7 +1121,7 @@ mod tests {
         lookup_upstream_narinfo(
             &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
             Arc::new(endpoints),
-            Arc::new(Semaphore::new(4)),
+            Arc::new(UpstreamQueryLimits::new(4, 4)),
             gradient_types::StorePathMapper::for_cache(
                 Arc::new(gradient_types::IdentityMapping),
                 gradient_types::ids::CacheId::nil(),
@@ -1374,7 +1425,7 @@ mod tests {
         let batch = probe_batch(
             &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
             vec![endpoint],
-            Arc::new(Semaphore::new(4)),
+            Arc::new(UpstreamQueryLimits::new(4, 4)),
             mapper,
             vec![gradient_types::StorePath::from_hash_and_name_without_validation(stored, "hello")],
         )
@@ -1652,7 +1703,7 @@ mod tests {
             &db.connection(),
             &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
             endpoints,
-            Arc::new(Semaphore::new(4)),
+            Arc::new(UpstreamQueryLimits::new(4, 4)),
             identity_store_path_mapper(),
             vec![StorePath::parse_stored(SIGNED_PATH).expect("path")],
         )
@@ -1880,7 +1931,7 @@ mod tests {
                 &db.connection(),
                 &crate::upstream::http_client_for_user_supplied_urls_allowing_loopback(),
                 vec![endpoint.clone()],
-                Arc::new(Semaphore::new(4)),
+                Arc::new(UpstreamQueryLimits::new(4, 4)),
                 mapper,
                 vec![target.clone()],
             )
@@ -1947,6 +1998,46 @@ mod tests {
             want_mass_query: false,
             nix_cache_info_fetched_at: None,
         }
+    }
+
+    fn endpoint() -> UpstreamEndpoint {
+        ep(None, None)
+    }
+
+    trait EndpointBuilder {
+        fn want_mass_query(self, want_mass_query: bool) -> Self;
+        fn http1_only(self, http1_only: bool) -> Self;
+    }
+
+    impl EndpointBuilder for UpstreamEndpoint {
+        fn want_mass_query(self, want_mass_query: bool) -> Self {
+            Self {
+                want_mass_query,
+                ..self
+            }
+        }
+
+        fn http1_only(self, http1_only: bool) -> Self {
+            Self { http1_only, ..self }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mass_query_upstream_has_its_own_128_permits_and_others_share_32() {
+        let limits = UpstreamQueryLimits::new(32, 128);
+        let mass = endpoint().want_mass_query(true);
+        let plain = endpoint().want_mass_query(false);
+        let http1 = endpoint().want_mass_query(true).http1_only(true);
+        assert_eq!(limits.lookup_semaphore(&mass).available_permits(), 128);
+        assert!(Arc::ptr_eq(
+            &limits.lookup_semaphore(&plain),
+            &limits.lookup_semaphore(&http1)
+        ));
+        assert_eq!(limits.lookup_semaphore(&plain).available_permits(), 32);
+        assert!(Arc::ptr_eq(
+            &limits.lookup_semaphore(&mass),
+            &limits.lookup_semaphore(&mass)
+        ));
     }
 
     #[test]

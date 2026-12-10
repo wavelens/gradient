@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_core::{EvalMemberThunks, ServerState, WorkerJobPolicy};
 use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_db::{CacheDb, DbContext};
@@ -21,7 +22,7 @@ pub struct SessionHandles {
     pub cache_db: CacheDb,
     pub graph: Arc<Graph>,
     pub nar_downloads: Arc<Semaphore>,
-    pub upstream_query: Arc<Semaphore>,
+    pub upstream_query: Arc<UpstreamQueryLimits>,
     pub upload_admission: Arc<UploadAdmission>,
     pub cache_traffic: Arc<CacheTraffic>,
     pub build_progress: Arc<Latest<DerivationBuildId, BuildProgress>>,

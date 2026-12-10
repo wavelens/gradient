@@ -7,12 +7,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_db::WorkerDb;
 use gradient_db::caches::upstream::UpstreamAccum;
 use gradient_db::status::EvaluationWarning;
 use gradient_graph::UpstreamHit;
 use gradient_types::*;
-use tokio::sync::Semaphore;
 use tracing::warn;
 
 const UPSTREAM_WINDOW_MINUTES: i64 = 60;
@@ -54,7 +54,7 @@ impl EvaluationUpstreams {
         db: &WorkerDb,
         mapping: &Arc<dyn StorePathMapping>,
         http: &gradient_util::http::HttpClientForUserSuppliedUrls,
-        upstream_query: &Arc<Semaphore>,
+        upstream_query: &Arc<UpstreamQueryLimits>,
         to_probe: Vec<StorePath>,
     ) -> ProbeAnswer {
         if to_probe.is_empty() {

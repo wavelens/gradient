@@ -42,7 +42,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `cache.debugIndexIntervalSecs` | positive int | `300` | `GRADIENT_CACHE_DEBUG_INDEX_INTERVAL_SECS` | Seconds between passes of the DWARF build ID index backfill. Uploads enter the index immediately. Only paths cached before the index existed or interrupted by a restart need the pass. |
 | `cache.maxStorageGb` | unsigned int | `0` | `GRADIENT_CACHE_MAX_STORAGE_GB` | Storage limit for NAR files for the whole instance (GB). An upload to any cache can fail when its size plus 10 MiB is more than the free space. New evaluations for all projects wait. Per-cache limits still apply. Use `0` to disable this limit. |
 | `cache.signSweepIntervalSecs` | positive int | `3600` | `GRADIENT_CACHE_SIGN_SWEEP_INTERVAL_SECS` | Seconds between passes that sign unsigned cache entries. Uploads receive a signature at once. Only three kinds of rows need this pass. They are subscription placeholders, unsigned leftovers and published dependency outputs. The cache publishes dependency outputs every 300 seconds and on every wake. |
-| `cache.upstreamQueryConcurrency` | positive int | `32` | `GRADIENT_CACHE_UPSTREAM_QUERY_CONCURRENCY` | Maximum simultaneous narinfo requests to upstream caches across the server. |
+| `cache.upstreamHttp2QueryConcurrency` | positive int | `128` | `GRADIENT_CACHE_UPSTREAM_HTTP2_QUERY_CONCURRENCY` | Maximum number of concurrent narinfo requests to upstream caches that advertise WantMassQuery over HTTP/2. Such upstream caches each get a separate limit. All other upstream caches share `cache.upstreamQueryConcurrency`. |
+| `cache.upstreamQueryConcurrency` | positive int | `32` | `GRADIENT_CACHE_UPSTREAM_QUERY_CONCURRENCY` | Maximum simultaneous narinfo requests that all upstream caches share. Upstream caches that announce WantMassQuery over HTTP/2 use their own limit, `cache.upstreamHttp2QueryConcurrency`, instead. |
 
 ## `database`
 

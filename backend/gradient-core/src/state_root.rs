@@ -36,6 +36,7 @@ use gradient_util::shutdown::Shutdown;
 
 use crate::ServerExtensions;
 use crate::login_provider::LoginMethods;
+use crate::upstream::UpstreamQueryLimits;
 
 #[derive(Debug)]
 pub struct InstanceMemory {
@@ -50,7 +51,7 @@ pub struct InstanceMemory {
     pub github_app_page_url: Arc<gradient_git_host::github_app::GitHubAppPageUrlCache>,
     pub manifest_state: ManifestStateStore,
     pub pending_credentials: PendingCredentialsStore,
-    pub upstream_query: Arc<Semaphore>,
+    pub upstream_query: Arc<UpstreamQueryLimits>,
     pub nar_downloads: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
 }

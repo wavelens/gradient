@@ -12,9 +12,17 @@ use gradient_derive::config_group;
 #[config_group("cache")]
 #[derive(Args, Debug, Clone)]
 pub struct CacheArgs {
-    /// Maximum simultaneous narinfo requests to upstream caches across the server.
+    /// Maximum simultaneous narinfo requests that all upstream caches share. Upstream caches that
+    /// announce WantMassQuery over HTTP/2 use their own limit,
+    /// {option}`services.gradient.cache.upstreamHttp2QueryConcurrency`, instead.
     #[arg(default_value = "32")]
     pub upstream_query_concurrency: NonZeroUsize,
+
+    /// Maximum number of concurrent narinfo requests to upstream caches that advertise
+    /// WantMassQuery over HTTP/2. Such upstream caches each get a separate limit. All other
+    /// upstream caches share {option}`services.gradient.cache.upstreamQueryConcurrency`.
+    #[arg(default_value = "128")]
+    pub upstream_http2_query_concurrency: NonZeroUsize,
 
     /// Storage limit for NAR files for the whole instance (GB). An upload to any cache can fail
     /// when its size plus 10 MiB is more than the free space. New evaluations for all projects

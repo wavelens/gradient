@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::StorePath;
 use gradient_graph::Graph;
@@ -26,7 +27,7 @@ use sea_orm::{
     QuerySelect, QueryTrait, RelationTrait,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify};
 use tracing::debug;
 
 use crate::eval::{EvaluationUpstreams, ProbeAnswer};
@@ -44,7 +45,7 @@ pub(crate) struct UpstreamProbe {
     user_supplied_url_http_client: gradient_util::http::HttpClientForUserSuppliedUrls,
     store_path_mapping: Arc<dyn StorePathMapping>,
     graph: Arc<Graph>,
-    upstream_query: Arc<Semaphore>,
+    upstream_query: Arc<UpstreamQueryLimits>,
     wake: Arc<Notify>,
     inbox: Inbox,
     swept: Mutex<Instant>,
@@ -52,7 +53,11 @@ pub(crate) struct UpstreamProbe {
 }
 
 impl UpstreamProbe {
-    pub(crate) fn new(db: &DbContext, graph: &Arc<Graph>, upstream_query: &Arc<Semaphore>) -> Self {
+    pub(crate) fn new(
+        db: &DbContext,
+        graph: &Arc<Graph>,
+        upstream_query: &Arc<UpstreamQueryLimits>,
+    ) -> Self {
         Self {
             db: db.worker_db.clone(),
             user_supplied_url_http_client: db.user_supplied_url_http_client.clone(),
