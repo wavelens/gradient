@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
-use gradient_pool::score::rules::core_saturation::extra_build_gains_too_little;
 use gradient_pool::score::weights::{
     MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
 };
@@ -623,14 +622,6 @@ impl SchedulerCore {
             return;
         }
         let reserved_cpu_millicores = self.expected_millicores_on(worker, job);
-        let chain_step_over_throughput_limit = job.is_chain_step()
-            && self.pool.metrics_for(worker).is_some_and(|metrics| {
-                let ctx = WorkerContext {
-                    worker_id: Some(worker),
-                    ..WorkerContext::default()
-                };
-                extra_build_gains_too_little(&metrics, &ctx, &self.latest_instance_snapshot)
-            });
         self.pool.assign_job(
             worker,
             job_id,
@@ -639,9 +630,18 @@ impl SchedulerCore {
             reserved_cpu_millicores,
             expected_end,
         );
-        if chain_step_over_throughput_limit {
-            self.pool.mark_job_over_throughput_limit(worker, job_id);
-        }
+    }
+
+    fn would_exceed_throughput_limit(
+        &self,
+        worker: &str,
+        job: &PendingJob,
+        outputs_present: bool,
+        instance: &InstanceContext,
+    ) -> bool {
+        job.is_chain_step()
+            && job.is_derivation_build(outputs_present)
+            && self.vetoes_all_builds(worker, &job.job_kind(), instance)
     }
 
     fn expected_millicores_on(&self, worker: &str, job: &PendingJob) -> u32 {
@@ -1071,6 +1071,12 @@ impl SchedulerCore {
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
+                let over_throughput_limit = self.would_exceed_throughput_limit(
+                    worker,
+                    &assignment.pending,
+                    assignment.outputs_present,
+                    &instance,
+                );
                 self.occupy(
                     worker,
                     assignment.job_id(),
@@ -1079,6 +1085,10 @@ impl SchedulerCore {
                     assignment.outputs_present,
                     estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
                 );
+                if over_throughput_limit {
+                    self.pool
+                        .mark_job_over_throughput_limit(worker, assignment.job_id());
+                }
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
                     self.pool.hold_exec(
                         worker,
@@ -2255,25 +2265,8 @@ mod tests {
             "w1",
             WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
         );
-        let inputs: Arc<[_]> = hashes
-            .iter()
-            .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
-                store_path_bloom_filter_probe_words:
-                    gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
-                nar_size: 33_000_000,
-            })
-            .collect();
         let chain_steps: Vec<String> = (0..2)
-            .map(|_| {
-                pending_build(&mut core, 1_000, |job| {
-                    job.chain = gradient_pool::score::ChainRank {
-                        priority: 1.0,
-                        is_chain_step: true,
-                    };
-                    job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
-                        Arc::clone(&inputs);
-                })
-            })
+            .map(|_| add_pending_chain_step(&mut core, &hashes))
             .collect();
 
         assert!(
@@ -2292,6 +2285,69 @@ mod tests {
             assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
             None
         );
+    }
+
+    #[test]
+    fn reattached_chain_step_not_counted_past_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        core.pool.set_reclaims_jobs("w1", true);
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        add_pending_chain_step(&mut core, &hashes);
+        let AssignOutcome::Assigned(assignment) =
+            core.assign("w1", &JobKind::Build, &eight_percent_slowdown())
+        else {
+            panic!("the chain step is assigned");
+        };
+        core.unregister("w1", Duration::from_secs(60), &HashSet::new());
+        let caps = GradientCapabilities {
+            build: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("w1".into(), caps, ProjectAccess::AllProjects, port().0);
+        core.update_capabilities("w1", sixteen_core_profile());
+        saturate_with_running_builds(&mut core, "w1", 10);
+        let over_limit = |core: &SchedulerCore| {
+            core.pool
+                .metrics_for("w1")
+                .map(|m| m.chain_step_builds_over_limit)
+        };
+
+        let taken = core
+            .tracker
+            .take_reclaimable("w1", &[assignment.assignment_id()]);
+        core.restore("w1", taken.reattached);
+        assert_eq!(over_limit(&core), Some(0));
+
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w1",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        let chain_step = add_pending_chain_step(&mut core, &hashes);
+        assert_eq!(
+            assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
+            Some(chain_step)
+        );
+        assert_eq!(over_limit(&core), Some(1));
+    }
+
+    fn add_pending_chain_step(core: &mut SchedulerCore, input_hashes: &[String]) -> String {
+        let inputs: Arc<[_]> = input_hashes
+            .iter()
+            .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                store_path_bloom_filter_probe_words:
+                    gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                nar_size: 33_000_000,
+            })
+            .collect();
+        pending_build(core, 1_000, |job| {
+            job.chain = gradient_pool::score::ChainRank {
+                priority: 1.0,
+                is_chain_step: true,
+            };
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = inputs;
+        })
     }
 
     #[test]
