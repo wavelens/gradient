@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
-use gradient_pool::score::rules::can_take_chain_step_past_limit;
+use gradient_pool::score::rules::worker_can_take_chain_step_past_limit;
 use gradient_pool::score::weights::{
     MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
 };
@@ -551,7 +551,7 @@ impl SchedulerCore {
         self.pool.has_capacity(worker, kind)
             && (!self.vetoes_all_builds(worker, kind, instance)
                 || self.has_non_build_job(worker)
-                || self.can_take_chain_build_over_limit(worker, instance))
+                || self.can_take_chain_step_past_limit(worker, instance))
     }
 
     fn build_worker_score_input<'a>(&'a self, worker: &'a str) -> WorkerContext<'a> {
@@ -562,12 +562,9 @@ impl SchedulerCore {
         }
     }
 
-    fn can_take_chain_step_past_veto(&self, worker: &str, instance: &InstanceContext) -> bool {
-        can_take_chain_step_past_limit(&self.build_worker_score_input(worker), instance)
-    }
-
-    fn can_take_chain_build_over_limit(&self, worker: &str, instance: &InstanceContext) -> bool {
-        if !self.can_take_chain_step_past_veto(worker, instance) {
+    fn can_take_chain_step_past_limit(&self, worker: &str, instance: &InstanceContext) -> bool {
+        let worker_ctx = self.build_worker_score_input(worker);
+        if !worker_can_take_chain_step_past_limit(&worker_ctx, instance) {
             return false;
         }
         let (authorized, caps) = self.auth_and_caps(worker);
@@ -575,7 +572,7 @@ impl SchedulerCore {
             &authorized,
             caps.as_ref(),
             self.pool.worker_local_store_bloom_filter(worker),
-            &self.build_worker_score_input(worker),
+            &worker_ctx,
             instance,
         )
     }
@@ -649,7 +646,10 @@ impl SchedulerCore {
         job.is_chain_step()
             && job.is_derivation_build(outputs_present)
             && self.vetoes_all_builds(worker, &job.job_kind(), instance)
-            && self.can_take_chain_step_past_veto(worker, instance)
+            && worker_can_take_chain_step_past_limit(
+                &self.build_worker_score_input(worker),
+                instance,
+            )
     }
 
     fn expected_millicores_on(&self, worker: &str, job: &PendingJob) -> u32 {
@@ -1132,7 +1132,10 @@ impl SchedulerCore {
                         .as_ref()
                         .is_some_and(|r| r.holds(other, *slot))
                     && (!self.vetoes_all_builds(other, kind, instance)
-                        || self.can_take_chain_step_past_veto(other, instance))
+                        || worker_can_take_chain_step_past_limit(
+                            &self.build_worker_score_input(other),
+                            instance,
+                        ))
             })
             .map(|(other, _)| other.to_owned())
             .collect()
