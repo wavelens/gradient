@@ -5,11 +5,13 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::BuildEstimate;
 use gradient_pool::score::weights::REFERENCE_CORES;
 use gradient_types::ids::{DerivationId, EvaluationId, ProjectId};
 use sea_orm::{ConnectionTrait, DbErr, Value};
+use tracing::warn;
 
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
@@ -129,14 +131,34 @@ pub(crate) async fn unfinished_build_edges_of_evaluation(
         .collect()
 }
 
+const MIN_CRITICAL_PATH_RECOMPUTE_INTERVAL: Duration = Duration::from_secs(10);
+const BUILD_GROWTH_RECOMPUTE_FRACTION: f64 = 0.05;
+
 pub(crate) struct EvaluationCriticalPath {
     build_count: usize,
+    recomputed_at: Instant,
     estimated_build_seconds: HashMap<DerivationId, f64>,
     critical_path_seconds: HashMap<DerivationId, f64>,
 }
 
 pub(crate) type EvaluationCriticalPathCache =
     gradient_util::sync::Mutex<HashMap<EvaluationId, EvaluationCriticalPath>>;
+
+fn critical_path_needs_recompute(
+    entry: Option<&EvaluationCriticalPath>,
+    named: usize,
+    now: Instant,
+) -> bool {
+    let Some(entry) = entry else {
+        return true;
+    };
+    if named <= entry.build_count {
+        return false;
+    }
+    let grown_fraction = (named - entry.build_count) as f64 / entry.build_count.max(1) as f64;
+    grown_fraction > BUILD_GROWTH_RECOMPUTE_FRACTION
+        || now.duration_since(entry.recomputed_at) >= MIN_CRITICAL_PATH_RECOMPUTE_INTERVAL
+}
 
 pub(crate) async fn refresh_critical_paths<OwnSeconds>(
     db: &impl ConnectionTrait,
@@ -153,36 +175,61 @@ where
         .lock()
         .retain(|evaluation, _| named_builds.contains_key(evaluation));
 
+    let now = Instant::now();
     for (evaluation, project) in evaluations {
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
         };
-        let mut known_secs = match cache.lock().get(evaluation) {
-            Some(entry) if entry.build_count >= named => continue,
-            Some(entry) => entry.estimated_build_seconds.clone(),
-            None => HashMap::new(),
-        };
-        let edges = unfinished_build_edges_of_evaluation(db, *evaluation).await?;
-        let nodes = endpoints(&edges);
-        let unseen: Vec<DerivationId> = nodes
-            .iter()
-            .filter(|derivation| !known_secs.contains_key(derivation))
-            .copied()
-            .collect();
-        if !unseen.is_empty() {
-            known_secs.extend(own_build_seconds(unseen, *project).await?);
+        if !critical_path_needs_recompute(cache.lock().get(evaluation), named, now) {
+            continue;
         }
-        known_secs.retain(|derivation, _| nodes.contains(derivation));
-        let critical_path_seconds = critical_path_seconds(&known_secs, &edges);
-        cache.lock().insert(
-            *evaluation,
-            EvaluationCriticalPath {
-                build_count: named,
-                estimated_build_seconds: known_secs,
-                critical_path_seconds,
-            },
-        );
+        let refreshed =
+            refresh_critical_path(db, cache, *evaluation, *project, named, &own_build_seconds)
+                .await;
+        if let Err(e) = refreshed {
+            warn!(%evaluation, error = %e, "failed to compute critical path seconds for the evaluation. Ready builds of that evaluation keep the critical path seconds from the last successful refresh.");
+        }
     }
+    Ok(())
+}
+
+async fn refresh_critical_path<OwnSeconds>(
+    db: &impl ConnectionTrait,
+    cache: &EvaluationCriticalPathCache,
+    evaluation: EvaluationId,
+    project: ProjectId,
+    named: usize,
+    own_build_seconds: &impl Fn(Vec<DerivationId>, ProjectId) -> OwnSeconds,
+) -> anyhow::Result<()>
+where
+    OwnSeconds: Future<Output = anyhow::Result<HashMap<DerivationId, f64>>>,
+{
+    let mut known_secs = cache
+        .lock()
+        .get(&evaluation)
+        .map(|entry| entry.estimated_build_seconds.clone())
+        .unwrap_or_default();
+    let edges = unfinished_build_edges_of_evaluation(db, evaluation).await?;
+    let nodes = endpoints(&edges);
+    let unseen: Vec<DerivationId> = nodes
+        .iter()
+        .filter(|derivation| !known_secs.contains_key(derivation))
+        .copied()
+        .collect();
+    if !unseen.is_empty() {
+        known_secs.extend(own_build_seconds(unseen, project).await?);
+    }
+    known_secs.retain(|derivation, _| nodes.contains(derivation));
+    let critical_path_seconds = critical_path_seconds(&known_secs, &edges);
+    cache.lock().insert(
+        evaluation,
+        EvaluationCriticalPath {
+            build_count: named,
+            recomputed_at: Instant::now(),
+            estimated_build_seconds: known_secs,
+            critical_path_seconds,
+        },
+    );
     Ok(())
 }
 
@@ -242,6 +289,36 @@ mod tests {
 
     fn own(pairs: &[(DerivationId, f64)]) -> HashMap<DerivationId, f64> {
         pairs.iter().copied().collect()
+    }
+
+    fn computed_for(build_count: usize, recomputed_at: Instant) -> EvaluationCriticalPath {
+        EvaluationCriticalPath {
+            build_count,
+            recomputed_at,
+            estimated_build_seconds: HashMap::new(),
+            critical_path_seconds: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_evaluation_without_critical_paths_is_computed_at_once() {
+        assert!(critical_path_needs_recompute(None, 1, Instant::now()));
+    }
+
+    #[test]
+    fn small_growth_waits_ten_seconds_and_large_growth_recomputes_at_once() {
+        let computed = Instant::now();
+        let entry = computed_for(1000, computed);
+        let after = |secs| computed + Duration::from_secs(secs);
+
+        assert!(!critical_path_needs_recompute(
+            Some(&entry),
+            1000,
+            after(60)
+        ));
+        assert!(!critical_path_needs_recompute(Some(&entry), 1050, after(9)));
+        assert!(critical_path_needs_recompute(Some(&entry), 1050, after(10)));
+        assert!(critical_path_needs_recompute(Some(&entry), 1051, after(0)));
     }
 
     #[test]
