@@ -2191,6 +2191,7 @@ pub(in crate::handler) mod fixture {
         Assignment {
             job,
             ram_need: Default::default(),
+            outputs_present: false,
             project_id: ProjectId::now_v7(),
             assignment_record: gradient_scheduler::jobs::AssignmentRecord {
                 job_id: job_id.into(),

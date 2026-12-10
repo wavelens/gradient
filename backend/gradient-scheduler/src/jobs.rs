@@ -419,15 +419,16 @@ impl PendingJob {
         full_cores: u32,
     ) -> u32 {
         match self {
-            PendingJob::Build(j) if self.is_derivation_build() => {
+            PendingJob::Build(j) => {
                 gradient_pool::estimate::expected_millicores(&j.estimate, instance, full_cores)
             }
-            PendingJob::Build(_) | PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
+            PendingJob::Eval(_) | PendingJob::Exec(_) => 0,
         }
     }
 
-    pub fn is_derivation_build(&self) -> bool {
-        matches!(self, PendingJob::Build(j) if matches!(j.job.build.kind, BuildSpecKind::Build))
+    pub fn is_derivation_build(&self, outputs_present: bool) -> bool {
+        matches!(self, PendingJob::Build(j)
+            if gradient_pool::score::is_derivation_build(j.job.build.kind, outputs_present))
     }
 
     pub fn substitute_outputs(&self) -> Option<u32> {
@@ -449,6 +450,7 @@ impl PendingJob {
 pub struct Assignment {
     pub job: Job,
     pub ram_need: gradient_pool::score::RamNeed,
+    pub outputs_present: bool,
     pub project_id: ProjectId,
     pub assignment_record: AssignmentRecord,
     pub pending: PendingJob,
@@ -1636,7 +1638,8 @@ impl JobTracker {
                 b.closure_size,
                 b.critical_path_seconds,
                 &b.estimate,
-            ),
+            )
+            .with_build_spec_kind(b.job.build.kind),
         };
         let project_work_share = shares.share(job.project_id());
         let ctx = JobContext {
@@ -1834,6 +1837,7 @@ impl JobTracker {
         let assignment = Assignment {
             job: wire_job,
             ram_need: job.ram_need_with(record.choice, missing.outputs_present),
+            outputs_present: missing.outputs_present,
             project_id: job.project_id(),
             assignment_record: record,
             pending: job.clone(),

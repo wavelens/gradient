@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use gradient_wire::types::BuildSpecKind;
+
 use crate::estimate::BuildEstimate;
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
@@ -275,9 +277,14 @@ pub struct ScoredBuild<'a> {
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
     pub pname: Option<&'a str>,
+    pub build_kind: BuildSpecKind,
     closure_size: Option<i64>,
     critical_path_seconds: f64,
     estimate: &'a BuildEstimate,
+}
+
+pub fn is_derivation_build(kind: BuildSpecKind, outputs_present: bool) -> bool {
+    kind == BuildSpecKind::Build && !outputs_present
 }
 
 impl<'a> ScoredBuild<'a> {
@@ -349,11 +356,19 @@ impl<'a> ScoredJob<'a> {
                 prefer_local_build,
                 is_fixed_output,
                 pname,
+                build_kind: BuildSpecKind::Build,
                 closure_size,
                 critical_path_seconds,
                 estimate,
             }),
         }
+    }
+
+    pub fn with_build_spec_kind(mut self, kind: BuildSpecKind) -> Self {
+        if let JobKindContext::Build(build) = &mut self.kind {
+            build.build_kind = kind;
+        }
+        self
     }
 
     pub fn kind(&self) -> &JobKindContext<'a> {
