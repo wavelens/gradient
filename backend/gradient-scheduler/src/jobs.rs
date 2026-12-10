@@ -29,7 +29,9 @@ use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
 };
 use crate::pending_jobs::PendingJobs;
-use gradient_pool::score::rules::can_take_chain_step_past_limit;
+use gradient_pool::score::rules::{
+    can_take_chain_step_past_limit, chain_step_skips_throughput_limit,
+};
 use gradient_pool::score::weights::{
     CHAIN_STEP_SHARE, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
     NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES,
@@ -94,6 +96,30 @@ fn store_holds(local_store: Option<&WorkerStorePathBloomFilter>, words: Option<[
 fn outputs_present(local_store: Option<&WorkerStorePathBloomFilter>, job: &PendingJob) -> bool {
     let outputs = job.output_path_bloom_filter_probe_words_after_store_path_mapping();
     !outputs.is_empty() && outputs.iter().all(|words| store_holds(local_store, *words))
+}
+
+fn worker_has_all_inputs(
+    local_store: Option<&WorkerStorePathBloomFilter>,
+    job: &PendingJob,
+) -> bool {
+    job.direct_inputs()
+        .iter()
+        .all(|input| store_holds(local_store, input.store_path_bloom_filter_probe_words))
+}
+
+fn build_scored_job<'a>(job_id: &'a str, build: &'a PendingBuildJob) -> ScoredJob<'a> {
+    ScoredJob::new_build(
+        job_id,
+        build.project_id,
+        build.job.requirement.architecture.as_str(),
+        build.prefer_local_build,
+        build.is_fixed_output,
+        build.pname.as_deref(),
+        build.closure_size,
+        &build.estimate,
+    )
+    .with_build_spec_kind(build.job.build.kind)
+    .with_chain_rank(build.chain)
 }
 
 pub fn score_worker_job_by_missing_inputs(
@@ -1619,16 +1645,29 @@ impl JobTracker {
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
+        worker_ctx: &WorkerContext<'_>,
+        instance: &gradient_pool::score::InstanceContext,
     ) -> bool {
         self.pending
             .iter_pending_jobs_for_kind_in_chain_priority_order(&JobKind::Build)
-            .take_while(|(_, job)| {
-                matches!(job, PendingJob::Build(build) if build.chain.priority >= CHAIN_STEP_SHARE)
+            .map_while(|(job_id, job)| match job {
+                PendingJob::Build(build) if build.chain.priority >= CHAIN_STEP_SHARE => {
+                    Some((job_id, job, build))
+                }
+                _ => None,
             })
-            .any(|(_, job)| {
-                job.is_chain_step()
+            .any(|(job_id, job, build)| {
+                build.chain.is_chain_step
                     && visible_to(job, authorized, caps)
-                    && score_worker_job_by_missing_inputs(local_store, job).missing_count == 0
+                    && worker_has_all_inputs(local_store, job)
+                    && chain_step_skips_throughput_limit(
+                        &JobContext {
+                            job: &build_scored_job(job_id, build),
+                            ..JobContext::default()
+                        },
+                        worker_ctx,
+                        instance,
+                    )
             })
     }
 
@@ -1702,18 +1741,7 @@ impl JobTracker {
                 e.job.steps.contains(&FlakeStep::FetchFlake),
                 &e.estimate,
             ),
-            PendingJob::Build(b) => ScoredJob::new_build(
-                id,
-                job.project_id(),
-                b.job.requirement.architecture.as_str(),
-                b.prefer_local_build,
-                b.is_fixed_output,
-                b.pname.as_deref(),
-                b.closure_size,
-                &b.estimate,
-            )
-            .with_build_spec_kind(b.job.build.kind)
-            .with_chain_rank(b.chain),
+            PendingJob::Build(b) => build_scored_job(id, b),
         };
         let project_work_share = shares.share(job.project_id());
         let ctx = JobContext {

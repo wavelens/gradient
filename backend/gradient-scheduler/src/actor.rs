@@ -575,6 +575,8 @@ impl SchedulerCore {
             &authorized,
             caps.as_ref(),
             self.pool.worker_local_store_bloom_filter(worker),
+            &self.build_worker_score_input(worker),
+            instance,
         )
     }
 
@@ -2272,7 +2274,7 @@ mod tests {
             WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
         );
         let chain_steps: Vec<String> = (0..2)
-            .map(|_| add_pending_chain_step(&mut core, &hashes))
+            .map(|_| add_pending_chain_step(&mut core, &hashes, 10_000))
             .collect();
 
         assert!(
@@ -2294,12 +2296,35 @@ mod tests {
     }
 
     #[test]
+    fn saturated_worker_skips_ready_chain_step_over_ten_seconds() {
+        let mut core = core_with_running_builds(10);
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w1",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        add_pending_chain_step(&mut core, &hashes, 20_000);
+
+        assert!(
+            !core
+                .job_kinds_by_worker_with_idle_slot_and_free_capacity(Instant::now())
+                .contains_key("w1")
+        );
+        let outcome = core.try_assign_best_pending_job_to_worker(
+            "w1",
+            &JobKind::Build,
+            &eight_percent_slowdown(),
+        );
+        assert!(matches!(outcome, AssignOutcome::AtCapacity));
+    }
+
+    #[test]
     fn reattached_chain_step_not_counted_past_limit() {
         let mut core = core_with_a_128_gb_worker();
         core.update_capabilities("w1", sixteen_core_profile());
         core.pool.set_reclaims_jobs("w1", true);
         let hashes = crate::test_jobs::store_path_hashes(50);
-        add_pending_chain_step(&mut core, &hashes);
+        add_pending_chain_step(&mut core, &hashes, 10_000);
         let AssignOutcome::Assigned(assignment) =
             core.assign("w1", &JobKind::Build, &eight_percent_slowdown())
         else {
@@ -2330,7 +2355,7 @@ mod tests {
             "w1",
             WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
         );
-        let chain_step = add_pending_chain_step(&mut core, &hashes);
+        let chain_step = add_pending_chain_step(&mut core, &hashes, 10_000);
         assert_eq!(
             assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
             Some(chain_step)
@@ -2338,7 +2363,11 @@ mod tests {
         assert_eq!(over_limit(&core), Some(1));
     }
 
-    fn add_pending_chain_step(core: &mut SchedulerCore, input_hashes: &[String]) -> String {
+    fn add_pending_chain_step(
+        core: &mut SchedulerCore,
+        input_hashes: &[String],
+        build_ms: u64,
+    ) -> String {
         let inputs: Arc<[_]> = input_hashes
             .iter()
             .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
@@ -2354,7 +2383,7 @@ mod tests {
             };
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = inputs;
             job.estimate =
-                gradient_pool::score::BuildEstimate::fixed(Some(1_000), Some(10_000), 1);
+                gradient_pool::score::BuildEstimate::fixed(Some(1_000), Some(build_ms), 1);
         })
     }
 
