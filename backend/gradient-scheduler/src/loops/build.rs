@@ -28,8 +28,9 @@ use tracing::{debug, error, warn};
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
 use crate::build_time_longest_chain::{
-    EvaluationCriticalPathCache, critical_path_and_rank, estimated_build_seconds,
-    refresh_critical_paths, update_pending_build_rank,
+    EvaluationCriticalPathCache, all_cached_evaluations, critical_path_and_rank,
+    derivation_rank_map, estimated_build_seconds, refresh_critical_paths,
+    update_pending_build_rank,
 };
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
@@ -70,7 +71,11 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
-    refresh_critical_paths_and_rerank(scheduler, &HashMap::new()).await;
+    refresh_critical_paths_and_rerank(
+        scheduler,
+        &all_cached_evaluations(&scheduler.critical_path_cache),
+    )
+    .await;
     settle_input_waits(scheduler).await;
     if let Err(e) = scheduler.refresh_waiting_state().await {
         error!(error = %e, "refresh_waiting_state in dispatch loop failed");
@@ -1154,9 +1159,9 @@ async fn refresh_critical_paths_and_rerank(
     match refreshed {
         Ok(recomputed) if recomputed.is_empty() => {}
         Ok(_) => {
-            let cache = Arc::clone(&scheduler.critical_path_cache);
+            let ranks = derivation_rank_map(&scheduler.critical_path_cache);
             scheduler
-                .rerank_pending_builds(move |build| update_pending_build_rank(build, &cache))
+                .rerank_pending_builds(move |build| update_pending_build_rank(build, &ranks))
                 .await;
         }
         Err(e) => {

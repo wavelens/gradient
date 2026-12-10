@@ -232,21 +232,17 @@ pub(crate) async fn refresh_critical_paths<OwnSeconds>(
 where
     OwnSeconds: Future<Output = anyhow::Result<HashMap<DerivationId, f64>>>,
 {
-    let mut evaluations = evaluations.clone();
-    for (evaluation, entry) in cache.lock().iter() {
-        evaluations.entry(*evaluation).or_insert(entry.project_id);
-    }
     if evaluations.is_empty() {
         return Ok(HashSet::new());
     }
-    let named_builds = named_builds_of_evaluations_with_unfinished_builds(db, &evaluations).await?;
-    cache
-        .lock()
-        .retain(|evaluation, _| named_builds.contains_key(evaluation));
+    let named_builds = named_builds_of_evaluations_with_unfinished_builds(db, evaluations).await?;
+    cache.lock().retain(|evaluation, _| {
+        !evaluations.contains_key(evaluation) || named_builds.contains_key(evaluation)
+    });
 
     let now = Instant::now();
     let mut recomputed = HashSet::new();
-    for (evaluation, project) in &evaluations {
+    for (evaluation, project) in evaluations {
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
         };
@@ -320,47 +316,83 @@ async fn named_builds_of_evaluations_with_unfinished_builds(
         .collect())
 }
 
+pub(crate) type DerivationChainRanks = HashMap<DerivationId, (f64, ChainRank)>;
+
+pub(crate) fn all_cached_evaluations(
+    cache: &EvaluationCriticalPathCache,
+) -> HashMap<EvaluationId, ProjectId> {
+    cache
+        .lock()
+        .iter()
+        .map(|(evaluation, entry)| (*evaluation, entry.project_id))
+        .collect()
+}
+
+fn derivation_seconds_and_chain_rank(
+    entry: &EvaluationCriticalPath,
+    seconds: f64,
+) -> (f64, ChainRank) {
+    let rank = ChainRank::of(
+        seconds,
+        entry.longest_remaining_chain,
+        entry.longest_chain_seen,
+    );
+    (seconds, rank)
+}
+
+fn merge_ranks(
+    (seconds, rank): (f64, ChainRank),
+    (other_seconds, other_rank): (f64, ChainRank),
+) -> (f64, ChainRank) {
+    (
+        seconds.max(other_seconds),
+        ChainRank {
+            priority: rank.priority.max(other_rank.priority),
+            is_chain_step: rank.is_chain_step || other_rank.is_chain_step,
+        },
+    )
+}
+
+fn final_build_rank(cached: Option<(f64, ChainRank)>, own_seconds: f64) -> (f64, ChainRank) {
+    cached.map_or((own_seconds, ChainRank::default()), |(seconds, rank)| {
+        (seconds.max(own_seconds), rank)
+    })
+}
+
 pub(crate) fn critical_path_and_rank(
     cache: &EvaluationCriticalPathCache,
     derivation: DerivationId,
     own_seconds: f64,
 ) -> (f64, ChainRank) {
-    cache
+    let cached = cache
         .lock()
         .values()
         .filter_map(|entry| {
-            let seconds = entry
-                .critical_path_seconds
-                .get(&derivation)?
-                .max(own_seconds);
-            let rank = ChainRank::of(
-                seconds,
-                entry.longest_remaining_chain,
-                entry.longest_chain_seen,
-            );
-            Some((seconds, rank))
+            let seconds = *entry.critical_path_seconds.get(&derivation)?;
+            Some(derivation_seconds_and_chain_rank(entry, seconds))
         })
-        .fold(
-            (own_seconds, ChainRank::default()),
-            |(longest, best), (seconds, rank)| {
-                (
-                    longest.max(seconds),
-                    ChainRank {
-                        priority: best.priority.max(rank.priority),
-                        is_chain_step: best.is_chain_step || rank.is_chain_step,
-                    },
-                )
-            },
-        )
+        .reduce(merge_ranks);
+    final_build_rank(cached, own_seconds)
 }
 
-pub(crate) fn update_pending_build_rank(
-    build: &mut PendingBuildJob,
-    cache: &EvaluationCriticalPathCache,
-) {
+pub(crate) fn derivation_rank_map(cache: &EvaluationCriticalPathCache) -> DerivationChainRanks {
+    let mut ranks = DerivationChainRanks::new();
+    for entry in cache.lock().values() {
+        for (derivation, seconds) in &entry.critical_path_seconds {
+            let rank = derivation_seconds_and_chain_rank(entry, *seconds);
+            ranks
+                .entry(*derivation)
+                .and_modify(|best| *best = merge_ranks(*best, rank))
+                .or_insert(rank);
+        }
+    }
+    ranks
+}
+
+pub(crate) fn update_pending_build_rank(build: &mut PendingBuildJob, ranks: &DerivationChainRanks) {
     let own_seconds = estimated_build_seconds(&build.estimate);
     (build.critical_path_seconds, build.chain) =
-        critical_path_and_rank(cache, build.derivation, own_seconds);
+        final_build_rank(ranks.get(&build.derivation).copied(), own_seconds);
 }
 
 #[cfg(test)]
@@ -481,12 +513,21 @@ mod tests {
                 }
             )
         );
+        assert_eq!(
+            derivation_rank_map(&cache).get(&d).copied(),
+            Some(critical_path_and_rank(&cache, d, 1.0))
+        );
 
         cache.lock().remove(&a);
         let (seconds, rank) = critical_path_and_rank(&cache, d, 1.0);
         assert_eq!(seconds, 10.0);
         assert!((rank.priority - 0.01).abs() < 1e-9);
         assert!(!rank.is_chain_step);
+        assert_eq!(
+            derivation_rank_map(&cache).get(&d).copied(),
+            Some((seconds, rank))
+        );
+        assert_eq!(derivation_rank_map(&cache).get(&elsewhere), None);
 
         assert_eq!(
             critical_path_and_rank(&cache, elsewhere, 5.0),
@@ -516,11 +557,13 @@ mod tests {
 
         let recomputed = critical_path_entry(Some(&stale), own(&[(step, 20.0)]));
         cache.lock().insert(evaluation, stale);
-        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &cache));
+        let ranks = derivation_rank_map(&cache);
+        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
         assert!(!is_chain_step(&tracker));
 
         cache.lock().insert(evaluation, recomputed);
-        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &cache));
+        let ranks = derivation_rank_map(&cache);
+        tracker.rerank_pending_builds(|build| update_pending_build_rank(build, &ranks));
         assert!(is_chain_step(&tracker));
     }
 

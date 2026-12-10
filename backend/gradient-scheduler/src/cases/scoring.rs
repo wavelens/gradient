@@ -1709,6 +1709,43 @@ async fn a_refresh_after_growth_estimates_only_new_derivations() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn a_pass_refresh_keeps_cached_evaluations_outside_the_pass() {
+    use crate::build_time_longest_chain::{EvaluationCriticalPath, all_cached_evaluations};
+
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    let cache = crate::build_time_longest_chain::EvaluationCriticalPathCache::default();
+    let finished = EvaluationId::now_v7();
+    cache.lock().insert(
+        finished,
+        EvaluationCriticalPath::new(
+            None,
+            gradient_entity::ids::ProjectId::now_v7(),
+            0,
+            HashMap::new(),
+            HashMap::new(),
+        ),
+    );
+
+    derivations_estimated_on_refresh(&case, &cache, e).await;
+    assert!(cache.lock().contains_key(&finished));
+    assert!(cache.lock().contains_key(&e));
+
+    let every_cached = all_cached_evaluations(&cache);
+    crate::build_time_longest_chain::refresh_critical_paths(
+        &case.db.connection(),
+        &cache,
+        &every_cached,
+        |derivations, _| async move { Ok(derivations.into_iter().map(|d| (d, 1.0)).collect()) },
+    )
+    .await
+    .expect("the critical paths refresh");
+    assert!(!cache.lock().contains_key(&finished));
+    assert!(cache.lock().contains_key(&e));
+    case.finish().await;
+}
+
 async fn derivations_estimated_on_refresh(
     case: &SchedulerCase,
     cache: &crate::build_time_longest_chain::EvaluationCriticalPathCache,
