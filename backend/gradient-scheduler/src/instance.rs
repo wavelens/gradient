@@ -438,6 +438,8 @@ async fn fixed_secs_per_transfer(
 struct SlowdownPerBuildFitRow {
     worker_id: Option<String>,
     fit_row_count: i64,
+    build_count_range: Option<f64>,
+    intercept: Option<f64>,
     slope: Option<f64>,
 }
 
@@ -464,6 +466,8 @@ gradient_db::sql! {
         )
         SELECT worker_id,
                COUNT(*)::bigint AS fit_row_count,
+               (MAX(concurrency) - MIN(concurrency))::float8 AS build_count_range,
+               regr_intercept(relative_build_time, concurrency)::float8 AS intercept,
                (regr_slope(relative_build_time, concurrency)
                  / NULLIF(regr_intercept(relative_build_time, concurrency), 0))::float8 AS slope
         FROM relative
@@ -474,6 +478,7 @@ gradient_db::sql! {
 
 const SLOWDOWN_HISTORY_WINDOW_HOURS: i64 = 24;
 const MIN_ROWS_FOR_SLOWDOWN_SLOPE: i64 = 20;
+const MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE: f64 = 4.0;
 const MAX_BUILD_CONTENTION_PER_BUILD: f64 = 0.5;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -483,7 +488,12 @@ pub struct LearnedBuildSlopes {
 }
 
 fn trusted_slowdown_slope(row: &SlowdownPerBuildFitRow) -> Option<f64> {
-    if row.fit_row_count < MIN_ROWS_FOR_SLOWDOWN_SLOPE {
+    if row.fit_row_count < MIN_ROWS_FOR_SLOWDOWN_SLOPE
+        || row
+            .build_count_range
+            .is_none_or(|range| range < MIN_CONCURRENT_BUILD_RANGE_FOR_SLOWDOWN_SLOPE)
+        || row.intercept.is_none_or(|intercept| intercept <= 0.0)
+    {
         return None;
     }
     let slope = row.slope.filter(|s| s.is_finite())?;
@@ -1526,6 +1536,8 @@ mod tests {
             trusted_slowdown_slope(&SlowdownPerBuildFitRow {
                 worker_id: None,
                 fit_row_count,
+                build_count_range: Some(10.0),
+                intercept: Some(1.0),
                 slope: Some(slope),
             })
         };
@@ -1535,6 +1547,48 @@ mod tests {
         assert_eq!(fit(20, 0.9), Some(0.5));
         assert_eq!(fit(20, -0.1), Some(0.0));
         assert_eq!(fit(20, f64::NAN), None);
+    }
+
+    #[test]
+    fn a_trusted_slowdown_slope_needs_a_concurrency_range_of_four_and_a_positive_intercept() {
+        let fit = |build_count_range, intercept| {
+            trusted_slowdown_slope(&SlowdownPerBuildFitRow {
+                worker_id: Some("w1".into()),
+                fit_row_count: 20,
+                build_count_range: Some(build_count_range),
+                intercept: Some(intercept),
+                slope: Some(0.08),
+            })
+        };
+
+        assert_eq!(fit(3.0, 1.0), None);
+        assert_eq!(fit(4.0, 1.0), Some(0.08));
+        assert_eq!(fit(4.0, 0.0), None);
+        assert_eq!(fit(4.0, -0.2), None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_slowdown_fit_leaves_a_worker_with_close_concurrencies_to_the_fleet() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let conn = db.connection();
+        for (pname, alone_ms) in [("hello", 10_000), ("curl", 60_000), ("openssl", 300_000)] {
+            insert_build_metrics(&conn, runs_of(pname, 0, alone_ms)).await;
+            insert_build_metrics(&conn, runs_of(pname, 10, alone_ms * 18 / 10)).await;
+            let close = [
+                runs_of(pname, 10, alone_ms * 18 / 10),
+                runs_of(pname, 12, alone_ms * 2),
+            ];
+            insert_worker_build_metrics(&conn, "w2", None, close.concat()).await;
+        }
+
+        let learned = concurrent_build_slowdown_fit(&conn, gradient_types::now())
+            .await
+            .expect("the fit query runs");
+
+        assert!(learned.fallback_slowdown_per_extra_build.is_some());
+        assert!(learned.contention_per_worker.contains_key("w1"));
+        assert!(!learned.contention_per_worker.contains_key("w2"));
+        db.finish().await;
     }
 
     #[tokio::test]
