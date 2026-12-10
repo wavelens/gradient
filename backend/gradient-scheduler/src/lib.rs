@@ -382,4 +382,14 @@ impl Scheduler {
             .await
             .unwrap_or_default()
     }
+
+    pub(crate) async fn rerank_pending_builds(
+        &self,
+        update: impl Fn(&mut jobs::PendingBuildJob) + Send + 'static,
+    ) {
+        let update = Box::new(update);
+        self.call(|reply| SchedulerMsg::RerankPendingBuilds { update, reply })
+            .await
+            .unwrap_or_default()
+    }
 }

@@ -389,6 +389,10 @@ pub enum SchedulerMsg {
         stale: Box<dyn Fn(&PendingBuildJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
+    RerankPendingBuilds {
+        update: Box<dyn Fn(&mut PendingBuildJob) + Send>,
+        reply: RpcReplyPort<()>,
+    },
     PendingSharedBuilds {
         reply: RpcReplyPort<Vec<DerivationBuildId>>,
     },
@@ -1942,6 +1946,10 @@ impl Actor for CoreActor {
             }
             SchedulerMsg::PrunePendingBuilds { stale, reply } => {
                 let _ = reply.send(core.tracker.prune_pending_builds(stale));
+            }
+            SchedulerMsg::RerankPendingBuilds { update, reply } => {
+                core.tracker.rerank_pending_builds(update);
+                let _ = reply.send(());
             }
             SchedulerMsg::HasIdleEvalOnlyWorker { reply } => {
                 let _ = reply.send(core.pool.has_idle_eval_only_worker());

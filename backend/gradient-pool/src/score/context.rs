@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use gradient_wire::types::BuildSpecKind;
 
 use crate::estimate::BuildEstimate;
+use crate::score::weights::{CHAIN_FULL_POINTS_SECONDS, CHAIN_STEP_SHARE};
 
 /// `None` is marking a window without samples. A measured zero is honored instead of being replaced
 /// by a rule's fallback constant.
@@ -272,6 +273,32 @@ pub struct EvalContext<'a> {
     pub estimate: &'a BuildEstimate,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChainRank {
+    pub priority: f64,
+    pub is_chain_step: bool,
+}
+
+impl ChainRank {
+    pub fn of(
+        critical_path_seconds: f64,
+        longest_remaining_chain: f64,
+        longest_chain_seen: f64,
+    ) -> ChainRank {
+        let share = if critical_path_seconds <= 0.0 {
+            0.0
+        } else {
+            critical_path_seconds / longest_remaining_chain.max(critical_path_seconds)
+        };
+        let depth_weight = (longest_chain_seen / CHAIN_FULL_POINTS_SECONDS).min(1.0);
+        ChainRank {
+            priority: share * depth_weight,
+            is_chain_step: share >= CHAIN_STEP_SHARE
+                && longest_chain_seen >= CHAIN_FULL_POINTS_SECONDS,
+        }
+    }
+}
+
 pub struct ScoredBuild<'a> {
     pub architecture: &'a str,
     pub prefer_local_build: bool,
@@ -280,6 +307,7 @@ pub struct ScoredBuild<'a> {
     pub build_kind: BuildSpecKind,
     closure_size: Option<i64>,
     critical_path_seconds: f64,
+    chain: ChainRank,
     estimate: &'a BuildEstimate,
 }
 
@@ -290,6 +318,14 @@ pub fn is_derivation_build(kind: BuildSpecKind, outputs_present: bool) -> bool {
 impl<'a> ScoredBuild<'a> {
     pub fn critical_path_seconds(&self) -> f64 {
         self.critical_path_seconds
+    }
+
+    pub fn chain_priority(&self) -> f64 {
+        self.chain.priority
+    }
+
+    pub fn is_chain_step(&self) -> bool {
+        self.chain.is_chain_step
     }
 
     pub fn is_fetch(&self) -> bool {
@@ -359,6 +395,7 @@ impl<'a> ScoredJob<'a> {
                 build_kind: BuildSpecKind::Build,
                 closure_size,
                 critical_path_seconds,
+                chain: ChainRank::default(),
                 estimate,
             }),
         }
@@ -367,6 +404,13 @@ impl<'a> ScoredJob<'a> {
     pub fn with_build_spec_kind(mut self, kind: BuildSpecKind) -> Self {
         if let JobKindContext::Build(build) = &mut self.kind {
             build.build_kind = kind;
+        }
+        self
+    }
+
+    pub fn with_chain_rank(mut self, chain: ChainRank) -> Self {
+        if let JobKindContext::Build(build) = &mut self.kind {
+            build.chain = chain;
         }
         self
     }
@@ -430,5 +474,54 @@ mod tests {
             0.0
         );
         assert_eq!(Windowed::default().w24h_or(9.0), 9.0);
+    }
+
+    #[test]
+    fn a_late_step_of_a_long_chain_keeps_full_priority() {
+        assert_eq!(
+            ChainRank::of(20.0, 20.0, 3000.0),
+            ChainRank {
+                priority: 1.0,
+                is_chain_step: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_last_step_after_its_chain_emptied_keeps_full_priority() {
+        assert_eq!(
+            ChainRank::of(3.0, 0.0, 645.0),
+            ChainRank {
+                priority: 1.0,
+                is_chain_step: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_leaf_of_a_flat_evaluation_gets_only_its_depth_weight() {
+        let rank = ChainRank::of(3.0, 3.0, 3.0);
+        assert!((rank.priority - 0.025).abs() < 1e-9);
+        assert!(!rank.is_chain_step);
+    }
+
+    #[test]
+    fn a_leaf_beside_a_long_chain_gets_its_share() {
+        let rank = ChainRank::of(30.0, 1200.0, 1200.0);
+        assert!((rank.priority - 0.025).abs() < 1e-9);
+        assert!(!rank.is_chain_step);
+    }
+
+    #[test]
+    fn a_chain_step_needs_ninety_percent_share_and_a_two_minute_chain() {
+        assert!(ChainRank::of(900.0, 1000.0, 1000.0).is_chain_step);
+        assert!(!ChainRank::of(899.0, 1000.0, 1000.0).is_chain_step);
+        assert!(ChainRank::of(120.0, 120.0, 120.0).is_chain_step);
+        assert!(!ChainRank::of(119.0, 119.0, 119.0).is_chain_step);
+    }
+
+    #[test]
+    fn an_evaluation_without_a_known_chain_has_no_priority() {
+        assert_eq!(ChainRank::of(10.0, 0.0, 0.0), ChainRank::default());
     }
 }

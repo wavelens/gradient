@@ -34,7 +34,7 @@ use gradient_pool::score::weights::{
     REFERENCE_CORES,
 };
 use gradient_pool::score::{
-    BuildEstimate, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredJob,
+    BuildEstimate, ChainRank, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredJob,
     ScoringPolicy, WorkerContext,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerJob};
@@ -144,6 +144,8 @@ pub struct PendingBuildJob {
     pub output_path_bloom_filter_probe_words_after_store_path_mapping: Arc<[Option<[u64; 2]>]>,
     pub dependency_count: u32,
     pub critical_path_seconds: f64,
+    pub chain: ChainRank,
+    pub waiting_evaluations: Arc<[EvaluationId]>,
     pub closure_size: Option<i64>,
     pub prefer_local_build: bool,
     pub is_fixed_output: bool,
@@ -1668,7 +1670,8 @@ impl JobTracker {
                 b.critical_path_seconds,
                 &b.estimate,
             )
-            .with_build_spec_kind(b.job.build.kind),
+            .with_build_spec_kind(b.job.build.kind)
+            .with_chain_rank(b.chain),
         };
         let project_work_share = shares.share(job.project_id());
         let ctx = JobContext {
@@ -2488,6 +2491,17 @@ impl JobTracker {
         self.pending
             .update_all_pending_jobs_and_resort_jobs_with_changed_sort_key(lift);
         self.clusters.jobs_mut().for_each(lift);
+    }
+
+    pub fn rerank_pending_builds(&mut self, update: impl Fn(&mut PendingBuildJob)) {
+        let rerank = |job: &mut PendingJob| {
+            if let PendingJob::Build(b) = job {
+                update(b);
+            }
+        };
+        self.pending
+            .update_all_pending_jobs_and_resort_jobs_with_changed_sort_key(rerank);
+        self.clusters.jobs_mut().for_each(rerank);
     }
 
     pub fn prune_pending_builds(&mut self, stale: impl Fn(&PendingBuildJob) -> bool) -> usize {
@@ -3337,10 +3351,11 @@ mod tests {
         required_features: Vec<String>,
     ) -> PendingJob {
         let derivation_build = DerivationBuildId::now_v7();
+        let evaluation_id = EvaluationId::now_v7();
         PendingJob::Build(PendingBuildJob {
             derivation_build,
             derivation: DerivationId::now_v7(),
-            evaluation_id: EvaluationId::now_v7(),
+            evaluation_id,
             project_id: peer,
             job: BuildJob {
                 build: BuildSpec {
@@ -3363,6 +3378,8 @@ mod tests {
             output_path_bloom_filter_probe_words_after_store_path_mapping: Default::default(),
             dependency_count: 0,
             critical_path_seconds: 0.0,
+            chain: ChainRank::default(),
+            waiting_evaluations: Arc::from([evaluation_id]),
             closure_size: None,
             prefer_local_build: false,
             is_fixed_output: false,
