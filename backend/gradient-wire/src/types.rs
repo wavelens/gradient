@@ -848,7 +848,7 @@ pub enum WorkerReportAssignment {
     Fetch { fetch_id: String },
 }
 
-#[derive(Proto, Debug, Clone, PartialEq, Eq)]
+#[derive(Proto, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JobKind {
     Flake,
     Build,

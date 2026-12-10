@@ -90,6 +90,7 @@ pub struct WorkerShared {
     pub upload_speed_mbps: Option<f32>,
     pub download_speed_mbps: Option<f32>,
     pub assigned_jobs: HashMap<String, AssignedJob>,
+    pub job_kind_limits: HashMap<JobKind, u32>,
     pub observes_build_ram: bool,
     pub reclaims_jobs: bool,
     pub protocol_version: u16,
@@ -103,9 +104,13 @@ pub struct WorkerShared {
 
 impl WorkerShared {
     pub fn build_jobs(&self) -> u32 {
+        self.count_jobs_of_kind(&JobKind::Build)
+    }
+
+    fn count_jobs_of_kind(&self, kind: &JobKind) -> u32 {
         self.assigned_jobs
             .values()
-            .filter(|job| job.kind == JobKind::Build)
+            .filter(|job| job.kind == *kind)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
@@ -298,6 +303,7 @@ impl TypedWorker<Active> {
                 upload_speed_mbps: None,
                 download_speed_mbps: None,
                 assigned_jobs: HashMap::new(),
+                job_kind_limits: HashMap::new(),
                 observes_build_ram: false,
                 reclaims_jobs: false,
                 protocol_version: 0,
@@ -312,12 +318,16 @@ impl TypedWorker<Active> {
         }
     }
 
-    pub fn has_build_capacity(&self) -> bool {
-        self.available_build_slots() > 0
-    }
-
-    pub fn available_build_slots(&self) -> u32 {
-        self.max_concurrent_builds.saturating_sub(self.build_jobs())
+    pub fn remaining_capacity(&self, kind: &JobKind) -> u32 {
+        let limit = self.job_kind_limits.get(kind).copied().unwrap_or(0);
+        match kind {
+            JobKind::Build => limit
+                .min(self.max_concurrent_builds)
+                .saturating_sub(self.build_jobs()),
+            JobKind::Flake => limit.saturating_sub(self.count_jobs_of_kind(kind)),
+            JobKind::Exec if self.exec.is_none() => 0,
+            JobKind::Exec => limit.saturating_sub(self.count_jobs_of_kind(kind)),
+        }
     }
 
     pub fn into_draining(self) -> TypedWorker<Draining> {

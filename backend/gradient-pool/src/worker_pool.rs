@@ -448,23 +448,25 @@ impl WorkerPool {
         }
     }
 
-    pub fn has_capacity(&self, worker_id: &str, kind: &JobKind) -> bool {
+    pub fn set_job_limit(&mut self, worker_id: &str, kind: &JobKind, limit: u32) -> bool {
+        self.workers.get_mut(worker_id).is_some_and(|slot| {
+            slot.shared_mut()
+                .job_kind_limits
+                .insert(kind.clone(), limit)
+                .unwrap_or(0)
+                != limit
+        })
+    }
+
+    pub fn remaining_capacity(&self, worker_id: &str, kind: &JobKind) -> u32 {
         match self.workers.get(worker_id) {
-            Some(WorkerSlot::Active(w)) => match kind {
-                JobKind::Flake => true,
-                JobKind::Build => w.has_build_capacity(),
-                JobKind::Exec => w.exec.is_some(),
-            },
-            Some(WorkerSlot::Draining(_)) => false,
-            None => false,
+            Some(WorkerSlot::Active(w)) => w.remaining_capacity(kind),
+            Some(WorkerSlot::Draining(_)) | None => 0,
         }
     }
 
-    pub fn available_build_slots(&self, worker_id: &str) -> u32 {
-        match self.workers.get(worker_id) {
-            Some(WorkerSlot::Active(w)) => w.available_build_slots(),
-            Some(WorkerSlot::Draining(_)) | None => 0,
-        }
+    pub fn has_capacity(&self, worker_id: &str, kind: &JobKind) -> bool {
+        self.remaining_capacity(worker_id, kind) > 0
     }
 
     pub fn workers_freeing_slot_within(
@@ -1082,28 +1084,77 @@ mod tests {
         assert!(pool.worker_caps("unknown").is_none());
     }
 
-    #[test]
-    fn test_draining_worker_has_no_capacity() {
+    fn pool_with_build_worker(max_concurrent_builds: u32) -> WorkerPool {
         let mut pool = WorkerPool::new();
         pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
         pool.update_capabilities(
             "w1",
             WorkerProfile {
-                max_concurrent_builds: 10,
+                max_concurrent_builds,
                 ..Default::default()
             },
         );
+        pool
+    }
 
-        assert!(pool.has_capacity("w1", &JobKind::Build));
-        assert!(pool.has_capacity("w1", &JobKind::Flake));
+    #[test]
+    fn a_worker_has_no_capacity_before_its_first_job_limit() {
+        let pool = pool_with_build_worker(32);
+
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 0);
+        assert!(!pool.has_capacity("w1", &JobKind::Build));
+    }
+
+    #[test]
+    fn build_capacity_is_the_smaller_of_limit_and_slots_minus_build_jobs() {
+        let mut pool = pool_with_build_worker(32);
+        pool.assign_job("w1", "j1", JobKind::Build, 0, 0, None);
+        pool.assign_job("w1", "j2", JobKind::Build, 0, 0, None);
+
+        assert!(pool.set_job_limit("w1", &JobKind::Build, 128));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 30);
+        assert!(pool.set_job_limit("w1", &JobKind::Build, 4));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 2);
+        assert!(pool.set_job_limit("w1", &JobKind::Build, 1));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 0);
+        assert!(!pool.has_capacity("w1", &JobKind::Build));
+    }
+
+    #[test]
+    fn set_job_limit_reports_only_a_changed_value() {
+        let mut pool = pool_with_build_worker(32);
+
+        assert!(!pool.set_job_limit("w1", &JobKind::Flake, 0));
+        assert!(pool.set_job_limit("w1", &JobKind::Flake, 3));
+        assert!(!pool.set_job_limit("w1", &JobKind::Flake, 3));
+        assert!(!pool.set_job_limit("unknown", &JobKind::Flake, 3));
+    }
+
+    #[test]
+    fn flake_and_exec_capacity_is_the_limit_minus_jobs_of_that_kind() {
+        let mut pool = pool_with_build_worker(32);
+        pool.assign_job("w1", "eval", JobKind::Flake, 0, 0, None);
+        for build in 0..5 {
+            pool.assign_job("w1", &format!("b{build}"), JobKind::Build, 0, 0, None);
+        }
+
+        pool.set_job_limit("w1", &JobKind::Flake, 3);
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Flake), 2);
+        pool.set_job_limit("w1", &JobKind::Exec, 2);
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Exec), 0);
+    }
+
+    #[test]
+    fn a_draining_worker_has_no_capacity() {
+        let mut pool = pool_with_build_worker(10);
+        pool.set_job_limit("w1", &JobKind::Build, 8);
 
         pool.mark_draining("w1");
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 0);
         assert!(!pool.has_capacity("w1", &JobKind::Build));
-        assert!(!pool.has_capacity("w1", &JobKind::Flake));
 
         pool.cancel_draining("w1");
-        assert!(pool.has_capacity("w1", &JobKind::Build));
-        assert!(pool.has_capacity("w1", &JobKind::Flake));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 8);
     }
 
     #[test]
@@ -1213,16 +1264,8 @@ mod tests {
 
     #[test]
     fn build_capacity_strict_at_limit() {
-        let mut pool = WorkerPool::new();
-        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
-        pool.update_capabilities(
-            "w1",
-            WorkerProfile {
-                architectures: vec!["x86_64-linux".into()],
-                max_concurrent_builds: 2,
-                ..Default::default()
-            },
-        );
+        let mut pool = pool_with_build_worker(2);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
 
         assert!(pool.has_capacity("w1", &JobKind::Build), "0/2 has capacity");
         pool.assign_job("w1", "j1", JobKind::Build, 0, 0, None);
@@ -1302,16 +1345,8 @@ mod tests {
 
     #[test]
     fn an_eval_job_leaves_build_capacity_alone() {
-        let mut pool = WorkerPool::new();
-        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
-        pool.update_capabilities(
-            "w1",
-            WorkerProfile {
-                architectures: vec!["x86_64-linux".into()],
-                max_concurrent_builds: 1,
-                ..Default::default()
-            },
-        );
+        let mut pool = pool_with_build_worker(1);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
 
         pool.assign_job("w1", "eval", JobKind::Flake, 0, 0, None);
         assert!(
@@ -1550,21 +1585,14 @@ mod tests {
 
     #[test]
     fn a_substitution_holds_a_build_slot_but_is_no_parallel_build() {
-        let mut pool = WorkerPool::new();
-        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
-        pool.update_capabilities(
-            "w1",
-            WorkerProfile {
-                max_concurrent_builds: 4,
-                ..Default::default()
-            },
-        );
+        let mut pool = pool_with_build_worker(4);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
         let now = Instant::now();
 
         pool.assign_job("w1", "clang", JobKind::Build, 0, 1_500, None);
         pool.assign_non_build_job("w1", "substitution", 0, Some(now));
 
-        assert_eq!(pool.available_build_slots("w1"), 2);
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), 2);
         assert_eq!(
             pool.metrics_for("w1").map(|m| m.assigned_build_job_count),
             Some(1)

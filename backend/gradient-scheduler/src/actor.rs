@@ -1139,7 +1139,7 @@ impl SchedulerCore {
             .map(|((authorized, caps), other, freeing)| match freeing {
                 None => HigherScoringWorker {
                     local_store: pool.worker_local_store_bloom_filter(&other),
-                    available_build_slots: pool.available_build_slots(&other),
+                    available_build_slots: pool.remaining_capacity(&other, &JobKind::Build),
                     time_until_free: None,
                     worker_id: other,
                     authorized,
@@ -1218,7 +1218,7 @@ impl SchedulerCore {
             .live(Instant::now())
             .filter(|(other, slot)| *other != worker && *slot == SlotKind::Build)
             .filter(|(other, slot)| {
-                self.pool.available_build_slots(other) > 0
+                self.pool.has_capacity(other, &JobKind::Build)
                     && !self
                         .reservation
                         .as_ref()
@@ -2233,6 +2233,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        set_all_job_limits(core, worker);
         core.pool
             .update_metrics(worker, cpu_usage_pct, 118_000, None, None, None);
         core.pool.assign_job(
@@ -2308,6 +2309,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        set_all_job_limits(&mut core, "w2");
         core.pool
             .update_metrics("w2", 0.0, 118_000, None, None, None);
         let now = Instant::now();
@@ -2461,6 +2463,7 @@ mod tests {
         core.pool
             .register("w1".into(), caps, ProjectAccess::AllProjects, port().0);
         core.update_capabilities("w1", sixteen_core_profile());
+        set_all_job_limits(&mut core, "w1");
         saturate_with_running_builds(&mut core, "w1", 10);
         let over_limit = |core: &SchedulerCore| {
             core.pool
@@ -2594,6 +2597,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        set_all_job_limits(&mut core, "net");
         let shared_build = DerivationBuildId::now_v7();
         let job_id = crate::jobs::build_job_key(shared_build);
         let substitution =
@@ -2602,7 +2606,7 @@ mod tests {
             .add_pending(job_id.clone(), PendingJob::Build(substitution));
 
         assert_eq!(assigned_build(&mut core, "net"), Some(job_id));
-        assert_eq!(core.pool.available_build_slots("net"), 3);
+        assert_eq!(core.pool.remaining_capacity("net", &JobKind::Build), 3);
         assert_eq!(
             core.pool
                 .metrics_for("net")
@@ -2621,6 +2625,7 @@ mod tests {
         core.pool
             .register("net".into(), network, ProjectAccess::AllProjects, port().0);
         core.update_capabilities("net", sixteen_core_profile());
+        set_all_job_limits(&mut core, "net");
         core
     }
 
@@ -2666,7 +2671,7 @@ mod tests {
             Some(download)
         );
         core.update_capabilities("net", sixteen_core_profile());
-        assert_eq!(core.pool.available_build_slots("net"), 31);
+        assert_eq!(core.pool.remaining_capacity("net", &JobKind::Build), 31);
         assert_eq!(parallel_builds_and_millicores(&core, "net"), Some((0, 0)));
     }
 
@@ -2737,9 +2742,16 @@ mod tests {
                 ..Default::default()
             },
         );
+        set_all_job_limits(&mut core, "w1");
         core.pool
             .update_metrics("w1", 0.0, 118_000, None, None, None);
         core
+    }
+
+    fn set_all_job_limits(core: &mut SchedulerCore, worker: &str) {
+        for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+            core.pool.set_job_limit(worker, &kind, 128);
+        }
     }
 
     fn assigned_build(core: &mut SchedulerCore, worker: &str) -> Option<String> {
