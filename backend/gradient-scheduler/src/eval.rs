@@ -61,7 +61,7 @@ impl EvaluationUpstreams {
             return ProbeAnswer::default();
         }
 
-        let endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
+        let mut endpoints = match gradient_db::caches::upstream::upstream_endpoints_for_project(
             db,
             self.project,
             UPSTREAM_WINDOW_MINUTES,
@@ -77,6 +77,8 @@ impl EvaluationUpstreams {
         if endpoints.is_empty() {
             return ProbeAnswer::default();
         }
+        gradient_core::upstream_source::refresh_stale_upstream_cache_info(db, http, &mut endpoints)
+            .await;
 
         let mapper = match self.mapper.clone() {
             Some(mapper) => mapper,

@@ -6,10 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use gradient_db::caches::upstream::{UpstreamEndpoint, upstream_endpoints_by_ids};
 use gradient_db::evaluations::counters::eval_counters;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_entity::ids::{ClusterJobId, DispatchedJobId, EvaluationId, TaskTriggerId};
+use gradient_entity::ids::{
+    CacheUpstreamId, ClusterJobId, DispatchedJobId, EvaluationId, TaskTriggerId,
+};
 use gradient_entity::{
     build_attempt, build_job, cached_path, cluster_attempt, cluster_job, derivation_build,
     derivation_metric, derivation_output, dispatched_job, dispatched_job_phase, eval_cache_store,
@@ -278,6 +281,14 @@ impl SchedulerCase {
             tally.misses += row.narinfo_misses;
         }
         tallies.into_values().collect()
+    }
+
+    pub async fn upstream(&self, id: CacheUpstreamId) -> UpstreamEndpoint {
+        upstream_endpoints_by_ids(&self.db.connection(), &[id])
+            .await
+            .expect("the upstream reads")
+            .pop()
+            .expect("an active upstream without a credential")
     }
 
     pub async fn input_update(

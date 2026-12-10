@@ -386,6 +386,8 @@ impl<'a> StateApplicator<'a> {
                 remote_cache_name: stored.remote_cache_name.clone(),
                 credential_scheme,
                 encrypted_credential,
+                want_mass_query: stored.want_mass_query,
+                nix_cache_info_fetched_at: stored.nix_cache_info_fetched_at,
                 ..declared
             };
             if updated == stored {
@@ -1123,6 +1125,29 @@ mod tests {
                 vec!["a".repeat(32)],
             )
         );
+    }
+
+    #[tokio::test]
+    async fn applying_same_upstream_caches_again_keeps_the_fetched_nix_cache_info() {
+        let (db, cache, _) = test_db_with_hold().await;
+        let declared = [never_copy_upstream("https://cache.example")];
+        apply_upstream(&db, &cache, &declared).await;
+        db.execute(
+            "UPDATE cache_upstream SET want_mass_query = true, \
+             nix_cache_info_fetched_at = '2026-12-10 12:00:00'",
+        )
+        .await;
+
+        apply_upstream(&db, &cache, &declared).await;
+
+        let kept = db
+            .texts(
+                "SELECT want_mass_query::text || ' ' || coalesce(nix_cache_info_fetched_at::text, 'never') \
+                 FROM cache_upstream",
+            )
+            .await;
+        db.finish().await;
+        assert_eq!(kept, vec!["true 2026-12-10 12:00:00".to_owned()]);
     }
 
     #[tokio::test]

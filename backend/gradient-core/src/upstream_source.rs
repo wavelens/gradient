@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use chrono::{NaiveDateTime, TimeDelta};
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use gradient_db::caches::upstream::{UpstreamEndpoint, store_want_mass_query};
 use gradient_entity::cache_upstream::{
     CacheUpstreamKind, Model as MCacheUpstream, UpstreamCredentialScheme,
 };
@@ -24,6 +26,7 @@ use gradient_util::http::{
     read_response_body_with_limit,
 };
 use gradient_util::http_base_url::ValidatedHttpBaseUrl;
+use sea_orm::ConnectionTrait;
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::upstream::{SampleKind, breakers};
@@ -33,6 +36,7 @@ const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PROTOCOL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_FETCH_MAX_BYTES: usize = 16 * 1024 * 1024;
 const UPSTREAM_NIX_CACHE_INFO_PROBE_MAX_BYTES: usize = 64 * 1024;
+const NIX_CACHE_INFO_MAX_AGE: TimeDelta = TimeDelta::hours(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamSource {
@@ -403,7 +407,7 @@ pub async fn probe_protocol(
     let outcome = fetch_cache_info(http, base_url, protocol, credential).await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match outcome {
-        Ok(()) => ProtocolProbe {
+        Ok(_) => ProtocolProbe {
             ok: true,
             status: Some(200),
             latency_ms,
@@ -423,7 +427,7 @@ async fn fetch_cache_info(
     base_url: &ValidatedHttpBaseUrl,
     protocol: HttpProtocolSelection,
     credential: Option<&HttpUpstreamCredential>,
-) -> Result<(), (Option<u16>, String)> {
+) -> Result<NixCacheInfo, (Option<u16>, String)> {
     let url = base_url.append_api_path_to_base_url("nix-cache-info");
     let response = http
         .download_get_request_builder(&url, protocol, credential)
@@ -439,14 +443,65 @@ async fn fetch_cache_info(
     let body = read_response_body_with_limit(response, UPSTREAM_NIX_CACHE_INFO_PROBE_MAX_BYTES)
         .await
         .map_err(|e| (Some(status.as_u16()), error_chain(&e)))?;
-    let body = String::from_utf8_lossy(&body);
-    if !body.lines().any(|l| l.starts_with("StoreDir:")) {
-        return Err((
+    NixCacheInfo::parse_nix_cache_info(&String::from_utf8_lossy(&body)).ok_or_else(|| {
+        (
             Some(status.as_u16()),
             "nix-cache-info has no StoreDir; not a binary cache".into(),
-        ));
+        )
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixCacheInfo {
+    pub store_dir: String,
+    pub want_mass_query: bool,
+}
+
+impl NixCacheInfo {
+    pub fn parse_nix_cache_info(body: &str) -> Option<Self> {
+        let field = |name: &str| {
+            body.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+                .map(str::trim)
+        };
+        Some(Self {
+            store_dir: field("StoreDir")?.to_owned(),
+            want_mass_query: field("WantMassQuery") == Some("1"),
+        })
     }
-    Ok(())
+}
+
+pub async fn refresh_stale_upstream_cache_info<C: ConnectionTrait>(
+    db: &C,
+    http: &HttpClientForUserSuppliedUrls,
+    endpoints: &mut [UpstreamEndpoint],
+) {
+    let now = gradient_types::now();
+    let cache_info_futures = endpoints
+        .iter_mut()
+        .filter(|endpoint| nix_cache_info_is_stale(endpoint, now))
+        .map(|endpoint| async move {
+            let protocol =
+                HttpProtocolSelection::select_http_protocol_from_cache_row(endpoint.http1_only);
+            let want_mass_query = fetch_cache_info(http, &endpoint.url, protocol, None)
+                .await
+                .ok()
+                .map(|info| info.want_mass_query);
+            if let Err(error) = store_want_mass_query(db, endpoint.id, want_mass_query).await {
+                tracing::warn!(upstream = %endpoint.id, %error, "Failed to save the WantMassQuery flag of the upstream cache.");
+            }
+            endpoint.nix_cache_info_fetched_at = Some(now);
+            if let Some(want_mass_query) = want_mass_query {
+                endpoint.want_mass_query = want_mass_query;
+            }
+        });
+    futures::future::join_all(cache_info_futures).await;
+}
+
+fn nix_cache_info_is_stale(endpoint: &UpstreamEndpoint, now: NaiveDateTime) -> bool {
+    endpoint
+        .nix_cache_info_fetched_at
+        .is_none_or(|fetched_at| now - fetched_at > NIX_CACHE_INFO_MAX_AGE)
 }
 
 fn send_failure_reason(error: &reqwest::Error) -> String {
@@ -681,6 +736,27 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    #[test]
+    fn want_mass_query_one_is_parsed_and_zero_or_missing_is_false() {
+        assert!(
+            NixCacheInfo::parse_nix_cache_info(
+                "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n"
+            )
+            .unwrap()
+            .want_mass_query
+        );
+        assert!(
+            !NixCacheInfo::parse_nix_cache_info("StoreDir: /nix/store\nWantMassQuery: 0\n")
+                .unwrap()
+                .want_mass_query
+        );
+        assert!(
+            !NixCacheInfo::parse_nix_cache_info("StoreDir: /nix/store\n")
+                .unwrap()
+                .want_mass_query
+        );
     }
 
     #[tokio::test]

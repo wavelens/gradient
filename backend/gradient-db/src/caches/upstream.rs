@@ -5,6 +5,7 @@
  */
 
 use anyhow::Result;
+use chrono::NaiveDateTime;
 use gradient_entity::cache::{Entity as ECache, Model as MCache};
 use gradient_entity::cache_upstream::{
     CacheUpstreamKind, Column as CCacheUpstream, Entity as ECacheUpstream, Model as MCacheUpstream,
@@ -52,6 +53,8 @@ pub struct UpstreamEndpoint {
     pub public_key: Option<String>,
     pub http1_only: bool,
     pub never_copy_to_cache: bool,
+    pub want_mass_query: bool,
+    pub nix_cache_info_fetched_at: Option<NaiveDateTime>,
     pub avg_latency_ms: Option<f64>,
     pub hit_rate: Option<f64>,
 }
@@ -171,6 +174,8 @@ fn upstream_select_sql(window_minutes: i64, join: &str, filter: &str) -> String 
     format!(
         "SELECT cu.id AS id, cu.url AS url, cu.public_key AS public_key, cu.http1_only AS http1_only, \
                 cu.never_copy_to_cache AS never_copy_to_cache, \
+                cu.want_mass_query AS want_mass_query, \
+                cu.nix_cache_info_fetched_at AS nix_cache_info_fetched_at, \
                 SUM(um.latency_ms_sum) / NULLIF(SUM(um.request_count), 0) AS avg_latency_ms, \
                 SUM(um.narinfo_hits)::float8 \
                   / NULLIF(SUM(um.narinfo_hits + um.narinfo_misses), 0) AS hit_rate \
@@ -179,7 +184,8 @@ fn upstream_select_sql(window_minutes: i64, join: &str, filter: &str) -> String 
          LEFT JOIN upstream_metric um ON um.upstream_url = cu.url \
               AND um.bucket_time >= (now() AT TIME ZONE 'UTC') - interval '{window_minutes} minutes' \
          WHERE {filter} \
-         GROUP BY cu.id, cu.url, cu.public_key, cu.http1_only, cu.never_copy_to_cache",
+         GROUP BY cu.id, cu.url, cu.public_key, cu.http1_only, cu.never_copy_to_cache, \
+                  cu.want_mass_query, cu.nix_cache_info_fetched_at",
     )
 }
 
@@ -315,9 +321,31 @@ fn endpoint_from_row(r: &sea_orm::QueryResult) -> Option<UpstreamEndpoint> {
         public_key: r.try_get("", "public_key").ok().flatten(),
         http1_only: r.try_get("", "http1_only").unwrap_or(false),
         never_copy_to_cache: r.try_get("", "never_copy_to_cache").unwrap_or(false),
+        want_mass_query: r.try_get("", "want_mass_query").unwrap_or(false),
+        nix_cache_info_fetched_at: r.try_get("", "nix_cache_info_fetched_at").ok().flatten(),
         avg_latency_ms: r.try_get("", "avg_latency_ms").ok(),
         hit_rate: r.try_get("", "hit_rate").ok(),
     })
+}
+
+crate::sql! {
+    UPDATE_WANT_MASS_QUERY_SQL = "UPDATE cache_upstream \
+         SET want_mass_query = COALESCE($2, want_mass_query), \
+             nix_cache_info_fetched_at = (now() AT TIME ZONE 'UTC') \
+         WHERE id = $1",
+        params = [NewUuid, Bool(true)];
+}
+
+pub async fn store_want_mass_query<C: ConnectionTrait>(
+    db: &C,
+    upstream: CacheUpstreamId,
+    want_mass_query: Option<bool>,
+) -> Result<()> {
+    db.execute_raw(
+        UPDATE_WANT_MASS_QUERY_SQL.bind([upstream.into_inner().into(), want_mass_query.into()]),
+    )
+    .await?;
+    Ok(())
 }
 
 crate::sql! {

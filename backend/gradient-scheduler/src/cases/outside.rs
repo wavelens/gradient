@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gradient_entity::cache;
+use gradient_entity::ids::CacheUpstreamId;
 use gradient_test_support::git_daemon_and_fork_repository_fixtures::{
     GitDaemonProcessGuard, start_git_daemon_on_free_loopback_port_serving_base_directory,
 };
@@ -119,7 +120,14 @@ impl GitRepo {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheRequestCounts {
+    pub narinfo_lookups: usize,
+    pub cache_info_fetches: usize,
+}
+
 pub(crate) struct UpstreamServer {
+    id: CacheUpstreamId,
     server: MockServer,
     secret: NamedTempFile,
     signer: cache::Model,
@@ -136,12 +144,17 @@ impl UpstreamServer {
             gradient_sources::format_cache_public_key(&path, signer.clone(), SIGNING_HOST.into())
                 .expect("the public key of the upstream");
         Self {
+            id: CacheUpstreamId::now_v7(),
             server: MockServer::start().await,
             secret,
             signer,
             stranger,
             public_key,
         }
+    }
+
+    pub fn id(&self) -> CacheUpstreamId {
+        self.id
     }
 
     pub fn url(&self) -> String {
@@ -187,14 +200,30 @@ impl UpstreamServer {
         .await;
     }
 
-    pub async fn narinfo_lookups(&self) -> usize {
-        self.server
+    pub async fn serve_cache_info(&self, body: &str) {
+        Mock::given(method("GET"))
+            .and(path("/nix-cache-info"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&self.server)
+            .await;
+    }
+
+    pub async fn tally(&self) -> CacheRequestCounts {
+        let requests = self
+            .server
             .received_requests()
             .await
-            .expect("the upstream records its requests")
-            .iter()
-            .filter(|request| request.url.path().ends_with(".narinfo"))
-            .count()
+            .expect("the upstream records its requests");
+        let count = |wanted: fn(&str) -> bool| {
+            requests
+                .iter()
+                .filter(|request| wanted(request.url.path()))
+                .count()
+        };
+        CacheRequestCounts {
+            narinfo_lookups: count(|path| path.ends_with(".narinfo")),
+            cache_info_fetches: count(|path| path == "/nix-cache-info"),
+        }
     }
 
     pub async fn forget_answers(&self) {

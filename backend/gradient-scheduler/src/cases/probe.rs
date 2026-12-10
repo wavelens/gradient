@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gradient_entity::UnresolvableProjectMapping;
 use gradient_entity::build::BuildStatus;
@@ -20,8 +21,9 @@ use gradient_fixtures::shape::{Shape, shape};
 use crate::probe::PROBE_IN_FLIGHT;
 
 use super::{
-    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, S,
-    SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets, w_build,
+    A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, CacheRequestCounts, D,
+    D_OUT, N, N_OUT, S, SchedulerCase, UpstreamServer, UpstreamTally, attr_of, planned_targets,
+    w_build,
 };
 
 const W1: &str = "w1";
@@ -118,7 +120,7 @@ async fn p02_dependencies_are_asked_in_the_same_pass_unless_answered_or_cache_av
 
     case.probe_pass_requesting(&[A]).await;
     assert_eq!(
-        u1.narinfo_lookups().await,
+        u1.tally().await.narinfo_lookups,
         2,
         "after 1: A_OUT and B_OUT asked, C_OUT and D_OUT not"
     );
@@ -655,7 +657,7 @@ impl ProbeShapes for Shape {
         active: bool,
     ) -> Self {
         self.upstream(
-            CacheUpstreamId::now_v7(),
+            upstream.id(),
             &upstream.url(),
             &upstream.public_key,
             CacheUpstreamKind::Http,
@@ -730,7 +732,7 @@ async fn p15_a_new_need_does_not_ask_again_after_an_earlier_miss() {
         (true, false),
         "after 1: sb(A) {{probed, cache_available}}"
     );
-    assert_eq!(u1.narinfo_lookups().await, 0, "after 1: U1 lookups");
+    assert_eq!(u1.tally().await.narinfo_lookups, 0, "after 1: U1 lookups");
     case.check("step 1").await;
 
     case.finish().await;
@@ -920,8 +922,8 @@ async fn p17_a_build_two_projects_name_is_queued_once_the_upstreams_of_both_miss
     }
     assert_eq!(
         (
-            of_older.narinfo_lookups().await,
-            of_newer.narinfo_lookups().await
+            of_older.tally().await.narinfo_lookups,
+            of_newer.tally().await.narinfo_lookups
         ),
         (2, 2),
         "after 1: each upstream was asked about both of its outputs"
@@ -998,7 +1000,7 @@ async fn p19_a_deep_all_miss_chain_is_asked_about_every_level_in_one_pass() {
 
     case.probe_pass_requesting(&[&levels[0]]).await;
     assert_eq!(
-        u1.narinfo_lookups().await,
+        u1.tally().await.narinfo_lookups,
         6,
         "after 1: one lookup per level"
     );
@@ -1010,7 +1012,7 @@ async fn p19_a_deep_all_miss_chain_is_asked_about_every_level_in_one_pass() {
     case.db.execute("DELETE FROM upstream_narinfo").await;
     case.probe.probe_pass().await.expect("the probe pass runs");
     assert_eq!(
-        u1.narinfo_lookups().await,
+        u1.tally().await.narinfo_lookups,
         6,
         "after 2: a probed miss that gained need is not asked again"
     );
@@ -1049,7 +1051,7 @@ async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
         "after 1: sb(L0).cache_available"
     );
     assert_eq!(
-        u1.narinfo_lookups().await,
+        u1.tally().await.narinfo_lookups,
         PROBE_IN_FLIGHT,
         "after 1: lookups stop below the hit"
     );
@@ -1099,6 +1101,52 @@ async fn p22_with_two_upstreams_a_miss_is_recorded_only_after_both_missed() {
     case.probe_pass_requesting(&[A]).await;
     assert!(!case.sb(A).await.probed, "after 1: sb(A).probed");
     case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p23_the_probe_stores_want_mass_query_and_fetches_it_again_after_an_hour() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.serve_cache_info("StoreDir: /nix/store\nWantMassQuery: 1\n")
+        .await;
+    u1.error(A_OUT).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(A, A_OUT)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+
+    case.probe_round(&[A]).await;
+    assert!(
+        case.upstream(u1.id()).await.want_mass_query,
+        "after 1: upstream(U1).want_mass_query"
+    );
+    case.check("step 1").await;
+
+    case.probe_round(&[A]).await;
+    assert_eq!(
+        u1.tally().await,
+        CacheRequestCounts {
+            narinfo_lookups: 2,
+            cache_info_fetches: 1
+        },
+        "after 2: A was asked again, the fresh answer was not fetched again"
+    );
+    case.check("step 2").await;
+
+    case.age_cache_info(u1.id(), Duration::from_secs(3601))
+        .await;
+    case.probe_round(&[A]).await;
+    assert_eq!(
+        u1.tally().await.cache_info_fetches,
+        2,
+        "after 3: an answer older than an hour is fetched again"
+    );
+    case.check("step 3").await;
 
     case.finish().await;
 }

@@ -14,7 +14,9 @@ use gradient_db::deliveries::pending::{self, Outcome, PendingDeliveryKind};
 use gradient_db::deliveries::trigger_fire::{TriggerFire, enqueue_trigger_fires};
 use gradient_db::status::BuildRefusal;
 use gradient_entity::StorePathMapping;
-use gradient_entity::ids::{DerivationId, DispatchedJobId, EvaluationId, ProjectId, TaskTriggerId};
+use gradient_entity::ids::{
+    CacheUpstreamId, DerivationId, DispatchedJobId, EvaluationId, ProjectId, TaskTriggerId,
+};
 use gradient_entity::{dispatched_job, evaluation, pending_delivery, task};
 use gradient_fixtures::shape::build_assignment;
 use gradient_graph::read_derivation_from_trusted_nar::load_verified_trusted_derivation_record;
@@ -448,6 +450,17 @@ impl SchedulerCase {
     pub async fn probe_round(&self, paths: &[&str]) {
         let ids = self.derivation_ids(paths).await;
         self.probe.round(ids).await.expect("the probe round runs");
+    }
+
+    pub async fn age_cache_info(&self, upstream: CacheUpstreamId, age: Duration) {
+        self.db
+            .execute(&format!(
+                "UPDATE cache_upstream \
+                 SET nix_cache_info_fetched_at = nix_cache_info_fetched_at - interval '{} milliseconds' \
+                 WHERE id = '{upstream}'",
+                age.as_millis()
+            ))
+            .await;
     }
 
     pub async fn probe_pass_requesting(&self, paths: &[&str]) {

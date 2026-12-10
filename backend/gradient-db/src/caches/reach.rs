@@ -165,6 +165,8 @@ mod tests {
                     http1_only: false,
                     never_copy_to_cache: false,
                     active: true,
+                    want_mass_query: false,
+                    nix_cache_info_fetched_at: None,
                 },
                 MCacheUpstream {
                     id: CacheUpstreamId::now_v7(),
@@ -181,6 +183,8 @@ mod tests {
                     http1_only: false,
                     never_copy_to_cache: false,
                     active: true,
+                    want_mass_query: false,
+                    nix_cache_info_fetched_at: None,
                 },
             ];
             let writer_rows = vec![project_cache(
@@ -229,6 +233,8 @@ mod tests {
                     http1_only: false,
                     never_copy_to_cache: false,
                     active: true,
+                    want_mass_query: false,
+                    nix_cache_info_fetched_at: None,
                 },
                 MCacheUpstream {
                     id: CacheUpstreamId::now_v7(),
@@ -245,6 +251,8 @@ mod tests {
                     http1_only: false,
                     never_copy_to_cache: false,
                     active: true,
+                    want_mass_query: false,
+                    nix_cache_info_fetched_at: None,
                 },
             ];
             let writer_rows = vec![

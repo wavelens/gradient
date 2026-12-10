@@ -6,6 +6,7 @@
 
 use super::project_cache::CacheSubscriptionMode;
 use crate::ids::{CacheId, CacheUpstreamId};
+use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,8 @@ pub struct Model {
     pub http1_only: bool,
     pub never_copy_to_cache: bool,
     pub active: bool,
+    pub want_mass_query: bool,
+    pub nix_cache_info_fetched_at: Option<NaiveDateTime>,
 }
 
 impl Default for Model {
@@ -70,6 +73,8 @@ impl Default for Model {
             http1_only: false,
             never_copy_to_cache: false,
             active: true,
+            want_mass_query: false,
+            nix_cache_info_fetched_at: None,
         }
     }
 }
@@ -157,6 +162,8 @@ mod tests {
             http1_only: false,
             never_copy_to_cache: false,
             active: true,
+            want_mass_query: false,
+            nix_cache_info_fetched_at: None,
         }
     }
 

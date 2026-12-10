@@ -1944,6 +1944,8 @@ mod tests {
             never_copy_to_cache: false,
             avg_latency_ms: latency,
             hit_rate: hit,
+            want_mass_query: false,
+            nix_cache_info_fetched_at: None,
         }
     }
 
