@@ -5580,6 +5580,7 @@ mod tests {
                 priority: 1.0,
                 is_chain_step: true,
             };
+            build.estimate = BuildEstimate::fixed(None, Some(10_000), 3);
         });
         let instance = InstanceContext {
             fallback_slowdown_per_extra_build: Some(0.08),

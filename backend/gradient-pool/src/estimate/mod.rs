@@ -13,7 +13,7 @@ pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_ov
 use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
 use serde::Serialize;
 
-const MILLISECONDS_PER_SECOND: f64 = 1000.0;
+pub const MILLISECONDS_PER_SECOND: f64 = 1000.0;
 
 pub fn estimated_build_seconds(estimate: &BuildEstimate) -> f64 {
     estimate

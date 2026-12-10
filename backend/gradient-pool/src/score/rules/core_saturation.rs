@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::estimate::MILLISECONDS_PER_SECOND;
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
-use crate::estimate::estimated_build_seconds;
 use crate::score::context::{InstanceContext, ScoredBuild, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-use crate::score::weights::{MAX_WORKER_EXTRA_SECONDS, MIN_MARGINAL_THROUGHPUT};
+use crate::score::weights::{MAX_WORKER_EXTRA_SECONDS, MIN_MARGINAL_THROUGHPUT, REFERENCE_CORES};
 
 pub fn extra_build_throughput_share(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
     let n = f64::from(running_builds);
@@ -73,10 +73,11 @@ fn parallel_slowdown_seconds(
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> Option<f64> {
+    let build_seconds = job.build_estimate().build_ms(REFERENCE_CORES)? / MILLISECONDS_PER_SECOND;
     let alone = instance.relative_build_time(worker.worker_id, 0)?;
     let beside_running_builds =
         instance.relative_build_time(worker.worker_id, metrics.assigned_build_job_count)?;
-    Some(estimated_build_seconds(job.build_estimate()) * (beside_running_builds / alone - 1.0))
+    Some(build_seconds * (beside_running_builds / alone - 1.0))
 }
 
 pub fn can_take_chain_step_past_limit(
@@ -151,7 +152,7 @@ impl ScoreRule for CoreSaturationRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::estimate::BuildEstimate;
+    use crate::estimate::{BuildEstimate, NO_ESTIMATE};
     use crate::score::context::{BuildTimeEffect, ChainRank, RelativeBuildTimeCurve, ScoredJob};
     use gradient_types::ids::ProjectId;
     use gradient_wire::types::BuildSpecKind;
@@ -489,6 +490,25 @@ mod tests {
             worker_with(10, 0),
             0
         ));
+    }
+
+    #[test]
+    fn throughput_limit_vetoes_chain_step_without_build_time() {
+        let job = ScoredJob::new_build(
+            "chain",
+            ProjectId::now_v7(),
+            "x86_64-linux",
+            false,
+            false,
+            None,
+            None,
+            &NO_ESTIMATE,
+        )
+        .with_chain_rank(ChainRank {
+            priority: 1.0,
+            is_chain_step: true,
+        });
+        assert!(vetoed_with_missing_inputs(&job, worker_with(10, 0), 0));
     }
 
     #[test]

@@ -2353,6 +2353,8 @@ mod tests {
                 is_chain_step: true,
             };
             job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = inputs;
+            job.estimate =
+                gradient_pool::score::BuildEstimate::fixed(Some(1_000), Some(10_000), 1);
         })
     }
 
