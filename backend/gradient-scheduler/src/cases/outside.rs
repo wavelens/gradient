@@ -179,6 +179,14 @@ impl UpstreamServer {
             .await;
     }
 
+    pub async fn late_miss(&self, hash: &str) {
+        self.answer(
+            hash,
+            ResponseTemplate::new(404).set_delay(Duration::from_millis(500)),
+        )
+        .await;
+    }
+
     pub async fn narinfo_lookups(&self) -> usize {
         self.server
             .received_requests()

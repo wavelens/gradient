@@ -17,7 +17,7 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
-use crate::probe::{PROBE_BATCH, PROBE_IN_FLIGHT};
+use crate::probe::PROBE_IN_FLIGHT;
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, S,
@@ -705,7 +705,7 @@ fn tally(upstream: &UpstreamServer, requests: i32, hits: i32, misses: i32) -> Up
 }
 
 #[tokio::test]
-async fn p15_a_new_need_asks_again_after_an_earlier_miss() {
+async fn p15_a_new_need_does_not_ask_again_after_an_earlier_miss() {
     let e1 = EvaluationId::now_v7();
     let u1 = UpstreamServer::start().await;
     u1.hit(A_OUT, "a", &[]).await;
@@ -727,14 +727,10 @@ async fn p15_a_new_need_asks_again_after_an_earlier_miss() {
     let sb_a = case.sb(A).await;
     assert_eq!(
         (sb_a.probed, sb_a.cache_available),
-        (true, true),
+        (true, false),
         "after 1: sb(A) {{probed, cache_available}}"
     );
-    assert_eq!(
-        case.upstream_metrics().await,
-        vec![tally(&u1, 1, 1, 0)],
-        "after 1: upstream_metric(U1.url)"
-    );
+    assert_eq!(u1.narinfo_lookups().await, 0, "after 1: U1 lookups");
     case.check("step 1").await;
 
     case.finish().await;
@@ -784,6 +780,38 @@ async fn p17_shared_build_waits_for_late_cache_hit() {
         "after 2: sb(A) {{probed, cache_available, status}}"
     );
     case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p17c_a_requested_probe_pass_asks_again_about_a_withdrawn_miss() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.hit(A_OUT, "a", &[]).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(A)
+        .walked()
+        .entry_point(&attr_of(A))
+        .job()
+        .output(A_OUT)
+        .probe_withdrawn()
+        .drv_cached()
+        .build_status(BuildStatus::Created)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+    case.check("step 0").await;
+
+    case.probe_pass_requesting(&[A]).await;
+    assert_eq!(
+        build_state(&case.sb(A).await),
+        (true, true, BuildStatus::Queued),
+        "after 1: sb(A) {{probed, cache_available, status}}"
+    );
+    case.check("step 1").await;
 
     case.finish().await;
 }
@@ -890,6 +918,14 @@ async fn p17_a_build_two_projects_name_is_queued_once_the_upstreams_of_both_miss
             "after 1: sb({path}) once every round answered"
         );
     }
+    assert_eq!(
+        (
+            of_older.narinfo_lookups().await,
+            of_newer.narinfo_lookups().await
+        ),
+        (2, 2),
+        "after 1: each upstream was asked about both of its outputs"
+    );
     case.check("step 1").await;
 
     case.finish().await;
@@ -971,6 +1007,23 @@ async fn p19_a_deep_all_miss_chain_is_asked_about_every_level_in_one_pass() {
     }
     case.check("step 1").await;
 
+    case.db.execute("DELETE FROM upstream_narinfo").await;
+    case.probe.probe_pass().await.expect("the probe pass runs");
+    assert_eq!(
+        u1.narinfo_lookups().await,
+        6,
+        "after 2: a probed miss that gained need is not asked again"
+    );
+    for level in &levels {
+        assert!(case.sb(level).await.wanted, "after 2: sb({level}).wanted");
+    }
+    assert_eq!(
+        case.sb(&levels[5]).await.status,
+        BuildStatus::Queued,
+        "after 2: the deepest level is queued"
+    );
+    case.check("step 2").await;
+
     case.finish().await;
 }
 
@@ -980,6 +1033,9 @@ async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
     let u1 = UpstreamServer::start().await;
     let (chain, levels, outputs) = build_derivation_chain(e1, 3000);
     u1.hit(&outputs[0], "l0", &[]).await;
+    for output in &outputs[1..8] {
+        u1.late_miss(output).await;
+    }
     let case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
         &u1,
         CacheSubscriptionMode::ReadWrite,
@@ -992,10 +1048,10 @@ async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
         case.sb(&levels[0]).await.cache_available,
         "after 1: sb(L0).cache_available"
     );
-    let lookups = u1.narinfo_lookups().await;
-    assert!(
-        lookups <= 1 + PROBE_IN_FLIGHT * PROBE_BATCH,
-        "after 1: lookups stop below the hit, got {lookups}"
+    assert_eq!(
+        u1.narinfo_lookups().await,
+        PROBE_IN_FLIGHT,
+        "after 1: lookups stop below the hit"
     );
     assert!(
         !case.sb(&levels[1]).await.wanted,

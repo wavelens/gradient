@@ -192,11 +192,13 @@ struct BuildQueue {
     parents: HashMap<DerivationId, Vec<DerivationId>>,
     seen: HashSet<DerivationId>,
     hits: HashSet<DerivationId>,
+    roots: HashSet<DerivationId>,
 }
 
 impl BuildQueue {
     fn push_roots(&mut self, roots: Vec<DerivationId>) {
         for root in roots {
+            self.roots.insert(root);
             if self.seen.insert(root) {
                 self.waiting.push_back(root);
             }
@@ -245,6 +247,11 @@ impl BuildQueue {
         let mut stack = vec![build];
         while let Some(&top) = stack.last() {
             if unneeded_by_build.contains_key(&top) {
+                stack.pop();
+                continue;
+            }
+            if self.roots.contains(&top) {
+                unneeded_by_build.insert(top, false);
                 stack.pop();
                 continue;
             }
@@ -429,8 +436,9 @@ impl ProbeProgress {
     }
 }
 
-/// A miss from an earlier need is stale. An upstream cache can gain the outputs between two
-/// evaluations, so every new need asks again.
+/// A probed miss with a new need can enter the queue without a second lookup. A requeue can clear
+/// a probed miss older than one hour and a later evaluation can clear a probed miss older than
+/// itself, so the probe can run another lookup at that point.
 async fn wanted_uncached(
     db: &WorkerDb,
     shared_builds: &[DerivationId],
@@ -441,6 +449,11 @@ async fn wanted_uncached(
                 .filter(CDerivationBuild::Derivation.is_in(chunk))
                 .filter(CDerivationBuild::Wanted.eq(true))
                 .filter(CDerivationBuild::CacheAvailable.eq(false))
+                .filter(
+                    Condition::any()
+                        .add(CDerivationBuild::Probed.eq(false))
+                        .add(CDerivationBuild::ProbedAt.is_null()),
+                )
                 .all(db)
                 .await
         })
@@ -710,6 +723,17 @@ mod tests {
         queue.push_dependencies(vec![(b, c), (c, d)]);
         queue.record_hits(vec![a]);
         assert_eq!(queue.next_chunk(256), Vec::<DerivationId>::new());
+    }
+
+    #[test]
+    fn a_root_another_root_depends_on_is_kept_after_that_root_hit() {
+        let [p, d] = [(); 2].map(|_| DerivationId::now_v7());
+        let mut queue = BuildQueue::default();
+        queue.push_roots(vec![p, d]);
+        assert_eq!(queue.next_chunk(1), vec![p]);
+        queue.push_dependencies(vec![(p, d)]);
+        queue.record_hits(vec![p]);
+        assert_eq!(queue.next_chunk(1), vec![d]);
     }
 
     #[test]
