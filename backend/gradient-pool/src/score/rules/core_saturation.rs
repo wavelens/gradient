@@ -15,6 +15,17 @@ pub fn extra_build_throughput_share(running_builds: u32, slowdown_per_extra_buil
     1.0 / ((1.0 + k * n) * (1.0 + k * (n + 1.0)))
 }
 
+pub fn extra_build_marginal_throughput(
+    running_builds: u32,
+    relative_build_time: impl Fn(u32) -> f64,
+) -> f64 {
+    let n = f64::from(running_builds);
+    let running_builds_throughput = running_builds
+        .checked_sub(1)
+        .map_or(0.0, |c| n / relative_build_time(c));
+    (n + 1.0) / relative_build_time(running_builds) - running_builds_throughput
+}
+
 #[derive(Debug, Default)]
 pub struct CoreSaturationRule;
 
@@ -40,17 +51,19 @@ fn smallest_build_exceeds_cpu_capacity(metrics: &WorkerMetricsView) -> bool {
     metrics.running_build_millicores > 0 && exceeds_cpu_capacity(metrics, MIN_RESERVED_MILLICORES)
 }
 
-fn extra_build_gains_too_little(
+pub fn extra_build_gains_too_little(
     metrics: &WorkerMetricsView,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
+    let running_builds = metrics.assigned_build_job_count;
+    if let Some(curve) = instance.build_time_curve(worker.worker_id) {
+        return extra_build_marginal_throughput(running_builds, |c| curve.relative_build_time(c))
+            < MIN_MARGINAL_THROUGHPUT;
+    }
     instance
         .learned_slowdown_per_extra_build(worker.worker_id)
-        .is_some_and(|k| {
-            extra_build_throughput_share(metrics.assigned_build_job_count, k)
-                < MIN_MARGINAL_THROUGHPUT
-        })
+        .is_some_and(|k| extra_build_throughput_share(running_builds, k) < MIN_MARGINAL_THROUGHPUT)
 }
 
 impl ScoreRule for CoreSaturationRule {
@@ -92,7 +105,7 @@ impl ScoreRule for CoreSaturationRule {
     }
 
     fn description(&self) -> &'static str {
-        "Builds wait on the worker after reserved cores fill up. A build can also wait if one more parallel build can add less than 30 percent of the throughput of one build alone. The worker can always allow its first build. Only the core limit can block a build when no learned slowdown per extra build is present."
+        "Builds wait on the worker after reserved cores fill up. A build can also wait if one more parallel build can add less than 30 percent of the throughput of one build alone. The worker can always allow its first build. Only the core limit can block a build without a measured curve of build times or a learned slowdown per extra build."
     }
 }
 
@@ -100,7 +113,7 @@ impl ScoreRule for CoreSaturationRule {
 mod tests {
     use super::*;
     use crate::estimate::BuildEstimate;
-    use crate::score::context::ScoredJob;
+    use crate::score::context::{RelativeBuildTimeCurve, ScoredJob};
     use gradient_types::ids::ProjectId;
     use gradient_wire::types::BuildSpecKind;
 
@@ -280,5 +293,85 @@ mod tests {
     #[test]
     fn eval_jobs_are_never_vetoed() {
         assert!(!vetoed(&eval_job(), worker_with(20, 20_000), Some(0.5)));
+    }
+
+    fn curve(points: &[(u32, f64)], slope: f64) -> RelativeBuildTimeCurve {
+        let count_effects = points.iter().map(|&(count, r)| (count, r.ln())).collect();
+        RelativeBuildTimeCurve::new(&count_effects, slope).expect("a measured curve")
+    }
+
+    fn jump_at_three_others() -> RelativeBuildTimeCurve {
+        curve(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 2.5)], 0.04)
+    }
+
+    fn vetoed_with_curves(instance: &InstanceContext, worker_id: &str, assigned: u32) -> bool {
+        let job = build_job(None);
+        let ctx = JobContext {
+            job: &job,
+            ..Default::default()
+        };
+        let worker = WorkerContext {
+            metrics: Some(worker_with(assigned, 0)),
+            worker_id: Some(worker_id),
+            ..Default::default()
+        };
+        let estimate = CandidateEstimate::new(&ctx, &worker, instance);
+        CoreSaturationRule.veto(&ctx, &worker, instance, &estimate)
+    }
+
+    fn with_worker_curve(curve: RelativeBuildTimeCurve) -> InstanceContext {
+        InstanceContext {
+            measured_relative_build_time_per_worker: [("w1".to_owned(), curve)].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_marginal_throughput_counts_the_new_build_against_the_running_ones() {
+        let marginal = extra_build_marginal_throughput(3, |c| [1.0, 1.0, 1.0, 2.5][c as usize]);
+        assert!((marginal - -1.4).abs() < 1e-9, "marginal {marginal}");
+    }
+
+    #[test]
+    fn a_measured_jump_stops_admission() {
+        let instance = with_worker_curve(jump_at_three_others());
+
+        assert!(!vetoed_with_curves(&instance, "w1", 2));
+        assert!(vetoed_with_curves(&instance, "w1", 3));
+    }
+
+    #[test]
+    fn above_the_measured_counts_the_slope_lets_the_limit_rise() {
+        let points: Vec<_> = (0..=3).map(|c| (c, 1.0 + 0.04 * f64::from(c))).collect();
+        let instance = with_worker_curve(curve(&points, 0.04));
+
+        assert!(!vetoed_with_curves(&instance, "w1", 10));
+        assert!(!vetoed_with_curves(&instance, "w1", 20));
+        assert!(vetoed_with_curves(&instance, "w1", 21));
+    }
+
+    #[test]
+    fn the_worker_curve_overrides_the_fleet_curve() {
+        let flat = curve(&[(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0)], 0.04);
+        let instance = InstanceContext {
+            fallback_measured_relative_build_time: Some(jump_at_three_others()),
+            ..with_worker_curve(flat)
+        };
+
+        assert!(!vetoed_with_curves(&instance, "w1", 3));
+        assert!(vetoed_with_curves(&instance, "other", 3));
+    }
+
+    #[test]
+    fn without_measurements_the_linear_limit_is_unchanged() {
+        for k in [0.04, 0.08] {
+            for n in 1..=40 {
+                assert_eq!(
+                    vetoed(&build_job(None), worker_with(n, 0), Some(k)),
+                    extra_build_throughput_share(n, k) < MIN_MARGINAL_THROUGHPUT,
+                    "k {k}, n {n}"
+                );
+            }
+        }
     }
 }

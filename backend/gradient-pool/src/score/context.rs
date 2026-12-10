@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gradient_wire::types::BuildSpecKind;
 
@@ -37,6 +37,20 @@ impl InstanceContext {
             .or(self.fallback_slowdown_per_extra_build)
     }
 
+    pub fn build_time_curve(&self, worker_id: Option<&str>) -> Option<&RelativeBuildTimeCurve> {
+        worker_id
+            .and_then(|id| self.measured_relative_build_time_per_worker.get(id))
+            .or(self.fallback_measured_relative_build_time.as_ref())
+    }
+
+    pub fn relative_build_time(&self, worker_id: Option<&str>, other_builds: u32) -> Option<f64> {
+        if let Some(curve) = self.build_time_curve(worker_id) {
+            return Some(curve.relative_build_time(other_builds));
+        }
+        self.learned_slowdown_per_extra_build(worker_id)
+            .map(|k| 1.0 + k * f64::from(other_builds))
+    }
+
     pub fn slowdown_per_extra_build(&self, worker_id: Option<&str>) -> f64 {
         self.learned_slowdown_per_extra_build(worker_id)
             .unwrap_or(crate::score::weights::BUILD_CONTENTION_PER_BUILD)
@@ -66,6 +80,51 @@ impl Windowed {
 
     pub fn w24h_or(self, fallback: f64) -> f64 {
         self.w24h.unwrap_or(fallback)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RelativeBuildTimeCurve {
+    time_by_parallel_count: BTreeMap<u32, f64>,
+    slowdown_per_extra_build: f64,
+}
+
+impl RelativeBuildTimeCurve {
+    pub fn new(count_effects: &BTreeMap<u32, f64>, slope: f64) -> Option<Self> {
+        let (&lowest, &lowest_effect) = count_effects.first_key_value()?;
+        let anchor = 1.0 + slope * f64::from(lowest);
+        let mut highest = 0.0_f64;
+        let time_by_parallel_count = count_effects
+            .iter()
+            .map(|(&count, &effect)| {
+                highest = highest.max(anchor * (effect - lowest_effect).exp());
+                (count, highest)
+            })
+            .collect();
+        Some(Self {
+            time_by_parallel_count,
+            slowdown_per_extra_build: slope,
+        })
+    }
+
+    pub fn relative_build_time(&self, other_builds: u32) -> f64 {
+        let slope = self.slowdown_per_extra_build;
+        let below = self
+            .time_by_parallel_count
+            .range(..=other_builds)
+            .next_back();
+        let above = self.time_by_parallel_count.range(other_builds..).next();
+        match (below, above) {
+            (Some((&low, &low_time)), Some((&high, &high_time))) if low < high => {
+                let fraction_between_counts = f64::from(other_builds - low) / f64::from(high - low);
+                low_time + (high_time - low_time) * fraction_between_counts
+            }
+            (Some((_, &measured)), Some(_)) => measured,
+            (Some((&highest, &highest_time)), None) => {
+                highest_time + slope * f64::from(other_builds - highest)
+            }
+            (None, _) => 1.0 + slope * f64::from(other_builds),
+        }
     }
 }
 
@@ -160,6 +219,8 @@ pub struct InstanceContext {
     pub download_cost: StorageTransferCost,
     pub contention_per_worker: HashMap<String, f64>,
     pub fallback_slowdown_per_extra_build: Option<f64>,
+    pub measured_relative_build_time_per_worker: HashMap<String, RelativeBuildTimeCurve>,
+    pub fallback_measured_relative_build_time: Option<RelativeBuildTimeCurve>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -516,5 +577,49 @@ mod tests {
     #[test]
     fn an_evaluation_without_a_known_chain_has_no_priority() {
         assert_eq!(ChainRank::of(10.0, 0.0, 0.0), ChainRank::default());
+    }
+
+    fn curve(points: &[(u32, f64)], slope: f64) -> RelativeBuildTimeCurve {
+        let count_effects = points.iter().map(|&(count, r)| (count, r.ln())).collect();
+        RelativeBuildTimeCurve::new(&count_effects, slope).expect("a measured curve")
+    }
+
+    fn assert_relative_build_times(curve: &RelativeBuildTimeCurve, expected: &[(u32, f64)]) {
+        for &(other_builds, r) in expected {
+            let actual = curve.relative_build_time(other_builds);
+            assert!(
+                (actual - r).abs() < 1e-9,
+                "r({other_builds}) = {actual}, not {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_curve_interpolates_between_measured_counts_and_follows_the_slope_above() {
+        assert_relative_build_times(
+            &curve(&[(0, 1.0), (4, 1.4)], 0.05),
+            &[(0, 1.0), (2, 1.2), (4, 1.4), (6, 1.5)],
+        );
+    }
+
+    #[test]
+    fn the_curve_is_anchored_by_the_slope_at_its_lowest_count() {
+        assert_relative_build_times(
+            &curve(&[(3, 1.0), (5, 1.2)], 0.05),
+            &[(3, 1.15), (5, 1.38), (1, 1.05)],
+        );
+    }
+
+    #[test]
+    fn the_curve_never_falls() {
+        assert_relative_build_times(&curve(&[(0, 1.0), (2, 1.3), (4, 1.1)], 0.0), &[(4, 1.3)]);
+    }
+
+    #[test]
+    fn an_empty_fit_gives_no_curve() {
+        assert_eq!(
+            RelativeBuildTimeCurve::new(&std::collections::BTreeMap::new(), 0.05),
+            None
+        );
     }
 }
