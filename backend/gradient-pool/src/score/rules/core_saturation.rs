@@ -79,6 +79,18 @@ fn parallel_slowdown_seconds(
     Some(estimated_build_seconds(job.build_estimate()) * (beside_running_builds / alone - 1.0))
 }
 
+pub fn can_take_chain_step_past_limit(
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+) -> bool {
+    worker.metrics.as_ref().is_some_and(|metrics| {
+        metrics.assigned_build_job_count > 0
+            && metrics.chain_step_builds_over_limit == 0
+            && !smallest_build_exceeds_cpu_capacity(metrics)
+            && extra_build_gains_too_little(metrics, worker, instance)
+    })
+}
+
 fn chain_step_skips_throughput_limit(
     job: &JobContext<'_>,
     metrics: &WorkerMetricsView,
@@ -87,7 +99,7 @@ fn chain_step_skips_throughput_limit(
 ) -> bool {
     job.job.build().is_some_and(ScoredBuild::is_chain_step)
         && job.missing_count == 0
-        && metrics.chain_step_builds_over_limit == 0
+        && can_take_chain_step_past_limit(worker, instance)
         && parallel_slowdown_seconds(job, metrics, worker, instance)
             .is_some_and(|seconds| seconds <= MAX_WORKER_EXTRA_SECONDS)
 }
@@ -279,6 +291,29 @@ mod tests {
         assert!(vetoes_all(worker_with(2, 15_950), None));
         assert!(!vetoes_all(worker_with(2, 15_900), None));
         assert!(!vetoes_all(worker_with(0, 0), Some(0.5)));
+    }
+
+    #[test]
+    fn core_full_worker_cannot_take_chain_step() {
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.08),
+            ..Default::default()
+        };
+        let can_take = |metrics: WorkerMetricsView| {
+            let worker = WorkerContext {
+                metrics: Some(metrics),
+                ..Default::default()
+            };
+            can_take_chain_step_past_limit(&worker, &instance)
+        };
+
+        assert!(can_take(worker_with(10, 0)));
+        assert!(!can_take(worker_with(10, 15_950)));
+        assert!(!can_take(worker_with(9, 0)));
+        assert!(!can_take(WorkerMetricsView {
+            chain_step_builds_over_limit: 1,
+            ..worker_with(10, 0)
+        }));
     }
 
     #[test]

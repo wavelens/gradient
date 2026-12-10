@@ -29,9 +29,10 @@ use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
 };
 use crate::pending_jobs::PendingJobs;
+use gradient_pool::score::rules::can_take_chain_step_past_limit;
 use gradient_pool::score::weights::{
-    ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS, NO_WAIT_DOWNSTREAM_BUILD_SECONDS,
-    REFERENCE_CORES,
+    CHAIN_STEP_SHARE, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
+    NO_WAIT_DOWNSTREAM_BUILD_SECONDS, REFERENCE_CORES,
 };
 use gradient_pool::score::{
     BuildEstimate, ChainRank, CoreChoice, JobContext, RamFit, RamNeed, ScoreBreakdown, ScoredJob,
@@ -676,6 +677,7 @@ fn can_wait_for_busy_worker(
         .to_std()
         .unwrap_or_default();
     wait.as_secs_f64() <= missing_input_fetch_secs(own) - missing_input_fetch_secs(other)
+        && !build.chain.is_chain_step
         && build.critical_path_seconds < NO_WAIT_DOWNSTREAM_BUILD_SECONDS
         && ready_for < Duration::from_secs(MAX_BUSY_WORKER_WAIT_SECONDS)
 }
@@ -1618,9 +1620,14 @@ impl JobTracker {
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
     ) -> bool {
-        self.visible_pending_jobs(&JobKind::Build, authorized, caps)
+        self.pending
+            .iter_pending_jobs_for_kind_in_chain_priority_order(&JobKind::Build)
+            .take_while(|(_, job)| {
+                matches!(job, PendingJob::Build(build) if build.chain.priority >= CHAIN_STEP_SHARE)
+            })
             .any(|(_, job)| {
                 job.is_chain_step()
+                    && visible_to(job, authorized, caps)
                     && score_worker_job_by_missing_inputs(local_store, job).missing_count == 0
             })
     }
@@ -1646,15 +1653,14 @@ impl JobTracker {
 
         let mut scored = Vec::new();
         let mut not_vetoed = 0;
-        let no_chain_step_over_limit = worker_ctx
-            .metrics
-            .is_some_and(|metrics| metrics.chain_step_builds_over_limit == 0);
+        let chain_steps_past_limit =
+            veto_all_builds && can_take_chain_step_past_limit(worker_ctx, instance);
         let eligible = self
             .visible_pending_jobs(kind, authorized, caps)
             .filter(|(_, job)| {
                 !veto_all_builds
                     || !job.is_derivation_build(outputs_present(local_store, job))
-                    || (no_chain_step_over_limit && job.is_chain_step())
+                    || (chain_steps_past_limit && job.is_chain_step())
             });
         for (id, job) in eligible {
             let score = score_worker_job_by_missing_inputs(local_store, job);
@@ -5510,6 +5516,23 @@ mod tests {
             build.critical_path_seconds =
                 gradient_pool::score::weights::NO_WAIT_DOWNSTREAM_BUILD_SECONDS;
         });
+        tracker.add_pending("build:a".into(), job);
+
+        let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
+        assert_eq!(
+            take_build(&mut tracker, "w1", None, &busy, &InstanceContext::default()).as_deref(),
+            Some("build:a")
+        );
+    }
+
+    #[test]
+    fn chain_step_does_not_wait_for_worker_with_more_inputs() {
+        let mut tracker = JobTracker::new();
+        let (job, holds_inputs) = build_with_twenty_seconds_of_inputs(|build| {
+            build.critical_path_seconds = 20.0;
+            build.chain = ChainRank::of(20.0, 20.0, 200.0);
+        });
+        assert!(job.is_chain_step());
         tracker.add_pending("build:a".into(), job);
 
         let busy = [busy_worker("w2", Some(&holds_inputs), 5)];
