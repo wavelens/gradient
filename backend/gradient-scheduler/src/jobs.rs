@@ -962,7 +962,7 @@ const REJECTION_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
 /// worker with a free build slot or a busy worker with a slot that can become free within 30
 /// seconds and more of the build's inputs already in its local store. Builds go to the worker
 /// with the highest score, not to the worker that requested them first.
-pub struct OtherIdleWorker<'a> {
+pub struct HigherScoringWorker<'a> {
     pub worker_id: String,
     pub authorized: ProjectAccess,
     pub caps: Option<WorkerCaps>,
@@ -1205,7 +1205,7 @@ impl JobTracker {
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
         exec_peers: &[ExecPeer],
-        other_idle_workers: &[OtherIdleWorker<'_>],
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
     ) -> Option<Assignment> {
         let builds = matches!(kind, JobKind::Build);
         let rejected = self.rejected_job_ids(worker_id, Instant::now());
@@ -1252,7 +1252,7 @@ impl JobTracker {
             self.first_build_no_better_idle_worker(
                 worker_id,
                 &scored,
-                other_idle_workers,
+                higher_scoring_workers,
                 policy,
                 instance,
             )
@@ -1470,20 +1470,20 @@ impl JobTracker {
         &self,
         worker_id: &str,
         scored: &[(String, ScoredCandidate)],
-        other_idle_workers: &[OtherIdleWorker<'_>],
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> Option<String> {
         let mut passing = scored.iter().filter(|(_, sc)| wins(sc));
-        if other_idle_workers.is_empty() {
+        if higher_scoring_workers.is_empty() {
             return passing.next().map(|(id, _)| id.clone());
         }
         let now = Instant::now();
-        let rejected: Vec<HashSet<String>> = other_idle_workers
+        let rejected: Vec<HashSet<String>> = higher_scoring_workers
             .iter()
             .map(|other| self.rejected_job_ids(&other.worker_id, now))
             .collect();
-        let contexts: Vec<WorkerContext<'_>> = other_idle_workers
+        let contexts: Vec<WorkerContext<'_>> = higher_scoring_workers
             .iter()
             .zip(&rejected)
             .map(|(other, rejected)| {
@@ -1494,7 +1494,7 @@ impl JobTracker {
                 self.beside_waiting_build(&other.worker_id, alone)
             })
             .collect();
-        let mut free_slots: Vec<u32> = other_idle_workers
+        let mut free_slots: Vec<u32> = higher_scoring_workers
             .iter()
             .map(|other| other.available_build_slots)
             .collect();
@@ -1504,7 +1504,7 @@ impl JobTracker {
             let Some(job) = self.pending.get(job_id) else {
                 continue;
             };
-            let better = other_idle_workers
+            let better = higher_scoring_workers
                 .iter()
                 .zip(&contexts)
                 .enumerate()
@@ -1529,7 +1529,7 @@ impl JobTracker {
                 .map(|(i, sc)| {
                     (
                         i,
-                        sc.total - wait_score(other_idle_workers[i].time_until_free),
+                        sc.total - wait_score(higher_scoring_workers[i].time_until_free),
                         sc,
                     )
                 })
@@ -1540,7 +1540,7 @@ impl JobTracker {
                             job,
                             own,
                             sc,
-                            other_idle_workers[*i].time_until_free,
+                            higher_scoring_workers[*i].time_until_free,
                         )
                 })
                 .max_by(|(_, a, _), (_, b, _)| a.total_cmp(b));
@@ -1551,11 +1551,11 @@ impl JobTracker {
             tracing::debug!(
                 worker = worker_id,
                 job = %job_id,
-                other = %other_idle_workers[i].worker_id,
+                other = %higher_scoring_workers[i].worker_id,
                 own = own.total,
                 better = sc.total,
-                waits_secs = other_idle_workers[i].time_until_free.unwrap_or_default().as_secs_f64(),
-                "build left to an idle worker with a higher score"
+                waits_secs = higher_scoring_workers[i].time_until_free.unwrap_or_default().as_secs_f64(),
+                "build left to a worker with a higher score"
             );
         }
         None
@@ -5130,7 +5130,7 @@ mod tests {
         tracker: &mut JobTracker,
         worker: &str,
         local_store: Option<&WorkerStorePathBloomFilter>,
-        other_idle_workers: &[OtherIdleWorker<'_>],
+        higher_scoring_workers: &[HigherScoringWorker<'_>],
     ) -> Option<String> {
         let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple);
         tracker
@@ -5143,17 +5143,17 @@ mod tests {
                 &*policy,
                 &gradient_pool::score::InstanceContext::default(),
                 &[],
-                other_idle_workers,
+                higher_scoring_workers,
             )
             .map(|a| a.job_id().to_owned())
     }
 
-    fn other_idle_worker<'a>(
+    fn higher_scoring_worker<'a>(
         worker_id: &str,
         local_store: Option<&'a WorkerStorePathBloomFilter>,
         available_build_slots: u32,
-    ) -> OtherIdleWorker<'a> {
-        OtherIdleWorker {
+    ) -> HigherScoringWorker<'a> {
+        HigherScoringWorker {
             worker_id: worker_id.to_owned(),
             authorized: ProjectAccess::AllProjects,
             caps: None,
@@ -5173,7 +5173,7 @@ mod tests {
             &mut tracker,
             "w1",
             None,
-            &[other_idle_worker("w2", Some(&holds_inputs), 1)],
+            &[higher_scoring_worker("w2", Some(&holds_inputs), 1)],
         );
         assert_eq!(first, None);
 
@@ -5181,7 +5181,7 @@ mod tests {
             &mut tracker,
             "w2",
             Some(&holds_inputs),
-            &[other_idle_worker("w1", None, 1)],
+            &[higher_scoring_worker("w1", None, 1)],
         );
         assert_eq!(second.as_deref(), Some("build:a"));
     }
@@ -5211,10 +5211,10 @@ mod tests {
         worker_id: &str,
         local_store: Option<&'a WorkerStorePathBloomFilter>,
         frees_in_secs: u64,
-    ) -> OtherIdleWorker<'a> {
-        OtherIdleWorker {
+    ) -> HigherScoringWorker<'a> {
+        HigherScoringWorker {
             time_until_free: Some(Duration::from_secs(frees_in_secs)),
-            ..other_idle_worker(worker_id, local_store, 1)
+            ..higher_scoring_worker(worker_id, local_store, 1)
         }
     }
 
@@ -5256,7 +5256,7 @@ mod tests {
             }),
             ..build_caps(&["x86_64-linux"], &[])
         };
-        let busy = [OtherIdleWorker {
+        let busy = [HigherScoringWorker {
             caps: Some(builds_twice_as_fast),
             ..busy_worker("w2", Some(&holds_inputs), 25)
         }];
@@ -5343,7 +5343,7 @@ mod tests {
         tracker.add_pending("build:a".into(), build_with_large_inputs());
         tracker.add_pending("build:b".into(), build_with_large_inputs());
         let holds_inputs = WorkerStorePathBloomFilter::from_store_path_hash_parts(&INPUT_HASHES);
-        let better = [other_idle_worker("w2", Some(&holds_inputs), 1)];
+        let better = [higher_scoring_worker("w2", Some(&holds_inputs), 1)];
 
         let first = take_build(&mut tracker, "w1", None, &better);
         assert!(first.is_some());

@@ -13,7 +13,7 @@ use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{BuildEstimate, InstanceContext, WorkerMetricsView, policy_for};
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
-    JobTracker, MAX_SCORED_JOBS_PER_REQUEST, OtherIdleWorker, PendingBuildJob, PendingJob,
+    HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob, PendingJob,
     build_job_key,
 };
 use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
@@ -441,10 +441,10 @@ fn measure_one_request_per_worker(
     let allocations_before = ALLOCATED_BYTE_COUNTING_ALLOCATOR
         .allocation_count
         .load(Ordering::Relaxed);
-    let other_idle_workers: Vec<OtherIdleWorker<'_>> = worker_ids
+    let higher_scoring_workers: Vec<HigherScoringWorker<'_>> = worker_ids
         .iter()
         .zip(&filters)
-        .map(|(worker_id, filter)| OtherIdleWorker {
+        .map(|(worker_id, filter)| HigherScoringWorker {
             worker_id: worker_id.clone(),
             authorized: ProjectAccess::AllProjects,
             caps: Some(caps.clone()),
@@ -464,7 +464,7 @@ fn measure_one_request_per_worker(
             &*policy,
             &instance,
             &[],
-            &other_idle_workers[index + 1..],
+            &higher_scoring_workers[index + 1..],
         );
         assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
     }

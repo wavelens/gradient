@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::jobs::{
     AssignDecision, Assignment, AwaitingReclaim, BoardActiveJob, CandidateDetail, HeldReclaim,
-    JobTracker, OtherIdleWorker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
+    HigherScoringWorker, JobTracker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
     RefusedAndRevokedReattachedJobs, visible_to, worker_capability_flags_allow_job,
 };
 use gradient_pool::session_port::{SessionPort, SessionSignal};
@@ -970,7 +970,7 @@ impl SchedulerCore {
         );
         let idle_ids = self.other_idle_build_worker_ids(worker, kind);
         let busy = self.other_busy_build_workers_freeing_soon(worker, kind);
-        let other_idle_workers_with_access: Vec<_> = idle_ids
+        let higher_scoring_workers_with_access: Vec<_> = idle_ids
             .into_iter()
             .map(|other| (other, None))
             .chain(
@@ -980,10 +980,10 @@ impl SchedulerCore {
             .map(|(other, freeing)| (self.auth_and_caps(&other), other, freeing))
             .collect();
         let pool = &self.pool;
-        let other_idle_workers: Vec<_> = other_idle_workers_with_access
+        let higher_scoring_workers: Vec<_> = higher_scoring_workers_with_access
             .into_iter()
             .map(|((authorized, caps), other, freeing)| match freeing {
-                None => OtherIdleWorker {
+                None => HigherScoringWorker {
                     local_store: pool.worker_local_store_bloom_filter(&other),
                     available_build_slots: pool.available_build_slots(&other),
                     time_until_free: None,
@@ -991,7 +991,7 @@ impl SchedulerCore {
                     authorized,
                     caps,
                 },
-                Some(soon) => OtherIdleWorker {
+                Some(soon) => HigherScoringWorker {
                     local_store: pool.worker_local_store_bloom_filter(&other),
                     available_build_slots: 1,
                     time_until_free: Some(soon.time_until_free),
@@ -1013,7 +1013,7 @@ impl SchedulerCore {
             &*policy,
             &instance,
             &exec_peers,
-            &other_idle_workers,
+            &higher_scoring_workers,
         ) {
             Some(assignment) => {
                 self.idle.clear(worker, slot);
