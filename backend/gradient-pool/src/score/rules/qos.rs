@@ -37,8 +37,7 @@ impl ScoreRule for QosRule {
     ) -> f64 {
         let lift = |on: bool, weight: f64| if on { weight } else { 0.0 };
         lift(job.prioritized, self.prioritized)
-            + lift(job.build_request, self.build_request)
-            + lift(job.ifd, self.ifd)
+            + lift(job.build_request, self.build_request).max(lift(job.ifd, self.ifd))
     }
 
     fn description(&self) -> &'static str {
@@ -136,5 +135,21 @@ mod tests {
             QosRule::default().prioritized + QosRule::default().ifd
         );
         assert!(score(true, false) > score(false, true));
+    }
+
+    #[test]
+    fn a_build_request_of_an_import_stays_below_a_prioritized_job() {
+        let qos = QosRule::default();
+        let job = build_job();
+        let inst = InstanceContext::default();
+        let request_of_import = JobContext {
+            build_request: true,
+            ifd: true,
+            ..ctx(&job, false)
+        };
+        assert!(
+            qos.score(&ctx(&job, true), &worker(), &inst)
+                > qos.score(&request_of_import, &worker(), &inst)
+        );
     }
 }
