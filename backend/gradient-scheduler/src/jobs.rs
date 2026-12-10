@@ -2554,6 +2554,7 @@ pub(crate) fn test_eval_job(peer: ProjectId) -> PendingJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_jobs::store_path_hashes;
     use gradient_pool::score::rules::estimated_time::TimeEstimate;
     use gradient_wire::types::{
         BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep,
@@ -5179,19 +5180,6 @@ mod tests {
             &[other_idle_worker("w1", None, 1)],
         );
         assert_eq!(second.as_deref(), Some("build:a"));
-    }
-
-    fn store_path_hashes(count: usize) -> Vec<String> {
-        const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-        (0..count)
-            .map(|i| {
-                let suffix = [NIX_BASE32[i / 32 % 32], NIX_BASE32[i % 32]];
-                format!(
-                    "0123456789abcdfghijklmnpqrsvwx{}",
-                    String::from_utf8_lossy(&suffix)
-                )
-            })
-            .collect()
     }
 
     fn build_with_inputs(

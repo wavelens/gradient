@@ -47,6 +47,19 @@ pub(crate) fn substitution_job(
     job
 }
 
+pub(crate) fn store_path_hashes(count: usize) -> Vec<String> {
+    const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    (0..count)
+        .map(|i| {
+            let suffix = [NIX_BASE32[i / 32 % 32], NIX_BASE32[i % 32]];
+            format!(
+                "0123456789abcdfghijklmnpqrsvwx{}",
+                String::from_utf8_lossy(&suffix)
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn port() -> (Arc<dyn SessionPort>, mpsc::UnboundedReceiver<SessionSignal>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (Arc::new(tx), rx)
