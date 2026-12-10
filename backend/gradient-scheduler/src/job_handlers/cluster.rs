@@ -365,6 +365,7 @@ impl Scheduler {
             let assignment = Assignment {
                 job: seat.assigned,
                 ram_need: seat.job.ram_need_with(seat.record.choice, false),
+                outputs_present: false,
                 project_id: seat.job.project_id(),
                 assignment_record: seat.record,
                 pending: seat.job,

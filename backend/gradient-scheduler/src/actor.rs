@@ -578,11 +578,12 @@ impl SchedulerCore {
         job_id: &str,
         job: &PendingJob,
         ram_need: gradient_pool::score::RamNeed,
+        outputs_present: bool,
         expected_end: Option<Instant>,
     ) {
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
-        if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build() {
+        if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build(outputs_present) {
             self.pool
                 .assign_non_build_job(worker, job_id, reserved_ram_mb, expected_end);
             return;
@@ -775,7 +776,7 @@ impl SchedulerCore {
                 PendingJob::Eval(_) | PendingJob::Build(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
-                self.occupy(worker, &job_id, &job, ram_need, None);
+                self.occupy(worker, &job_id, &job, ram_need, false, None);
                 if let Some((devices, guest)) = held {
                     self.pool.hold_exec(worker, &job_id, devices, guest);
                 }
@@ -1022,6 +1023,7 @@ impl SchedulerCore {
                     assignment.job_id(),
                     &assignment.pending,
                     assignment.ram_need,
+                    assignment.outputs_present,
                     estimated_end_instant(assignment.assignment_record.slot_busy_seconds),
                 );
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
@@ -1197,6 +1199,7 @@ impl SchedulerCore {
                 &s.key,
                 &s.job,
                 need,
+                false,
                 estimated_end_instant(s.record.slot_busy_seconds),
             );
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
@@ -2227,6 +2230,86 @@ mod tests {
                 .map(|m| m.assigned_build_job_count),
             Some(0)
         );
+    }
+
+    fn core_with_a_sixteen_core_network_worker() -> SchedulerCore {
+        let mut core = core_with_a_128_gb_worker();
+        let network = GradientCapabilities {
+            build: true,
+            network: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register("net".into(), network, ProjectAccess::AllProjects, port().0);
+        core.update_capabilities("net", sixteen_core_profile());
+        core
+    }
+
+    fn sixteen_core_profile() -> gradient_pool::WorkerProfile {
+        gradient_pool::WorkerProfile {
+            architectures: vec!["x86_64-linux".into()],
+            max_concurrent_builds: 32,
+            cpu_count: 16,
+            ram_total_mb: 128_000,
+            ..Default::default()
+        }
+    }
+
+    fn fleet_averaging_three_cores() -> InstanceContext {
+        let over_a_day = |mean| gradient_pool::score::Windowed {
+            w24h: Some(mean),
+            ..gradient_pool::score::Windowed::default()
+        };
+        InstanceContext {
+            cpu_time_ms: over_a_day(90_000.0),
+            build_time_ms: over_a_day(30_000.0),
+            ..InstanceContext::default()
+        }
+    }
+
+    fn parallel_builds_and_millicores(core: &SchedulerCore, worker: &str) -> Option<(u32, u32)> {
+        core.pool
+            .metrics_for(worker)
+            .map(|m| (m.assigned_build_job_count, m.running_build_millicores))
+    }
+
+    #[test]
+    fn a_download_holds_a_slot_but_is_no_parallel_build_and_reserves_no_cores() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        let download = pending_build(&mut core, 1_000, |job| {
+            job.job.build.kind = gradient_wire::types::BuildSpecKind::Download;
+            job.job.requirement.architecture = gradient_types::BUILTIN_ARCH.into();
+            job.is_fixed_output = true;
+        });
+
+        assert_eq!(
+            assigned_build_with(&mut core, "net", &fleet_averaging_three_cores()),
+            Some(download)
+        );
+        core.update_capabilities("net", sixteen_core_profile());
+        assert_eq!(core.pool.available_build_slots("net"), 31);
+        assert_eq!(parallel_builds_and_millicores(&core, "net"), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_build_whose_outputs_the_worker_holds_is_no_parallel_build_and_reserves_no_cores() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        let output_hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        core.pool.replace_worker_local_store_bloom_filter(
+            "net",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&[output_hash]),
+        );
+        let present = pending_build(&mut core, 1_000, |job| {
+            job.output_path_bloom_filter_probe_words_after_store_path_mapping =
+                [gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(output_hash)].into();
+        });
+
+        assert_eq!(
+            assigned_build_with(&mut core, "net", &fleet_averaging_three_cores()),
+            Some(present)
+        );
+        core.update_capabilities("net", sixteen_core_profile());
+        assert_eq!(parallel_builds_and_millicores(&core, "net"), Some((0, 0)));
     }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {

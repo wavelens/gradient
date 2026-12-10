@@ -599,6 +599,7 @@ impl WorkerPool {
             .workers
             .get_mut(worker_id)
             .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
+            .filter(|job| job.runs_build)
         {
             job.reserved_cpu_millicores = millicores;
         }

@@ -89,6 +89,12 @@ impl<'a> JobContext<'a> {
         self.outputs_present || self.substitute_outputs.is_some()
     }
 
+    pub fn is_derivation_build(&self) -> bool {
+        self.job.build().is_some_and(|build| {
+            crate::score::context::is_derivation_build(build.build_kind, self.outputs_present)
+        })
+    }
+
     pub fn core_choice_on_worker(
         &self,
         worker: &WorkerContext<'_>,
