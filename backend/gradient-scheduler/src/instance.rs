@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gradient_pool::score::{
     BuildEstimate, RelativeBuildTimeCurve, StorageTransferCost, SubstituteCost,
@@ -562,57 +562,150 @@ gradient_db::sql! {
 }
 
 const MIN_ROWS_PER_PARALLEL_BUILD_COUNT: i64 = 10;
-const ALTERNATING_MEANS_ITERATIONS: usize = 50;
+fn fit_build_time_by_running_builds(cells: &[BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
+    let cells = keep_lowest_count_component(drop_sparse_cells(cells));
+    estimate_count_effects(&cells)
+}
 
-fn weighted_group_mean<'a, K: Eq + std::hash::Hash>(
-    cells: &[&'a BuildTimeByRunningBuildsRow],
-    key: impl Fn(&'a BuildTimeByRunningBuildsRow) -> K,
-    value: impl Fn(&BuildTimeByRunningBuildsRow) -> f64,
-) -> HashMap<K, f64> {
-    let mut group_accumulators: HashMap<K, (f64, f64)> = HashMap::new();
-    for &cell in cells {
-        let weight = cell.row_count as f64;
-        let (weighted_sum, total_weight) = group_accumulators.entry(key(cell)).or_default();
-        *weighted_sum += weight * value(cell);
-        *total_weight += weight;
+fn drop_sparse_cells(cells: &[BuildTimeByRunningBuildsRow]) -> Vec<&BuildTimeByRunningBuildsRow> {
+    let mut remaining_cells: Vec<&BuildTimeByRunningBuildsRow> = cells.iter().collect();
+    loop {
+        let before = remaining_cells.len();
+        let mut distinct_parallel_counts_by_package: HashMap<(&str, &str), usize> = HashMap::new();
+        for &cell in &remaining_cells {
+            *distinct_parallel_counts_by_package
+                .entry(cell.package())
+                .or_default() += 1;
+        }
+        remaining_cells.retain(|c| distinct_parallel_counts_by_package[&c.package()] >= 2);
+
+        let mut rows_by_other_build_count: HashMap<u32, i64> = HashMap::new();
+        for &cell in &remaining_cells {
+            *rows_by_other_build_count
+                .entry(cell.concurrent_build_count())
+                .or_default() += cell.row_count;
+        }
+        remaining_cells.retain(|c| {
+            rows_by_other_build_count[&c.concurrent_build_count()]
+                >= MIN_ROWS_PER_PARALLEL_BUILD_COUNT
+        });
+
+        if remaining_cells.len() == before {
+            return remaining_cells;
+        }
     }
-    group_accumulators
+}
+
+fn keep_lowest_count_component(
+    cells: Vec<&BuildTimeByRunningBuildsRow>,
+) -> Vec<&BuildTimeByRunningBuildsRow> {
+    let Some(lowest) = cells.iter().map(|c| c.concurrent_build_count()).min() else {
+        return cells;
+    };
+    let mut reached_build_counts = HashSet::from([lowest]);
+    let mut reached_packages = HashSet::new();
+    loop {
+        let before = reached_build_counts.len() + reached_packages.len();
+        for &cell in &cells {
+            let count = cell.concurrent_build_count();
+            if reached_build_counts.contains(&count) || reached_packages.contains(&cell.package()) {
+                reached_build_counts.insert(count);
+                reached_packages.insert(cell.package());
+            }
+        }
+        if reached_build_counts.len() + reached_packages.len() == before {
+            break;
+        }
+    }
+    cells
         .into_iter()
-        .map(|(group, (weighted_sum, total_weight))| (group, weighted_sum / total_weight))
+        .filter(|c| reached_build_counts.contains(&c.concurrent_build_count()))
         .collect()
 }
 
-fn fit_build_time_by_running_builds(cells: &[BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
-    let mut rows_by_other_build_count: HashMap<u32, i64> = HashMap::new();
-    for cell in cells {
-        *rows_by_other_build_count
-            .entry(cell.concurrent_build_count())
-            .or_default() += cell.row_count;
-    }
-    let cells: Vec<&BuildTimeByRunningBuildsRow> = cells
+fn estimate_count_effects(cells: &[&BuildTimeByRunningBuildsRow]) -> BTreeMap<u32, f64> {
+    let counts: BTreeSet<u32> = cells.iter().map(|c| c.concurrent_build_count()).collect();
+    let counts: Vec<u32> = counts.into_iter().collect();
+    let Some((&lowest, unknown_other_counts)) = counts.split_first() else {
+        return BTreeMap::new();
+    };
+    let other_build_count_to_index: HashMap<u32, usize> = unknown_other_counts
         .iter()
-        .filter(|c| {
-            rows_by_other_build_count[&c.concurrent_build_count()]
-                >= MIN_ROWS_PER_PARALLEL_BUILD_COUNT
-        })
+        .enumerate()
+        .map(|(index, &count)| (count, index))
         .collect();
+    let mut cells_by_package: HashMap<(&str, &str), Vec<&BuildTimeByRunningBuildsRow>> =
+        HashMap::new();
+    for &cell in cells {
+        cells_by_package
+            .entry(cell.package())
+            .or_default()
+            .push(cell);
+    }
 
-    let mut count_effect: HashMap<u32, f64> = cells
-        .iter()
-        .map(|c| (c.concurrent_build_count(), 0.0))
-        .collect();
-    for _ in 0..ALTERNATING_MEANS_ITERATIONS {
-        let package_effect =
-            weighted_group_mean(&cells, BuildTimeByRunningBuildsRow::package, |c| {
-                c.mean_log_build_ms - count_effect[&c.concurrent_build_count()]
-            });
-        count_effect = weighted_group_mean(
-            &cells,
-            BuildTimeByRunningBuildsRow::concurrent_build_count,
-            |c| c.mean_log_build_ms - package_effect[&c.package()],
-        );
+    // Package effects drop out analytically. The resulting system is L·β = b. L is a Laplacian over counts weighted by row counts.
+    let unknowns = unknown_other_counts.len();
+    let mut weighted_count_laplacian = vec![vec![0.0; unknowns]; unknowns];
+    let mut right_hand_side = vec![0.0; unknowns];
+    for package_cells in cells_by_package.values() {
+        let package_row_count: f64 = package_cells.iter().map(|c| c.row_count as f64).sum();
+        let weighted_mean_log_build_time = package_cells
+            .iter()
+            .map(|c| c.row_count as f64 * c.mean_log_build_ms)
+            .sum::<f64>()
+            / package_row_count;
+        for &cell in package_cells {
+            let Some(&row) = other_build_count_to_index.get(&cell.concurrent_build_count()) else {
+                continue;
+            };
+            let weight = cell.row_count as f64;
+            right_hand_side[row] +=
+                weight * (cell.mean_log_build_ms - weighted_mean_log_build_time);
+            weighted_count_laplacian[row][row] += weight;
+            for &other in package_cells {
+                if let Some(&column) =
+                    other_build_count_to_index.get(&other.concurrent_build_count())
+                {
+                    weighted_count_laplacian[row][column] -=
+                        weight * other.row_count as f64 / package_row_count;
+                }
+            }
+        }
     }
-    count_effect.into_iter().collect()
+
+    let Some(effects) = solve_linear_system(weighted_count_laplacian, right_hand_side) else {
+        return BTreeMap::new();
+    };
+    std::iter::once((lowest, 0.0))
+        .chain(unknown_other_counts.iter().copied().zip(effects))
+        .collect()
+}
+
+fn solve_linear_system(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let size = rhs.len();
+    for column in 0..size {
+        let largest_abs_row_index = (column..size)
+            .max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))?;
+        if matrix[largest_abs_row_index][column].abs() < 1e-12 {
+            return None;
+        }
+        matrix.swap(column, largest_abs_row_index);
+        rhs.swap(column, largest_abs_row_index);
+        let pivot_row = matrix[column].clone();
+        for row in column + 1..size {
+            let factor = matrix[row][column] / pivot_row[column];
+            for (target, source) in matrix[row][column..].iter_mut().zip(&pivot_row[column..]) {
+                *target -= factor * source;
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    let mut solution = vec![0.0; size];
+    for row in (0..size).rev() {
+        let known: f64 = (row + 1..size).map(|k| matrix[row][k] * solution[k]).sum();
+        solution[row] = (rhs[row] - known) / matrix[row][row];
+    }
+    Some(solution)
 }
 
 fn fit_relative_build_time_slopes(
@@ -1817,9 +1910,98 @@ mod tests {
         let effects = fit_build_time_by_running_builds(&[
             cell("hello", 0, 10, 10_000.0),
             cell("hello", 4, 9, 14_000.0),
+            cell("curl", 0, 10, 60_000.0),
+            cell("curl", 2, 10, 69_600.0),
         ]);
 
         assert!(effects.contains_key(&0));
+        assert!(!effects.contains_key(&4));
+    }
+
+    fn slowed(alone_ms: f64, others: u32) -> f64 {
+        alone_ms * (1.0 + 0.08 * f64::from(others))
+    }
+
+    fn slowed_cell(
+        pname: &str,
+        others: u32,
+        rows: i64,
+        alone_ms: f64,
+    ) -> BuildTimeByRunningBuildsRow {
+        cell(pname, others as i32, rows, slowed(alone_ms, others))
+    }
+
+    fn relative(effects: &BTreeMap<u32, f64>, count: u32, base: u32) -> f64 {
+        (effects[&count] - effects[&base]).exp()
+    }
+
+    #[test]
+    fn the_fit_is_exact_along_a_chain_of_twelve_counts() {
+        let names: Vec<String> = (0..11).map(|p| format!("package-{p}")).collect();
+        let cells: Vec<_> = (0..11_u32)
+            .flat_map(|p| {
+                let alone_ms = 1_000.0 * f64::from(p + 1);
+                let name = names[p as usize].as_str();
+                [
+                    slowed_cell(name, p, 10, alone_ms),
+                    slowed_cell(name, p + 1, 10, alone_ms),
+                ]
+            })
+            .collect();
+
+        let effects = fit_build_time_by_running_builds(&cells);
+
+        for others in 0..=11 {
+            let expected = 1.0 + 0.08 * f64::from(others);
+            let actual = relative(&effects, others, 0);
+            assert!((actual - expected).abs() < 1e-6, "r({others}) = {actual}");
+        }
+    }
+
+    #[test]
+    fn the_fit_leaves_out_a_count_holding_only_one_off_packages() {
+        let effects = fit_build_time_by_running_builds(&[
+            slowed_cell("zlib", 0, 20, 5_000.0),
+            slowed_cell("bash", 0, 20, 8_000.0),
+            slowed_cell("hello", 2, 10, 10_000.0),
+            slowed_cell("hello", 4, 10, 10_000.0),
+            slowed_cell("curl", 4, 10, 60_000.0),
+            slowed_cell("curl", 6, 10, 60_000.0),
+        ]);
+
+        assert!(!effects.contains_key(&0));
+        for others in [4, 6] {
+            let expected = slowed(1.0, others) / slowed(1.0, 2);
+            let actual = relative(&effects, others, 2);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "r({others}) / r(2) = {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fit_keeps_only_the_counts_connected_to_the_lowest() {
+        let effects = fit_build_time_by_running_builds(&[
+            slowed_cell("hello", 0, 10, 10_000.0),
+            slowed_cell("hello", 2, 10, 10_000.0),
+            slowed_cell("curl", 6, 10, 60_000.0),
+            slowed_cell("curl", 8, 10, 60_000.0),
+        ]);
+
+        assert_eq!(effects.keys().copied().collect::<Vec<_>>(), [0, 2]);
+    }
+
+    #[test]
+    fn the_fit_does_not_count_rows_of_a_package_seen_at_one_count() {
+        let effects = fit_build_time_by_running_builds(&[
+            slowed_cell("hello", 0, 10, 10_000.0),
+            slowed_cell("hello", 4, 9, 10_000.0),
+            slowed_cell("zlib", 4, 5, 5_000.0),
+            slowed_cell("curl", 0, 10, 60_000.0),
+            slowed_cell("curl", 2, 10, 60_000.0),
+        ]);
+
         assert!(!effects.contains_key(&4));
     }
 
