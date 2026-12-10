@@ -2896,6 +2896,10 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT gen_random_uuid(), c.id, j.id, 'gate', true "
         "FROM cluster_job c CROSS JOIN LATERAL (SELECT id FROM exec_job LIMIT 1) j;"
     )
+    sql(
+        "INSERT INTO evaluation_shared_build_delta (evaluation, named, active, failed, queued, building) "
+        "SELECT id, 0, 0, 0, 0, 0 FROM evaluation;"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "
