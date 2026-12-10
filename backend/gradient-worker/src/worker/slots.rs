@@ -47,20 +47,57 @@ impl JobSlotCounts {
         self.sessions.lock().insert(session_id, Default::default());
         self.counts_changed_sender.send_replace(());
         SessionSlots {
-            shared_counts: Arc::clone(self),
-            session_id,
+            slot_usage: SessionSlotUsage {
+                shared_counts: Arc::clone(self),
+                session_id,
+            },
             change_receiver: self.counts_changed_sender.subscribe(),
         }
     }
 }
 
-pub(crate) struct SessionSlots {
+#[derive(Clone)]
+pub(crate) struct SessionSlotUsage {
     shared_counts: Arc<JobSlotCounts>,
     session_id: u64,
+}
+
+impl SessionSlotUsage {
+    pub(crate) fn set_used_if_disconnected(&self, kind: &JobKind, count: impl FnOnce() -> u32) {
+        self.change_entry_and_notify(|entry| {
+            if !entry.connected {
+                entry.kinds[job_kind_index(kind)].used = count();
+            }
+        });
+    }
+
+    fn change_entry_and_notify<T>(
+        &self,
+        change: impl FnOnce(&mut SessionSlotEntry) -> T,
+    ) -> Option<T> {
+        let mut sessions = self.shared_counts.sessions.lock();
+        let entry = sessions.get_mut(&self.session_id)?;
+        let before = *entry;
+        let result = change(entry);
+        let changed = *entry != before;
+        drop(sessions);
+        if changed {
+            self.shared_counts.counts_changed_sender.send_replace(());
+        }
+        Some(result)
+    }
+}
+
+pub(crate) struct SessionSlots {
+    slot_usage: SessionSlotUsage,
     change_receiver: watch::Receiver<()>,
 }
 
 impl SessionSlots {
+    pub(crate) fn usage(&self) -> SessionSlotUsage {
+        self.slot_usage.clone()
+    }
+
     pub(crate) fn set_used_job_count(&self, kind: &JobKind, used: u32) {
         self.change_kind_counts_and_notify(kind, |counts| counts.used = used);
     }
@@ -74,16 +111,53 @@ impl SessionSlots {
     }
 
     pub(crate) fn mark_connected(&self) {
-        self.change_entry_and_notify(|entry| entry.connected = true);
+        self.slot_usage
+            .change_entry_and_notify(|entry| entry.connected = true);
     }
 
-    pub(crate) fn clear_demand(&self) {
-        self.change_entry_and_notify(|entry| {
+    pub(crate) fn mark_disconnected(&self) {
+        self.slot_usage.change_entry_and_notify(|entry| {
             entry.connected = false;
-            for counts in &mut entry.kinds {
-                counts.demand = 0;
-            }
+            drop_demand(entry);
         });
+    }
+
+    pub(crate) fn stop_taking_jobs(&self) {
+        self.slot_usage.change_entry_and_notify(drop_demand);
+    }
+
+    pub(crate) fn try_reserve_job_slot(
+        &self,
+        kind: &JobKind,
+        occupied: u32,
+        own_demand: Option<u32>,
+    ) -> Result<(), u32> {
+        let SessionSlotUsage {
+            shared_counts,
+            session_id,
+        } = &self.slot_usage;
+        let index = job_kind_index(kind);
+        let mut sessions = shared_counts.sessions.lock();
+        let Some(before) = sessions.get(session_id).copied() else {
+            return Err(0);
+        };
+        let set_used = |sessions: &mut BTreeMap<u64, SessionSlotEntry>, used| {
+            if let Some(own) = sessions.get_mut(session_id) {
+                own.kinds[index].used = used;
+            }
+        };
+        set_used(&mut sessions, occupied);
+        let limit = job_limit(shared_counts, &sessions, *session_id, index, own_demand);
+        let reserved = occupied < limit;
+        if reserved {
+            set_used(&mut sessions, occupied + 1);
+        }
+        let changed = sessions.get(session_id) != Some(&before);
+        drop(sessions);
+        if changed {
+            shared_counts.counts_changed_sender.send_replace(());
+        }
+        if reserved { Ok(()) } else { Err(limit) }
     }
 
     pub(crate) fn job_limit_for_kind(&self, kind: &JobKind) -> u32 {
@@ -94,38 +168,27 @@ impl SessionSlots {
         self.job_limit(kind, Some(1))
     }
 
+    #[cfg(test)]
+    pub(crate) fn used_slot_count(&self, kind: &JobKind) -> u32 {
+        self.slot_usage
+            .change_entry_and_notify(|entry| entry.kinds[job_kind_index(kind)].used)
+            .unwrap_or(0)
+    }
+
     pub(crate) async fn changed(&mut self) {
         let _ = self.change_receiver.changed().await;
     }
 
     fn job_limit(&self, kind: &JobKind, own_demand: Option<u32>) -> u32 {
-        let index = job_kind_index(kind);
-        let sessions = self.shared_counts.sessions.lock();
-        let Some(own) = sessions.get(&self.session_id) else {
-            return 0;
-        };
-        let own_used = own.kinds[index].used;
-        let used_by_all = sessions
-            .values()
-            .map(|entry| entry.kinds[index].used)
-            .fold(0, u32::saturating_add);
-        let free = self.shared_counts.max_jobs_per_kind[index].saturating_sub(used_by_all);
-        let connected: Vec<(u64, u32)> = sessions
-            .iter()
-            .filter(|(_, entry)| entry.connected)
-            .map(|(id, entry)| (*id, entry.kinds[index].demand))
-            .collect();
-        let Some(own_position) = connected.iter().position(|(id, _)| *id == self.session_id) else {
-            return own_used;
-        };
-        if connected.len() == 1 {
-            return own_used.saturating_add(free);
-        }
-        let mut demand: Vec<u32> = connected.iter().map(|(_, demand)| *demand).collect();
-        if let Some(own_demand) = own_demand {
-            demand[own_position] = own_demand;
-        }
-        own_used.saturating_add(split_free_slots_by_demand(free, &demand)[own_position])
+        let shared_counts = &self.slot_usage.shared_counts;
+        let sessions = shared_counts.sessions.lock();
+        job_limit(
+            shared_counts,
+            &sessions,
+            self.slot_usage.session_id,
+            job_kind_index(kind),
+            own_demand,
+        )
     }
 
     fn change_kind_counts_and_notify(
@@ -133,30 +196,63 @@ impl SessionSlots {
         kind: &JobKind,
         change: impl FnOnce(&mut SessionJobSlotDemand),
     ) {
-        self.change_entry_and_notify(|entry| change(&mut entry.kinds[job_kind_index(kind)]));
-    }
-
-    fn change_entry_and_notify(&self, change: impl FnOnce(&mut SessionSlotEntry)) {
-        let mut sessions = self.shared_counts.sessions.lock();
-        let Some(entry) = sessions.get_mut(&self.session_id) else {
-            return;
-        };
-        let before = *entry;
-        change(entry);
-        let changed = *entry != before;
-        drop(sessions);
-        if changed {
-            self.shared_counts.counts_changed_sender.send_replace(());
-        }
+        self.slot_usage
+            .change_entry_and_notify(|entry| change(&mut entry.kinds[job_kind_index(kind)]));
     }
 }
 
 impl Drop for SessionSlots {
     fn drop(&mut self) {
-        self.shared_counts.sessions.lock().remove(&self.session_id);
-        self.shared_counts.counts_changed_sender.send_replace(());
+        let shared_counts = &self.slot_usage.shared_counts;
+        shared_counts
+            .sessions
+            .lock()
+            .remove(&self.slot_usage.session_id);
+        shared_counts.counts_changed_sender.send_replace(());
     }
 }
+
+fn drop_demand(entry: &mut SessionSlotEntry) {
+    for counts in &mut entry.kinds {
+        counts.demand = 0;
+    }
+}
+
+fn job_limit(
+    shared_counts: &JobSlotCounts,
+    sessions: &BTreeMap<u64, SessionSlotEntry>,
+    session_id: u64,
+    index: usize,
+    own_demand: Option<u32>,
+) -> u32 {
+    let Some(own) = sessions.get(&session_id) else {
+        return 0;
+    };
+    let own_used = own.kinds[index].used;
+    let used_by_all = sessions
+        .values()
+        .map(|entry| entry.kinds[index].used)
+        .fold(0, u32::saturating_add);
+    let free = shared_counts.max_jobs_per_kind[index].saturating_sub(used_by_all);
+    let connected: Vec<(u64, u32)> = sessions
+        .iter()
+        .filter(|(_, entry)| entry.connected)
+        .map(|(id, entry)| (*id, entry.kinds[index].demand))
+        .collect();
+    let Some(own_position) = connected.iter().position(|(id, _)| *id == session_id) else {
+        return own_used;
+    };
+    if connected.len() == 1 {
+        return own_used.saturating_add(free);
+    }
+    let mut demand: Vec<u32> = connected.iter().map(|(_, demand)| *demand).collect();
+    if let Some(own_demand) = own_demand {
+        demand[own_position] = own_demand;
+    }
+    own_used.saturating_add(split_free_slots_by_demand(free, &demand)[own_position])
+}
+
+pub(crate) const JOB_KINDS_BY_INDEX: [JobKind; 3] = [JobKind::Flake, JobKind::Build, JobKind::Exec];
 
 pub(crate) fn job_kind_index(kind: &JobKind) -> usize {
     match kind {
@@ -220,9 +316,24 @@ mod tests {
         outbound.set_used_job_count(&Build, 2);
         dialled.set_used_job_count(&Build, 1);
 
-        outbound.clear_demand();
+        outbound.mark_disconnected();
 
         assert_eq!(dialled.job_limit_for_kind(&Build), 1 + (8 - 2 - 1));
+    }
+
+    #[test]
+    fn two_sessions_racing_for_the_last_free_slot_get_it_once() {
+        let counts = JobSlotCounts::new(4, 8, 0);
+        let a = connected_session(&counts);
+        let b = connected_session(&counts);
+        a.set_request_job_unanswered(&Build, true);
+        b.set_request_job_unanswered(&Build, true);
+
+        assert_eq!(a.try_reserve_job_slot(&Build, 7, Some(1)), Ok(()));
+        a.set_request_job_unanswered(&Build, false);
+
+        assert_eq!(b.try_reserve_job_slot(&Build, 0, Some(1)), Err(0));
+        assert_eq!(a.used_slot_count(&Build) + b.used_slot_count(&Build), 8);
     }
 
     #[test]

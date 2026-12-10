@@ -37,7 +37,7 @@ use gradient_worker_client::correlation::AssignmentHandle;
 use super::cluster::{ClusterChannels, ClusterHolds, ClusterStart, HeldJob};
 use super::jobs::{Readoption, WorkerJobs, report_when_drained};
 use super::local_store_path_bloom_filter_sender::BloomFilterRebuildLastStartAndRunningTaskHandle;
-use super::slots::{SessionSlots, job_kind_index};
+use super::slots::{JOB_KINDS_BY_INDEX, SessionSlots, job_kind_index};
 
 const STOP_BUDGET: Duration = Duration::from_secs(5);
 const WORKER_UNRECLAIMABLE_RAM_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -238,31 +238,43 @@ impl MessageLoopState {
         }
     }
 
-    pub(super) fn into_session_slots(self) -> SessionSlots {
-        self.session_slots.clear_demand();
+    pub(super) fn disconnect_and_return_slots(self) -> SessionSlots {
+        self.session_slots.mark_disconnected();
         self.session_slots
     }
 
     async fn send_changed_job_limits(&mut self) -> Result<()> {
-        let kinds = [JobKind::Flake, JobKind::Build, JobKind::Exec];
-        for kind in &kinds {
+        self.write_occupied_counts();
+        if self.speaks_job_limits() {
+            self.send_job_limit_for_changed_kinds().await
+        } else {
+            self.request_jobs_for_free_slots().await
+        }
+    }
+
+    fn write_occupied_counts(&self) {
+        for kind in &JOB_KINDS_BY_INDEX {
             self.session_slots
                 .set_used_job_count(kind, self.occupied(kind.clone()));
         }
-        if self.writer.version() >= JOB_LIMITS_SINCE {
-            for kind in kinds {
-                let limit = self.job_limit_for_kind(&kind);
-                let last_sent = &mut self.last_sent_job_limits[job_kind_index(&kind)];
-                if *last_sent != Some(limit) {
-                    *last_sent = Some(limit);
-                    self.writer
-                        .send(ClientMessage::JobLimit { kind, limit })
-                        .await?;
-                }
+    }
+
+    async fn send_job_limit_for_changed_kinds(&mut self) -> Result<()> {
+        for kind in JOB_KINDS_BY_INDEX {
+            let limit = self.job_limit_for_kind(&kind);
+            let last_sent = &mut self.last_sent_job_limits[job_kind_index(&kind)];
+            if *last_sent != Some(limit) {
+                *last_sent = Some(limit);
+                self.writer
+                    .send(ClientMessage::JobLimit { kind, limit })
+                    .await?;
             }
-            return Ok(());
         }
-        for kind in kinds {
+        Ok(())
+    }
+
+    async fn request_jobs_for_free_slots(&mut self) -> Result<()> {
+        for kind in JOB_KINDS_BY_INDEX {
             let index = job_kind_index(&kind);
             if !self.requested_job_kinds[index]
                 && self.job_limit_for_kind(&kind) > self.occupied(kind.clone())
@@ -275,10 +287,14 @@ impl MessageLoopState {
         Ok(())
     }
 
+    fn speaks_job_limits(&self) -> bool {
+        self.writer.version() >= JOB_LIMITS_SINCE
+    }
+
     fn job_limit_for_kind(&self, kind: &JobKind) -> u32 {
         if self.draining {
             0
-        } else if self.writer.version() >= JOB_LIMITS_SINCE {
+        } else if self.speaks_job_limits() {
             self.session_slots.job_limit_for_kind(kind)
         } else {
             self.session_slots.job_limit_for_kind_with_one_request(kind)
@@ -286,8 +302,8 @@ impl MessageLoopState {
     }
 
     fn clear_unanswered_requests(&mut self) {
-        for kind in [JobKind::Flake, JobKind::Build, JobKind::Exec] {
-            self.clear_unanswered_request(&kind);
+        for kind in &JOB_KINDS_BY_INDEX {
+            self.clear_unanswered_request(kind);
         }
     }
 
@@ -318,9 +334,11 @@ impl MessageLoopState {
     async fn begin_drain(&mut self) -> Result<()> {
         self.draining = true;
         self.clear_unanswered_requests();
+        self.session_slots.stop_taking_jobs();
         let held = self.holds.release_all();
         self.report_released(held, "worker draining").await?;
-        self.writer.send(ClientMessage::Draining).await
+        self.writer.send(ClientMessage::Draining).await?;
+        self.send_changed_job_limits().await
     }
 
     async fn on_drain_cancelled(&mut self) -> Result<()> {
@@ -430,6 +448,7 @@ impl MessageLoopState {
                 self.draining = true;
                 self.server_draining = true;
                 self.clear_unanswered_requests();
+                self.session_slots.stop_taking_jobs();
                 self.executor.drain_pool();
                 self.stop_warm_guests_once_idle();
             }
@@ -439,9 +458,10 @@ impl MessageLoopState {
             ServerMessage::PreWarmVms { count, sizes } => {
                 self.executor.pre_warm(count, sizes);
             }
-            ServerMessage::JobDemand { kind, ready } => {
+            ServerMessage::JobDemand { kind, ready } if !self.draining => {
                 self.session_slots.set_ready_job_count(&kind, ready);
             }
+            ServerMessage::JobDemand { .. } => {}
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }
@@ -780,9 +800,11 @@ impl MessageLoopState {
         }
 
         let occupied = self.occupied(kind.clone());
-        self.session_slots.set_used_job_count(&kind, occupied);
-        let limit = self.job_limit_for_kind(&kind);
-        if occupied >= limit {
+        let own_demand = (!self.speaks_job_limits()).then_some(1);
+        if let Err(limit) = self
+            .session_slots
+            .try_reserve_job_slot(&kind, occupied, own_demand)
+        {
             warn!(%job_id, ?kind, occupied, limit, "rejecting assigned job - at capacity");
             return self
                 .reject_job_at_limit(job_id, &kind, format!("at capacity ({occupied}/{limit})"))
@@ -924,6 +946,7 @@ impl MessageLoopState {
         let (log, abort, done_tx) = (registered.log, registered.abort, registered.done_tx);
         let exec_inbox = registered.exec_inbox;
         let writer = self.jobs.writer.clone();
+        let jobs = Arc::downgrade(&self.jobs);
 
         #[expect(
             clippy::disallowed_methods,
@@ -941,6 +964,9 @@ impl MessageLoopState {
                 exec_member,
             )
             .await;
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.mark_work_ended(&job_id);
+            }
             report_when_drained(log, &writer, done_tx, (job_id, result)).await;
         });
     }
@@ -1393,11 +1419,12 @@ mod tests {
             config.build.max_concurrent.get(),
             executor.max_exec_jobs(),
         );
-        let jobs = Arc::new(WorkerJobs::new(&config));
+        let session_slots = slot_counts.register_session();
+        let jobs = Arc::new(WorkerJobs::new(&config, session_slots.usage()));
         let state = MessageLoopState::new(
             writer,
             &jobs,
-            slot_counts.register_session(),
+            session_slots,
             config,
             executor,
             parse_allowlist_entries_and_build_http_client(user_url_destination_allowlist).unwrap(),
@@ -1710,12 +1737,14 @@ mod tests {
             None,
         );
         state.send_changed_job_limits().await.unwrap();
+        assert_eq!(state.session_slots.used_slot_count(&JobKind::Build), 1);
         state
             .on_job_done("build:b1".to_owned(), Ok(()))
             .await
             .unwrap();
         state.send_changed_job_limits().await.unwrap();
 
+        assert_eq!(state.session_slots.used_slot_count(&JobKind::Build), 0);
         assert_eq!(
             read_messages_until_end_marker(&state, &mut server).await,
             Vec::new()
@@ -1741,7 +1770,6 @@ mod tests {
         read_messages_until_end_marker(&state, &mut server).await;
 
         state.begin_drain().await.unwrap();
-        state.send_changed_job_limits().await.unwrap();
         let drained = read_messages_until_end_marker(&state, &mut server).await;
 
         state.on_drain_cancelled().await.unwrap();
@@ -1883,5 +1911,59 @@ mod tests {
             request_job_kinds(read_messages_until_end_marker(&state, &mut server).await),
             vec![JobKind::Flake]
         );
+    }
+
+    #[tokio::test]
+    async fn a_draining_session_with_demand_does_not_lower_the_other_sessions_limit() {
+        let (mut state, _server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let max_build = state.config.build.max_concurrent.get();
+        let other = slot_counts.register_session();
+        other.mark_connected();
+        other.set_ready_job_count(&JobKind::Build, 1);
+        let job_demand = ServerMessage::JobDemand {
+            kind: JobKind::Build,
+            ready: 9,
+        };
+        state.route(job_demand.clone()).await.unwrap();
+        assert!(other.job_limit_for_kind(&JobKind::Build) < max_build);
+
+        state.begin_drain().await.unwrap();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Build), max_build);
+
+        state.route(job_demand).await.unwrap();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Build), max_build);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_session_whose_job_ends_frees_the_slot_for_the_other_session() {
+        let (state, _server, slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let max_build = state.config.build.max_concurrent.get();
+        let other = slot_counts.register_session();
+        other.mark_connected();
+        other.set_ready_job_count(&JobKind::Build, 1);
+        let jobs = Arc::clone(&state.jobs);
+        let _running = jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-b1".to_owned(),
+            None,
+        );
+
+        let _session_slots = state.disconnect_and_return_slots();
+        jobs.end_session();
+        assert_eq!(other.job_limit_for_kind(&JobKind::Build), max_build - 1);
+
+        jobs.mark_work_ended("build:b1");
+        assert_eq!(other.job_limit_for_kind(&JobKind::Build), max_build);
     }
 }

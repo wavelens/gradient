@@ -74,9 +74,10 @@ impl Worker<Connected> {
             &*executor.store,
         )
         .await?;
+        let session_slots = slot_counts.register_session();
         Ok(Self {
-            jobs: Arc::new(WorkerJobs::new(&config)),
-            session_slots: slot_counts.register_session(),
+            jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
+            session_slots,
             config,
             executor,
             conn_state: Connected {
@@ -94,9 +95,10 @@ impl Worker<Disconnected> {
         executor: JobExecutor,
         slot_counts: Arc<JobSlotCounts>,
     ) -> Self {
+        let session_slots = slot_counts.register_session();
         Self {
-            jobs: Arc::new(WorkerJobs::new(&config)),
-            session_slots: slot_counts.register_session(),
+            jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
+            session_slots,
             config,
             executor,
             conn_state: Disconnected,
@@ -181,7 +183,7 @@ impl Worker<Connected> {
         );
         let outcome =
             message_loop::run_message_loop(&mut state, reader, job_session, stop.clone()).await;
-        let session_slots = state.into_session_slots();
+        let session_slots = state.disconnect_and_return_slots();
         jobs.end_session();
 
         // Only background tasks can still hold a writer clone at this point.
@@ -248,7 +250,7 @@ pub(crate) async fn build_executor(config: &WorkerConfig) -> Result<JobExecutor>
 }
 
 #[cfg(feature = "exec")]
-fn resume_exec_job(jobs: &WorkerJobs, executor: &JobExecutor, resumed: ResumedJob) {
+fn resume_exec_job(jobs: &Arc<WorkerJobs>, executor: &JobExecutor, resumed: ResumedJob) {
     let job_id = resumed.stored.job_id.clone();
     let assignment_id = resumed.stored.assignment_id.clone();
     let cluster = resumed.stored.cluster_attempt_id.clone();
@@ -409,9 +411,10 @@ mod tests {
             base_dir: base.to_owned(),
             ..WorkerConfig::default()
         };
+        let session_slots = JobSlotCounts::new(1, 1, 0).register_session();
         Worker {
-            jobs: Arc::new(WorkerJobs::new(&config)),
-            session_slots: JobSlotCounts::new(1, 1, 0).register_session(),
+            jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
+            session_slots,
             executor: test_executor(base),
             config,
             conn_state: Disconnected,

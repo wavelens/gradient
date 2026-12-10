@@ -37,6 +37,8 @@ use crate::proto::eval_shard_replies::EvalShardReplies;
 use crate::proto::job::JobUpdater;
 use crate::proto::job_log::{JOB_LOG_BUFFER_CAP, JobLog, LogChunkSender, file_key};
 
+use super::slots::{JOB_KINDS_BY_INDEX, SessionSlotUsage};
+
 pub(super) type JobDone = (String, Result<()>);
 
 const GUEST_CHANNEL_INBOX: usize = 256;
@@ -51,6 +53,7 @@ pub(super) struct ActiveJob {
     guest_channels: Option<mpsc::Sender<GuestChannelCommand>>,
     read_bytes_by_guest_channel_sender: watch::Sender<GuestChannelReadBytesByChannelId>,
     keep_vm_running: watch::Sender<bool>,
+    work_finished: bool,
 }
 
 pub(super) struct JobRegistry {
@@ -78,6 +81,23 @@ pub(super) struct Registered {
 impl JobRegistry {
     pub(super) fn active(&self, kind: JobKind) -> u32 {
         clamp_to_u32(self.running.values().filter(|j| j.kind == kind).count())
+    }
+
+    fn count_unfinished(&self, kind: &JobKind) -> u32 {
+        clamp_to_u32(
+            self.running
+                .values()
+                .filter(|j| j.kind == *kind && !j.work_finished)
+                .count(),
+        )
+    }
+
+    fn mark_work_ended(&mut self, job_id: &str) -> bool {
+        let Some(job) = self.running.get_mut(job_id) else {
+            return false;
+        };
+        job.work_finished = true;
+        true
     }
 
     pub(super) fn len(&self) -> usize {
@@ -110,6 +130,7 @@ impl JobRegistry {
                 guest_channels: (kind == JobKind::Exec).then_some(commands),
                 read_bytes_by_guest_channel_sender,
                 keep_vm_running,
+                work_finished: false,
                 kind,
                 assignment_id: assignment_id.clone(),
                 abort,
@@ -334,6 +355,7 @@ pub(crate) struct WorkerJobs {
     pub(super) eval_shard_replies: EvalShardReplies,
     pub(super) uploads: UploadClient,
     pub(super) writer: ReconnectingWriter,
+    slot_usage: SessionSlotUsage,
     reporting: Mutex<HashMap<String, JobKind>>,
     log_dir: PathBuf,
     busy_session: u64,
@@ -376,7 +398,7 @@ pub(crate) fn clear_job_logs(config: &WorkerConfig, kept_jobs: &[String]) -> std
 }
 
 impl WorkerJobs {
-    pub(crate) fn new(config: &WorkerConfig) -> Self {
+    pub(crate) fn new(config: &WorkerConfig, slot_usage: SessionSlotUsage) -> Self {
         let nar_recv = match gradient_storage::PartialStore::new(config.nar_partial_dir()) {
             Ok(store) => NarReceiver::with_partial_store(store),
             Err(e) => {
@@ -407,6 +429,7 @@ impl WorkerJobs {
             eval_shard_replies: EvalShardReplies::default(),
             uploads,
             writer,
+            slot_usage,
             reporting: Mutex::default(),
             log_dir: config.job_log_dir(),
             busy_session: exit_clock::new_session(),
@@ -434,7 +457,7 @@ impl WorkerJobs {
 
     #[cfg(feature = "exec")]
     pub(super) fn resume_job(
-        &self,
+        self: &Arc<Self>,
         job_id: String,
         assignment_id: String,
         cluster: Option<String>,
@@ -459,17 +482,35 @@ impl WorkerJobs {
             registered.log.clone(),
             None,
         );
+        self.recount_running_jobs();
         let job = run(updater, registered.abort, registered.exec_inbox);
         let (log, done_tx) = (registered.log, registered.done_tx);
         let writer = self.writer.clone();
+        let jobs = Arc::downgrade(self);
         #[expect(
             clippy::disallowed_methods,
             reason = "reports back on done_tx and aborts through the registry"
         )]
         tokio::spawn(async move {
             let result = job.await;
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.mark_work_ended(&job_id);
+            }
             report_when_drained(log, &writer, done_tx, (job_id, result)).await;
         });
+    }
+
+    pub(super) fn mark_work_ended(&self, job_id: &str) {
+        if self.registry.lock().mark_work_ended(job_id) {
+            self.recount_running_jobs();
+        }
+    }
+
+    fn recount_running_jobs(&self) {
+        for kind in &JOB_KINDS_BY_INDEX {
+            self.slot_usage
+                .set_used_if_disconnected(kind, || self.registry.lock().count_unfinished(kind));
+        }
     }
 
     pub(super) fn abort_job(&self, job_id: &str) -> bool {
@@ -576,6 +617,8 @@ impl WorkerJobs {
         let mut registry = self.registry.lock();
         registry.close_guest_channels();
         let members = registry.abort_non_vm_members();
+        drop(registry);
+        self.recount_running_jobs();
         debug!(members, "session ended; running jobs continue");
     }
 }
@@ -590,6 +633,7 @@ impl Drop for WorkerJobs {
 mod tests {
     use super::*;
     use crate::executor::failure::JobAborted;
+    use crate::worker::slots::JobSlotCounts;
 
     fn registry() -> (JobRegistry, mpsc::UnboundedReceiver<JobDone>) {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
@@ -613,7 +657,8 @@ mod tests {
             base_dir: base.path().to_owned(),
             ..WorkerConfig::default()
         };
-        (WorkerJobs::new(&config), base)
+        let slot_usage = JobSlotCounts::new(1, 1, 0).register_session().usage();
+        (WorkerJobs::new(&config, slot_usage), base)
     }
 
     #[test]
