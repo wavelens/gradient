@@ -30,7 +30,7 @@ use crate::pending_job_input_store_paths::{
 };
 use crate::pending_jobs::PendingJobs;
 use gradient_pool::score::rules::{
-    can_take_chain_step_past_limit, chain_step_skips_throughput_limit,
+    chain_step_skips_throughput_limit, worker_can_take_chain_step_past_limit,
 };
 use gradient_pool::score::weights::{
     CHAIN_STEP_SHARE, ESTIMATED_TIME_POINTS_PER_SEC, MAX_BUSY_WORKER_WAIT_SECONDS,
@@ -1693,7 +1693,7 @@ impl JobTracker {
         let mut scored = Vec::new();
         let mut not_vetoed = 0;
         let chain_steps_past_limit =
-            veto_all_builds && can_take_chain_step_past_limit(worker_ctx, instance);
+            veto_all_builds && worker_can_take_chain_step_past_limit(worker_ctx, instance);
         let eligible = self
             .visible_pending_jobs(kind, authorized, caps)
             .filter(|(_, job)| {

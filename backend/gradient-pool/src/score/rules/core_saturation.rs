@@ -8,7 +8,9 @@ use crate::estimate::MILLISECONDS_PER_SECOND;
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
 use crate::score::context::{InstanceContext, ScoredBuild, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
-use crate::score::weights::{MAX_WORKER_EXTRA_SECONDS, MIN_MARGINAL_THROUGHPUT, REFERENCE_CORES};
+use crate::score::weights::{
+    MAX_CHAIN_STEP_EXTRA_SECONDS, MIN_MARGINAL_THROUGHPUT, REFERENCE_CORES,
+};
 
 pub fn extra_build_throughput_share(running_builds: u32, slowdown_per_extra_build: f64) -> f64 {
     let n = f64::from(running_builds);
@@ -80,7 +82,7 @@ fn parallel_slowdown_seconds(
     Some(build_seconds * (beside_running_builds / alone - 1.0))
 }
 
-pub fn can_take_chain_step_past_limit(
+pub fn worker_can_take_chain_step_past_limit(
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
@@ -100,10 +102,10 @@ pub fn chain_step_skips_throughput_limit(
     worker.metrics.as_ref().is_some_and(|metrics| {
         job.job.build().is_some_and(ScoredBuild::is_chain_step)
             && job.missing_count == 0
-            && can_take_chain_step_past_limit(worker, instance)
+            && worker_can_take_chain_step_past_limit(worker, instance)
             && !job_exceeds_cpu_capacity(metrics, job, instance)
             && parallel_slowdown_seconds(job, metrics, worker, instance)
-                .is_some_and(|seconds| seconds <= MAX_WORKER_EXTRA_SECONDS)
+                .is_some_and(|seconds| seconds <= MAX_CHAIN_STEP_EXTRA_SECONDS)
     })
 }
 
@@ -307,7 +309,7 @@ mod tests {
                 metrics: Some(metrics),
                 ..Default::default()
             };
-            can_take_chain_step_past_limit(&worker, &instance)
+            worker_can_take_chain_step_past_limit(&worker, &instance)
         };
 
         assert!(can_take(worker_with(10, 0)));
