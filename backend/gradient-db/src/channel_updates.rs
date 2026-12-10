@@ -782,7 +782,7 @@ mod tests {
         while let Some(chunk) = stream.next().await {
             bytes.extend_from_slice(&chunk.unwrap());
         }
-        let mut archive = tar::Archive::new(xz2::read::XzDecoder::new(&bytes[..]));
+        let mut archive = tar::Archive::new(zstd::stream::read::Decoder::new(&bytes[..]).unwrap());
         let mut paths: Vec<String> = archive
             .entries()
             .unwrap()
