@@ -265,6 +265,7 @@ async fn d04_an_aborted_build_thaws_when_a_second_evaluation_wants_it() {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .evaluation_status(EvaluationStatus::Failed)
             .derivation(A1)
             .walked()
@@ -282,7 +283,8 @@ async fn d04_an_aborted_build_thaws_when_a_second_evaluation_wants_it() {
             .drv_cached()
             .output(B_OUT)
             .build_status(BuildStatus::Aborted)
-            .evaluation(e2),
+            .evaluation(e2)
+            .with_http_upstream(),
     )
     .await;
     case.override_job(e1, B, |job| job.aborted = true).await;

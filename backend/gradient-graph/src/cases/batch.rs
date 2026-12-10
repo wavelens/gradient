@@ -81,7 +81,7 @@ async fn a_above_a_walked_b(case: &Case, evaluation: EvaluationId) -> Batch {
 #[tokio::test]
 async fn b01_a_first_batch_writes_its_graph_rows_and_leaves_the_unwanted_stub_skipped() {
     let e1 = EvaluationId::now_v7();
-    let case = Case::start(shape().evaluation(e1)).await;
+    let case = Case::start(shape().evaluation(e1).with_http_upstream()).await;
     let gv = case.gv(e1).await;
 
     let report = walk(&case, e1, vec![a_above_b()]).await;
@@ -178,6 +178,7 @@ async fn b03_walking_a_stub_marks_it_walked_and_drops_the_unwalked_inputs_of_its
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(A)
             .walked()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()
@@ -227,7 +228,7 @@ async fn b03_walking_a_stub_marks_it_walked_and_drops_the_unwalked_inputs_of_its
 #[tokio::test]
 async fn b04_a_batch_delivered_twice_changes_only_graph_version() {
     let e1 = EvaluationId::now_v7();
-    let case = Case::start(shape().evaluation(e1)).await;
+    let case = Case::start(shape().evaluation(e1).with_http_upstream()).await;
 
     walk(&case, e1, vec![a_above_b()]).await;
 
@@ -319,6 +320,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(X)
             .walked()
             .entry_point("pkg.x")
@@ -330,6 +332,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
             .derivation(A)
             .job()
             .evaluation(e2)
+            .with_http_upstream()
             .derivation(Y)
             .walked()
             .entry_point("pkg.y")
@@ -341,6 +344,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
             .derivation(A)
             .job()
             .evaluation(e3)
+            .with_http_upstream()
             .derivation(Z)
             .walked()
             .entry_point("pkg.z")
@@ -433,6 +437,7 @@ async fn b08_walked_derivation_build_limits_are_written_onto_its_derivation_row_
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(A)
             .walked()
             .entry_point("pkg.a")
@@ -478,6 +483,7 @@ async fn b09_a_derivation_with_a_stored_output_starts_substituted_and_fetchable(
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .cached_path(B_OUT, "b")
             .references(&[(B_OUT, "b")]),
     )
@@ -526,7 +532,7 @@ async fn b09_a_derivation_with_a_stored_output_starts_substituted_and_fetchable(
 #[tokio::test]
 async fn b10_a_derivation_without_a_stored_output_is_not_substituted() {
     let e1 = EvaluationId::now_v7();
-    let case = Case::start(shape().evaluation(e1)).await;
+    let case = Case::start(shape().evaluation(e1).with_http_upstream()).await;
     let batch = a_above_a_walked_b(&case, e1).await;
 
     case.walk(batch).await;
@@ -641,6 +647,7 @@ async fn b14_walking_a_referenced_derivation_gives_its_referrer_a_runtime_edge()
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(X)
             .walked()
             .entry_point("pkg.x")
@@ -693,6 +700,7 @@ async fn b15_a_batch_writes_no_cache_available_on_a_second_producer_of_a_known_o
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(F1)
             .walked()
             .entry_point("pkg.f1")
@@ -745,7 +753,7 @@ async fn b16_an_empty_batch_changes_nothing() {
 #[tokio::test]
 async fn b17_derivations_walked_in_the_same_batch_are_not_stubbed_and_all_go_to_the_probe() {
     let e1 = EvaluationId::now_v7();
-    let case = Case::start(shape().evaluation(e1)).await;
+    let case = Case::start(shape().evaluation(e1).with_http_upstream()).await;
     let b = walked(B, B_OUT, &[C]);
     let c = walked(C, C_OUT, &[]);
 
@@ -811,6 +819,7 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(A)
             .walked()
             .entry_point("pkg.a")

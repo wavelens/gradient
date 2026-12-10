@@ -12,8 +12,8 @@ use gradient_entity::cluster_job::ClusterJobStatus;
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationKind;
 use gradient_entity::ids::{
-    BuildAttemptId, CacheUpstreamId, ClusterAttemptId, ClusterJobId, ClusterMemberId, CommitId,
-    DerivationFeatureId, DerivationMetricId, DispatchedJobId, DispatchedJobPhaseId,
+    BuildAttemptId, CacheId, CacheUpstreamId, ClusterAttemptId, ClusterJobId, ClusterMemberId,
+    CommitId, DerivationFeatureId, DerivationMetricId, DispatchedJobId, DispatchedJobPhaseId,
     EvalCacheStoreId, EvaluationFlakeInputOverrideId, EvaluationId, EvaluationInputUpdateId,
     EvaluationMetricId, FeatureId, FlakeInputOverrideId, ProjectId, ProjectNixChannelId,
     TaskActionId, TaskId, TaskTriggerId, UserId,
@@ -391,6 +391,17 @@ impl Shape {
             ..Default::default()
         });
         self
+    }
+
+    pub fn with_http_upstream(self) -> Self {
+        self.into_cache(CacheId::now_v7()).upstream(
+            CacheUpstreamId::now_v7(),
+            "https://upstream.example",
+            "upstream-1:key",
+            CacheUpstreamKind::Http,
+            CacheSubscriptionMode::ReadOnly,
+            true,
+        )
     }
 
     pub fn never_copy_to_cache(mut self) -> Self {

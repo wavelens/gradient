@@ -239,6 +239,7 @@ async fn x05_a_later_evaluation_asks_the_probe_again_about_an_earlier_miss() {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(B)
             .walked()
             .job()
@@ -246,7 +247,8 @@ async fn x05_a_later_evaluation_asks_the_probe_again_about_an_earlier_miss() {
             .drv_cached()
             .output(B_OUT)
             .build_status(BuildStatus::Skipped)
-            .evaluation(e2),
+            .evaluation(e2)
+            .with_http_upstream(),
     )
     .await;
     let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
@@ -272,6 +274,7 @@ async fn x05b_aborted_shared_build_forgets_earlier_miss() {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .evaluation_status(EvaluationStatus::Aborted)
             .derivation(B)
             .walked()
@@ -280,7 +283,8 @@ async fn x05b_aborted_shared_build_forgets_earlier_miss() {
             .drv_cached()
             .output(B_OUT)
             .build_status(BuildStatus::Aborted)
-            .evaluation(e2),
+            .evaluation(e2)
+            .with_http_upstream(),
     )
     .await;
     let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
@@ -314,6 +318,7 @@ async fn later_evaluation_keeps_miss_and_probes_shared_build_again() {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .evaluation_status(EvaluationStatus::Building)
             .derivation(B)
             .walked()
@@ -323,7 +328,8 @@ async fn later_evaluation_keeps_miss_and_probes_shared_build_again() {
             .drv_cached()
             .output(B_OUT)
             .build_status(BuildStatus::Queued)
-            .evaluation(e2),
+            .evaluation(e2)
+            .with_http_upstream(),
     )
     .await;
     let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
@@ -362,6 +368,53 @@ async fn later_evaluation_keeps_miss_and_probes_shared_build_again() {
         "after 2: sb(B).probed_at is newer than both evaluations"
     );
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn later_evaluation_without_upstream_marks_shared_build_missed_again() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(B)
+            .walked()
+            .entry_point("pkg.b")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Queued)
+            .evaluation(e2),
+    )
+    .await;
+    let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
+    case.override_sb(B, |build| build.probed_at = Some(before_e2))
+        .await;
+
+    let report = case.walk(case.tasked(e2, walk_of_a(&[B])).await).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.probed, b.status),
+        (true, BuildStatus::Queued),
+        "after 1: sb(B) {{probed, status}}"
+    );
+    assert!(
+        b.probed_at
+            .is_some_and(|answered| answered > gradient_fixtures::test_date()),
+        "after 1: sb(B).probed_at is newer than both evaluations"
+    );
+    assert!(
+        case.ids(&[B])
+            .await
+            .iter()
+            .all(|b| !report.to_probe.contains(b)),
+        "after 1: report.to_probe lacks B: {:?}",
+        report.to_probe
+    );
+    case.zero_drift("step 1").await;
     case.finish().await;
 }
 

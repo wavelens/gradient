@@ -21,6 +21,7 @@ async fn q01_a_build_queues_only_after_the_walk_and_the_probe_answer() {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(X)
             .walked()
             .entry_point("pkg.x")

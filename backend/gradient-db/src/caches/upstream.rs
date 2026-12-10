@@ -159,6 +159,14 @@ pub async fn gradient_proto_upstream_caches_for_project<C: ConnectionTrait>(
 const SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE: &str = "cu.kind = 2 AND cu.mode <> 2 AND cu.active \
      AND cu.url IS NOT NULL AND cu.encrypted_credential IS NULL";
 
+pub fn sql_project_has_usable_upstream_cache(project: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM project_cache oc JOIN cache_upstream cu ON cu.cache = oc.cache \
+         WHERE oc.project = {project} AND oc.mode <> 2 \
+           AND {SQL_WHERE_FOR_UPSTREAM_CACHES_WORKERS_MAY_USE})"
+    )
+}
+
 fn upstream_select_sql(window_minutes: i64, join: &str, filter: &str) -> String {
     format!(
         "SELECT cu.id AS id, cu.url AS url, cu.public_key AS public_key, cu.http1_only AS http1_only, \

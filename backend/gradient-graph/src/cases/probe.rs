@@ -8,16 +8,139 @@ use std::collections::BTreeSet;
 
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
+use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::derivation_dependency::{self, EdgeKind};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{DerivationId, EvaluationId};
+use gradient_entity::ids::{CacheId, CacheUpstreamId, DerivationId, EvaluationId};
+use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
 use super::{
-    A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, F_OUT, F1, F2, R, R_OUT, UNKNOWN_OUT, as_set, drv,
-    narinfo, with_output,
+    A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, R, R_OUT, UNKNOWN_OUT, X,
+    X_OUT, as_set, drv, narinfo, with_attr, with_output,
 };
 use crate::messages::{Transition, UpstreamHit};
+use crate::test_ctx::Batch;
+
+async fn chain_batch(case: &Case, evaluation: EvaluationId, chain: &[(&str, &str)]) -> Batch {
+    let mut derivations = Vec::new();
+    for (derivation_index, (path, output)) in chain.iter().enumerate() {
+        let next_derivation_paths: Vec<&str> = chain
+            .get(derivation_index + 1)
+            .map(|(next, _)| *next)
+            .into_iter()
+            .collect();
+        derivations.push(with_output(drv(path, &next_derivation_paths), output));
+    }
+    derivations[0] = with_attr(derivations[0].clone(), "pkg.top");
+    case.tasked(evaluation, derivations).await
+}
+
+async fn assert_shared_builds_probed_and_wanted(case: &Case, paths: &[&str]) {
+    for path in paths {
+        let build = case.sb(path).await;
+        assert!(
+            build.probed && build.wanted,
+            "{path}: probed and wanted after one walk"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_evaluation_without_upstreams_has_all_builds_wanted_after_one_recompute() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(X)
+            .job()
+            .drv_cached()
+            .build_status(BuildStatus::Skipped),
+    )
+    .await;
+    let chain = [(A, A_OUT), (B, B_OUT), (C, C_OUT), (D, D_OUT), (X, X_OUT)];
+
+    case.walk(chain_batch(&case, e1, &chain).await).await;
+
+    assert_shared_builds_probed_and_wanted(&case, &[A, B, C, D, X]).await;
+    assert_eq!(case.probe_requests(), BTreeSet::new(), "probe requests");
+    assert_eq!(case.queue_state(X).await.0, BuildStatus::Queued, "sb(X)");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_shared_by_a_no_upstream_and_an_upstream_evaluation_keeps_todays_semantics() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e2)
+            .with_http_upstream()
+            .derivation(B)
+            .job()
+            .build_status(BuildStatus::Skipped)
+            .evaluation(e1),
+    )
+    .await;
+
+    case.walk(chain_batch(&case, e1, &[(A, A_OUT), (B, B_OUT)]).await)
+        .await;
+
+    assert!(case.sb(A).await.probed, "sb(A).probed");
+    assert!(!case.sb(B).await.probed, "sb(B).probed");
+    let b = case.db.id_of(B).await;
+    assert!(case.probe_requests().contains(&b), "probe requests hold B");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn upstreams_with_credentials_inactive_or_over_gradient_proto_count_as_no_upstream() {
+    let e1 = EvaluationId::now_v7();
+    let with_credential = CacheUpstreamId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .into_cache(CacheId::now_v7())
+            .upstream(
+                with_credential,
+                "https://credential.example",
+                "credential-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            )
+            .upstream(
+                CacheUpstreamId::now_v7(),
+                "https://inactive.example",
+                "inactive-1:key",
+                CacheUpstreamKind::Http,
+                CacheSubscriptionMode::ReadOnly,
+                false,
+            )
+            .upstream(
+                CacheUpstreamId::now_v7(),
+                "https://proto.example",
+                "proto-1:key",
+                CacheUpstreamKind::GradientProto,
+                CacheSubscriptionMode::ReadOnly,
+                true,
+            ),
+    )
+    .await;
+    case.sql(&format!(
+        "UPDATE cache_upstream SET encrypted_credential = 'c2VjcmV0' WHERE id = '{with_credential}'"
+    ))
+    .await;
+
+    case.walk(chain_batch(&case, e1, &[(A, A_OUT), (B, B_OUT), (C, C_OUT)]).await)
+        .await;
+
+    assert_shared_builds_probed_and_wanted(&case, &[A, B, C]).await;
+    assert_eq!(case.probe_requests(), BTreeSet::new(), "probe requests");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
 
 async fn hit_on_a(case: &Case) -> BTreeSet<DerivationId> {
     case.upstream_hits(&[(A_OUT, narinfo(&[(A_OUT, "a")]))])
@@ -412,6 +535,7 @@ async fn p08_a_probe_answer_leaves_a_stub_unprobed_until_its_walk_is_answered() 
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(A)
             .walked()
             .entry_point("pkg.a")
@@ -742,10 +866,6 @@ async fn p13_upstream_binary_cache_miss_for_entry_build_then_middle_build_gains_
 
 #[tokio::test]
 async fn a_normal_upstream_hit_does_not_replace_a_never_copy_record() {
-    use gradient_entity::cache_upstream::CacheUpstreamKind;
-    use gradient_entity::ids::{CacheId, CacheUpstreamId};
-    use gradient_entity::project_cache::CacheSubscriptionMode;
-
     let (never_copy, normal) = (CacheUpstreamId::now_v7(), CacheUpstreamId::now_v7());
     let second_never_copy_cache_id = CacheUpstreamId::now_v7();
     let case = Case::start(

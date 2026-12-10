@@ -53,7 +53,14 @@ async fn entry_points(case: &Case, evaluation: EvaluationId) -> Vec<(String, Der
 async fn overlapping_walks(e1_first: bool) -> EndState {
     let variant = if e1_first { "a" } else { "b" };
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-    let case = Case::start(shape().evaluation(e1).evaluation(e2)).await;
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .with_http_upstream()
+            .evaluation(e2)
+            .with_http_upstream(),
+    )
+    .await;
     let a_above_b = vec![
         with_attr(with_output(drv(A, &[B]), A_OUT), "pkg.a"),
         with_output(drv(B, &[]), B_OUT),
@@ -159,7 +166,7 @@ async fn o02_a_hit_before_the_dependency_is_walked_is_lost_and_has_to_be_asked_a
     let hit = [(B_OUT, narinfo(&[(B_OUT, "b")]))];
     let walk_of_b = || vec![with_output(drv(B, &[]), B_OUT)];
 
-    let case = Case::start(walked_a_above_a_stub(e1)).await;
+    let case = Case::start(walked_a_above_a_stub(e1).with_http_upstream()).await;
     case.upstream_hits(&hit).await;
     case.zero_drift("a step 1").await;
     let report = case.walk(case.tasked(e1, walk_of_b()).await).await;
@@ -183,7 +190,7 @@ async fn o02_a_hit_before_the_dependency_is_walked_is_lost_and_has_to_be_asked_a
     case.zero_drift("a step 2").await;
     case.finish().await;
 
-    let case = Case::start(walked_a_above_a_stub(e1)).await;
+    let case = Case::start(walked_a_above_a_stub(e1).with_http_upstream()).await;
     case.walk(case.tasked(e1, walk_of_b()).await).await;
     case.zero_drift("b step 1").await;
     case.upstream_hits(&hit).await;

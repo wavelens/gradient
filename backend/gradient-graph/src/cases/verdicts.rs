@@ -509,6 +509,7 @@ async fn probed_above_a_cut_off_subtree(e1: EvaluationId) -> Case {
     let case = Case::start(
         shape()
             .evaluation(e1)
+            .with_http_upstream()
             .derivation(A)
             .walked()
             .with_verified_serialized_derivation_hash_for_dependent_output_paths()

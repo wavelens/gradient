@@ -41,9 +41,11 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
             .evaluation(e1)
             .into_cache(c1)
             .keyed(Case::key())
+            .with_http_upstream()
             .evaluation(e2)
             .into_cache(c2)
-            .keyed(Case::key()),
+            .keyed(Case::key())
+            .with_http_upstream(),
     )
     .await;
     let (caches_of_e1, caches_of_e2) = (
