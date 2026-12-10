@@ -41,7 +41,7 @@ pub(crate) struct UpstreamTally {
 }
 
 pub(crate) fn planned_targets(plan: &ProbePlan) -> BTreeMap<EvaluationId, BTreeSet<String>> {
-    plan.rounds
+    plan.upstream_cache_queries
         .iter()
         .map(|(evaluation, targets)| {
             (

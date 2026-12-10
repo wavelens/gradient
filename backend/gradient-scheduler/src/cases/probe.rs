@@ -13,9 +13,11 @@ use gradient_entity::cache_upstream::{self, CacheUpstreamKind};
 use gradient_entity::derivation_build;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::evaluation_message::MessageLevel;
-use gradient_entity::ids::{CacheId, CacheUpstreamId, DerivationId, EvaluationId};
+use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
+
+use crate::probe::{PROBE_BATCH, PROBE_IN_FLIGHT};
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, D, D_OUT, N, N_OUT, S,
@@ -79,7 +81,7 @@ async fn p01_planning_keeps_wanted_unprobed_builds_and_drops_stubs_and_cached_ou
 }
 
 #[tokio::test]
-async fn p02_dependencies_join_the_round_unless_answered_or_cache_available() {
+async fn p02_dependencies_are_asked_in_the_same_pass_unless_answered_or_cache_available() {
     let e1 = EvaluationId::now_v7();
     let u1 = UpstreamServer::start().await;
     let given = shape()
@@ -114,12 +116,13 @@ async fn p02_dependencies_join_the_round_unless_answered_or_cache_available() {
         .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
     let case = SchedulerCase::start(given).await;
 
-    let plan = case.plan_probes(&[A]).await;
+    case.probe_pass_requesting(&[A]).await;
     assert_eq!(
-        planned_targets(&plan),
-        targets(&[(e1, &[A_OUT, B_OUT])]),
-        "after 1: result.targets"
+        u1.narinfo_lookups().await,
+        2,
+        "after 1: A_OUT and B_OUT asked, C_OUT and D_OUT not"
     );
+    assert!(case.sb(B).await.probed, "after 1: sb(B).probed");
     case.check("step 1").await;
 
     case.finish().await;
@@ -199,18 +202,8 @@ async fn p04_a_404_from_every_upstream_is_a_final_miss() {
         .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true)
         .http_upstream(&u2, CacheSubscriptionMode::ReadWrite, true);
     let case = SchedulerCase::start(given).await;
-    let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
 
-    let plan = case.plan_probes(&[A]).await;
-    assert_eq!(
-        plan.asked
-            .iter()
-            .copied()
-            .collect::<BTreeSet<DerivationId>>(),
-        BTreeSet::from([a, b]),
-        "after 1: plan.asked"
-    );
-    case.probe_round(&[A]).await;
+    case.probe_pass_requesting(&[A]).await;
     let shared_a = case.sb(A).await;
     assert_eq!(
         (build_state(&shared_a), shared_a.blocking_deps),
@@ -878,7 +871,7 @@ async fn p16_upstream_probe_sweep_returns_walked_unprobed_shared_builds_named_by
 }
 
 #[tokio::test]
-async fn p17_a_build_is_queued_once_its_own_rounds_answered_not_after_the_whole_probe_round() {
+async fn p17_a_build_two_projects_name_is_queued_once_the_upstreams_of_both_missed() {
     let older = EvaluationId::now_v7();
     let newer = EvaluationId::now_v7();
     assert!(older < newer, "evaluation ids grow with time");
@@ -897,11 +890,6 @@ async fn p17_a_build_is_queued_once_its_own_rounds_answered_not_after_the_whole_
             "after 1: sb({path}) once every round answered"
         );
     }
-    let (b_probed_at, c_probed_at) = (case.sb(B).await.probed_at, case.sb(C).await.probed_at);
-    assert!(
-        b_probed_at < c_probed_at,
-        "after 1: B is answered before the older evaluation answers for C: {b_probed_at:?} {c_probed_at:?}"
-    );
     case.check("step 1").await;
 
     case.finish().await;
@@ -958,4 +946,123 @@ fn two_projects_sharing(
         .job()
         .into_cache(CacheId::now_v7())
         .http_upstream(newer_upstream, CacheSubscriptionMode::ReadWrite, true)
+}
+
+#[tokio::test]
+async fn p19_a_deep_all_miss_chain_is_asked_about_every_level_in_one_pass() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    let (chain, levels, _) = build_derivation_chain(e1, 6);
+    let case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
+        &u1,
+        CacheSubscriptionMode::ReadWrite,
+        true,
+    ))
+    .await;
+
+    case.probe_pass_requesting(&[&levels[0]]).await;
+    assert_eq!(
+        u1.narinfo_lookups().await,
+        6,
+        "after 1: one lookup per level"
+    );
+    for level in &levels {
+        assert!(case.sb(level).await.probed, "after 1: sb({level}).probed");
+    }
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p20_a_hit_near_the_top_stops_lookups_below_it_beyond_the_window() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    let (chain, levels, outputs) = build_derivation_chain(e1, 3000);
+    u1.hit(&outputs[0], "l0", &[]).await;
+    let case = SchedulerCase::start(chain.into_cache(CacheId::now_v7()).http_upstream(
+        &u1,
+        CacheSubscriptionMode::ReadWrite,
+        true,
+    ))
+    .await;
+
+    case.probe_pass_requesting(&[&levels[0]]).await;
+    assert!(
+        case.sb(&levels[0]).await.cache_available,
+        "after 1: sb(L0).cache_available"
+    );
+    let lookups = u1.narinfo_lookups().await;
+    assert!(
+        lookups <= 1 + PROBE_IN_FLIGHT * PROBE_BATCH,
+        "after 1: lookups stop below the hit, got {lookups}"
+    );
+    assert!(
+        !case.sb(&levels[1]).await.wanted,
+        "after 1: nothing below a hit becomes wanted"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p21_a_timed_out_path_stays_unprobed() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.silent(B_OUT).await;
+    let given = unprobed_chain(e1)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+
+    case.probe_pass_requesting(&[A]).await;
+    assert_eq!(
+        (case.sb(A).await.probed, case.sb(B).await.probed),
+        (true, false),
+        "after 1: sb(A).probed, sb(B).probed"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p22_with_two_upstreams_a_miss_is_recorded_only_after_both_missed() {
+    let e1 = EvaluationId::now_v7();
+    let (u1, u2) = (UpstreamServer::start().await, UpstreamServer::start().await);
+    u2.silent(A_OUT).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(A, A_OUT)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true)
+        .http_upstream(&u2, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+
+    case.probe_pass_requesting(&[A]).await;
+    assert!(!case.sb(A).await.probed, "after 1: sb(A).probed");
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+fn build_derivation_chain(e1: EvaluationId, length: usize) -> (Shape, Vec<String>, Vec<String>) {
+    let levels: Vec<String> = (0..length).map(|k| format!("{k:032}-l{k}.drv")).collect();
+    let outputs: Vec<String> = (0..length).map(|k| format!("{k:031}z")).collect();
+    let mut given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(&levels[0], &outputs[0]);
+    for (level, output) in levels.iter().zip(&outputs).skip(1) {
+        given = given
+            .depends_on(level)
+            .derivation(level)
+            .walked()
+            .drv_cached()
+            .job()
+            .output(output)
+            .build_status(BuildStatus::Skipped);
+    }
+    (given, levels, outputs)
 }

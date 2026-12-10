@@ -450,6 +450,12 @@ impl SchedulerCase {
         self.probe.round(ids).await.expect("the probe round runs");
     }
 
+    pub async fn probe_pass_requesting(&self, paths: &[&str]) {
+        let ids = self.derivation_ids(paths).await;
+        self.ctx.memory.probe_requests.send(ids);
+        self.probe.probe_pass().await.expect("the probe pass runs");
+    }
+
     pub async fn probe_round_mapped(&self, mapping: Arc<dyn StorePathMapping>, paths: &[&str]) {
         let mut ctx = self.ctx.clone();
         ctx.store_path_mapping = mapping;

@@ -179,6 +179,16 @@ impl UpstreamServer {
             .await;
     }
 
+    pub async fn narinfo_lookups(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .expect("the upstream records its requests")
+            .iter()
+            .filter(|request| request.url.path().ends_with(".narinfo"))
+            .count()
+    }
+
     pub async fn forget_answers(&self) {
         self.server.reset().await;
     }

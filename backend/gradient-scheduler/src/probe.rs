@@ -8,11 +8,13 @@
 //! its batch landing. Probing is HTTP and must stay off every graph path. A network round trip
 //! would otherwise hold the single graph writer's transaction.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::StorePath;
 use gradient_graph::Graph;
@@ -20,8 +22,8 @@ use gradient_types::*;
 use gradient_util::supervision::{Pass, PassError};
 use sea_orm::sea_query::Query;
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, RelationTrait,
+    ColumnTrait, Condition, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait, RelationTrait,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -29,7 +31,8 @@ use tracing::debug;
 
 use crate::eval::{EvaluationUpstreams, ProbeAnswer};
 
-const PROBE_BATCH: usize = 256;
+pub(crate) const PROBE_BATCH: usize = 256;
+pub(crate) const PROBE_IN_FLIGHT: usize = 4;
 
 const PROBE_SWEEP: Duration = Duration::from_secs(60);
 const PROBE_DESCENT: Duration = Duration::from_secs(60);
@@ -45,7 +48,7 @@ pub(crate) struct UpstreamProbe {
     wake: Arc<Notify>,
     inbox: Inbox,
     swept: Mutex<Instant>,
-    failed_probe_build_ids: Mutex<HashSet<DerivationId>>,
+    unprobed_build_ids: Mutex<HashSet<DerivationId>>,
 }
 
 impl UpstreamProbe {
@@ -59,104 +62,211 @@ impl UpstreamProbe {
             wake: db.memory.probe_requests.wake(),
             inbox: Mutex::new(db.memory.probe_requests.take_inbox()),
             swept: Mutex::new(Instant::now()),
-            failed_probe_build_ids: Mutex::default(),
+            unprobed_build_ids: Mutex::default(),
         }
     }
 
-    async fn probe_pass(&self) -> Result<()> {
+    pub(crate) async fn probe_pass(&self) -> Result<()> {
         let started = Instant::now();
-        let mut requested = drain_requests(&self.inbox).await;
-        requested.extend(self.failed_probe_build_ids.lock().await.drain());
-        let mut sweeping = requested.is_empty() && sweep_due(&self.swept).await;
-        let mut swept_up_to = None;
+        let mut requested: Vec<DerivationId> =
+            drain_requests(&self.inbox).await.into_iter().collect();
+        requested.extend(self.unprobed_build_ids.lock().await.drain());
+        if requested.is_empty() && sweep_due(&self.swept).await {
+            requested = all_unanswered_need_ids(&self.db).await?;
+        }
+        requested.sort_unstable();
+        requested.dedup();
 
-        loop {
-            if requested.is_empty() && sweeping {
-                let page = unanswered_need(&self.db, swept_up_to).await?;
-                sweeping = page.len() == PROBE_BATCH;
-                swept_up_to = page.last().copied();
-                requested.extend(page);
-            }
-            if requested.is_empty() {
-                return Ok(());
-            }
-
-            let mut shared_builds: Vec<DerivationId> = requested.drain().collect();
-            shared_builds.sort_unstable();
-            if let Err(e) = self.probe_round(shared_builds.clone()).await {
-                self.failed_probe_build_ids
-                    .lock()
-                    .await
-                    .extend(shared_builds);
+        let mut queue = BuildQueue::default();
+        match wanted_uncached(&self.db, &requested).await {
+            Ok(roots) => queue.push_roots(roots),
+            Err(e) => {
+                self.unprobed_build_ids.lock().await.extend(requested);
                 return Err(e);
             }
-            if started.elapsed() > PROBE_DESCENT {
-                return Ok(());
+        }
+
+        let mut in_flight = FuturesUnordered::new();
+        let mut first_error = None;
+        loop {
+            while first_error.is_none()
+                && in_flight.len() < PROBE_IN_FLIGHT
+                && started.elapsed() < PROBE_DESCENT
+            {
+                let chunk = queue.next_chunk(PROBE_BATCH);
+                if chunk.is_empty() {
+                    break;
+                }
+                match load_unprobed_dependency_pairs(&self.db, &chunk).await {
+                    Ok(pairs) => queue.push_dependencies(pairs),
+                    Err(e) => {
+                        self.unprobed_build_ids.lock().await.extend(chunk);
+                        first_error = Some(e);
+                        break;
+                    }
+                }
+                in_flight.push(async move {
+                    let all_hit = self.probe_chunk(&chunk).await;
+                    (chunk, all_hit)
+                });
             }
 
-            requested = drain_requests(&self.inbox).await;
+            let Some((chunk, all_hit)) = in_flight.next().await else {
+                break;
+            };
+            match all_hit {
+                Ok(hits) => queue.record_hits(hits),
+                Err(e) => {
+                    self.unprobed_build_ids.lock().await.extend(chunk);
+                    first_error.get_or_insert(e);
+                }
+            }
         }
+
+        self.unprobed_build_ids
+            .lock()
+            .await
+            .extend(queue.take_unasked_builds());
+        first_error.map_or(Ok(()), Err)
     }
 
-    async fn probe_round(&self, shared_builds: Vec<DerivationId>) -> Result<()> {
-        let mut targets = wanted_uncached(&self.db, &shared_builds).await?;
-        targets.extend(unprobed_dependencies(&self.db, &targets).await?);
-        let mut plan = plan_probes(&self.db, &targets).await?;
-        plan.rounds
+    async fn probe_chunk(&self, shared_builds: &[DerivationId]) -> Result<Vec<DerivationId>> {
+        let mut plan = plan_probes(&self.db, shared_builds).await?;
+        plan.upstream_cache_queries
             .sort_unstable_by_key(|(a, _)| std::cmp::Reverse(a.id));
         let mut progress = ProbeProgress::new(&plan);
-        self.mark_answered(&mut progress).await?;
-        for (evaluation, targets) in &plan.rounds {
-            let mut upstreams = EvaluationUpstreams::load(&self.db, evaluation).await;
+        let mut hits = HashMap::new();
+        for (evaluation, targets) in &plan.upstream_cache_queries {
             let outputs_missing_from_upstream_cache: Vec<StorePath> = targets
                 .iter()
                 .filter(|path| !progress.found_outputs.contains(path.hash()))
                 .cloned()
                 .collect();
-            for chunk in outputs_missing_from_upstream_cache.chunks(PROBE_BATCH) {
-                let answer = match upstreams.as_mut() {
-                    Some(upstreams) => {
-                        upstreams
-                            .probe(
-                                &self.db,
-                                &self.store_path_mapping,
-                                &self.user_supplied_url_http_client,
-                                &self.upstream_query,
-                                chunk.to_vec(),
-                            )
-                            .await
-                    }
-                    None => ProbeAnswer::unanswered_for(chunk),
-                };
-                debug!(
-                    hits = answer.hits.len(),
-                    unanswered = answer.unanswered.len(),
-                    asked = chunk.len(),
-                    "upstream probe round"
-                );
-                progress.record(chunk, &answer);
-                if !answer.hits.is_empty() {
-                    self.graph
-                        .upstream_hits(answer.hits)
+            let asked = outputs_missing_from_upstream_cache.len();
+            let answer = match EvaluationUpstreams::load(&self.db, evaluation).await {
+                Some(mut upstreams) => {
+                    upstreams
+                        .probe(
+                            &self.db,
+                            &self.store_path_mapping,
+                            &self.user_supplied_url_http_client,
+                            &self.upstream_query,
+                            outputs_missing_from_upstream_cache,
+                        )
                         .await
-                        .context("apply what the upstream probe found")?;
                 }
-                self.mark_answered(&mut progress).await?;
+                None => ProbeAnswer::unanswered_for(&outputs_missing_from_upstream_cache),
+            };
+            debug!(
+                hits = answer.hits.len(),
+                unanswered = answer.unanswered.len(),
+                asked,
+                "upstream probe chunk"
+            );
+            progress.record(&answer);
+            hits.extend(answer.hits);
+        }
+
+        if !hits.is_empty() {
+            self.graph
+                .upstream_hits(hits)
+                .await
+                .context("apply what the upstream probe found")?;
+        }
+        let all_hit = progress.builds_with_all_hits();
+        let answered = progress.take_answered_builds();
+        if !answered.is_empty() {
+            self.graph
+                .upstream_probed(answered)
+                .await
+                .context("record the shared builds the upstream caches answered for")?;
+        }
+
+        Ok(all_hit)
+    }
+}
+
+#[derive(Debug, Default)]
+struct BuildQueue {
+    waiting: VecDeque<DerivationId>,
+    parents: HashMap<DerivationId, Vec<DerivationId>>,
+    seen: HashSet<DerivationId>,
+    hits: HashSet<DerivationId>,
+}
+
+impl BuildQueue {
+    fn push_roots(&mut self, roots: Vec<DerivationId>) {
+        for root in roots {
+            if self.seen.insert(root) {
+                self.waiting.push_back(root);
+            }
+        }
+    }
+
+    fn push_dependencies(&mut self, pairs: Vec<(DerivationId, DerivationId)>) {
+        for (parent, dependency) in pairs {
+            self.parents.entry(dependency).or_default().push(parent);
+            if self.seen.insert(dependency) {
+                self.waiting.push_back(dependency);
+            }
+        }
+    }
+
+    fn next_chunk(&mut self, size: usize) -> Vec<DerivationId> {
+        let mut unneeded_by_build = HashMap::new();
+        let mut chunk = Vec::new();
+        while chunk.len() < size
+            && let Some(build) = self.waiting.pop_front()
+        {
+            if !self.all_parents_cached(build, &mut unneeded_by_build) {
+                chunk.push(build);
             }
         }
 
-        Ok(())
+        chunk
     }
 
-    async fn mark_answered(&self, progress: &mut ProbeProgress) -> Result<()> {
-        let answered = progress.take_answered_builds();
-        if answered.is_empty() {
-            return Ok(());
+    fn record_hits(&mut self, hits: Vec<DerivationId>) {
+        self.hits.extend(hits);
+    }
+
+    fn take_unasked_builds(self) -> Vec<DerivationId> {
+        self.waiting.into()
+    }
+
+    // A parent that a lookup queried before that hit can still miss. The dependencies of that
+    // parent are also not needed, so the check can trace back to a hit instead of stopping at the
+    // direct parent.
+    fn all_parents_cached(
+        &self,
+        build: DerivationId,
+        unneeded_by_build: &mut HashMap<DerivationId, bool>,
+    ) -> bool {
+        let mut stack = vec![build];
+        while let Some(&top) = stack.last() {
+            if unneeded_by_build.contains_key(&top) {
+                stack.pop();
+                continue;
+            }
+            let parents = self.parents.get(&top).map_or(&[][..], Vec::as_slice);
+            let unresolved: Vec<DerivationId> = parents
+                .iter()
+                .filter(|p| !self.hits.contains(p) && !unneeded_by_build.contains_key(p))
+                .copied()
+                .collect();
+            if unresolved.is_empty() {
+                let unneeded = !parents.is_empty()
+                    && parents
+                        .iter()
+                        .all(|p| self.hits.contains(p) || unneeded_by_build[p]);
+                unneeded_by_build.insert(top, unneeded);
+                stack.pop();
+            } else {
+                stack.extend(unresolved);
+            }
         }
-        self.graph
-            .upstream_probed(answered)
-            .await
-            .context("record the shared builds the upstream caches answered for")
+
+        unneeded_by_build[&build]
     }
 }
 
@@ -241,15 +351,26 @@ fn unanswered_need_query(after: Option<DerivationId>) -> sea_orm::Select<EDeriva
         .limit(PROBE_BATCH as u64)
 }
 
+async fn all_unanswered_need_ids(db: &WorkerDb) -> Result<Vec<DerivationId>> {
+    let mut need = Vec::new();
+    loop {
+        let page = unanswered_need(db, need.last().copied()).await?;
+        let last_page = page.len() < PROBE_BATCH;
+        need.extend(page);
+        if last_page {
+            return Ok(need);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ProbePlan {
-    pub rounds: Vec<(MEvaluation, Vec<StorePath>)>,
+    pub upstream_cache_queries: Vec<(MEvaluation, Vec<StorePath>)>,
     pub asked: Vec<DerivationId>,
     pub owners: HashMap<String, Vec<DerivationId>>,
 }
 
 struct ProbeProgress {
-    unasked_round_count_by_output: HashMap<String, usize>,
     unanswered_outputs: HashSet<String>,
     found_outputs: HashSet<String>,
     unmarked_outputs_by_build: HashMap<DerivationId, Vec<String>>,
@@ -257,12 +378,6 @@ struct ProbeProgress {
 
 impl ProbeProgress {
     fn new(plan: &ProbePlan) -> Self {
-        let mut unasked_round_count_by_output: HashMap<String, usize> = HashMap::new();
-        for path in plan.rounds.iter().flat_map(|(_, targets)| targets) {
-            *unasked_round_count_by_output
-                .entry(path.hash().to_owned())
-                .or_default() += 1;
-        }
         let mut unmarked_outputs_by_build: HashMap<DerivationId, Vec<String>> =
             plan.asked.iter().map(|d| (*d, Vec::new())).collect();
         for (hash, owners) in &plan.owners {
@@ -274,31 +389,28 @@ impl ProbeProgress {
         }
 
         Self {
-            unasked_round_count_by_output,
             unanswered_outputs: HashSet::new(),
             found_outputs: HashSet::new(),
             unmarked_outputs_by_build,
         }
     }
 
-    fn record(&mut self, asked: &[StorePath], answer: &ProbeAnswer) {
-        for path in asked {
-            if let Some(count) = self.unasked_round_count_by_output.get_mut(path.hash()) {
-                *count = count.saturating_sub(1);
-            }
-        }
+    fn record(&mut self, answer: &ProbeAnswer) {
         self.found_outputs.extend(answer.hits.keys().cloned());
         self.unanswered_outputs
             .extend(answer.unanswered.iter().cloned());
     }
 
     fn is_answered(&self, hash: &str) -> bool {
-        self.found_outputs.contains(hash)
-            || (self
-                .unasked_round_count_by_output
-                .get(hash)
-                .is_none_or(|count| *count == 0)
-                && !self.unanswered_outputs.contains(hash))
+        self.found_outputs.contains(hash) || !self.unanswered_outputs.contains(hash)
+    }
+
+    fn builds_with_all_hits(&self) -> Vec<DerivationId> {
+        self.unmarked_outputs_by_build
+            .iter()
+            .filter(|(_, outputs)| outputs.iter().all(|hash| self.found_outputs.contains(hash)))
+            .map(|(build, _)| *build)
+            .collect()
     }
 
     fn take_answered_builds(&mut self) -> Vec<DerivationId> {
@@ -340,43 +452,40 @@ async fn wanted_uncached(
     )
 }
 
-/// A miss makes all dependencies of the shared build needed. Asking for them in the same round
-/// saves the probe a round per closure level, and only the dependencies of a hit go unused.
-async fn unprobed_dependencies(
-    db: &WorkerDb,
-    shared_builds: &[DerivationId],
-) -> Result<Vec<DerivationId>> {
-    let mut dependencies: Vec<DerivationId> =
-        gradient_db::fetch_in_chunks(shared_builds, |chunk| async move {
-            EDerivationDependency::find()
-                .filter(CDerivationDependency::Derivation.is_in(chunk))
-                .all(db)
-                .await
-        })
-        .await
-        .context("load the dependencies of the probed shared builds")?
-        .into_iter()
-        .map(|e| e.dependency)
-        .collect();
-    dependencies.sort_unstable();
-    dependencies.dedup();
+gradient_db::sql! {
+    UNPROBED_UNCACHED_DEPENDENCY_EDGES_QUERY = r#"
+SELECT e.derivation AS parent, e.dependency
+FROM derivation_dependency e
+JOIN derivation_build dep ON dep.derivation = e.dependency
+WHERE e.derivation = ANY($1::uuid[])
+  AND NOT dep.probed AND NOT dep.cache_available
+"#,
+        params = [DerivationIds(64)];
+}
 
-    Ok(
-        gradient_db::fetch_in_chunks(&dependencies, |chunk| async move {
-            EDerivationBuild::find()
-                .filter(CDerivationBuild::Derivation.is_in(chunk))
-                .filter(CDerivationBuild::Probed.eq(false))
-                .filter(CDerivationBuild::CacheAvailable.eq(false))
-                .all(db)
-                .await
-        })
+#[derive(FromQueryResult)]
+struct DependencyEdgeRow {
+    parent: DerivationId,
+    dependency: DerivationId,
+}
+
+async fn load_unprobed_dependency_pairs(
+    db: &WorkerDb,
+    parents: &[DerivationId],
+) -> Result<Vec<(DerivationId, DerivationId)>> {
+    Ok(gradient_db::fetch_in_chunks(parents, |chunk| async move {
+        let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
+        DependencyEdgeRow::find_by_statement(
+            UNPROBED_UNCACHED_DEPENDENCY_EDGES_QUERY.bind([ids.into()]),
+        )
+        .all(db)
         .await
-        .context("load which dependencies the upstream probe has not answered")?
-        .into_iter()
-        .map(|a| a.derivation)
-        .filter(|d| !shared_builds.contains(d))
-        .collect(),
-    )
+    })
+    .await
+    .context("load the dependencies of the probed shared builds")?
+    .into_iter()
+    .map(|edge| (edge.parent, edge.dependency))
+    .collect())
 }
 
 pub(crate) async fn plan_probes(
@@ -432,7 +541,7 @@ pub(crate) async fn plan_probes(
         .copied()
         .filter(|d| recorded.contains(d) && !unaskable.contains(d))
         .collect();
-    plan.rounds = by_evaluation
+    plan.upstream_cache_queries = by_evaluation
         .into_values()
         .map(|(evaluation, targets)| (evaluation, targets.into_values().collect()))
         .collect();
@@ -528,12 +637,13 @@ async fn load_project_ids_for_evaluations(
 #[cfg(test)]
 impl UpstreamProbe {
     pub(crate) async fn round(&self, shared_builds: Vec<DerivationId>) -> Result<()> {
-        self.probe_round(shared_builds).await
+        let roots = wanted_uncached(&self.db, &shared_builds).await?;
+        self.probe_chunk(&roots).await.map(|_| ())
     }
 
     pub(crate) async fn sweep(&self) -> Result<()> {
         let need = unanswered_need(&self.db, None).await?;
-        self.probe_round(need).await
+        self.probe_chunk(&need).await.map(|_| ())
     }
 }
 
@@ -543,7 +653,10 @@ pub(crate) async fn planned_round(
     shared_builds: &[DerivationId],
 ) -> Result<ProbePlan> {
     let mut targets = wanted_uncached(db, shared_builds).await?;
-    targets.extend(unprobed_dependencies(db, &targets).await?);
+    let pairs = load_unprobed_dependency_pairs(db, &targets).await?;
+    targets.extend(pairs.into_iter().map(|(_, dependency)| dependency));
+    targets.sort_unstable();
+    targets.dedup();
     plan_probes(db, &targets).await
 }
 
@@ -555,7 +668,7 @@ mod tests {
     fn a_shared_build_with_an_unanswered_output_is_asked_again() {
         let (silent, missed) = (DerivationId::now_v7(), DerivationId::now_v7());
         let plan = ProbePlan {
-            rounds: Vec::new(),
+            upstream_cache_queries: Vec::new(),
             asked: vec![silent, missed],
             owners: HashMap::from([
                 ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), vec![silent]),
@@ -564,19 +677,50 @@ mod tests {
         };
 
         let mut progress = ProbeProgress::new(&plan);
-        progress.record(
-            &[],
-            &ProbeAnswer {
-                hits: HashMap::new(),
-                unanswered: HashSet::from(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()]),
-            },
-        );
+        progress.record(&ProbeAnswer {
+            hits: HashMap::new(),
+            unanswered: HashSet::from(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()]),
+        });
 
         assert_eq!(
             progress.take_answered_builds(),
             vec![missed],
             "only a miss every upstream answered is a reason to build"
         );
+    }
+
+    #[test]
+    fn a_build_whose_every_parent_hit_is_dropped_and_a_root_never() {
+        let [a, b, c, x] = [(); 4].map(|_| DerivationId::now_v7());
+        let mut queue = BuildQueue::default();
+        queue.push_roots(vec![a]);
+        queue.push_dependencies(vec![(a, b), (a, c), (x, c)]);
+        queue.record_hits(vec![a]);
+        assert_eq!(queue.next_chunk(256), vec![a, c]);
+    }
+
+    #[test]
+    fn a_build_below_a_miss_that_a_hit_made_unneeded_is_dropped() {
+        let [a, b, c, d] = [(); 4].map(|_| DerivationId::now_v7());
+        let mut queue = BuildQueue::default();
+        queue.push_roots(vec![a]);
+        assert_eq!(queue.next_chunk(256), vec![a]);
+        queue.push_dependencies(vec![(a, b)]);
+        assert_eq!(queue.next_chunk(256), vec![b]);
+        queue.push_dependencies(vec![(b, c), (c, d)]);
+        queue.record_hits(vec![a]);
+        assert_eq!(queue.next_chunk(256), Vec::<DerivationId>::new());
+    }
+
+    #[test]
+    fn a_dependency_named_twice_is_queued_once_and_chunks_keep_their_size() {
+        let [a, b, c] = [(); 3].map(|_| DerivationId::now_v7());
+        let mut queue = BuildQueue::default();
+        queue.push_roots(vec![a, b]);
+        queue.push_dependencies(vec![(a, c), (b, c)]);
+        assert_eq!(queue.next_chunk(2), vec![a, b]);
+        assert_eq!(queue.next_chunk(2), vec![c]);
+        assert_eq!(queue.next_chunk(2), Vec::<DerivationId>::new());
     }
 
     #[tokio::test]

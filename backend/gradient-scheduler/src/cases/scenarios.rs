@@ -109,7 +109,8 @@ async fn z01_an_evaluation_runs_from_the_queue_to_completed_with_a_leaf_built_mi
         )],
     )
     .await;
-    case.probe_round(&[&derivation_a_drv_base_store_path]).await;
+    case.probe_pass_requesting(&[&derivation_a_drv_base_store_path])
+        .await;
     let sb_a = case.sb(&derivation_a_drv_base_store_path).await;
     assert_eq!(
         (sb_a.status, sb_a.probed, sb_a.blocking_deps),

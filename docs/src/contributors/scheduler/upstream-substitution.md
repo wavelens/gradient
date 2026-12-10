@@ -26,29 +26,31 @@ Probe work happens over HTTP, in `gradient-scheduler/src/probe.rs`. The loop is 
 | `PROBE_TICK` | 1 s | Pass interval while no request arrived |
 | `PROBE_BUDGET` | 120 s | Supervision budget of one pass |
 | `PROBE_DESCENT` | 60 s | A pass will stop descending after this. The rest must wait for the next tick |
-| `PROBE_BATCH` | 256 | Outputs per request round, and rows per recovery check |
+| `PROBE_BATCH` | 256 | Shared builds per chunk and lines per recovery check |
+| `PROBE_IN_FLIGHT` | 4 | Chunks waiting for upstream answers at once |
 | `PROBE_SWEEP` | 60 s | Recovery check interval, only on an idle tick |
 
 - **Requests:** probe work enters through an in-memory channel (`ProbeRequests`). Batch recording must enqueue every shared build the batch walked, plus the needs-build marks the batch moved. The transition emitter (`gradient-db/src/status/effects.rs`) and the graph writer after `UpstreamHits` / `UpstreamProbed` enqueue as well.
 - **Wake-Up:** requests inside a graph transaction stay staged until the commit. The commit can then wake the loop without waiting for the tick.
-- **Descent:** each round answer can update the needs-build marks and hand back the next level directly. One pass can follow the closure down instead of one level per tick.
-- **Look-Ahead:** a round can also ask about the unanswered dependencies of the wanted shared builds. A miss makes these dependencies needed, and the next level then costs no extra round. Only the dependencies of an upstream hit go unused.
+- **Descent:** a pass can walk the closure top-down. The loop can read the unanswered dependencies of each chunk before an answer can arrive. Those dependencies join the queue as later chunks. Up to `PROBE_IN_FLIGHT` chunks can wait for an answer at the same time.
+- **Hits:** a shared build with every output in an upstream cache can stop the descent below it. The queue can drop a dependency once every parent above it hit. Parents that missed while the hit was still in flight count as covered by that hit. Requested shared builds always stay in the queue.
+- **Carry-Over:** the next pass can start with the shared builds still queued when `PROBE_DESCENT` ended and with the shared builds of a failed chunk.
 - **Recovery check:** every walked shared build needing a build, with `probed = false` set. The check must cover a process stopped between a commit and the channel send.
 - **Retry:** `probed` and `probed_at` hold the answer. A user retry of a build and evaluation retries that keep the entry points clear the flag on every requeued shared build with no output in any cache. The probe can then ask again. Evaluation retries that did not finish listing entry points evaluate again from the start. All other evaluation retries inherit the entry points. Evaluation retries that evaluate from the start clear only an upstream miss older than one hour.
 - **Stale Miss:** an upstream cache can gain a missed path later. Every other requeue can clear the flag on a miss older than one hour.
 
-## One Round
+## One Chunk
 
-Two functions handle the round. `plan_probes` build the plan, `probe_round` apply it.
+Two functions handle one chunk. `plan_probes` can build the plan, and `probe_chunk` can apply it.
 
-1. Keep every wanted shared build without an answer (`wanted`, `probed = false`). Add dependencies that lack an answer and that no cache hold.
+1. All requested shared builds that are wanted and not in any cache form the start of the pass. Dependencies join later chunks through the queue.
 2. Drop each shared build without `derivation_output` rows. These unwalked stubs remain unanswered until a later batch walk the stub and send it again.
 3. Skip outputs already stored in our cache (a `cached_path` row of the hash with a `file_hash`) or with an `external_url`.
 4. Group the remaining outputs by the evaluation that name the shared build (`build_job`). The project of that evaluation pick the upstream caches.
 5. `EvaluationUpstreams` (`gradient-scheduler/src/eval.rs`) can load the project and the store path mapping once per evaluation. Evaluations are asked newest first.
-6. Request the `<hash>.narinfo` for each output in chunks of `PROBE_BATCH` (256) outputs. Each chunk can read the upstream caches again and write `upstream_metric`.
-7. Send the hits of each chunk as a `GraphMsg::UpstreamHits` message. Then send a `GraphMsg::UpstreamProbed` message for every shared build with all outputs answered by all its evaluations, hit or miss.
-8. Shared builds with an output that got [no answer](#no-answer) stay out of that message. The first builds of an evaluation can start before the last chunk has an answer.
+6. Request the `<hash>.narinfo` for every output of the chunk, once per evaluation. Each request can read the upstream caches again and write `upstream_metric`.
+7. Send all hits of the chunk in one `GraphMsg::UpstreamHits` message. Then send one `GraphMsg::UpstreamProbed` message for every shared build with all outputs answered by all its evaluations, hit or miss.
+8. Shared builds with output that got [no answer](#no-answer) do not appear in that message. The build for the first chunk can start before the last chunk can get an answer.
 
 A shared build with `probed = false` do not count as a real build yet. Nothing below such a shared build can get built or handed out before the answer arrive. A build queued with "no answer yet" cannot be recalled after a worker take the job.
 
@@ -58,9 +60,9 @@ A miss count as final only after every upstream cache answered with `404` or wit
 
 - The shared build keep `probed = false` and stay unbuildable.
 - The recovery check ask again within one `PROBE_SWEEP` interval.
-- The server log one warning per silent upstream cache and round.
+- The server log one warning per silent upstream cache and chunk.
 - The evaluation show that warning once per upstream cache, with `upstream-probe` as the source.
-- An admin can deactivate a silent upstream cache. The next round then ask only the remaining upstream caches.
+- An admin can deactivate a silent upstream cache. The next pass then ask only the remaining upstream caches.
 
 ## Applying a Hit
 
