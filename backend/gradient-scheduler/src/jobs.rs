@@ -476,7 +476,7 @@ pub struct AssignmentRecord {
     pub substitute: bool,
     pub output_names: Vec<String>,
     pub choice: Option<CoreChoice>,
-    pub estimated_build_seconds: Option<f64>,
+    pub slot_busy_seconds: Option<f64>,
     pub exec: Option<ExecAssignment>,
 }
 
@@ -727,12 +727,12 @@ fn assignment_record_for(
         substitute: matches!(job, PendingJob::Build(b) if b.substitute),
         output_names,
         choice: sc.choice,
-        estimated_build_seconds: sc
+        slot_busy_seconds: sc
             .rule_score_breakdown
             .estimate
             .as_ref()
-            .map(|estimate| estimate.build_secs)
-            .filter(|secs| *secs > 0.0),
+            .filter(|estimate| estimate.build_secs > 0.0)
+            .map(|estimate| estimate.total()),
         exec: None,
     }
 }
@@ -2500,6 +2500,7 @@ pub(crate) fn test_eval_job(peer: ProjectId) -> PendingJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_pool::score::rules::estimated_time::TimeEstimate;
     use gradient_wire::types::{
         BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, FlakeJob, FlakeSource, FlakeStep,
         GuestSize,
@@ -3186,12 +3187,20 @@ mod tests {
     }
 
     fn record_for(tracker: &JobTracker, job_id: &str) -> AssignmentRecord {
+        record_with_breakdown(tracker, job_id, ScoreBreakdown::default())
+    }
+
+    fn record_with_breakdown(
+        tracker: &JobTracker,
+        job_id: &str,
+        rule_score_breakdown: ScoreBreakdown,
+    ) -> AssignmentRecord {
         let sc = ScoredCandidate {
             total: 1.0,
             vetoed: false,
             held_for_ram: false,
             choice: None,
-            rule_score_breakdown: ScoreBreakdown::default(),
+            rule_score_breakdown,
             store_bloom_filter_missing_inputs_and_outputs_present: WorkerJobScore::default(),
             job_project_running_build_work_share: None,
             scored_at: gradient_types::now(),
@@ -3205,6 +3214,28 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({}),
         )
+    }
+
+    #[test]
+    fn a_build_holds_its_slot_through_download_build_and_upload() {
+        let mut tracker = JobTracker::new();
+        tracker.add_pending("build:a".into(), build_job(ProjectId::now_v7(), vec![]));
+        let slot_busy = |build_secs| {
+            let breakdown = ScoreBreakdown {
+                estimate: Some(TimeEstimate {
+                    download_secs: 5.0,
+                    path_secs: 1.0,
+                    build_secs,
+                    upload_secs: 4.0,
+                    ..TimeEstimate::default()
+                }),
+                ..ScoreBreakdown::default()
+            };
+            record_with_breakdown(&tracker, "build:a", breakdown).slot_busy_seconds
+        };
+
+        assert_eq!(slot_busy(10.0), Some(20.0));
+        assert_eq!(slot_busy(0.0), None);
     }
 
     fn build_job_arch(
