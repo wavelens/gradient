@@ -29,6 +29,12 @@ use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn estimated_end_instant(estimated_build_seconds: Option<f64>) -> Option<Instant> {
+    estimated_build_seconds
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .map(|duration| Instant::now() + duration)
+}
+
 pub struct Registration {
     pub worker: String,
     pub capabilities: GradientCapabilities,
@@ -553,6 +559,7 @@ impl SchedulerCore {
         kind: JobKind,
         ram_need: gradient_pool::score::RamNeed,
         reserved_cpu_millicores: u32,
+        expected_end: Option<Instant>,
     ) {
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
@@ -562,6 +569,7 @@ impl SchedulerCore {
             kind,
             reserved_ram_mb,
             reserved_cpu_millicores,
+            expected_end,
         );
     }
 
@@ -743,7 +751,7 @@ impl SchedulerCore {
                 PendingJob::Eval(_) | PendingJob::Build(_) => None,
             };
             if self.tracker.restore_active(worker, reattached) {
-                self.occupy(worker, &job_id, kind, ram_need, millicores);
+                self.occupy(worker, &job_id, kind, ram_need, millicores, None);
                 if let Some((devices, guest)) = held {
                     self.pool.hold_exec(worker, &job_id, devices, guest);
                 }
@@ -972,6 +980,7 @@ impl SchedulerCore {
                     assignment.pending.job_kind(),
                     assignment.ram_need,
                     millicores,
+                    estimated_end_instant(assignment.assignment_record.estimated_build_seconds),
                 );
                 if let gradient_wire::types::Job::Exec(exec) = &assignment.job {
                     self.pool.hold_exec(
@@ -1119,7 +1128,14 @@ impl SchedulerCore {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
             let need = s.job.ram_need_with(s.record.choice, false);
             let millicores = self.expected_millicores_on(&s.worker, &s.job);
-            self.occupy(&s.worker, &s.key, s.job.job_kind(), need, millicores);
+            self.occupy(
+                &s.worker,
+                &s.key,
+                s.job.job_kind(),
+                need,
+                millicores,
+                estimated_end_instant(s.record.estimated_build_seconds),
+            );
             if let gradient_wire::types::Job::Exec(exec) = &s.assigned {
                 self.pool.hold_exec(
                     &s.worker,
@@ -1563,7 +1579,8 @@ impl Actor for CoreActor {
                 let claimed = core.pool.has_capacity(&worker, &JobKind::Build);
                 if claimed {
                     let key = crate::input_waits::input_fetch_key(&fetch_id);
-                    core.pool.assign_job(&worker, &key, JobKind::Build, 0, 0);
+                    core.pool
+                        .assign_job(&worker, &key, JobKind::Build, 0, 0, None);
                     core.pool.signal(&worker, signal);
                 }
                 let _ = reply.send(claimed);
@@ -1909,6 +1926,14 @@ impl Actor for CoreActor {
 mod tests {
     use super::*;
     use crate::test_jobs::{build_job, port};
+
+    #[test]
+    fn only_a_known_build_duration_gives_an_expected_end() {
+        let before = Instant::now();
+        assert_eq!(estimated_end_instant(None), None);
+        let end = estimated_end_instant(Some(30.0)).expect("a known duration gives an end");
+        assert!(end >= before + Duration::from_secs(30));
+    }
 
     fn pending_heavy_build(core: &mut SchedulerCore, predicted_peak_ram_mb: u64) -> String {
         pending_build(core, predicted_peak_ram_mb, |_| {})
