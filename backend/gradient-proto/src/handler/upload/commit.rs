@@ -230,7 +230,7 @@ async fn ensure_nar_fits_free_storage(
 
 fn retry(e: impl std::fmt::Display) -> UploadOutcome {
     UploadOutcome::Retry {
-        reason: e.to_string(),
+        reason: format!("{e:#}"),
     }
 }
 
