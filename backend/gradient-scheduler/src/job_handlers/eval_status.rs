@@ -429,7 +429,7 @@ impl Scheduler {
         Ok(verified)
     }
 
-    async fn record_report_batch_save_failure_and_mark_evaluation_failed(
+    pub(crate) async fn record_report_batch_save_failure_and_mark_evaluation_failed(
         &self,
         job_id: &str,
         evaluation_id: EvaluationId,
@@ -438,25 +438,35 @@ impl Scheduler {
         let report_batch_not_saved_failure_message =
             derivation_save_failure_user_message(graph_writer_error);
         let job_id = job_id.to_owned();
-        let store_lost_report_batch_on_active_job_result = self
+        let marked_on_running_job = match self
             .call(|reply| SchedulerMsg::MarkEvaluationJobReportBatchLost {
                 job_id,
+                evaluation_id,
                 message: report_batch_not_saved_failure_message.clone(),
                 reply,
             })
-            .await;
-        if let Err(error) = store_lost_report_batch_on_active_job_result {
-            warn!(%evaluation_id, error = %error, "failed to record on the evaluation job that the scheduler did not save a report batch");
-        }
-        // The graph writer can be down at this point. That's why the builds abort later, when the evaluation job is over, not here.
-        if self
+            .await
+        {
+            Ok(marked) => marked,
+            Err(error) => {
+                warn!(%evaluation_id, error = %error, "failed to record on the evaluation job that the scheduler did not save a report batch");
+                false
+            }
+        };
+        if !self
             .set_failed_with_graph_insert_error(
                 evaluation_id,
                 &report_batch_not_saved_failure_message,
             )
             .await
         {
+            return;
+        }
+        // The graph writer can be down at this point. Evaluation jobs for this evaluation can still run, so the scheduler can abort the builds at the end of those jobs. No running jobs create a later point for the abort, so the abort can happen here.
+        if marked_on_running_job {
             self.cancel_evaluation_jobs(evaluation_id, &[]).await;
+        } else {
+            self.abort_failed_evaluation(evaluation_id).await;
         }
     }
 

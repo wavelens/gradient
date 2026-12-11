@@ -166,7 +166,7 @@ impl Scheduler {
             None => EvalShardOutcome::Finished,
         };
         txn.commit().await?;
-        self.record_failed_shards(&stale).await;
+        self.record_failed_shards(job_id, &stale).await;
 
         Ok(outcome)
     }

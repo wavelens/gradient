@@ -282,15 +282,25 @@ impl Scheduler {
 
     /// A later report from the worker is finding no job and changing nothing.
     pub async fn reap_overdue_aborts(&self, grace: Duration) -> Vec<String> {
-        let reaped: Vec<(String, DispatchedJobId)> = self
+        let reaped: Vec<(String, DispatchedJobId, crate::jobs::PendingJob)> = self
             .call(|reply| SchedulerMsg::ReapOverdueAborts { grace, reply })
             .await
             .unwrap_or_default();
         if reaped.is_empty() {
             return Vec::new();
         }
-        self.abort_dropped_dispatches(&reaped).await;
-        let reaped: Vec<String> = reaped.into_iter().map(|(job_id, _)| job_id).collect();
+        let dropped: Vec<(String, DispatchedJobId)> = reaped
+            .iter()
+            .map(|(job_id, assignment, _)| (job_id.clone(), *assignment))
+            .collect();
+        self.abort_dropped_dispatches(&dropped).await;
+        for evaluation in reaped
+            .iter()
+            .filter_map(|(_, _, job)| job.evaluation_id_with_batch_save_failure())
+        {
+            self.abort_failed_evaluation(evaluation).await;
+        }
+        let reaped: Vec<String> = dropped.into_iter().map(|(job_id, _)| job_id).collect();
         warn!(jobs = ?reaped, grace_secs = grace.as_secs(), "worker never confirmed the abort; job dropped");
         reaped
     }

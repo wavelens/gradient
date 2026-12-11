@@ -4601,6 +4601,50 @@ async fn lost_batch_and_failed_evaluation_update_still_fails_evaluation_on_job_c
 }
 
 #[tokio::test]
+async fn lost_batch_and_unconfirmed_evaluation_job_abort_queues_no_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let k1 = connect_worker_one_assign_evaluation_job_move_evaluation_to_evaluating_derivations_and_return_evaluation_job_key(&case, e1).await;
+    let dep = store_derivation_as_evaluation_worker_content_variant_and_return_reported_derivation(
+        &case,
+        e1,
+        DEP_DRV_FILE_BYTES_WITHOUT_INPUTS,
+        REAL_DEP_DERIVATION_FILE_PATH,
+    )
+    .await;
+    case.scheduler
+        .handle_eval_result(&k1, vec![dep.clone()], Vec::new(), Vec::new())
+        .await
+        .expect("Graph writers save the first batch while they run.");
+    case.kill_graph_writer_actor().await;
+    case.scheduler
+        .handle_eval_result(&k1, vec![dep], Vec::new(), Vec::new())
+        .await
+        .expect_err("The graph writer is down. The second batch cannot reach disk.");
+    case.start_graph_writer_after_kill().await;
+
+    let reaped = case.reap_overdue_aborts(Duration::ZERO).await;
+
+    assert_eq!(reaped, vec![k1], "reaped evaluation jobs");
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Failed,
+        "evaluation status after the reap"
+    );
+    assert_eq!(
+        derivation_build::Entity::find()
+            .filter(derivation_build::Column::Status.eq(BuildStatus::Queued))
+            .count(&case.db.connection())
+            .await
+            .unwrap(),
+        0,
+        "builds queued after the reap"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn second_report_that_omits_dependency_does_not_read_its_deleted_derivation_file() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;

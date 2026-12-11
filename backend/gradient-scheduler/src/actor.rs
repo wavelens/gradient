@@ -334,7 +334,7 @@ pub enum SchedulerMsg {
     },
     ReapOverdueAborts {
         grace: Duration,
-        reply: RpcReplyPort<Vec<(String, DispatchedJobId)>>,
+        reply: RpcReplyPort<Vec<(String, DispatchedJobId, PendingJob)>>,
     },
     AbortEvaluation {
         evaluation_id: EvaluationId,
@@ -358,8 +358,9 @@ pub enum SchedulerMsg {
     },
     MarkEvaluationJobReportBatchLost {
         job_id: String,
+        evaluation_id: EvaluationId,
         message: String,
-        reply: RpcReplyPort<()>,
+        reply: RpcReplyPort<bool>,
     },
     ActiveBuildDispatch {
         worker: String,
@@ -2198,14 +2199,14 @@ impl CoreActor {
             }
             SchedulerMsg::ReapOverdueAborts { grace, reply } => {
                 let reaped = core.tracker.take_overdue_aborts(Instant::now(), grace);
-                for (worker, job_id, _) in &reaped {
+                for (worker, job_id, _, _) in &reaped {
                     core.release_job(worker, job_id);
                 }
 
                 let _ = reply.send(
                     reaped
                         .into_iter()
-                        .map(|(_, job_id, assignment)| (job_id, assignment))
+                        .map(|(_, job_id, assignment, job)| (job_id, assignment, job))
                         .collect(),
                 );
             }
@@ -2257,12 +2258,18 @@ impl CoreActor {
             }
             SchedulerMsg::MarkEvaluationJobReportBatchLost {
                 job_id,
+                evaluation_id,
                 message,
                 reply,
             } => {
-                core.tracker
-                    .store_lost_report_batch_failure_message_for_evaluation_job(&job_id, message);
-                let _ = reply.send(());
+                let marked = core
+                    .tracker
+                    .store_lost_report_batch_failure_message_for_evaluation_job(
+                        &job_id,
+                        evaluation_id,
+                        message,
+                    );
+                let _ = reply.send(marked);
             }
             SchedulerMsg::ActiveExecAttempt {
                 worker,

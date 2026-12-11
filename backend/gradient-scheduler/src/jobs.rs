@@ -251,6 +251,15 @@ impl PendingJob {
         }
     }
 
+    pub(crate) fn evaluation_id_with_batch_save_failure(&self) -> Option<EvaluationId> {
+        match self {
+            PendingJob::Eval(j) if j.derivation_batch_save_failure_message.is_some() => {
+                Some(j.evaluation_id)
+            }
+            _ => None,
+        }
+    }
+
     pub fn job_key(&self) -> String {
         match self {
             PendingJob::Eval(j) => eval_job_key(j.evaluation_id, j.eval_index),
@@ -2651,15 +2660,25 @@ impl JobTracker {
     pub fn store_lost_report_batch_failure_message_for_evaluation_job(
         &mut self,
         job_id: &str,
+        evaluation_id: EvaluationId,
         message: String,
-    ) {
+    ) -> bool {
+        let of_evaluation = |active: &ActiveJob| matches!(&active.job, PendingJob::Eval(job) if job.evaluation_id == evaluation_id);
+        let key = match self.active.get(job_id) {
+            Some(active) if of_evaluation(active) => job_id.to_owned(),
+            _ => match self.active.iter().find(|(_, active)| of_evaluation(active)) {
+                Some((key, _)) => key.clone(),
+                None => return false,
+            },
+        };
         if let Some(ActiveJob {
             job: PendingJob::Eval(job),
             ..
-        }) = self.active.get_mut(job_id)
+        }) = self.active.get_mut(&key)
         {
             job.derivation_batch_save_failure_message = Some(message);
         }
+        true
     }
 
     pub fn mark_aborting(&mut self, job_id: &str, now: Instant) {
@@ -2672,7 +2691,7 @@ impl JobTracker {
         &mut self,
         now: Instant,
         grace: Duration,
-    ) -> Vec<(String, String, DispatchedJobId)> {
+    ) -> Vec<(String, String, DispatchedJobId, PendingJob)> {
         let overdue: Vec<String> = self
             .active
             .iter()
@@ -2687,7 +2706,7 @@ impl JobTracker {
             .into_iter()
             .filter_map(|job_id| {
                 let active = self.active.remove(&job_id)?;
-                Some((active.worker, job_id, active.assignment_id))
+                Some((active.worker, job_id, active.assignment_id, active.job))
             })
             .collect()
     }
@@ -3958,13 +3977,56 @@ mod tests {
             "the worker still has time to confirm"
         );
         assert_eq!(
-            tracker.take_overdue_aborts(t0 + grace, grace),
+            tracker
+                .take_overdue_aborts(t0 + grace, grace)
+                .into_iter()
+                .map(|(worker, job_id, assignment, _)| (worker, job_id, assignment))
+                .collect::<Vec<_>>(),
             vec![("w1".to_owned(), "build:1".to_owned(), aborted)]
         );
         assert!(!tracker.contains_job("build:1"));
         assert!(
             tracker.contains_job("build:2"),
             "a job nobody aborted is never overdue"
+        );
+    }
+
+    #[test]
+    fn a_lost_report_batch_of_a_closed_split_member_is_stored_on_a_running_sibling() {
+        let mut tracker = JobTracker::new();
+        let evaluation = EvaluationId::now_v7();
+        let sibling = eval_job_key(evaluation, 1);
+        let mut job = eval_job(ProjectId::now_v7());
+        if let PendingJob::Eval(e) = &mut job {
+            e.evaluation_id = evaluation;
+            e.eval_index = 1;
+        }
+        tracker.add_pending(sibling.clone(), job);
+        let record = record_for(&tracker, &sibling);
+        tracker
+            .assign_pending("w1", &sibling, record, None, None)
+            .expect("the job assigns");
+
+        assert!(
+            !tracker.store_lost_report_batch_failure_message_for_evaluation_job(
+                &sibling,
+                EvaluationId::now_v7(),
+                "lost".into(),
+            ),
+            "a running job of another evaluation never carries the failure"
+        );
+        assert!(
+            tracker.store_lost_report_batch_failure_message_for_evaluation_job(
+                &eval_job_key(evaluation, 0),
+                evaluation,
+                "lost".into(),
+            )
+        );
+        assert_eq!(
+            tracker
+                .active_eval_job(&sibling)
+                .and_then(|job| job.derivation_batch_save_failure_message.as_deref()),
+            Some("lost")
         );
     }
 

@@ -351,12 +351,7 @@ impl Scheduler {
         failure: &Failure,
         dispatch_that_reported_failure: Option<FailedBuildDispatchReport>,
     ) -> Result<()> {
-        let failed_report_evaluation_id = match &job {
-            PendingJob::Eval(j) if j.derivation_batch_save_failure_message.is_some() => {
-                Some(j.evaluation_id)
-            }
-            _ => None,
-        };
+        let failed_report_evaluation_id = job.evaluation_id_with_batch_save_failure();
         let settled = match job {
             PendingJob::Eval(PendingEvalJob {
                 continuation: Some(exec_job),

@@ -6,7 +6,6 @@
 
 use gradient_db::eval_shards::{FailedShard, MAX_SHARD_ATTEMPTS, requeue_shards_of};
 use gradient_graph::RecordBatch;
-use gradient_graph::writer::derivation_save_failure_user_message;
 use tracing::{info, warn};
 
 use crate::Scheduler;
@@ -40,7 +39,7 @@ impl Scheduler {
         match requeue_shards_of(&self.db.worker_db, job_id, &[]).await {
             Ok(failed) => {
                 info!(%job_id, failed = failed.len(), "shards of a lost split member returned to the queue");
-                self.record_failed_shards(&failed).await;
+                self.record_failed_shards(job_id, &failed).await;
             }
             Err(e) => {
                 warn!(%job_id, error = %e, "returning the shards of a lost split member failed")
@@ -48,7 +47,7 @@ impl Scheduler {
         }
     }
 
-    pub(crate) async fn record_failed_shards(&self, failed: &[FailedShard]) {
+    pub(crate) async fn record_failed_shards(&self, job_id: &str, failed: &[FailedShard]) {
         let Some(evaluation) = failed.first().map(|shard| shard.evaluation) else {
             return;
         };
@@ -70,9 +69,8 @@ impl Scheduler {
         };
         if let Err(e) = self.graph.record(batch).await {
             warn!(%evaluation, error = %e, "recording the errors of failed shards failed");
-            self.mark_evaluation_failed_with_message(
-                evaluation,
-                &derivation_save_failure_user_message(&e),
+            self.record_report_batch_save_failure_and_mark_evaluation_failed(
+                job_id, evaluation, &e,
             )
             .await;
         }
