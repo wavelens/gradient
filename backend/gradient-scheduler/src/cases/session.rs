@@ -23,7 +23,7 @@ use super::aliases;
 use super::shapes::{Profile, eval_key, w_all};
 use super::{SchedulerCase, Session, SessionJob, lock, new_port};
 use crate::actor::SchedulerMsg;
-use crate::jobs::{Assignment, PendingJob, Reattached, build_job_key};
+use crate::jobs::{Assignment, AssignmentMessage, PendingJob, Reattached, build_job_key};
 use crate::reclaim::Reclaimed;
 use crate::test_jobs;
 use crate::{DispatchedJobCompletion, ReportedTimeline, failed_job_outcome};
@@ -207,6 +207,7 @@ impl SchedulerCase {
                 last_seen: Default::default(),
                 jobs: HashMap::new(),
                 sent_ready_jobs: HashMap::new(),
+                withdrawn_waiting_job_ids: Vec::new(),
             }
         });
         std::sync::Arc::clone(&session.port)
@@ -362,22 +363,70 @@ impl SchedulerCase {
 
     pub async fn next_assignment(&self, worker: &str) -> Assignment {
         self.wait_for_scheduler().await;
-        lock(&self.assignment_receivers)
-            .get_mut(worker)
-            .and_then(|receiver| receiver.try_recv().ok())
-            .unwrap_or_else(|| {
-                panic!(
-                    "{worker} has no job assignment after the scheduler handled every earlier message"
-                )
-            })
+        loop {
+            let message = lock(&self.assignment_receivers)
+                .get_mut(worker)
+                .and_then(|receiver| receiver.try_recv().ok())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{worker} has no job assignment after the scheduler handled every earlier message"
+                    )
+                });
+            if let Some(assignment) = self.apply_assignment_message(worker, message) {
+                return assignment;
+            }
+        }
     }
 
-    pub fn drain_picked_assignments(&self, worker: &str) -> Vec<Assignment> {
+    pub fn take_queued_scheduler_messages(&self, worker: &str) -> Vec<AssignmentMessage> {
         let mut receivers = lock(&self.assignment_receivers);
         let Some(receiver) = receivers.get_mut(worker) else {
             return Vec::new();
         };
         std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    pub fn drain_picked_assignments(&self, worker: &str) -> Vec<Assignment> {
+        self.take_queued_scheduler_messages(worker)
+            .into_iter()
+            .filter_map(|message| self.apply_assignment_message(worker, message))
+            .collect()
+    }
+
+    pub async fn process_queued_dispatch(&self, worker: &str) -> Vec<Assignment> {
+        let mut claimed = Vec::new();
+        let mut picked = Vec::new();
+        for message in self.take_queued_scheduler_messages(worker) {
+            match message {
+                AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
+                cancel @ AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => {
+                    claimed.extend(
+                        self.claim_picked_assignments(worker, std::mem::take(&mut picked))
+                            .await,
+                    );
+                    self.apply_assignment_message(worker, cancel);
+                }
+            }
+        }
+        claimed.extend(self.claim_picked_assignments(worker, picked).await);
+        claimed
+    }
+
+    fn apply_assignment_message(
+        &self,
+        worker: &str,
+        message: AssignmentMessage,
+    ) -> Option<Assignment> {
+        match message {
+            AssignmentMessage::JobAssignment(assignment) => Some(assignment),
+            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. } => {
+                self.forget(worker, &job_id);
+                if let Some(session) = lock(&self.sessions).get_mut(worker) {
+                    session.withdrawn_waiting_job_ids.push(job_id);
+                }
+                None
+            }
+        }
     }
 
     pub async fn claim_picked_assignments(

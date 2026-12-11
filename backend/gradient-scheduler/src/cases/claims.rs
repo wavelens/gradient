@@ -13,6 +13,7 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId, WorkerConnect
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::shape;
 use gradient_graph::{BuildClaimResult, NarCommit, Transition};
+use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::telemetry::metric;
 use gradient_wire::types::{
@@ -28,7 +29,7 @@ use super::{
     is_recent, narinfo, output_nar, span, store_path, test_derivation_store_file_name, w_all,
     w_network_build, with_attr, with_output,
 };
-use crate::jobs::Assignment;
+use crate::jobs::{Assignment, AssignmentMessage};
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
 use std::sync::Arc;
@@ -2688,13 +2689,13 @@ struct UploadingChain {
     b_assignment: gradient_entity::ids::DispatchedJobId,
 }
 
-async fn chain_with_b_building_on(builder: &str) -> UploadingChain {
+async fn chain_with_b_building_on(builder: &str, slots: u32) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
-    case.connect(builder, w_all().slots(2)).await;
+    case.connect(builder, w_all().slots(slots)).await;
     let (a, b) = (case.key(A).await, case.key(B).await);
     case.admit_startable_moves().await;
-    let claimed = case.job_limit(builder, JobKind::Build, 2).await;
+    let claimed = case.job_limit(builder, JobKind::Build, slots).await;
     assert_eq!(
         taken(claimed.first()),
         Some(b.clone()),
@@ -2719,7 +2720,7 @@ async fn report_b_output(chain: &UploadingChain, builder: &str) {
 
 #[tokio::test]
 async fn c50_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
-    let chain = chain_with_b_building_on(W1).await;
+    let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
 
     report_b_output(&chain, W1).await;
@@ -2744,7 +2745,7 @@ async fn c50_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
 
 #[tokio::test]
 async fn c50_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
-    let chain = chain_with_b_building_on(W1).await;
+    let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     case.commit_nar(output_nar(B, B_OUT)).await;
 
@@ -2761,7 +2762,7 @@ async fn c50_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
 
 #[tokio::test]
 async fn c51_it_prefers_the_worker_that_built_the_input() {
-    let chain = chain_with_b_building_on(W2).await;
+    let chain = chain_with_b_building_on(W2, 2).await;
     let case = &chain.case;
     case.connect(W1, w_all().slots(2)).await;
     case.install_worker_local_store_bloom_filter(W1, &[B_OUT])
@@ -2778,7 +2779,7 @@ async fn c51_it_prefers_the_worker_that_built_the_input() {
 
 #[tokio::test]
 async fn c52_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
-    let chain = chain_with_b_building_on(W1).await;
+    let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     report_b_output(&chain, W1).await;
     assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
@@ -2799,8 +2800,77 @@ async fn c52_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
 }
 
 #[tokio::test]
+async fn c52_the_abort_of_a_still_queued_waiting_assignment_follows_it() {
+    let chain = chain_with_b_building_on(W1, 2).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+
+    case.fail(
+        W1,
+        &chain.b,
+        chain.b_assignment,
+        failure(BuildFailureKind::Transient),
+    )
+    .await;
+    case.wait_for_scheduler().await;
+
+    assert_eq!(
+        case.sent_to(W1).aborts(),
+        Vec::<String>::new(),
+        "no AbortJob of A can overtake its queued AssignJob"
+    );
+    let queued = case.take_queued_scheduler_messages(W1);
+    assert!(
+        matches!(
+            queued.as_slice(),
+            [
+                AssignmentMessage::JobAssignment(assignment),
+                AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. },
+            ] if assignment.job_id() == chain.a && *job_id == chain.a
+        ),
+        "the cancel of A follows its assignment on the same channel"
+    );
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c52_an_input_returned_to_the_queue_cancels_it_and_frees_the_slot() {
+    let chain = chain_with_b_building_on(W1, 2).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+
+    case.replace_authorization(W1, ProjectAccess::no_project_access(), w_all().caps)
+        .await;
+
+    assert_eq!(case.sent_to(W1).aborts(), vec![chain.b.clone()]);
+    assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    assert!(case.pending(&chain.b).await, "B returns to the queue");
+    assert_eq!(case.sb(A).await.status, BuildStatus::Created);
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c52_losing_the_inputs_worker_cancels_it_on_the_other_worker() {
+    let chain = chain_with_b_building_on(W1, 1).await;
+    let case = &chain.case;
+    case.connect(W2, w_all().slots(2)).await;
+    assert!(case.job_limit(W2, JobKind::Build, 2).await.is_empty());
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W2).await.job_id, chain.a);
+
+    case.disconnect(W1).await;
+
+    assert_eq!(case.last_abort_job(W2).await, Some(chain.a.clone()));
+    assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
+    assert_eq!(case.sb(A).await.status, BuildStatus::Created);
+    chain.case.finish().await;
+}
+
+#[tokio::test]
 async fn c53_aborting_the_dependent_or_ending_the_session_cancels_it() {
-    let aborted = chain_with_b_building_on(W1).await;
+    let aborted = chain_with_b_building_on(W1, 2).await;
     report_b_output(&aborted, W1).await;
     assert_eq!(aborted.case.last_assign_job(W1).await.job_id, aborted.a);
 
@@ -2824,7 +2894,7 @@ async fn c53_aborting_the_dependent_or_ending_the_session_cancels_it() {
     aborted.case.check("after the abort").await;
     aborted.case.finish().await;
 
-    let ended = chain_with_b_building_on(W1).await;
+    let ended = chain_with_b_building_on(W1, 2).await;
     let case = &ended.case;
     report_b_output(&ended, W1).await;
     assert_eq!(case.last_assign_job(W1).await.job_id, ended.a);

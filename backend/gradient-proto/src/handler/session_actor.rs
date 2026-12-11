@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
-use gradient_scheduler::jobs::Assignment;
+use gradient_scheduler::jobs::AssignmentMessage;
 use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::ids::ProjectId;
@@ -110,7 +110,7 @@ pub struct SessionState {
     reader: JoinHandle<()>,
     authorization_recheck_task: JoinHandle<()>,
     upload_sweep_loop_task: JoinHandle<()>,
-    assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
+    assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
     dispatch_session: DispatchSession,
     dispatch_task: JoinHandle<()>,
 }

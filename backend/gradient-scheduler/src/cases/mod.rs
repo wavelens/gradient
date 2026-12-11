@@ -62,7 +62,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
-use crate::jobs::PendingJob;
+use crate::jobs::{AssignmentMessage, PendingJob};
 use crate::test_jobs;
 use invariants::{Observed, Rows};
 
@@ -89,7 +89,7 @@ pub(crate) struct SchedulerCase {
     connected_on_any_instance: Arc<Mutex<HashSet<String>>>,
     observed: Mutex<Observed>,
     held_for_reclaim: Mutex<HashSet<String>>,
-    assignment_receivers: Mutex<HashMap<String, UnboundedReceiver<crate::jobs::Assignment>>>,
+    assignment_receivers: Mutex<HashMap<String, UnboundedReceiver<AssignmentMessage>>>,
     unstored_outputs: AtomicI64,
     secret: Arc<NamedTempFile>,
     probe: crate::probe::UpstreamProbe,
@@ -105,6 +105,7 @@ struct Session {
     last_seen: Arc<AtomicI64>,
     jobs: HashMap<String, SessionJob>,
     sent_ready_jobs: HashMap<JobKind, u32>,
+    withdrawn_waiting_job_ids: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -304,7 +305,15 @@ impl SchedulerCase {
             .counts()
             .await
             .expect("the scheduler core counts");
-        self.sent_to(worker).aborts().pop()
+        self.process_queued_dispatch(worker).await;
+        let withdrawn = lock(&self.sessions)
+            .get_mut(worker)
+            .map(|session| std::mem::take(&mut session.withdrawn_waiting_job_ids))
+            .unwrap_or_default();
+        withdrawn
+            .into_iter()
+            .chain(self.sent_to(worker).aborts())
+            .last()
     }
 
     pub async fn last_assign_job(&self, worker: &str) -> AssignJob {
@@ -312,9 +321,8 @@ impl SchedulerCase {
             .counts()
             .await
             .expect("the scheduler core counts");
-        let picked = self.drain_picked_assignments(worker);
         let last = self
-            .claim_picked_assignments(worker, picked)
+            .process_queued_dispatch(worker)
             .await
             .pop()
             .unwrap_or_else(|| panic!("{worker} received no job assignment"));

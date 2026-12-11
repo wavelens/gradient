@@ -514,6 +514,15 @@ pub struct Assignment {
     pub assignment_kind: DispatchAction,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "almost every message is an assignment. boxing can make the rare cancel small at the cost of one allocation per assignment."
+)]
+pub enum AssignmentMessage {
+    JobAssignment(Assignment),
+    CancelAssignmentAwaitingUpload { job_id: String, reason: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchAction {
     ClaimAndAssign,
@@ -2035,35 +2044,16 @@ impl JobTracker {
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> AssignmentRecord {
-        let worker_ctx = worker_context_of(None, caps);
-        let score = score_worker_job_by_missing_inputs(local_store, job);
-        let shares = self.project_work_shares(policy, instance);
-        let sc = self.score_job(
+        let (_, _, record) = self.score_job_and_build_record(
+            &worker_context_of(None, caps),
+            caps,
+            local_store,
             key,
             job,
-            &score,
-            &shares,
             policy,
             instance,
-            &worker_ctx,
-            &[],
-            gradient_types::now(),
         );
-        let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
-            &worker_ctx,
-            caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
-        ))
-        .unwrap_or(serde_json::Value::Null);
-        let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
-
-        assignment_record_for(
-            key,
-            job,
-            DispatchedJobId::now_v7(),
-            &sc,
-            worker_context,
-            instance_context,
-        )
+        record
     }
 
     #[expect(
@@ -2089,6 +2079,37 @@ impl JobTracker {
             rejected_job_ids: Some(&rejected),
             ..worker_context_of(Some(worker_id), caps)
         };
+        let (sc, score, record) = self.score_job_and_build_record(
+            &worker_ctx,
+            caps,
+            local_store,
+            job_id,
+            job,
+            policy,
+            instance,
+        );
+        let vetoed_beyond_resources = sc
+            .rule_score_breakdown
+            .vetoes
+            .iter()
+            .any(|veto| !is_resource_saturation_veto(veto));
+        (!vetoed_beyond_resources).then_some((record, score))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    fn score_job_and_build_record(
+        &self,
+        worker_ctx: &WorkerContext<'_>,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        job_id: &str,
+        job: &PendingJob,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> (ScoredCandidate, WorkerJobScore, AssignmentRecord) {
         let score = score_worker_job_by_missing_inputs(local_store, job);
         let sc = self.score_job(
             job_id,
@@ -2097,20 +2118,12 @@ impl JobTracker {
             &self.project_work_shares(policy, instance),
             policy,
             instance,
-            &worker_ctx,
+            worker_ctx,
             &[],
             gradient_types::now(),
         );
-        if sc
-            .rule_score_breakdown
-            .vetoes
-            .iter()
-            .any(|veto| !is_resource_saturation_veto(veto))
-        {
-            return None;
-        }
         let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
-            &worker_ctx,
+            worker_ctx,
             caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
         ))
         .unwrap_or(serde_json::Value::Null);
@@ -2123,7 +2136,7 @@ impl JobTracker {
             worker_context,
             instance_context,
         );
-        Some((record, score))
+        (sc, score, record)
     }
 
     fn project_work_shares(

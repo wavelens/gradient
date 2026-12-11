@@ -194,7 +194,7 @@ impl Scheduler {
                 return;
             }
         };
-        let _ = self
+        if let Err(e) = self
             .cast(SchedulerMsg::AssignDuringUpload {
                 reporting_worker: reporting_worker.to_owned(),
                 parents,
@@ -202,7 +202,10 @@ impl Scheduler {
                 parent_build_jobs,
                 uncommitted_input_paths,
             })
-            .await;
+            .await
+        {
+            warn!(error = %e, "Failed to send parent builds to the scheduler for assignment during the input upload");
+        }
     }
 
     async fn load_created_build_jobs(

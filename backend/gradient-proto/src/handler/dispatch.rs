@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
+use gradient_pool::session_port::SessionSignal;
 use gradient_scheduler::Scheduler;
-use gradient_scheduler::jobs::{Assignment, PendingJob};
+use gradient_scheduler::jobs::{Assignment, AssignmentMessage, PendingJob};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
 use gradient_wire::types::Job;
 use ractor::ActorRef;
@@ -33,37 +34,60 @@ pub(super) struct DispatchSession {
 }
 
 pub(super) async fn claim_and_assign_jobs(
-    mut picked: mpsc::UnboundedReceiver<Assignment>,
+    mut messages: mpsc::UnboundedReceiver<AssignmentMessage>,
     session: DispatchSession,
 ) {
-    while let Some(first) = picked.recv().await {
-        let mut batch = vec![first];
-        while let Ok(next) = picked.try_recv() {
-            batch.push(next);
-        }
-        let mut claimed = session
-            .scheduler
-            .claim_assignments_for_worker(&session.peer_id, batch)
-            .await;
-        if let Err(error) = cache_present_closures(&session.handles, &mut claimed).await {
-            warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
-        }
-        for assignment in claimed {
-            let job_id = assignment.job_id().to_owned();
-            match send_assign_job(&session, assignment, None).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    session.session_actor.stop(Some("write failed".into()));
-                    return;
-                }
-                Err(message) => {
+    while let Some(first) = messages.recv().await {
+        let batch: Vec<AssignmentMessage> = std::iter::once(first)
+            .chain(std::iter::from_fn(|| messages.try_recv().ok()))
+            .collect();
+        let mut picked = Vec::new();
+        for message in batch {
+            match message {
+                AssignmentMessage::JobAssignment(assignment) => picked.push(assignment),
+                AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, reason } => {
+                    if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
+                        return;
+                    }
                     let _ = session
                         .session_actor
-                        .send_message(SessionMsg::WithdrawAssignment { job_id, message });
+                        .send_message(SessionMsg::Signal(SessionSignal::Abort { job_id, reason }));
                 }
             }
         }
+        if !claim_and_send_assignments(&session, picked).await {
+            return;
+        }
     }
+}
+
+async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assignment>) -> bool {
+    if picked.is_empty() {
+        return true;
+    }
+    let mut claimed = session
+        .scheduler
+        .claim_assignments_for_worker(&session.peer_id, picked)
+        .await;
+    if let Err(error) = cache_present_closures(&session.handles, &mut claimed).await {
+        warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
+    }
+    for assignment in claimed {
+        let job_id = assignment.job_id().to_owned();
+        match send_assign_job(session, assignment, None).await {
+            Ok(true) => {}
+            Ok(false) => {
+                session.session_actor.stop(Some("write failed".into()));
+                return false;
+            }
+            Err(message) => {
+                let _ = session
+                    .session_actor
+                    .send_message(SessionMsg::WithdrawAssignment { job_id, message });
+            }
+        }
+    }
+    true
 }
 
 async fn cache_present_closures(

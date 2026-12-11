@@ -20,7 +20,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::Scheduler;
 use crate::actor::{Registered, Registration, SchedulerMsg, WorkerCapabilities, WorkerMetrics};
 use crate::build;
-use crate::jobs::{Assignment, AwaitingReclaim, LostMember, reclaim_grace};
+use crate::jobs::{AssignmentMessage, AwaitingReclaim, LostMember, reclaim_grace};
 use crate::waiting_state::WaitingRefresh;
 use crate::worker_memory::{WorkerProjectAccessAndCapabilities, WorkerReports};
 use gradient_db::cross_instance_worker_commands::{
@@ -127,7 +127,7 @@ impl Scheduler {
         project_access: ProjectAccess,
         session: Arc<dyn SessionPort>,
         connection: ConnectionFacts,
-        assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
+        assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
     ) -> Result<Registered> {
         let reclaims_jobs = connection.reclaims_jobs;
         let caps_json = serde_json::to_value(&capabilities).unwrap_or(serde_json::Value::Null);
@@ -225,7 +225,7 @@ impl Scheduler {
         session: Arc<dyn SessionPort>,
         active: Vec<crate::jobs::Reattached>,
         connection: ConnectionFacts,
-        assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
+        assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
     ) -> Result<Registered> {
         let reports = self.workers.reports(worker_id);
         let authorization =

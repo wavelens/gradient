@@ -28,10 +28,10 @@ use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{info, warn};
 
 use crate::jobs::{
-    AssignDecision, Assignment, AssignmentRecord, AwaitingReclaim, BoardActiveJob, CandidateDetail,
-    DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker, PendingBuildJob, PendingJob,
-    PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs, WorkerJobScore, visible_to,
-    worker_capability_flags_allow_job,
+    AssignDecision, Assignment, AssignmentMessage, AssignmentRecord, AwaitingReclaim,
+    BoardActiveJob, CandidateDetail, DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker,
+    PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
+    WorkerJobScore, visible_to, worker_capability_flags_allow_job,
 };
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
@@ -97,7 +97,7 @@ pub struct Registration {
     pub protocol_version: u16,
     pub held_jobs_wait_deadline: Instant,
     pub is_new_worker_connection: bool,
-    pub assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
+    pub assignment_sender: tokio::sync::mpsc::UnboundedSender<AssignmentMessage>,
 }
 
 pub struct Registered {
@@ -680,7 +680,7 @@ pub struct SchedulerCore {
     latest_instance_snapshot: Arc<InstanceContext>,
     signal_idle_workers_after_message: bool,
     minute_stats: &'static MinuteStats,
-    assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Assignment>>,
+    assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<AssignmentMessage>>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
     uncommitted_assignments: UncommittedJobAssignments,
 }
@@ -787,18 +787,14 @@ impl SchedulerCore {
     fn send_assignments(&mut self, worker: &str, picked: Vec<Assignment>) -> bool {
         let mut failed_assignment_job_ids = Vec::new();
         for assignment in picked {
-            let send_result = match self.assignment_senders.get(worker) {
-                Some(sender) => sender.send(assignment),
-                None => Err(tokio::sync::mpsc::error::SendError(assignment)),
-            };
-            if let Err(tokio::sync::mpsc::error::SendError(assignment)) = send_result {
-                failed_assignment_job_ids.push(assignment.job_id().to_owned());
+            let job_id = assignment.job_id().to_owned();
+            if !self.send_assignment(worker, AssignmentMessage::JobAssignment(assignment)) {
+                failed_assignment_job_ids.push(job_id);
             }
         }
         if failed_assignment_job_ids.is_empty() {
             return true;
         }
-        self.assignment_senders.remove(worker);
         for job_id in failed_assignment_job_ids {
             self.release_job(worker, &job_id);
             if let Some(job) = self.tracker.remove_active(&job_id) {
@@ -1295,15 +1291,21 @@ impl SchedulerCore {
 
     fn send_assignment_to_worker(&mut self, worker: &str, assignment: Assignment) {
         let job_id = assignment.job_id().to_owned();
-        let sent = self
-            .assignment_senders
-            .get(worker)
-            .is_some_and(|sender| sender.send(assignment).is_ok());
-        if !sent {
-            self.assignment_senders.remove(worker);
+        if !self.send_assignment(worker, AssignmentMessage::JobAssignment(assignment)) {
             self.uncommitted_assignments.remove(&job_id);
             self.release_job(worker, &job_id);
         }
+    }
+
+    fn send_assignment(&mut self, worker: &str, message: AssignmentMessage) -> bool {
+        let sent = self
+            .assignment_senders
+            .get(worker)
+            .is_some_and(|sender| sender.send(message).is_ok());
+        if !sent {
+            self.assignment_senders.remove(worker);
+        }
+        sent
     }
 
     fn cancel_assignments_waiting_on_job(&mut self, job_id: &str) {
@@ -1341,10 +1343,15 @@ impl SchedulerCore {
 
     fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment) {
         self.release_job(&waiting.worker, &waiting.job_id);
-        self.pool.send_abort(
+        // Cancel messages go on the assignment channel, not the session signal channel.
+        // Workers never receive AbortJob before the matching AssignJob.
+        self.send_assignment(
             &waiting.worker,
-            waiting.job_id.clone(),
-            "The server withdrew the job before its inputs finished uploading".to_owned(),
+            AssignmentMessage::CancelAssignmentAwaitingUpload {
+                job_id: waiting.job_id.clone(),
+                reason: "The server withdrew the job before its inputs finished uploading"
+                    .to_owned(),
+            },
         );
     }
 
@@ -1463,8 +1470,12 @@ impl SchedulerCore {
     ) -> crate::jobs::Disconnected {
         let observed_peak_ram_mb = self.pool.observed_build_ram(worker);
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
-        self.uncommitted_assignments
-            .remove_worker_assignments(worker);
+        let dropped_waiting_job_ids: HashSet<String> = self
+            .uncommitted_assignments
+            .remove_worker_assignments(worker)
+            .into_iter()
+            .map(|waiting| waiting.job_id)
+            .collect();
         let disconnected_worker_build_ids: Vec<DerivationId> = self
             .tracker
             .active_jobs()
@@ -1495,7 +1506,11 @@ impl SchedulerCore {
             held_attempts,
         );
         self.return_to_pending(&gone.requeued_keys);
-        let total = orphaned.len() + gone.requeued.len() + gone.cluster_members.len();
+        let requeued_job_count = orphaned
+            .iter()
+            .filter(|job_id| !dropped_waiting_job_ids.contains(*job_id))
+            .count();
+        let total = requeued_job_count + gone.requeued.len() + gone.cluster_members.len();
         if total > 0 {
             info!(%worker, orphaned_jobs = total, "worker disconnected; jobs re-queued");
         }
@@ -2645,13 +2660,7 @@ impl CoreActor {
             SchedulerMsg::Untracked { job_ids, reply } => {
                 let unknown = job_ids
                     .into_iter()
-                    .filter(|id| {
-                        !core.tracker.contains_job(id)
-                            && core
-                                .uncommitted_assignments
-                                .early_assignment_for_job(id)
-                                .is_none()
-                    })
+                    .filter(|id| !core.tracker.contains_job(id))
                     .collect();
                 let _ = reply.send(unknown);
             }
@@ -3668,15 +3677,31 @@ mod tests {
     fn assignment_channel(
         core: &mut SchedulerCore,
         worker: &str,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<Assignment> {
+    ) -> tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage> {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         core.assignment_senders.insert(worker.to_owned(), sender);
         receiver
     }
 
-    fn received(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Assignment>) -> Vec<String> {
+    fn next_job_assignment(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage>,
+    ) -> Option<Assignment> {
+        match receiver.try_recv().ok()? {
+            AssignmentMessage::JobAssignment(assignment) => Some(assignment),
+            AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
+        }
+    }
+
+    fn received(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage>,
+    ) -> Vec<String> {
         std::iter::from_fn(|| receiver.try_recv().ok())
-            .map(|assignment| assignment.job_id().to_owned())
+            .filter_map(|message| match message {
+                AssignmentMessage::JobAssignment(assignment) => {
+                    Some(assignment.job_id().to_owned())
+                }
+                AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
+            })
             .collect()
     }
 
@@ -3882,7 +3907,10 @@ mod tests {
     fn one_slot_worker_with_an_assigned_build(
         core: &mut SchedulerCore,
         second_build: bool,
-    ) -> (tokio::sync::mpsc::UnboundedReceiver<Assignment>, Assignment) {
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage>,
+        Assignment,
+    ) {
         let mut assignments = assignment_channel(core, "w1");
         core.pool.set_job_limit("w1", &JobKind::Build, 1);
         pending_heavy_build(core, 1_000);
@@ -3890,7 +3918,7 @@ mod tests {
             pending_heavy_build(core, 1_000);
         }
         fill(core);
-        let assigned = assignments.try_recv().expect("the fill assigns one build");
+        let assigned = next_job_assignment(&mut assignments).expect("the fill assigns one build");
         (assignments, assigned)
     }
 
@@ -3999,7 +4027,8 @@ mod tests {
                     [Some(output_words)].into();
             });
             fill(&mut core);
-            let assigned = assignments.try_recv().expect("the fill assigns the build");
+            let assigned =
+                next_job_assignment(&mut assignments).expect("the fill assigns the build");
             assert_eq!(assigned.job_id(), job_id);
             (core, assigned)
         };
