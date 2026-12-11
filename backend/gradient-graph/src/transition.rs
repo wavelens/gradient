@@ -25,8 +25,7 @@ use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_types::*;
-use gradient_wire::BuildOutputMetadata;
-use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, BuildProduct};
+use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildProduct};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
@@ -53,30 +52,6 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             missing_paths,
         } => {
             eval_failed(ctx, evaluation, &error, kind, &missing_paths).await?;
-            Ok(TransitionReport::default())
-        }
-        Transition::BuildOutput {
-            shared_build,
-            dispatched_job,
-            outputs,
-            metrics,
-            substituted,
-        } => {
-            if !dispatched_job_row_is_still_open_for_build_job(ctx, shared_build, dispatched_job)
-                .await?
-            {
-                warn!(%shared_build, %dispatched_job, "Build output of a dispatch that is no longer open for this build - ignore");
-                return Ok(TransitionReport::default());
-            }
-            build_output(
-                ctx,
-                shared_build,
-                dispatched_job,
-                outputs,
-                metrics,
-                substituted,
-            )
-            .await?;
             Ok(TransitionReport::default())
         }
         Transition::BuildCompleted { shared_build } => Ok(TransitionReport {
@@ -617,155 +592,7 @@ async fn requeue_evaluation(ctx: &DbContext, evaluation_id: EvaluationId) -> Res
     Ok(())
 }
 
-async fn build_output(
-    ctx: &DbContext,
-    derivation_build: DerivationBuildId,
-    dispatched_job: DispatchedJobId,
-    outputs: Vec<BuildOutput>,
-    metrics: Option<BuildMetrics>,
-    substituted: bool,
-) -> Result<()> {
-    let shared_build = EDerivationBuild::find_by_id(derivation_build)
-        .one(&ctx.worker_db)
-        .await
-        .context("fetch derivation_build")?
-        .with_context(|| format!("derivation_build {derivation_build} not found"))?;
-
-    let build_id = shared_build.id;
-    let derivation_id = shared_build.derivation;
-    let mut missing: Vec<&BuildProduct> = Vec::new();
-    for output in &outputs {
-        let existing = EDerivationOutput::find()
-            .filter(CDerivationOutput::Derivation.eq(derivation_id))
-            .filter(CDerivationOutput::Name.eq(&output.name))
-            .one(&ctx.worker_db)
-            .await
-            .context("fetch derivation_output")?;
-
-        let Some(row) = existing else {
-            warn!(%build_id, output_name = %output.name, "derivation_output row not found");
-            continue;
-        };
-
-        let row_id = row.id;
-        let unrealised = row.hash.is_none();
-        let mut active = row.into_active_model();
-        if unrealised {
-            record_realised_path(&mut active, output);
-        }
-
-        if let BuildOutputMetadata::Available {
-            nar_size,
-            nar_hash: _,
-        } = output.nar_metadata()
-        {
-            active.nar_size = Set(Some(nar_size));
-        }
-
-        if let Err(e) = active.update(&ctx.worker_db).await {
-            error!(error = %e, %build_id, output_name = %output.name, "failed to update derivation_output");
-        }
-
-        if let Err(e) = EBuildProduct::delete_many()
-            .filter(CBuildProduct::DerivationOutput.eq(row_id))
-            .exec(&ctx.worker_db)
-            .await
-            .context("delete prior build_product rows")
-        {
-            warn!(error = %e, %build_id, output_name = %output.name, "failed to delete prior build_product rows");
-        }
-
-        let (present, absent): (Vec<&BuildProduct>, Vec<&BuildProduct>) =
-            output.products.iter().partition(|p| p.size.is_some());
-        missing.extend(absent);
-
-        for product in present {
-            let am = MBuildProduct {
-                id: BuildProductId::now_v7(),
-                derivation_output: row_id,
-                file_type: product.file_type.clone(),
-                subtype: product.subtype.clone(),
-                name: product.name.clone(),
-                path: product.path.clone(),
-                size: product.size.map(|s| s as i64),
-                created_at: now(),
-            }
-            .into_active_model();
-
-            if let Err(e) = am.insert(&ctx.worker_db).await {
-                warn!(error = %e, %build_id, output_name = %output.name, "failed to insert build_product");
-            }
-        }
-    }
-
-    let end = if substituted {
-        policy::BuildEnd::Substituted
-    } else {
-        policy::BuildEnd::Built
-    };
-    if let Some(metrics) = policy::history_sample(metrics, end) {
-        let build_report_sender_worker =
-            find_worker_project_and_credentials_for_dispatched_job(ctx, Some(dispatched_job))
-                .await
-                .unwrap_or_else(|e| {
-                    warn!(%derivation_build, %dispatched_job, error = %e, "Failed to read the worker and project for the dispatched job. The row for the build metric persisted without a worker, credentials, or project.");
-                    None
-                });
-        write_derivation_metric_history_row_for_build_attempt(
-            ctx,
-            &shared_build,
-            derivation_id,
-            &metrics,
-            build_report_sender_worker,
-        )
-        .await;
-    }
-
-    info!(%build_id, output_count = outputs.len(), "build outputs recorded");
-    report_missing_artefacts(ctx, derivation_id, &missing).await?;
-
-    if shared_build.substituted != substituted {
-        let mut active = shared_build.into_active_model();
-        active.substituted = Set(substituted);
-        active.updated_at = Set(now());
-        if let Err(e) = active.update(&ctx.worker_db).await {
-            warn!(%build_id, error = %e, "failed to write the substituted flag of the shared build to the database");
-        }
-    }
-
-    Ok(())
-}
-
-async fn dispatched_job_row_is_still_open_for_build_job(
-    ctx: &DbContext,
-    shared_build: DerivationBuildId,
-    dispatched_job: DispatchedJobId,
-) -> Result<bool> {
-    use gradient_db::scheduling::assignment_record::shared_build_of_key;
-    use gradient_entity::dispatched_job::{Column, Entity};
-
-    let open_job_key = Entity::find_by_id(dispatched_job)
-        .filter(Column::FinishedAt.is_null())
-        .one(&ctx.worker_db)
-        .await
-        .context("fetch dispatched_job")?
-        .and_then(|row| row.job_id);
-    Ok(open_job_key.as_deref().and_then(shared_build_of_key) == Some(shared_build))
-}
-
-fn record_realised_path(active: &mut ADerivationOutput, output: &BuildOutput) {
-    match StorePath::parse_stored(&output.store_path) {
-        Ok(path) => {
-            active.hash = Set(Some(path.hash().to_owned()));
-            active.package = Set(Some(path.name().to_owned()));
-        }
-        Err(e) => {
-            warn!(store_path = %output.store_path, error = %e, "the realised output path does not parse");
-        }
-    }
-}
-
-async fn report_missing_artefacts(
+pub(crate) async fn report_missing_artefacts(
     ctx: &DbContext,
     derivation: DerivationId,
     missing: &[&BuildProduct],
@@ -1433,7 +1260,7 @@ pub(crate) async fn find_worker_project_and_credentials_for_dispatched_job(
     }))
 }
 
-async fn write_derivation_metric_history_row_for_build_attempt(
+pub(crate) async fn write_derivation_metric_history_row_for_build_attempt(
     ctx: &DbContext,
     shared_build: &MDerivationBuild,
     derivation_id: DerivationId,

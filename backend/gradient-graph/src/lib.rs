@@ -9,6 +9,7 @@
 pub mod messages;
 pub mod writer;
 
+mod build_output;
 #[cfg(test)]
 mod cases;
 mod claims;
@@ -350,6 +351,18 @@ impl Graph {
                 "The graph writer isn't running. This Building update drops its build context."
             );
         }
+    }
+
+    pub async fn queue_build_output(
+        &self,
+        report: QueuedBuildOutput,
+    ) -> anyhow::Result<Vec<SubstituteLog>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(Vec::new());
+        }
+        self.call(|reply| GraphMsg::BuildOutput(report, reply))
+            .await
     }
 
     /// Page reads and signatures happen outside the graph writer. Only inserts of a non-empty page

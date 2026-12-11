@@ -172,6 +172,15 @@ pub struct FailedBuildDispatchReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct QueuedBuildOutput {
+    pub shared_build: DerivationBuildId,
+    pub dispatched_job: DispatchedJobId,
+    pub outputs: Vec<BuildOutput>,
+    pub metrics: Option<BuildMetrics>,
+    pub substituted: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum Transition {
     EvalStreamCompleted {
         evaluation: EvaluationId,
@@ -181,13 +190,6 @@ pub enum Transition {
         error: String,
         kind: BuildFailureKind,
         missing_paths: Vec<String>,
-    },
-    BuildOutput {
-        shared_build: DerivationBuildId,
-        dispatched_job: DispatchedJobId,
-        outputs: Vec<BuildOutput>,
-        metrics: Option<BuildMetrics>,
-        substituted: bool,
     },
     BuildCompleted {
         shared_build: DerivationBuildId,

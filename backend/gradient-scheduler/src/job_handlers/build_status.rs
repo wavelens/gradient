@@ -9,7 +9,10 @@ use gradient_db::lookup::by_id;
 use tracing::{info, warn};
 
 use gradient_entity::exec_job_attempt::AttemptEndReason;
-use gradient_graph::{BuildStart, ContinuationOutcome, FailedBuildDispatchReport, Transition};
+use gradient_graph::{
+    BuildStart, ContinuationOutcome, FailedBuildDispatchReport, QueuedBuildOutput, SubstituteLog,
+    Transition,
+};
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
 
@@ -113,7 +116,7 @@ impl Scheduler {
             .await?;
         let recorded = self
             .graph
-            .transition(Transition::BuildOutput {
+            .queue_build_output(QueuedBuildOutput {
                 shared_build: build.derivation_build,
                 dispatched_job,
                 outputs,
@@ -121,17 +124,32 @@ impl Scheduler {
                 substituted,
             })
             .await;
-        if recorded.is_err() {
-            self.cast(
-                SchedulerMsg::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure {
-                    worker: worker_id.to_owned(),
-                    job_id: job_id.to_owned(),
-                    assignment_id: dispatched_job,
-                },
-            )
-            .await?;
+        let logs = match recorded {
+            Ok(logs) => logs,
+            Err(e) => {
+                self.cast(
+                    SchedulerMsg::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure {
+                        worker: worker_id.to_owned(),
+                        job_id: job_id.to_owned(),
+                        assignment_id: dispatched_job,
+                    },
+                )
+                .await?;
+                return Err(e);
+            }
+        };
+        if logs.is_empty() {
+            return Ok(());
         }
-        recorded.map(|_| ())
+        for log in logs {
+            self.spawn_substituted_build_log_fetch(log);
+        }
+        crate::build_time_longest_chain::remove_finished_derivation_from_cache(
+            &self.critical_path_cache,
+            build.derivation,
+        );
+        self.build_kick.kick();
+        Ok(())
     }
 
     pub async fn handle_job_completed(&self, worker_id: &str, job_id: &str) -> Result<()> {
@@ -258,22 +276,26 @@ impl Scheduler {
     ) -> Result<()> {
         let report = self.graph.transition(transition).await?;
         if let Some(log) = report.substitute_log {
-            let db = self.db.clone();
-            self.db.shutdown.spawn(async move {
-                if let Err(e) = crate::log_substitution::substitute_log(
-                    db,
-                    log.shared_build,
-                    log.derivation,
-                    log.drv_path,
-                )
-                .await
-                {
-                    warn!(error = %e, shared_build = %log.shared_build, "substitute log fetch failed");
-                }
-            });
+            self.spawn_substituted_build_log_fetch(log);
         }
 
         Ok(())
+    }
+
+    fn spawn_substituted_build_log_fetch(&self, log: SubstituteLog) {
+        let db = self.db.clone();
+        self.db.shutdown.spawn(async move {
+            if let Err(e) = crate::log_substitution::substitute_log(
+                db,
+                log.shared_build,
+                log.derivation,
+                log.drv_path,
+            )
+            .await
+            {
+                warn!(error = %e, shared_build = %log.shared_build, "substitute log fetch failed");
+            }
+        });
     }
 
     pub async fn handle_job_failed(

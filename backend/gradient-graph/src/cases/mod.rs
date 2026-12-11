@@ -59,8 +59,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::messages::{
     BuildClaim, BuildClaimResult, BuildStart, DemoteReport, Demotion, EvaluationBatchDerivation,
-    GcReport, GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, RequeueScope,
-    StoredContentProducer, Transition, TransitionReport, UpstreamHit,
+    GcReport, GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, QueuedBuildOutput,
+    RequeueScope, StoredContentProducer, SubstituteLog, Transition, TransitionReport, UpstreamHit,
 };
 use crate::test_ctx::{
     Batch, BatchReport, apply_in, ctx_with_crypt_file, secret_file, send, signing_key, worker_loss,
@@ -790,7 +790,7 @@ impl Case {
             .expect("the queued writes are flushed");
     }
 
-    pub async fn build_output(&self, path: &str, substituted: bool) -> TransitionReport {
+    pub async fn build_output(&self, path: &str, substituted: bool) -> Vec<SubstituteLog> {
         self.built_outputs(path, Vec::new(), substituted).await
     }
 
@@ -799,7 +799,7 @@ impl Case {
         path: &str,
         outputs: Vec<gradient_wire::types::BuildOutput>,
         substituted: bool,
-    ) -> TransitionReport {
+    ) -> Vec<SubstituteLog> {
         if let Some(assignment) = self.open_assignment(path).await {
             return self
                 .send_build_output_for_build_path_naming_dispatched_job_id(
@@ -851,15 +851,17 @@ impl Case {
         dispatched_job: DispatchedJobId,
         outputs: Vec<gradient_wire::types::BuildOutput>,
         substituted: bool,
-    ) -> TransitionReport {
-        self.transition(Transition::BuildOutput {
-            shared_build: self.sb(path).await.id,
-            dispatched_job,
-            outputs,
-            metrics: None,
-            substituted,
-        })
-        .await
+    ) -> Vec<SubstituteLog> {
+        self.graph
+            .queue_build_output(QueuedBuildOutput {
+                shared_build: self.sb(path).await.id,
+                dispatched_job,
+                outputs,
+                metrics: None,
+                substituted,
+            })
+            .await
+            .expect("the build output report is written")
     }
 
     pub async fn build_completed(&self, path: &str) -> TransitionReport {
@@ -1065,6 +1067,12 @@ impl Case {
 
     pub async fn sql(&self, statement: &str) {
         self.db.execute(statement).await;
+    }
+
+    pub async fn count(&self, sql: &str) -> i64 {
+        self.db.texts(&format!("SELECT ({sql})::text")).await[0]
+            .parse()
+            .expect("a count")
     }
 
     pub async fn ids(&self, paths: &[&str]) -> BTreeSet<DerivationId> {

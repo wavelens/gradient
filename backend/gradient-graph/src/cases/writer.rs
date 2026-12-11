@@ -14,6 +14,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::can_start::{SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK};
@@ -23,11 +24,12 @@ use gradient_db::graph::consistency::{
 use gradient_db::{DbContext, MissingRow};
 use gradient_entity::StorePathError;
 use gradient_entity::build::BuildStatus;
+use gradient_entity::build_attempt::AttemptOutcome;
 use gradient_entity::entry_point::{License, Licenses};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{CacheId, DerivationBuildId, DerivationId, EvaluationId};
 use gradient_entity::{derivation, derivation_build};
-use gradient_fixtures::shape::shape;
+use gradient_fixtures::shape::{Shape, shape};
 use gradient_fixtures::test_date;
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::types::{self, DiscoveredDerivation};
@@ -38,10 +40,10 @@ use sea_orm::{
 use super::signing::add_waiting_build_that_depends_on_completed_build;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, NOTE_TRANSACTIONS, SOURCE, Z, Z_OUT, batch,
-    chain, drv, nar, together, transactions_writing, walked_a_above_a_stub, with_attr, with_output,
-    with_references,
+    chain, drv, nar, store_path, together, transactions_writing, walked_a_above_a_stub, with_attr,
+    with_output, with_references,
 };
-use crate::messages::{GcRequest, NarCommit, RequeueScope, Transition};
+use crate::messages::{GcRequest, NarCommit, QueuedBuildOutput, RequeueScope, Transition};
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
     DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
@@ -1657,5 +1659,161 @@ async fn a_stream_end_repair_step_failing_past_its_retries_falls_back_to_one_rep
         "evaluation(E1).status"
     );
     case.zero_drift("the fallback repair").await;
+    case.finish().await;
+}
+
+const BUILD_ATTEMPT_WRITE_TRANSACTION_TRIGGER_SQL: &str = "
+    CREATE TRIGGER note_build_attempt AFTER UPDATE ON build_attempt
+        FOR EACH ROW EXECUTE FUNCTION note_transaction();
+";
+
+fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape {
+    shape
+        .derivation(path)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(output)
+        .build_status(BuildStatus::Building)
+        .attempt(AttemptOutcome::Running, None)
+        .open_assignment()
+}
+
+fn reported_output(hash: &str, package: &str) -> types::BuildOutput {
+    types::BuildOutput {
+        name: "out".into(),
+        store_path: store_path(hash, package),
+        hash: hash.into(),
+        nar_size: None,
+        nar_hash: None,
+        products: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn m13_an_output_report_after_the_commit_completes_in_its_own_batch() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(building_with_open_dispatch(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building),
+        B,
+        B_OUT,
+    ))
+    .await;
+
+    case.commit_nar(nar(B_OUT, "b")).await;
+    assert_eq!(
+        case.status(B).await,
+        BuildStatus::Building,
+        "after the commit"
+    );
+
+    case.built_outputs(B, vec![reported_output(B_OUT, "b")], false)
+        .await;
+
+    assert_eq!(
+        case.status(B).await,
+        BuildStatus::Completed,
+        "after the report"
+    );
+    let attempts = case.db.attempts(B).await;
+    assert!(
+        attempts.iter().all(|a| a.outputs_reported_at.is_some()),
+        "{attempts:?}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m14_a_thousand_output_reports_commit_in_batches() {
+    let e1 = EvaluationId::now_v7();
+    let builds: Vec<(String, String)> = (0..1000)
+        .map(|i| (format!("{i:032}-n{i}.drv"), format!("v{i:031}")))
+        .collect();
+    let seeded = builds.iter().fold(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building),
+        |shape, (path, output)| {
+            building_with_open_dispatch(shape, path, output).cached_output(path)
+        },
+    );
+    let case = Case::start(seeded).await;
+    let mut reports = Vec::with_capacity(builds.len());
+    for (path, output) in &builds {
+        let package = path
+            .trim_end_matches(".drv")
+            .split_once('-')
+            .expect("a name")
+            .1;
+        reports.push(QueuedBuildOutput {
+            shared_build: case.sb(path).await.id,
+            dispatched_job: case.db.open_assignment(path).await.expect("a dispatch").id,
+            outputs: vec![reported_output(output, package)],
+            metrics: None,
+            substituted: false,
+        });
+    }
+    case.sql(NOTE_TRANSACTIONS).await;
+    case.sql(BUILD_ATTEMPT_WRITE_TRANSACTION_TRIGGER_SQL).await;
+
+    let replies = join_all(
+        reports
+            .into_iter()
+            .map(|report| case.graph.queue_build_output(report)),
+    )
+    .await;
+
+    assert!(replies.iter().all(Result::is_ok), "every report is written");
+    let transactions: BTreeSet<String> = transactions_writing(&case, "build_attempt")
+        .await
+        .into_iter()
+        .collect();
+    assert!(
+        transactions.len() <= 20,
+        "{} transactions",
+        transactions.len()
+    );
+    assert_eq!(
+        case.count("SELECT count(*) FROM derivation_build WHERE status = 3")
+            .await,
+        1000
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m15_an_output_report_of_a_closed_dispatch_is_ignored() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        building_with_open_dispatch(
+            shape()
+                .evaluation(e1)
+                .evaluation_status(EvaluationStatus::Building),
+            B,
+            B_OUT,
+        )
+        .cached_output(B),
+    )
+    .await;
+    let dispatched_job = case.db.open_assignment(B).await.expect("a dispatch").id;
+    case.close_assignment(B).await;
+
+    case.send_build_output_for_build_path_naming_dispatched_job_id(
+        B,
+        dispatched_job,
+        vec![reported_output(B_OUT, "b")],
+        false,
+    )
+    .await;
+
+    assert_eq!(case.status(B).await, BuildStatus::Building);
+    let attempts = case.db.attempts(B).await;
+    assert!(
+        attempts.iter().all(|a| a.outputs_reported_at.is_none()),
+        "{attempts:?}"
+    );
     case.finish().await;
 }

@@ -18,6 +18,7 @@ use gradient_db::graph::repair::{
 };
 use gradient_db::scheduling::build_claim::claim_build_batch;
 use gradient_db::scheduling::cluster::claim_cluster;
+use gradient_db::status::{CompletionCheckBuildSet, complete_builds};
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
 use gradient_types::{DerivationId, EvaluationId};
@@ -30,11 +31,11 @@ use tracing::{debug, error, info, warn};
 
 use crate::messages::{
     BuildClaim, BuildClaimResult, BuildStart, CachedNarAddedToStore, ClusterClaim, DemoteReport,
-    Demotion, GcReport, GcRequest, NarCommit, NarCommitted, RecordBatch, RecordReport,
-    RequeueScope, Transition, TransitionReport, UpstreamHit,
+    Demotion, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput, RecordBatch,
+    RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
-use crate::{claims, demote, gc, nar, requeue, transition};
+use crate::{build_output, claims, demote, gc, nar, requeue, transition};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// This budget is the only bound on a caller waiting out the queue ahead of its message.
@@ -159,6 +160,7 @@ pub enum GraphMsg {
         reply: Reply<bool>,
     },
     BuildStarted(BuildStart),
+    BuildOutput(QueuedBuildOutput, Reply<Vec<SubstituteLog>>),
     Flush,
     RunNextMaintenanceUnit,
 }
@@ -176,6 +178,7 @@ pub struct GraphState {
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
+    build_outputs: Vec<(QueuedBuildOutput, Reply<Vec<SubstituteLog>>)>,
     flush_pending: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
@@ -230,6 +233,7 @@ impl Actor for GraphWriter {
             queued_upstream_probe_answers: Vec::new(),
             nars: Vec::new(),
             build_starts: Vec::new(),
+            build_outputs: Vec::new(),
             flush_pending: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
@@ -313,6 +317,10 @@ fn handle_graph_message(
             }
             GraphMsg::BuildStarted(start) => {
                 st.build_starts.push(start);
+                queue_flush(&myself, st).await;
+            }
+            GraphMsg::BuildOutput(report, reply) => {
+                st.build_outputs.push((report, reply));
                 queue_flush(&myself, st).await;
             }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
@@ -595,7 +603,10 @@ fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyh
 }
 
 async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.queued_rows >= RECORD_ROW_BUDGET || st.nars.len() >= NAR_COMMIT_BUDGET {
+    if st.queued_rows >= RECORD_ROW_BUDGET
+        || st.nars.len() >= NAR_COMMIT_BUDGET
+        || st.build_outputs.len() >= NAR_COMMIT_BUDGET
+    {
         flush(myself, st).await;
     } else if !st.flush_pending {
         st.flush_pending = true;
@@ -609,6 +620,7 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
         && st.queued_upstream_probe_answers.is_empty()
         && st.nars.is_empty()
         && st.build_starts.is_empty()
+        && st.build_outputs.is_empty()
     {
         return;
     }
@@ -617,6 +629,7 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
 
     let groups = merge_queued(std::mem::take(&mut st.queued));
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
+    let build_output_reports = std::mem::take(&mut st.build_outputs);
     let commits = std::mem::take(&mut st.nars);
     st.queued_rows = 0;
     for (group, replies) in groups {
@@ -624,6 +637,9 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
     if !probe_answers.is_empty() {
         write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
+    }
+    if !build_output_reports.is_empty() {
+        write_queued_build_reports_and_check_completion(st, build_output_reports).await;
     }
     if !commits.is_empty() {
         commit_queued_nar_uploads(myself, st, commits).await;
@@ -753,6 +769,50 @@ async fn write_queued_probe_answers_in_one_transaction_and_reply(
         Ok(()) => {
             for reply in replies {
                 let _ = reply.send(Ok(()));
+            }
+        }
+        Err(e) => {
+            for reply in replies {
+                let _ = reply.send(Err(anyhow!("{e:#}")));
+            }
+        }
+    }
+}
+
+async fn write_queued_build_reports_and_check_completion(
+    st: &GraphState,
+    queued: Vec<(QueuedBuildOutput, Reply<Vec<SubstituteLog>>)>,
+) {
+    let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
+    let reports_ref = &reports;
+    let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        let derivations = build_output::write_build_outputs(&scoped, reports_ref).await?;
+        let txn = scoped.worker_db.as_transaction().context(
+            "Build output reports go only into the transaction of the graph writer. Completion checks keep shared builds locked until commit.",
+        )?;
+        let done = complete_builds(
+            &scoped,
+            txn,
+            &derivations,
+            CompletionCheckBuildSet::BuildsWithReportedOutputs,
+        )
+        .await?;
+        Ok(done.substitute_logs)
+    })
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    match result {
+        Ok(logs) => {
+            let mut substitute_logs_by_build_id: HashMap<_, _> = logs
+                .into_iter()
+                .map(|log| (log.shared_build, log))
+                .collect();
+            for (report, reply) in reports.iter().zip(replies) {
+                let logs = substitute_logs_by_build_id
+                    .remove(&report.shared_build)
+                    .into_iter();
+                let _ = reply.send(Ok(logs.collect()));
             }
         }
         Err(e) => {
