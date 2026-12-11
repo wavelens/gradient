@@ -18,7 +18,9 @@ mod tests {
 
     use gradient_util::telemetry::metric::{GRAPH_TRANSACTION_MS, GRAPH_WRITER_MESSAGES_RECEIVED};
 
-    use super::evaluation::{report_evaluation, wait_for_evaluation_finished};
+    use super::evaluation::{
+        count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
+    };
     use super::measurement::{
         PhaseOffsets, RunCounts, SpeedTestMeasurements, read_database_counters,
         read_statement_snapshot, steady_build_rate, sum_sample_count, top_statements,
@@ -28,15 +30,6 @@ mod tests {
     use super::workers::SimulatedBuildWorkers;
     use super::workload::make_synthetic_derivation_graph;
 
-    async fn count(server: &SpeedTestServer, sql: &str) -> u64 {
-        let counted = server
-            .db
-            .texts(&format!("SELECT ({sql})::text"))
-            .await
-            .remove(0);
-        counted.parse().expect("a count")
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn tiny_graph_speed_run_completes() {
         let server = SpeedTestServer::start().await.unwrap();
@@ -45,11 +38,14 @@ mod tests {
             SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(graph.output_nars.clone()))
                 .await
                 .unwrap();
-        let eval = report_evaluation(&server, &graph).await.unwrap();
+        let give_up_at = Instant::now() + Duration::from_secs(60);
+        let eval = report_evaluation(&server, &graph, give_up_at)
+            .await
+            .unwrap();
         wait_for_evaluation_finished(
             &server,
             eval.evaluation,
-            Duration::from_secs(60),
+            give_up_at,
             workers.wait_for_first_failure(),
         )
         .await
@@ -57,11 +53,9 @@ mod tests {
         assert_eq!(workers.completion_times().len(), 12);
         assert!(workers.first_assignment().is_some());
         assert_eq!(
-            count(
-                &server,
-                "SELECT count(*) FROM derivation_build WHERE status = 3"
-            )
-            .await,
+            count_completed_derivation_builds(&server, eval.evaluation)
+                .await
+                .unwrap(),
             12
         );
         let frames = workers.stop().await;
@@ -75,16 +69,20 @@ mod tests {
     async fn a_run_that_never_finishes_fails_within_its_deadline() {
         let server = SpeedTestServer::start().await.unwrap();
         let graph = make_synthetic_derivation_graph(1, 12);
-        let eval = report_evaluation(&server, &graph).await.unwrap();
+        let give_up_at = Instant::now() + Duration::from_secs(20);
+        let eval = report_evaluation(&server, &graph, give_up_at)
+            .await
+            .unwrap();
         let err = wait_for_evaluation_finished(
             &server,
             eval.evaluation,
-            Duration::from_secs(2),
+            give_up_at,
             std::future::pending(),
         )
         .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("Queued"), "{err:#}");
+        assert!(Instant::now() < give_up_at + Duration::from_secs(5));
         server.stop().await;
     }
 
@@ -95,12 +93,15 @@ mod tests {
         let workers = SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(HashMap::new()))
             .await
             .unwrap();
-        let eval = report_evaluation(&server, &graph).await.unwrap();
+        let give_up_at = Instant::now() + Duration::from_secs(60);
+        let eval = report_evaluation(&server, &graph, give_up_at)
+            .await
+            .unwrap();
         let started = Instant::now();
         let err = wait_for_evaluation_finished(
             &server,
             eval.evaluation,
-            Duration::from_secs(60),
+            give_up_at,
             workers.wait_for_first_failure(),
         )
         .await
@@ -127,16 +128,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let counters_before = read_database_counters(&server).await.unwrap();
         let statements_before = read_statement_snapshot(&server).await.unwrap();
+        let counters_before = read_database_counters(&server).await.unwrap();
         let messages_before = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_MS);
 
-        let eval = report_evaluation(&server, &graph).await.unwrap();
+        let give_up_at = Instant::now() + Duration::from_secs(15 * 60);
+        let eval = report_evaluation(&server, &graph, give_up_at)
+            .await
+            .unwrap();
         let finished_at = wait_for_evaluation_finished(
             &server,
             eval.evaluation,
-            Duration::from_secs(15 * 60),
+            give_up_at,
             workers.wait_for_first_failure(),
         )
         .await
@@ -146,6 +150,9 @@ mod tests {
         let top_statements = top_statements(&server, &statements_before).await.unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_MS);
+        let builds = count_completed_derivation_builds(&server, eval.evaluation)
+            .await
+            .unwrap();
         let completions = workers.completion_times();
         let first_assignment = workers.first_assignment().expect("a build was assigned");
         let last_completion = *completions.iter().max().expect("a build completed");
@@ -154,7 +161,7 @@ mod tests {
         let since_claim = |at: Instant| at.duration_since(eval.claimed_at).as_millis();
         let measurements = SpeedTestMeasurements {
             derivations: graph.derivations.len(),
-            builds: completions.len(),
+            builds: usize::try_from(builds).unwrap(),
             workers: SIMULATED_WORKER_COUNT,
             slots_per_worker: SLOTS_PER_WORKER,
             wall_ms: since_claim(finished_at),

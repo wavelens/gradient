@@ -5,9 +5,11 @@
  */
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{self, EvaluationStatus};
 use gradient_entity::{build_job, derivation_build};
 use gradient_scheduler::jobs::eval_job_key;
@@ -17,7 +19,11 @@ use gradient_wire::messages::{ClientMessage, GradientCapabilities, JobKind};
 use gradient_wire::types::{DiscoveredDerivation, JobUpdateKind};
 use gradient_wire::{MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS, chunk_by_encoded_size};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    SqlxPostgresConnector,
+};
 
 use super::server::{EVAL_WORKER_ID, SpeedTestServer};
 use super::workers::WorkerFrameCounts;
@@ -32,9 +38,48 @@ pub(crate) struct ReportedEvaluation {
     pub frames: WorkerFrameCounts,
 }
 
+pub(crate) struct StatusReadCounter {
+    connection: DatabaseConnection,
+    read_count: AtomicI64,
+}
+
+impl StatusReadCounter {
+    pub async fn connect(database: &str) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(PgConnectOptions::new().database(database))
+            .await?;
+        let connection = SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
+        // Prepared status queries add one transaction commit each. Warm up that statement here before measurement, on the single connection that all later reads reuse.
+        evaluation::Entity::find_by_id(EvaluationId::now_v7())
+            .one(&connection)
+            .await?;
+        Ok(Self {
+            connection,
+            read_count: AtomicI64::new(0),
+        })
+    }
+
+    pub async fn read(&self, evaluation: EvaluationId) -> anyhow::Result<EvaluationStatus> {
+        self.read_count.fetch_add(1, Ordering::Relaxed);
+        Ok(evaluation::Entity::find_by_id(evaluation)
+            .one(&self.connection)
+            .await?
+            .with_context(|| format!("no evaluation {evaluation}"))?
+            .status)
+    }
+
+    pub fn database_read_count(&self) -> i64 {
+        self.read_count.load(Ordering::Relaxed)
+    }
+}
+
 pub(crate) async fn report_evaluation(
     server: &SpeedTestServer,
     graph: &SyntheticGraph,
+    give_up_at: Instant,
 ) -> anyhow::Result<ReportedEvaluation> {
     let capabilities = GradientCapabilities {
         eval: true,
@@ -55,7 +100,7 @@ pub(crate) async fn report_evaluation(
     send_result_batches(&peer, &assignment, graph.derivations.clone()).await?;
     peer.complete(&assignment).await?;
     let reported_at = Instant::now();
-    wait_until_completion_applied(server).await?;
+    wait_until_completion_applied(server, give_up_at).await?;
     let (to_server, from_server) = peer.sent_and_received_frame_counts();
     Ok(ReportedEvaluation {
         evaluation: server.evaluation,
@@ -71,13 +116,12 @@ pub(crate) async fn report_evaluation(
 pub(crate) async fn wait_for_evaluation_finished(
     server: &SpeedTestServer,
     evaluation: EvaluationId,
-    deadline: Duration,
+    give_up_at: Instant,
     worker_failure: impl Future<Output = anyhow::Error>,
 ) -> anyhow::Result<Instant> {
-    let give_up_at = Instant::now() + deadline;
     let mut worker_failure = std::pin::pin!(worker_failure);
     loop {
-        let status = read_evaluation_status(server, evaluation).await?;
+        let status = server.status_counter.read(evaluation).await?;
         if status == EvaluationStatus::Completed {
             return Ok(Instant::now());
         }
@@ -90,7 +134,7 @@ pub(crate) async fn wait_for_evaluation_finished(
         if Instant::now() >= give_up_at {
             let counts = format_evaluation_build_status_counts(server, evaluation).await?;
             anyhow::bail!(
-                "Evaluation {evaluation} didn't complete within {deadline:?}. Build counts by status: {counts}"
+                "Evaluation {evaluation} didn't complete before the run deadline. Build counts by status: {counts}"
             );
         }
         tokio::select! {
@@ -144,10 +188,12 @@ async fn send_result_batches(
     Ok(())
 }
 
-async fn wait_until_completion_applied(server: &SpeedTestServer) -> anyhow::Result<()> {
-    let give_up_at = Instant::now() + Duration::from_secs(15 * 60);
+async fn wait_until_completion_applied(
+    server: &SpeedTestServer,
+    give_up_at: Instant,
+) -> anyhow::Result<()> {
     while matches!(
-        read_evaluation_status(server, server.evaluation).await?,
+        server.status_counter.read(server.evaluation).await?,
         EvaluationStatus::Queued
             | EvaluationStatus::Fetching
             | EvaluationStatus::EvaluatingFlake
@@ -162,33 +208,40 @@ async fn wait_until_completion_applied(server: &SpeedTestServer) -> anyhow::Resu
     Ok(())
 }
 
-async fn read_evaluation_status(
+pub(crate) async fn count_completed_derivation_builds(
     server: &SpeedTestServer,
     evaluation: EvaluationId,
-) -> anyhow::Result<EvaluationStatus> {
-    Ok(evaluation::Entity::find_by_id(evaluation)
-        .one(&server.db.connection())
-        .await?
-        .with_context(|| format!("no evaluation {evaluation}"))?
-        .status)
+) -> anyhow::Result<u64> {
+    let connection = server.db.connection();
+    Ok(derivation_build::Entity::find()
+        .filter(derivation_build::Column::Id.is_in(evaluation_builds(server, evaluation).await?))
+        .filter(derivation_build::Column::Status.eq(BuildStatus::Completed))
+        .count(&connection)
+        .await?)
+}
+
+async fn evaluation_builds(
+    server: &SpeedTestServer,
+    evaluation: EvaluationId,
+) -> anyhow::Result<Vec<DerivationBuildId>> {
+    Ok(build_job::Entity::find()
+        .select_only()
+        .distinct()
+        .column(build_job::Column::DerivationBuild)
+        .filter(build_job::Column::Evaluation.eq(evaluation))
+        .into_tuple()
+        .all(&server.db.connection())
+        .await?)
 }
 
 async fn format_evaluation_build_status_counts(
     server: &SpeedTestServer,
     evaluation: EvaluationId,
 ) -> anyhow::Result<String> {
-    let connection = server.db.connection();
-    let builds: Vec<DerivationBuildId> = build_job::Entity::find()
-        .select_only()
-        .column(build_job::Column::DerivationBuild)
-        .filter(build_job::Column::Evaluation.eq(evaluation))
-        .into_tuple()
-        .all(&connection)
-        .await?;
     let mut counts = BTreeMap::<String, usize>::new();
     for build in derivation_build::Entity::find()
-        .filter(derivation_build::Column::Id.is_in(builds))
-        .all(&connection)
+        .filter(derivation_build::Column::Id.is_in(evaluation_builds(server, evaluation).await?))
+        .all(&server.db.connection())
         .await?
     {
         *counts.entry(format!("{:?}", build.status)).or_default() += 1;

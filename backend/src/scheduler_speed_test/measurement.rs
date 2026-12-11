@@ -14,9 +14,11 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
+use super::evaluation::StatusReadCounter;
 use super::server::SpeedTestServer;
 
-const STATISTICS_FLUSH_WAIT: Duration = Duration::from_millis(1_500);
+// A backend can flush counts of pending transactions up to 10 seconds after the start of an idle period (PGSTAT_IDLE_INTERVAL).
+const STATISTICS_FLUSH_WAIT: Duration = Duration::from_secs(11);
 const TOP_STATEMENT_COUNT: usize = 10;
 const SHOWN_QUERY_CHARACTERS: usize = 200;
 const STEADY_RATE_LOWER_MARK: usize = 10;
@@ -36,22 +38,31 @@ gradient_db::sql! {
         params = [Text("test")];
 }
 
+gradient_db::sql! {
+    PG_STAT_STATEMENTS_INFO_DEALLOC_QUERY = "SELECT dealloc::bigint AS dealloc \
+        FROM pg_stat_statements_info",
+        params = [];
+}
+
 pub(crate) struct DatabaseCounters {
     pub transactions: i64,
     pub statements: i64,
 }
 
 #[derive(Default)]
-pub(crate) struct StatementSnapshot(BTreeMap<String, (i64, f64)>);
+pub(crate) struct StatementSnapshot {
+    query_calls_and_total_ms: BTreeMap<String, (i64, f64)>,
+    statement_entry_evictions: i64,
+}
 
-#[derive(Serialize, Default)]
+#[derive(Debug, Serialize, Default)]
 pub(crate) struct StatementCallTime {
     pub query: String,
     pub calls: i64,
     pub total_ms: f64,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Debug, Serialize, Default)]
 pub(crate) struct StatementTopTenLists {
     pub by_total_time: Vec<StatementCallTime>,
     pub by_calls: Vec<StatementCallTime>,
@@ -100,7 +111,7 @@ pub(crate) async fn read_database_counters(
     server: &SpeedTestServer,
 ) -> anyhow::Result<DatabaseCounters> {
     let stats = connect_to_stats_database().await?;
-    read_counters_through(&stats, server.db.name()).await
+    read_counters_through(&stats, server.db.name(), &server.status_counter).await
 }
 
 pub(crate) async fn read_statement_snapshot(
@@ -115,26 +126,28 @@ pub(crate) async fn top_statements(
     since: &StatementSnapshot,
 ) -> anyhow::Result<StatementTopTenLists> {
     let now = read_statement_snapshot(server).await?;
-    Ok(diff_top_statements(since, &now))
+    diff_top_statements(since, &now)
 }
 
 async fn read_counters_through(
     stats: &DatabaseConnection,
     database: &str,
+    status_counter: &StatusReadCounter,
 ) -> anyhow::Result<DatabaseCounters> {
     tokio::time::sleep(STATISTICS_FLUSH_WAIT).await;
-    let transactions = TRANSACTION_COMMIT_COUNT
+    let transactions: i64 = TRANSACTION_COMMIT_COUNT
         .scalar(stats, [database.into()], "transactions")
         .await?;
-    let statements = snapshot_through(stats, database)
+    let statements: i64 = snapshot_through(stats, database)
         .await?
-        .0
+        .query_calls_and_total_ms
         .values()
         .map(|(calls, _)| calls)
         .sum();
+    let harness_reads = status_counter.database_read_count();
     Ok(DatabaseCounters {
-        transactions,
-        statements,
+        transactions: transactions - harness_reads,
+        statements: statements - harness_reads,
     })
 }
 
@@ -150,10 +163,15 @@ async fn snapshot_through(
         .context(
             "Failed to read pg_stat_statements. Start Postgres with shared_preload_libraries=pg_stat_statements and run CREATE EXTENSION pg_stat_statements in the database that PGDATABASE names.",
         )?;
-    let mut snapshot = StatementSnapshot::default();
+    let mut snapshot = StatementSnapshot {
+        statement_entry_evictions: PG_STAT_STATEMENTS_INFO_DEALLOC_QUERY
+            .scalar(stats, [], "dealloc")
+            .await?,
+        ..StatementSnapshot::default()
+    };
     for row in rows {
         let entry = snapshot
-            .0
+            .query_calls_and_total_ms
             .entry(row.try_get("", "query")?)
             .or_insert((0, 0.0));
         entry.0 += row.try_get::<i64>("", "calls")?;
@@ -162,12 +180,23 @@ async fn snapshot_through(
     Ok(snapshot)
 }
 
-fn diff_top_statements(since: &StatementSnapshot, now: &StatementSnapshot) -> StatementTopTenLists {
+fn diff_top_statements(
+    since: &StatementSnapshot,
+    now: &StatementSnapshot,
+) -> anyhow::Result<StatementTopTenLists> {
+    anyhow::ensure!(
+        now.statement_entry_evictions == since.statement_entry_evictions,
+        "pg_stat_statements evicted statement entries during the measurement, so the statement counts are too low. Raise pg_stat_statements.max."
+    );
     let mut changed: Vec<StatementCallTime> = now
-        .0
+        .query_calls_and_total_ms
         .iter()
         .filter_map(|(query, (calls, total_ms))| {
-            let (calls_before, total_ms_before) = since.0.get(query).copied().unwrap_or_default();
+            let (calls_before, total_ms_before) = since
+                .query_calls_and_total_ms
+                .get(query)
+                .copied()
+                .unwrap_or_default();
             (*calls > calls_before).then(|| StatementCallTime {
                 query: query.chars().take(SHOWN_QUERY_CHARACTERS).collect(),
                 calls: calls - calls_before,
@@ -178,10 +207,10 @@ fn diff_top_statements(since: &StatementSnapshot, now: &StatementSnapshot) -> St
     changed.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
     let by_total_time = take_top(&changed);
     changed.sort_by_key(|statement| std::cmp::Reverse(statement.calls));
-    StatementTopTenLists {
+    Ok(StatementTopTenLists {
         by_total_time,
         by_calls: take_top(&changed),
-    }
+    })
 }
 
 fn take_top(sorted: &[StatementCallTime]) -> Vec<StatementCallTime> {
@@ -240,6 +269,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::shape::shape;
+    use gradient_types::ids::EvaluationId;
 
     use super::*;
 
@@ -255,7 +286,9 @@ mod tests {
     #[tokio::test]
     async fn statement_counters_fail_with_a_named_error_without_pg_stat_statements() {
         let db = TestDatabase::create().await;
-        let error = match read_counters_through(&db.connection(), db.name()).await {
+        let status_counter = StatusReadCounter::connect(db.name()).await.unwrap();
+        let error = match read_counters_through(&db.connection(), db.name(), &status_counter).await
+        {
             Ok(_) => panic!("the counters need pg_stat_statements"),
             Err(error) => error,
         };
@@ -264,6 +297,45 @@ mod tests {
             "{error:#}"
         );
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn evaluation_status_polls_add_nothing_to_the_counts() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let stats = connect_to_stats_database().await.unwrap();
+        let status_counter = StatusReadCounter::connect(db.name()).await.unwrap();
+        let before = read_counters_through(&stats, db.name(), &status_counter)
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            status_counter.read(evaluation).await.unwrap();
+        }
+        let after = read_counters_through(&stats, db.name(), &status_counter)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                after.transactions - before.transactions,
+                after.statements - before.statements
+            ),
+            (0, 0)
+        );
+        db.finish().await;
+    }
+
+    #[test]
+    fn evicted_statement_entries_fail_the_measurement() {
+        let since = StatementSnapshot::default();
+        let now = StatementSnapshot {
+            statement_entry_evictions: 1,
+            ..StatementSnapshot::default()
+        };
+        let error = diff_top_statements(&since, &now).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pg_stat_statements.max"),
+            "{error:#}"
+        );
     }
 
     #[test]

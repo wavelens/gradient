@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use super::server::{SpeedTestServer, build_worker_id};
 
-const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(10);
+const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WorkerFrameCounts {
