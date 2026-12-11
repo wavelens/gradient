@@ -40,6 +40,21 @@ fn chain_with_b_building_open_dispatch_two_outputs(evaluation: EvaluationId) -> 
         .open_assignment()
 }
 
+async fn store_compressed_nar(
+    case: &Case,
+    evaluation: EvaluationId,
+    commit: NarCommit,
+) -> NarCommit {
+    let commit = NarCommit {
+        producer: case
+            .make_worker_producer_for_evaluation_project(evaluation)
+            .await,
+        ..commit
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    commit
+}
+
 const DERIVATION_BUILD_UPDATE_TRANSACTION_TRIGGER_SQL: &str = "
     CREATE TRIGGER note_derivation_build AFTER UPDATE ON derivation_build
         FOR EACH ROW EXECUTE FUNCTION note_transaction();
@@ -1360,11 +1375,7 @@ async fn committing_the_last_output_completes_the_build_and_promotes_its_parents
 async fn m12_a_nar_commit_and_the_output_report_in_one_flush_complete_the_build() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain_with_b_building(e1).open_assignment()).await;
-    let commit = NarCommit {
-        producer: case.make_worker_producer_for_evaluation_project(e1).await,
-        ..commit_of(B_OUT, "b", &[(B_OUT, "b")])
-    };
-    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    let commit = store_compressed_nar(&case, e1, commit_of(B_OUT, "b", &[(B_OUT, "b")])).await;
     let report = QueuedBuildOutput {
         shared_build: case.sb(B).await.id,
         dispatched_job: case.open_assignment(B).await.expect("a dispatch").id,
@@ -1384,5 +1395,45 @@ async fn m12_a_nar_commit_and_the_output_report_in_one_flush_complete_the_build(
     assert_eq!(case.status(B).await, Completed, "sb(B)");
     assert_eq!(case.status(A).await, Queued, "sb(A)");
     case.zero_drift("after the flush").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn the_substitute_log_of_a_completed_build_goes_only_to_the_commit_that_completed_it() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(chain_with_b_building_open_dispatch_two_outputs(e1).cache_available()).await;
+    case.commit_nar(commit_of(B_OUT, "b", &[(B_OUT, "b")]))
+        .await;
+    let dev = gradient_wire::types::BuildOutput {
+        name: "dev".into(),
+        ..reported_output(B_OUT2, "b-dev")
+    };
+    case.built_outputs(B, vec![reported_output(B_OUT, "b"), dev], false)
+        .await;
+    let unrelated = store_compressed_nar(&case, e1, nar(SOURCE, "source")).await;
+    let last_output = store_compressed_nar(
+        &case,
+        e1,
+        commit_of(B_OUT2, "b-dev", &[(B_OUT2, "b-dev"), (B_OUT, "b")]),
+    )
+    .await;
+
+    let (unrelated, last_output) = together(
+        case.graph.commit_nar(unrelated),
+        case.graph.commit_nar(last_output),
+    )
+    .await;
+
+    let unrelated = unrelated.expect("the unrelated NAR is committed");
+    let last_output = last_output.expect("the last output NAR is committed");
+    assert_eq!(case.status(B).await, Completed, "sb(B)");
+    assert_eq!(unrelated.substitute_logs, Vec::new(), "unrelated reply");
+    let completed: Vec<_> = last_output
+        .substitute_logs
+        .iter()
+        .map(|log| log.shared_build)
+        .collect();
+    assert_eq!(completed, vec![case.sb(B).await.id], "last output reply");
     case.finish().await;
 }

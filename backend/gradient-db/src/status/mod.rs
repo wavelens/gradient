@@ -19,7 +19,7 @@ pub mod logging;
 pub use abort::{abort_eval_shared_builds, abort_evaluation_build_jobs, release_evaluation_need};
 pub use build_completion::{
     CompletedDerivationsStatusChangesAndSubstituteLogs, CompletionCheckBuildSet, SubstituteLog,
-    building_derivations_for_path_hashes, complete_builds,
+    building_derivations_for_output_path_hashes, complete_builds,
     find_needed_output_paths_missing_from_store_by_build,
 };
 pub use derivation_build_status::{

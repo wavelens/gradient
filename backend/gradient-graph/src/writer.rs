@@ -19,7 +19,7 @@ use gradient_db::graph::repair::{
 use gradient_db::scheduling::build_claim::claim_build_batch;
 use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_db::status::{
-    CompletionCheckBuildSet, building_derivations_for_path_hashes, complete_builds,
+    CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
 };
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
@@ -853,14 +853,14 @@ async fn commit_queued_nar_uploads(
     st.record(&committed.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
 
     match committed {
-        Ok((mut committed, substitute_logs)) => {
-            if let Some(Ok(first)) = committed.iter_mut().find(|outcome| outcome.is_ok()) {
-                first.substitute_logs = substitute_logs;
-            }
+        Ok((committed, substitute_logs)) => {
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
             let deferred = landed.split_off(committed.len());
-            for ((commit, reply), outcome) in landed.into_iter().zip(committed) {
-                if let Ok(done) = &outcome {
+            for (((commit, reply), mut outcome), logs) in
+                landed.into_iter().zip(committed).zip(substitute_logs)
+            {
+                if let Ok(done) = &mut outcome {
+                    done.substitute_logs = logs;
                     nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, &commit, done)
                         .await;
                     nar::after_commit(&st.ctx, done, &commit.store_path);
@@ -1000,16 +1000,19 @@ async fn claim_landed_paths(
     scoped: &DbContext,
     commits: &[NarCommit],
     committed: &[anyhow::Result<NarCommitted>],
-) -> anyhow::Result<Vec<SubstituteLog>> {
-    let hashes: Vec<String> = commits
+) -> anyhow::Result<Vec<Vec<SubstituteLog>>> {
+    let commit_store_path_hashes: Vec<Option<String>> = commits
         .iter()
         .zip(committed)
-        .filter(|(_, outcome)| outcome.is_ok())
-        .filter_map(|(commit, _)| StorePath::parse_stored(&commit.store_path).ok())
-        .map(|path| path.hash().to_owned())
+        .map(|(commit, outcome)| {
+            outcome.as_ref().ok()?;
+            let path = StorePath::parse_stored(&commit.store_path).ok()?;
+            Some(path.hash().to_owned())
+        })
         .collect();
+    let hashes: Vec<String> = commit_store_path_hashes.iter().flatten().cloned().collect();
     if hashes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(vec![Vec::new(); committed.len()]);
     }
 
     let hashes = &hashes;
@@ -1021,10 +1024,49 @@ async fn claim_landed_paths(
         warn!(error = %e, paths = hashes.len(), "committed paths stay unclaimed until their next record or commit");
     }
 
-    let touched = building_derivations_for_path_hashes(&scoped.worker_db, hashes).await?;
-    let substitute_logs = complete_reported_builds(scoped, &touched).await?;
+    let touched = building_derivations_for_output_path_hashes(&scoped.worker_db, hashes).await?;
+    let derivations: Vec<DerivationId> = touched
+        .iter()
+        .map(|(_, derivation)| *derivation)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let substitute_logs = complete_reported_builds(scoped, &derivations).await?;
     queue_builds_for_stored_inputs(scoped, hashes).await?;
-    Ok(substitute_logs)
+    Ok(substitute_logs_per_commit(
+        &commit_store_path_hashes,
+        &touched,
+        substitute_logs,
+    ))
+}
+
+fn substitute_logs_per_commit(
+    commit_store_path_hashes: &[Option<String>],
+    touched: &[(String, DerivationId)],
+    substitute_logs: Vec<SubstituteLog>,
+) -> Vec<Vec<SubstituteLog>> {
+    let mut path_first_commit: HashMap<&str, usize> = HashMap::new();
+    for (index, hash) in commit_store_path_hashes.iter().enumerate() {
+        if let Some(hash) = hash {
+            path_first_commit.entry(hash).or_insert(index);
+        }
+    }
+    let mut first_commit_index_by_derivation: HashMap<DerivationId, usize> = HashMap::new();
+    for (hash, derivation) in touched {
+        if let Some(&index) = path_first_commit.get(hash.as_str()) {
+            first_commit_index_by_derivation
+                .entry(*derivation)
+                .and_modify(|first| *first = (*first).min(index))
+                .or_insert(index);
+        }
+    }
+    let mut substitute_logs_by_commit = vec![Vec::new(); commit_store_path_hashes.len()];
+    for log in substitute_logs {
+        if let Some(&index) = first_commit_index_by_derivation.get(&log.derivation) {
+            substitute_logs_by_commit[index].push(log);
+        }
+    }
+    substitute_logs_by_commit
 }
 
 async fn queue_builds_for_stored_inputs(

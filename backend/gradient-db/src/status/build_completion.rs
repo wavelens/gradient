@@ -72,8 +72,8 @@ crate::sql_fn! {
     COMPLETE_BUILDS_FINISH_ATTEMPTS = close_finished_build_attempts_sql,
         params = [SharedBuildIds(64), Now];
 
-    BUILDING_DERIVATIONS_FOR_PATH_HASHES = || format!(
-        "SELECT DISTINCT o.derivation FROM derivation_output o \
+    BUILDING_DERIVATIONS_FOR_OUTPUT_PATH_HASHES = || format!(
+        "SELECT DISTINCT o.hash, o.derivation FROM derivation_output o \
          JOIN derivation_build db ON db.derivation = o.derivation \
          WHERE o.hash = ANY($1::text[]) AND db.status = {building}",
         building = build(BuildStatus::Building),
@@ -278,18 +278,23 @@ async fn load_substitute_logs(
         .collect()
 }
 
-pub async fn building_derivations_for_path_hashes(
+pub async fn building_derivations_for_output_path_hashes(
     db: &impl ConnectionTrait,
     hashes: &[String],
-) -> Result<Vec<DerivationId>, DbErr> {
+) -> Result<Vec<(String, DerivationId)>, DbErr> {
     if hashes.is_empty() {
         return Ok(Vec::new());
     }
 
-    db.query_all_raw(BUILDING_DERIVATIONS_FOR_PATH_HASHES.bind([hashes.to_vec().into()]))
+    db.query_all_raw(BUILDING_DERIVATIONS_FOR_OUTPUT_PATH_HASHES.bind([hashes.to_vec().into()]))
         .await?
         .iter()
-        .map(|row| Ok(DerivationId::new(row.try_get::<Uuid>("", "derivation")?)))
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "hash")?,
+                DerivationId::new(row.try_get::<Uuid>("", "derivation")?),
+            ))
+        })
         .collect()
 }
 
@@ -529,14 +534,14 @@ mod tests {
             .into_database()
             .await;
 
-        let building = building_derivations_for_path_hashes(
+        let building = building_derivations_for_output_path_hashes(
             &db.connection(),
             &[DEP_OUT.to_owned(), OTHER_OUT.to_owned()],
         )
         .await
         .expect("Run the lookup.");
 
-        assert_eq!(building, vec![db.id_of(DEP).await]);
+        assert_eq!(building, vec![(DEP_OUT.to_owned(), db.id_of(DEP).await)]);
         db.finish().await;
     }
 }
