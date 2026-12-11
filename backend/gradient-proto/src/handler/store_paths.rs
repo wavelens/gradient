@@ -275,7 +275,8 @@ fn outbound_fields(
                 }
             }
         },
-        ServerMessage::CacheStatus { cached, .. } => {
+        ServerMessage::CacheStatus { cached, .. }
+        | ServerMessage::InputsCommitted { paths: cached, .. } => {
             for entry in cached {
                 to_worker_path(entry, paths)?;
             }
@@ -753,6 +754,26 @@ mod tests {
             panic!("an AssignJob stays an AssignJob")
         };
         assert_eq!(uncommitted_input_paths, vec![format!("/nix/store/{O}-dep")]);
+    }
+
+    #[test]
+    fn committed_inputs_name_original_store_paths() {
+        let msg = ServerMessage::InputsCommitted {
+            job_id: "j1".into(),
+            paths: vec![CachedPath {
+                path: format!("/nix/store/{S}-dep"),
+                references: Some(vec![format!("/nix/store/{S}-dep")]),
+                ..CachedPath::default()
+            }],
+        };
+        let ServerMessage::InputsCommitted { paths, .. } = outbound_message(msg, &mapper()) else {
+            panic!("an InputsCommitted stays an InputsCommitted")
+        };
+        assert_eq!(paths[0].path, format!("/nix/store/{O}-dep"));
+        assert_eq!(
+            paths[0].references,
+            Some(vec![format!("/nix/store/{O}-dep")])
+        );
     }
 
     fn assigned_exec_repository(repository: String) -> String {

@@ -405,6 +405,24 @@ impl Scheduler {
         unowned
     }
 
+    pub(crate) async fn abort_waiting_assignment(&self, job_id: &str) {
+        let job_id = job_id.to_owned();
+        let _ = self
+            .cast(SchedulerMsg::AbortWaitingAssignment { job_id })
+            .await;
+    }
+
+    pub(crate) async fn clear_early_assignment(&self, worker_id: &str, job_id: &str) -> bool {
+        let (worker, job_id) = (worker_id.to_owned(), job_id.to_owned());
+        self.call(|reply| SchedulerMsg::ClearEarlyAssignment {
+            worker,
+            job_id,
+            reply,
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub(crate) async fn prune_pending_builds(
         &self,
         stale: impl Fn(&jobs::PendingBuildJob) -> bool + Send + 'static,

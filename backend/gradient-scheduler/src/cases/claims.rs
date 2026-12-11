@@ -2692,7 +2692,41 @@ struct UploadingChain {
 async fn chain_with_b_building_on(builder: &str, slots: u32) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
-    case.connect(builder, w_all().slots(slots)).await;
+    start_b_building_on_worker(case, evaluation, builder, w_all().slots(slots), slots).await
+}
+
+async fn chain_with_b_building_on_worker_with_three_core_snapshot(builder: &str) -> UploadingChain {
+    let evaluation = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(evaluation)).await;
+    let instance = Arc::new(three_core_fleet_average_context());
+    case.scheduler.scoring.instance.store(Arc::clone(&instance));
+    case.scheduler
+        .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(instance))
+        .await
+        .expect("the instance context reaches the scheduler");
+    start_b_building_on_worker(case, evaluation, builder, w_all().slots(2).cpus(8), 2).await
+}
+
+fn three_core_fleet_average_context() -> gradient_pool::score::InstanceContext {
+    let over_a_day = |mean| gradient_pool::score::Windowed {
+        w24h: Some(mean),
+        ..gradient_pool::score::Windowed::default()
+    };
+    gradient_pool::score::InstanceContext {
+        cpu_time_ms: over_a_day(90_000.0),
+        build_time_ms: over_a_day(30_000.0),
+        ..gradient_pool::score::InstanceContext::default()
+    }
+}
+
+async fn start_b_building_on_worker(
+    case: SchedulerCase,
+    evaluation: EvaluationId,
+    builder: &str,
+    profile: super::Profile,
+    slots: u32,
+) -> UploadingChain {
+    case.connect(builder, profile).await;
     let (a, b) = (case.key(A).await, case.key(B).await);
     case.admit_startable_moves().await;
     let claimed = case.job_limit(builder, JobKind::Build, slots).await;
@@ -2709,6 +2743,14 @@ async fn chain_with_b_building_on(builder: &str, slots: u32) -> UploadingChain {
         a,
         b,
     }
+}
+
+async fn complete_input_build(chain: &UploadingChain, builder: &str) {
+    chain.case.commit_nar(output_nar(B, B_OUT)).await;
+    chain
+        .case
+        .complete(builder, &chain.b, chain.b_assignment, Vec::new(), 5)
+        .await;
 }
 
 async fn report_b_output(chain: &UploadingChain, builder: &str) {
@@ -2914,4 +2956,178 @@ async fn c53_aborting_the_dependent_or_ending_the_session_cancels_it() {
         "the ended session left no assignment of A behind"
     );
     ended.case.finish().await;
+}
+
+#[tokio::test]
+async fn c54_the_waiting_job_builds_only_after_inputs_committed() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    let waiting = case.last_assign_job(W1).await;
+    assert_eq!(waiting.job_id, chain.a);
+
+    complete_input_build(&chain, W1).await;
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.admit_startable_moves().await;
+
+    let committed = case
+        .last_inputs_committed(W1)
+        .await
+        .expect("W1 receives InputsCommitted for A");
+    assert_eq!(committed.job_id, chain.a);
+    assert_eq!(committed.paths, vec![build_output(B, B_OUT).store_path]);
+    let dispatched: Vec<_> = case
+        .dispatched_jobs_of(A)
+        .await
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(dispatched, vec![waiting.assignment_id]);
+    assert!(case.sb(A).await.ready_at.is_some());
+    assert_eq!(case.pool_reserved_cores(W1).await, 3);
+    assert_eq!(
+        case.job_waits_for_input_commit(W1, &chain.a).await,
+        Some(false)
+    );
+    case.check("after the commit").await;
+
+    case.resync_startable_set().await;
+    case.admit_startable_moves().await;
+    assert_eq!(
+        taken(case.claim_waiting_assignments(W1).await.first()),
+        None,
+        "the normal queue does not claim A a second time"
+    );
+    assert_eq!(case.dispatched_jobs_of(A).await.len(), 1);
+    assert!(
+        case.scheduler
+            .owns_dispatch(W1, &chain.a, waiting.assignment_id)
+            .await
+    );
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c55_a_promote_from_another_path_still_starts_it() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    let waiting = case.last_assign_job(W1).await;
+
+    case.commit_nar(output_nar(B, B_OUT)).await;
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.admit_startable_moves().await;
+
+    let committed = case
+        .last_inputs_committed(W1)
+        .await
+        .expect("W1 receives InputsCommitted for A");
+    assert_eq!(committed.job_id, chain.a);
+    assert_eq!(committed.paths, vec![build_output(B, B_OUT).store_path]);
+    let dispatched: Vec<_> = case
+        .dispatched_jobs_of(A)
+        .await
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(dispatched, vec![waiting.assignment_id]);
+    assert!(case.sb(A).await.ready_at.is_some());
+    assert_eq!(
+        case.pool_reserved_cores(W1).await,
+        6,
+        "B and A reserve 3 cores each"
+    );
+    case.check("after the commit").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c56_a_commit_without_core_headroom_cancels_it_and_queues_the_build() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+
+    case.fill_cores(W1).await;
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+
+    assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
+    assert!(case.last_inputs_committed(W1).await.is_none());
+    assert!(case.pending(&chain.a).await, "A waits in the normal queue");
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    assert_eq!(case.dispatched_jobs_of(A).await, vec![]);
+    case.check("after the cancel").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c57_a_lost_inputs_committed_is_requeued_after_reconnect() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+
+    case.drop_next_message(W1, "InputsCommitted");
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+    assert!(case.last_inputs_committed(W1).await.is_none());
+    assert_eq!(case.dispatched_jobs_of(A).await.len(), 1);
+
+    case.disconnect(W1).await;
+    case.connect_reclaiming(W1, w_all().slots(2).cpus(8)).await;
+    case.reclaim(W1, &[]).await;
+
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.check("after the reconnect").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c57_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_commit() {
+    let chain = chain_with_b_building_on(W1, 1).await;
+    let case = &chain.case;
+    case.connect(W2, w_all().slots(2)).await;
+    assert!(case.job_limit(W2, JobKind::Build, 2).await.is_empty());
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W2).await.job_id, chain.a);
+
+    case.replace_authorization(W2, ProjectAccess::no_project_access(), w_all().caps)
+        .await;
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+
+    assert_eq!(case.last_abort_job(W2).await, Some(chain.a.clone()));
+    assert!(case.last_inputs_committed(W2).await.is_none());
+    assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
+    assert!(case.tracked(&chain.a).await, "A queues normally");
+    case.check("after the withdrawal").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c57_a_build_aborted_before_the_claim_withdraws_the_waiting_job() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+
+    case.transition(Transition::AbortBuild {
+        evaluation: chain.evaluation,
+        shared_build: case.sb(A).await.id,
+    })
+    .await;
+
+    assert!(case.last_inputs_committed(W1).await.is_none());
+    assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    assert!(
+        !case.tracked(&chain.a).await,
+        "the aborted A leaves the scheduler"
+    );
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    case.check("after the abort").await;
+    chain.case.finish().await;
 }

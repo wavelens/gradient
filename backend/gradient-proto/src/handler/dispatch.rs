@@ -6,9 +6,8 @@
 
 use std::sync::Arc;
 
-use gradient_pool::session_port::SessionSignal;
 use gradient_scheduler::Scheduler;
-use gradient_scheduler::jobs::{Assignment, AssignmentMessage, PendingJob};
+use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, PendingJob};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
 use gradient_wire::types::Job;
 use ractor::ActorRef;
@@ -17,10 +16,11 @@ use tracing::{Instrument as _, debug_span, warn};
 
 use super::SessionHandles;
 use super::build_job_inputs::{BuildJobToFill, fill_build_jobs_from_closures};
+use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
 use super::inbound::{ActiveJob, ActiveJobs, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL};
 use super::refusal::refuse_waiting_requests;
 use super::session_actor::SessionMsg;
-use super::socket::{ProtoWriter, send_job_with_credentials};
+use super::socket::{ProtoWriter, send_job_with_credentials, send_server_msg};
 use super::store_paths::{outbound_message, project_mapper};
 
 #[derive(Clone)]
@@ -49,9 +49,11 @@ pub(super) async fn claim_and_assign_jobs(
                     if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
                         return;
                     }
-                    let _ = session
-                        .session_actor
-                        .send_message(SessionMsg::Signal(SessionSignal::Abort { job_id, reason }));
+                    if !abort_and_remove_job(&session.writer, &session.active, job_id, reason).await
+                    {
+                        session.session_actor.stop(Some("write failed".into()));
+                        return;
+                    }
                 }
             }
         }
@@ -74,6 +76,16 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
     }
     for assignment in claimed {
         let job_id = assignment.job_id().to_owned();
+        if matches!(
+            assignment.assignment_kind,
+            DispatchAction::EarlyAssignmentInputsCommitted { .. }
+        ) {
+            if !send_inputs_committed(session, assignment).await {
+                session.session_actor.stop(Some("write failed".into()));
+                return false;
+            }
+            continue;
+        }
         match send_assign_job(session, assignment, None).await {
             Ok(true) => {}
             Ok(false) => {
@@ -103,7 +115,12 @@ fn build_job_to_fill(assignment: &mut Assignment) -> Option<BuildJobToFill<'_>> 
     let PendingJob::Build(pending) = &assignment.pending else {
         return None;
     };
-    if pending.substitute {
+    if pending.substitute
+        || matches!(
+            assignment.assignment_kind,
+            DispatchAction::EarlyAssignmentInputsCommitted { .. }
+        )
+    {
         return None;
     }
     let derivation_build = pending.derivation_build;
@@ -171,6 +188,54 @@ pub(super) async fn send_assign_job(
     .await
 }
 
+async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment) -> bool {
+    let job_id = assignment.job_id().to_owned();
+    let (
+        DispatchAction::EarlyAssignmentInputsCommitted {
+            committed_input_paths,
+        },
+        PendingJob::Build(build),
+    ) = (assignment.assignment_kind, &assignment.pending)
+    else {
+        return true;
+    };
+    let Some(mapper) = project_mapper(&session.handles.db, assignment.project_id).await else {
+        fail_unmappable(session, &job_id).await;
+        return true;
+    };
+    let request = SharedBuildRequest {
+        derivation_build: build.derivation_build,
+        project: assignment.project_id,
+        paths: committed_input_paths,
+    };
+    let paths = match query_local_cache_entries_for_builds(
+        &session.handles,
+        std::slice::from_ref(&request),
+    )
+    .await
+    {
+        Ok(mut found) => found.remove(&request.derivation_build).unwrap_or_default(),
+        Err(error) => {
+            warn!(peer_id = %session.peer_id, %job_id, %error, "The server failed to look up the cache entries for the committed inputs. The worker got a commit message without them and fetched the inputs itself.");
+            Vec::new()
+        }
+    };
+    let committed = outbound_message(ServerMessage::InputsCommitted { job_id, paths }, &mapper);
+    send_server_msg(&session.writer, &committed).await.is_ok()
+}
+
+async fn abort_and_remove_job(
+    writer: &ProtoWriter,
+    active: &ActiveJobs,
+    job_id: String,
+    reason: String,
+) -> bool {
+    active.remove(&job_id);
+    send_server_msg(writer, &ServerMessage::AbortJob { job_id, reason })
+        .await
+        .is_ok()
+}
+
 async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
     let failed = session
         .scheduler
@@ -185,5 +250,42 @@ async fn fail_unmappable(session: &DispatchSession, job_id: &str) {
         .await;
     if let Err(e) = failed {
         warn!(peer_id = %session.peer_id, %job_id, error = %e, "releasing an unmappable job failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
+
+    use super::super::inbound::fixture::{decode, pending_build};
+    use super::*;
+
+    #[tokio::test]
+    async fn a_withdrawn_waiting_job_leaves_the_session_and_reaches_the_worker_as_abort() {
+        let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let active = ActiveJobs::from(HashMap::from([(
+            "build:waiting".to_owned(),
+            ActiveJob {
+                assignment_id: DispatchedJobId::now_v7(),
+                pending: pending_build(DerivationBuildId::now_v7()),
+                cluster: None,
+                input_closure_set: Default::default(),
+            },
+        )]));
+
+        let written =
+            abort_and_remove_job(&writer, &active, "build:waiting".into(), "withdrawn".into())
+                .await;
+
+        assert!(written);
+        assert!(!active.contains("build:waiting"));
+        let frame = sent.recv().await.expect("the AbortJob frame is written");
+        assert!(matches!(
+            decode(frame),
+            ServerMessage::AbortJob { job_id, .. } if job_id == "build:waiting"
+        ));
     }
 }

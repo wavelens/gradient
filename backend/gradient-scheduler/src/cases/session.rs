@@ -21,9 +21,11 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use super::aliases;
 use super::shapes::{Profile, eval_key, w_all};
-use super::{SchedulerCase, Session, SessionJob, lock, new_port};
+use super::{InputsCommitted, SchedulerCase, Session, SessionJob, lock, new_port};
 use crate::actor::SchedulerMsg;
-use crate::jobs::{Assignment, AssignmentMessage, PendingJob, Reattached, build_job_key};
+use crate::jobs::{
+    Assignment, AssignmentMessage, DispatchAction, PendingJob, Reattached, build_job_key,
+};
 use crate::reclaim::Reclaimed;
 use crate::test_jobs;
 use crate::{DispatchedJobCompletion, ReportedTimeline, failed_job_outcome};
@@ -208,6 +210,8 @@ impl SchedulerCase {
                 jobs: HashMap::new(),
                 sent_ready_jobs: HashMap::new(),
                 withdrawn_waiting_job_ids: Vec::new(),
+                received_inputs_committed_messages: Vec::new(),
+                discard_next_message_variants: HashSet::new(),
             }
         });
         std::sync::Arc::clone(&session.port)
@@ -445,6 +449,21 @@ impl SchedulerCase {
                 assignment.assignment_id(),
                 assignment.pending.clone(),
             );
+            if let DispatchAction::EarlyAssignmentInputsCommitted {
+                committed_input_paths,
+            } = &assignment.assignment_kind
+                && let Some(session) = lock(&self.sessions).get_mut(worker)
+                && !session
+                    .discard_next_message_variants
+                    .remove("InputsCommitted")
+            {
+                session
+                    .received_inputs_committed_messages
+                    .push(InputsCommitted {
+                        job_id: assignment.job_id().to_owned(),
+                        paths: committed_input_paths.clone(),
+                    });
+            }
         }
         self.wait_for_scheduler().await;
         claimed

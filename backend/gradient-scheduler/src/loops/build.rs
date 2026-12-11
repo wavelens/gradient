@@ -1136,6 +1136,13 @@ async fn enqueue_build_slice(
     if let Err(error) = stamp_ready(&scheduler.graph, ready, closure_sizes).await {
         warn!(%error, builds = ready_builds, "The scheduler cannot stamp the builds as ready. The builds still go into the queue.");
     }
+    let routed = match admit_assigned_queued_builds(scheduler, routed).await {
+        Ok(routed) => routed,
+        Err(error) => {
+            warn!(%error, "The scheduler failed to start the builds. These builds already belong to a worker. They stay out of the queue until the next admission pass.");
+            return 0;
+        }
+    };
     let enqueued = routed.len();
     match scheduler.enqueue_many_routed(routed).await {
         Ok(()) => enqueued,
@@ -1144,6 +1151,30 @@ async fn enqueue_build_slice(
             0
         }
     }
+}
+
+async fn admit_assigned_queued_builds(
+    scheduler: &Scheduler,
+    routed: Vec<(Route, String, crate::jobs::PendingJob)>,
+) -> anyhow::Result<Vec<(Route, String, crate::jobs::PendingJob)>> {
+    let (single, members): (Vec<_>, Vec<_>) = routed
+        .into_iter()
+        .partition(|(route, _, _)| matches!(route, Route::Single));
+    for (_, job_id, _) in &members {
+        scheduler.abort_waiting_assignment(job_id).await;
+    }
+    let builds = single
+        .into_iter()
+        .map(|(_, job_id, job)| (job_id, job))
+        .collect();
+    let queued = scheduler
+        .call(|reply| SchedulerMsg::ReleaseEarlyAssignedBuilds { builds, reply })
+        .await?;
+    Ok(queued
+        .into_iter()
+        .map(|(job_id, job)| (Route::Single, job_id, job))
+        .chain(members)
+        .collect())
 }
 
 async fn assign_maps(

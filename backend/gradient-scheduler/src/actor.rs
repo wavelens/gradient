@@ -498,11 +498,33 @@ pub enum SchedulerMsg {
     CancelInputAssignments {
         input: DerivationId,
     },
+    ReleaseEarlyAssignedBuilds {
+        builds: Vec<(String, PendingJob)>,
+        reply: RpcReplyPort<Vec<(String, PendingJob)>>,
+    },
+    AbortWaitingAssignment {
+        job_id: String,
+    },
+    ClearEarlyAssignment {
+        worker: String,
+        job_id: String,
+        reply: RpcReplyPort<bool>,
+    },
     #[cfg(test)]
     JobWaitsForInputCommit {
         worker: String,
         job_id: String,
         reply: RpcReplyPort<Option<bool>>,
+    },
+    #[cfg(test)]
+    ReserveAllCores {
+        worker: String,
+        reply: RpcReplyPort<()>,
+    },
+    #[cfg(test)]
+    GetReservedMillicores {
+        worker: String,
+        reply: RpcReplyPort<u32>,
     },
     #[cfg(test)]
     TrackedKeys {
@@ -639,8 +661,15 @@ impl SchedulerMsg {
             Self::BoardActiveJobs { .. } => "BoardActiveJobs",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
+            Self::ReleaseEarlyAssignedBuilds { .. } => "ReleaseEarlyAssignedBuilds",
+            Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
+            Self::ClearEarlyAssignment { .. } => "ClearEarlyAssignment",
             #[cfg(test)]
             Self::JobWaitsForInputCommit { .. } => "JobWaitsForInputCommit",
+            #[cfg(test)]
+            Self::ReserveAllCores { .. } => "ReserveAllCores",
+            #[cfg(test)]
+            Self::GetReservedMillicores { .. } => "GetReservedMillicores",
             #[cfg(test)]
             Self::TrackedKeys { .. } => "TrackedKeys",
             #[cfg(test)]
@@ -921,23 +950,21 @@ impl SchedulerCore {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Later tasks check one build per worker.")
-    )]
     fn worker_can_take_build(
         &self,
         worker: &str,
         job: &PendingJob,
         instance: &InstanceContext,
     ) -> bool {
-        self.tracker.job_fits_worker(
-            job,
-            self.pool.worker_local_store_bloom_filter(worker),
-            &self.build_worker_score_input(worker),
-            &*self.policy,
-            instance,
-        )
+        let (authorized, caps) = self.auth_and_caps(worker);
+        visible_to(job, &authorized, caps.as_ref())
+            && self.tracker.job_fits_worker(
+                job,
+                self.pool.worker_local_store_bloom_filter(worker),
+                &self.build_worker_score_input(worker),
+                &*self.policy,
+                instance,
+            )
     }
 
     fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
@@ -1237,6 +1264,7 @@ impl SchedulerCore {
                 worker.clone(),
                 assignment.assignment_id(),
                 parent.pending_input,
+                uncommitted_input_paths.to_vec(),
             );
             self.request_worker_fill();
             self.send_assignment_to_worker(&worker, assignment);
@@ -1335,6 +1363,103 @@ impl SchedulerCore {
             .collect()
     }
 
+    fn release_early_assigned_builds(
+        &mut self,
+        builds: Vec<(String, PendingJob)>,
+    ) -> Vec<(String, PendingJob)> {
+        builds
+            .into_iter()
+            .filter_map(|(job_id, mut job)| {
+                let Some(waiting) = self
+                    .uncommitted_assignments
+                    .early_assignment_for_job(&job_id)
+                    .cloned()
+                else {
+                    return Some((job_id, job));
+                };
+                if self.commit_early_assignment(&waiting, &mut job) {
+                    return None;
+                }
+                self.abort_waiting_assignment(&job_id);
+                Some((job_id, job))
+            })
+            .collect()
+    }
+
+    fn commit_early_assignment(
+        &mut self,
+        waiting: &UncommittedJobAssignment,
+        job: &mut PendingJob,
+    ) -> bool {
+        let worker = waiting.worker.as_str();
+        let instance = Arc::clone(&self.latest_instance_snapshot);
+        if !self.worker_can_take_build(worker, job, &instance) {
+            return false;
+        }
+        let (_, caps) = self.auth_and_caps(worker);
+        let Some((mut record, score)) = self.tracker.score_job_without_reservation(
+            worker,
+            caps.as_ref(),
+            self.pool.worker_local_store_bloom_filter(worker),
+            &waiting.job_id,
+            job,
+            &*self.policy,
+            &instance,
+        ) else {
+            return false;
+        };
+        record.assignment_id = waiting.assignment_id;
+        let Some(worker_job) = job.assigned_job(caps.as_ref(), &mut record, None) else {
+            return false;
+        };
+        let ram_need = job.ram_need_with(record.choice, score.outputs_present);
+        let reserved_cpu_millicores = if job.is_derivation_build(score.outputs_present) {
+            self.expected_millicores_on(worker, job)
+        } else {
+            0
+        };
+        if !self.pool.start_waiting_job(
+            worker,
+            &waiting.job_id,
+            ram_need.reserved_mb(instance.unmeasured_build_ram_mb()),
+            reserved_cpu_millicores,
+            estimated_end_instant(record.slot_busy_seconds),
+        ) {
+            return false;
+        }
+        let assignment = Assignment {
+            job: worker_job,
+            ram_need,
+            outputs_present: score.outputs_present,
+            project_id: job.project_id(),
+            assignment_record: record,
+            pending: job.clone(),
+            input_closure_rows: Vec::new(),
+            assignment_kind: DispatchAction::EarlyAssignmentInputsCommitted {
+                committed_input_paths: waiting.uncommitted_input_paths.clone(),
+            },
+        };
+        if !self.send_assignment(worker, AssignmentMessage::JobAssignment(assignment)) {
+            return false;
+        }
+        self.tracker.restore_active(
+            worker,
+            Reattached::single(waiting.job_id.clone(), waiting.assignment_id, job.clone()),
+        );
+        self.request_worker_fill();
+        true
+    }
+
+    fn release_early_assignment_worker_slot(&mut self, waiting: &UncommittedJobAssignment) {
+        self.release_job(&waiting.worker, &waiting.job_id);
+        if self
+            .tracker
+            .owns_dispatch(&waiting.worker, &waiting.job_id, waiting.assignment_id)
+        {
+            self.tracker.remove_active(&waiting.job_id);
+        }
+    }
+
     fn abort_waiting_assignment(&mut self, job_id: &str) -> Option<UncommittedJobAssignment> {
         let waiting = self.uncommitted_assignments.remove(job_id)?;
         self.abort_uncommitted_assignment(&waiting);
@@ -1342,7 +1467,7 @@ impl SchedulerCore {
     }
 
     fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment) {
-        self.release_job(&waiting.worker, &waiting.job_id);
+        self.release_early_assignment_worker_slot(waiting);
         // Cancel messages go on the assignment channel, not the session signal channel.
         // Workers never receive AbortJob before the matching AssignJob.
         self.send_assignment(
@@ -1356,14 +1481,14 @@ impl SchedulerCore {
     }
 
     fn discard_waiting_assignment(&mut self, worker: &str, job_id: &str) -> bool {
-        let released = self
+        let Some(waiting) = self
             .uncommitted_assignments
             .remove_job_assignment_for_worker(job_id, worker)
-            .is_some();
-        if released {
-            self.release_job(worker, job_id);
-        }
-        released
+        else {
+            return false;
+        };
+        self.release_early_assignment_worker_slot(&waiting);
+        true
     }
 
     /// New values enter the pool before the idle worker signal at the end of the message. The next
@@ -2742,6 +2867,23 @@ impl CoreActor {
             SchedulerMsg::CancelInputAssignments { input } => {
                 core.abort_waiting_assignments_for_input(input);
             }
+            SchedulerMsg::ReleaseEarlyAssignedBuilds { builds, reply } => {
+                let _ = reply.send(core.release_early_assigned_builds(builds));
+            }
+            SchedulerMsg::AbortWaitingAssignment { job_id } => {
+                core.abort_waiting_assignment(&job_id);
+            }
+            SchedulerMsg::ClearEarlyAssignment {
+                worker,
+                job_id,
+                reply,
+            } => {
+                let _ = reply.send(
+                    core.uncommitted_assignments
+                        .remove_job_assignment_for_worker(&job_id, &worker)
+                        .is_some(),
+                );
+            }
             #[cfg(test)]
             SchedulerMsg::JobWaitsForInputCommit {
                 worker,
@@ -2749,6 +2891,27 @@ impl CoreActor {
                 reply,
             } => {
                 let _ = reply.send(core.pool.assigned_job_waiting_for_input(&worker, &job_id));
+            }
+            #[cfg(test)]
+            SchedulerMsg::ReserveAllCores { worker, reply } => {
+                let cpu_count = core.pool.metrics_for(&worker).map_or(0, |m| m.cpu_count);
+                core.pool.assign_job(
+                    &worker,
+                    "build:core-filler",
+                    JobKind::Build,
+                    0,
+                    cpu_count * 1000,
+                    None,
+                );
+                let _ = reply.send(());
+            }
+            #[cfg(test)]
+            SchedulerMsg::GetReservedMillicores { worker, reply } => {
+                let _ = reply.send(
+                    core.pool
+                        .metrics_for(&worker)
+                        .map_or(0, |m| m.running_build_millicores),
+                );
             }
             #[cfg(test)]
             SchedulerMsg::TrackedKeys { reply } => {

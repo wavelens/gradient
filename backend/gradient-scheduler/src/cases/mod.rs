@@ -106,12 +106,21 @@ struct Session {
     jobs: HashMap<String, SessionJob>,
     sent_ready_jobs: HashMap<JobKind, u32>,
     withdrawn_waiting_job_ids: Vec<String>,
+    received_inputs_committed_messages: Vec<InputsCommitted>,
+    discard_next_message_variants: HashSet<String>,
 }
 
 #[derive(Debug)]
 pub(crate) struct AssignJob {
+    pub assignment_id: DispatchedJobId,
     pub job_id: String,
     pub uncommitted_input_paths: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct InputsCommitted {
+    pub job_id: String,
+    pub paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -327,6 +336,7 @@ impl SchedulerCase {
             .pop()
             .unwrap_or_else(|| panic!("{worker} received no job assignment"));
         AssignJob {
+            assignment_id: last.assignment_id(),
             job_id: last.job_id().to_owned(),
             uncommitted_input_paths: last.uncommitted_input_paths().to_vec(),
         }
@@ -349,6 +359,42 @@ impl SchedulerCase {
             })
             .await
             .expect("the scheduler core reads the worker's job")
+    }
+
+    pub async fn last_inputs_committed(&self, worker: &str) -> Option<InputsCommitted> {
+        self.scheduler
+            .counts()
+            .await
+            .expect("the scheduler core counts");
+        self.process_queued_dispatch(worker).await;
+        lock(&self.sessions)
+            .get_mut(worker)
+            .and_then(|session| session.received_inputs_committed_messages.pop())
+    }
+
+    pub async fn pool_reserved_cores(&self, worker: &str) -> u32 {
+        let worker = worker.to_owned();
+        self.scheduler
+            .call(|reply| SchedulerMsg::GetReservedMillicores { worker, reply })
+            .await
+            .expect("the scheduler core reads the reserved cores")
+            .div_ceil(1000)
+    }
+
+    pub async fn fill_cores(&self, worker: &str) {
+        let worker = worker.to_owned();
+        self.scheduler
+            .call(|reply| SchedulerMsg::ReserveAllCores { worker, reply })
+            .await
+            .expect("the scheduler core reserves every core");
+    }
+
+    pub fn drop_next_message(&self, worker: &str, variant_name: &str) {
+        if let Some(session) = lock(&self.sessions).get_mut(worker) {
+            session
+                .discard_next_message_variants
+                .insert(variant_name.to_owned());
+        }
     }
 
     fn workers_of_other_instances(&self) -> HashSet<String> {

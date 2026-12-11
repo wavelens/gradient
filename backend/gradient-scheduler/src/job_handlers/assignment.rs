@@ -128,9 +128,21 @@ impl Scheduler {
                 input_closure_rows,
             ),
             Err(picked) => {
-                for a in &picked {
-                    self.return_unclaimed_assignment(worker_id, a, UnclaimedReason::ClaimFailed)
+                for a in picked {
+                    if matches!(
+                        a.assignment_kind,
+                        DispatchAction::EarlyAssignmentInputsCommitted { .. }
+                    ) {
+                        self.keep_or_abort_early_assignment(worker_id, a, None)
+                            .await;
+                    } else {
+                        self.return_unclaimed_assignment(
+                            worker_id,
+                            &a,
+                            UnclaimedReason::ClaimFailed,
+                        )
                         .await;
+                    }
                 }
                 (Vec::new(), Vec::new())
             }
@@ -204,6 +216,17 @@ impl Scheduler {
     ) -> Vec<(usize, Assignment)> {
         let mut kept = Vec::new();
         for (position, (a, result)) in results {
+            if matches!(
+                a.assignment_kind,
+                DispatchAction::EarlyAssignmentInputsCommitted { .. }
+            ) {
+                kept.extend(
+                    self.keep_or_abort_early_assignment(worker_id, a, Some(result))
+                        .await
+                        .map(|a| (position, a)),
+                );
+                continue;
+            }
             match result {
                 BuildClaimResult::Claimed => {
                     self.announce_assignment(worker_id, &a.assignment_record);
@@ -219,6 +242,34 @@ impl Scheduler {
             }
         }
         kept
+    }
+
+    async fn keep_or_abort_early_assignment(
+        &self,
+        worker_id: &str,
+        a: Assignment,
+        result: Option<BuildClaimResult>,
+    ) -> Option<Assignment> {
+        match result {
+            Some(BuildClaimResult::Claimed) => {
+                if self.clear_early_assignment(worker_id, a.job_id()).await {
+                    self.announce_assignment(worker_id, &a.assignment_record);
+                    return Some(a);
+                }
+                self.requeue_unaccepted_assignments(worker_id, vec![a.job_id().to_owned()])
+                    .await;
+            }
+            Some(BuildClaimResult::BuildAborted) => {
+                self.abort_waiting_assignment(a.job_id()).await;
+            }
+            Some(BuildClaimResult::ClaimRejected) | None => {
+                self.abort_waiting_assignment(a.job_id()).await;
+                if let PendingJob::Build(build) = &a.pending {
+                    self.db.memory.startable_set.enter([build.derivation]);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) async fn claim_picked_builds(

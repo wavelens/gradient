@@ -14,6 +14,7 @@ pub struct UncommittedJobAssignment {
     pub worker: String,
     pub assignment_id: DispatchedJobId,
     pub pending_input: DerivationId,
+    pub uncommitted_input_paths: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -28,6 +29,7 @@ impl UncommittedJobAssignments {
         worker: String,
         assignment_id: DispatchedJobId,
         pending_input: DerivationId,
+        uncommitted_input_paths: Vec<String>,
     ) {
         self.assignments_by_job_id.insert(
             job_id.clone(),
@@ -36,6 +38,7 @@ impl UncommittedJobAssignments {
                 worker,
                 assignment_id,
                 pending_input,
+                uncommitted_input_paths,
             },
         );
     }
