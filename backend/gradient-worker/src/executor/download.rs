@@ -11,13 +11,16 @@ use std::fmt;
 
 use anyhow::{Context, Result, bail};
 use gradient_derivation::DrvOutputSpec;
-use gradient_util::nix_hash::nix32_encode;
 use gradient_wire::messages::{BuildSpec, QueryMode};
+use harmonia_store_content_address::{
+    ContentAddress, ContentAddressMethod, ContentAddressMethodAlgorithm,
+};
+use harmonia_utils_hash::{Algorithm, Hash};
 use std::sync::Arc;
 
 use super::substitute::RawNar;
 use crate::proto::job::JobUpdater;
-use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, digest_of};
+use crate::proto::nar_daemon_import::{FetchedNar, FlatFileNar, digest_of, nar_hash};
 use crate::proto::prefetch::{MissingInputs, download_one_presigned};
 use crate::proto::progress::{Progress, ProgressSink, Tally, stage_body};
 use gradient_worker_client::compression::{
@@ -45,17 +48,11 @@ impl fmt::Display for UnsupportedFetch {
 impl std::error::Error for UnsupportedFetch {}
 
 #[derive(Debug)]
-pub(crate) enum FixedHash {
-    Flat(Vec<u8>),
-    Recursive(Vec<u8>),
-}
-
-#[derive(Debug)]
 pub(crate) struct FetchSpec {
     pub url: String,
     pub unpack: bool,
     pub executable: bool,
-    pub hash: FixedHash,
+    pub hash: ContentAddress,
     pub output_path: String,
     pub drv_base: String,
 }
@@ -75,16 +72,20 @@ pub(crate) fn fetch_spec(
     let DrvOutputSpec::FixedOutput { hash_algo, hash } = out.as_spec() else {
         bail!("builtin:fetchurl output {} has no fixed hash", out.path);
     };
-    let digest = hex::decode(hash).context("fixed output hash")?;
-    let hash = match hash_algo {
-        "sha256" => FixedHash::Flat(digest),
-        "r:sha256" => FixedHash::Recursive(digest),
-        other => {
-            return Err(anyhow::Error::new(UnsupportedFetch(format!(
-                "hash algorithm {other}"
-            ))));
-        }
-    };
+    let unsupported =
+        || anyhow::Error::new(UnsupportedFetch(format!("hash algorithm {hash_algo}")));
+    let method = hash_algo
+        .parse::<ContentAddressMethodAlgorithm>()
+        .map_err(|_| unsupported())?;
+    if method == ContentAddressMethodAlgorithm::Text {
+        return Err(unsupported());
+    }
+    let digest = Hash::from_slice(
+        method.algorithm(),
+        &hex::decode(hash).context("fixed output hash")?,
+    )
+    .context("fixed output hash")?;
+    let hash = ContentAddress::from_hash(method.method(), digest).context("fixed output hash")?;
     let env = |key: &str| drv.environment.get(key).map(String::as_str).unwrap_or("");
 
     Ok(FetchSpec {
@@ -137,21 +138,18 @@ async fn download_with(
         (flat.clone(), Some(flat))
     };
     let packed = digest_of(Arc::clone(&nar)).await?;
-    let (digest, recursive, expected) = match (&spec.hash, &flat) {
-        (FixedHash::Flat(d), Some(flat)) => (flat.file_digest().await?.sha256, false, d),
-        (FixedHash::Flat(d), None) => (packed.sha256, false, d),
-        (FixedHash::Recursive(d), _) => (packed.sha256, true, d),
+    let algorithm = spec.hash.algorithm();
+    let digest = match (&flat, spec.hash.method()) {
+        (Some(flat), ContentAddressMethod::Flat) => flat.file_hash(algorithm).await?,
+        _ if algorithm == Algorithm::SHA256 => Hash::from_slice(algorithm, &packed.sha256)?,
+        _ => nar_hash(Arc::clone(&nar), algorithm).await?,
     };
-    if digest.as_slice() != expected.as_slice() {
+    let ca = ContentAddress::from_hash(spec.hash.method(), digest)?;
+    if ca != spec.hash {
         return Err(anyhow::Error::new(FixedOutputMismatch(
             spec.output_path.clone(),
         )));
     }
-    let ca = format!(
-        "fixed:{}sha256:{}",
-        if recursive { "r:" } else { "" },
-        nix32_encode(&digest)
-    );
 
     Ok((
         spec.output_path,
@@ -161,7 +159,7 @@ async fn download_with(
             nar_hash: packed.nix32(),
             references: Vec::new(),
             deriver: Some(spec.drv_base),
-            ca: Some(ca),
+            ca: Some(ca.to_string()),
         },
     ))
 }
@@ -365,7 +363,10 @@ mod tests {
             spec.drv_base,
             "dddddddddddddddddddddddddddddddd-hello.txt.drv"
         );
-        assert!(matches!(spec.hash, FixedHash::Flat(_)));
+        assert_eq!(
+            spec.hash.method_algorithm(),
+            ContentAddressMethodAlgorithm::Flat(Algorithm::SHA256)
+        );
     }
 
     #[test]
@@ -388,16 +389,13 @@ mod tests {
             DRV,
         )
         .unwrap();
-        assert!(matches!(spec.hash, FixedHash::Flat(d) if hex::encode(&d) == digest));
+        assert_eq!(spec.hash.method(), ContentAddressMethod::Flat);
+        assert_eq!(hex::encode(spec.hash.hash().digest_bytes()), digest);
     }
 
     #[test]
-    fn a_hash_algorithm_other_than_sha256_is_unsupported() {
-        let d = drv(
-            "sha512",
-            &"0".repeat(128),
-            &[("url", "https://example.org/x")],
-        );
+    fn an_unknown_hash_algorithm_is_unsupported() {
+        let d = drv("sha3", &"0".repeat(64), &[("url", "https://example.org/x")]);
         let err = fetch_spec(&d, DRV).unwrap_err();
         assert!(err.downcast_ref::<UnsupportedFetch>().is_some(), "{err}");
     }
@@ -436,6 +434,48 @@ mod tests {
         );
         assert!(raw.ca.as_deref().unwrap().starts_with("fixed:sha256:"));
         assert!(raw.references.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flat_sha512_download_is_verified_then_packed() {
+        use sha2::Digest as _;
+        let d = drv(
+            "sha512",
+            &hex::encode(sha2::Sha512::digest(b"hi\n")),
+            &[("url", "https://example.org/hello.txt")],
+        );
+        let mut io = body("https://example.org/hello.txt", b"hi\n");
+
+        let (_, raw) = download_with(&mut io, &d, &task(), &mut Progress::silent())
+            .await
+            .unwrap();
+
+        assert_eq!(streamed(&raw), single_file_nar(b"hi\n", false));
+        assert_eq!(
+            raw.ca.as_deref().unwrap(),
+            format!(
+                "fixed:sha512:{}",
+                gradient_util::nix_hash::nix32_encode(&sha2::Sha512::digest(b"hi\n"))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recursive_sha512_download_hashes_the_nar() {
+        use sha2::Digest as _;
+        let nar = single_file_nar(b"hi\n", false);
+        let d = drv(
+            "r:sha512",
+            &hex::encode(sha2::Sha512::digest(&nar)),
+            &[("url", "https://example.org/hello.nar.xz"), ("unpack", "1")],
+        );
+        let mut io = body("https://example.org/hello.nar.xz", &xz_encode(&nar));
+
+        let (_, raw) = download_with(&mut io, &d, &task(), &mut Progress::silent())
+            .await
+            .unwrap();
+
+        assert!(raw.ca.as_deref().unwrap().starts_with("fixed:r:sha512:"));
     }
 
     #[tokio::test]

@@ -36,7 +36,7 @@ pub(crate) fn decide_failure_outcome(
     let cache_available = substitution.cache_available;
     match kind {
         BuildFailureKind::Timeout => FailureOutcome::Timeout,
-        BuildFailureKind::Permanent => FailureOutcome::Permanent,
+        BuildFailureKind::Permanent | BuildFailureKind::CacheFull => FailureOutcome::Permanent,
         BuildFailureKind::Aborted => FailureOutcome::Aborted,
         BuildFailureKind::Canceled => FailureOutcome::Canceled,
         BuildFailureKind::SubstituteUnavailable => requeue_or_exhaust(substitution),
@@ -145,6 +145,7 @@ pub(crate) fn attempt_reason(kind: BuildFailureKind) -> Option<AttemptFailureRea
         }
         BuildFailureKind::InputsUnavailable => Some(AttemptFailureReason::InputsUnavailable),
         BuildFailureKind::Permanent => Some(AttemptFailureReason::BuilderNonzero),
+        BuildFailureKind::CacheFull => Some(AttemptFailureReason::DiskFull),
         BuildFailureKind::Timeout => Some(AttemptFailureReason::WallClockTimeout),
         BuildFailureKind::Transient
         | BuildFailureKind::GuestBoot
@@ -349,6 +350,7 @@ mod tests {
             BuildFailureKind::CorruptEvalCache,
             BuildFailureKind::Aborted,
             BuildFailureKind::Canceled,
+            BuildFailureKind::CacheFull,
         ] {
             assert_ne!(
                 attempt_reason(kind),
@@ -461,6 +463,18 @@ mod tests {
         assert_eq!(
             decide_failure_outcome(BuildFailureKind::Permanent, 0, 3, sub(false, 0)),
             FailureOutcome::Permanent
+        );
+    }
+
+    #[test]
+    fn a_full_cache_fails_at_once_as_disk_full() {
+        assert_eq!(
+            decide_failure_outcome(BuildFailureKind::CacheFull, 0, 3, sub(true, 0)),
+            FailureOutcome::Permanent
+        );
+        assert_eq!(
+            attempt_reason(BuildFailureKind::CacheFull),
+            Some(AttemptFailureReason::DiskFull)
         );
     }
 

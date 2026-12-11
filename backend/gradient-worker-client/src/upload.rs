@@ -365,9 +365,28 @@ impl Upload<'_> {
             UploadOutcome::Rejected { reason } => {
                 bail!("upload of {:?} rejected: {reason}", self.object)
             }
+            UploadOutcome::CacheFull { reason } => Err(CacheFullRefusal {
+                object: self.object.clone(),
+                reason,
+            }
+            .into()),
         }
     }
 }
+
+#[derive(Debug)]
+pub struct CacheFullRefusal {
+    pub object: UploadObject,
+    pub reason: String,
+}
+
+impl std::fmt::Display for CacheFullRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "upload of {:?} rejected: {}", self.object, self.reason)
+    }
+}
+
+impl std::error::Error for CacheFullRefusal {}
 
 impl Drop for Upload<'_> {
     fn drop(&mut self) {
@@ -632,6 +651,29 @@ mod tests {
             .await
             .expect("the upload must not wait for a grant that never comes");
         assert!(settled.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_cache_fails_the_upload_once_with_a_typed_refusal() {
+        let (client, mut server, _pump) = connected(4).await;
+        let upload = tokio::spawn({
+            let client = client.clone();
+            async move { run(&client).await }
+        });
+        let ClientMessage::UploadRequest { request_id, .. } = server.recv().await.unwrap() else {
+            panic!()
+        };
+        server
+            .send(ServerMessage::UploadCommitted {
+                request_id,
+                outcome: UploadOutcome::CacheFull {
+                    reason: "no space".into(),
+                },
+            })
+            .await
+            .unwrap();
+        let error = upload.await.unwrap().unwrap_err();
+        assert!(error.downcast_ref::<CacheFullRefusal>().is_some());
     }
 
     #[tokio::test]

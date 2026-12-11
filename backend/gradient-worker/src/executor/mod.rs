@@ -825,7 +825,7 @@ impl JobExecutor {
             compress.record(clamp_to_u32(outputs.len()), 0);
             let packed = compress::push_outputs(updater, outputs, &abort)
                 .await
-                .map_err(failure::BuildError::transient)?;
+                .map_err(failure::classify_upload_failure)?;
             compress.record(0, packed.nar_size);
         }
         self.locally_built_unuploaded_derivations

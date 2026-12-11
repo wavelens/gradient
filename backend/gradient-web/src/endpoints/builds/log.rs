@@ -112,7 +112,7 @@ pub async fn get_build_log(
     operation_id = "streamBuildLog",
     tag = "builds",
     summary = "Stream build log",
-    description = "Open a streaming NDJSON response: emit the full existing log first, then\nstream new chunks as they arrive. Close the stream once the build has left\nthe `Building` state. Chunks hold no more than 256 KiB each, split at a\nline end. Empty strings arrive as keepalives after 15 seconds without\noutput. Ignore them.",
+    description = "Open a streaming NDJSON response: emit the full existing log first, then\nstream new chunks as they arrive. Close the stream once the build has left\nthe `Building` state. Chunks hold no more than 256 KiB each, split at a\nline end. Empty strings arrive as keepalives at stream start and after\n15 seconds without output. Ignore them.",
     params(("build" = BuildJobId, Path)),
     responses((status = OK, description = "NDJSON log stream", body = String, content_type = "application/x-ndjson"), WebError)
 )]
@@ -147,11 +147,12 @@ pub(crate) async fn post_build_log(
         let _anonymous_log_stream_permit = anonymous_log_stream_permit;
         use gradient_entity::build::BuildStatus;
 
-        let mut sent_any = false;
         let mut tail = LogTail::default();
+        let mut poll = tokio::time::interval(POLL_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
+            poll.tick().await;
 
             let shared_build = match by_id::<EDerivationBuild, _>(&state.web_db, shared_build_id).await {
                 Ok(Some(shared_build)) => shared_build,
@@ -172,10 +173,7 @@ pub(crate) async fn post_build_log(
 
             match tail.appended(&state.web_db, state.log_storage.as_ref(), attempt).await {
                 Ok(text) if text.is_empty() => {}
-                Ok(text) => {
-                    sent_any = true;
-                    yield text;
-                }
+                Ok(text) => yield text,
                 Err(e) => {
                     tracing::warn!(%shared_build_id, error = %e, "build log stream could not read the log");
                     break;
@@ -185,10 +183,6 @@ pub(crate) async fn post_build_log(
             if shared_build.status != BuildStatus::Building {
                 break;
             }
-        }
-
-        if !sent_any {
-            yield String::new();
         }
     };
 

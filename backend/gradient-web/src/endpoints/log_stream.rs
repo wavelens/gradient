@@ -17,6 +17,7 @@ where
     S: Stream<Item = String>,
 {
     stream! {
+        yield String::new();
         pin_mut!(inner);
         loop {
             match tokio::time::timeout(KEEPALIVE, inner.next()).await {
@@ -94,6 +95,7 @@ mod tests {
         let out = keepalive_chunks(rx);
         pin_mut!(out);
 
+        assert_eq!(out.next().await.as_deref(), Some(""));
         tx.unbounded_send("a> first\n".into()).unwrap();
         assert_eq!(out.next().await.as_deref(), Some("a> first\n"));
 

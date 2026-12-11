@@ -7,6 +7,7 @@
 use gradient_derivation::FileToAddByHand;
 use gradient_wire::messages::{BuildFailureKind, BuildMetrics};
 use gradient_worker_client::connection::{Unresponsive, WriterUnavailable};
+use gradient_worker_client::upload::CacheFullRefusal;
 
 use crate::executor::eval::CorruptEvalCache;
 use crate::proto::prefetch::{
@@ -222,6 +223,14 @@ pub(super) fn classify_download_failure(build_id: &str, e: anyhow::Error) -> Bui
 
     tracing::warn!(%build_id, error = %e, "download failed transiently; retrying");
     BuildError::transient(e)
+}
+
+pub(super) fn classify_upload_failure(e: anyhow::Error) -> BuildError {
+    if e.chain().any(|c| c.is::<CacheFullRefusal>()) {
+        BuildError::new(BuildFailureKind::CacheFull, e)
+    } else {
+        BuildError::transient(e)
+    }
 }
 
 pub(crate) fn wire_failure(e: &anyhow::Error) -> (BuildFailureKind, Vec<String>) {
@@ -476,6 +485,26 @@ mod tests {
             .context(Unresponsive)
             .context("object PUT gave up after 6 attempt(s)");
         assert_eq!(wire_failure(&e).0, BuildFailureKind::Transient);
+    }
+
+    #[test]
+    fn a_full_cache_refusal_is_cache_full_and_other_upload_errors_are_transient() {
+        let refused = anyhow::Error::new(CacheFullRefusal {
+            object: gradient_wire::types::UploadObject::Nar {
+                store_path: "/nix/store/x".into(),
+            },
+            reason: "no space".into(),
+        })
+        .context("compress and push NARs");
+        assert_eq!(
+            classify_upload_failure(refused).kind,
+            BuildFailureKind::CacheFull
+        );
+        let lost = anyhow::anyhow!("connection reset").context("compress and push NARs");
+        assert_eq!(
+            classify_upload_failure(lost).kind,
+            BuildFailureKind::Transient
+        );
     }
 
     #[test]

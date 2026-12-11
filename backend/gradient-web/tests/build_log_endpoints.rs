@@ -201,7 +201,7 @@ async fn anonymous_build_log_stream_returns_200_and_log_text_for_public_project_
         .await;
 
     public.assert_status_ok();
-    assert_eq!(public.text(), "\"built\\n\"\n");
+    assert_eq!(public.text(), "\"\"\n\"built\\n\"\n");
     assert_eq!(private.status_code(), StatusCode::NOT_FOUND);
 }
 

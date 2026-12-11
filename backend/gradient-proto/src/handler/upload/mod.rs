@@ -560,7 +560,7 @@ impl InboundContext<'_> {
             )
             .await;
         match admitted {
-            Ok(refusal) => refusal.map(|reason| UploadOutcome::Rejected { reason }),
+            Ok(refusal) => refusal.map(|reason| UploadOutcome::CacheFull { reason }),
             Err(e) => {
                 warn!(peer_id = %self.peer_id, %project, error = %e, "Storage limit check failed");
                 Some(UploadOutcome::Retry {
@@ -763,10 +763,10 @@ mod tests {
 
         let ServerMessage::UploadCommitted {
             request_id: 2,
-            outcome: UploadOutcome::Rejected { reason },
+            outcome: UploadOutcome::CacheFull { reason },
         } = decode(sent.try_recv().unwrap())
         else {
-            panic!("only request 2 is rejected");
+            panic!("only request 2 is refused as a full cache");
         };
         assert!(reason.contains(&full.name), "{reason}");
         assert_eq!(state.memory.upload_admission.in_flight(), 1);

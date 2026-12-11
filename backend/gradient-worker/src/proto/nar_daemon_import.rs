@@ -12,6 +12,7 @@ use gradient_sources::StoreDaemonError;
 use gradient_wire::messages::CachedPath;
 use harmonia_protocol::valid_path_info::ValidPathInfo;
 use harmonia_store_path::StorePath;
+use harmonia_utils_hash::{Algorithm, Hash};
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, warn};
 
@@ -170,14 +171,20 @@ impl FlatFileNar {
         }
     }
 
-    pub(crate) async fn file_digest(self: &Arc<Self>) -> Result<NarDigest> {
+    pub(crate) async fn file_hash(self: &Arc<Self>, algorithm: Algorithm) -> Result<Hash> {
         let flat = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            NarDigest::of(flat.file.reader()?).context("read downloaded file")
+            hash_of(algorithm, flat.file.reader()?).context("read downloaded file")
         })
         .await
         .context("digest task panicked")?
     }
+}
+
+pub(crate) async fn nar_hash(nar: Arc<dyn NarReader>, algorithm: Algorithm) -> Result<Hash> {
+    tokio::task::spawn_blocking(move || hash_of(algorithm, nar.open()?).context("read NAR"))
+        .await
+        .context("digest task panicked")?
 }
 
 impl NarReader for FlatFileNar {
@@ -218,28 +225,40 @@ pub(crate) async fn holds_claimed_nar(compressed: &NarPayload, cp: &CachedPath) 
     .unwrap_or(false)
 }
 
+fn read_all(
+    mut reader: impl std::io::Read,
+    mut consume: impl FnMut(&[u8]),
+) -> std::io::Result<u64> {
+    let mut size = 0u64;
+    let mut buf = vec![0u8; READ_BYTES];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(size),
+            Ok(n) => {
+                consume(&buf[..n]);
+                size += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn hash_of(algorithm: Algorithm, reader: impl std::io::Read) -> std::io::Result<Hash> {
+    let mut context = harmonia_utils_hash::Context::new(algorithm);
+    read_all(reader, |bytes| context.update(bytes))?;
+    Ok(context.finish())
+}
+
 pub(crate) struct NarDigest {
     pub(crate) size: u64,
     pub(crate) sha256: [u8; 32],
 }
 
 impl NarDigest {
-    fn of(mut nar: impl std::io::Read) -> std::io::Result<Self> {
+    fn of(nar: impl std::io::Read) -> std::io::Result<Self> {
         let mut hasher = Sha256::new();
-        let mut size = 0u64;
-        let mut buf = vec![0u8; READ_BYTES];
-        loop {
-            match nar.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&buf[..n]);
-                    size += n as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-
+        let size = read_all(nar, |bytes| hasher.update(bytes))?;
         Ok(Self {
             size,
             sha256: hasher.finalize().into(),
