@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use gradient_entity::build::BuildStatus::{Building, Completed, Created, Queued, Skipped};
@@ -18,11 +19,12 @@ use sea_orm::sea_query::LockType;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 
 use super::{
-    A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, M, M_OUT, P, P_OUT,
-    SOURCE, X, X_OUT, assert_only_unstored_outputs, chain, chain_done, commit_of, drv, drv_nar,
-    nar, with_attr, with_output, with_verified_content_from_nar_bytes,
+    A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, M, M_OUT,
+    NOTE_TRANSACTIONS, P, P_OUT, SOURCE, X, X_OUT, assert_only_unstored_outputs, chain, chain_done,
+    commit_of, drv, drv_nar, nar, reported_output, together, transactions_writing, with_attr,
+    with_output, with_verified_content_from_nar_bytes,
 };
-use crate::messages::{NarCommit, StoredContentProducer};
+use crate::messages::{NarCommit, QueuedBuildOutput, StoredContentProducer};
 use crate::test_ctx::Batch;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
@@ -30,6 +32,25 @@ fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
         .derivation(B)
         .build_status(Building)
         .attempt(AttemptOutcome::Running, None)
+}
+
+fn chain_with_b_building_open_dispatch_two_outputs(evaluation: EvaluationId) -> Shape {
+    chain_with_b_building(evaluation)
+        .named_output(B_OUT2, "dev")
+        .open_assignment()
+}
+
+const DERIVATION_BUILD_UPDATE_TRANSACTION_TRIGGER_SQL: &str = "
+    CREATE TRIGGER note_derivation_build AFTER UPDATE ON derivation_build
+        FOR EACH ROW EXECUTE FUNCTION note_transaction();
+";
+
+async fn count_derivation_build_transactions(case: &Case) -> usize {
+    transactions_writing(case, "derivation_build")
+        .await
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 fn runtime_chain_below_x(evaluation: EvaluationId) -> Shape {
@@ -1295,5 +1316,73 @@ async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_land
 
     assert_eq!(case.status(B).await, Queued, "after 1: sb(B)");
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn committing_the_last_output_completes_the_build_and_promotes_its_parents_in_the_same_transaction()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain_with_b_building_open_dispatch_two_outputs(e1)).await;
+    case.sql(NOTE_TRANSACTIONS).await;
+    case.sql(DERIVATION_BUILD_UPDATE_TRANSACTION_TRIGGER_SQL)
+        .await;
+    case.commit_nar(commit_of(B_OUT, "b", &[(B_OUT, "b")]))
+        .await;
+    let dev = gradient_wire::types::BuildOutput {
+        name: "dev".into(),
+        ..reported_output(B_OUT2, "b-dev")
+    };
+    case.built_outputs(B, vec![reported_output(B_OUT, "b"), dev], false)
+        .await;
+    assert_eq!(case.status(B).await, Building, "after the report");
+    let before = count_derivation_build_transactions(&case).await;
+
+    case.commit_nar(commit_of(
+        B_OUT2,
+        "b-dev",
+        &[(B_OUT2, "b-dev"), (B_OUT, "b")],
+    ))
+    .await;
+
+    assert_eq!(case.status(B).await, Completed, "after the last commit");
+    assert_eq!(case.status(A).await, Queued, "after the last commit");
+    assert_eq!(
+        count_derivation_build_transactions(&case).await,
+        before + 1,
+        "the commit completes B and promotes A in one transaction"
+    );
+    case.zero_drift("after the last commit").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m12_a_nar_commit_and_the_output_report_in_one_flush_complete_the_build() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain_with_b_building(e1).open_assignment()).await;
+    let commit = NarCommit {
+        producer: case.make_worker_producer_for_evaluation_project(e1).await,
+        ..commit_of(B_OUT, "b", &[(B_OUT, "b")])
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    let report = QueuedBuildOutput {
+        shared_build: case.sb(B).await.id,
+        dispatched_job: case.open_assignment(B).await.expect("a dispatch").id,
+        outputs: vec![reported_output(B_OUT, "b")],
+        metrics: None,
+        substituted: false,
+    };
+
+    let (committed, reported) = together(
+        case.graph.commit_nar(commit),
+        case.graph.queue_build_output(report),
+    )
+    .await;
+
+    committed.expect("the NAR is committed");
+    reported.expect("the build output report is written");
+    assert_eq!(case.status(B).await, Completed, "sb(B)");
+    assert_eq!(case.status(A).await, Queued, "sb(A)");
+    case.zero_drift("after the flush").await;
     case.finish().await;
 }

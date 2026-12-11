@@ -10,6 +10,7 @@ mod table;
 mod upload_outputs;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_db::DbContext;
@@ -511,6 +512,7 @@ impl InboundContext<'_> {
             return;
         };
         let c = commit::Commit {
+            scheduler: Arc::clone(self.scheduler),
             writer: self.writer.clone(),
             handles: self.handles.clone(),
             peer_id: self.peer_id.to_owned(),
@@ -568,6 +570,7 @@ impl InboundContext<'_> {
             }
         }
         let task = upload_outputs::UploadTask {
+            scheduler: Arc::clone(self.scheduler),
             handles: self.handles.clone(),
             active: self.active.clone(),
             peer_id: self.peer_id.to_owned(),

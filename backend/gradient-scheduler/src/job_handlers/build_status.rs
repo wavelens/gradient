@@ -141,15 +141,22 @@ impl Scheduler {
         if logs.is_empty() {
             return Ok(());
         }
-        for log in logs {
-            self.spawn_substituted_build_log_fetch(log);
-        }
         crate::build_time_longest_chain::remove_finished_derivation_from_cache(
             &self.critical_path_cache,
             build.derivation,
         );
-        self.build_kick.kick();
+        self.fetch_substitute_logs(logs);
         Ok(())
+    }
+
+    pub fn fetch_substitute_logs(&self, logs: Vec<SubstituteLog>) {
+        if logs.is_empty() {
+            return;
+        }
+        for log in logs {
+            self.spawn_substituted_build_log_fetch(log);
+        }
+        self.build_kick.kick();
     }
 
     pub async fn handle_job_completed(&self, worker_id: &str, job_id: &str) -> Result<()> {

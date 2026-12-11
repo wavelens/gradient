@@ -154,6 +154,7 @@ pub struct NarCommitted {
     pub nar_object_storage_key: String,
     pub created: bool,
     pub signed: Vec<CacheId>,
+    pub substitute_logs: Vec<SubstituteLog>,
 }
 
 #[derive(Debug, Clone)]

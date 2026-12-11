@@ -5,9 +5,11 @@
  */
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
+use gradient_scheduler::Scheduler;
 use gradient_storage::{
     ServerComputedNarAndCompressedFileHashesAndSizes,
     verify_zstd_nar_stream_sha256_and_sizes_against_claims,
@@ -29,6 +31,7 @@ use super::commit::{
 use super::nar_key;
 
 pub(super) struct UploadTask {
+    pub scheduler: Arc<Scheduler>,
     pub handles: SessionHandles,
     pub active: ActiveJobs,
     pub peer_id: String,
@@ -75,6 +78,7 @@ impl UploadTask {
             return Vec::new();
         }
         let worker = NarUploadWorkerSession {
+            scheduler: &self.scheduler,
             worker_id: &self.peer_id,
             project: self.project,
             dispatched_job: self.active.assignment_id(job_id),

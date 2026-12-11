@@ -5,6 +5,7 @@
  */
 
 use std::str::FromStr as _;
+use std::sync::Arc;
 
 use gradient_db::cache_paths::project_write_caches;
 use gradient_db::caches::capacity::FreeBytesForUploads;
@@ -14,6 +15,7 @@ use gradient_db::store_path_content_variant_trust::{
     ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
 };
 use gradient_db::{DbContext, WorkerDb};
+use gradient_scheduler::Scheduler;
 use gradient_storage::admission::{ObjectKey, UploadPermit};
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
 use gradient_storage::{
@@ -43,6 +45,7 @@ use super::table::{Transfer, UploadedStorePathDeriverChoice};
 use gradient_types::checked_uploader_stated_store_path_metadata::CheckedUploadedStorePathReferencesDeriverAndContentAddress;
 
 pub(super) struct Commit {
+    pub scheduler: Arc<Scheduler>,
     pub writer: ProtoWriter,
     pub handles: SessionHandles,
     pub peer_id: String,
@@ -97,6 +100,7 @@ pub(super) async fn run(c: Commit) {
             let mut permit = c.permit;
             permit.release_budget();
             let worker = NarUploadWorkerSession {
+                scheduler: &c.scheduler,
                 worker_id: &c.peer_id,
                 project: c.project,
                 dispatched_job: c.dispatched_job,
@@ -892,6 +896,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -964,6 +969,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -1014,6 +1020,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -1502,6 +1509,7 @@ mod tests {
 
         let commit = run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -1563,6 +1571,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -1688,6 +1697,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(state))),
             handles: SessionHandles::from_state(state),
             peer_id: "w1".into(),
             request_id: 1,
@@ -2063,6 +2073,7 @@ mod tests {
 
         run(Commit {
             writer: writer_out,
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             request_id: 1,

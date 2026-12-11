@@ -40,8 +40,8 @@ use sea_orm::{
 use super::signing::add_waiting_build_that_depends_on_completed_build;
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, NOTE_TRANSACTIONS, SOURCE, Z, Z_OUT, batch,
-    chain, drv, nar, store_path, together, transactions_writing, walked_a_above_a_stub, with_attr,
-    with_output, with_references,
+    chain, drv, nar, reported_output, together, transactions_writing, walked_a_above_a_stub,
+    with_attr, with_output, with_references,
 };
 use crate::messages::{GcRequest, NarCommit, QueuedBuildOutput, RequeueScope, Transition};
 use crate::test_ctx::{Batch, BatchReport};
@@ -1678,17 +1678,6 @@ fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape 
         .build_status(BuildStatus::Building)
         .attempt(AttemptOutcome::Running, None)
         .open_assignment()
-}
-
-fn reported_output(hash: &str, package: &str) -> types::BuildOutput {
-    types::BuildOutput {
-        name: "out".into(),
-        store_path: store_path(hash, package),
-        hash: hash.into(),
-        nar_size: None,
-        nar_hash: None,
-        products: Vec::new(),
-    }
 }
 
 #[tokio::test]

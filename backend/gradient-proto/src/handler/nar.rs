@@ -10,6 +10,7 @@ use gradient_db::store_path_content_variant_trust::{
     verified_ids_without_trusted_producer,
 };
 use gradient_graph::{Graph, NarCommit, NarCommitContent, StoredContentProducer};
+use gradient_scheduler::Scheduler;
 use gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes;
 use gradient_types::events::cache::NarSigned;
 use gradient_types::ids::{CachedPathId, DispatchedJobId, ProjectId};
@@ -28,6 +29,7 @@ pub(super) struct NarUploadRecord<'a> {
 }
 
 pub(super) struct NarUploadWorkerSession<'a> {
+    pub scheduler: &'a Scheduler,
     pub worker_id: &'a str,
     pub project: ProjectId,
     pub dispatched_job: Option<DispatchedJobId>,
@@ -45,7 +47,7 @@ pub(super) async fn mark_nar_stored(
         return Ok(());
     };
 
-    let committed = graph
+    let mut committed = graph
         .commit_nar(NarCommit {
             store_path: store_path.to_owned(),
             content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(
@@ -62,6 +64,9 @@ pub(super) async fn mark_nar_stored(
         })
         .await?;
 
+    worker
+        .scheduler
+        .fetch_substitute_logs(std::mem::take(&mut committed.substitute_logs));
     for event in signed_events(&db.store_path_mapping, &committed.signed, &path) {
         db.events.publish(event);
     }

@@ -268,6 +268,7 @@ impl Graph {
                 nar_object_storage_key: String::new(),
                 created: true,
                 signed: Vec::new(),
+                substitute_logs: Vec::new(),
             });
         }
         let committed = self

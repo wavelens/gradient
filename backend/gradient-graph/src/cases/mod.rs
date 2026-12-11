@@ -1504,6 +1504,17 @@ mod shared {
         format!("/nix/store/{hash}-{package}")
     }
 
+    pub(crate) fn reported_output(hash: &str, package: &str) -> gradient_wire::types::BuildOutput {
+        gradient_wire::types::BuildOutput {
+            name: "out".into(),
+            store_path: store_path(hash, package),
+            hash: hash.into(),
+            nar_size: None,
+            nar_hash: None,
+            products: Vec::new(),
+        }
+    }
+
     pub(crate) fn nar(hash: &str, package: &str) -> NarCommit {
         NarCommit {
             store_path: store_path(hash, package),

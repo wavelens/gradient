@@ -18,7 +18,9 @@ use gradient_db::graph::repair::{
 };
 use gradient_db::scheduling::build_claim::claim_build_batch;
 use gradient_db::scheduling::cluster::claim_cluster;
-use gradient_db::status::{CompletionCheckBuildSet, complete_builds};
+use gradient_db::status::{
+    CompletionCheckBuildSet, building_derivations_for_path_hashes, complete_builds,
+};
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
 use gradient_types::{DerivationId, EvaluationId};
@@ -788,17 +790,7 @@ async fn write_queued_build_reports_and_check_completion(
     let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
         let derivations = build_output::write_build_outputs(&scoped, reports_ref).await?;
-        let txn = scoped.worker_db.as_transaction().context(
-            "Build output reports go only into the transaction of the graph writer. Completion checks keep shared builds locked until commit.",
-        )?;
-        let done = complete_builds(
-            &scoped,
-            txn,
-            &derivations,
-            CompletionCheckBuildSet::BuildsWithReportedOutputs,
-        )
-        .await?;
-        Ok(done.substitute_logs)
+        complete_reported_builds(&scoped, &derivations).await
     })
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
@@ -823,6 +815,23 @@ async fn write_queued_build_reports_and_check_completion(
     }
 }
 
+async fn complete_reported_builds(
+    scoped: &DbContext,
+    derivations: &[DerivationId],
+) -> anyhow::Result<Vec<SubstituteLog>> {
+    let txn = scoped.worker_db.as_transaction().context(
+        "Build completion checks run only inside a transaction of the graph writer. The shared builds that these checks lock stay locked until commit.",
+    )?;
+    let done = complete_builds(
+        scoped,
+        txn,
+        derivations,
+        CompletionCheckBuildSet::BuildsWithReportedOutputs,
+    )
+    .await?;
+    Ok(done.substitute_logs)
+}
+
 async fn commit_queued_nar_uploads(
     myself: &ActorRef<GraphMsg>,
     st: &mut GraphState,
@@ -837,14 +846,17 @@ async fn commit_queued_nar_uploads(
     let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
     let committed = transact(&st.ctx, limits, move |scoped| async move {
         let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
-        claim_landed_paths(&scoped, commits_ref, &committed).await?;
-        Ok(committed)
+        let substitute_logs = claim_landed_paths(&scoped, commits_ref, &committed).await?;
+        Ok((committed, substitute_logs))
     })
     .await;
     st.record(&committed.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
 
     match committed {
-        Ok(committed) => {
+        Ok((mut committed, substitute_logs)) => {
+            if let Some(Ok(first)) = committed.iter_mut().find(|outcome| outcome.is_ok()) {
+                first.substitute_logs = substitute_logs;
+            }
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
             let deferred = landed.split_off(committed.len());
             for ((commit, reply), outcome) in landed.into_iter().zip(committed) {
@@ -988,7 +1000,7 @@ async fn claim_landed_paths(
     scoped: &DbContext,
     commits: &[NarCommit],
     committed: &[anyhow::Result<NarCommitted>],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<SubstituteLog>> {
     let hashes: Vec<String> = commits
         .iter()
         .zip(committed)
@@ -997,7 +1009,7 @@ async fn claim_landed_paths(
         .map(|path| path.hash().to_owned())
         .collect();
     if hashes.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let hashes = &hashes;
@@ -1009,7 +1021,10 @@ async fn claim_landed_paths(
         warn!(error = %e, paths = hashes.len(), "committed paths stay unclaimed until their next record or commit");
     }
 
-    queue_builds_for_stored_inputs(scoped, hashes).await
+    let touched = building_derivations_for_path_hashes(&scoped.worker_db, hashes).await?;
+    let substitute_logs = complete_reported_builds(scoped, &touched).await?;
+    queue_builds_for_stored_inputs(scoped, hashes).await?;
+    Ok(substitute_logs)
 }
 
 async fn queue_builds_for_stored_inputs(

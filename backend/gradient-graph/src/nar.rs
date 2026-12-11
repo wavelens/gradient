@@ -125,6 +125,7 @@ pub(crate) async fn commit(
         nar_object_storage_key: upserted.row.nar_object_storage_key,
         created,
         signed,
+        substitute_logs: Vec::new(),
     })
 }
 
@@ -215,6 +216,7 @@ pub(crate) async fn commit_batch(
             nar_object_storage_key: u.row.nar_object_storage_key,
             created: u.created,
             signed,
+            substitute_logs: Vec::new(),
         })
         .collect())
 }
