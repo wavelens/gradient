@@ -5,6 +5,7 @@
  */
 
 use crate::DbContext;
+use crate::scheduling::assignment_record::abandon_open_assignments;
 use crate::scheduling::build_attempt::latest_attempts;
 use crate::sql::StatusWrite;
 use crate::status::logging::{PhaseSubjectKind, record_phase_events};
@@ -24,7 +25,8 @@ INSERT INTO dispatched_job
      dispatched_at, score_breakdown, worker_context, job_context, instance_context, created_at,
      missing_nar_size, missing_count, dependency_count)
 SELECT p.id, p.kind, p.evaluation_id, p.project, p.task, $2, $3, p.job_id, p.score, p.queued_at, p.ready_at,
-       $4, p.score_breakdown, p.worker_context, p.job_context, p.instance_context, $4,
+       $4, coalesce(p.score_breakdown, 'null'::jsonb), coalesce(p.worker_context, 'null'::jsonb),
+       coalesce(p.job_context, 'null'::jsonb), p.instance_context -> 0, $4,
        p.missing_nar_size, p.missing_count, p.dependency_count
 FROM jsonb_to_recordset($1::jsonb) AS p(
     id uuid, derivation_build uuid, kind smallint, evaluation_id uuid, project uuid, task uuid, job_id text,
@@ -112,23 +114,51 @@ pub async fn claim_build_batch(
         return Ok(Vec::new());
     }
 
-    let db = &ctx.worker_db;
     let now = gradient_types::now();
-    let won_dispatch_ids = insert_dispatched_jobs(db, worker_id, connection, claims, now).await?;
-    let (won, lost): (Vec<&BuildClaim>, Vec<&BuildClaim>) = claims
+    let won_dispatch_ids =
+        insert_dispatched_jobs(&ctx.worker_db, worker_id, connection, claims, now).await?;
+    start_claimed_builds(ctx, worker_id, claims, &won_dispatch_ids, now).await
+}
+
+async fn start_claimed_builds(
+    ctx: &DbContext,
+    worker_id: &str,
+    claims: &[BuildClaim],
+    won_dispatch_ids: &HashSet<DispatchedJobId>,
+    now: NaiveDateTime,
+) -> Result<Vec<BuildClaimResult>, DbErr> {
+    let db = &ctx.worker_db;
+    let won: Vec<&BuildClaim> = claims
         .iter()
-        .partition(|claim| won_dispatch_ids.contains(&claim.dispatch_row.id));
-    if !won.is_empty() {
-        apply_won_claims(ctx, worker_id, &won, now).await?;
+        .filter(|claim| won_dispatch_ids.contains(&claim.dispatch_row.id))
+        .collect();
+    let won_build_ids: Vec<DerivationBuildId> =
+        won.iter().map(|claim| claim.derivation_build).collect();
+    let moved = mark_queued_builds_building(db, &won_build_ids, now).await?;
+    let moved_builds: HashSet<DerivationBuildId> = moved.iter().map(|&(build, _)| build).collect();
+    let (started, stale): (Vec<&BuildClaim>, Vec<&BuildClaim>) = won
+        .into_iter()
+        .partition(|claim| moved_builds.contains(&claim.derivation_build));
+    if !started.is_empty() {
+        record_claims_that_started_building(ctx, worker_id, &started, &moved, now).await?;
     }
-    let lost_build_ids: Vec<DerivationBuildId> =
-        lost.iter().map(|claim| claim.derivation_build).collect();
-    let aborted = aborted_derivation_build_ids(db, &lost_build_ids).await?;
+    let stale_dispatch_ids: Vec<DispatchedJobId> =
+        stale.iter().map(|claim| claim.dispatch_row.id).collect();
+    abandon_open_assignments(db, &stale_dispatch_ids).await?;
+
+    let started_dispatch_ids: HashSet<DispatchedJobId> =
+        started.iter().map(|claim| claim.dispatch_row.id).collect();
+    let unstarted_build_ids: Vec<DerivationBuildId> = claims
+        .iter()
+        .filter(|claim| !started_dispatch_ids.contains(&claim.dispatch_row.id))
+        .map(|claim| claim.derivation_build)
+        .collect();
+    let aborted = aborted_derivation_build_ids(db, &unstarted_build_ids).await?;
 
     Ok(claims
         .iter()
         .map(|claim| {
-            if won_dispatch_ids.contains(&claim.dispatch_row.id) {
+            if started_dispatch_ids.contains(&claim.dispatch_row.id) {
                 BuildClaimResult::Claimed
             } else if aborted.contains(&claim.derivation_build) {
                 BuildClaimResult::BuildAborted
@@ -139,20 +169,20 @@ pub async fn claim_build_batch(
         .collect())
 }
 
-async fn apply_won_claims(
+async fn record_claims_that_started_building(
     ctx: &DbContext,
     worker_id: &str,
-    won: &[&BuildClaim],
+    started: &[&BuildClaim],
+    moved: &[(DerivationBuildId, DerivationId)],
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
     let db = &ctx.worker_db;
-    let won_build_ids: Vec<DerivationBuildId> =
-        won.iter().map(|claim| claim.derivation_build).collect();
-    let moved = mark_queued_builds_building(db, &won_build_ids, now).await?;
-    let inserted = insert_claimed_build_jobs(db, won, now).await?;
+    let started_build_ids: Vec<DerivationBuildId> =
+        started.iter().map(|claim| claim.derivation_build).collect();
+    let inserted = insert_claimed_build_jobs(db, started, now).await?;
     ctx.request_signature_sweep_to_check_parent_build_derivations(inserted);
-    let superseded = latest_attempts(db, &won_build_ids).await?;
-    insert_build_attempts(db, won, now).await?;
+    let superseded = latest_attempts(db, &started_build_ids).await?;
+    insert_build_attempts(db, started, now).await?;
     enqueue_log_finalize(db, superseded.into_values().map(|attempt| attempt.id)).await?;
 
     let changes: Vec<TransitionChange> = moved
@@ -195,7 +225,9 @@ fn claims_to_json(claims: &[BuildClaim]) -> String {
                 "score_breakdown": row.score_breakdown,
                 "worker_context": row.worker_context,
                 "job_context": row.job_context,
-                "instance_context": row.instance_context,
+                // The SQL can unwrap instance_context from a one-element array, so a JSON null and
+                // a missing value remain distinct. jsonb_to_recordset can convert both to SQL NULL.
+                "instance_context": row.instance_context.as_ref().map(|context| [context]),
                 "missing_nar_size": row.missing_nar_size,
                 "missing_count": row.missing_count,
                 "dependency_count": row.dependency_count,
@@ -231,6 +263,10 @@ async fn mark_queued_builds_building(
     builds: &[DerivationBuildId],
     now: NaiveDateTime,
 ) -> Result<Vec<(DerivationBuildId, DerivationId)>, DbErr> {
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
     db.query_all_raw(CLAIM_BUILD_BATCH_SET_BUILDING.bind([ids.into(), now.into()]))
         .await?
@@ -324,11 +360,23 @@ async fn aborted_derivation_build_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_ctx::{count, in_one_transaction};
+    use crate::scheduling::assignment_record::{ClaimGate, claim_assignment};
+    use crate::test_ctx::{count, in_one_transaction, in_rolled_back_transaction};
+    use gradient_entity::derivation_build::{
+        Column as CDerivationBuild, Entity as EDerivationBuild,
+    };
+    use gradient_entity::dispatched_job::DispatchedJobOutcome;
     use gradient_entity::ids::EvaluationId;
+    use gradient_entity::worker_connection::{
+        Column as CWorkerConnection, Entity as EWorkerConnection,
+    };
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::{build_assignment, shape};
-    use sea_orm::DatabaseConnection;
+    use sea_orm::sea_query::Expr;
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+        IntoActiveModel, QueryFilter,
+    };
 
     fn path(index: usize) -> String {
         format!("/nix/store/{index:0>32}-build-{index}.drv")
@@ -478,6 +526,336 @@ mod tests {
             .await,
             1
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_build_aborted_after_its_dispatch_row_is_written_is_reported_aborted_and_its_dispatch_closed()
+     {
+        let evaluation = EvaluationId::now_v7();
+        let (kept, aborted_later) = (path(1), path(2));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&kept)
+            .build_status(BuildStatus::Queued)
+            .derivation(&aborted_later)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let claims = [
+            claim_for(&db, evaluation, &kept, None).await,
+            claim_for(&db, evaluation, &aborted_later, None).await,
+        ];
+        let aborted_build = claims[1].derivation_build;
+
+        let results = in_one_transaction(&db.connection(), async |ctx, _| {
+            let now = gradient_types::now();
+            let won = insert_dispatched_jobs(&ctx.worker_db, "w1", connection, &claims, now)
+                .await
+                .expect("Insert the dispatch rows.");
+            EDerivationBuild::update_many()
+                .col_expr(
+                    CDerivationBuild::Status,
+                    Expr::value(i16::from(BuildStatus::Aborted)),
+                )
+                .filter(CDerivationBuild::Id.eq(aborted_build))
+                .exec(&ctx.worker_db)
+                .await
+                .expect("Abort the build.");
+            start_claimed_builds(ctx, "w1", &claims, &won, now)
+                .await
+                .expect("Start the claimed builds.")
+        })
+        .await;
+
+        let conn = db.connection();
+        assert_eq!(
+            results,
+            [BuildClaimResult::Claimed, BuildClaimResult::BuildAborted]
+        );
+        assert_eq!(count(&conn, "SELECT count(*) FROM build_attempt").await, 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM build_job").await, 1);
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM phase_event WHERE phase = 2").await,
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM dispatched_job WHERE finished_at IS NULL"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM dispatched_job WHERE job_id = 'build:{aborted_build}' AND outcome = {}",
+                    i16::from(DispatchedJobOutcome::Abandoned)
+                )
+            )
+            .await,
+            1
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn json_null_contexts_are_stored_as_json_null_and_a_missing_instance_context_as_sql_null()
+    {
+        let evaluation = EvaluationId::now_v7();
+        let (nulls, missing) = (path(1), path(2));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&nulls)
+            .build_status(BuildStatus::Queued)
+            .derivation(&missing)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let mut with_nulls = claim_for(&db, evaluation, &nulls, None).await;
+        with_nulls.dispatch_row.score_breakdown = serde_json::Value::Null;
+        with_nulls.dispatch_row.worker_context = serde_json::Value::Null;
+        with_nulls.dispatch_row.job_context = serde_json::Value::Null;
+        with_nulls.dispatch_row.instance_context = Some(serde_json::Value::Null);
+        let mut without_instance_context = claim_for(&db, evaluation, &missing, None).await;
+        without_instance_context.dispatch_row.instance_context = None;
+
+        let results = claim(
+            &db.connection(),
+            connection,
+            &[with_nulls, without_instance_context],
+        )
+        .await;
+
+        let conn = db.connection();
+        assert_eq!(results, [BuildClaimResult::Claimed; 2]);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM dispatched_job WHERE score_breakdown = 'null'::jsonb AND worker_context = 'null'::jsonb AND job_context = 'null'::jsonb AND instance_context = 'null'::jsonb"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM dispatched_job WHERE instance_context IS NULL"
+            )
+            .await,
+            1
+        );
+        db.finish().await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum CaseDatabaseState {
+        NoExtraState,
+        BuildHasOpenJob,
+        WorkerConnectionDisconnected,
+        Draining,
+    }
+
+    struct ClaimComparisonRow {
+        name: &'static str,
+        path: &'static str,
+        output_names_to_substitute: Option<&'static [&'static str]>,
+        state: CaseDatabaseState,
+        claimed: bool,
+    }
+
+    async fn write_extra_case_state(
+        transaction: &DatabaseTransaction,
+        state: CaseDatabaseState,
+        claim: &BuildClaim,
+        connection: WorkerConnectionId,
+    ) {
+        match state {
+            CaseDatabaseState::NoExtraState => {}
+            CaseDatabaseState::BuildHasOpenJob => {
+                MDispatchedJob {
+                    id: DispatchedJobId::now_v7(),
+                    worker_connection: Some(connection),
+                    ..claim.dispatch_row.clone()
+                }
+                .into_active_model()
+                .insert(transaction)
+                .await
+                .expect("Write the open dispatch row.");
+            }
+            CaseDatabaseState::WorkerConnectionDisconnected => {
+                EWorkerConnection::update_many()
+                    .col_expr(
+                        CWorkerConnection::DisconnectedAt,
+                        Expr::value(gradient_types::now()),
+                    )
+                    .filter(CWorkerConnection::Id.eq(connection))
+                    .exec(transaction)
+                    .await
+                    .expect("Disconnect the worker.");
+            }
+            CaseDatabaseState::Draining => {
+                crate::evaluations::draining::set_draining(transaction, true, None)
+                    .await
+                    .expect("Drain the fleet.");
+            }
+        }
+    }
+
+    async fn run_single_build_claim(
+        db: &TestDatabase,
+        row: &ClaimComparisonRow,
+        claim: &BuildClaim,
+        connection: WorkerConnectionId,
+    ) -> bool {
+        in_rolled_back_transaction(&db.connection(), async |_, transaction| {
+            write_extra_case_state(transaction, row.state, claim, connection).await;
+            let dispatch_row = MDispatchedJob {
+                worker_connection: Some(connection),
+                ..claim.dispatch_row.clone()
+            };
+            let gate = ClaimGate::Build {
+                shared_build: claim.derivation_build,
+                output_names_to_substitute: claim.output_names_to_substitute.clone(),
+            };
+            claim_assignment(transaction, dispatch_row, gate)
+                .await
+                .expect("Run the single claim.")
+        })
+        .await
+    }
+
+    async fn batch_claim_in_rollback(
+        db: &TestDatabase,
+        row: &ClaimComparisonRow,
+        claim: &BuildClaim,
+        connection: WorkerConnectionId,
+    ) -> bool {
+        in_rolled_back_transaction(&db.connection(), async |ctx, transaction| {
+            write_extra_case_state(transaction, row.state, claim, connection).await;
+            claim_build_batch(ctx, "w1", connection, std::slice::from_ref(claim))
+                .await
+                .expect("Run the batch claim.")
+                == [BuildClaimResult::Claimed]
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_batch_claim_gate_accepts_and_rejects_exactly_what_the_single_build_gate_does() {
+        const QUEUED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-queued.drv";
+        const DONE: &str = "/nix/store/0c7kxbq0fdq6pnxpzhg5yvbbrylx4v3f-done.drv";
+        const AVAILABLE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-available.drv";
+        use CaseDatabaseState::*;
+        let rows = [
+            ClaimComparisonRow {
+                name: "queued",
+                path: QUEUED,
+                output_names_to_substitute: None,
+                state: NoExtraState,
+                claimed: true,
+            },
+            ClaimComparisonRow {
+                name: "queued with an open job",
+                path: QUEUED,
+                output_names_to_substitute: None,
+                state: BuildHasOpenJob,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "queued on a closed connection",
+                path: QUEUED,
+                output_names_to_substitute: None,
+                state: WorkerConnectionDisconnected,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "fleet draining",
+                path: QUEUED,
+                output_names_to_substitute: None,
+                state: Draining,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "completed",
+                path: DONE,
+                output_names_to_substitute: None,
+                state: NoExtraState,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "build of a cache-available derivation",
+                path: AVAILABLE,
+                output_names_to_substitute: None,
+                state: NoExtraState,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "substitute missing dev",
+                path: AVAILABLE,
+                output_names_to_substitute: Some(&["out"]),
+                state: NoExtraState,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "substitute with out and dev",
+                path: AVAILABLE,
+                output_names_to_substitute: Some(&["out", "dev"]),
+                state: NoExtraState,
+                claimed: true,
+            },
+            ClaimComparisonRow {
+                name: "substitute with the unneeded doc too",
+                path: AVAILABLE,
+                output_names_to_substitute: Some(&["out", "dev", "doc"]),
+                state: NoExtraState,
+                claimed: true,
+            },
+            ClaimComparisonRow {
+                name: "substitute with no names",
+                path: AVAILABLE,
+                output_names_to_substitute: Some(&[]),
+                state: NoExtraState,
+                claimed: false,
+            },
+            ClaimComparisonRow {
+                name: "substitute without a cache",
+                path: QUEUED,
+                output_names_to_substitute: Some(&["out"]),
+                state: NoExtraState,
+                claimed: false,
+            },
+        ];
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(QUEUED)
+            .build_status(BuildStatus::Queued)
+            .derivation(DONE)
+            .build_status(BuildStatus::Completed)
+            .derivation(AVAILABLE)
+            .output("11111111111111111111111111111111")
+            .named_output("22222222222222222222222222222222", "dev")
+            .unneeded_output("33333333333333333333333333333333", "doc")
+            .build_status(BuildStatus::Queued)
+            .cache_available()
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+
+        for row in &rows {
+            let names = row
+                .output_names_to_substitute
+                .map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let claim = claim_for(&db, evaluation, row.path, names).await;
+            let single = run_single_build_claim(&db, row, &claim, connection).await;
+            let batch = batch_claim_in_rollback(&db, row, &claim, connection).await;
+            assert_eq!((single, batch), (row.claimed, row.claimed), "{}", row.name);
+        }
         db.finish().await;
     }
 }

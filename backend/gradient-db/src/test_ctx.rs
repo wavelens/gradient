@@ -25,8 +25,7 @@ use crate::{DbContext, WebDb, WorkerDb};
 pub(crate) async fn count(db: &impl ConnectionTrait, sql: &str) -> i64 {
     db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
         .await
-        .ok()
-        .flatten()
+        .expect("Run the count query")
         .and_then(|row| row.try_get_by_index::<i64>(0).ok())
         .expect("Expected the count query to return one integer")
 }
@@ -35,18 +34,35 @@ pub(crate) async fn in_one_transaction<T>(
     db: &DatabaseConnection,
     f: impl AsyncFnOnce(&DbContext, &DatabaseTransaction) -> T,
 ) -> T {
+    let (result, transaction) = run_in_open_transaction(db, f).await;
+    transaction.commit().await.expect("Commit the transaction");
+    result
+}
+
+pub(crate) async fn in_rolled_back_transaction<T>(
+    db: &DatabaseConnection,
+    f: impl AsyncFnOnce(&DbContext, &DatabaseTransaction) -> T,
+) -> T {
+    let (result, transaction) = run_in_open_transaction(db, f).await;
+    transaction
+        .rollback()
+        .await
+        .expect("Roll back the transaction");
+    result
+}
+
+async fn run_in_open_transaction<T>(
+    db: &DatabaseConnection,
+    f: impl AsyncFnOnce(&DbContext, &DatabaseTransaction) -> T,
+) -> (T, DatabaseTransaction) {
     let (ctx, _pool) = ctx(db.clone()).await;
     let transaction = Arc::new(db.begin().await.expect("Transaction opened"));
     let scoped = ctx.in_transaction(Arc::clone(&transaction));
     let result = f(&scoped, &transaction).await;
     settle(scoped).await;
     drop(ctx);
-    Arc::try_unwrap(transaction)
-        .expect("No handle can outlive the transaction.")
-        .commit()
-        .await
-        .expect("Commit the transaction");
-    result
+    let transaction = Arc::try_unwrap(transaction).expect("No handle can outlive the transaction.");
+    (result, transaction)
 }
 
 /// Spawned tasks are holding `DbContext` clones that outlive a plain drop.
