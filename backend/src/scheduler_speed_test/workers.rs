@@ -202,6 +202,9 @@ async fn run_worker_message_loop(
                     let _ = wake.send(());
                 }
             }
+            ServerMessage::AbortJob { job_id, .. } => {
+                job_wake_senders_by_id.remove(&job_id);
+            }
             _ => {}
         }
         while let Some(joined) = jobs.try_join_next() {
@@ -254,8 +257,10 @@ async fn run_build_job(
         job_limit_exceeded: false,
     })
     .await?;
-    if let Some(woken) = inputs_committed_rx {
-        woken.await?;
+    if let Some(woken) = inputs_committed_rx
+        && woken.await.is_err()
+    {
+        return Ok(());
     }
     let update = |update| ClientMessage::JobUpdate {
         job_id: assignment.job_id.clone(),
