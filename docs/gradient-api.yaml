@@ -3472,8 +3472,8 @@ paths:
         Open a streaming NDJSON response: emit the full existing log first, then
         stream new chunks as they arrive. Close the stream once the build has left
         the `Building` state. Chunks hold no more than 256 KiB each, split at a
-        line end. Empty strings arrive as keepalives after 15 seconds without
-        output. Ignore them.
+        line end. Empty strings arrive as keepalives at stream start and after
+        15 seconds without output. Ignore them.
       operationId: streamBuildLog
       parameters:
       - name: build
@@ -6729,7 +6729,8 @@ paths:
         `GET /evals/{evaluation}/messages`.
 
         Chunks hold no more than 256 KiB each, split at a line end. Empty strings
-        arrive as keepalives after 15 seconds without output. Ignore them.
+        arrive as keepalives at stream start and after 15 seconds without output.
+        Ignore them.
       operationId: streamEvaluationLogs
       parameters:
       - name: evaluation

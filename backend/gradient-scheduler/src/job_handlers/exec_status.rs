@@ -26,7 +26,7 @@ const WORKER_REJECTED: &str = "the worker rejected the job";
 
 pub(crate) fn attempt_end_reason(kind: BuildFailureKind, custom_image: bool) -> AttemptEndReason {
     match kind {
-        BuildFailureKind::Permanent => AttemptEndReason::Failed,
+        BuildFailureKind::Permanent | BuildFailureKind::CacheFull => AttemptEndReason::Failed,
         BuildFailureKind::GuestBoot if custom_image => AttemptEndReason::Failed,
         BuildFailureKind::Timeout => AttemptEndReason::Timeout,
         BuildFailureKind::Aborted => AttemptEndReason::Aborted,

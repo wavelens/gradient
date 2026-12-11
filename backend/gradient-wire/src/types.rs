@@ -463,8 +463,16 @@ pub enum UploadMetadata {
 #[derive(Proto, Debug, Clone, PartialEq)]
 pub enum UploadOutcome {
     Ok,
-    Retry { reason: String },
-    Rejected { reason: String },
+    Retry {
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    #[proto(74, fallback = Rejected)]
+    CacheFull {
+        reason: String,
+    },
 }
 
 #[derive(Proto, Debug, Clone, Default, PartialEq)]
@@ -912,6 +920,8 @@ pub enum BuildFailureKind {
     Canceled,
     #[proto(43)]
     GuestBoot,
+    #[proto(74, fallback = Transient)]
+    CacheFull,
 }
 
 #[cfg(test)]

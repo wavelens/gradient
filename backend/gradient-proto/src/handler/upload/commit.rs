@@ -197,7 +197,9 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
         Ok((stated, placement))
     }
     .await;
-    if let (Err(UploadOutcome::Rejected { .. }), Some(upload)) = (&placed, temporary_upload) {
+    if let (Err(UploadOutcome::Rejected { .. } | UploadOutcome::CacheFull { .. }), Some(upload)) =
+        (&placed, temporary_upload)
+    {
         super::abort_multipart_upload_and_delete_nar_upload_object(db, upload).await;
     }
     placed
@@ -223,7 +225,7 @@ async fn ensure_nar_fits_free_storage(
         )
         .await
         .map_err(retry)?
-        .map_or(Ok(()), |reason| Err(rejected(reason)))
+        .map_or(Ok(()), |reason| Err(UploadOutcome::CacheFull { reason }))
 }
 
 fn retry(e: impl std::fmt::Display) -> UploadOutcome {
@@ -793,7 +795,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(outcome, Err(UploadOutcome::Rejected { .. })));
+        assert!(matches!(outcome, Err(UploadOutcome::CacheFull { .. })));
     }
 
     #[tokio::test]

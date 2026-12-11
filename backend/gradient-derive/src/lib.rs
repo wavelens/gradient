@@ -41,6 +41,7 @@ struct Versions {
     oldest: Option<u16>,
     removed: Vec<Removed>,
     removed_at: Option<u16>,
+    fallback: Option<Ident>,
 }
 
 fn versions(attrs: &[Attribute]) -> syn::Result<Versions> {
@@ -66,6 +67,10 @@ fn parse_versions(input: ParseStream, out: &mut Versions) -> syn::Result<()> {
             let word: Ident = input.parse()?;
             match word.to_string().as_str() {
                 "default" => out.default = true,
+                "fallback" => {
+                    input.parse::<Token![=]>()?;
+                    out.fallback = Some(input.parse()?);
+                }
                 "oldest" => {
                     input.parse::<Token![=]>()?;
                     out.oldest = Some(input.parse::<LitInt>()?.base10_parse()?);
@@ -85,7 +90,7 @@ fn parse_versions(input: ParseStream, out: &mut Versions) -> syn::Result<()> {
                 _ => {
                     return Err(syn::Error::new(
                         word.span(),
-                        "expected a version, `default`, `oldest = N`, `removed(N)` or `removed(N, Type)`",
+                        "expected a version, `default`, `oldest = N`, `fallback = Variant`, `removed(N)` or `removed(N, Type)`",
                     ));
                 }
             }
@@ -115,6 +120,13 @@ fn fields(fields: &Fields) -> syn::Result<Vec<Field>> {
             let v = versions(&f.attrs)?;
             if v.oldest.is_some() {
                 return Err(syn::Error::new_spanned(f, "`oldest` belongs on the type"));
+            }
+
+            if v.fallback.is_some() {
+                return Err(syn::Error::new_spanned(
+                    f,
+                    "`fallback` belongs on a variant",
+                ));
             }
 
             if !v.removed.is_empty() || v.removed_at.is_some() {
@@ -148,6 +160,21 @@ fn pattern(path: TokenStream, fields: &[Field], shape: &Fields) -> TokenStream {
         }
         Fields::Unnamed(_) => quote!(#path ( #(#bindings),* )),
         Fields::Unit => path,
+    }
+}
+
+fn fallback_value(fallback: &Ident, fields: &[Field], shape: &Fields) -> TokenStream {
+    let values = fields.iter().map(|f| {
+        let binding = &f.binding;
+        quote!(::core::clone::Clone::clone(#binding))
+    });
+    match shape {
+        Fields::Named(_) => {
+            let members = fields.iter().map(|f| &f.member);
+            quote!(Self::#fallback { #(#members: #values),* })
+        }
+        Fields::Unnamed(_) => quote!(Self::#fallback ( #(#values),* )),
+        Fields::Unit => quote!(Self::#fallback),
     }
 }
 
@@ -299,12 +326,31 @@ fn enum_body(name: &Ident, data: &syn::DataEnum) -> syn::Result<Body> {
     let mut decode_arms = Vec::new();
     let mut describe_arms = Vec::new();
     let mut previous = 0u16;
+    let mut earlier: Vec<(Ident, u16)> = Vec::new();
     for (index, variant) in data.variants.iter().enumerate() {
         let v = versions(&variant.attrs)?;
         if v.default || v.oldest.is_some() {
             return Err(syn::Error::new_spanned(
                 variant,
-                "a variant takes only its version, `removed(N)` and `removed(N, Type)`",
+                "a variant takes only its version, `fallback = Variant`, `removed(N)` and `removed(N, Type)`",
+            ));
+        }
+
+        if v.fallback.is_some() && v.since == 0 {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "`fallback` needs the version that added the variant",
+            ));
+        }
+
+        if let Some(fallback) = &v.fallback
+            && !earlier
+                .iter()
+                .any(|(name, since)| name == fallback && *since < v.since)
+        {
+            return Err(syn::Error::new_spanned(
+                fallback,
+                "`fallback` must name an earlier variant that older peers already know",
             ));
         }
 
@@ -316,6 +362,7 @@ fn enum_body(name: &Ident, data: &syn::DataEnum) -> syn::Result<Body> {
         }
 
         previous = v.since;
+        earlier.push((variant.ident.clone(), v.since));
         let since = v.since;
         let tag = index as u64;
         let ident = &variant.ident;
@@ -337,13 +384,23 @@ fn enum_body(name: &Ident, data: &syn::DataEnum) -> syn::Result<Body> {
         let (encode, encode_removed) = (encode_fields(&fs, since), encode_removed(&v.removed));
         let (decode, decode_removed) = (decode_fields(&fs, since), decode_removed(&v.removed));
         let describe = describe_fields(&fs, &v.removed, since);
-        let refuse_older_peer = (since > 0).then(|| {
-            quote! {
-                if version < #since {
-                    return Err(#codec::EncodeError::NewerThanPeer { variant: #variant_label, since: #since, version });
-                }
+        let refuse_older_peer = match &v.fallback {
+            Some(fallback) => {
+                let older = fallback_value(fallback, &fs, &variant.fields);
+                Some(quote! {
+                    if version < #since {
+                        return #codec::Proto::encode(&#older, version, out);
+                    }
+                })
             }
-        });
+            None => (since > 0).then(|| {
+                quote! {
+                    if version < #since {
+                        return Err(#codec::EncodeError::NewerThanPeer { variant: #variant_label, since: #since, version });
+                    }
+                }
+            }),
+        };
         let refuse_newer_peer = v.removed_at.map(|until| {
             quote! {
                 if version >= #until {
@@ -408,7 +465,12 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let name = &input.ident;
     let top = versions(&input.attrs)?;
     let removed_on_enum = matches!(input.data, Data::Enum(_)) && !top.removed.is_empty();
-    if top.since != 0 || top.default || removed_on_enum || top.removed_at.is_some() {
+    if top.since != 0
+        || top.default
+        || removed_on_enum
+        || top.removed_at.is_some()
+        || top.fallback.is_some()
+    {
         return Err(syn::Error::new_spanned(
             name,
             "only `oldest = N` belongs on the type, plus `removed(N, Type)` on a struct",

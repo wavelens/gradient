@@ -52,6 +52,18 @@ enum Grown {
     },
 }
 
+#[derive(Proto, Debug, Clone, PartialEq)]
+#[proto(oldest = 27)]
+enum Refusal {
+    Generic {
+        reason: String,
+    },
+    #[proto(28, fallback = Generic)]
+    Full {
+        reason: String,
+    },
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
 #[proto(removed(28, Option<f32>))]
 struct Trimmed {
@@ -235,6 +247,20 @@ fn a_variant_newer_than_the_peer_is_refused_on_send() {
             version: 27
         })
     );
+}
+
+#[test]
+fn a_variant_with_a_fallback_is_sent_as_that_fallback_to_an_older_peer() {
+    let full = Refusal::Full {
+        reason: "no space".into(),
+    };
+    assert_eq!(
+        from_bytes::<Refusal>(at(&full, 27), 27),
+        Ok(Refusal::Generic {
+            reason: "no space".into()
+        })
+    );
+    assert_eq!(from_bytes::<Refusal>(at(&full, 28), 28), Ok(full));
 }
 
 #[test]

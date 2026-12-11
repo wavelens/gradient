@@ -197,6 +197,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | New field | `#[proto(N)]` | The field exist since version N. The oldest supported version rise to N |
 | New field with a fallback | `#[proto(N, default)]` | Older peers omit the field. Decoding fill in `Default::default()` |
 | New variant | `#[proto(N)]` on the variant | The variant get appended at the end. Sending it to a peer below N trigger an `EncodeError` |
+| New variant with a fallback | `#[proto(N, fallback = Variant)]` on the variant | Peers below N receive the named older variant, with the same fields, instead of an `EncodeError` |
 | Removed or reordered field or variant, changed meaning | `#[proto(oldest = N)]` on `ClientMessage` and `ServerMessage` | The oldest supported version rise to N |
 
 - A field without `default` count as mandatory. A missing `default` break compatibility, not correctness.
