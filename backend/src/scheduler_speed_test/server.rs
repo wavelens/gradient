@@ -1,0 +1,163 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use gradient_core::ServerState;
+use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::worker_registration;
+use gradient_fixtures::database::TestDatabase;
+use gradient_fixtures::shape::shape;
+use gradient_graph::{Graph, testing};
+use gradient_scheduler::Scheduler;
+use gradient_test_support::state::TestState;
+use gradient_types::ids::{CacheId, EvaluationId, ProjectId};
+use gradient_types::secret::SecretString;
+use gradient_wire::messages::GradientCapabilities;
+use gradient_worker_client::testing::PeerSpec;
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sha2::Digest;
+use tempfile::{NamedTempFile, TempDir};
+
+pub(crate) const SIMULATED_WORKER_COUNT: usize = 16;
+const TEST_WORKER_TOKEN: &str = "scheduler-speed-test-worker-token";
+pub(crate) const EVAL_WORKER_ID: &str = "speed-test-eval-worker";
+
+pub(crate) fn build_worker_id(index: usize) -> String {
+    format!("speed-test-build-worker-{index}")
+}
+
+pub(crate) struct SpeedTestServer {
+    pub db: TestDatabase,
+    pub state: Arc<ServerState>,
+    pub proto_url: String,
+    pub evaluation: EvaluationId,
+    project: ProjectId,
+    cache_signing_key_secret_file: NamedTempFile,
+    nar_upload_dir: TempDir,
+}
+
+impl SpeedTestServer {
+    pub async fn start() -> anyhow::Result<Self> {
+        let (cache_signing_key_secret_file, secret_path) = testing::secret_file();
+        let evaluation = EvaluationId::now_v7();
+        let db = seed_scheduler_test_database(evaluation, &secret_path).await?;
+        let project = db.project_of(evaluation).await;
+        let nar_upload_dir = TempDir::new()?;
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .cli(|cli| {
+                cli.secrets.crypt_file = secret_path;
+                cli.proto.max_connections =
+                    NonZeroUsize::new(4 * SIMULATED_WORKER_COUNT).expect("non-zero");
+            })
+            .config(|config| config.proto.discoverable = true)
+            .nar_storage(gradient_storage::NarStore::local(nar_upload_dir.path())?)
+            .graph(Graph::new())
+            .build();
+        let proto_url = start_worker_server(&state).await?;
+        Ok(Self {
+            db,
+            state,
+            proto_url,
+            evaluation,
+            project,
+            cache_signing_key_secret_file,
+            nar_upload_dir,
+        })
+    }
+
+    pub fn worker_connection_settings(
+        &self,
+        worker_id: String,
+        capabilities: GradientCapabilities,
+        max_concurrent_builds: u32,
+    ) -> PeerSpec {
+        PeerSpec {
+            id: worker_id,
+            tokens: vec![(
+                self.project.to_string(),
+                SecretString::new(TEST_WORKER_TOKEN.to_owned()),
+            )],
+            capabilities,
+            max_concurrent_builds,
+            ..PeerSpec::default()
+        }
+    }
+
+    pub async fn stop(self) {
+        self.state
+            .shutdown
+            .cancel_and_drain(Duration::from_secs(10))
+            .await;
+        self.db.finish().await;
+        drop((self.cache_signing_key_secret_file, self.nar_upload_dir));
+    }
+}
+
+async fn seed_scheduler_test_database(
+    evaluation: EvaluationId,
+    secret_path: &str,
+) -> anyhow::Result<TestDatabase> {
+    let mut seeded = shape()
+        .evaluation(evaluation)
+        .evaluation_status(EvaluationStatus::Queued)
+        .repository("https://example.invalid/repo")
+        .into_cache(CacheId::now_v7())
+        .keyed(testing::signing_key(secret_path))
+        .worker_registration(EVAL_WORKER_ID);
+    for index in 0..SIMULATED_WORKER_COUNT {
+        seeded = seeded.worker_registration(&build_worker_id(index));
+    }
+    let db = seeded.into_database().await;
+    let token_hash = hex::encode(sha2::Sha256::digest(TEST_WORKER_TOKEN.as_bytes()));
+    worker_registration::Entity::update_many()
+        .col_expr(
+            worker_registration::Column::TokenHash,
+            Expr::value(token_hash),
+        )
+        .filter(worker_registration::Column::WorkerId.like("speed-test-%"))
+        .exec(&db.connection())
+        .await?;
+    Ok(db)
+}
+
+async fn start_worker_server(state: &Arc<ServerState>) -> anyhow::Result<String> {
+    state
+        .shutdown
+        .supervise_now(state.graph.child_spec(state.db()))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let scheduler = Arc::new(Scheduler::new(Arc::clone(state)));
+    scheduler.start();
+    let sessions = gradient_proto::SessionsHandle::new();
+    state
+        .shutdown
+        .supervise_now(sessions.child_spec(Arc::clone(&scheduler)))
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let router = gradient_web::create_router_with_scheduler(Arc::clone(state), scheduler, sessions)
+        .context("the router builds")?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let stopped = state.shutdown.token();
+    state.shutdown.spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(stopped.cancelled_owned())
+        .await
+    });
+    Ok(format!("ws://{address}/proto"))
+}

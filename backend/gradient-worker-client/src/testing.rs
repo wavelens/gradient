@@ -4,12 +4,16 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Context, Result};
 use gradient_wire::messages::{
     BuildFailureKind, ClientMessage, GradientCapabilities, Job, JobKind, ServerMessage,
 };
 use gradient_wire::session::handshake::HandshakeResult;
 use gradient_wire::testing::{MockProtoServer, MockServerConn, SCRIPT_TIMEOUT};
+use gradient_wire::types::UploadedNar;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -52,12 +56,19 @@ pub struct Assignment {
     pub job: Job,
 }
 
+#[derive(Default)]
+struct FrameCounts {
+    to_server: AtomicU64,
+    from_server: AtomicU64,
+}
+
 pub struct ProtoPeer {
     pub handshake: HandshakeResult,
     writer: ProtoWriter,
     inbox: mpsc::UnboundedReceiver<ServerMessage>,
     nar_recv: NarReceiver,
     uploads: UploadClient,
+    frames: Arc<FrameCounts>,
     pump: JoinHandle<()>,
 }
 
@@ -83,6 +94,8 @@ impl ProtoPeer {
         let routed = nar_recv.clone();
         let uploads = UploadClient::new(ReconnectingWriter::attached_to(writer.clone()), 8);
         let delivered = uploads.clone();
+        let frames = Arc::new(FrameCounts::default());
+        let received = Arc::clone(&frames);
 
         #[expect(
             clippy::disallowed_methods,
@@ -90,10 +103,12 @@ impl ProtoPeer {
         )]
         let pump = tokio::spawn(async move {
             while let Some(msg) = reader.recv().await {
+                received.from_server.fetch_add(1, Ordering::Relaxed);
                 match routed.absorb(msg).await {
                     Some(
                         msg @ (ServerMessage::UploadGrant { .. }
-                        | ServerMessage::UploadCommitted { .. }),
+                        | ServerMessage::UploadCommitted { .. }
+                        | ServerMessage::UploadPathResults { .. }),
                     ) => delivered.deliver(msg),
                     Some(msg) => {
                         if tx.send(msg).is_err() {
@@ -111,6 +126,7 @@ impl ProtoPeer {
             inbox,
             nar_recv,
             uploads,
+            frames,
             pump,
         };
         if peer.handshake.negotiated.build {
@@ -137,7 +153,28 @@ impl ProtoPeer {
     }
 
     pub async fn send(&self, msg: ClientMessage) -> Result<()> {
+        self.frames.to_server.fetch_add(1, Ordering::Relaxed);
         self.writer.send(msg).await
+    }
+
+    pub fn take_message_receiver(&mut self) -> mpsc::UnboundedReceiver<ServerMessage> {
+        std::mem::replace(&mut self.inbox, mpsc::unbounded_channel().1)
+    }
+
+    pub fn sent_and_received_frame_counts(&self) -> (u64, u64) {
+        (
+            self.frames.to_server.load(Ordering::Relaxed),
+            self.frames.from_server.load(Ordering::Relaxed),
+        )
+    }
+
+    pub async fn upload_outputs(
+        &self,
+        job_id: &str,
+        nars: Vec<UploadedNar>,
+    ) -> Result<Vec<(String, String)>> {
+        self.frames.to_server.fetch_add(1, Ordering::Relaxed);
+        self.uploads.upload_outputs(job_id, nars).await
     }
 
     pub async fn recv_until<T>(
