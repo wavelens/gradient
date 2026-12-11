@@ -13,7 +13,7 @@ use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage
 use gradient_wire::types::{BuildOutput, BuildSpec, Job, JobKind, JobUpdateKind, UploadedNar};
 use gradient_worker_client::nar::{NarSource, read_compress_nar};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::server::{SpeedTestServer, build_worker_id};
@@ -36,6 +36,7 @@ pub(crate) struct SimulatedBuildWorkers {
     worker_connections: Vec<Arc<ProtoPeer>>,
     timestamps: Arc<JobTimestamps>,
     message_loops: JoinSet<()>,
+    first_failure: Arc<watch::Sender<Option<String>>>,
 }
 
 impl SimulatedBuildWorkers {
@@ -46,6 +47,7 @@ impl SimulatedBuildWorkers {
         nars: Arc<HashMap<String, Vec<u8>>>,
     ) -> anyhow::Result<Self> {
         let timestamps = Arc::new(JobTimestamps::default());
+        let first_failure = Arc::new(watch::Sender::new(None));
         let mut worker_connections = Vec::with_capacity(workers);
         let mut message_loops = JoinSet::new();
         for index in 0..workers {
@@ -72,6 +74,8 @@ impl SimulatedBuildWorkers {
                 messages,
                 Arc::clone(&nars),
                 Arc::clone(&timestamps),
+                id,
+                Arc::clone(&first_failure),
             ));
             worker_connections.push(peer);
         }
@@ -79,6 +83,7 @@ impl SimulatedBuildWorkers {
             worker_connections,
             timestamps,
             message_loops,
+            first_failure,
         })
     }
 
@@ -92,6 +97,16 @@ impl SimulatedBuildWorkers {
 
     pub fn first_assignment(&self) -> Option<Instant> {
         self.timestamps.first_assignment.get().copied()
+    }
+
+    pub fn wait_for_first_failure(&self) -> impl Future<Output = anyhow::Error> + use<> {
+        let mut failures = self.first_failure.subscribe();
+        async move {
+            let Ok(failure) = failures.wait_for(Option::is_some).await else {
+                return std::future::pending().await;
+            };
+            anyhow::Error::msg(failure.clone().unwrap_or_default())
+        }
     }
 
     pub async fn stop(mut self) -> WorkerFrameCounts {
@@ -113,6 +128,8 @@ async fn run_worker_message_loop(
     mut messages: mpsc::UnboundedReceiver<ServerMessage>,
     nars: Arc<HashMap<String, Vec<u8>>>,
     timestamps: Arc<JobTimestamps>,
+    worker_id: String,
+    first_failure: Arc<watch::Sender<Option<String>>>,
 ) {
     let mut job_wake_senders_by_id = JobWakeSenders::new();
     let mut jobs = JoinSet::new();
@@ -136,10 +153,11 @@ async fn run_worker_message_loop(
                     assignment_id,
                     job,
                 };
-                let (peer, nars, timestamps) = (
+                let (peer, nars, timestamps, first_failure) = (
                     Arc::clone(&peer),
                     Arc::clone(&nars),
                     Arc::clone(&timestamps),
+                    Arc::clone(&first_failure),
                 );
                 jobs.spawn(async move {
                     let job_id = assignment.job_id.clone();
@@ -147,7 +165,10 @@ async fn run_worker_message_loop(
                         run_build_job(&peer, assignment, inputs_committed_rx, &nars, &timestamps)
                             .await
                     {
-                        panic!("the simulated build job {job_id} failed: {error:#}");
+                        record_first_failure(
+                            &first_failure,
+                            format!("the simulated build job {job_id} failed: {error:#}"),
+                        );
                     }
                 });
             }
@@ -158,8 +179,32 @@ async fn run_worker_message_loop(
             }
             _ => {}
         }
-        while jobs.try_join_next().is_some() {}
+        while let Some(joined) = jobs.try_join_next() {
+            if let Err(error) = joined {
+                record_first_failure(
+                    &first_failure,
+                    format!("a simulated build job of the worker {worker_id} panicked: {error}"),
+                );
+            }
+        }
     }
+    let in_flight = jobs.len();
+    record_first_failure(
+        &first_failure,
+        format!(
+            "the connection of the worker {worker_id} closed while {in_flight} jobs were in flight"
+        ),
+    );
+}
+
+fn record_first_failure(first_failure: &watch::Sender<Option<String>>, failure: String) {
+    first_failure.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(failure);
+        true
+    });
 }
 
 async fn run_build_job(

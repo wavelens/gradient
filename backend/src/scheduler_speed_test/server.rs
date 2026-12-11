@@ -96,10 +96,12 @@ impl SpeedTestServer {
     }
 
     pub async fn stop(self) {
-        self.state
-            .shutdown
-            .cancel_and_drain(Duration::from_secs(10))
-            .await;
+        let budget = Duration::from_secs(10);
+        let drained = self.state.shutdown.cancel_and_drain(budget).await;
+        assert!(
+            drained,
+            "the server's background tasks did not stop within {budget:?}"
+        );
         self.db.finish().await;
         drop((self.cache_signing_key_secret_file, self.nar_upload_dir));
     }

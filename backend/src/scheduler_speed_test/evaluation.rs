@@ -72,8 +72,10 @@ pub(crate) async fn wait_for_evaluation_finished(
     server: &SpeedTestServer,
     evaluation: EvaluationId,
     deadline: Duration,
+    worker_failure: impl Future<Output = anyhow::Error>,
 ) -> anyhow::Result<Instant> {
     let give_up_at = Instant::now() + deadline;
+    let mut worker_failure = std::pin::pin!(worker_failure);
     loop {
         let status = read_evaluation_status(server, evaluation).await?;
         if status == EvaluationStatus::Completed {
@@ -91,7 +93,10 @@ pub(crate) async fn wait_for_evaluation_finished(
                 "Evaluation {evaluation} didn't complete within {deadline:?}. Build counts by status: {counts}"
             );
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL) => {}
+            failure = &mut worker_failure => return Err(failure),
+        }
     }
 }
 
