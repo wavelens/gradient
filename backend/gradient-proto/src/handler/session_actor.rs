@@ -489,6 +489,14 @@ impl Actor for SessionActor {
                     myself.stop(Some("write failed".into()));
                 }
             }
+            SessionMsg::Signal(SessionSignal::SendJobDemand { kind, ready }) => {
+                if send_server_msg(&st.writer, &ServerMessage::JobDemand { kind, ready })
+                    .await
+                    .is_err()
+                {
+                    myself.stop(Some("write failed".into()));
+                }
+            }
             SessionMsg::Signal(SessionSignal::DrainCancelled) => {
                 info!(peer_id = %st.peer_id, "sending DrainCancelled to worker");
                 if send_server_msg(&st.writer, &ServerMessage::DrainCancelled)

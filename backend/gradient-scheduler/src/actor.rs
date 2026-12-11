@@ -38,6 +38,13 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_JOBS_PER_WORKER_PER_FILL: usize = 8;
 const ASSIGN_PENDING_WORK_INTERVAL: Duration = Duration::from_secs(1);
 
+fn should_send_demand(last_sent: u32, ready: u32) -> bool {
+    last_sent != ready
+        && (last_sent == 0
+            || ready == 0
+            || u64::from(ready.abs_diff(last_sent)) * 4 >= u64::from(last_sent))
+}
+
 fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
     slot_busy_seconds
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
@@ -595,6 +602,7 @@ pub struct SchedulerCore {
     signal_idle_workers_after_message: bool,
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Assignment>>,
+    last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
 }
 
 impl SchedulerCore {
@@ -603,19 +611,30 @@ impl SchedulerCore {
     }
 
     fn fill_requested_workers(&mut self) -> bool {
-        if !std::mem::take(&mut self.signal_idle_workers_after_message)
-            || !self.tracker.has_pending()
-        {
+        if !std::mem::take(&mut self.signal_idle_workers_after_message) {
             return false;
         }
-        let mut workers: Vec<String> = self
+        let mut non_draining_workers: Vec<String> = self
             .pool
             .all_workers()
             .into_iter()
-            .filter(|w| !w.draining && self.assignment_senders.contains_key(&w.id))
+            .filter(|w| !w.draining)
             .map(|w| w.id)
             .collect();
-        workers.sort_unstable();
+        non_draining_workers.sort_unstable();
+        self.tracker.replace_connected_workers(
+            self.collect_connected_non_draining_worker_access_and_capabilities(),
+        );
+        for worker in &non_draining_workers {
+            self.update_worker_job_demand(worker);
+        }
+        if !self.tracker.has_pending() {
+            return false;
+        }
+        let workers: Vec<String> = non_draining_workers
+            .into_iter()
+            .filter(|w| self.assignment_senders.contains_key(w))
+            .collect();
         let mut fill_limit_hit = false;
         for worker in workers {
             if !self.has_free_slot_for_any_job(&worker) {
@@ -627,6 +646,56 @@ impl SchedulerCore {
             fill_limit_hit |= self.send_assignments(&worker, picked) && reached_fill_limit;
         }
         fill_limit_hit
+    }
+
+    fn update_worker_job_demand(&mut self, worker: &str) {
+        let (authorized, Some(caps)) = self.auth_and_caps(worker) else {
+            return;
+        };
+        let ready_by_kind: Vec<(JobKind, u32)> = [JobKind::Build, JobKind::Flake, JobKind::Exec]
+            .into_iter()
+            .filter(|kind| caps.takes_jobs_of(kind))
+            .map(|kind| {
+                let ready = self.jobs_worker_can_take(worker, &authorized, &caps, &kind);
+                (kind, ready)
+            })
+            .collect();
+        let last_sent_by_kind = self
+            .last_sent_ready_counts_by_worker
+            .entry(worker.to_owned())
+            .or_default();
+        for (kind, ready) in ready_by_kind {
+            let last_sent = last_sent_by_kind.entry(kind.clone()).or_default();
+            if should_send_demand(*last_sent, ready) {
+                *last_sent = ready;
+                self.pool
+                    .signal(worker, SessionSignal::SendJobDemand { kind, ready });
+            }
+        }
+    }
+
+    fn jobs_worker_can_take(
+        &self,
+        worker: &str,
+        authorized: &ProjectAccess,
+        caps: &WorkerCaps,
+        kind: &JobKind,
+    ) -> u32 {
+        let ready = self
+            .tracker
+            .count_eligible_queued_jobs(worker, kind)
+            .saturating_add(
+                self.tracker
+                    .count_ready_cluster_job_members_for_worker(worker, authorized, caps, kind),
+            );
+        match kind {
+            JobKind::Build => {
+                let millicores_per_build =
+                    self.default_build_reserved_millicores(worker, &self.latest_instance_snapshot);
+                ready.min(self.pool.free_build_slots(worker, millicores_per_build))
+            }
+            JobKind::Flake | JobKind::Exec => ready,
+        }
     }
 
     fn has_free_slot_for_any_job(&self, worker: &str) -> bool {
@@ -743,15 +812,26 @@ impl SchedulerCore {
     }
 
     fn free_build_slots(&self, worker: &str, instance: &InstanceContext) -> u32 {
-        let full_cores = self.pool.metrics_for(worker).map_or(0, |m| m.full_cores());
-        let default_build_millicores = gradient_pool::estimate::cores::expected_millicores(
-            &gradient_pool::score::BuildEstimate::default(),
-            instance,
-            full_cores,
-        );
+        let default_build_millicores = self.default_build_reserved_millicores(worker, instance);
         self.pool
             .remaining_capacity(worker, &JobKind::Build)
             .min(self.pool.free_build_slots(worker, default_build_millicores))
+    }
+
+    fn default_build_reserved_millicores(&self, worker: &str, instance: &InstanceContext) -> u32 {
+        let full_cores = self.pool.metrics_for(worker).map_or(0, |m| m.full_cores());
+        gradient_pool::estimate::cores::expected_millicores(
+            &gradient_pool::score::BuildEstimate::default(),
+            instance,
+            full_cores,
+        )
+    }
+
+    fn cancel_worker_drain(&mut self, worker: &str) -> bool {
+        self.pool.cancel_draining(worker);
+        self.last_sent_ready_counts_by_worker.remove(worker);
+        self.request_worker_fill();
+        self.pool.signal(worker, SessionSignal::DrainCancelled)
     }
 
     fn build_worker_score_input<'a>(&'a self, worker: &'a str) -> WorkerContext<'a> {
@@ -1114,6 +1194,7 @@ impl SchedulerCore {
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
+        self.last_sent_ready_counts_by_worker.remove(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
         let hold = if reclaims_jobs { grace } else { Duration::ZERO };
@@ -1645,6 +1726,7 @@ impl Actor for CoreActor {
             signal_idle_workers_after_message: false,
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
+            last_sent_ready_counts_by_worker: HashMap::new(),
         })
     }
 
@@ -1866,9 +1948,7 @@ impl CoreActor {
                 let _ = reply.send(());
             }
             SchedulerMsg::CancelDraining { worker, reply } => {
-                core.pool.cancel_draining(&worker);
-                core.request_worker_fill();
-                let _ = reply.send(core.pool.signal(&worker, SessionSignal::DrainCancelled));
+                let _ = reply.send(core.cancel_worker_drain(&worker));
             }
             SchedulerMsg::MarkDraining { worker, reply } => {
                 core.pool.mark_draining(&worker);
@@ -3023,6 +3103,7 @@ mod tests {
             signal_idle_workers_after_message: false,
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
+            last_sent_ready_counts_by_worker: HashMap::new(),
         };
         let caps = GradientCapabilities {
             build: true,
@@ -3783,5 +3864,183 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_of(&stats, metric::SCHEDULER_MESSAGE_MS, "ReOffer"), 1);
+    }
+
+    fn worker_with_signals(
+        core: &mut SchedulerCore,
+        worker: &str,
+        capabilities: GradientCapabilities,
+        access: ProjectAccess,
+        profile: gradient_pool::WorkerProfile,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<SessionSignal> {
+        let (session, signals) = port();
+        core.pool
+            .register(worker.into(), capabilities, access, session);
+        core.update_capabilities(worker, profile);
+        set_all_job_limits(core, worker);
+        signals
+    }
+
+    fn build_capabilities() -> GradientCapabilities {
+        GradientCapabilities {
+            build: true,
+            ..GradientCapabilities::default()
+        }
+    }
+
+    fn x86_profile() -> gradient_pool::WorkerProfile {
+        gradient_pool::WorkerProfile {
+            architectures: vec!["x86_64-linux".into()],
+            max_concurrent_builds: 32,
+            ram_total_mb: 128_000,
+            ..Default::default()
+        }
+    }
+
+    fn signals(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<SessionSignal>,
+    ) -> Vec<SessionSignal> {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    fn build_demand(ready: u32) -> SessionSignal {
+        SessionSignal::SendJobDemand {
+            kind: JobKind::Build,
+            ready,
+        }
+    }
+
+    fn pending_builds_of(core: &mut SchedulerCore, project: ProjectId, count: usize) {
+        for _ in 0..count {
+            let shared_build = DerivationBuildId::now_v7();
+            core.tracker.add_pending(
+                crate::jobs::build_job_key(shared_build),
+                PendingJob::Build(build_job(EvaluationId::now_v7(), project, shared_build)),
+            );
+        }
+    }
+
+    #[test]
+    fn should_send_demand_on_zero_crossing_and_quarter_steps() {
+        assert!(should_send_demand(0, 1));
+        assert!(should_send_demand(5, 0));
+        assert!(!should_send_demand(100, 110));
+        assert!(should_send_demand(100, 125));
+        assert!(should_send_demand(100, 75));
+        assert!(!should_send_demand(7, 7));
+    }
+
+    #[test]
+    fn revoking_project_access_lowers_the_eligible_count_and_the_job_demand() {
+        let mut core = core_with_a_128_gb_worker();
+        let project = ProjectId::now_v7();
+        let mut received = worker_with_signals(
+            &mut core,
+            "w2",
+            build_capabilities(),
+            ProjectAccess::OnlyListedProjects(HashSet::from([project])),
+            x86_profile(),
+        );
+        pending_builds_of(&mut core, project, 3);
+        fill(&mut core);
+        assert_eq!(signals(&mut received), [build_demand(3)]);
+
+        core.replace_worker_authorization(
+            "w2",
+            ProjectAccess::no_project_access(),
+            build_capabilities(),
+        );
+        fill(&mut core);
+
+        assert_eq!(
+            core.tracker
+                .count_eligible_queued_jobs("w2", &JobKind::Build),
+            0
+        );
+        assert_eq!(signals(&mut received), [build_demand(0)]);
+    }
+
+    #[test]
+    fn build_demand_is_capped_at_the_free_cores_and_flake_demand_is_not() {
+        let mut core = core_with_a_128_gb_worker();
+        let builds_and_evaluations = GradientCapabilities {
+            build: true,
+            eval: true,
+            network: true,
+            ..GradientCapabilities::default()
+        };
+        let mut received = worker_with_signals(
+            &mut core,
+            "net",
+            builds_and_evaluations,
+            ProjectAccess::AllProjects,
+            sixteen_core_profile(),
+        );
+        core.latest_instance_snapshot = Arc::new(fleet_averaging_three_cores());
+        core.pool
+            .assign_job("net", "build:running", JobKind::Build, 0, 10_000, None);
+        core.pool
+            .enter_stage("net", "build:running", BuildStage::Build);
+        for _ in 0..50 {
+            pending_heavy_build(&mut core, 1_000);
+            let evaluation = PendingJob::Eval(crate::test_jobs::eval_job(ProjectId::now_v7()));
+            core.tracker.add_pending(evaluation.job_key(), evaluation);
+        }
+
+        fill(&mut core);
+
+        assert_eq!(
+            signals(&mut received),
+            [
+                build_demand(2),
+                SessionSignal::SendJobDemand {
+                    kind: JobKind::Flake,
+                    ready: 50
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pending_cluster_adds_its_seats_to_the_demand_of_a_worker_without_free_limit() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut received = worker_with_signals(
+            &mut core,
+            "w2",
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            x86_profile(),
+        );
+        core.pool.set_job_limit("w2", &JobKind::Build, 0);
+        add_ready_cluster(&mut core, 2);
+
+        fill(&mut core);
+
+        assert_eq!(signals(&mut received), [build_demand(2)]);
+    }
+
+    #[test]
+    fn a_cancelled_drain_resends_the_job_demand() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut received = worker_with_signals(
+            &mut core,
+            "w2",
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            x86_profile(),
+        );
+        pending_builds_of(&mut core, ProjectId::now_v7(), 3);
+        fill(&mut core);
+        core.pool.mark_draining("w2");
+        fill(&mut core);
+        assert_eq!(signals(&mut received), [build_demand(3)]);
+
+        core.cancel_worker_drain("w2");
+        fill(&mut core);
+
+        assert_eq!(
+            signals(&mut received),
+            [SessionSignal::DrainCancelled, build_demand(3)]
+        );
     }
 }

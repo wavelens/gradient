@@ -5,7 +5,9 @@
  */
 
 use gradient_types::ids::ProjectId;
-use gradient_wire::types::{ClusterAddress, ClusterPeer, ImportOutcome, InputOutcome, WarmGuests};
+use gradient_wire::types::{
+    ClusterAddress, ClusterPeer, ImportOutcome, InputOutcome, JobKind, WarmGuests,
+};
 
 use crate::guest_channels::GuestChannelSignal;
 
@@ -73,6 +75,10 @@ pub enum SessionSignal {
     ExecKeepVmRunning {
         job_id: String,
         keep_vm_running: bool,
+    },
+    SendJobDemand {
+        kind: JobKind,
+        ready: u32,
     },
 }
 

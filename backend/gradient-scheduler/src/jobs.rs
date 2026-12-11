@@ -29,6 +29,7 @@ use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
 };
 use crate::pending_jobs::PendingJobs;
+use crate::worker_queued_job_counts::WorkerVisibleQueueCounts;
 use gradient_pool::score::rules::{
     chain_step_skips_throughput_limit, worker_can_take_chain_step_past_limit,
 };
@@ -1146,6 +1147,7 @@ pub struct JobTracker {
         Vec<(String, ProjectAccess, WorkerCaps)>,
     latest_storage_backlog: StorageBacklogSnapshot,
     rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
+    worker_eligible_job_counts: WorkerVisibleQueueCounts,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1168,8 +1170,20 @@ impl JobTracker {
         &mut self,
         new_connected_non_draining_workers: Vec<(String, ProjectAccess, WorkerCaps)>,
     ) {
-        self.connected_non_draining_workers_with_project_access_and_capabilities =
-            new_connected_non_draining_workers;
+        let previous = std::mem::replace(
+            &mut self.connected_non_draining_workers_with_project_access_and_capabilities,
+            new_connected_non_draining_workers,
+        );
+        self.worker_eligible_job_counts.recount_changed_workers(
+            &previous,
+            &self.connected_non_draining_workers_with_project_access_and_capabilities,
+            self.pending.values(),
+        );
+    }
+
+    pub fn count_eligible_queued_jobs(&self, worker_id: &str, kind: &JobKind) -> u32 {
+        self.worker_eligible_job_counts
+            .eligible_queued_job_count(worker_id, kind)
     }
 
     fn largest_visible_connected_worker_ram_mb_for_pending_job(
@@ -1205,7 +1219,27 @@ impl JobTracker {
         if self.pending.contains_key(&job_id) || self.active.contains_key(&job_id) {
             return;
         }
+        self.insert_pending_job(job_id, job);
+    }
+
+    fn insert_pending_job(&mut self, job_id: String, job: PendingJob) {
+        self.remove_pending_job(&job_id);
+        self.worker_eligible_job_counts
+            .increment_eligible_worker_counts(
+                &job,
+                &self.connected_non_draining_workers_with_project_access_and_capabilities,
+            );
         self.pending.insert(job_id, job);
+    }
+
+    fn remove_pending_job(&mut self, job_id: &str) -> Option<PendingJob> {
+        let job = self.pending.remove(job_id)?;
+        self.worker_eligible_job_counts
+            .decrement_queued_jobs_for_eligible_workers(
+                &job,
+                &self.connected_non_draining_workers_with_project_access_and_capabilities,
+            );
+        Some(job)
     }
 
     fn push_decision(&mut self, decision: RecordedDecision) {
@@ -2061,9 +2095,9 @@ impl JobTracker {
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
     ) -> Option<Assignment> {
-        let mut job = self.pending.remove(job_id)?;
+        let mut job = self.remove_pending_job(job_id)?;
         let Some(wire_job) = job.assigned_job(caps, &mut record, None) else {
-            self.pending.insert(job_id.to_owned(), job);
+            self.insert_pending_job(job_id.to_owned(), job);
             return None;
         };
         self.waiting_builds
@@ -2103,7 +2137,7 @@ impl JobTracker {
         if self.active.contains_key(&job_id) {
             return false;
         }
-        self.pending.remove(&job_id);
+        self.remove_pending_job(&job_id);
         self.clusters.forget(&job_id);
         self.awaiting_reclaim.remove(&job_id);
         self.active.insert(
@@ -2198,7 +2232,7 @@ impl JobTracker {
             && active.cluster.is_none()
             && !matches!(active.job, PendingJob::Exec(_))
         {
-            self.pending.insert(job_id.to_owned(), active.job);
+            self.insert_pending_job(job_id.to_owned(), active.job);
             return true;
         }
         false
@@ -2218,6 +2252,25 @@ impl JobTracker {
 
     pub fn ready_clusters(&self) -> impl Iterator<Item = &PendingCluster> {
         self.clusters.ready()
+    }
+
+    pub fn count_ready_cluster_job_members_for_worker(
+        &self,
+        worker_id: &str,
+        authorized: &ProjectAccess,
+        caps: &WorkerCaps,
+        kind: &JobKind,
+    ) -> u32 {
+        let members = self
+            .ready_clusters()
+            .flat_map(|cluster| &cluster.members)
+            .filter(|member| {
+                crate::cluster::SlotKind::from(*member).job_kind() == *kind
+                    && member.pin.as_deref().is_none_or(|pin| pin == worker_id)
+            })
+            .filter_map(|member| member.job.as_ref())
+            .filter(|job| visible_to(job, authorized, Some(caps)));
+        clamp_to_u32(members.count())
     }
 
     pub fn drop_cluster(&mut self, id: ClusterJobId) -> Option<PendingCluster> {
@@ -2528,7 +2581,7 @@ impl JobTracker {
                 && !matches!(job, PendingJob::Exec(_))
                 && !self.contains_job(job_id)
             {
-                self.pending.insert(job_id.clone(), job.clone());
+                self.insert_pending_job(job_id.clone(), job.clone());
                 returned = true;
             }
         }
@@ -2543,7 +2596,7 @@ impl JobTracker {
     }
 
     pub fn remove_job(&mut self, job_id: &str) {
-        self.pending.remove(job_id);
+        self.remove_pending_job(job_id);
         self.active.remove(job_id);
         self.clusters.forget(job_id);
         self.awaiting_reclaim.remove(job_id);
@@ -2640,7 +2693,7 @@ impl JobTracker {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &pending {
-            self.pending.remove(id);
+            self.remove_pending_job(id);
         }
         let members: Vec<String> = self
             .clusters
@@ -2717,7 +2770,7 @@ impl JobTracker {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &pruned {
-            self.pending.remove(id);
+            self.remove_pending_job(id);
         }
         let members: Vec<String> = self
             .clusters
@@ -5948,5 +6001,99 @@ mod tests {
                 .rejected_job_ids("w1", rejected_at + REJECTION_HOLD_DURATION)
                 .is_empty()
         );
+    }
+
+    fn add_build(tracker: &mut JobTracker, job: PendingJob) -> String {
+        let job_id = job.job_key();
+        tracker.add_pending(job_id.clone(), job);
+        job_id
+    }
+
+    #[test]
+    fn the_eligible_count_follows_enqueue_assign_and_requeue() {
+        let project = ProjectId::now_v7();
+        let w1_access = ProjectAccess::OnlyListedProjects(HashSet::from([project]));
+        let x86 = build_caps(&["x86_64-linux"], &[]);
+        let mut tracker = JobTracker::new();
+        tracker.replace_connected_workers(vec![
+            ("w1".into(), w1_access.clone(), x86.clone()),
+            (
+                "w2".into(),
+                ProjectAccess::AllProjects,
+                build_caps(&["aarch64-linux"], &[]),
+            ),
+        ]);
+        for _ in 0..3 {
+            add_build(
+                &mut tracker,
+                build_job_arch(project, vec![], "x86_64-linux", vec![]),
+            );
+        }
+        add_build(
+            &mut tracker,
+            build_job_arch(project, vec![], "aarch64-linux", vec![]),
+        );
+
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 3);
+        assert_eq!(tracker.count_eligible_queued_jobs("w2", &JobKind::Build), 1);
+
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware);
+        let assigned = tracker
+            .take_best_of_kind(
+                "w1",
+                &w1_access,
+                Some(&x86),
+                None,
+                &JobKind::Build,
+                &*policy,
+                &InstanceContext::default(),
+                &[],
+                &[],
+            )
+            .expect("w1 takes an x86 build")
+            .job_id()
+            .to_owned();
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 2);
+
+        tracker.release_to_pending(&assigned);
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 3);
+
+        add_build(
+            &mut tracker,
+            build_job_arch(ProjectId::now_v7(), vec![], "x86_64-linux", vec![]),
+        );
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 3);
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Flake), 0);
+    }
+
+    #[test]
+    fn a_changed_capability_recounts_only_that_worker() {
+        let project = ProjectId::now_v7();
+        let worker = |id: &str, features: &[&str]| {
+            (
+                id.to_owned(),
+                ProjectAccess::AllProjects,
+                build_caps(&["x86_64-linux"], features),
+            )
+        };
+        let mut tracker = JobTracker::new();
+        tracker.replace_connected_workers(vec![worker("w1", &[]), worker("w2", &[])]);
+        add_build(
+            &mut tracker,
+            build_job_arch(project, vec![], "x86_64-linux", vec![]),
+        );
+        add_build(
+            &mut tracker,
+            build_job_arch(project, vec![], "x86_64-linux", vec!["kvm".into()]),
+        );
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 1);
+
+        tracker.replace_connected_workers(vec![worker("w1", &["kvm"]), worker("w2", &[])]);
+
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 2);
+        assert_eq!(tracker.count_eligible_queued_jobs("w2", &JobKind::Build), 1);
+
+        tracker.replace_connected_workers(vec![worker("w2", &[])]);
+        assert_eq!(tracker.count_eligible_queued_jobs("w1", &JobKind::Build), 0);
     }
 }

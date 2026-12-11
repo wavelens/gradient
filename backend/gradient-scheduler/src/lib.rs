@@ -48,6 +48,7 @@ mod unbuildable;
 mod unplaceable_exec_jobs;
 mod worker_lifecycle;
 mod worker_memory;
+mod worker_queued_job_counts;
 
 use std::sync::Arc;
 

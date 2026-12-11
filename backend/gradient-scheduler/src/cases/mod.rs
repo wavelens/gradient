@@ -266,7 +266,9 @@ impl SchedulerCase {
         let Some(session) = sessions.get_mut(worker) else {
             return Vec::new();
         };
-        std::iter::from_fn(|| session.inbox.try_recv().ok()).collect()
+        std::iter::from_fn(|| session.inbox.try_recv().ok())
+            .filter(|signal| !matches!(signal, SessionSignal::SendJobDemand { .. }))
+            .collect()
     }
 
     fn workers_of_other_instances(&self) -> HashSet<String> {

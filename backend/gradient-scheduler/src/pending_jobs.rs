@@ -124,7 +124,7 @@ impl PendingJobs {
         self.jobs_by_id.iter()
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &PendingJob> {
+    pub fn values(&self) -> impl Iterator<Item = &PendingJob> + Clone {
         self.jobs_by_id.values()
     }
 
