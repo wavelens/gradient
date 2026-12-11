@@ -6,12 +6,15 @@
 
 use crate::client::{HostClient, validated_public_github_api_base_url};
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use gradient_types::SecretString;
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tracing::{debug, warn};
@@ -44,6 +47,96 @@ pub fn generate_jwt(app_id: u64, private_key_pem: &str) -> Result<String> {
 #[derive(Deserialize)]
 struct InstallationTokenResponse {
     token: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
+struct InstallationTokenRequest<'a> {
+    repositories: [&'a str; 1],
+    permissions: HashMap<&'static str, &'static str>,
+}
+
+const INSTALLATION_TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+static INSTALLATION_TOKEN_CACHE: LazyLock<GitHubAppReadTokenCache> =
+    LazyLock::new(GitHubAppReadTokenCache::default);
+
+struct InstallationTokenCacheEntry {
+    token: SecretString,
+    refresh_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct GitHubAppReadTokenCache(Mutex<HashMap<(u64, i64, String), InstallationTokenCacheEntry>>);
+
+impl GitHubAppReadTokenCache {
+    fn get_unexpired_token(
+        &self,
+        key: &(u64, i64, String),
+        now: DateTime<Utc>,
+    ) -> Option<SecretString> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .filter(|entry| now < entry.refresh_at)
+            .map(|entry| entry.token.clone())
+    }
+
+    fn store_token(&self, key: (u64, i64, String), token: SecretString, expires_at: DateTime<Utc>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key,
+                InstallationTokenCacheEntry {
+                    token,
+                    refresh_at: expires_at - INSTALLATION_TOKEN_EXPIRY_MARGIN,
+                },
+            );
+    }
+}
+
+pub async fn get_repository_read_token(
+    client: &HttpClientForUserSuppliedUrls,
+    app_id: u64,
+    private_key_file: &str,
+    installation_id: i64,
+    repository_name: &str,
+) -> Result<SecretString> {
+    let key = (app_id, installation_id, repository_name.to_lowercase());
+    if let Some(token) = INSTALLATION_TOKEN_CACHE.get_unexpired_token(&key, Utc::now()) {
+        return Ok(token);
+    }
+    let private_key_pem = tokio::fs::read_to_string(private_key_file)
+        .await
+        .context("read GitHub App private key")?;
+    let app_api = app_api(client, app_id, &private_key_pem)?;
+    let (token, expires_at) =
+        request_repository_read_token(&app_api, installation_id, repository_name).await?;
+    INSTALLATION_TOKEN_CACHE.store_token(key, token.clone(), expires_at);
+    Ok(token)
+}
+
+async fn request_repository_read_token(
+    app_api: &HostClient,
+    installation_id: i64,
+    repository_name: &str,
+) -> Result<(SecretString, DateTime<Utc>)> {
+    debug!(
+        installation_id,
+        "requesting GitHub App read token for one repository"
+    );
+    let response: InstallationTokenResponse = app_api
+        .post_json(
+            &format!("/app/installations/{installation_id}/access_tokens"),
+            &InstallationTokenRequest {
+                repositories: [repository_name],
+                permissions: HashMap::from([("contents", "read")]),
+            },
+        )
+        .await?;
+    Ok((response.token.into(), response.expires_at))
 }
 
 pub async fn get_installation_token(
@@ -1129,5 +1222,78 @@ AwIDAQAB\n\
             &http::HeaderMap::new(),
             b""
         ));
+    }
+
+    #[test]
+    fn a_cached_read_token_is_refreshed_ten_minutes_before_it_expires() {
+        let cache = GitHubAppReadTokenCache::default();
+        let key = (1, 7, "infra".to_owned());
+        let expires_at = Utc::now() + chrono::TimeDelta::hours(1);
+        assert!(cache.get_unexpired_token(&key, Utc::now()).is_none());
+
+        cache.store_token(key.clone(), "ghs_cached".into(), expires_at);
+
+        let before_margin = expires_at - chrono::TimeDelta::minutes(11);
+        let after_margin = expires_at - chrono::TimeDelta::minutes(9);
+        assert_eq!(
+            cache
+                .get_unexpired_token(&key, before_margin)
+                .map(|token| token.expose().to_owned()),
+            Some("ghs_cached".to_owned())
+        );
+        assert!(cache.get_unexpired_token(&key, after_margin).is_none());
+        assert!(
+            cache
+                .get_unexpired_token(&(1, 7, "other".to_owned()), before_margin)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_read_token_is_returned_without_private_key_file() {
+        INSTALLATION_TOKEN_CACHE.store_token(
+            (424_242, 7, "cached-repository".to_owned()),
+            "ghs_cached".into(),
+            Utc::now() + chrono::TimeDelta::hours(1),
+        );
+
+        let token = get_repository_read_token(
+            &crate::client::http_client_allow_loopback(),
+            424_242,
+            "/nonexistent/github-app.pem",
+            7,
+            "Cached-Repository",
+        )
+        .await
+        .expect("cached token");
+
+        assert_eq!(token.expose(), "ghs_cached");
+    }
+
+    #[tokio::test]
+    async fn a_read_token_is_requested_for_one_repository_with_read_access_to_contents() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/app/installations/7/access_tokens",
+            ))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "repositories": ["infra"],
+                "permissions": {"contents": "read"},
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                serde_json::json!({"token": "ghs_scoped", "expires_at": "2030-01-01T00:00:00Z"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (token, expires_at) =
+            request_repository_read_token(&api_of_mock_server(&server), 7, "infra")
+                .await
+                .expect("read token");
+
+        assert_eq!(token.expose(), "ghs_scoped");
+        assert_eq!(expires_at.to_rfc3339(), "2030-01-01T00:00:00+00:00");
     }
 }

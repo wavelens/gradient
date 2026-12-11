@@ -17,10 +17,13 @@ pub(crate) const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration:
 pub(crate) fn polling_due(
     trigger_id: TaskTriggerId,
     last_fired_at: Option<NaiveDateTime>,
+    rate_limit_reset_at: Option<NaiveDateTime>,
     interval_secs: u32,
     now: NaiveDateTime,
 ) -> bool {
-    last_fired_at.is_none_or(|t| now >= next_poll_time_with_jitter(trigger_id, t, interval_secs))
+    rate_limit_reset_at.is_none_or(|reset| now >= reset)
+        && last_fired_at
+            .is_none_or(|t| now >= next_poll_time_with_jitter(trigger_id, t, interval_secs))
 }
 
 pub(crate) fn cron_due(cron_expr: &str, after: NaiveDateTime, now: NaiveDateTime) -> bool {
@@ -48,7 +51,8 @@ use gradient_db::{DbContext, WorkerDb};
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::task_trigger as ept;
 use gradient_sources::{
-    BranchCheckOutcome, BranchHead, TaskUpdateCheck, check_task_updates, get_commit_info,
+    BranchCheckOutcome, BranchHead, SourceError, TaskUpdateCheck, check_task_updates,
+    get_commit_info,
 };
 use gradient_types::triggers::{ChangedFilePathFilter, TriggerConfig, TriggerType};
 use gradient_types::*;
@@ -116,17 +120,37 @@ pub async fn fire(scheduler: &Scheduler, fire: &TriggerFire) -> anyhow::Result<(
         &scheduler.db.worker_db,
         task.id,
         now,
-        resolved.as_ref().err().map(String::as_str),
+        resolved
+            .as_ref()
+            .err()
+            .map(|failure| failure.reason.as_str()),
     )
     .await
     {
         warn!(error = %e, task = %task.name, "Failed to record the repository fetch result");
     }
+    let rate_limit_reset_at = match (&resolved, &cfg) {
+        (
+            Err(HeadCheckFailure {
+                rate_limit_reset_at: Some(reset),
+                ..
+            }),
+            TriggerConfig::Polling { .. } | TriggerConfig::NixChannelPolling { .. },
+        ) if reset.naive_utc() > now => {
+            warn!(
+                task = %task.name,
+                %reset,
+                "A rate limit from the Git host blocked the repository check for the trigger. The next poll waits for the limit to reset."
+            );
+            Some(reset.naive_utc())
+        }
+        _ => None,
+    };
     if let Ok(task_update_check_result) = resolved {
         apply_resolved_head(scheduler, &trig, &task, &cfg, task_update_check_result).await;
     }
 
-    stamp_last_fired(&scheduler.db.worker_db, &trig, now).await
+    stamp_last_fired(&scheduler.db.worker_db, &trig, rate_limit_reset_at, now).await
 }
 
 async fn active_triggers(db: &WorkerDb) -> Result<Vec<ept::Model>, sea_orm::DbErr> {
@@ -188,9 +212,13 @@ fn parse_config(trig: &ept::Model) -> Option<TriggerConfig> {
 fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
     let due = match parse_config(trig)? {
         TriggerConfig::Polling { interval_secs, .. }
-        | TriggerConfig::NixChannelPolling { interval_secs, .. } => {
-            polling_due(trig.id, trig.last_fired_at, interval_secs, now)
-        }
+        | TriggerConfig::NixChannelPolling { interval_secs, .. } => polling_due(
+            trig.id,
+            trig.last_fired_at,
+            trig.rate_limit_reset_at,
+            interval_secs,
+            now,
+        ),
         TriggerConfig::Time { cron, .. } => {
             cron_due(&cron, trig.last_fired_at.unwrap_or(trig.created_at), now)
         }
@@ -471,23 +499,41 @@ fn fill_commit_row_message_author_and_fetched_at_from_git(
     });
 }
 
-async fn resolve_head<F, T, E>(resolve: F, task: &str) -> Result<T, String>
+#[derive(Debug, PartialEq, Eq)]
+struct HeadCheckFailure {
+    reason: String,
+    rate_limit_reset_at: Option<chrono::DateTime<Utc>>,
+}
+
+async fn resolve_head<F, T>(resolve: F, task: &str) -> Result<T, HeadCheckFailure>
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, SourceError>>,
 {
     match tokio::time::timeout(HEAD_RESOLVE_BUDGET, resolve).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
             warn!(error = %e, %task, "trigger commit resolution failed");
-            Err(e.to_string())
+            let rate_limit_reset_at = match &e {
+                SourceError::HostRateLimitRefused {
+                    rate_limit_reset_at,
+                    ..
+                } => *rate_limit_reset_at,
+                _ => None,
+            };
+            Err(HeadCheckFailure {
+                reason: e.to_string(),
+                rate_limit_reset_at,
+            })
         }
         Err(_) => {
             warn!(%task, budget_secs = HEAD_RESOLVE_BUDGET.as_secs(), "trigger commit resolution timed out");
-            Err(format!(
-                "repository did not respond within {} seconds",
-                HEAD_RESOLVE_BUDGET.as_secs()
-            ))
+            Err(HeadCheckFailure {
+                reason: format!(
+                    "repository did not respond within {} seconds",
+                    HEAD_RESOLVE_BUDGET.as_secs()
+                ),
+                rate_limit_reset_at: None,
+            })
         }
     }
 }
@@ -495,6 +541,7 @@ where
 async fn stamp_last_fired(
     db: &WorkerDb,
     trig: &ept::Model,
+    rate_limit_reset_at: Option<NaiveDateTime>,
     now: NaiveDateTime,
 ) -> anyhow::Result<()> {
     let unchanged = match trig.last_fired_at {
@@ -503,6 +550,10 @@ async fn stamp_last_fired(
     };
     ept::Entity::update_many()
         .col_expr(ept::Column::LastFiredAt, Expr::value(now))
+        .col_expr(
+            ept::Column::RateLimitResetAt,
+            Expr::value(rate_limit_reset_at),
+        )
         .col_expr(ept::Column::UpdatedAt, Expr::value(now))
         .filter(ept::Column::Id.eq(trig.id))
         .filter(unchanged)
@@ -526,16 +577,73 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_hanging_remote_gives_up_its_slot_instead_of_the_pass() {
-        let hang = std::future::pending::<Result<(bool, Vec<u8>), std::io::Error>>();
+        let hang = std::future::pending::<Result<(bool, Vec<u8>), SourceError>>();
         assert!(
             resolve_head(hang, "never-answers")
                 .await
-                .is_err_and(|e| e.contains("did not respond")),
+                .is_err_and(|e| e.reason.contains("did not respond")),
             "the pass moves on to the next trigger and stores why"
         );
 
-        let ok = std::future::ready(Ok::<_, std::io::Error>((true, vec![1u8])));
+        let ok = std::future::ready(Ok::<_, SourceError>((true, vec![1u8])));
         assert_eq!(resolve_head(ok, "answers").await, Ok((true, vec![1u8])));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_check_keeps_the_reset_time_and_the_readable_reason() {
+        let reset = chrono::DateTime::parse_from_rfc3339("2030-01-01T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let limited = std::future::ready(Err::<(), _>(SourceError::HostRateLimitRefused {
+            host: "github.com".into(),
+            rate_limit_reset_at: Some(reset),
+        }));
+
+        let failure = resolve_head(limited, "limited").await.unwrap_err();
+
+        assert_eq!(failure.rate_limit_reset_at, Some(reset));
+        assert!(
+            failure
+                .reason
+                .starts_with("github.com rejected the request due to rate limiting. Limits reset at 2030-01-01 12:00:00 UTC."),
+            "{}",
+            failure.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_polling_trigger_is_due_after_reset_and_keeps_the_poll_time() {
+        use gradient_fixtures::mock::{all_statements, exec_ok, mock_db};
+        let trigger = tid();
+        let now = dt("2030-01-01 11:00:00");
+        let reset = dt("2030-01-01 11:40:00");
+
+        assert!(!polling_due(
+            trigger,
+            Some(now),
+            Some(reset),
+            300,
+            dt("2030-01-01 11:39:59")
+        ));
+        assert!(polling_due(trigger, Some(now), Some(reset), 300, reset));
+
+        let db = WorkerDb::new(mock_db().append_exec_results([exec_ok()]).into_connection());
+        let trig = ept::Model {
+            id: trigger,
+            ..Default::default()
+        };
+        stamp_last_fired(&db, &trig, Some(reset), now)
+            .await
+            .expect("stamp");
+
+        let statements = all_statements(db.into_transaction_log());
+        let values = statements[0].values.clone().expect("parameters").0;
+        assert!(values.contains(&sea_orm::Value::from(now)), "{values:?}");
+        assert!(values.contains(&sea_orm::Value::from(reset)), "{values:?}");
+        assert!(
+            statements[0].sql.contains("\"rate_limit_reset_at\""),
+            "{statements:?}"
+        );
     }
 
     #[test]
@@ -630,7 +738,13 @@ mod tests {
 
     #[test]
     fn polling_no_prior_fires_now() {
-        assert!(polling_due(tid(), None, 60, dt("2026-05-06 10:00:00")));
+        assert!(polling_due(
+            tid(),
+            None,
+            None,
+            60,
+            dt("2026-05-06 10:00:00")
+        ));
     }
 
     #[test]
@@ -638,6 +752,7 @@ mod tests {
         assert!(!polling_due(
             tid(),
             Some(dt("2026-05-06 10:00:00")),
+            None,
             60,
             dt("2026-05-06 10:00:30")
         ));
@@ -649,6 +764,7 @@ mod tests {
         assert!(polling_due(
             id,
             Some(dt("2026-05-06 10:00:00")),
+            None,
             60,
             dt("2026-05-06 10:01:30")
         ));
@@ -660,8 +776,8 @@ mod tests {
         let last = dt("2026-05-06 10:00:00");
         let exactly_at = next_poll_time_with_jitter(id, last, 100);
         let just_before = exactly_at - chrono::Duration::seconds(1);
-        assert!(!polling_due(id, Some(last), 100, just_before));
-        assert!(polling_due(id, Some(last), 100, exactly_at));
+        assert!(!polling_due(id, Some(last), None, 100, just_before));
+        assert!(polling_due(id, Some(last), None, 100, exactly_at));
     }
 
     #[test]

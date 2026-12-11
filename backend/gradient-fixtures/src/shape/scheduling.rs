@@ -123,6 +123,7 @@ impl Shape {
             active,
             is_default,
             last_fired_at,
+            rate_limit_reset_at: None,
             created_at: test_date(),
             updated_at: test_date(),
             encrypted_secret: None,

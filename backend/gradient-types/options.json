@@ -1611,6 +1611,16 @@
     "values": []
   },
   {
+    "group": "github",
+    "field": "access_token_file",
+    "flag": "github-access-token-file",
+    "env": "GRADIENT_GITHUB_ACCESS_TOKEN_FILE",
+    "type": "Option<String>",
+    "description": "Path to a file with a GitHub access token. The server can use this token only for the\nserver's own read requests to github.com. Such requests include repository polling, head\nchecks and commit details. The server can use this token only when both conditions are\ntrue. No HTTPS credentials for github.com exist\nfor the project. The installation of the GitHub App for the task cannot provide a token.\nWorkers never receive this token. Use a fine-grained token with read access to public\nrepositories only.",
+    "default": null,
+    "values": []
+  },
+  {
     "group": "gitea_app",
     "field": "instance_base_url",
     "flag": "gitea-app-instance-base-url",

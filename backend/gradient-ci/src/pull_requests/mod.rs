@@ -238,7 +238,10 @@ async fn load_task_repository_git_credentials(
         .map_err(PullRequestError::Forge)?
         .ok_or_else(|| PullRequestError::Forge(anyhow!("the task's project is gone")))?;
     gradient_sources::git::load_project_git_credentials_for_repository_url(
-        &ctx.db, &project, repository,
+        &ctx.db,
+        &project,
+        Some(task),
+        repository,
     )
     .await
     .map_err(|e| PullRequestError::Forge(anyhow!("read the project's Git credentials: {e}")))

@@ -37,6 +37,8 @@ pub use self::secret::{decrypt_secret, encrypt_secret};
 pub use self::ssh_key::{decrypt_ssh_private_key, format_public_key, generate_ssh_key};
 pub use self::store::*;
 
+use chrono::{DateTime, Utc};
+use gradient_util::outbound_http_status_error::OutboundHttpNonSuccessStatusError;
 use thiserror::Error;
 
 pub fn cache_key_host(serve_url: &str) -> String {
@@ -120,6 +122,11 @@ pub enum SourceError {
     ProjectNotFound { id: gradient_types::ids::ProjectId },
     #[error("{reason}")]
     GitServerAddressRefusedByAdminAllowlist { reason: String },
+    #[error("{}", format_rate_limit_refusal(.host, .rate_limit_reset_at))]
+    HostRateLimitRefused {
+        host: String,
+        rate_limit_reset_at: Option<DateTime<Utc>>,
+    },
 }
 
 impl SourceError {
@@ -135,11 +142,44 @@ impl SourceError {
             | Self::EmptyRemote
             | Self::InvalidUrl
             | Self::UrlParsing
-            | Self::GitServerAddressRefusedByAdminAllowlist { .. } => self.to_string(),
+            | Self::GitServerAddressRefusedByAdminAllowlist { .. }
+            | Self::HostRateLimitRefused { .. } => self.to_string(),
             _ => "Gradient failed to check the repository. Details live in the server log."
                 .to_owned(),
         }
     }
+}
+
+fn format_rate_limit_refusal(host: &str, rate_limit_reset_at: &Option<DateTime<Utc>>) -> String {
+    let reset = match rate_limit_reset_at {
+        Some(reset) => format!("Limits reset at {}.", reset.format("%Y-%m-%d %H:%M:%S UTC")),
+        None => "The response gave no reset time.".to_owned(),
+    };
+    format!(
+        "{host} rejected the request due to rate limiting. {reset} Use an access token for a higher limit. Save HTTPS credentials for {host} in the project, connect the task to a GitHub App, or ask an admin to set a server-wide GitHub token."
+    )
+}
+
+pub(crate) fn rate_limit_error_from_response(
+    host: &str,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<SourceError> {
+    let rejection =
+        OutboundHttpNonSuccessStatusError::create_error_from_response_status_and_headers(
+            status,
+            headers,
+            String::new(),
+        );
+    rejection
+        .is_rate_limited()
+        .then(|| SourceError::HostRateLimitRefused {
+            host: host.to_owned(),
+            rate_limit_reset_at: rejection
+                .retry_after_duration
+                .and_then(|wait| chrono::TimeDelta::from_std(wait).ok())
+                .map(|wait| Utc::now() + wait),
+        })
 }
 
 /// All network failures share the same reason, so the answer can't reveal which ports are open.

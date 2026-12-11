@@ -349,6 +349,25 @@ impl Reply {
                 self.response.headers(),
                 status.to_string(),
             );
+        if rejection.is_rate_limited() {
+            let header = |name: &str| {
+                self.response
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("unknown")
+                    .to_owned()
+            };
+            tracing::warn!(
+                method = %self.method,
+                url = %self.url,
+                %status,
+                remaining = %header("x-ratelimit-remaining"),
+                limit = %header("x-ratelimit-limit"),
+                reset = %header("x-ratelimit-reset"),
+                "The Git host rejected the request because of rate limiting."
+            );
+        }
         if let Ok(body) = read_response_body_with_limit(
             self.response,
             MAX_LOGGED_GIT_HOST_ERROR_RESPONSE_BODY_BYTES,

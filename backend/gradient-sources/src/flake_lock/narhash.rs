@@ -30,16 +30,10 @@ pub async fn nar_hash_of_dir(path: &Path) -> Result<String> {
 }
 
 pub async fn tarball_source_nar_hash(
-    req: reqwest::RequestBuilder,
+    response: reqwest::Response,
     progress: &dyn InputProgressSink,
 ) -> Result<String> {
-    let resp = req
-        .send()
-        .await
-        .context("fetch source tarball")?
-        .error_for_status()
-        .context("request the source tarball")?;
-    let archive = download_to_temp_file(resp, progress).await?;
+    let archive = download_to_temp_file(response, progress).await?;
 
     let tmp = tempfile::tempdir().context("create extraction temp dir")?;
     let dest = tmp.path().to_path_buf();

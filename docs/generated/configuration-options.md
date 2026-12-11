@@ -118,6 +118,12 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `giteaApp.gitHostType` | one of `gitea` `forgejo` | `"forgejo"` | `GRADIENT_GITEA_APP_GIT_HOST_TYPE` | Software to host Git on the instance. |
 | `giteaApp.instanceBaseUrl` | string | - | `GRADIENT_GITEA_APP_INSTANCE_BASE_URL` | Base URL of the Gitea or Forgejo instance that has the OAuth2 application registered. |
 
+## `github`
+
+| Option | Type | Default | Env | Description |
+|---|---|---|---|---|
+| `github.accessTokenFile` | null or path | `null` | `GRADIENT_GITHUB_ACCESS_TOKEN_FILE` | File with a GitHub access token for read requests from the Gradient server to github.com. Those read requests cover repository polling and commit details. Gradient can only use this token, when no HTTPS credentials for github.com exist in the project. The installation of the GitHub App for tasks must provide no token. Workers never receive this token. Use a fine-grained token with read-only access to public repositories. Set `null` to send anonymous requests. GitHub can allow only 60 anonymous requests per hour. |
+
 ## `githubApp`
 
 | Option | Type | Default | Env | Description |

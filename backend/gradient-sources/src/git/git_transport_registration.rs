@@ -5,9 +5,7 @@
  */
 
 use super::allowlisted_git_smart_http_subtransport::create_smart_transport_for_http_or_https_remote;
-use super::git_credentials::{
-    CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT, CURRENT_THREAD_GIT_CREDENTIALS,
-};
+use super::git_credentials::{CURRENT_THREAD_GIT_CREDENTIALS, CURRENT_THREAD_GIT_TRANSPORT_ERROR};
 use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd, STALLED_SERVER_TIMEOUT,
 };
@@ -17,6 +15,7 @@ use super::guarded_git_network_connections::{
 };
 use super::ssh;
 use super::url::{GIT_PROTOCOL_DEFAULT_PORT, parse_git_protocol_url};
+use crate::SourceError;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
 use gradient_util::http::HttpClientForUserSuppliedUrls;
 use std::io::{self, Read, Write};
@@ -87,7 +86,11 @@ impl SmartSubtransport for GitProtocolV0TcpSubtransport {
         )
         .map_err(|error| {
             if let ConnectError::DestinationRejectedByAdminAllowlist(refusal) = &error {
-                CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT.set(Some(refusal.to_string()));
+                CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(
+                    SourceError::GitServerAddressRefusedByAdminAllowlist {
+                        reason: refusal.to_string(),
+                    },
+                ));
             }
             git2::Error::from_str(&error.to_string())
         })?;

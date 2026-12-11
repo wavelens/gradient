@@ -46,6 +46,7 @@ mod m20270213_000000_add_git_host_connection_auto_add_project_id;
 mod m20270214_000000_add_build_job_saved_status;
 mod m20270215_000000_add_git_host_connection_auto_add_task_defaults;
 mod m20270216_000000_add_signature_signing_recheck_queue;
+mod m20270217_000000_add_task_trigger_rate_limit_reset_at;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -163,6 +164,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270214_000000_add_build_job_saved_status::Migration),
             Box::new(m20270215_000000_add_git_host_connection_auto_add_task_defaults::Migration),
             Box::new(m20270216_000000_add_signature_signing_recheck_queue::Migration),
+            Box::new(m20270217_000000_add_task_trigger_rate_limit_reset_at::Migration),
         ]
     }
 }

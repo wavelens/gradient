@@ -5,13 +5,14 @@
  */
 
 use super::git_credentials::{
-    CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT, CURRENT_THREAD_GIT_CREDENTIALS, HttpsGitCredential,
+    CURRENT_THREAD_GIT_CREDENTIALS, CURRENT_THREAD_GIT_TRANSPORT_ERROR, HttpsGitCredential,
 };
 use super::git_network_limits::{
     GitNetworkStreamReadDeadlineAndByteLimitChecker, RefAdvertisementEnd,
     blocking_git_fetch_limit_exceeded_reason_before_connect,
 };
 use super::guarded_git_network_connections::block_on_git_network_runtime_from_blocking_thread;
+use crate::{SourceError, rate_limit_error_from_response};
 use bytes::Bytes;
 use git2::transport::{Service, SmartSubtransport, SmartSubtransportStream, Transport};
 use gradient_types::https_git_url_host::https_host_from_repository_url;
@@ -246,6 +247,17 @@ impl GitSmartHttpRequestAndResponseStream {
                 ));
             }
             (status, _) if !status.is_success() => {
+                if let Some(rate_limit_refusal) = rate_limit_error_from_response(
+                    self.url.host_str().unwrap_or_default(),
+                    status,
+                    response.headers(),
+                ) {
+                    return Err(io::Error::other(
+                        store_current_thread_git_transport_error_and_return_text(
+                            rate_limit_refusal,
+                        ),
+                    ));
+                }
                 return Err(io::Error::other(format!(
                     "unexpected http status code: {}",
                     status.as_u16()
@@ -332,7 +344,14 @@ fn error_text_for_libgit2_from_reqwest_error_or_allowlist_refusal(error: reqwest
 }
 
 fn store_current_thread_git_allowlist_refusal_text_and_return_it(text: String) -> String {
-    CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT.set(Some(text.clone()));
+    store_current_thread_git_transport_error_and_return_text(
+        SourceError::GitServerAddressRefusedByAdminAllowlist { reason: text },
+    )
+}
+
+fn store_current_thread_git_transport_error_and_return_text(error: SourceError) -> String {
+    let text = error.to_string();
+    CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(error));
     text
 }
 
