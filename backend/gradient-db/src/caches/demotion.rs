@@ -402,42 +402,19 @@ pub(crate) fn unbacked_trusted_outputs_select() -> String {
     )
 }
 
-fn select_store_paths_of_uncached_needed_outputs_for_derivation_build_id_sql() -> String {
-    format!(
-        r#"
-    SELECT coalesce('/nix/store/' || o.hash || '-' || o.package, o.name) AS store_path
-    FROM derivation_output o
-    JOIN derivation_build db ON db.derivation = o.derivation
-    WHERE db.id = $1
-      AND {needed_without_cached_path}
-    ORDER BY 1
-"#,
-        needed_without_cached_path =
-            crate::graph::predicates::sql_condition_for_needed_output_without_cached_path(
-                "o", "db",
-            ),
-    )
-}
-
-crate::sql_fn! {
-    STORE_PATHS_OF_NEEDED_OUTPUTS_WITHOUT_STORED_COPY_FOR_DERIVATION_BUILD =
-        select_store_paths_of_uncached_needed_outputs_for_derivation_build_id_sql,
-        params = [SharedBuildId];
-}
-
 pub async fn find_needed_output_paths_missing_from_store<C: ConnectionTrait>(
     db: &C,
     derivation_build: DerivationBuildId,
 ) -> Result<Vec<String>, sea_orm::DbErr> {
-    Ok(db
-        .query_all_raw(
-            STORE_PATHS_OF_NEEDED_OUTPUTS_WITHOUT_STORED_COPY_FOR_DERIVATION_BUILD
-                .bind([derivation_build.into_inner().into()]),
+    Ok(
+        crate::status::find_needed_output_paths_missing_from_store_by_build(
+            db,
+            &[derivation_build],
         )
         .await?
-        .iter()
-        .filter_map(|r| r.try_get::<String>("", "store_path").ok())
-        .collect())
+        .remove(&derivation_build)
+        .unwrap_or_default(),
+    )
 }
 
 pub const MAX_OUTPUT_STORE_PATH_HASHES_DEMOTED_PER_CONSISTENCY_PASS: u64 = 64;

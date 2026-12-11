@@ -101,6 +101,7 @@ pub struct Model {
     pub build_context: Json,
     pub build_started_at: Option<NaiveDateTime>,
     pub build_finished_at: Option<NaiveDateTime>,
+    pub outputs_reported_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
 }
 

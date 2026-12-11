@@ -13,6 +13,7 @@ use gradient_db::graph::repair::RepairScope;
 pub use gradient_db::scheduling::build_claim::{BuildClaim, BuildClaimResult};
 pub use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_db::status::BuildRefusal;
+pub use gradient_db::status::SubstituteLog;
 use gradient_db::store_path_content_variant_trust::ProvenWorkerCredentialIds;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
@@ -337,13 +338,6 @@ impl From<gradient_db::status::BuildRefusal> for TransitionReport {
             ..Default::default()
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubstituteLog {
-    pub shared_build: DerivationBuildId,
-    pub derivation: DerivationId,
-    pub drv_path: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

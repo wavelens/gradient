@@ -5,6 +5,7 @@
  */
 
 mod abort;
+mod build_completion;
 pub mod build_log_upload;
 mod derivation_build_status;
 mod effects;
@@ -16,6 +17,11 @@ pub mod log_tail;
 pub mod logging;
 
 pub use abort::{abort_eval_shared_builds, abort_evaluation_build_jobs, release_evaluation_need};
+pub use build_completion::{
+    CompletedDerivationsStatusChangesAndSubstituteLogs, CompletionCheckBuildSet, SubstituteLog,
+    building_derivations_for_path_hashes, complete_builds,
+    find_needed_output_paths_missing_from_store_by_build,
+};
 pub use derivation_build_status::{
     announce_entry_point_statuses, build_change, notify_build_status_for_derivations,
     update_derivation_build_status,
