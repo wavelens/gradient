@@ -20,8 +20,8 @@ use gradient_types::*;
 use gradient_util::supervision::{Pass, PassError};
 use sea_orm::sea_query::Query;
 use sea_orm::{
-    ColumnTrait, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
-    RelationTrait,
+    ColumnTrait, Condition, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, RelationTrait,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -226,7 +226,11 @@ fn unanswered_need_query(after: Option<DerivationId>) -> sea_orm::Select<EDeriva
             JoinType::InnerJoin,
             gradient_entity::derivation_build::Relation::Derivation.def(),
         )
-        .filter(CDerivationBuild::Probed.eq(false))
+        .filter(
+            Condition::any()
+                .add(CDerivationBuild::Probed.eq(false))
+                .add(CDerivationBuild::ProbedAt.is_null()),
+        )
         .filter(CDerivationBuild::Wanted.eq(true))
         .filter(CDerivation::Walked.eq(true))
         .filter(CDerivationBuild::Id.in_subquery(named))

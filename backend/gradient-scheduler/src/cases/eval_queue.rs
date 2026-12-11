@@ -1330,6 +1330,37 @@ async fn q20_a_build_without_an_upstream_answer_waits_for_the_upstream_caches() 
     case.finish().await;
 }
 
+#[tokio::test]
+async fn q20b_a_build_with_a_withdrawn_upstream_answer_waits_for_the_upstream_caches() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .probe_withdrawn()
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT),
+    )
+    .await;
+    case.connect(W1, w_all()).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::upstream_caches(1, Vec::new())),
+        ),
+        "after 1: evaluation(E1)"
+    );
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
 fn make_fixture_with_dependency_output_stored_only_as_user_upload_and_waiting_dependent_build_in_project_not_reading_cache(
     eq: EvaluationId,
     ep: EvaluationId,

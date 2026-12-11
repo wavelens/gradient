@@ -301,9 +301,11 @@ async fn d04_an_aborted_build_thaws_when_a_second_evaluation_wants_it() {
         (BuildStatus::Aborted, false),
         "after 1: sb(B) is Aborted, wanted false"
     );
+    assert!(!b.probed, "after 1: sb(B) asks the probe again");
     case.zero_drift("step 1").await;
 
     case.upstream_probed(&[A2]).await;
+    case.upstream_probed(&[B]).await;
 
     let b = case.sb(B).await;
     assert_eq!(

@@ -266,6 +266,105 @@ async fn x05_a_later_evaluation_asks_the_probe_again_about_an_earlier_miss() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn x05b_aborted_shared_build_forgets_earlier_miss() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Aborted)
+            .derivation(B)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Aborted)
+            .evaluation(e2),
+    )
+    .await;
+    let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
+    case.override_sb(B, |build| build.probed_at = Some(before_e2))
+        .await;
+
+    let b_as_entry_point = vec![with_attr(with_output(drv(B, &[]), B_OUT), "pkg.b")];
+    let report = case.walk(case.tasked(e2, b_as_entry_point).await).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.probed, b.wanted, b.status),
+        (false, true, BuildStatus::Created),
+        "after 1: sb(B) {{probed, wanted, status}}"
+    );
+    assert!(
+        case.ids(&[B])
+            .await
+            .iter()
+            .all(|b| report.to_probe.contains(b)),
+        "after 1: report.to_probe holds B: {:?}",
+        report.to_probe
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn later_evaluation_keeps_miss_and_probes_shared_build_again() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(B)
+            .walked()
+            .entry_point("pkg.b")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .build_status(BuildStatus::Queued)
+            .evaluation(e2),
+    )
+    .await;
+    let before_e2 = gradient_fixtures::test_date() - chrono::Duration::days(1);
+    case.override_sb(B, |build| build.probed_at = Some(before_e2))
+        .await;
+
+    let report = case.walk(case.tasked(e2, walk_of_a(&[B])).await).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.probed, b.wanted, b.status),
+        (true, true, BuildStatus::Created),
+        "after 1: sb(B) {{probed, wanted, status}}"
+    );
+    assert!(
+        case.ids(&[B])
+            .await
+            .iter()
+            .all(|b| report.to_probe.contains(b)),
+        "after 1: report.to_probe holds B: {:?}",
+        report.to_probe
+    );
+    case.zero_drift("step 1").await;
+
+    case.upstream_probed(&[B]).await;
+
+    let b = case.sb(B).await;
+    assert_eq!(
+        (b.probed, b.cache_available, b.status),
+        (true, false, BuildStatus::Queued),
+        "after 2: sb(B) {{probed, cache_available, status}}"
+    );
+    assert!(
+        b.probed_at
+            .is_some_and(|answered| answered > gradient_fixtures::test_date()),
+        "after 2: sb(B).probed_at is newer than both evaluations"
+    );
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
 async fn delete_build_job_rows_for_derivation_paths_in_evaluation(
     case: &Case,
     evaluation: EvaluationId,

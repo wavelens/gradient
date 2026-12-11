@@ -748,6 +748,54 @@ async fn p15_a_new_need_asks_again_after_an_earlier_miss() {
 }
 
 #[tokio::test]
+async fn p17_shared_build_waits_for_late_cache_hit() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.silent(A_OUT).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(A)
+        .walked()
+        .entry_point(&attr_of(A))
+        .job()
+        .output(A_OUT)
+        .probe_withdrawn()
+        .drv_cached()
+        .build_status(BuildStatus::Created)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+    case.check("step 0").await;
+
+    case.probe_round(&[A]).await;
+    case.build_kick_pass().await;
+    assert_eq!(
+        build_state(&case.sb(A).await),
+        (true, false, BuildStatus::Created),
+        "after 1: sb(A) {{probed, cache_available, status}}"
+    );
+    assert_eq!(
+        case.unanswered_need_after(None).await,
+        vec![case.db.id_of(A).await],
+        "after 1: the sweep asks about A again"
+    );
+    case.check("step 1").await;
+
+    u1.forget_answers().await;
+    u1.hit(A_OUT, "a", &[]).await;
+    case.probe_sweep().await;
+    assert_eq!(
+        build_state(&case.sb(A).await),
+        (true, true, BuildStatus::Queued),
+        "after 2: sb(A) {{probed, cache_available, status}}"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r3_unprobed_wanted_build_with_output_only_in_another_project_worker_content_variant_is_probed_upstream_gets_404_and_is_not_cache_available_or_substituted()
  {
     let (other, e1) = (EvaluationId::now_v7(), EvaluationId::now_v7());

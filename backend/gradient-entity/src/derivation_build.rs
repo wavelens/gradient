@@ -56,3 +56,9 @@ pub enum Relation {
 }
 
 impl ActiveModelBehavior for ActiveModel {}
+
+impl Model {
+    pub fn probe_answer_missing(&self) -> bool {
+        !self.probed || self.probed_at.is_none()
+    }
+}

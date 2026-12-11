@@ -359,6 +359,13 @@ impl Shape {
         self
     }
 
+    pub fn probe_withdrawn(mut self) -> Self {
+        let at = self.current_derivation();
+        self.shared_builds[at].probed = true;
+        self.shared_builds[at].probed_at = None;
+        self
+    }
+
     pub fn cache_available(mut self) -> Self {
         let at = self.current_derivation();
         self.shared_builds[at].cache_available = true;
