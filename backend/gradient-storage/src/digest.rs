@@ -6,6 +6,7 @@
 
 use async_compression::tokio::bufread::ZstdDecoder;
 use gradient_util::nix_hash::{NIX32_CHARS, is_nix32_hash, normalize_nar_hash};
+use gradient_wire::constants::NAR_ZSTD_LEVEL;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use harmonia_store_content_address::{ContentAddress, ContentAddressMethodAlgorithm};
 use harmonia_store_path::{StorePath, StorePathSet};
@@ -160,11 +161,18 @@ impl ServerComputedNarAndCompressedFileHashesAndSizes {
 
 pub async fn compress_nar_and_compute_hashes_and_sizes(
     nar: &[u8],
+    claimed_store_path_references: &[String],
+    uploaded: UploadedStorePathAndContentAddress<'_>,
 ) -> Result<(Vec<u8>, ServerComputedNarAndCompressedFileHashesAndSizes), VerifyError> {
-    let compressed = zstd::encode_all(nar, 0).map_err(|e| VerifyError::Store(e.into()))?;
-    let hashes =
-        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed)
-            .await?;
+    let compressed =
+        zstd::encode_all(nar, NAR_ZSTD_LEVEL).map_err(|e| VerifyError::Store(e.into()))?;
+    let hashes = verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
+        nar,
+        &compressed,
+        claimed_store_path_references,
+        Some(uploaded),
+    )
+    .await?;
     Ok((compressed, hashes))
 }
 
@@ -172,9 +180,17 @@ pub async fn compress_nar_and_compute_hashes_and_sizes(
 pub fn compress_nar_bytes_and_verify_stream(
     nar: &[u8],
 ) -> ServerComputedNarAndCompressedFileHashesAndSizes {
-    futures::executor::block_on(compress_nar_and_compute_hashes_and_sizes(nar))
-        .expect("Honest claims pass the verifier")
-        .1
+    let compressed =
+        zstd::encode_all(nar, 0).expect("zstd compression of the in-memory byte slice");
+    futures::executor::block_on(
+        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
+            nar,
+            &compressed,
+            &[],
+            None,
+        ),
+    )
+    .expect("Honest claims pass the verifier")
 }
 
 #[cfg(feature = "testing")]
@@ -187,7 +203,12 @@ pub fn compress_nar_bytes_as_two_zstd_frames_and_verify_hashes_and_sizes(
     compressed
         .extend(zstd::encode_all(tail, 0).expect("zstd compression of the in-memory byte slice"));
     futures::executor::block_on(
-        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed),
+        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
+            nar,
+            &compressed,
+            &[],
+            None,
+        ),
     )
     .expect("Honest claims pass the verifier")
 }
@@ -195,14 +216,18 @@ pub fn compress_nar_bytes_as_two_zstd_frames_and_verify_hashes_and_sizes(
 async fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
     nar: &[u8],
     compressed: &[u8],
+    claimed_store_path_references: &[String],
+    uploaded_nar_with_stated_content_address_to_check: Option<
+        UploadedStorePathAndContentAddress<'_>,
+    >,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
     let claimed = ClientClaimedNarUploadHashesAndSizes {
         file_hash: &file_hash_sri(compressed),
         file_size: compressed.len() as u64,
         nar_hash: &file_hash_sri(nar),
         nar_size: nar.len() as u64,
-        claimed_store_path_references: &[],
-        uploaded_nar_with_stated_content_address_to_check: None,
+        claimed_store_path_references,
+        uploaded_nar_with_stated_content_address_to_check,
     };
     verify_zstd_nar_stream_sha256_and_sizes_against_claims(compressed, &claimed).await
 }
@@ -992,6 +1017,33 @@ mod tests {
             "Derive([(\"out\",\"\",\"\",\"\")],[],[\"{reference}\"],\"x86_64-linux\",\"/bin/sh\",[],[])"
         );
         (text.into_bytes(), vec![reference])
+    }
+
+    #[tokio::test]
+    async fn an_inline_derivation_nar_is_compressed_like_a_worker_push_and_proves_its_store_path() {
+        let (text, references) =
+            sample_derivation_text_with_one_reference_path_and_reference_paths();
+        let nar = build_regular_file_nar_bytes_with_contents(&text).await;
+        let ca = ContentAddress::Text(Sha256::digest(&text));
+        let store_path =
+            test_store_path_from_name_content_address_and_references("hello.drv", &ca, &references);
+
+        let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
+            &nar,
+            &references,
+            UploadedStorePathAndContentAddress {
+                store_path: &store_path,
+                content_address: Some(ca),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            compressed,
+            zstd::encode_all(nar.as_slice(), NAR_ZSTD_LEVEL).unwrap()
+        );
+        assert!(hashes.server_computed_store_path());
     }
 
     #[tokio::test]

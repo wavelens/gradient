@@ -49,8 +49,8 @@ impl StorePathVerifiedDerivationRecord {
         &self.verified_derivation_file_bytes
     }
 
-    pub fn text_content_address(&self) -> String {
-        ContentAddress::Text(Sha256::digest(&self.verified_derivation_file_bytes)).to_string()
+    pub fn text_content_address(&self) -> ContentAddress {
+        ContentAddress::Text(Sha256::digest(&self.verified_derivation_file_bytes))
     }
 }
 

@@ -2178,6 +2178,63 @@ async fn an_inline_drv_batch_is_recorded_without_an_upload() {
 }
 
 #[tokio::test]
+async fn an_inline_drv_is_stored_with_a_server_computed_store_path() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (_, hash) = base_and_hash(&reported);
+
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    let stored = case
+        .cached_path(&hash)
+        .await
+        .expect("the drv file is stored");
+    assert!(stored.server_computed_store_path);
+    assert!(stored.server_computed_hashes_and_sizes);
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_reported_inline_drv_reuses_its_verified_stored_copy() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .worker_registration(W1)
+            .evalq(e2)
+            .worker_registration(W2),
+    )
+    .await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (_, hash) = base_and_hash(&reported);
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    case.eval_result(&key, vec![reported.clone()])
+        .await
+        .unwrap();
+    let first = case
+        .cached_path(&hash)
+        .await
+        .expect("the drv file is stored");
+
+    let key = evaluating_derivations_on(&case, W2, e2).await;
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    let variants = case
+        .db
+        .rows::<gradient_entity::cached_path::Entity>()
+        .await
+        .into_iter()
+        .filter(|cached_path| cached_path.hash == hash)
+        .collect::<Vec<_>>();
+    assert_eq!(variants, vec![first]);
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn inline_drv_bytes_that_do_not_hash_to_the_path_fail_the_batch() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;

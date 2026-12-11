@@ -11,9 +11,12 @@ use futures::StreamExt as _;
 use gradient_db::lookup::by_id;
 use gradient_db::status::{EvaluationFailure, update_evaluation_status_with_error};
 use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
+use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_storage::compress_nar_and_compute_hashes_and_sizes;
-use sea_orm::EntityTrait;
+use gradient_storage::{
+    UploadedStorePathAndContentAddress, compress_nar_and_compute_hashes_and_sizes,
+};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{debug, warn};
 
 use gradient_graph::derivation_closure_input_addressed_output_verification::{
@@ -394,6 +397,13 @@ impl Scheduler {
                         .to_owned()
                 })?;
             let evaluation_worker = &evaluation_worker;
+            let verified_cached_paths_by_store_path_hash = &self
+                .load_cached_paths_by_hash(&inline_drv_derivations)
+                .await
+                .map_err(|error| {
+                    warn!(%project, error = format!("{error:#}"), "Failed to look up the stored copies of the derivation files sent inside the evaluation result");
+                    "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
+                })?;
             let verified_inline_drv_nar_commits = futures::stream::iter(inline_drv_derivations)
                 .map(|reported| async move {
                     let drv_bytes = reported.drv_bytes.as_deref().unwrap_or_default();
@@ -401,6 +411,7 @@ impl Scheduler {
                         .verify_derivation_and_store_nar(
                             mapper,
                             evaluation_worker,
+                            verified_cached_paths_by_store_path_hash,
                             &reported.drv_path,
                             drv_bytes,
                         )
@@ -465,19 +476,13 @@ impl Scheduler {
         &self,
         mapper: &StorePathMapper,
         evaluation_worker: &StoredContentProducer,
+        verified_cached_paths_by_store_path_hash: &HashMap<String, Vec<MCachedPath>>,
         drv_path: &str,
         drv_bytes: &[u8],
     ) -> Result<(StorePathVerifiedDerivationRecord, NarCommit)> {
         let (record, nar) =
             verify_inline_derivation_nar_against_store_path(mapper, drv_path, drv_bytes)?;
-        let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(&nar).await?;
         let stored = StorePath::parse_stored(drv_path)?;
-        let key =
-            hashes.object_storage_key_for_store_path_hash_and_compressed_file_sha256(stored.hash());
-        let nar_storage = &self.db.storage.nar_storage;
-        if !nar_storage.exists(&key).await? {
-            nar_storage.put(&key, compressed).await?;
-        }
         let derivation = record.to_discovered_derivation();
         let references = derivation
             .dependencies
@@ -485,15 +490,79 @@ impl Scheduler {
             .chain(&derivation.input_sources)
             .map(|path| StorePath::parse_stored(path).map(|path| path.base()))
             .collect::<Result<Vec<_>, _>>()?;
+        let content_address = record.text_content_address();
+        let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
+            &nar,
+            &references,
+            UploadedStorePathAndContentAddress {
+                store_path: drv_path,
+                content_address: Some(content_address),
+            },
+        )
+        .await?;
+        let ca = content_address.to_string();
+        let references_text = join_sorted_deduplicated_references_with_spaces(&references);
+        let verified_cached_path = verified_cached_paths_by_store_path_hash
+            .get(stored.hash())
+            .into_iter()
+            .flatten()
+            .find(|cached_path| {
+                cached_path
+                    .is_server_verified_and_matches_nar_hash_references_text_and_content_address(
+                        hashes.nar_hash(),
+                        &references_text,
+                        Some(&ca),
+                    )
+            });
+        let content = match verified_cached_path {
+            Some(cached_path) => {
+                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path.id)
+            }
+            None => {
+                let key = hashes.object_storage_key_for_store_path_hash_and_compressed_file_sha256(
+                    stored.hash(),
+                );
+                let nar_storage = &self.db.storage.nar_storage;
+                if !nar_storage.exists(&key).await? {
+                    nar_storage.put(&key, compressed).await?;
+                }
+                NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes)
+            }
+        };
         let commit = NarCommit {
             store_path: stored.full(),
-            content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(hashes),
+            content,
             references,
             deriver: None,
-            ca: Some(record.text_content_address()),
+            ca: Some(ca),
             producer: evaluation_worker.clone(),
         };
         Ok((record, commit))
+    }
+
+    async fn load_cached_paths_by_hash(
+        &self,
+        inline_drv_derivations: &[DiscoveredDerivation],
+    ) -> Result<HashMap<String, Vec<MCachedPath>>> {
+        let hashes = inline_drv_derivations
+            .iter()
+            .filter_map(|derivation| StorePath::parse_stored(&derivation.drv_path).ok())
+            .map(|path| path.hash().to_owned())
+            .collect::<Vec<_>>();
+        let mut verified_cached_paths_by_store_path_hash: HashMap<String, Vec<MCachedPath>> =
+            HashMap::new();
+        for cached_path in ECachedPath::find()
+            .filter(CCachedPath::Hash.is_in(hashes))
+            .filter(CCachedPath::ServerComputedStorePath.eq(true))
+            .all(&self.db.worker_db)
+            .await?
+        {
+            verified_cached_paths_by_store_path_hash
+                .entry(cached_path.hash.clone())
+                .or_default()
+                .push(cached_path);
+        }
+        Ok(verified_cached_paths_by_store_path_hash)
     }
 
     async fn load_trusted_evaluation_batch_derivations(
