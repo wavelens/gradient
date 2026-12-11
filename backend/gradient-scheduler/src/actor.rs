@@ -1561,11 +1561,19 @@ impl SchedulerCore {
             .collect();
         let instance = Arc::clone(&self.latest_instance_snapshot);
         let connected = self.connected_slots();
+        let max_member_count = clusters
+            .iter()
+            .map(|c| c.members.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let mut slots: Vec<_> = connected
             .iter()
             .flat_map(|slot| {
                 let free = self.worker_job_capacity(&slot.worker, &slot.kind.job_kind(), &instance);
-                std::iter::repeat_n(slot.clone(), usize::try_from(free).unwrap_or(usize::MAX))
+                let copies = usize::try_from(free)
+                    .map_or(max_member_count, |free| free.min(max_member_count));
+                std::iter::repeat_n(slot.clone(), copies)
             })
             .collect();
         clusters.sort_by_key(|c| (!c.prioritized(), c.queued_at, c.id));
@@ -2535,33 +2543,72 @@ mod tests {
         );
     }
 
+    fn add_ready_cluster(core: &mut SchedulerCore, members: u32) {
+        let cluster = gradient_types::ids::ClusterJobId::now_v7();
+        for _ in 0..members {
+            let build = DerivationBuildId::now_v7();
+            core.tracker.add_member(
+                crate::cluster::book::book_tests::member_of(cluster, members),
+                crate::jobs::build_job_key(build),
+                PendingJob::Build(build_job(
+                    EvaluationId::now_v7(),
+                    ProjectId::now_v7(),
+                    build,
+                )),
+            );
+        }
+    }
+
+    fn cluster_slots(core: &SchedulerCore) -> Vec<(String, crate::cluster::SlotKind)> {
+        core.cluster_snapshot(Instant::now())
+            .slots
+            .into_iter()
+            .map(|slot| (slot.worker, slot.kind))
+            .collect()
+    }
+
     #[test]
     fn the_cluster_snapshot_lists_every_free_slot_of_a_worker() {
         use crate::cluster::SlotKind;
         let mut core = core_with_a_128_gb_worker();
         core.pool.mark_draining("w1");
         register_build_and_eval_worker(&mut core, "w2");
-        core.pool.set_job_limit("w2", &JobKind::Build, 3);
+        core.pool.set_job_limit("w2", &JobKind::Build, 4);
         core.pool.set_job_limit("w2", &JobKind::Flake, 2);
         core.pool
             .assign_job("w2", "build:running", JobKind::Build, 0, 0, None);
-
-        let snapshot = core.cluster_snapshot(Instant::now());
-        let slots: Vec<(&str, SlotKind)> = snapshot
-            .slots
-            .iter()
-            .map(|slot| (slot.worker.as_str(), slot.kind))
-            .collect();
+        add_ready_cluster(&mut core, 4);
 
         assert_eq!(
-            slots,
+            cluster_slots(&core),
             [
-                ("w2", SlotKind::Eval),
-                ("w2", SlotKind::Eval),
-                ("w2", SlotKind::Build),
-                ("w2", SlotKind::Build),
+                ("w2".into(), SlotKind::Eval),
+                ("w2".into(), SlotKind::Eval),
+                ("w2".into(), SlotKind::Build),
+                ("w2".into(), SlotKind::Build),
+                ("w2".into(), SlotKind::Build),
             ]
         );
+    }
+
+    #[test]
+    fn a_huge_job_limit_lists_a_worker_at_most_once_per_waiting_cluster_member() {
+        use crate::cluster::SlotKind;
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        register_build_and_eval_worker(&mut core, "w2");
+        core.pool.set_job_limit("w2", &JobKind::Flake, u32::MAX);
+
+        let eval_copies = |core: &SchedulerCore| {
+            cluster_slots(core)
+                .iter()
+                .filter(|(_, kind)| *kind == SlotKind::Eval)
+                .count()
+        };
+
+        assert_eq!(eval_copies(&core), 1);
+        add_ready_cluster(&mut core, 3);
+        assert_eq!(eval_copies(&core), 3);
     }
 
     #[test]

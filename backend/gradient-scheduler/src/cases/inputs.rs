@@ -673,6 +673,7 @@ async fn i05_an_abort_drops_the_input_wait() {
     case.check("step 2").await;
 
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.build_kick_pass().await;
     assert_eq!(
         fetches_of(&case, &[W1, W2]),
@@ -730,6 +731,7 @@ async fn i07_an_input_request_from_a_build_job_is_dropped() {
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.admit_startable_moves().await;
     let build = case
         .request_job(W1, JobKind::Build)
@@ -764,6 +766,7 @@ async fn an_input_request_for_a_host_path_is_refused_without_a_fetch() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -1413,6 +1416,7 @@ async fn evaluation_without_project_credentials_gets_failure_for_input_needing_p
     let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
@@ -1444,6 +1448,7 @@ async fn ssh_input_without_key_fails_without_fetch_or_wait() {
     .await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
