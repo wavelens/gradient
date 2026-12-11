@@ -1668,6 +1668,51 @@ fn breakdown(stored: &serde_json::Value) -> ScoreBreakdown {
 }
 
 #[tokio::test]
+async fn a_build_admitted_between_ticks_scores_with_rank_zero_until_the_tick_recomputes() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .probed()
+            .drv_cached()
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .walked()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(B_OUT)
+            .depends_on(C)
+            .derivation(C)
+            .walked()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(C_OUT)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+    let build_key = case.key(C).await;
+
+    case.build_kick_pass().await;
+    assert_eq!(case.critical_path_recomputes(), 0);
+    assert_eq!(case.pending_rank(&build_key).await, 0.0);
+    assert_eq!(case.waiting_state_refreshes(), 0);
+
+    case.build_timer_pass(true).await;
+    assert_eq!(case.critical_path_recomputes(), 1);
+    assert!(case.pending_rank(&build_key).await > 0.0);
+    assert_eq!(case.waiting_state_refreshes(), 1);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn partially_walked_evaluation_is_recomputed_when_builds_arrive() {
     let e = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(e)).await;
@@ -1768,9 +1813,10 @@ async fn critical_path_seconds_of(
     case: &SchedulerCase,
     ready: &gradient_entity::derivation_build::Model,
 ) -> f64 {
-    let jobs = crate::loops::pending_build_jobs(&case.scheduler, vec![ready.clone()])
-        .await
-        .expect("the ready build loads");
+    let load = || crate::loops::pending_build_jobs(&case.scheduler, vec![ready.clone()]);
+    load().await.expect("the ready build loads");
+    case.build_timer_pass(false).await;
+    let jobs = load().await.expect("the ready build loads");
     jobs[0].1.critical_path_seconds
 }
 

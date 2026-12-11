@@ -651,6 +651,9 @@ impl Scheduler {
     }
 
     pub async fn refresh_waiting_state(&self) -> Result<()> {
+        #[cfg(test)]
+        self.waiting_state_refresh_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let workers = self.all_connected_workers().await?;
         let draining = self
             .draining

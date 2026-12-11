@@ -72,14 +72,7 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
-    if resync {
-        refresh_critical_paths_and_rerank(
-            scheduler,
-            &all_cached_evaluations(&scheduler.critical_path_cache),
-            CriticalPathRecomputeRule::RecomputeAll,
-        )
-        .await;
-    }
+    refresh_critical_paths_after_admission(scheduler, resync).await;
     update_pending_ranks(
         scheduler,
         &take_changed_evaluations(&scheduler.critical_path_cache),
@@ -95,6 +88,17 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     }
 
     let _ = scheduler.cast(SchedulerMsg::ReOffer).await;
+}
+
+async fn refresh_critical_paths_after_admission(scheduler: &Scheduler, resync: bool) {
+    let mut evaluations = std::mem::take(&mut *scheduler.admitted_evaluations.lock());
+    let rule = if resync {
+        evaluations.extend(all_cached_evaluations(&scheduler.critical_path_cache));
+        CriticalPathRecomputeRule::RecomputeAll
+    } else {
+        CriticalPathRecomputeRule::NewOrIncreasedBuildCount
+    };
+    refresh_critical_paths_and_rerank(scheduler, &evaluations, rule).await;
 }
 
 async fn settle_input_waits(scheduler: &Scheduler) {
@@ -1162,12 +1166,10 @@ async fn assign_maps(
     maps.project_store_path_mappers = scheduler
         .resolve_store_path_mappers_for_projects(maps.tasks.values().copied())
         .await;
-    refresh_critical_paths_and_rerank(
-        scheduler,
-        &maps.live_evaluations(),
-        CriticalPathRecomputeRule::NewOrIncreasedBuildCount,
-    )
-    .await;
+    scheduler
+        .admitted_evaluations
+        .lock()
+        .extend(maps.live_evaluations());
     Ok(maps)
 }
 
@@ -1176,6 +1178,10 @@ async fn refresh_critical_paths_and_rerank(
     evaluations: &HashMap<EvaluationId, ProjectId>,
     rule: CriticalPathRecomputeRule,
 ) {
+    #[cfg(test)]
+    scheduler
+        .critical_path_recompute_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let db = &scheduler.db.worker_db;
     let scoring = scheduler
         .scoring

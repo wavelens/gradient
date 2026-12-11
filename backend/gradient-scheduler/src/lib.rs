@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_entity::ids::WorkerConnectionId;
+use gradient_entity::ids::{EvaluationId, ProjectId, WorkerConnectionId};
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
 use gradient_types::*;
@@ -109,7 +109,13 @@ pub struct Scheduler {
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
     pub(crate) critical_path_cache: Arc<build_time_longest_chain::EvaluationCriticalPathCache>,
+    pub(crate) admitted_evaluations:
+        Arc<gradient_util::sync::Mutex<std::collections::HashMap<EvaluationId, ProjectId>>>,
     pub(crate) minute_stats: &'static MinuteStats,
+    #[cfg(test)]
+    pub(crate) critical_path_recompute_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) waiting_state_refresh_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for Scheduler {
@@ -151,7 +157,12 @@ impl Scheduler {
             worker_connection_ids: Arc::default(),
             allowed_uri_prefixes: state.config.eval.allowed_uri_prefixes.clone().into(),
             critical_path_cache: Arc::default(),
+            admitted_evaluations: Arc::default(),
             minute_stats: &STATS,
+            #[cfg(test)]
+            critical_path_recompute_count: Arc::default(),
+            #[cfg(test)]
+            waiting_state_refresh_count: Arc::default(),
         }
     }
 

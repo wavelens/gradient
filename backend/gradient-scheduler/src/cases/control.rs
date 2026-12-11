@@ -5,6 +5,7 @@
  */
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::NaiveDateTime;
@@ -63,6 +64,26 @@ impl SchedulerCase {
             .counts()
             .await
             .expect("the scheduler core counts");
+    }
+
+    pub async fn pending_rank(&self, key: &str) -> f64 {
+        self.pending_build_job(key)
+            .await
+            .expect("the build is pending")
+            .chain
+            .priority
+    }
+
+    pub fn critical_path_recomputes(&self) -> usize {
+        self.scheduler
+            .critical_path_recompute_count
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn waiting_state_refreshes(&self) -> usize {
+        self.scheduler
+            .waiting_state_refresh_count
+            .load(Ordering::Relaxed)
     }
 
     pub async fn assign_exec_jobs(&self) {
