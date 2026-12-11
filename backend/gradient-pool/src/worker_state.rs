@@ -50,9 +50,13 @@ pub struct AssignedJob {
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
     pub allowed_over_limit: bool,
+    pub waiting_for_input: bool,
 }
 
 pub fn stage_reserves_cpu_cores(job: &AssignedJob) -> bool {
+    if job.waiting_for_input {
+        return false;
+    }
     match job.stage {
         None | Some(BuildStage::Build) => true,
         Some(BuildStage::Prefetch | BuildStage::Upload) => false,
@@ -189,6 +193,13 @@ impl WorkerShared {
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
+    }
+
+    pub fn jobs_waiting_for_input(&self) -> usize {
+        self.assigned_jobs
+            .values()
+            .filter(|job| job.waiting_for_input)
+            .count()
     }
 
     pub fn profile(&self) -> WorkerProfile {

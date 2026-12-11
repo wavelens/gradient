@@ -553,8 +553,52 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
+                waiting_for_input: false,
             },
         );
+    }
+
+    pub fn assign_slot_only_job(&mut self, worker_id: &str, job_id: &str) {
+        self.insert_assigned_job(
+            worker_id,
+            job_id,
+            AssignedJob {
+                kind: JobKind::Build,
+                runs_build: true,
+                stage: None,
+                reserved_ram_mb: 0,
+                reserved_cpu_millicores: 0,
+                expected_end: None,
+                observed_ram_mb: 0,
+                devices: Vec::new(),
+                guest: GuestSize::default(),
+                allowed_over_limit: false,
+                waiting_for_input: true,
+            },
+        );
+    }
+
+    pub fn start_waiting_job(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        reserved_ram_mb: u64,
+        reserved_cpu_millicores: u32,
+        expected_end: Option<Instant>,
+    ) -> bool {
+        let Some(job) = self
+            .workers
+            .get_mut(worker_id)
+            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
+            .filter(|job| job.waiting_for_input)
+        else {
+            return false;
+        };
+        job.waiting_for_input = false;
+        job.reserved_ram_mb = reserved_ram_mb;
+        job.reserved_cpu_millicores = reserved_cpu_millicores;
+        job.expected_end = expected_end;
+        true
     }
 
     pub fn assign_non_build_job(
@@ -578,6 +622,7 @@ impl WorkerPool {
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
+                waiting_for_input: false,
             },
         );
     }
@@ -623,6 +668,7 @@ impl WorkerPool {
                     devices: Vec::new(),
                     guest: GuestSize::default(),
                     allowed_over_limit: false,
+                    waiting_for_input: false,
                 });
             held.devices = devices;
             held.guest = guest;
@@ -1643,6 +1689,31 @@ mod tests {
 
         pool.enter_stage("w1", "fetching", BuildStage::Build);
         assert_eq!(reserved(&pool), Some((8_000, 2)));
+    }
+
+    #[test]
+    fn a_waiting_job_holds_a_slot_and_reserves_no_cores_and_no_ram() {
+        let mut pool = pool_with_sixteen_core_worker(32);
+        pool.set_job_limit("w1", &JobKind::Build, 128);
+        let slots = pool.remaining_capacity("w1", &JobKind::Build);
+        let cores = pool.free_build_slots("w1", 1_000);
+
+        pool.assign_slot_only_job("w1", "a");
+
+        let worker = pool.workers.get("w1").unwrap().shared();
+        assert_eq!(worker.jobs_waiting_for_input(), 1);
+        assert_eq!(
+            (worker.ram_reserved_mb(), worker.cpu_reserved_millicores()),
+            (0, 0)
+        );
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), slots - 1);
+        assert_eq!(pool.free_build_slots("w1", 1_000), cores);
+
+        assert!(pool.start_waiting_job("w1", "a", 2048, 4000, None));
+        assert!(!pool.start_waiting_job("w1", "a", 2048, 4000, None));
+        let worker = pool.workers.get("w1").unwrap().shared();
+        assert_eq!(worker.ram_reserved_mb(), 2048);
+        assert_eq!(worker.jobs_waiting_for_input(), 0);
     }
 
     #[test]
