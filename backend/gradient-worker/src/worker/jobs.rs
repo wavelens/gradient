@@ -180,19 +180,6 @@ impl JobRegistry {
         sender.send(paths).is_ok()
     }
 
-    fn abort_awaiting_last_input(&mut self) -> Vec<String> {
-        let waiting: Vec<String> = self
-            .running
-            .iter()
-            .filter(|(_, job)| job.awaiting_inputs_commit)
-            .map(|(job_id, _)| job_id.clone())
-            .collect();
-        for job_id in &waiting {
-            self.finish(job_id);
-        }
-        waiting
-    }
-
     pub(super) fn keep_vm_running(&self, job_id: &str, keep: bool) -> bool {
         match self.running.get(job_id) {
             Some(job) if job.kind == JobKind::Exec => {
@@ -352,6 +339,10 @@ impl JobRegistry {
 
     fn abort_non_vm_members(&self) -> usize {
         self.aborting(|j| j.cluster.is_some() && j.kind != JobKind::Exec)
+    }
+
+    fn abort_awaiting_last_input(&self) -> usize {
+        self.aborting(|j| j.awaiting_inputs_commit)
     }
 
     fn aborting(&self, selected: impl Fn(&ActiveJob) -> bool) -> usize {
@@ -670,15 +661,8 @@ impl WorkerJobs {
         let members = registry.abort_non_vm_members();
         let waiting = registry.abort_awaiting_last_input();
         drop(registry);
-        for job_id in &waiting {
-            self.forget_job(job_id);
-        }
         self.recount_running_jobs();
-        debug!(
-            members,
-            waiting = waiting.len(),
-            "session ended; running jobs continue"
-        );
+        debug!(members, waiting, "session ended; running jobs continue");
     }
 }
 
@@ -743,14 +727,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_end_drops_waiting_jobs() {
+    async fn a_session_end_aborts_waiting_jobs_and_turns_away_their_reassignment() {
         let (jobs, _base) = worker_jobs();
         let waiting = jobs.register_waiting("a", "as1");
 
         jobs.end_session();
 
-        assert!(!jobs.registry.lock().runs("a"));
         assert!(waiting.abort.is_aborted());
+        assert_eq!(jobs.running_assignments(), vec![]);
+        assert_eq!(
+            jobs.registry.lock().readopt("a", "as2"),
+            Readoption::Aborting,
+            "the old task must stop before the job runs again"
+        );
+        assert_eq!(waiting.assignment_id.get(), "as1");
     }
 
     #[test]

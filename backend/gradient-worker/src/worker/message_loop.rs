@@ -665,10 +665,12 @@ impl MessageLoopState {
     }
 
     async fn on_job_done(&mut self, job_id: String, result: Result<()>) -> Result<()> {
-        let Some(job) = self.jobs.registry.lock().finish(&job_id) else {
-            debug!(%job_id, "a job dropped at the session end stopped");
-            return Ok(());
-        };
+        let job = self
+            .jobs
+            .registry
+            .lock()
+            .finish(&job_id)
+            .expect("a job task is registered before it is spawned");
         if let Some(attempt) = &job.cluster {
             self.channels.close(attempt);
         }
@@ -1525,6 +1527,98 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn an_abort_job_ends_a_job_waiting_for_its_inputs_without_a_report() {
+        let (mut state, _server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        let waiting = state.jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-1".to_owned(),
+            None,
+            true,
+        );
+
+        state
+            .route(ServerMessage::AbortJob {
+                job_id: "build:b1".to_owned(),
+                reason: "canceled".to_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(waiting.abort.is_aborted());
+        state
+            .on_job_done(
+                "build:b1".to_owned(),
+                Err(JobAborted("build aborted by server".to_owned()).into()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state.jobs.writer.queued_final_reports(),
+            Vec::<String>::new()
+        );
+        assert!(!state.jobs.registry.lock().runs("build:b1"));
+        assert!(state.jobs.running_assignments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_job_reassigned_after_a_reconnect_is_turned_away_until_its_old_task_stops() {
+        let (mut state, mut server, _slot_counts, _gcroots) =
+            start_fake_protocol_server_connect_worker_and_make_message_loop_state(
+                &[],
+                *PROTO_VERSIONS.end(),
+            )
+            .await;
+        state
+            .jobs
+            .start_session(state.writer.clone())
+            .await
+            .unwrap();
+        let waiting = state.jobs.register(
+            "build:b1".to_owned(),
+            JobKind::Build,
+            "dispatch-1".to_owned(),
+            None,
+            true,
+        );
+
+        state.jobs.end_session();
+        state
+            .route(build_job_assignment_message("build:b1"))
+            .await
+            .unwrap();
+        state
+            .on_job_done(
+                "build:b1".to_owned(),
+                Err(JobAborted("build aborted by server".to_owned()).into()),
+            )
+            .await
+            .unwrap();
+
+        assert!(waiting.abort.is_aborted());
+        assert_eq!(
+            read_messages_until_end_marker(&state, &mut server).await,
+            vec![ClientMessage::AssignJobResponse {
+                job_id: "build:b1".to_owned(),
+                accepted: false,
+                reason: Some("an aborted run of this job is still stopping".to_owned()),
+                endpoint: None,
+                job_limit_exceeded: false,
+            }]
+        );
+        assert_eq!(
+            state.jobs.writer.queued_final_reports(),
+            Vec::<String>::new()
+        );
+        assert!(!state.jobs.registry.lock().runs("build:b1"));
     }
 
     #[tokio::test]
