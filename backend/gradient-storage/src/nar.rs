@@ -54,6 +54,8 @@ impl Default for S3Timeouts {
 
 const TEMPORARY_NAR_UPLOADS: &str = "nar-uploads";
 const S3_COPY_OBJECT_MAX_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+const S3_HTTP2_STREAM_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const S3_HTTP2_CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024 * 1024;
 
 /// A temporary NAR object that only the server can write. Clients never get a link to that key.
 /// The server verifies the bytes there. Those bytes then move to the final key.
@@ -75,6 +77,9 @@ pub(crate) struct SharedHttpConnector {
 impl object_store::client::HttpConnector for SharedHttpConnector {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<object_store::client::HttpClient> {
         let client = gradient_util::http::untimed_client_builder()
+            .http2_adaptive_window(false)
+            .http2_initial_stream_window_size(S3_HTTP2_STREAM_WINDOW_BYTES)
+            .http2_initial_connection_window_size(S3_HTTP2_CONNECTION_WINDOW_BYTES)
             .no_gzip()
             .no_brotli()
             .no_deflate()
