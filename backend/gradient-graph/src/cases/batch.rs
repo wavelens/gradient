@@ -20,7 +20,6 @@ use super::{
     as_set, batch, chain, chain_done, drv, drv_nar, store_path, with_attr, with_ifd, with_limits,
     with_output,
 };
-use crate::messages::Transition;
 use crate::test_ctx::{Batch, BatchReport};
 
 #[derive(Debug, Default, PartialEq)]
@@ -893,9 +892,7 @@ async fn b20_a_batch_with_errors_stores_the_message_and_the_verdict_is_failed() 
     let evaluating = EvaluationStatus::EvaluatingDerivation;
     assert_eq!(status, evaluating, "after 1: evaluation(E1).status");
     case.zero_drift("step 1").await;
-    let completed = Transition::EvalStreamCompleted { evaluation: e1 };
-
-    case.transition(completed).await;
+    case.stream_completed(e1).await;
 
     let status = case.evaluation(e1).await.status;
     assert_eq!(status, EvaluationStatus::Failed, "after 2: status of E1");

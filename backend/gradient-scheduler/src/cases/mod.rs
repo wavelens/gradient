@@ -287,6 +287,7 @@ impl SchedulerCase {
             while shutdown.pending() > 0 {
                 tokio::time::sleep(SETTLE_POLL).await;
             }
+            self.graph.wait_for_maintenance().await;
         })
         .await;
         assert!(

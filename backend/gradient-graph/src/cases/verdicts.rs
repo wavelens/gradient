@@ -18,11 +18,6 @@ use super::{
 };
 use crate::messages::{NarCommit, OrphanCause, Transition};
 
-async fn stream_completed(case: &Case, evaluation: EvaluationId) {
-    case.transition(Transition::EvalStreamCompleted { evaluation })
-        .await;
-}
-
 fn output_commit(hash: &str, package: &str) -> NarCommit {
     with_references(nar(hash, package), &[(hash, package)])
 }
@@ -38,7 +33,7 @@ async fn v01_stream_completion_moves_a_blocked_evaluation_to_building_and_queues
     .await;
     let version = case.gv(e1).await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -67,7 +62,7 @@ async fn v01b_an_only_evaluate_evaluation_completes_without_wanting_its_entry_po
 
     case.walk(case.tasked(e1, vec![with_attr(drv(A, &[]), "pkg.a")]).await)
         .await;
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -129,7 +124,7 @@ async fn v02_stream_completion_with_nothing_blocking_goes_straight_to_the_verdic
     let e1 = EvaluationId::now_v7();
     let case = Case::start(finished_entry_point(e1)).await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -160,7 +155,7 @@ async fn v02_stream_completion_with_nothing_blocking_goes_straight_to_the_verdic
     )
     .await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -224,7 +219,7 @@ async fn v03_an_open_stream_gets_no_verdict_even_with_nothing_blocking() {
     );
     case.zero_drift("step 2").await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -391,7 +386,7 @@ async fn v06_stream_completion_rebuilds_an_older_permanent_failure_unless_retrie
         )
         .await;
 
-        stream_completed(&case, e2).await;
+        case.stream_completed(e2).await;
 
         let (failed, above) = (case.sb(B).await, case.sb(A2).await);
         let (verdict, counters) = (case.evaluation_status(e2).await, case.counters(e2).await);
@@ -477,7 +472,7 @@ async fn v07_repair_completes_a_build_with_every_output_in_the_cache_but_no_stub
     )
     .await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     let (cached, stub, top) = (case.sb(A).await, case.sb(S).await, case.sb(X).await);
     assert_eq!(
@@ -582,7 +577,7 @@ async fn v08_an_open_build_below_a_cut_off_subtree_gets_its_job_when_it_gains_ne
 
     case.zero_drift("step 3").await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -812,7 +807,7 @@ async fn v12_stream_completion_leaves_a_user_aborted_build_and_everything_above_
     .await;
     case.override_job(e1, B, |job| job.aborted = true).await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     let aborted = case.sb(B).await;
     assert_eq!(
@@ -845,12 +840,12 @@ async fn v13_a_replay_of_the_two_resent_transitions_is_harmless() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain(e1)).await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     let rows = case.rows().await;
     case.zero_drift("step 1").await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -893,7 +888,7 @@ async fn v14_evaluation_stuck_in_evaluating_flake_by_lost_evaluating_derivation_
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain(e1).evaluation_status(EvaluationStatus::EvaluatingFlake)).await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -920,7 +915,7 @@ async fn v15_evaluation_with_no_derivations_stays_evaluating_flake_after_lost_st
     )
     .await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -942,7 +937,7 @@ async fn v16_a_generated_flake_without_matching_attribute_fails_with_the_legacy_
     )
     .await;
 
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,
@@ -978,7 +973,7 @@ async fn v17_a_generated_flake_with_an_entry_point_completes() {
         .await,
     )
     .await;
-    stream_completed(&case, e1).await;
+    case.stream_completed(e1).await;
 
     assert_eq!(
         case.evaluation_status(e1).await,

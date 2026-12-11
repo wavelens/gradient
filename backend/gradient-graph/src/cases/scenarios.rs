@@ -117,8 +117,7 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     );
     case.zero_drift("step 3").await;
 
-    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
-        .await;
+    case.stream_completed(e1).await;
 
     let status = case.evaluation_status(e1).await;
     assert_eq!(
@@ -137,8 +136,7 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     let y_alone = with_attr(with_output(drv(Y, &[]), Y_OUT), "pkg.y");
     case.walk(case.tasked(e2, vec![x_above_a(), y_alone]).await)
         .await;
-    case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
-        .await;
+    case.stream_completed(e2).await;
     case.upstream_probed(&[Y]).await;
     case.commit_nar(NarCommit {
         producer: caches_of_e2.clone(),
@@ -335,8 +333,7 @@ async fn l02_passthrough_life_hit_miss_miss_real_build_verdict_retire_rebuild_as
     assert_eq!(status, BuildStatus::Skipped, "after 1: sb(B)");
     case.zero_drift("step 1").await;
 
-    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
-        .await;
+    case.stream_completed(e1).await;
 
     let status = case.evaluation_status(e1).await;
     assert_eq!(

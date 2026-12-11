@@ -19,7 +19,6 @@ use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, N, chain, chain_done, drv, nar, narinfo,
     with_attr, with_output, with_references,
 };
-use crate::messages::Transition;
 
 fn walk_of_a(dependencies: &[&str]) -> Vec<DiscoveredDerivation> {
     vec![with_attr(with_output(drv(A, dependencies), A_OUT), "pkg.a")]
@@ -221,8 +220,7 @@ async fn x04_a_later_evaluation_over_a_finished_graph_completes_at_stream_end_wi
     );
     case.zero_drift("step 1").await;
 
-    case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
-        .await;
+    case.stream_completed(e2).await;
 
     assert_eq!(
         case.evaluation_status(e2).await,

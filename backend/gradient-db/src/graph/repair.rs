@@ -4,12 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! The steps are sharing the graph writer's transaction.
-//! The first failure is ending the pass and failing the transition.
+//! Steps run in the transaction of the caller.
+//! Full repairs run all steps in one transaction of the graph writer.
+//! The graph writer can run each step in a separate transaction after the end of the evaluation stream.
+//! The first failure is the end of the pass.
 
 use crate::DbContext;
 use crate::status::{TransitionChange, emit_transition_effects};
-use gradient_types::EvaluationId;
+use gradient_types::{DerivationId, EvaluationId};
 use sea_orm::DbErr;
 use tracing::debug;
 
@@ -47,50 +49,32 @@ impl RepairReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepairStep {
+    RequeueFailedClosureBuilds,
+    RepairEvalSharedBuilds,
+    PropagateDependencyFailure,
+    AdoptPendingClosureChunk {
+        remaining: Option<Vec<DerivationId>>,
+        evaluations: Vec<EvaluationId>,
+    },
+    PromoteStartableBuilds,
+}
+
 #[tracing::instrument(level = "debug", skip_all, fields(?scope))]
 pub async fn repair_build_graph(
     ctx: &DbContext,
     scope: RepairScope,
 ) -> Result<RepairReport, DbErr> {
-    let db = &ctx.worker_db;
-    let evaluation = scope.evaluation();
     let mut report = RepairReport::default();
     if let RepairScope::Retry(_) = scope {
         ctx.queue_request_signature_sweep_to_check_all_parent_builds();
     }
 
-    let thawed = crate::graph::promotion::requeue_failed_closure(db, scope).await?;
-    report.thawed = thawed.len() as u64;
-    emit_transition_effects(ctx, &thawed).await?;
-    let thawed: Vec<_> = thawed.iter().map(|c| c.derivation).collect();
-    let settled = crate::graph::can_start::settle_created(db, &thawed).await?;
-    emit_transition_effects(ctx, &settled).await?;
-
-    let cached =
-        crate::graph::promotion::repair_cached_shared_builds_for_eval(db, evaluation).await?;
-    report.cached_repaired = cached.len();
-    emit_transition_effects(ctx, &cached).await?;
-    let derivations: Vec<_> = cached.iter().map(|c| c.derivation).collect();
-    let advanced = crate::graph::can_start::advance_fetchable(db, &derivations).await?;
-    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
-        advanced.marked,
-    );
-    emit_transition_effects(ctx, &advanced.changes).await?;
-
-    report.dependency_failed =
-        crate::graph::promotion::repair_dependency_failed(db, evaluation).await?;
-    emit_transition_effects(ctx, &report.dependency_failed).await?;
-
-    let adopted = crate::graph::reachability::adopt_pending_closure(db, evaluation).await?;
-    report.adopted = adopted.pairs.len();
-    for chunk in adopted.derivations().chunks(crate::IN_CHUNK_SIZE) {
-        let settled = crate::graph::can_start::update_and_settle_need(db, chunk).await?;
-        emit_transition_effects(ctx, &settled.changes).await?;
+    let mut step = Some(RepairStep::RequeueFailedClosureBuilds);
+    while let Some(current) = step {
+        step = next_repair_step(ctx, scope, current, &mut report).await?;
     }
-    crate::task_board::dep_counts::bump_graph_version(db, &adopted.evaluations()).await?;
-
-    report.promoted = crate::graph::can_start::promote_closure(db, evaluation).await?;
-    emit_transition_effects(ctx, &report.promoted).await?;
 
     if !report.is_noop() {
         debug!(
@@ -105,6 +89,82 @@ pub async fn repair_build_graph(
     }
 
     Ok(report)
+}
+
+pub async fn next_repair_step(
+    ctx: &DbContext,
+    scope: RepairScope,
+    step: RepairStep,
+    report: &mut RepairReport,
+) -> Result<Option<RepairStep>, DbErr> {
+    let db = &ctx.worker_db;
+    let evaluation = scope.evaluation();
+    match step {
+        RepairStep::RequeueFailedClosureBuilds => {
+            let thawed = crate::graph::promotion::requeue_failed_closure(db, scope).await?;
+            report.thawed = thawed.len() as u64;
+            emit_transition_effects(ctx, &thawed).await?;
+            let thawed: Vec<_> = thawed.iter().map(|c| c.derivation).collect();
+            let settled = crate::graph::can_start::settle_created(db, &thawed).await?;
+            emit_transition_effects(ctx, &settled).await?;
+            Ok(Some(RepairStep::RepairEvalSharedBuilds))
+        }
+        RepairStep::RepairEvalSharedBuilds => {
+            let cached =
+                crate::graph::promotion::repair_cached_shared_builds_for_eval(db, evaluation)
+                    .await?;
+            report.cached_repaired = cached.len();
+            emit_transition_effects(ctx, &cached).await?;
+            let derivations: Vec<_> = cached.iter().map(|c| c.derivation).collect();
+            let advanced = crate::graph::can_start::advance_fetchable(db, &derivations).await?;
+            ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+                advanced.marked,
+            );
+            emit_transition_effects(ctx, &advanced.changes).await?;
+            Ok(Some(RepairStep::PropagateDependencyFailure))
+        }
+        RepairStep::PropagateDependencyFailure => {
+            report.dependency_failed =
+                crate::graph::promotion::repair_dependency_failed(db, evaluation).await?;
+            emit_transition_effects(ctx, &report.dependency_failed).await?;
+            Ok(Some(RepairStep::AdoptPendingClosureChunk {
+                remaining: None,
+                evaluations: Vec::new(),
+            }))
+        }
+        RepairStep::AdoptPendingClosureChunk {
+            remaining,
+            evaluations,
+        } => {
+            let (remaining, evaluations) = match remaining {
+                Some(remaining) => (remaining, evaluations),
+                None => {
+                    let adopted =
+                        crate::graph::reachability::adopt_pending_closure(db, evaluation).await?;
+                    report.adopted = adopted.pairs.len();
+                    (adopted.derivations(), adopted.evaluations())
+                }
+            };
+            let (chunk, rest) = remaining.split_at(remaining.len().min(crate::IN_CHUNK_SIZE));
+            if !chunk.is_empty() {
+                let settled = crate::graph::can_start::update_and_settle_need(db, chunk).await?;
+                emit_transition_effects(ctx, &settled.changes).await?;
+            }
+            if !rest.is_empty() {
+                return Ok(Some(RepairStep::AdoptPendingClosureChunk {
+                    remaining: Some(rest.to_vec()),
+                    evaluations,
+                }));
+            }
+            crate::task_board::dep_counts::bump_graph_version(db, &evaluations).await?;
+            Ok(Some(RepairStep::PromoteStartableBuilds))
+        }
+        RepairStep::PromoteStartableBuilds => {
+            report.promoted = crate::graph::can_start::promote_closure(db, evaluation).await?;
+            emit_transition_effects(ctx, &report.promoted).await?;
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -65,7 +65,7 @@ use crate::messages::{
 use crate::test_ctx::{
     Batch, BatchReport, apply_in, ctx_with_crypt_file, secret_file, send, signing_key, worker_loss,
 };
-use crate::writer::{GraphMsg, GraphWriterTransactionLimits, transact};
+use crate::writer::{COMMITTED_MESSAGE_KINDS, GraphMsg, GraphWriterTransactionLimits, transact};
 use crate::{Graph, testing};
 
 pub(crate) use shared::*;
@@ -676,6 +676,23 @@ impl Case {
         Some(dispatched_job)
     }
 
+    pub async fn stream_completed(&self, evaluation: EvaluationId) {
+        self.transition(Transition::EvalStreamCompleted { evaluation })
+            .await;
+        self.settled().await;
+    }
+
+    pub async fn settled(&self) {
+        self.graph.wait_for_maintenance().await;
+    }
+
+    pub async fn record_writer_order(&self, future: impl Future) -> Vec<&'static str> {
+        COMMITTED_MESSAGE_KINDS.set(Some(Vec::new()));
+        future.await;
+        self.settled().await;
+        COMMITTED_MESSAGE_KINDS.take().unwrap_or_default()
+    }
+
     pub async fn claim_batch(&self, paths: &[&str]) -> Vec<BuildClaimResult> {
         let evaluation = self.first_evaluation_id().await;
         let mut claims = Vec::with_capacity(paths.len());
@@ -1204,6 +1221,20 @@ fn printed<M: std::fmt::Debug>(rows: Vec<M>) -> Vec<String> {
     let mut printed: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
     printed.sort();
     printed
+}
+
+pub(crate) fn position(order: &[&str], kind: &str) -> usize {
+    order
+        .iter()
+        .position(|recorded| *recorded == kind)
+        .unwrap_or_else(|| panic!("no {kind} transaction in {order:?}"))
+}
+
+pub(crate) fn position_of_last(order: &[&str], kind: &str) -> usize {
+    order
+        .iter()
+        .rposition(|recorded| *recorded == kind)
+        .unwrap_or_else(|| panic!("no {kind} transaction in {order:?}"))
 }
 
 mod shared {

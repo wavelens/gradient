@@ -223,8 +223,7 @@ async fn walked_exec(spec: ExecSpec) -> (Case, EvaluationId) {
     add_active_webhook_for_each_project(&case).await;
     case.walk(case.tasked(e1, vec![exec_root_with(spec)]).await)
         .await;
-    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
-        .await;
+    case.stream_completed(e1).await;
     (case, e1)
 }
 
@@ -1586,8 +1585,7 @@ async fn manual_and_follower_case() -> (Case, EvaluationId) {
             .await,
     )
     .await;
-    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
-        .await;
+    case.stream_completed(e1).await;
     for (path, out, name) in [(A, A_OUT, "a"), (B, B_OUT, "b")] {
         case.build_started(path).await;
         case.commit_nar(with_references(nar(out, name), &[(out, name)]))

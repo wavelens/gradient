@@ -5,15 +5,17 @@
  */
 
 use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_entity::{dispatched_job, evaluation};
 use gradient_fixtures::shape::shape;
 
 use super::{
     A, A_OUT, B, B_OUT, Case, X, X_OUT, Y, Y_OUT, assert_only_unstored_outputs, chain, chain_done,
-    drv, drv_nar, nar, narinfo, pass, with_attr, with_output, with_references,
+    drv, drv_nar, nar, narinfo, pass, position, position_of_last, with_attr, with_output,
+    with_references,
 };
-use crate::messages::Transition;
+use crate::messages::{BuildClaimResult, Transition};
 
 #[tokio::test]
 async fn q01_a_build_queues_only_after_the_walk_and_the_probe_answer() {
@@ -482,5 +484,57 @@ async fn q10_an_assignment_is_refused_on_a_build_that_left_the_queue() {
     let created = case.status(B).await;
     assert_eq!(created, BuildStatus::Created, "after 2: sb(B).status");
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_claim_sent_during_the_stream_end_repair_runs_before_the_repair_finishes() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(
+        chain(e1)
+            .evaluation(e2)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(Y)
+            .walked()
+            .entry_point("pkg.y")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(Y_OUT)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+    case.override_sb(B, |build| {
+        build.status = BuildStatus::Created;
+        build.wanted = true;
+    })
+    .await;
+    let claim_of_ready_build = case.make_build_claim(e2, Y, None).await;
+
+    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
+        .await;
+    let claim = async {
+        let results = case.claim_builds(vec![claim_of_ready_build]).await;
+        assert_eq!(
+            results,
+            [BuildClaimResult::Claimed],
+            "the queued build of E2 is claimed"
+        );
+    };
+    let order = case.record_writer_order(claim).await;
+
+    assert!(
+        position(&order, "claim_build_batch")
+            < position_of_last(&order, "repair_build_graph_chunk"),
+        "the claim commits between the repair steps: {order:?}"
+    );
+    case.settled().await;
+    assert_eq!(case.status(B).await, BuildStatus::Queued, "sb(B).status");
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "evaluation(E1).status"
+    );
+    case.zero_drift("the repair").await;
     case.finish().await;
 }

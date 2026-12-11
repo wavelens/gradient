@@ -576,6 +576,7 @@ impl SchedulerCase {
             )
             .await;
         let _ = self.scheduler.handle_job_completed(worker, key).await;
+        self.graph.wait_for_maintenance().await;
     }
 
     pub async fn fail(

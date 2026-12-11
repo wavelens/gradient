@@ -19,7 +19,7 @@ use super::{
     A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, R, R_OUT, UNKNOWN_OUT, X,
     X_OUT, as_set, drv, narinfo, with_attr, with_output,
 };
-use crate::messages::{Transition, UpstreamHit};
+use crate::messages::UpstreamHit;
 use crate::test_ctx::Batch;
 
 async fn chain_batch(case: &Case, evaluation: EvaluationId, chain: &[(&str, &str)]) -> Batch {
@@ -736,8 +736,7 @@ async fn p11_a_new_evaluation_asks_the_upstream_caches_again_about_a_miss_older_
         case.override_sb(A, |build| build.probed_at = Some(now - age))
             .await;
 
-        case.transition(Transition::EvalStreamCompleted { evaluation: e2 })
-            .await;
+        case.stream_completed(e2).await;
 
         let a = case.sb(A).await;
         assert_eq!(

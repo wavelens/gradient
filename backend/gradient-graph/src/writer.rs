@@ -13,10 +13,12 @@ use futures::future::BoxFuture;
 use gradient_db::DbContext;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
+use gradient_db::graph::repair::{RepairReport, RepairScope, RepairStep, next_repair_step};
 use gradient_db::scheduling::build_claim::claim_build_batch;
+use gradient_db::status::check_evaluation_done;
 use gradient_entity::StorePath;
-use gradient_types::DerivationId;
 use gradient_types::ids::WorkerConnectionId;
+use gradient_types::{DerivationId, EvaluationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -62,6 +64,12 @@ pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME:
     "demote_completed_builds_missing_needed_stored_output_copies";
 
 type Reply<T> = RpcReplyPort<anyhow::Result<T>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMMITTED_MESSAGE_KINDS: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GraphWriterTransactionLimits {
@@ -144,6 +152,8 @@ pub enum GraphMsg {
     },
     Flush,
     RunNextMaintenanceUnit,
+    #[cfg(any(test, feature = "testing"))]
+    IsMaintenanceQueueEmpty(RpcReplyPort<bool>),
 }
 
 pub struct GraphArgs {
@@ -168,6 +178,10 @@ enum QueuedMaintenanceWork {
     Requeue(RequeueScope, Reply<u64>),
     Demote(Demotion, Reply<DemoteReport>),
     Gc(GcRequest, Reply<GcReport>),
+    RepairBuildGraphChunk {
+        evaluation: EvaluationId,
+        step: RepairStep,
+    },
 }
 
 impl GraphState {
@@ -301,7 +315,29 @@ fn handle_graph_message(
             }
             GraphMsg::Transition(t, reply) => {
                 flush(&myself, st).await;
-                let _ = reply.send(apply_transition(st, t).await);
+                let completed_evaluation_id = match &t {
+                    Transition::EvalStreamCompleted { evaluation } => Some(*evaluation),
+                    _ => None,
+                };
+                let report = apply_transition(st, t).await;
+                if let (Ok(_), Some(evaluation)) = (&report, completed_evaluation_id) {
+                    queue_maintenance_work(
+                        &myself,
+                        st,
+                        QueuedMaintenanceWork::RepairBuildGraphChunk {
+                            evaluation,
+                            step: RepairStep::RequeueFailedClosureBuilds,
+                        },
+                    );
+                }
+                let _ = reply.send(report);
+            }
+            #[cfg(any(test, feature = "testing"))]
+            GraphMsg::IsMaintenanceQueueEmpty(reply) => {
+                let _ = reply.send(
+                    st.maintenance_work_waiting_behind_foreground_messages
+                        .is_empty(),
+                );
             }
             GraphMsg::ClaimBuildBatch {
                 worker_id,
@@ -383,6 +419,43 @@ async fn run_next_maintenance_work(st: &mut GraphState) {
         QueuedMaintenanceWork::Gc(request, reply) => {
             let _ = reply.send(collect_garbage(st, request).await);
         }
+        QueuedMaintenanceWork::RepairBuildGraphChunk { evaluation, step } => {
+            run_repair_step(st, evaluation, step).await;
+        }
+    }
+}
+
+async fn run_repair_step(st: &mut GraphState, evaluation: EvaluationId, step: RepairStep) {
+    let step = &step;
+    let result = transact(
+        &st.ctx,
+        GraphWriterTransactionLimits::for_maintenance_unit("repair_build_graph_chunk"),
+        move |scoped| async move {
+            let next = next_repair_step(
+                &scoped,
+                RepairScope::Eval(evaluation),
+                step.clone(),
+                &mut RepairReport::default(),
+            )
+            .await?;
+            if next.is_none() {
+                check_evaluation_done(&scoped, evaluation).await?;
+            }
+            Ok(next)
+        },
+    )
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    match result {
+        Ok(Some(step)) => st
+            .maintenance_work_waiting_behind_foreground_messages
+            .push_back(QueuedMaintenanceWork::RepairBuildGraphChunk { evaluation, step }),
+        Ok(None) => {}
+        Err(e) => error!(
+            %evaluation,
+            error = format!("{e:#}"),
+            "A repair step failed after the evaluation stream ended. The graph writer skipped the remaining repair steps for this evaluation."
+        ),
     }
 }
 
@@ -821,6 +894,14 @@ where
         limits.message_kind,
         started.elapsed().as_secs_f64() * 1000.0,
     );
+    #[cfg(test)]
+    if outcome.is_ok() {
+        COMMITTED_MESSAGE_KINDS.with_borrow_mut(|kinds| {
+            if let Some(kinds) = kinds {
+                kinds.push(limits.message_kind);
+            }
+        });
+    }
     if let Err(e) = &outcome {
         let sqlstate = postgres_sqlstate_from_error_chain(e);
         if sqlstate.as_deref() == Some("55P03") {

@@ -206,6 +206,20 @@ impl Graph {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn wait_for_maintenance(&self) {
+        loop {
+            let writer = self.writer.borrow().clone();
+            let Some(writer) = writer.filter(|a| ACTIVE_STATES.contains(&a.get_status())) else {
+                return;
+            };
+            match writer.call(GraphMsg::IsMaintenanceQueueEmpty, None).await {
+                Ok(CallResult::Success(false)) => tokio::task::yield_now().await,
+                _ => return,
+            }
+        }
+    }
+
     #[tracing::instrument(level = "debug", skip_all, fields(eval_id = %batch.evaluation, derivations = batch.derivations.len()))]
     pub async fn record(&self, batch: RecordBatch) -> anyhow::Result<RecordReport> {
         #[cfg(feature = "stub")]
