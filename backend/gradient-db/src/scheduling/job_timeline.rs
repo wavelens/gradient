@@ -22,11 +22,10 @@ FROM unnest($1::uuid[], $2::timestamp[], $3::smallint[], $4::bigint[]) AS v(id, 
 WHERE dj.id = v.id AND dj.finished_at IS NULL AND "#, crate::lock_dispatched_job_in_id_order!()),
         params = [NewUuids(256), Texts("2026-01-01 00:00:00", 256), Ints(0, 256), Ints(0, 256)];
 
-    WRITE_FINISHED_TIMELINES_SET_ELAPSED = r#"
+    WRITE_FINISHED_TIMELINES_SET_ELAPSED = concat!(r#"
 UPDATE dispatched_job dj SET worker_elapsed_ms = v.worker_elapsed_ms
 FROM unnest($1::uuid[], $2::timestamp[], $4::bigint[]) AS v(id, received_at, worker_elapsed_ms)
-WHERE dj.id = v.id AND dj.finished_at = v.received_at AND dj.worker_elapsed_ms IS NULL
-"#,
+WHERE dj.id = v.id AND dj.finished_at = v.received_at AND dj.worker_elapsed_ms IS NULL AND "#, crate::lock_dispatched_job_in_id_order!()),
         params = [NewUuids(256), Texts("2026-01-01 00:00:00", 256), Ints(0, 256), Ints(0, 256)];
 
     WRITE_FINISHED_TIMELINES_PHASES = r#"
