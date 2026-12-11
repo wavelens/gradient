@@ -2005,7 +2005,7 @@ async fn c32_a_reject_or_release_from_a_worker_that_does_not_run_the_job_keeps_t
         .expect("after 1: W1 gets build:A");
     case.check("step 1").await;
 
-    case.scheduler.job_rejected(W2, &a).await;
+    case.scheduler.job_rejected(W2, &a, false).await;
     assert_eq!(
         case.active(&a).await.as_deref(),
         Some(W1),

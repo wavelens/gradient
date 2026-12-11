@@ -1623,7 +1623,7 @@ impl JobTracker {
             .insert(job_id.to_owned(), now);
     }
 
-    fn worker_rejected_job(&self, worker_id: &str, job_id: &str, now: Instant) -> bool {
+    pub(crate) fn worker_rejected_job(&self, worker_id: &str, job_id: &str, now: Instant) -> bool {
         self.rejected_job_times_by_worker
             .get(worker_id)
             .and_then(|jobs| jobs.get(job_id))

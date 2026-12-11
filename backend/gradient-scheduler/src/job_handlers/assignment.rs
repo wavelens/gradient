@@ -178,7 +178,7 @@ impl Scheduler {
             .await;
     }
 
-    pub async fn job_rejected(&self, worker_id: &str, job_id: &str) {
+    pub async fn job_rejected(&self, worker_id: &str, job_id: &str, job_limit_exceeded: bool) {
         if gradient_db::scheduling::assignment_record::exec_job_of_key(job_id).is_some() {
             return self.exec_rejected(worker_id, job_id).await;
         }
@@ -188,6 +188,7 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::Rejected {
                 worker,
                 job_id,
+                job_limit_exceeded,
                 reply,
             })
             .await;

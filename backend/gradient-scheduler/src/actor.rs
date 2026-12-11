@@ -312,6 +312,7 @@ pub enum SchedulerMsg {
     Rejected {
         worker: String,
         job_id: String,
+        job_limit_exceeded: bool,
         reply: RpcReplyPort<()>,
     },
     ReturnUnclaimedAssignment {
@@ -724,11 +725,18 @@ impl SchedulerCore {
             .add_store_path_probe_words_to_worker_local_store_bloom_filter(worker, present);
     }
 
-    fn return_rejected_job_to_pending(&mut self, worker: &str, job_id: &str) {
+    fn return_rejected_job_to_pending(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        job_limit_exceeded: bool,
+    ) {
         self.release_job(worker, job_id);
         if self.tracker.is_active_job_on_worker(worker, job_id) {
-            self.tracker
-                .record_rejection(worker, job_id, Instant::now());
+            if !job_limit_exceeded {
+                self.tracker
+                    .record_rejection(worker, job_id, Instant::now());
+            }
             self.return_to_pending(&[job_id.to_owned()]);
             info!(%worker, %job_id, "job rejected; re-queued");
         } else {
@@ -2097,9 +2105,10 @@ impl CoreActor {
             SchedulerMsg::Rejected {
                 worker,
                 job_id,
+                job_limit_exceeded,
                 reply,
             } => {
-                core.return_rejected_job_to_pending(&worker, &job_id);
+                core.return_rejected_job_to_pending(&worker, &job_id, job_limit_exceeded);
                 let _ = reply.send(());
             }
             SchedulerMsg::ReturnUnclaimedAssignment {
@@ -3281,6 +3290,46 @@ mod tests {
         assert!(released.job.is_some());
         assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
         assert!(core.tracker.is_active_job_on_worker("w1", &second[0]));
+    }
+
+    #[test]
+    fn a_reject_for_an_exceeded_job_limit_requeues_without_a_rejection_hold() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        core.pool.set_job_limit("w1", &JobKind::Build, 2);
+        pending_heavy_build(&mut core, 1_000);
+        pending_heavy_build(&mut core, 1_000);
+        fill(&mut core);
+        let rejected = received(&mut assignments).remove(0);
+        core.pool.set_job_limit("w1", &JobKind::Build, 1);
+
+        core.return_rejected_job_to_pending("w1", &rejected, true);
+
+        assert!(core.tracker.pending_job(&rejected).is_some());
+        assert!(
+            !core
+                .tracker
+                .worker_rejected_job("w1", &rejected, Instant::now())
+        );
+        core.pool.set_job_limit("w1", &JobKind::Build, 2);
+        fill(&mut core);
+        assert_eq!(received(&mut assignments), vec![rejected]);
+    }
+
+    #[test]
+    fn a_reject_for_another_reason_keeps_the_rejection_hold() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut assignments = assignment_channel(&mut core, "w1");
+        pending_heavy_build(&mut core, 1_000);
+        fill(&mut core);
+        let rejected = received(&mut assignments).remove(0);
+
+        core.return_rejected_job_to_pending("w1", &rejected, false);
+
+        assert!(
+            core.tracker
+                .worker_rejected_job("w1", &rejected, Instant::now())
+        );
     }
 
     #[test]

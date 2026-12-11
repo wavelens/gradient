@@ -497,10 +497,17 @@ impl<'a> InboundContext<'a> {
                 accepted,
                 reason,
                 endpoint,
-                ..
+                job_limit_exceeded,
             } => {
-                self.on_assign_job_response(job_id, accepted, reason, endpoint, uploads)
-                    .await;
+                self.on_assign_job_response(
+                    job_id,
+                    accepted,
+                    reason,
+                    endpoint,
+                    job_limit_exceeded,
+                    uploads,
+                )
+                .await;
                 true
             }
             ClientMessage::JobUpdate {
@@ -1222,6 +1229,7 @@ impl<'a> InboundContext<'a> {
         accepted: bool,
         reason: Option<String>,
         endpoint: Option<String>,
+        job_limit_exceeded: bool,
         uploads: &mut UploadSession,
     ) {
         if !self.active.contains(&job_id) {
@@ -1237,7 +1245,9 @@ impl<'a> InboundContext<'a> {
             info!(peer_id = %self.peer_id, %job_id, ?reason, "job rejected by worker");
             self.withdraw_assignment(&job_id, uploads).await;
             if !self.scheduler.cluster_member_rejected(&job_id).await {
-                self.scheduler.job_rejected(self.peer_id, &job_id).await;
+                self.scheduler
+                    .job_rejected(self.peer_id, &job_id, job_limit_exceeded)
+                    .await;
             }
         }
     }
@@ -2328,6 +2338,7 @@ mod assignment_response_tests {
             false,
             Some("at capacity".into()),
             None,
+            false,
             &mut uploads,
         )
         .await;
@@ -2386,7 +2397,7 @@ mod assignment_response_tests {
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         let (mut uploads, _admitted) = make_empty_upload_session_for_test(&state);
-        ctx.on_assign_job_response("j1".into(), true, None, None, &mut uploads)
+        ctx.on_assign_job_response("j1".into(), true, None, None, false, &mut uploads)
             .await;
 
         assert!(active.contains("j1"));
@@ -2425,13 +2436,21 @@ mod assignment_response_tests {
             worker_store_path_bloom_filter_chunk_collector: &mut Default::default(),
         };
         let (mut uploads, _admitted) = make_empty_upload_session_for_test(&state);
-        ctx.on_assign_job_response("build:foreign".into(), false, None, None, &mut uploads)
-            .await;
+        ctx.on_assign_job_response(
+            "build:foreign".into(),
+            false,
+            None,
+            None,
+            false,
+            &mut uploads,
+        )
+        .await;
         ctx.on_assign_job_response(
             "build:foreign".into(),
             true,
             None,
             Some("10.0.0.5:22".into()),
+            false,
             &mut uploads,
         )
         .await;

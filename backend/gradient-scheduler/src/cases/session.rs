@@ -411,7 +411,7 @@ impl SchedulerCase {
         }
         let member = self.scheduler.cluster_member_rejected(key).await;
         if !member {
-            self.scheduler.job_rejected(worker, key).await;
+            self.scheduler.job_rejected(worker, key, false).await;
         }
         member
     }
