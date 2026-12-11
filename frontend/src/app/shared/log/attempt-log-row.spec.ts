@@ -62,7 +62,7 @@ describe('formatAttemptDuration', () => {
     const finished = buildAttemptResponseToAttemptRow(buildAttempt('Built'));
     expect(formatAttemptDuration(finished, 0)).toBe('2m 32s');
     const running = { ...finished, attemptEndedAt: null };
-    expect(formatAttemptDuration(running, serverTime('2026-01-01T00:00:11').getTime())).toBe('10.0 s');
+    expect(formatAttemptDuration(running, serverTime('2026-01-01T00:00:11').getTime())).toBe('10 s');
     expect(formatAttemptDuration({ ...finished, attemptStartedAt: null }, 0)).toBe('');
   });
 });

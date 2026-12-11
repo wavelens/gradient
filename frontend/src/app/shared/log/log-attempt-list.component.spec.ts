@@ -31,7 +31,7 @@ describe('LogAttemptListComponent', () => {
   it('list attempts with result and duration in newest-first order', () => {
     const { attemptRowButtons } = setup();
     expect(attemptRowButtons.map((button) => Array.from(button.children, (part) => part.textContent?.trim()).filter(Boolean))).toEqual([
-      ['Attempt 3 · built', '1.0 s'],
+      ['Attempt 3 · built', '1 s'],
       ['Attempt 2 · timed out', '5m 00s'],
       ['Attempt 1 · worker lost', '2m 32s'],
     ]);

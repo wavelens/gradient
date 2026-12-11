@@ -356,7 +356,7 @@ describe('ExecJobPageComponent', () => {
     const { fixture } = setup('failed', SSH, {}, timedOut);
     const metrics = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('.info-bar .info-metric'))
       .map((metric) => Array.from(metric.querySelectorAll('.metric-label, .metric-value')).map((part) => part.textContent?.trim()).join(': '));
-    expect(metrics).toContain('Program run: 3.0 s');
+    expect(metrics).toContain('Program run: 3 s');
     expect(metrics.some((metric) => metric.startsWith('First start: '))).toBe(true);
     expect((fixture.nativeElement as HTMLElement).querySelector('.info-bar')?.textContent).not.toContain('Attempt');
     expect(fixture.componentInstance.firstAttemptStartedAt()).toBe('2026-01-01T00:00:01');
@@ -546,7 +546,7 @@ describe('ExecJobPageComponent', () => {
   it('opens the attempt from the URL and times its program run', () => {
     const { fixture, logAfter } = setup('completed', SSH, { attempt: '1' }, retried());
     expect(logAfter).toHaveBeenLastCalledWith('j1', undefined, 1, 0);
-    expect(fixture.componentInstance.formattedProgramRunTime()).toBe('50.0 s');
+    expect(fixture.componentInstance.formattedProgramRunTime()).toBe('50 s');
   });
 
   it("name attempt workers from the job despite no name on the same worker's node entry", () => {

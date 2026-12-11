@@ -36,9 +36,8 @@ export function formatDuration(ms: Maybe): string {
   if (ms == null || !Number.isFinite(ms)) return '-';
   if (ms < 10) return `${Number(ms.toFixed(1))} ms`;
   if (ms < 1000) return `${Math.round(ms)} ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)} s`;
-  const total = Math.floor(secs);
+  const total = Math.round(ms / 1000);
+  if (total < 60) return `${total} s`;
   const d = Math.floor(total / 86_400);
   const h = Math.floor((total % 86_400) / 3600);
   const m = Math.floor((total % 3600) / 60);

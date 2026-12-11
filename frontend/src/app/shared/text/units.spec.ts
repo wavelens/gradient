@@ -35,7 +35,9 @@ describe('formatMebibytes', () => {
 describe('formatDuration', () => {
   it('scales from milliseconds up to days', () => {
     expect(formatDuration(850)).toBe('850 ms');
-    expect(formatDuration(12_340)).toBe('12.3 s');
+    expect(formatDuration(3_400)).toBe('3 s');
+    expect(formatDuration(12_640)).toBe('13 s');
+    expect(formatDuration(59_600)).toBe('1m 00s');
     expect(formatDuration(245_000)).toBe('4m 05s');
     expect(formatDuration(3_720_000)).toBe('1h 02m');
     expect(formatDuration(2 * 86_400_000 + 3_600_000)).toBe('2d 1h');
