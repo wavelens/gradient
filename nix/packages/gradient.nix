@@ -181,7 +181,9 @@ craneLib.buildPackage (commonArgs // rec {
       postgresqlExtraSettings = ''
         fsync = off
         max_connections = 500
+        autovacuum = off
         shared_preload_libraries = 'pg_stat_statements'
+        pg_stat_statements.max = 20000
       '';
       postgresqlTestSetupPost = ''
         psql -U postgres -c 'CREATE EXTENSION pg_stat_statements' -c "GRANT pg_read_all_stats TO $PGUSER"
@@ -193,6 +195,7 @@ craneLib.buildPackage (commonArgs // rec {
       postCheck = ''
         cargoWithProfile test --doc $cargoExtraArgs
       '' + lib.optionalString (!workerOnly) ''
+        psql -U postgres -c 'SELECT pg_stat_statements_reset()'
         SPEED_TEST_JSON_DIR=$TMPDIR/scheduler-speed cargo nextest run --cargo-profile $CARGO_PROFILE \
           ${commonArgs.cargoExtraArgs} --run-ignored only --retries 0 \
           -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'

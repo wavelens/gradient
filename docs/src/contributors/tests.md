@@ -53,7 +53,12 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 
 ## Scheduler Speed Check
 
-The ignored tests in `scheduler_speed_test` follow the documentation tests under the `unittest` check. The main test can report a synthetic evaluation of 20,000 derivations to a real server. 16 simulated workers build those derivations. The script `write_report.py` can divide each count by the number of builds and compare the result with the limits in `baseline.json`. A count above a limit, or a wall time over 3x `reference_wall_ms`, can make the check fail.
+The ignored tests in `scheduler_speed_test` follow the documentation tests under the `unittest` check.
+
+- Main test: synthetic evaluation of 20,000 derivations, a report to the real server, and a build by 16 simulated workers.
+- `write_report.py`: each count divided by the number of builds and compared to the limits in `baseline.json`.
+- Failure: a count above its limit, or a wall time above 3x `reference_wall_ms`.
+- No wall-time check while `reference_wall_ms` is `null`.
 
 | Output file | Content |
 |---|---|
@@ -64,14 +69,15 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 
 CI build pages use `nix-support/hydra-build-products` to show these files.
 
-Start a Postgres server with `shared_preload_libraries = 'pg_stat_statements'` for local runs. Run these commands from `backend/`.
+Start a Postgres server with `shared_preload_libraries = 'pg_stat_statements'` and `autovacuum = off` for local runs. Autovacuum workers commit transactions in the test databases and distort the transaction count. Run these commands from `backend/`.
 
 ```sh
 psql -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'   # once, as a superuser
-SPEED_TEST_JSON_DIR=$PWD/speed cargo nextest run -p gradient-server --run-ignored only \
+psql -c 'SELECT pg_stat_statements_reset()'                   # before each run, as a superuser
+SPEED_TEST_JSON_DIR=$PWD/target/scheduler-speed cargo nextest run -p gradient-server --run-ignored only \
   -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'
-python3 ../nix/tests/bench/scheduler_speed_check/write_report.py speed/measurements.json \
-  ../nix/tests/bench/scheduler_speed_check/baseline.json speed/out
+python3 ../nix/tests/bench/scheduler_speed_check/write_report.py target/scheduler-speed/measurements.json \
+  ../nix/tests/bench/scheduler_speed_check/baseline.json target/scheduler-speed/out
 ```
 
 ## Shape Tests
@@ -98,7 +104,7 @@ flowchart LR
 | Failure | Failing tests leave the database behind for inspection and print the name |
 | Readers | `rows::<E>()`, `find::<E>(id)`, `shared_build(path)`, `attempts(path)`, `output_of(path, name)` and more |
 
-The `unittest` check can bring up Postgres 19 through `postgresqlTestHook`, with `fsync = off`, 500 connections and the `pg_stat_statements` extension.
+The `unittest` check can bring up Postgres 19 through `postgresqlTestHook`, with `fsync = off`, autovacuum off, 500 connections and the `pg_stat_statements` extension.
 
 ### Shape Builder
 
