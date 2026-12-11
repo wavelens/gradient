@@ -798,6 +798,15 @@ async fn record_one(
         nar::commit_batch(scoped, &batch.inline_drv_nar_commits, existing_object_keys).await?
     };
     let report = record::apply_batch(scoped, batch).await?;
+    let hashes: Vec<String> = batch
+        .inline_drv_nar_commits
+        .iter()
+        .filter_map(|commit| StorePath::parse_stored(&commit.store_path).ok())
+        .map(|path| path.hash().to_owned())
+        .collect();
+    if !hashes.is_empty() {
+        queue_builds_for_stored_inputs(scoped, &hashes).await?;
+    }
     Ok((report, committed))
 }
 
@@ -861,6 +870,13 @@ async fn claim_landed_paths(
         warn!(error = %e, paths = hashes.len(), "committed paths stay unclaimed until their next record or commit");
     }
 
+    queue_builds_for_stored_inputs(scoped, hashes).await
+}
+
+async fn queue_builds_for_stored_inputs(
+    scoped: &DbContext,
+    hashes: &[String],
+) -> anyhow::Result<()> {
     let promoted_builds = in_savepoint(scoped, |inner| async move {
         let changes =
             gradient_db::graph::can_start::queue_builds_for_stored_sources(&inner, hashes).await?;

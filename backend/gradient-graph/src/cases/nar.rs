@@ -19,10 +19,11 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTra
 
 use super::{
     A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, M, M_OUT, P, P_OUT,
-    SOURCE, X, X_OUT, assert_only_unstored_outputs, chain, chain_done, commit_of, drv_nar, nar,
-    with_verified_content_from_nar_bytes,
+    SOURCE, X, X_OUT, assert_only_unstored_outputs, chain, chain_done, commit_of, drv, drv_nar,
+    nar, with_attr, with_output, with_verified_content_from_nar_bytes,
 };
 use crate::messages::{NarCommit, StoredContentProducer};
+use crate::test_ctx::Batch;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
     chain(evaluation)
@@ -1251,6 +1252,48 @@ async fn a_build_waits_for_its_input_sources_to_be_stored() {
 
     case.commit_nar(nar(SOURCE, "src")).await;
     assert_eq!(case.status(A).await, Queued, "after 1: sb(A)");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_lands_inline() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(B)
+            .walked()
+            .entry_point("pkg.b")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(B_OUT)
+            .input_source(A),
+    )
+    .await;
+    assert_eq!(
+        case.status(B).await,
+        Created,
+        "after 0: sb(B) waits for drv(A)"
+    );
+
+    let mut drv_of_a = drv_nar(A);
+    drv_of_a.producer = case.make_worker_producer_for_evaluation_project(e1).await;
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &drv_of_a).await;
+    let batch_of_a = case
+        .tasked(
+            e1,
+            vec![with_attr(with_output(drv(A, &[]), A_OUT), "pkg.a")],
+        )
+        .await;
+    case.walk(Batch {
+        inline_drv_nar_commits: vec![drv_of_a],
+        ..batch_of_a
+    })
+    .await;
+
+    assert_eq!(case.status(B).await, Queued, "after 1: sb(B)");
     case.zero_drift("step 1").await;
     case.finish().await;
 }
