@@ -668,22 +668,6 @@ impl JobUpdater {
         self.send_update(JobUpdateKind::Stage(stage)).await
     }
 
-    pub async fn send_eval_message(
-        &self,
-        level: EvalMessageLevel,
-        source: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Result<()> {
-        self.writer
-            .send(ClientMessage::EvalMessage {
-                job_id: self.job_id.clone(),
-                level,
-                source: source.into(),
-                message: message.into(),
-            })
-            .await
-    }
-
     pub async fn send_log_chunk(&self, data: Vec<u8>) -> Result<()> {
         self.log.send(&self.writer, data).await
     }

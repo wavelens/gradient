@@ -271,7 +271,14 @@ async fn restart_with_all_cached_inserts_completed_eval() {
         }])
         .into_connection();
 
-    let result = trigger_evaluation_retry(&db, &task, &prev_eval, UserId::now_v7()).await;
+    let result = trigger_evaluation_retry(
+        &db,
+        &task,
+        &prev_eval,
+        UserId::now_v7(),
+        EvaluationId::now_v7(),
+    )
+    .await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
     assert_eq!(
         result.unwrap().status,
@@ -334,7 +341,8 @@ async fn restart_with_one_failed_inserts_a_manual_retry_eval_and_inherits_the_na
         }])
         .into_connection();
 
-    let result = trigger_evaluation_retry(&db, &task, &prev_eval, retried_by).await;
+    let result =
+        trigger_evaluation_retry(&db, &task, &prev_eval, retried_by, EvaluationId::now_v7()).await;
     assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
     assert_eq!(result.unwrap().status, EvaluationStatus::Building);
     let log = raw_statements(db.into_transaction_log());
@@ -664,6 +672,7 @@ async fn a_retry_whose_channel_pin_copy_fails_leaves_no_retry_behind() {
         &task,
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
+        EvaluationId::now_v7(),
     )
     .await;
 
@@ -742,6 +751,7 @@ async fn retry_evaluation_after_walk_completed_takes_over_only_previous_evaluati
         &task,
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
+        EvaluationId::now_v7(),
     )
     .await
     .expect("the retry is created");
@@ -804,6 +814,7 @@ async fn retry_and_drv_recovery_keep_the_generated_flake_and_its_channel_pins() 
         &task,
         &previous_evaluation,
         gradient_fixtures::rows::user().id,
+        EvaluationId::now_v7(),
     )
     .await
     .expect("the retry is created");

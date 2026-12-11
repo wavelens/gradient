@@ -12,7 +12,7 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_util::store_path::nix_store_path;
 use gradient_wire::CachedPathInfo;
-use gradient_wire::messages::{BuildSpec, CachedPath, EvalMessageLevel, QueryMode, Realisation};
+use gradient_wire::messages::{BuildSpec, CachedPath, QueryMode, Realisation};
 use gradient_wire::types::{BuildProgressPhase, JobPhase, UrlWithSecretQuery};
 use tracing::{debug, error, warn};
 
@@ -761,21 +761,11 @@ pub async fn prefetch_inputs(
     task: &BuildSpec,
     updater: &mut JobUpdater,
 ) -> Result<Prefetched> {
-    let drv = task.drv_path.clone();
     let mut progress = updater.build_progress(task.build_id.clone(), BuildProgressPhase::Prefetch);
     let result = InputPrefetcher::new(store, task, updater)
         .run(&mut progress)
         .await;
     progress.finish().await;
-    if let Err(e) = &result {
-        let summary = format!("input prefetch failed for {}: {:#}", drv, e);
-        if let Err(send_err) = updater
-            .send_eval_message(EvalMessageLevel::Error, "build-prefetch", summary)
-            .await
-        {
-            warn!(error = %send_err, "failed to surface prefetch error as EvalMessage");
-        }
-    }
     result
 }
 
