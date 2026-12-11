@@ -20,7 +20,7 @@ sequenceDiagram
       W->>S: RunningJobs { assignments }
       W->>S: WorkerCapabilities
       loop job loop
-          W->>S: RequestJob
+          W->>S: JobLimit
           S->>W: AssignJob
       end
 ```
@@ -154,7 +154,7 @@ Running builds and evaluations survive a lost connection and a server restart. Q
 | Worker | Queues again every `JobCompleted` and `JobFailed` sent during the lost session. A dead socket can swallow them unnoticed. An `AbortJob` or a new assignment of the job drops the copy |
 | Worker | Performs a full handshake, then sends `RunningJobs` with the assignment of each running job, an empty list included |
 | Worker | Sends the queued reports first. Replays each buffered log next to the job loop, from the offset already sent |
-| Worker | The worker can send its store summary and then one `RequestJob` for each kind |
+| Worker | The worker can send its store summary and then one `JobLimit` for each kind |
 | Server | Assignments outside cluster attempts stay open after a server stop. Their builds remain `Building`. The [dead-instance pass](../scheduler/waiting-and-recovery.md#recovery-after-a-server-stop) of another server instance can close the worker connections of the stopped instance |
 | Server | Keeps the open assignments of a disconnected worker for `proto.assignmentReclaimGraceSecs` (600 s). The grace of a worker lost by a running server ends with its remaining `maxLifetime` at the latest |
 | Server | Reattaches every listed assignment that is still open and belongs to this worker. Sends `AbortJob` for every other listed one |

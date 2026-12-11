@@ -650,4 +650,72 @@ mod authority_tests {
         );
         db.finish().await;
     }
+
+    #[tokio::test]
+    async fn a_worker_below_job_limits_since_is_refused_by_accept_worker_and_dial_worker() {
+        use gradient_wire::JOB_LIMITS_SINCE;
+        use gradient_wire::messages::{ClientMessage, ServerMessage};
+        use gradient_wire::session::handshake::DialerCredentials;
+        use gradient_wire::testing::{dial_version_limited_worker, old_worker_dials_server};
+        use std::time::Duration;
+
+        let state = gradient_test_support::state::TestState::new()
+            .worker_db(mock_db().into_connection())
+            .config(|config| config.proto.discoverable = true)
+            .build();
+        let session = |socket| {
+            ProtoSession::new(
+                socket,
+                SessionHandles::from_state(&state),
+                Arc::new(Scheduler::new(Arc::clone(&state))),
+            )
+        };
+        let greeting = || ClientMessage::InitConnection {
+            capabilities: GradientCapabilities::default(),
+            id: "w1".into(),
+        };
+        let too_old = Rejection::ProtocolVersionTooOld.code();
+
+        let (socket, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE - 1).await;
+        let mut accepting = session(socket);
+        let (outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(accepting.accept_worker(), async {
+                worker.send(greeting()).await;
+                worker.recv().await
+            })
+        })
+        .await
+        .expect("accept_worker answers the old worker");
+        let rejected = outcome
+            .expect_err("accept_worker refuses")
+            .downcast::<Rejected>();
+        assert_eq!(rejected.expect("a Rejected error").code, too_old);
+        assert!(matches!(answer, ServerMessage::Reject { code, .. } if code == too_old));
+
+        let (socket, mut worker) = dial_version_limited_worker(JOB_LIMITS_SINCE - 1).await;
+        let target = DialTarget {
+            url: DIAL_URL.to_owned(),
+            credentials: DialerCredentials {
+                worker_id: "w1".into(),
+                tokens: vec![],
+            },
+            token_projects: vec![],
+            team_worker: false,
+        };
+        let mut dialling = session(socket);
+        let (outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(dialling.dial_worker(&target), async {
+                worker.recv().await;
+                worker.send(greeting()).await;
+                worker.recv().await
+            })
+        })
+        .await
+        .expect("dial_worker answers the old worker");
+        let rejected = outcome
+            .expect_err("dial_worker refuses")
+            .downcast::<Rejected>();
+        assert_eq!(rejected.expect("a Rejected error").code, too_old);
+        assert!(matches!(answer, ServerMessage::Reject { code, .. } if code == too_old));
+    }
 }

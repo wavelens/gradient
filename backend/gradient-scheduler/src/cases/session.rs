@@ -280,7 +280,7 @@ impl SchedulerCase {
         self.wait_for_scheduler().await;
     }
 
-    async fn wait_for_scheduler(&self) {
+    pub async fn wait_for_scheduler(&self) {
         self.scheduler
             .counts()
             .await
@@ -419,12 +419,27 @@ impl SchedulerCase {
     }
 
     pub async fn reject(&self, worker: &str, key: &str) -> bool {
+        self.reject_pending_assignment(worker, key, false).await
+    }
+
+    pub async fn reject_over_limit(&self, worker: &str, key: &str) -> bool {
+        self.reject_pending_assignment(worker, key, true).await
+    }
+
+    async fn reject_pending_assignment(
+        &self,
+        worker: &str,
+        key: &str,
+        job_limit_exceeded: bool,
+    ) -> bool {
         if let Some(job) = self.forget(worker, key) {
             aliases::abandon_row(&self.scheduler.db.worker_db, job.assignment_id).await;
         }
         let member = self.scheduler.cluster_member_rejected(key).await;
         if !member {
-            self.scheduler.job_rejected(worker, key, false).await;
+            self.scheduler
+                .job_rejected(worker, key, job_limit_exceeded)
+                .await;
         }
         member
     }

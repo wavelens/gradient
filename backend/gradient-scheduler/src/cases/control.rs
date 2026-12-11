@@ -162,6 +162,13 @@ impl SchedulerCase {
             .expect("the job holds expire");
     }
 
+    pub async fn expire_rejection_holds(&self) {
+        self.scheduler
+            .call(|reply| crate::actor::SchedulerMsg::ExpireRejectionHolds { reply })
+            .await
+            .expect("the rejection holds expire");
+    }
+
     pub async fn run_orphaned_dispatch_pass(&self) {
         crate::loops::orphaned_dispatch_pass(&self.scheduler)
             .await

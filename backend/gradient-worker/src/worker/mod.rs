@@ -399,7 +399,10 @@ mod tests {
     use super::*;
     use gradient_test_support::prelude::{FakeWorkerStore, MockProtoServer};
     use gradient_util::nix_hash::nix32_encode;
-    use gradient_wire::messages::{BuildFailureKind, GradientCapabilities, JobKind, ServerMessage};
+    use gradient_wire::messages::{
+        BuildFailureKind, BuildJob, GradientCapabilities, Job, JobKind, JobUpdateKind,
+        ServerMessage,
+    };
     use gradient_wire::worker_store_path_bloom_filter::{
         BloomFilterBitArrayChunk, WorkerStorePathBloomFilterChunkCollector,
         decode_store_path_hash_into_two_u64_words,
@@ -407,11 +410,18 @@ mod tests {
     use jobs::Registered;
 
     fn disconnected_worker(base: &std::path::Path) -> Worker<Disconnected> {
+        disconnected_worker_with_shared_slots(base, &JobSlotCounts::new(1, 1, 0))
+    }
+
+    fn disconnected_worker_with_shared_slots(
+        base: &std::path::Path,
+        slot_counts: &Arc<JobSlotCounts>,
+    ) -> Worker<Disconnected> {
         let config = WorkerConfig {
             base_dir: base.to_owned(),
             ..WorkerConfig::default()
         };
-        let session_slots = JobSlotCounts::new(1, 1, 0).register_session();
+        let session_slots = slot_counts.register_session();
         Worker {
             jobs: Arc::new(WorkerJobs::new(&config, session_slots.usage())),
             session_slots,
@@ -650,6 +660,175 @@ mod tests {
         })
         .await
         .expect("end session after the stopped worker sent the aborted job report to the server");
+        ended.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_worker_runs_the_request_job_flow_against_a_server_capped_at_69() {
+        let base = tempfile::tempdir().unwrap();
+        let worker = disconnected_worker(base.path());
+        let server = MockProtoServer::bind().await;
+        let (mut sc, conn) = tokio::join!(
+            async {
+                let mut sc = server
+                    .accept_worker_websocket_with_max_protocol_version(69)
+                    .await;
+                sc.handshake(GradientCapabilities::default()).await.unwrap();
+                sc
+            },
+            worker.connect(server.url())
+        );
+        let worker = worker.into_connected(conn.unwrap());
+
+        let script = async {
+            while sc.job_request().await.unwrap() != JobKind::Build {}
+            sc.send(ServerMessage::AssignJob {
+                job_id: "build:1".to_owned(),
+                assignment_id: "dispatch-1".to_owned(),
+                job: Job::Build(BuildJob {
+                    build: Default::default(),
+                    requirement: Default::default(),
+                }),
+                cluster: None,
+                ssh_key: None,
+                ssh_host_keys: Vec::new(),
+                https_git_credentials: Vec::new(),
+            })
+            .await
+            .unwrap();
+            sc.recv_until(|msg| match msg {
+                ClientMessage::JobUpdate {
+                    update: JobUpdateKind::Building { .. },
+                    ..
+                } => Some(()),
+                ClientMessage::JobLimit { .. } => panic!("JobLimit sent to a server at 69"),
+                _ => None,
+            })
+            .await
+            .unwrap();
+            sc.close().await;
+        };
+        let ((_, ended), ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(worker.run(CancellationToken::new()), script)
+        })
+        .await
+        .expect("the worker asks for a build and reports it as building");
+        ended.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_with_three_running_jobs_sends_running_jobs_before_job_limit_four() {
+        let base = tempfile::tempdir().unwrap();
+        let worker =
+            disconnected_worker_with_shared_slots(base.path(), &JobSlotCounts::new(1, 4, 0));
+        let _running: Vec<Registered> = (1..=3)
+            .map(|n| {
+                worker.jobs.register(
+                    format!("build:{n}"),
+                    JobKind::Build,
+                    format!("dispatch-{n}"),
+                    None,
+                )
+            })
+            .collect();
+        let (mut sc, worker) = reconnected(worker).await;
+
+        let script = async {
+            let listed = sc
+                .recv_until(|msg| match msg {
+                    ClientMessage::RunningJobs { assignments } => Some(assignments),
+                    ClientMessage::JobLimit { .. } => panic!("JobLimit before RunningJobs"),
+                    _ => None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(listed.len(), 3);
+            let build_limit = sc
+                .recv_until(|msg| match msg {
+                    ClientMessage::JobLimit {
+                        kind: JobKind::Build,
+                        limit,
+                    } => Some(limit),
+                    _ => None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(build_limit, 4);
+            sc.close().await;
+        };
+        let ((_, ended), ()) = tokio::join!(worker.run(CancellationToken::new()), script);
+        ended.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_resends_the_job_limits() {
+        let base = tempfile::tempdir().unwrap();
+        let expected = vec![
+            ClientMessage::JobLimit {
+                kind: JobKind::Flake,
+                limit: 1,
+            },
+            ClientMessage::JobLimit {
+                kind: JobKind::Build,
+                limit: 1,
+            },
+            ClientMessage::JobLimit {
+                kind: JobKind::Exec,
+                limit: 0,
+            },
+        ];
+        let mut worker = disconnected_worker(base.path());
+        for session in ["first", "second"] {
+            let (mut sc, connected) = reconnected(worker).await;
+            let script = async {
+                let mut limits = Vec::new();
+                while limits.len() < expected.len() {
+                    let limit = sc
+                        .recv_until(|msg| {
+                            matches!(msg, ClientMessage::JobLimit { .. }).then_some(msg)
+                        })
+                        .await
+                        .unwrap();
+                    limits.push(limit);
+                }
+                sc.close().await;
+                limits
+            };
+            let ((disconnected, ended), limits) =
+                tokio::join!(connected.run(CancellationToken::new()), script);
+            ended.unwrap();
+            assert_eq!(limits, expected, "{session} session");
+            worker = disconnected;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_dialled_session_returns_its_slots_to_the_outbound_session() {
+        let base = tempfile::tempdir().unwrap();
+        let slot_counts = JobSlotCounts::new(1, 4, 0);
+        let dialled = disconnected_worker_with_shared_slots(base.path(), &slot_counts);
+        dialled.session_slots.set_used_job_count(&JobKind::Build, 2);
+        let outbound = disconnected_worker_with_shared_slots(base.path(), &slot_counts);
+        let (mut sc, outbound) = reconnected(outbound).await;
+
+        let script = async {
+            let mut next_build_limit = async || {
+                sc.recv_until(|msg| match msg {
+                    ClientMessage::JobLimit {
+                        kind: JobKind::Build,
+                        limit,
+                    } => Some(limit),
+                    _ => None,
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(next_build_limit().await, 2);
+            drop(dialled);
+            assert_eq!(next_build_limit().await, 4);
+            sc.close().await;
+        };
+        let ((_, ended), ()) = tokio::join!(outbound.run(CancellationToken::new()), script);
         ended.unwrap();
     }
 }

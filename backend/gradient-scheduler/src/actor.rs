@@ -169,6 +169,11 @@ pub enum SchedulerMsg {
         listed: HashSet<DispatchedJobId>,
         reply: RpcReplyPort<Vec<(String, AwaitingReclaim)>>,
     },
+    ReturnUnsentAssignments {
+        worker: String,
+        assignments: HashSet<DispatchedJobId>,
+        reply: RpcReplyPort<()>,
+    },
     IsConnected {
         worker: String,
         reply: RpcReplyPort<bool>,
@@ -468,6 +473,10 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<Option<String>>,
     },
     #[cfg(test)]
+    ExpireRejectionHolds {
+        reply: RpcReplyPort<()>,
+    },
+    #[cfg(test)]
     WaitingCluster {
         cluster: gradient_types::ids::ClusterJobId,
         reply: RpcReplyPort<Option<crate::cluster::PendingCluster>>,
@@ -503,6 +512,7 @@ impl SchedulerMsg {
             Self::Reclaim { .. } => "Reclaim",
             Self::RestoreReclaimed { .. } => "RestoreReclaimed",
             Self::TakeUnlisted { .. } => "TakeUnlisted",
+            Self::ReturnUnsentAssignments { .. } => "ReturnUnsentAssignments",
             Self::IsConnected { .. } => "IsConnected",
             Self::WorkerPort { .. } => "WorkerPort",
             Self::AuthorizedFor { .. } => "AuthorizedFor",
@@ -574,6 +584,8 @@ impl SchedulerMsg {
             Self::WorkerJobKindRemaining { .. } => "WorkerJobKindRemaining",
             #[cfg(test)]
             Self::ActiveWorker { .. } => "ActiveWorker",
+            #[cfg(test)]
+            Self::ExpireRejectionHolds { .. } => "ExpireRejectionHolds",
             #[cfg(test)]
             Self::WaitingCluster { .. } => "WaitingCluster",
             Self::RecentDecisions { .. } => "RecentDecisions",
@@ -1869,6 +1881,15 @@ impl CoreActor {
             } => {
                 let _ = reply.send(core.tracker.take_unlisted(&worker, &listed));
             }
+            SchedulerMsg::ReturnUnsentAssignments {
+                worker,
+                assignments,
+                reply,
+            } => {
+                let unsent = core.tracker.take_listed(&worker, &assignments);
+                core.return_unreclaimed(&unsent);
+                let _ = reply.send(());
+            }
             SchedulerMsg::TakeUnreclaimed { now, reply } => {
                 let _ = reply.send(core.tracker.take_unreclaimed(now));
             }
@@ -2379,6 +2400,11 @@ impl CoreActor {
             #[cfg(test)]
             SchedulerMsg::ActiveWorker { job_id, reply } => {
                 let _ = reply.send(core.tracker.active_worker(&job_id));
+            }
+            #[cfg(test)]
+            SchedulerMsg::ExpireRejectionHolds { reply } => {
+                core.tracker.expire_all_rejection_holds();
+                let _ = reply.send(());
             }
             #[cfg(test)]
             SchedulerMsg::WaitingCluster { cluster, reply } => {

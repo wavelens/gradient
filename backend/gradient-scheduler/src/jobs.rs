@@ -1093,6 +1093,7 @@ pub struct Disconnected {
     pub requeued_keys: Vec<String>,
     pub cluster_members: Vec<LostMember>,
     pub observed_peak_ram_mb: HashMap<String, u64>,
+    pub held_dispatch_ids: Vec<DispatchedJobId>,
 }
 
 #[derive(Debug)]
@@ -1196,6 +1197,11 @@ impl JobTracker {
             .filter_map(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
             .filter(|&mb| mb > 0)
             .max()
+    }
+
+    #[cfg(test)]
+    pub fn expire_all_rejection_holds(&mut self) {
+        self.rejected_job_times_by_worker.clear();
     }
 
     #[cfg(test)]
@@ -2463,10 +2469,14 @@ impl JobTracker {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let mut held_dispatch_ids = Vec::new();
         for job_id in held {
             let Some(active) = self.active.remove(&job_id) else {
                 continue;
             };
+            if active.cluster.is_none() {
+                held_dispatch_ids.push(active.assignment_id);
+            }
             let observed_peak_ram_mb = observed_peak_ram_mb.get(&job_id).copied();
             self.awaiting_reclaim.insert(
                 job_id,
@@ -2480,7 +2490,10 @@ impl JobTracker {
                 },
             );
         }
-        self.worker_disconnected(worker_id)
+        Disconnected {
+            held_dispatch_ids,
+            ..self.worker_disconnected(worker_id)
+        }
     }
 
     pub fn await_reclaim(&mut self, kept: AwaitingReclaim, job_key: String) {
@@ -2509,6 +2522,16 @@ impl JobTracker {
     ) -> Vec<(String, AwaitingReclaim)> {
         self.awaiting_reclaim
             .extract_if(|_, held| held.worker == worker_id && !listed.contains(&held.assignment_id))
+            .collect()
+    }
+
+    pub fn take_listed(
+        &mut self,
+        worker_id: &str,
+        listed: &HashSet<DispatchedJobId>,
+    ) -> Vec<(String, AwaitingReclaim)> {
+        self.awaiting_reclaim
+            .extract_if(|_, held| held.worker == worker_id && listed.contains(&held.assignment_id))
             .collect()
     }
 

@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Capabilities and Assignment
 
-Worker capabilities, the store summary of each worker, and job selection for each free slot form the topic of this section. Assignment is pull-based. The server can assign a job only in response to `RequestJob`.
+Worker capabilities, the store summary of each worker and job selection for each free slot form the topic of this section. Workers announce job limits per job kind. The server can push jobs to a worker up to that limit.
 
 ```mermaid
 sequenceDiagram
@@ -13,8 +13,8 @@ sequenceDiagram
     participant S as Server
     W->>S: WorkerCapabilities
     W->>S: WorkerLocalStoreBloomFilterChunk ... (is_final)
-    W->>S: RequestJob { kind }
-    Note over S: No jobs fit, request open for 25 seconds
+    W->>S: JobLimit { kind, limit }
+    S->>W: JobDemand { kind, ready }
     Note over S: New job entered the queue
     S->>W: AssignJob { job_id, assignment_id, job }
     W->>S: AssignJobResponse { accepted }
@@ -48,7 +48,7 @@ After the handshake, workers with the `build` capability send a `WorkerCapabilit
 - The `worker_liveness_pass` will drop workers silent for `proto.workerHeartbeatTimeoutSecs` (120 s, `0` disabling the check).
 - A worker's own `Draining` will stop new assignments.
 - Workers send `Draining` with `SIGTERM` and abort all running jobs. See [Worker Stop](jobs.md#worker-stop).
-- Drains of one worker by admins make the server send `Draining`. Cancellations of that drain by admins make the server send `DrainCancelled` (protocol 60). Workers then request jobs again.
+- Drains of one worker by admins make the server send `Draining`. Cancellations of that drain by admins make the server send `DrainCancelled` (protocol 60). Workers then send their job limits again.
 
 ## Store Summary
 
@@ -57,7 +57,7 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 | Property | Value |
 |---|---|
 | Message | `WorkerLocalStoreBloomFilterChunk`, split into chunks of at most 1 MiB. The last chunk has `is_final` set. |
-| Sent | The worker can rebuild the summary every hour and send the summary again. The first rebuild can come right after the handshake, before the first `RequestJob`. |
+| Sent | The worker can rebuild the summary every hour and send the summary again. The first rebuild can come right after the handshake. |
 | Size | 20 bits per store path, a size for at least 1,024 paths. |
 | Probes | The 14 bit positions per path come from enhanced double hashing over the first 16 bytes of the hash of the store path. |
 | Server limit | 16 million paths (320 million bits). Workers with a larger store don't send a summary. |
@@ -70,15 +70,19 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 
 ## Assignment
 
-- A worker sends `RequestJob { kind }` for each free slot.
-- While slots remain open, the worker repeats the request after every `AssignJob`, after every ended input fetch and every 10 s while idle.
-- Unanswered requests leave an idle slot valid for 25 seconds. That slot can act as a standing request. [Cluster placement](../scheduler/clusters.md#tracking) can read the same slot.
-- A `RequestJob` that arrives while the worker is at capacity for that kind also records the idle slot. The worker sends its final job report on the bulk lane and the next `RequestJob` on the control lane, so the request can arrive before the report. The slot freed by the report signals that worker without waiting for its next heartbeat.
-- A job that enters or returns to the pending jobs, freed capacity on a worker (a finished, rejected or reaped job, a released input fetch), a capability change and an ended cluster reservation cause one `SessionSignal::JobsAvailableForRequestedKinds` at the end of that scheduler core message. It can reach each worker session with free capacity for that kind and a live idle slot while a job is pending. A lost or failed claim sends no signal. The 5 s re-offer of the build dispatch can offer the job again. Signals stay inside the server. No new messages travel over the transport.
-- The session can request a job from `Scheduler::fulfill_job_request_for_live_idle_slot` afterward. Expired slots get no assignment. The scheduler cannot extend an expired slot. A lost or failed claim can record the slot again with a fresh 25 s lifetime, only while the worker has free capacity for that kind. Otherwise only the next `RequestJob` from the worker can refresh the slot.
-- The server can scan pending jobs of that kind in dispatch order on request. Priority jobs come first, then the oldest `ready_at`, then the job ID. Jobs that the worker can't run or access never appear in that scan.
+- Workers send ``JobLimit { kind, limit }`` for each job kind. The worker can hold that number of jobs of that kind at once.
+- The limit = jobs in progress + free slots. Draining workers send a limit of 0.
+- Workers send a limit only on a value change. Workers resend all limits right after ``RunningJobs`` on each reconnect.
+- Workers with connections to multiple servers split free slots between those sessions. Session shares follow the pending job count in that server's last ``JobDemand``.
+- New limits lead to a fill for that worker at the end of a message from the scheduler core. Other events also lead to a fill. Jobs enter or return to pending work. Free slots open from completed, rejected or reclaimed jobs and from released input fetches. Capability changes and finished cluster reservations also lead to a fill.
+- A 1-second timer (`ASSIGN_PENDING_WORK_INTERVAL`) can fill every worker with free slots. This timer can also pick up jobs whose veto lifted without an event.
+- One fill can select at most 8 jobs per worker (`MAX_JOBS_PER_WORKER_PER_FILL`). A worker that hit this cap can get another fill right away.
+- Fills also compute the number of pending jobs per kind that the worker can take. The server can send that number as ``JobDemand { kind, ready }`` only at a zero crossing or at a change of at least a quarter.
+- The server can reject workers below protocol 75 during the handshake with `ProtocolVersionTooOld` inside `Reject`.
+- Workers send one `RequestJob` per kind with free slots to a server at protocol 74 or lower.
+- The server can scan pending jobs of that kind in dispatch order on each fill. Priority jobs come first, then the oldest `ready_at`, then the job ID. Jobs that the worker can't run or access never appear in that scan.
 - A build job and its `BuildJob` message carry a `requirement` with the Nix system and required system features. Evaluation jobs for flakes leave out this field.
-- The server can score at most 2,048 of the remaining jobs. It can stop after 512 jobs without a veto (`MAX_SCORED_JOBS_PER_REQUEST`). The rest wait for a later request.
+- The server can score at most 2,048 of the remaining jobs. It can stop after 512 jobs without a veto (`MAX_SCORED_JOBS_PER_REQUEST`). The rest wait for a later fill.
 - The [scheduling policy](../../reference/scheduler-policies.md) provides the score, and the server picks the highest. Ties go to the smaller job ID.
 - Jobs below the assignment floor of 0 never leave the queue.
 - The server claims the winner by inserting a new `dispatched_job` row.
@@ -88,9 +92,9 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 - The worker reports through `JobUpdate`, `JobCompleted`, `JobFailed`, `BuildProgress` and `EvalProgress`.
 - The server discards reports with a stale ID.
 - The worker answers with an `AssignJobResponse` message.
-- The server can requeue a job after a decline (workers drain or are full).
+- The server can requeue a job after a decline (worker draining or full). Declines with `job_limit_exceeded` set put the job back to pending immediately, with no hold.
+- Other declines keep the job away from that worker for 30 minutes. The hold can apply only with another capable worker connected.
 - An `AssignJob` with `cluster` set is one member of a [cluster job](../scheduler/clusters.md).
-- Instead of answering a `RequestJob` message, the server pushes such a job.
 - The worker keeps the slot and runs nothing until the `StartCluster` message.
 - Without a `StartCluster` message within `cluster.hold_secs`, the worker releases the slot.
 

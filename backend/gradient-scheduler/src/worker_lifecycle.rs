@@ -27,7 +27,7 @@ use gradient_db::cross_instance_worker_commands::{
     delete_drained_worker, insert_drained_worker_if_absent, request_access_recheck,
 };
 use gradient_db::scheduling::assignment_record::{
-    abandon_jobs_on_closed_connections, abandon_unreported_jobs,
+    abandon_jobs_on_closed_connections, abandon_unreported_jobs, assignment_rows,
 };
 use gradient_db::worker_connection::{
     close_connection_and_hold_jobs, has_open_connection, replace_worker_connection,
@@ -480,11 +480,13 @@ impl Scheduler {
             })
             .await
         {
-            Ok(gone) => {
+            Ok(mut gone) => {
+                let held = std::mem::take(&mut gone.held_dispatch_ids);
                 self.requeue_disconnected_worker_orphaned_jobs_and_settle_lost_cluster_members(
                     worker_id, gone,
                 )
                 .await;
+                self.requeue_held_unsent(worker_id, &held).await;
                 self.requeue_unreclaimed(Instant::now()).await;
             }
             Err(e) => {
@@ -532,6 +534,32 @@ impl Scheduler {
             .metrics
             .and_then(|m| m.exits_at);
         reclaim_grace(configured, exits_at, Instant::now())
+    }
+
+    async fn requeue_held_unsent(&self, worker_id: &str, held: &[DispatchedJobId]) {
+        if held.is_empty() {
+            return;
+        }
+        let sent: HashSet<DispatchedJobId> = match assignment_rows(&self.db.worker_db, held).await {
+            Ok(rows) => rows.into_iter().map(|row| row.id).collect(),
+            Err(e) => {
+                warn!(error = %e, %worker_id, "The query for held jobs that reached the disconnected worker failed. Jobs that did not reach the worker return to the queue after the grace period for reclaim.");
+                return;
+            }
+        };
+        let worker = worker_id.to_owned();
+        let assignments = held
+            .iter()
+            .filter(|id| !sent.contains(id))
+            .copied()
+            .collect();
+        let _ = self
+            .call(|reply| SchedulerMsg::ReturnUnsentAssignments {
+                worker,
+                assignments,
+                reply,
+            })
+            .await;
     }
 
     pub async fn requeue_unreclaimed(&self, now: Instant) {

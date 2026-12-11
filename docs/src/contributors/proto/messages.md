@@ -59,7 +59,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `RunningJobs` | Lists the jobs still running from an earlier session, right after the handshake. An empty list is valid | `assignments` (`assignment_id`, `kind`) (since 42) |
 | `WorkerMetrics` | Heartbeat with current load. `lifetime_left_secs` caps the [reclaim grace](jobs.md#abort-and-lost-workers) | `cpu_usage_pct`, `ram_free_mb`, `disk_speed_mbps`, `upload_speed_mbps`, `download_speed_mbps`, `build_peak_ram_mb` (since 33), `lifetime_left_secs` (since 42) |
 | `WorkerLocalStoreBloomFilterChunk` | One chunk of the store summary: a Bloom filter for store paths in a worker's local Nix store, max 1 MiB per chunk. Workers send the chunk after handshake, then resend hourly. | `bit_count`, `probe_count`, `offset`, `bits`, `is_final` |
-| `RequestJob` | Reserve one free slot of the specified kind. Unanswered requests stay open for 25 seconds as standing requests. Workers repeat this every 10 seconds while idle. | `kind` (`Flake`, `Build` or `Exec`) |
+| `RequestJob` | Reserve one free slot of the specified kind. Workers send this only to servers on protocol 74 or lower. | `kind` (`Flake`, `Build` or `Exec`) |
 | `JobLimit` | Set how many jobs of this kind the worker can receive concurrently (since 75). | `kind`, `limit` |
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |

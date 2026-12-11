@@ -25,8 +25,9 @@ use gradient_wire::types::{BuildFailureKind, FlakeStep, Job, JobKind};
 
 use super::exec::{inventory, spec, with_queued_job};
 use super::{
-    A, A_OUT, B, B_OUT, CaseShapes, D, D_OUT, SchedulerCase, Totals, ago, eval_key, failure,
-    is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build, w_network_eval,
+    A, A_OUT, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, N, N_OUT, SchedulerCase, Totals, ago,
+    eval_key, failure, is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build,
+    w_network_eval,
 };
 use crate::jobs::PendingJob;
 use crate::reclaim::Reclaimed;
@@ -2894,6 +2895,168 @@ async fn w44_a_worker_with_two_build_slots_and_a_job_limit_of_one_gets_one_build
         ]),
         sorted(vec![case.key(A).await, case.key(B).await]),
         "after 3: the raised limit hands out the other build"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_fill_a_disconnect_returns_unsent_picks_at_once() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect_reclaiming(W1, w_build().slots(2)).await;
+    case.connect(W2, w_build().slots(2)).await;
+    case.admit_startable_moves().await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 2).await;
+    case.wait_for_scheduler().await;
+    assert_eq!(
+        case.drain_picked_assignments(W1).len(),
+        2,
+        "after 1: W1 has two picks that were never sent"
+    );
+    case.check("step 1").await;
+
+    case.disconnect(W1).await;
+    let refilled = case.job_limit(W2, JobKind::Build, 2).await;
+    assert_eq!(
+        sorted(refilled.iter().map(|j| j.job_id().to_owned()).collect()),
+        sorted(vec![case.key(A).await, case.key(B).await]),
+        "after 2: the unsent picks go to W2 without waiting for the reclaim grace"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_fill_a_reclaimed_worker_with_three_jobs_and_limit_four_gets_one_more_job() {
+    let case = SchedulerCase::start(
+        shape()
+            .two(EvaluationId::now_v7())
+            .startable(C, C_OUT)
+            .startable(D, D_OUT)
+            .startable(N, N_OUT),
+    )
+    .await;
+    case.connect_reclaiming(W1, w_build().slots(4)).await;
+    case.admit_startable_moves().await;
+    let running: Vec<(String, DispatchedJobId)> = case
+        .job_limit(W1, JobKind::Build, 3)
+        .await
+        .iter()
+        .map(|j| (j.job_id().to_owned(), j.assignment_id()))
+        .collect();
+    assert_eq!(running.len(), 3, "after 1: W1 runs three builds");
+    case.disconnect(W1).await;
+    case.check("step 1").await;
+
+    case.connect_reclaiming(W1, w_build().slots(4)).await;
+    let ids: Vec<DispatchedJobId> = running.iter().map(|(_, id)| *id).collect();
+    let reclaimed = case.reclaim(W1, &ids).await;
+    assert_eq!(
+        sorted(
+            reattached_keys(&reclaimed)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        ),
+        sorted(running.iter().map(|(key, _)| key.clone()).collect()),
+        "after 2: W1 reclaims its three builds"
+    );
+    case.check("step 2").await;
+
+    let more = case.job_limit(W1, JobKind::Build, 4).await;
+    assert_eq!(more.len(), 1, "after 3: a limit of four adds one build");
+    for (key, id) in &running {
+        assert_eq!(
+            case.open_assignment(key).await.map(|row| row.id),
+            Some(*id),
+            "after 3: {key} keeps its assignment"
+        );
+        assert_eq!(case.active(key).await.as_deref(), Some(W1));
+    }
+    let mut pending = Vec::new();
+    for path in [A, B, C, D, N] {
+        let key = case.key(path).await;
+        if case.pending(&key).await {
+            pending.push(key);
+        }
+    }
+    assert_eq!(pending.len(), 1, "after 3: one build stays pending");
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_fill_a_veto_that_lifts_without_an_event_is_filled_by_the_tick() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_build()).await;
+    case.connect(W2, w_build()).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    let first = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(
+        first.iter().map(|j| j.job_id()).collect::<Vec<_>>(),
+        vec![a.as_str()],
+        "after 1: W1 gets build:A"
+    );
+    case.check("step 1").await;
+
+    case.reject(W1, &a).await;
+    case.wait_for_scheduler().await;
+    assert!(
+        case.claim_waiting_assignments(W1).await.is_empty(),
+        "after 2: the rejection hold keeps build:A from W1"
+    );
+    assert!(case.pending(&a).await, "after 2: pending(build:A)");
+    case.check("step 2").await;
+
+    case.expire_rejection_holds().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let refilled = case.claim_waiting_assignments(W1).await;
+    assert_eq!(
+        refilled.iter().map(|j| j.job_id()).collect::<Vec<_>>(),
+        vec![a.as_str()],
+        "after 3: the fill tick hands build:A to W1 without another message"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_fill_lowering_the_limit_with_assignments_in_flight_requeues_without_hold() {
+    let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
+    case.connect(W1, w_build().slots(2)).await;
+    case.connect(W2, w_build()).await;
+    case.admit_startable_moves().await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 2).await;
+    case.wait_for_scheduler().await;
+    let picked = case.drain_picked_assignments(W1);
+    assert_eq!(picked.len(), 2, "after 1: W1 has two picks in flight");
+
+    case.scheduler.update_job_limit(W1, JobKind::Build, 1).await;
+    let claimed = case.claim_picked_assignments(W1, picked).await;
+    assert_eq!(claimed.len(), 2, "after 2: both picks are sent");
+    let over = claimed[1].job_id().to_owned();
+    case.reject_over_limit(W1, &over).await;
+    case.wait_for_scheduler().await;
+    assert!(
+        case.pending(&over).await,
+        "after 2: the rejected build is pending"
+    );
+    assert!(
+        case.claim_waiting_assignments(W1).await.is_empty(),
+        "after 2: W1 runs one build against a limit of one, so the build does not come back"
+    );
+    case.check("step 2").await;
+
+    let again = case.job_limit(W1, JobKind::Build, 2).await;
+    assert_eq!(
+        again.iter().map(|j| j.job_id()).collect::<Vec<_>>(),
+        vec![over.as_str()],
+        "after 3: raising the limit hands the build back to W1"
     );
     case.check("step 3").await;
 

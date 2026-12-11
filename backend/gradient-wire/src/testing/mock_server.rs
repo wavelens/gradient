@@ -192,6 +192,7 @@ impl MockServerConn {
     pub async fn job_request(&mut self) -> Result<JobKind> {
         self.recv_until(|msg| match msg {
             ClientMessage::JobLimit { kind, limit } if limit > 0 => Some(kind),
+            ClientMessage::RequestJob { kind } => Some(kind),
             _ => None,
         })
         .await

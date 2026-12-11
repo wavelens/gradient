@@ -5,8 +5,10 @@
  */
 
 mod mock_server;
+mod old_protocol_worker;
 
 pub use mock_server::*;
+pub use old_protocol_worker::*;
 
 use tokio::net::TcpListener;
 

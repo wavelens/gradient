@@ -3082,6 +3082,7 @@ mod running_jobs_tests {
         let state = test_state(
             mock_db()
                 .append_exec_results([gradient_fixtures::mock::exec_ok()])
+                .append_query_results([vec![open.clone()]])
                 .append_query_results([vec![gradient_entity::worker_connection::Model::default()]])
                 .append_query_results([vec![open]])
                 .into_connection(),
