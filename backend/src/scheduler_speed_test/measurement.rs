@@ -300,6 +300,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "scheduler speed check, run by the unittest derivation"]
     async fn evaluation_status_polls_add_nothing_to_the_counts() {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
