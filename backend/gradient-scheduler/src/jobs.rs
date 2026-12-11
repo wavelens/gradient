@@ -551,7 +551,7 @@ impl From<&AssignmentRecord> for ClaimGate {
     }
 }
 
-struct ScoredCandidate {
+pub(crate) struct ScoredCandidate {
     total: f64,
     vetoed: bool,
     held_for_ram: bool,
@@ -944,20 +944,20 @@ impl RecordedCandidateDetail {
 }
 
 #[derive(Debug)]
-struct RecordedCandidate {
+pub(crate) struct RecordedCandidate {
     summary: DecisionCandidate,
     detail: RecordedCandidateDetail,
 }
 
 #[derive(Debug)]
-struct RecordedDecision {
+pub(crate) struct RecordedDecision {
     at: chrono::NaiveDateTime,
     worker_id: String,
     kind: i16,
     winner: Option<String>,
     worker_context: serde_json::Value,
     instance_context: serde_json::Value,
-    candidates: Vec<RecordedCandidate>,
+    pub(crate) candidates: Vec<RecordedCandidate>,
 }
 
 impl RecordedDecision {
@@ -971,6 +971,52 @@ impl RecordedDecision {
             instance_context: self.instance_context.clone(),
             candidates: self.candidates.iter().map(|c| c.summary.clone()).collect(),
         }
+    }
+}
+
+fn build_decision_candidate(record: &AssignmentRecord, job: &PendingJob) -> RecordedCandidate {
+    RecordedCandidate {
+        summary: DecisionCandidate {
+            id: DispatchedJobId::now_v7(),
+            job_id: record.job_id.clone(),
+            kind: i16::from(record.kind),
+            project: record.project,
+            derivation_build: record.derivation_build,
+            evaluation_id: record.evaluation_id,
+            pname: job.pname(),
+            score: record.score,
+            won: true,
+            queued_at: record.queued_at,
+        },
+        detail: RecordedCandidateDetail::Placed {
+            score_breakdown: record.score_breakdown.clone(),
+            job_context: record.job_context.clone(),
+        },
+    }
+}
+
+fn build_rejected_candidate_entry(
+    job_id: &str,
+    sc: &ScoredCandidate,
+    job: &PendingJob,
+) -> RecordedCandidate {
+    RecordedCandidate {
+        summary: DecisionCandidate {
+            id: DispatchedJobId::now_v7(),
+            job_id: job_id.to_owned(),
+            kind: i16::from(job.kind_disc()),
+            project: job.project_id(),
+            derivation_build: job.derivation_build(),
+            evaluation_id: job.evaluation_id(),
+            pname: job.pname(),
+            score: sc.total,
+            won: false,
+            queued_at: job.queued_at(),
+        },
+        detail: RecordedCandidateDetail::Scored {
+            score_breakdown: sc.rule_score_breakdown.clone(),
+            job_context: Box::new(sc.job_context_view(job)),
+        },
     }
 }
 
@@ -1016,14 +1062,14 @@ pub struct HigherScoringWorker<'a> {
 
 pub struct RankedCandidates {
     worker_id: String,
-    scored: Vec<(String, ScoredCandidate)>,
+    pub(crate) scored: Vec<(String, ScoredCandidate)>,
     first_job_id: Option<String>,
     rejected_job_ids: HashSet<String>,
     exec_peers: Vec<ExecPeer>,
     free_slots_by_worker: HashMap<String, u32>,
     jobs_left_to_others: HashSet<String>,
-    worker_context: serde_json::Value,
-    instance_context: serde_json::Value,
+    pub(crate) worker_context: serde_json::Value,
+    pub(crate) instance_context: serde_json::Value,
 }
 
 impl RankedCandidates {
@@ -1197,6 +1243,11 @@ impl JobTracker {
             .filter_map(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
             .filter(|&mb| mb > 0)
             .max()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_decisions(&self) -> Vec<&RecordedDecision> {
+        self.decisions.iter().collect()
     }
 
     #[cfg(test)]
@@ -1396,14 +1447,6 @@ impl JobTracker {
             };
         }
 
-        self.record_decision(
-            worker_id,
-            kind,
-            ranked.first_job_id.as_deref(),
-            &ranked.scored,
-            &ranked.worker_context,
-            &ranked.instance_context,
-        );
         ranked.rejected_job_ids = rejected;
         ranked
     }
@@ -2007,56 +2050,53 @@ impl JobTracker {
         ProjectWorkShare { by_project, total }
     }
 
-    fn record_decision(
+    pub(crate) fn record_fill_pass_candidates(
         &mut self,
         worker_id: &str,
         kind: &JobKind,
-        winner: Option<&str>,
+        winners: &[&Assignment],
         scored: &[(String, ScoredCandidate)],
         worker_context: &serde_json::Value,
         instance_context: &serde_json::Value,
     ) {
-        let candidates: Vec<RecordedCandidate> = scored
+        let mut candidates: Vec<RecordedCandidate> = winners
             .iter()
+            .map(|a| build_decision_candidate(&a.assignment_record, &a.pending))
+            .chain(scored.iter().filter_map(|(id, sc)| {
+                self.pending
+                    .get(id)
+                    .map(|job| build_rejected_candidate_entry(id, sc, job))
+            }))
             .take(CANDIDATES_PER_DECISION)
-            .filter_map(|(id, sc)| {
-                self.pending.get(id).map(|job| RecordedCandidate {
-                    summary: DecisionCandidate {
-                        id: DispatchedJobId::now_v7(),
-                        job_id: id.clone(),
-                        kind: i16::from(job.kind_disc()),
-                        project: job.project_id(),
-                        derivation_build: job.derivation_build(),
-                        evaluation_id: job.evaluation_id(),
-                        pname: job.pname(),
-                        score: sc.total,
-                        won: winner == Some(id.as_str()),
-                        queued_at: job.queued_at(),
-                    },
-                    detail: RecordedCandidateDetail::Scored {
-                        score_breakdown: sc.rule_score_breakdown.clone(),
-                        job_context: Box::new(sc.job_context_view(job)),
-                    },
-                })
-            })
             .collect();
         if candidates.is_empty() {
             return;
         }
 
-        self.push_decision(RecordedDecision {
-            at: gradient_types::now(),
-            worker_id: worker_id.to_owned(),
-            kind: i16::from(match kind {
-                JobKind::Flake => DispatchedJobKind::Eval,
-                JobKind::Build => DispatchedJobKind::Build,
-                JobKind::Exec => DispatchedJobKind::Exec,
-            }),
-            winner: winner.map(str::to_owned),
-            worker_context: worker_context.clone(),
-            instance_context: instance_context.clone(),
-            candidates,
+        let kind = i16::from(match kind {
+            JobKind::Flake => DispatchedJobKind::Eval,
+            JobKind::Build => DispatchedJobKind::Build,
+            JobKind::Exec => DispatchedJobKind::Exec,
         });
+        let winner_ids: Vec<Option<String>> = if winners.is_empty() {
+            vec![None]
+        } else {
+            winners
+                .iter()
+                .map(|a| Some(a.job_id().to_owned()))
+                .collect()
+        };
+        for winner in winner_ids {
+            self.push_decision(RecordedDecision {
+                at: gradient_types::now(),
+                worker_id: worker_id.to_owned(),
+                kind,
+                winner,
+                worker_context: worker_context.clone(),
+                instance_context: instance_context.clone(),
+                candidates: std::mem::take(&mut candidates),
+            });
+        }
     }
 
     pub fn record_placement(
@@ -2072,24 +2112,7 @@ impl JobTracker {
             winner: Some(record.job_id.clone()),
             worker_context: record.worker_context.clone(),
             instance_context: record.instance_context.clone(),
-            candidates: vec![RecordedCandidate {
-                summary: DecisionCandidate {
-                    id: DispatchedJobId::now_v7(),
-                    job_id: record.job_id.clone(),
-                    kind: i16::from(record.kind),
-                    project: record.project,
-                    derivation_build: record.derivation_build,
-                    evaluation_id: record.evaluation_id,
-                    pname: job.pname(),
-                    score: record.score,
-                    won: true,
-                    queued_at: record.queued_at,
-                },
-                detail: RecordedCandidateDetail::Placed {
-                    score_breakdown: record.score_breakdown.clone(),
-                    job_context: record.job_context.clone(),
-                },
-            }],
+            candidates: vec![build_decision_candidate(record, job)],
         });
     }
 
@@ -2923,14 +2946,24 @@ mod tests {
                 exec_peers,
                 higher_scoring_workers,
             );
-            self.assign_next_passing_candidate(
+            let assignment = self.assign_next_passing_candidate(
                 &mut ranked,
                 caps,
                 local_store,
                 higher_scoring_workers,
                 policy,
                 instance,
-            )
+            );
+            let winners: Vec<&Assignment> = assignment.iter().collect();
+            self.record_fill_pass_candidates(
+                worker_id,
+                kind,
+                &winners,
+                &ranked.scored,
+                &ranked.worker_context,
+                &ranked.instance_context,
+            );
+            assignment
         }
     }
 
@@ -4238,6 +4271,57 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_fill_pass_with_eight_winners_records_the_candidates_once() {
+        let mut tracker = JobTracker::new();
+        let peer = ProjectId::now_v7();
+        for i in 0..80 {
+            tracker.add_pending(format!("b{i}"), build_job(peer, vec![]));
+        }
+        let policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::Simple);
+        let inst = gradient_pool::score::InstanceContext::default();
+        let mut ranked = tracker.rank_jobs_of_kind(
+            "w1",
+            &ProjectAccess::AllProjects,
+            None,
+            None,
+            &JobKind::Build,
+            &*policy,
+            &inst,
+            &[],
+            &[],
+        );
+        let assignments: Vec<Assignment> = (0..8)
+            .map(|_| {
+                tracker
+                    .assign_next_passing_candidate(&mut ranked, None, None, &[], &*policy, &inst)
+                    .expect("a build is ready")
+            })
+            .collect();
+        let winners: Vec<&Assignment> = assignments.iter().collect();
+
+        tracker.record_fill_pass_candidates(
+            "w1",
+            &JobKind::Build,
+            &winners,
+            &ranked.scored,
+            &ranked.worker_context,
+            &ranked.instance_context,
+        );
+
+        let decisions = tracker.recorded_decisions();
+        assert_eq!(decisions.len(), 8);
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|d| !d.candidates.is_empty())
+                .count(),
+            1
+        );
+        assert_eq!(decisions[0].candidates.len(), CANDIDATES_PER_DECISION);
+        assert!(decisions.iter().all(|d| d.winner.is_some()));
     }
 
     #[test]

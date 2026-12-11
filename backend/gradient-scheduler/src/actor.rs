@@ -912,6 +912,7 @@ impl SchedulerCore {
                 &exec_peers,
                 &higher_scoring_workers,
             );
+            let first_pick_of_kind = picked.len();
             while picked.len() < MAX_JOBS_PER_WORKER_PER_FILL
                 && self.pool.remaining_capacity(worker, &kind) > 0
             {
@@ -937,6 +938,15 @@ impl SchedulerCore {
                 picked.push(assignment);
                 instance = Arc::new(self.with_live_transfers(&instance));
             }
+            let winners: Vec<&Assignment> = picked[first_pick_of_kind..].iter().collect();
+            self.tracker.record_fill_pass_candidates(
+                worker,
+                &kind,
+                &winners,
+                &ranked.scored,
+                &ranked.worker_context,
+                &ranked.instance_context,
+            );
         }
         picked
     }
@@ -3329,6 +3339,28 @@ mod tests {
 
         assert_eq!(received(&mut assignments).len(), 3);
         assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
+    }
+
+    #[test]
+    fn a_fill_of_three_builds_records_three_decisions_and_one_candidate_list() {
+        let mut core = core_with_a_128_gb_worker();
+        for _ in 0..10 {
+            pending_heavy_build(&mut core, 1_000);
+        }
+        core.pool.set_job_limit("w1", &JobKind::Build, 3);
+
+        let picked = core.assign_pending_jobs("w1", &InstanceContext::default());
+
+        assert_eq!(picked.len(), 3);
+        let decisions = core.tracker.recorded_decisions();
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|d| !d.candidates.is_empty())
+                .count(),
+            1
+        );
     }
 
     #[test]
