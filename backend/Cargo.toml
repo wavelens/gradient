@@ -312,3 +312,5 @@ gradient-web       = { workspace = true }
 
 [dev-dependencies]
 gradient-fixtures = { workspace = true }
+gradient-test-support = { workspace = true }
+gradient-wire = { workspace = true }

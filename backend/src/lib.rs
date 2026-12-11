@@ -217,3 +217,6 @@ mod tests {
         assert!(!d.contains("gradient_web="));
     }
 }
+
+#[cfg(test)]
+mod scheduler_speed_test;
