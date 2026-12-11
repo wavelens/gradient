@@ -345,6 +345,17 @@ impl Scheduler {
             .flatten()
     }
 
+    pub async fn dispatched_job(
+        &self,
+        job_id: &str,
+    ) -> Option<(String, gradient_types::ids::DispatchedJobId)> {
+        let job_id = job_id.to_owned();
+        self.call(|reply| SchedulerMsg::ActiveJobWorker { job_id, reply })
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub async fn owns_dispatch(
         &self,
         worker: &str,

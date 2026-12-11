@@ -670,21 +670,56 @@ impl SchedulerCase {
         if !self.owns_remembered(worker, key).await {
             return;
         }
-        let mut derivations = derivations;
-        if let Some(PendingJob::Eval(job)) = self.scheduler.active_job(key).await {
-            for reported in &mut derivations {
-                *reported = self
-                    .upload_reported_derivation_as_evaluation_project_worker(
-                        job.project_id,
-                        reported,
-                    )
-                    .await;
-            }
+        let mut uploaded = Vec::with_capacity(derivations.len());
+        for reported in &derivations {
+            uploaded.push(self.upload_drv(key, reported).await);
         }
         let _ = self
             .scheduler
-            .handle_eval_result(key, derivations, Vec::new(), Vec::new())
+            .handle_eval_result(key, uploaded, Vec::new(), Vec::new())
             .await;
+    }
+
+    pub async fn upload_drv(
+        &self,
+        key: &str,
+        reported: &DiscoveredDerivation,
+    ) -> DiscoveredDerivation {
+        match self.scheduler.active_job(key).await {
+            Some(PendingJob::Eval(job)) => {
+                self.upload_reported_derivation_as_evaluation_project_worker(
+                    job.project_id,
+                    reported,
+                )
+                .await
+            }
+            _ => reported.clone(),
+        }
+    }
+
+    pub async fn eval_result(
+        &self,
+        key: &str,
+        derivations: Vec<DiscoveredDerivation>,
+    ) -> anyhow::Result<()> {
+        let Some(PendingJob::Eval(job)) = self.scheduler.active_job(key).await else {
+            anyhow::bail!("{key} is no active evaluation job");
+        };
+        self.scheduler
+            .handle_eval_result(key, derivations, Vec::new(), Vec::new())
+            .await?;
+        if self.evaluation(job.evaluation_id).await.status != EvaluationStatus::Failed {
+            return Ok(());
+        }
+        let failure = self
+            .messages(job.evaluation_id)
+            .await
+            .into_iter()
+            .rfind(|message| {
+                message.level == gradient_entity::evaluation_message::MessageLevel::Error
+            })
+            .map_or_else(|| "the evaluation failed".to_owned(), |m| m.message);
+        Err(anyhow::anyhow!(failure))
     }
 
     pub async fn assert_report_eval_result_matches_seeded_derivations_and_row_count_unchanged(

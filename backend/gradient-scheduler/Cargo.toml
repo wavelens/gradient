@@ -23,6 +23,7 @@ gradient-core = { workspace = true }
 gradient-ci = { workspace = true }
 gradient-graph = { workspace = true }
 gradient-sources = { workspace = true }
+gradient-storage = { workspace = true }
 gradient-sops = { workspace = true }
 gradient-db = { workspace = true }
 gradient-types = { workspace = true }

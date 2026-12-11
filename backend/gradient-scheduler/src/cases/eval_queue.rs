@@ -17,17 +17,18 @@ use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::ids::{CacheId, EvaluationId};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_graph::NarCommit;
+use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
 use gradient_types::vec_to_hex;
 use gradient_types::waiting_reason::{EvalCapability, UnmetRequirement, WaitingReason};
 use gradient_wire::types::{
-    BuildFailureKind, FlakeInputOverride, FlakeJob, FlakeSource, FlakeStep, InputUpdateSpec,
-    JobKind,
+    BuildFailureKind, DiscoveredDerivation, FlakeInputOverride, FlakeJob, FlakeSource, FlakeStep,
+    InputUpdateSpec, JobKind,
 };
 
 use super::{
     A, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, S_OUT, SchedulerCase, X86,
-    ago, attr_of, drv_nar, eval_key, failure, output_nar, store_path, w_all, w_build, w_eval,
-    w_network, w_network_eval, w_network_secrets, with_references,
+    ago, attr_of, drv, drv_nar, eval_key, failure, output_nar, store_path, w_all, w_build, w_eval,
+    w_network, w_network_eval, w_network_secrets, with_attr, with_output, with_references,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -2112,6 +2113,114 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
         "after 2: sb(A).status"
     );
     case.check("step 2").await;
+
+    case.finish().await;
+}
+
+async fn evaluating_derivations_on(
+    case: &SchedulerCase,
+    worker: &str,
+    evaluation: EvaluationId,
+) -> String {
+    let key = eval_key(evaluation);
+    case.evalrun(worker, evaluation).await;
+    case.advance_evaluation(worker, &key, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    key
+}
+
+fn drv_file(path: &str, out: &str) -> DerivationFileFromReportedFacts {
+    DerivationFileFromReportedFacts::from_reported_derivation_facts(&with_attr(
+        with_output(drv(path, &[]), out),
+        &attr_of(path),
+    ))
+}
+
+fn with_inline_bytes(file: &DerivationFileFromReportedFacts, bytes: &[u8]) -> DiscoveredDerivation {
+    DiscoveredDerivation {
+        drv_bytes: Some(bytes.to_vec()),
+        ..file.derivation.clone()
+    }
+}
+
+fn base_and_hash(reported: &DiscoveredDerivation) -> (String, String) {
+    let base = reported
+        .drv_path
+        .trim_start_matches("/nix/store/")
+        .to_owned();
+    let hash = base
+        .split_once('-')
+        .expect("a store path base")
+        .0
+        .to_owned();
+    (base, hash)
+}
+
+#[tokio::test]
+async fn an_inline_drv_batch_is_recorded_without_an_upload() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let file = drv_file(A, A_OUT);
+    let reported = with_inline_bytes(&file, &file.text);
+    let (base, hash) = base_and_hash(&reported);
+
+    case.eval_result(&key, vec![reported]).await.unwrap();
+    assert!(
+        case.cached_path(&hash).await.is_some(),
+        "the drv file is stored"
+    );
+    case.upstream_probed(&[&base]).await;
+    assert_eq!(case.sb(&base).await.status, BuildStatus::Queued);
+    case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn inline_drv_bytes_that_do_not_hash_to_the_path_fail_the_batch() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let tampered = with_inline_bytes(&drv_file(A, A_OUT), &drv_file(B, B_OUT).text);
+    let (_, hash) = base_and_hash(&tampered);
+
+    let error = case.eval_result(&key, vec![tampered]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not match its path"),
+        "{error:#}"
+    );
+    assert!(case.cached_path(&hash).await.is_none());
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_oversized_drv_without_drv_bytes_still_needs_the_uploaded_file() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().evalq(e1).evalq(e2).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let oversized_without_bytes = drv_file(A, A_OUT).derivation;
+    let (base, hash) = base_and_hash(&oversized_without_bytes);
+
+    let error = case
+        .eval_result(&key, vec![oversized_without_bytes.clone()])
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("was not uploaded or does not match its path"),
+        "{error:#}"
+    );
+
+    let key = evaluating_derivations_on(&case, W2, e2).await;
+    case.upload_drv(&key, &oversized_without_bytes).await;
+    case.eval_result(&key, vec![oversized_without_bytes])
+        .await
+        .unwrap();
+    assert!(case.cached_path(&hash).await.is_some());
+    assert_eq!(case.db.derivation(&base).await.hash, hash);
 
     case.finish().await;
 }

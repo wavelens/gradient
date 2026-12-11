@@ -66,6 +66,7 @@ impl Scheduler {
             warnings: Vec::new(),
             errors: failed.iter().map(shard_error).collect(),
             continuation: None,
+            inline_drv_nar_commits: Vec::new(),
         };
         if let Err(e) = self.graph.record(batch).await {
             warn!(%evaluation, error = %e, "recording the errors of failed shards failed");

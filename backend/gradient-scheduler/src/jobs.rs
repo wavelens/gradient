@@ -2371,6 +2371,12 @@ impl JobTracker {
         self.active.get(job_id).map(|a| &a.job)
     }
 
+    pub fn active_worker_and_dispatch(&self, job_id: &str) -> Option<(String, DispatchedJobId)> {
+        self.active
+            .get(job_id)
+            .map(|a| (a.worker.clone(), a.assignment_id))
+    }
+
     pub fn active_job_missing_nar_size(&self, job_id: &str) -> Option<u64> {
         self.active.get(job_id).and_then(|a| a.missing_nar_size)
     }

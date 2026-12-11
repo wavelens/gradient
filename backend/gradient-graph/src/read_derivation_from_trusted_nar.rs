@@ -9,7 +9,7 @@ use gradient_db::store_path_content_variant_reader_choice::trusted_content_varia
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
 use gradient_storage::NarStore;
 use gradient_types::*;
-use gradient_util::nar::single_file_nar_frame;
+use gradient_util::nar::{single_file_nar, single_file_nar_frame};
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use gradient_wire::types::DiscoveredDerivation;
 use harmonia_store_content_address::ContentAddress;
@@ -47,6 +47,10 @@ impl StorePathVerifiedDerivationRecord {
 
     pub fn verified_derivation_file_bytes(&self) -> &[u8] {
         &self.verified_derivation_file_bytes
+    }
+
+    pub fn text_content_address(&self) -> String {
+        ContentAddress::Text(Sha256::digest(&self.verified_derivation_file_bytes)).to_string()
     }
 }
 
@@ -302,6 +306,21 @@ async fn read_trusted_derivation_nar(
         .read_to_end(&mut nar)
         .await?;
     Ok(Some(nar))
+}
+
+pub fn verify_inline_derivation_nar_against_store_path(
+    mapper: &StorePathMapper,
+    drv_path: &str,
+    drv_bytes: &[u8],
+) -> anyhow::Result<(StorePathVerifiedDerivationRecord, Vec<u8>)> {
+    let stored = StorePath::parse_stored(drv_path)?;
+    anyhow::ensure!(
+        stored.is_derivation(),
+        "{drv_path} is not a derivation file"
+    );
+    let nar = single_file_nar(drv_bytes, false);
+    let record = verify_derivation_nar_against_store_path(mapper, &stored, drv_path, &nar)?;
+    Ok((record, nar))
 }
 
 fn verify_derivation_nar_against_store_path(

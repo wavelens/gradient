@@ -361,6 +361,7 @@ async fn add_batches(
                 warnings: vec![],
                 errors: vec![],
                 continuation: None,
+                inline_drv_nar_commits: Vec::new(),
             })
             .await
             .map_err(|e| {

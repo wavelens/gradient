@@ -283,6 +283,39 @@ where
     Ok(fetchable)
 }
 
+static QUEUE_BUILDS_FOR_STORED_SOURCES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT db.derivation FROM derivation_input_source s \
+         JOIN derivation_build db ON db.derivation = s.derivation \
+         WHERE s.hash = ANY($1::text[]) AND db.status = {created}",
+        created = crate::sql::status::from(BuildStatus::QUEUE),
+    )
+});
+
+crate::sql_lazy! {
+    QUEUE_BUILDS_FOR_STORED_SOURCES_QUERY = || QUEUE_BUILDS_FOR_STORED_SOURCES.as_str(),
+        params = [CachedPathHashes(64)];
+}
+
+pub async fn queue_builds_for_stored_sources(
+    ctx: &crate::DbContext,
+    landed_hashes: &[String],
+) -> Result<Vec<TransitionChange>, DbErr> {
+    if landed_hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let txn = ctx.worker_db.begin().await?;
+    let rows = txn
+        .query_all_raw(QUEUE_BUILDS_FOR_STORED_SOURCES_QUERY.bind([landed_hashes.to_vec().into()]))
+        .await?;
+    let lock = lock_shared_builds(&txn, &returned_derivations(rows)).await?;
+    let changes = promote(lock.txn, &lock.derivations).await?;
+    txn.commit().await?;
+
+    Ok(changes)
+}
+
 pub async fn lost_fetchability(lock: &SharedBuildLock<'_>) -> Result<Vec<TransitionChange>, DbErr> {
     let MarkedUnfetchable {
         marked,

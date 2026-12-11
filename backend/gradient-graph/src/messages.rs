@@ -62,6 +62,7 @@ pub struct RecordBatch {
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
     pub continuation: Option<ExecJobId>,
+    pub inline_drv_nar_commits: Vec<NarCommit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

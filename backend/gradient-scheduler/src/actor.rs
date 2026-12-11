@@ -356,6 +356,10 @@ pub enum SchedulerMsg {
         job_id: String,
         reply: RpcReplyPort<Option<PendingJob>>,
     },
+    ActiveJobWorker {
+        job_id: String,
+        reply: RpcReplyPort<Option<(String, DispatchedJobId)>>,
+    },
     MarkEvaluationJobReportBatchLost {
         job_id: String,
         evaluation_id: EvaluationId,
@@ -555,6 +559,7 @@ impl SchedulerMsg {
             Self::Prioritize { .. } => "Prioritize",
             Self::CancelJobs { .. } => "CancelJobs",
             Self::ActiveJob { .. } => "ActiveJob",
+            Self::ActiveJobWorker { .. } => "ActiveJobWorker",
             Self::MarkEvaluationJobReportBatchLost { .. } => "MarkEvaluationJobReportBatchLost",
             Self::ActiveBuildDispatch { .. } => "ActiveBuildDispatch",
             Self::AcceptFirstActiveBuildOutputReport { .. } => "AcceptFirstActiveBuildOutputReport",
@@ -2255,6 +2260,9 @@ impl CoreActor {
             }
             SchedulerMsg::ActiveJob { job_id, reply } => {
                 let _ = reply.send(core.tracker.active_job(&job_id).cloned());
+            }
+            SchedulerMsg::ActiveJobWorker { job_id, reply } => {
+                let _ = reply.send(core.tracker.active_worker_and_dispatch(&job_id));
             }
             SchedulerMsg::MarkEvaluationJobReportBatchLost {
                 job_id,

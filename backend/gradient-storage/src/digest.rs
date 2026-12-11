@@ -158,13 +158,23 @@ impl ServerComputedNarAndCompressedFileHashesAndSizes {
     }
 }
 
+pub async fn compress_nar_and_compute_hashes_and_sizes(
+    nar: &[u8],
+) -> Result<(Vec<u8>, ServerComputedNarAndCompressedFileHashesAndSizes), VerifyError> {
+    let compressed = zstd::encode_all(nar, 0).map_err(|e| VerifyError::Store(e.into()))?;
+    let hashes =
+        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed)
+            .await?;
+    Ok((compressed, hashes))
+}
+
 #[cfg(feature = "testing")]
 pub fn compress_nar_bytes_and_verify_stream(
     nar: &[u8],
 ) -> ServerComputedNarAndCompressedFileHashesAndSizes {
-    let compressed =
-        zstd::encode_all(nar, 0).expect("zstd compression of the in-memory byte slice");
-    verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed)
+    futures::executor::block_on(compress_nar_and_compute_hashes_and_sizes(nar))
+        .expect("Honest claims pass the verifier")
+        .1
 }
 
 #[cfg(feature = "testing")]
@@ -176,14 +186,16 @@ pub fn compress_nar_bytes_as_two_zstd_frames_and_verify_hashes_and_sizes(
         zstd::encode_all(head, 0).expect("zstd compression of the in-memory byte slice");
     compressed
         .extend(zstd::encode_all(tail, 0).expect("zstd compression of the in-memory byte slice"));
-    verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed)
+    futures::executor::block_on(
+        verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(nar, &compressed),
+    )
+    .expect("Honest claims pass the verifier")
 }
 
-#[cfg(feature = "testing")]
-fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
+async fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
     nar: &[u8],
     compressed: &[u8],
-) -> ServerComputedNarAndCompressedFileHashesAndSizes {
+) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
     let claimed = ClientClaimedNarUploadHashesAndSizes {
         file_hash: &file_hash_sri(compressed),
         file_size: compressed.len() as u64,
@@ -192,10 +204,7 @@ fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
         claimed_store_path_references: &[],
         uploaded_nar_with_stated_content_address_to_check: None,
     };
-    futures::executor::block_on(verify_zstd_nar_stream_sha256_and_sizes_against_claims(
-        compressed, &claimed,
-    ))
-    .expect("Honest claims pass the verifier")
+    verify_zstd_nar_stream_sha256_and_sizes_against_claims(compressed, &claimed).await
 }
 
 struct Sha256AndByteCountReaderWithClaimedSizeLimit<R> {

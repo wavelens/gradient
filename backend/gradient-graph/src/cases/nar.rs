@@ -1226,3 +1226,31 @@ async fn a_repeated_push_hold_with_a_missing_reference_retracts_fetchability() {
     case.zero_drift("step 2").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn a_build_waits_for_its_input_sources_to_be_stored() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .input_source(&format!("{SOURCE}-src")),
+    )
+    .await;
+    assert_eq!(
+        case.status(A).await,
+        Created,
+        "after 0: sb(A) waits for its source"
+    );
+
+    case.commit_nar(nar(SOURCE, "src")).await;
+    assert_eq!(case.status(A).await, Queued, "after 1: sb(A)");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}

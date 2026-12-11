@@ -605,19 +605,31 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
 async fn write_record_batch_group_in_own_transaction(
     myself: &ActorRef<GraphMsg>,
     st: &GraphState,
-    group: RecordBatch,
+    mut group: RecordBatch,
     replies: Vec<Reply<RecordReport>>,
 ) {
+    group
+        .inline_drv_nar_commits
+        .sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
+    group
+        .inline_drv_nar_commits
+        .dedup_by(|a, b| a.store_path == b.store_path);
+    let existing_object_keys =
+        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &group.inline_drv_nar_commits)
+            .await;
     let group_ref = &group;
     let limits = GraphWriterTransactionLimits::for_message_kind("record");
     let outcome = transact(&st.ctx, limits, move |scoped| async move {
-        record_one(&scoped, group_ref).await
+        record_one(&scoped, group_ref, existing_object_keys).await
     })
     .await;
     st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
 
     match outcome {
-        Ok(report) => {
+        Ok((report, committed)) => {
+            for (commit, done) in group.inline_drv_nar_commits.iter().zip(&committed) {
+                nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, commit, done).await;
+            }
             record::after_commit(&st.ctx, myself, &group, &report).await;
             for reply in replies {
                 let _ = reply.send(Ok(report.clone()));
@@ -755,6 +767,9 @@ fn merge_queued(
                 group.derivations.extend(batch.derivations);
                 group.warnings.extend(batch.warnings);
                 group.errors.extend(batch.errors);
+                group
+                    .inline_drv_nar_commits
+                    .extend(batch.inline_drv_nar_commits);
                 replies.push(reply);
             }
             None => groups.push((batch, vec![reply])),
@@ -772,8 +787,18 @@ fn escalate_retryable<T>(outcome: anyhow::Result<T>) -> anyhow::Result<anyhow::R
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
-async fn record_one(scoped: &DbContext, batch: &RecordBatch) -> anyhow::Result<RecordReport> {
-    record::apply_batch(scoped, batch).await
+async fn record_one(
+    scoped: &DbContext,
+    batch: &RecordBatch,
+    existing_object_keys: &HashSet<String>,
+) -> anyhow::Result<(RecordReport, Vec<NarCommitted>)> {
+    let committed = if batch.inline_drv_nar_commits.is_empty() {
+        Vec::new()
+    } else {
+        nar::commit_batch(scoped, &batch.inline_drv_nar_commits, existing_object_keys).await?
+    };
+    let report = record::apply_batch(scoped, batch).await?;
+    Ok((report, committed))
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(nars = commits.len()))]
@@ -834,6 +859,17 @@ async fn claim_landed_paths(
     .await;
     if let Err(e) = escalate_retryable(claimed)? {
         warn!(error = %e, paths = hashes.len(), "committed paths stay unclaimed until their next record or commit");
+    }
+
+    let promoted_builds = in_savepoint(scoped, |inner| async move {
+        let changes =
+            gradient_db::graph::can_start::queue_builds_for_stored_sources(&inner, hashes).await?;
+        gradient_db::status::emit_transition_effects(&inner, &changes).await?;
+        Ok(())
+    })
+    .await;
+    if let Err(e) = escalate_retryable(promoted_builds)? {
+        warn!(error = %e, paths = hashes.len(), "Builds that wait for these input sources stay Created until the next repair of the start gate");
     }
 
     Ok(())
@@ -1125,6 +1161,7 @@ mod tests {
             evaluation,
             task,
             continuation,
+            inline_drv_nar_commits: Vec::new(),
             derivations: paths
                 .iter()
                 .map(|path| {

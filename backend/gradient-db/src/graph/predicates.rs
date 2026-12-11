@@ -14,6 +14,15 @@ pub fn drv_present_predicate(alias: &str) -> String {
     )
 }
 
+pub fn inputs_cached_predicate(alias: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM derivation_input_source input_source \
+         WHERE input_source.derivation = {alias}.derivation \
+           AND NOT EXISTS (SELECT 1 FROM cached_path stored_source \
+                           WHERE stored_source.hash = input_source.hash))"
+    )
+}
+
 pub fn drv_nar_absent_predicate(alias: &str) -> String {
     format!("NOT {}", drv_present_predicate(alias))
 }
@@ -407,9 +416,11 @@ pub fn gates_predicate(alias: &str) -> String {
     AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation)
     AND {alias}.wanted
     AND ({alias}.cache_available
-         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present} AND NOT {withdrawn})))"#,
+         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present} AND {inputs_cached}
+             AND NOT {withdrawn})))"#,
         walked = walked_predicate(alias),
         drv_present = drv_present_predicate(alias),
+        inputs_cached = inputs_cached_predicate(alias),
         withdrawn = probe_answer_withdrawn(alias),
     )
 }
@@ -1096,10 +1107,14 @@ mod tests {
         };
         let shape = gradient_fixtures::shape::shape()
             .evaluation(gradient_entity::ids::EvaluationId::now_v7());
-        let shape = ["1", "4", "5", "6", "9", "a"]
+        let shape = ["1", "4", "5", "6", "9", "a", "c", "f"]
             .into_iter()
             .fold(shape, ready_shape);
         let db = shape
+            .derivation(&path("a"))
+            .input_source(&format!("{}-src", "b".repeat(32)))
+            .derivation(&path("c"))
+            .add_input_source_and_cache_path(&format!("{}-src", "d".repeat(32)))
             .derivation(&path("2"))
             .job()
             .drv_cached()
@@ -1138,15 +1153,17 @@ mod tests {
         .await;
         db.execute(&format!(
             "UPDATE derivation_build SET probed_at = NULL WHERE derivation = '{}'",
-            db.id_of(&path("a")).await,
+            db.id_of(&path("f")).await,
         ))
         .await;
 
         let gated = derivation_ids_matching(&db, &gates_predicate("db")).await;
         let promotable = derivation_ids_matching(&db, &promotable_predicate("db")).await;
         let (ready, cached, queued) = (path("1"), path("8"), path("9"));
-        let expected_gated = ids_of(&db, &[&ready, &cached, &queued]).await;
-        let expected_promotable = ids_of(&db, &[&ready, &cached]).await;
+        let ready_with_stored_source = path("c");
+        let expected_gated =
+            ids_of(&db, &[&ready, &cached, &queued, &ready_with_stored_source]).await;
+        let expected_promotable = ids_of(&db, &[&ready, &cached, &ready_with_stored_source]).await;
         db.finish().await;
 
         assert_eq!(gated, expected_gated);
