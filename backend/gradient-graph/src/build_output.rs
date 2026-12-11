@@ -73,7 +73,7 @@ WHERE dispatched_job = ANY($1::uuid[]) AND outcome = 0 AND outputs_reported_at I
 pub(crate) async fn write_build_outputs(
     scoped: &DbContext,
     reports: &[QueuedBuildOutput],
-) -> Result<Vec<DerivationId>> {
+) -> Result<Vec<(DerivationBuildId, DerivationId)>> {
     let open = load_open_report_builds(scoped, reports).await?;
     if open.is_empty() {
         return Ok(Vec::new());
@@ -91,7 +91,7 @@ pub(crate) async fn write_build_outputs(
 
     Ok(open
         .iter()
-        .map(|(_, shared_build)| shared_build.derivation)
+        .map(|(_, shared_build)| (shared_build.id, shared_build.derivation))
         .collect())
 }
 

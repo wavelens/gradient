@@ -11,6 +11,7 @@
 //! `blocking_deps` must not get a `CHECK (blocking_deps >= 0)` constraint.
 //! A ripple is passing through intermediate values inside its own transaction.
 
+mod early;
 mod fetchable;
 mod lock;
 mod need;
@@ -19,6 +20,9 @@ mod repair;
 #[cfg(test)]
 mod test_rows;
 
+pub use early::{
+    MAX_PARENT_BUILDS_PER_BATCH, ParentWithPendingInput, find_startable_parent_builds,
+};
 pub use fetchable::{
     FetchableStatusChangesAndNewlyMarkedDerivations, advance_fetchable, became_fetchable,
     lost_fetchability, queue_builds_for_stored_sources, seed_blocking_deps,

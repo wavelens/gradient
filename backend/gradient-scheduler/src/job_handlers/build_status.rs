@@ -133,7 +133,7 @@ impl Scheduler {
             })
             .await;
         let logs = match recorded {
-            Ok(logs) => logs,
+            Ok(reply) => reply.substitute_logs,
             Err(e) => {
                 self.cast(
                     SchedulerMsg::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure {

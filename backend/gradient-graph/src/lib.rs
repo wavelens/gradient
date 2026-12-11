@@ -360,10 +360,10 @@ impl Graph {
     pub async fn queue_build_output(
         &self,
         report: QueuedBuildOutput,
-    ) -> anyhow::Result<Vec<SubstituteLog>> {
+    ) -> anyhow::Result<BuildOutputReportReply> {
         #[cfg(feature = "stub")]
         if self.stub {
-            return Ok(Vec::new());
+            return Ok(BuildOutputReportReply::default());
         }
         self.call(|reply| GraphMsg::BuildOutput(report, reply))
             .await

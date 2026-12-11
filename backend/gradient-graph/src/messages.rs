@@ -6,11 +6,13 @@
 
 use chrono::NaiveDateTime;
 use gradient_db::exec_jobs::run_again::RunRefusal;
+use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
 };
 use gradient_db::graph::repair::RepairScope;
 pub use gradient_db::scheduling::build_claim::{BatchClaimResult, BuildClaim, BuildClaimResult};
+use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 pub use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_db::status::BuildRefusal;
 pub use gradient_db::status::SubstituteLog;
@@ -179,6 +181,13 @@ pub struct QueuedBuildOutput {
     pub outputs: Vec<BuildOutput>,
     pub metrics: Option<BuildMetrics>,
     pub substituted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildOutputReportReply {
+    pub substitute_logs: Vec<SubstituteLog>,
+    pub parent_builds_ready_to_assign: Vec<ParentWithPendingInput>,
+    pub parent_input_closures: Vec<ClosureQueryRow>,
 }
 
 #[derive(Debug, Clone)]

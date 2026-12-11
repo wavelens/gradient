@@ -17,7 +17,9 @@ use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
-use gradient_db::graph::can_start::{SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK};
+use gradient_db::graph::can_start::{
+    ParentWithPendingInput, SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK,
+};
 use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
 };
@@ -1678,6 +1680,55 @@ fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape 
         .build_status(BuildStatus::Building)
         .attempt(AttemptOutcome::Running, None)
         .open_assignment()
+}
+
+#[tokio::test]
+async fn an_output_report_returns_the_parent_waiting_only_on_it() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        chain(e1)
+            .derivation(B)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .open_assignment(),
+    )
+    .await;
+    let (a, a_build, b) = (
+        case.db.id_of(A).await,
+        case.sb(A).await.id,
+        case.db.id_of(B).await,
+    );
+
+    let reply = case
+        .graph
+        .queue_build_output(QueuedBuildOutput {
+            shared_build: case.sb(B).await.id,
+            dispatched_job: case.open_assignment(B).await.expect("a dispatch").id,
+            outputs: vec![reported_output(B_OUT, "b")],
+            metrics: None,
+            substituted: false,
+        })
+        .await
+        .expect("the build output report is written");
+
+    assert_eq!(
+        reply.parent_builds_ready_to_assign,
+        vec![ParentWithPendingInput {
+            derivation: a,
+            derivation_build: a_build,
+            pending_input: b,
+        }]
+    );
+    let closure_hashes: BTreeSet<&str> = reply
+        .parent_input_closures
+        .iter()
+        .map(|row| {
+            assert_eq!(row.build, a, "{row:?}");
+            row.hash.as_str()
+        })
+        .collect();
+    assert!(closure_hashes.contains(B_OUT), "{closure_hashes:?}");
+    case.finish().await;
 }
 
 #[tokio::test]

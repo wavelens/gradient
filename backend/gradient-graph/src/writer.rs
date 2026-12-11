@@ -12,11 +12,13 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_db::DbContext;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
+use gradient_db::graph::can_start::{ParentWithPendingInput, find_startable_parent_builds};
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
 use gradient_db::graph::repair::{
     RepairReport, RepairScope, RepairStep, log_repair_progress, next_repair_step,
 };
 use gradient_db::scheduling::build_claim::claim_build_batch;
+use gradient_db::scheduling::build_input_closure::{ClosureQueryRow, load_input_closure_paths};
 use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
@@ -35,10 +37,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    BatchClaimResult, BuildClaim, BuildCompleted, BuildStart, CachedNarAddedToStore, ClusterClaim,
-    DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput,
-    RecordBatch, RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport,
-    UpstreamHit,
+    BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildStart,
+    CachedNarAddedToStore, ClusterClaim, DemoteReport, Demotion, GcReport, GcRequest, NarCommit,
+    NarCommitted, QueuedBuildOutput, RecordBatch, RecordReport, RequeueScope, SubstituteLog,
+    Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
 use crate::{build_output, claims, demote, gc, nar, requeue, transition};
@@ -166,7 +168,7 @@ pub enum GraphMsg {
         reply: Reply<bool>,
     },
     BuildStarted(BuildStart),
-    BuildOutput(QueuedBuildOutput, Reply<Vec<SubstituteLog>>),
+    BuildOutput(QueuedBuildOutput, Reply<BuildOutputReportReply>),
     BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
     Flush,
     RunNextMaintenanceUnit,
@@ -185,7 +187,7 @@ pub struct GraphState {
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
-    build_outputs: Vec<(QueuedBuildOutput, Reply<Vec<SubstituteLog>>)>,
+    build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
@@ -800,33 +802,43 @@ async fn write_queued_probe_answers_in_one_transaction_and_reply(
 
 async fn write_queued_build_reports_and_check_completion(
     st: &GraphState,
-    queued: Vec<(QueuedBuildOutput, Reply<Vec<SubstituteLog>>)>,
+    queued: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
 ) {
     let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
     let reports_ref = &reports;
     let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
-        let derivations = build_output::write_build_outputs(&scoped, reports_ref).await?;
-        complete_reported_builds(
+        let written_build_id_pairs =
+            build_output::write_build_outputs(&scoped, reports_ref).await?;
+        let derivations: Vec<DerivationId> = written_build_id_pairs
+            .iter()
+            .map(|(_, derivation)| *derivation)
+            .collect();
+        let parents = find_startable_parent_builds(&scoped.worker_db, &derivations).await?;
+        let early_derivation_ids: Vec<DerivationId> =
+            parents.iter().map(|parent| parent.derivation).collect();
+        let input_closure_rows =
+            load_input_closure_paths(&scoped.worker_db, &early_derivation_ids).await?;
+        let substitute_logs = complete_reported_builds(
             &scoped,
             &derivations,
             CompletionCheckBuildSet::BuildsWithReportedOutputs,
         )
-        .await
+        .await?;
+        Ok(split_batch_result_into_replies(
+            reports_ref,
+            &written_build_id_pairs,
+            substitute_logs,
+            parents,
+            input_closure_rows,
+        ))
     })
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
     match result {
-        Ok(logs) => {
-            let mut substitute_logs_by_build_id: HashMap<_, _> = logs
-                .into_iter()
-                .map(|log| (log.shared_build, log))
-                .collect();
-            for (report, reply) in reports.iter().zip(replies) {
-                let logs = substitute_logs_by_build_id
-                    .remove(&report.shared_build)
-                    .into_iter();
-                let _ = reply.send(Ok(logs.collect()));
+        Ok(report_replies) => {
+            for (reply, report_reply) in replies.into_iter().zip(report_replies) {
+                let _ = reply.send(Ok(report_reply));
             }
         }
         Err(e) => {
@@ -835,6 +847,59 @@ async fn write_queued_build_reports_and_check_completion(
             }
         }
     }
+}
+
+fn split_batch_result_into_replies(
+    reports: &[QueuedBuildOutput],
+    written_build_id_pairs: &[(DerivationBuildId, DerivationId)],
+    substitute_logs: Vec<SubstituteLog>,
+    parents: Vec<ParentWithPendingInput>,
+    input_closure_rows: Vec<ClosureQueryRow>,
+) -> Vec<BuildOutputReportReply> {
+    let derivation_id_by_build_id: HashMap<DerivationBuildId, DerivationId> =
+        written_build_id_pairs.iter().copied().collect();
+    let mut substitute_logs_by_build_id: HashMap<_, _> = substitute_logs
+        .into_iter()
+        .map(|log| (log.shared_build, log))
+        .collect();
+    let mut parents_by_pending_input: HashMap<DerivationId, Vec<ParentWithPendingInput>> =
+        HashMap::new();
+    for parent in parents {
+        parents_by_pending_input
+            .entry(parent.pending_input)
+            .or_default()
+            .push(parent);
+    }
+    let mut input_rows_by_build: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
+    for row in input_closure_rows {
+        input_rows_by_build.entry(row.build).or_default().push(row);
+    }
+
+    reports
+        .iter()
+        .map(|report| {
+            let parent_builds_ready_to_assign = derivation_id_by_build_id
+                .get(&report.shared_build)
+                .and_then(|derivation| parents_by_pending_input.remove(derivation))
+                .unwrap_or_default();
+            let parent_input_closures = parent_builds_ready_to_assign
+                .iter()
+                .flat_map(|parent| {
+                    input_rows_by_build
+                        .remove(&parent.derivation)
+                        .unwrap_or_default()
+                })
+                .collect();
+            BuildOutputReportReply {
+                substitute_logs: substitute_logs_by_build_id
+                    .remove(&report.shared_build)
+                    .into_iter()
+                    .collect(),
+                parent_builds_ready_to_assign,
+                parent_input_closures,
+            }
+        })
+        .collect()
 }
 
 async fn complete_reported_builds(

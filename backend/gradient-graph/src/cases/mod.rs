@@ -864,6 +864,7 @@ impl Case {
             })
             .await
             .expect("the build output report is written")
+            .substitute_logs
     }
 
     pub async fn build_completed(&self, path: &str) -> Option<SubstituteLog> {
