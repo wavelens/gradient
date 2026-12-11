@@ -53,7 +53,7 @@ use gradient_test_support::state::TestState;
 use gradient_types::{BuildArgs, RuntimeConfig};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::telemetry::MinuteStats;
-use gradient_wire::types::GradientCapabilities;
+use gradient_wire::types::{GradientCapabilities, JobKind};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tempfile::NamedTempFile;
@@ -104,6 +104,13 @@ struct Session {
     project_access: ProjectAccess,
     last_seen: Arc<AtomicI64>,
     jobs: HashMap<String, SessionJob>,
+    sent_ready_jobs: HashMap<JobKind, u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct AssignJob {
+    pub job_id: String,
+    pub uncommitted_input_paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -272,9 +279,68 @@ impl SchedulerCase {
         let Some(session) = sessions.get_mut(worker) else {
             return Vec::new();
         };
-        std::iter::from_fn(|| session.inbox.try_recv().ok())
-            .filter(|signal| !matches!(signal, SessionSignal::SendJobDemand { .. }))
-            .collect()
+        let mut signals = Vec::new();
+        while let Ok(signal) = session.inbox.try_recv() {
+            match signal {
+                SessionSignal::SendJobDemand { kind, ready } => {
+                    session.sent_ready_jobs.insert(kind, ready);
+                }
+                other => signals.push(other),
+            }
+        }
+        signals
+    }
+
+    pub fn job_demand(&self, worker: &str, kind: JobKind) -> u32 {
+        self.signals(worker);
+        lock(&self.sessions)
+            .get(worker)
+            .and_then(|session| session.sent_ready_jobs.get(&kind).copied())
+            .unwrap_or_default()
+    }
+
+    pub async fn last_abort_job(&self, worker: &str) -> Option<String> {
+        self.scheduler
+            .counts()
+            .await
+            .expect("the scheduler core counts");
+        self.sent_to(worker).aborts().pop()
+    }
+
+    pub async fn last_assign_job(&self, worker: &str) -> AssignJob {
+        self.scheduler
+            .counts()
+            .await
+            .expect("the scheduler core counts");
+        let picked = self.drain_picked_assignments(worker);
+        let last = self
+            .claim_picked_assignments(worker, picked)
+            .await
+            .pop()
+            .unwrap_or_else(|| panic!("{worker} received no job assignment"));
+        AssignJob {
+            job_id: last.job_id().to_owned(),
+            uncommitted_input_paths: last.uncommitted_input_paths().to_vec(),
+        }
+    }
+
+    pub async fn dispatched_jobs_of(
+        &self,
+        path: &str,
+    ) -> Vec<gradient_entity::dispatched_job::Model> {
+        self.assignments(&self.key(path).await).await
+    }
+
+    pub async fn job_waits_for_input_commit(&self, worker: &str, job_id: &str) -> Option<bool> {
+        let (worker, job_id) = (worker.to_owned(), job_id.to_owned());
+        self.scheduler
+            .call(|reply| SchedulerMsg::JobWaitsForInputCommit {
+                worker,
+                job_id,
+                reply,
+            })
+            .await
+            .expect("the scheduler core reads the worker's job")
     }
 
     fn workers_of_other_instances(&self) -> HashSet<String> {

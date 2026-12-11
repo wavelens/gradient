@@ -240,8 +240,13 @@ fn outbound_fields(
     paths: &TextMapper<Infallible>,
 ) -> Result<(), Infallible> {
     match msg {
-        ServerMessage::AssignJob { job, .. } => match job {
+        ServerMessage::AssignJob {
+            job,
+            uncommitted_input_paths,
+            ..
+        } => match job {
             Job::Build(build) => {
+                paths.paths(uncommitted_input_paths)?;
                 let spec = &mut build.build;
                 paths.path(&mut spec.drv_path)?;
                 for output in &mut spec.outputs {
@@ -723,6 +728,31 @@ mod tests {
                 path: format!("/nix/store/{O}-dep"),
             }]
         );
+    }
+
+    #[test]
+    fn an_assigned_build_names_original_uncommitted_input_paths() {
+        let msg = ServerMessage::AssignJob {
+            job_id: "j1".into(),
+            assignment_id: "a1".into(),
+            job: Job::Build(BuildJob {
+                build: BuildSpec::default(),
+                requirement: Default::default(),
+            }),
+            cluster: None,
+            ssh_key: None,
+            uncommitted_input_paths: vec![format!("/nix/store/{S}-dep")],
+            ssh_host_keys: Vec::new(),
+            https_git_credentials: Vec::new(),
+        };
+        let ServerMessage::AssignJob {
+            uncommitted_input_paths,
+            ..
+        } = outbound_message(msg, &mapper())
+        else {
+            panic!("an AssignJob stays an AssignJob")
+        };
+        assert_eq!(uncommitted_input_paths, vec![format!("/nix/store/{O}-dep")]);
     }
 
     fn assigned_exec_repository(repository: String) -> String {

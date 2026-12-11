@@ -511,6 +511,15 @@ pub struct Assignment {
     pub assignment_record: AssignmentRecord,
     pub pending: PendingJob,
     pub input_closure_rows: Vec<ClosureQueryRow>,
+    pub assignment_kind: DispatchAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchAction {
+    ClaimAndAssign,
+    UncommittedInputAssignment {
+        uncommitted_input_paths: Vec<String>,
+    },
 }
 
 impl Assignment {
@@ -520,6 +529,15 @@ impl Assignment {
 
     pub fn assignment_id(&self) -> DispatchedJobId {
         self.assignment_record.assignment_id
+    }
+
+    pub fn uncommitted_input_paths(&self) -> &[String] {
+        match &self.assignment_kind {
+            DispatchAction::ClaimAndAssign => &[],
+            DispatchAction::UncommittedInputAssignment {
+                uncommitted_input_paths,
+            } => uncommitted_input_paths,
+        }
     }
 }
 
@@ -698,6 +716,11 @@ pub(crate) fn visible_to(
     caps: Option<&WorkerCaps>,
 ) -> bool {
     authorized.contains(&job.project_id()) && job_eligible_for_caps(job, caps)
+}
+
+fn is_resource_saturation_veto(veto: &str) -> bool {
+    veto == gradient_pool::score::rules::ResourceSaturationRule::NAME
+        || veto == gradient_pool::score::rules::CoreSaturationRule::NAME
 }
 
 fn wins(sc: &ScoredCandidate) -> bool {
@@ -1574,10 +1597,10 @@ impl JobTracker {
             &[],
             gradient_types::now(),
         );
-        !sc.rule_score_breakdown.vetoes.iter().any(|veto| {
-            veto == gradient_pool::score::rules::ResourceSaturationRule::NAME
-                || veto == gradient_pool::score::rules::CoreSaturationRule::NAME
-        })
+        !sc.rule_score_breakdown
+            .vetoes
+            .iter()
+            .any(|veto| is_resource_saturation_veto(veto))
     }
 
     #[expect(
@@ -2043,6 +2066,66 @@ impl JobTracker {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(crate) fn score_job_without_reservation(
+        &self,
+        worker_id: &str,
+        caps: Option<&WorkerCaps>,
+        local_store: Option<&WorkerStorePathBloomFilter>,
+        job_id: &str,
+        job: &PendingJob,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+    ) -> Option<(AssignmentRecord, WorkerJobScore)> {
+        let rejected: HashSet<String> = self
+            .worker_rejected_job(worker_id, job_id, Instant::now())
+            .then(|| job_id.to_owned())
+            .into_iter()
+            .collect();
+        let worker_ctx = WorkerContext {
+            rejected_job_ids: Some(&rejected),
+            ..worker_context_of(Some(worker_id), caps)
+        };
+        let score = score_worker_job_by_missing_inputs(local_store, job);
+        let sc = self.score_job(
+            job_id,
+            job,
+            &score,
+            &self.project_work_shares(policy, instance),
+            policy,
+            instance,
+            &worker_ctx,
+            &[],
+            gradient_types::now(),
+        );
+        if sc
+            .rule_score_breakdown
+            .vetoes
+            .iter()
+            .any(|veto| !is_resource_saturation_veto(veto))
+        {
+            return None;
+        }
+        let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
+            &worker_ctx,
+            caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
+        ))
+        .unwrap_or(serde_json::Value::Null);
+        let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
+        let record = assignment_record_for(
+            job_id,
+            job,
+            DispatchedJobId::now_v7(),
+            &sc,
+            worker_context,
+            instance_context,
+        );
+        Some((record, score))
+    }
+
     fn project_work_shares(
         &self,
         policy: &dyn ScoringPolicy,
@@ -2160,6 +2243,7 @@ impl JobTracker {
             assignment_record: record,
             pending: job.clone(),
             input_closure_rows: Vec::new(),
+            assignment_kind: DispatchAction::ClaimAndAssign,
         };
         self.active.insert(
             job_id.to_owned(),

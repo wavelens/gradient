@@ -122,6 +122,7 @@ pub(super) async fn send_assign_job(
         },
     );
     let assignment_id = assignment.assignment_id().to_string();
+    let uncommitted_input_paths = assignment.uncommitted_input_paths().to_vec();
     send_job_with_credentials(
         &session.writer,
         &session.handles.db,
@@ -137,7 +138,7 @@ pub(super) async fn send_assign_job(
                 ssh_key,
                 ssh_host_keys,
                 https_git_credentials,
-                uncommitted_input_paths: Vec::new(),
+                uncommitted_input_paths,
             };
             outbound_message(assign, &mapper)
         },

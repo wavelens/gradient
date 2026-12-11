@@ -23,7 +23,7 @@ use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
 use crate::actor::{SchedulerMsg, UnclaimedReason};
-use crate::jobs::{Assignment, AssignmentRecord, PendingJob};
+use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
 
 impl Scheduler {
@@ -33,17 +33,29 @@ impl Scheduler {
         picked: Vec<Assignment>,
     ) -> Vec<Assignment> {
         let connection = self.worker_connection_ids.lock().get(worker_id).copied();
+        let (uncommitted, picked): (Vec<_>, Vec<_>) =
+            picked.into_iter().enumerate().partition(|(_, a)| {
+                matches!(
+                    a.assignment_kind,
+                    DispatchAction::UncommittedInputAssignment { .. }
+                )
+            });
         let (builds, others): (Vec<_>, Vec<_>) = picked
             .into_iter()
-            .enumerate()
             .partition(|(_, a)| a.assignment_record.derivation_build.is_some());
         let mut kept = self
             .claim_other_assignments(worker_id, connection, others)
             .await;
-        kept.extend(
-            self.claim_picked_build_assignments(worker_id, connection, builds)
-                .await,
-        );
+        let (mut assignments_to_send, mut input_closure_rows) = self
+            .claim_picked_build_assignments(worker_id, connection, builds)
+            .await;
+        for (position, mut assignment) in uncommitted {
+            input_closure_rows.append(&mut assignment.input_closure_rows);
+            assignments_to_send.push((position, assignment));
+        }
+        self.assign_missing_input_closure(worker_id, &mut assignments_to_send, input_closure_rows)
+            .await;
+        kept.extend(assignments_to_send);
         kept.sort_unstable_by_key(|(position, _)| *position);
         kept.into_iter().map(|(_, a)| a).collect()
     }
@@ -90,9 +102,9 @@ impl Scheduler {
         worker_id: &str,
         connection: Option<WorkerConnectionId>,
         builds: Vec<(usize, Assignment)>,
-    ) -> Vec<(usize, Assignment)> {
+    ) -> (Vec<(usize, Assignment)>, Vec<ClosureQueryRow>) {
         if builds.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let (positions, builds): (Vec<usize>, Vec<Assignment>) = builds.into_iter().unzip();
         let claimed = match connection {
@@ -110,20 +122,17 @@ impl Scheduler {
             Ok(PickedBuildClaimResult {
                 results,
                 input_closure_rows,
-            }) => {
-                let mut kept = self
-                    .keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
-                    .await;
-                self.assign_missing_input_closure(worker_id, &mut kept, input_closure_rows)
-                    .await;
-                kept
-            }
+            }) => (
+                self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
+                    .await,
+                input_closure_rows,
+            ),
             Err(picked) => {
                 for a in &picked {
                     self.return_unclaimed_assignment(worker_id, a, UnclaimedReason::ClaimFailed)
                         .await;
                 }
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -616,6 +625,7 @@ mod tests {
             },
             pending: PendingJob::Build(pending),
             input_closure_rows: Vec::new(),
+            assignment_kind: crate::jobs::DispatchAction::ClaimAndAssign,
         };
         (0, assignment)
     }

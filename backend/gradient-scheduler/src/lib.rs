@@ -45,6 +45,7 @@ mod scoring;
 mod supersede;
 pub mod trigger_firing;
 mod unbuildable;
+pub mod uncommitted_job_assignments;
 mod unplaceable_exec_jobs;
 mod worker_lifecycle;
 mod worker_memory;

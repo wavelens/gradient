@@ -578,6 +578,13 @@ impl WorkerPool {
         );
     }
 
+    pub fn assigned_job_waiting_for_input(&self, worker_id: &str, job_id: &str) -> Option<bool> {
+        self.workers
+            .get(worker_id)
+            .and_then(|slot| slot.shared().assigned_jobs.get(job_id))
+            .map(|job| job.waiting_for_input)
+    }
+
     pub fn start_waiting_job(
         &mut self,
         worker_id: &str,

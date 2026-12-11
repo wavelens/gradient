@@ -2235,6 +2235,7 @@ pub(in crate::handler) mod fixture {
             },
             pending,
             input_closure_rows: Vec::new(),
+            assignment_kind: gradient_scheduler::jobs::DispatchAction::ClaimAndAssign,
         }
     }
 

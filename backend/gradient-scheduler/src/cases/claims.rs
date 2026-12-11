@@ -2679,3 +2679,169 @@ async fn c_fill_a_completion_arriving_during_a_claim_batch_refills_the_slot() {
     case.check("after the completion").await;
     case.finish().await;
 }
+
+struct UploadingChain {
+    case: SchedulerCase,
+    evaluation: EvaluationId,
+    a: String,
+    b: String,
+    b_assignment: gradient_entity::ids::DispatchedJobId,
+}
+
+async fn chain_with_b_building_on(builder: &str) -> UploadingChain {
+    let evaluation = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(evaluation)).await;
+    case.connect(builder, w_all().slots(2)).await;
+    let (a, b) = (case.key(A).await, case.key(B).await);
+    case.admit_startable_moves().await;
+    let claimed = case.job_limit(builder, JobKind::Build, 2).await;
+    assert_eq!(
+        taken(claimed.first()),
+        Some(b.clone()),
+        "{builder} builds B"
+    );
+    case.report_building(builder, &b).await;
+    UploadingChain {
+        b_assignment: claimed[0].assignment_id(),
+        case,
+        evaluation,
+        a,
+        b,
+    }
+}
+
+async fn report_b_output(chain: &UploadingChain, builder: &str) {
+    chain
+        .case
+        .report_build_output(builder, &chain.b, vec![build_output(B, B_OUT)], false, None)
+        .await;
+}
+
+#[tokio::test]
+async fn c50_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
+    let chain = chain_with_b_building_on(W1).await;
+    let case = &chain.case;
+
+    report_b_output(&chain, W1).await;
+
+    let assign = case.last_assign_job(W1).await;
+    assert_eq!(assign.job_id, chain.a);
+    assert_eq!(
+        assign.uncommitted_input_paths,
+        vec![build_output(B, B_OUT).store_path]
+    );
+    assert_eq!(case.sb(A).await.status, BuildStatus::Created);
+    assert_eq!(case.sb(A).await.attempt, 0);
+    assert_eq!(case.dispatched_jobs_of(A).await, vec![]);
+    assert_eq!(
+        case.job_waits_for_input_commit(W1, &chain.a).await,
+        Some(true)
+    );
+    assert_eq!(case.job_demand(W1, JobKind::Build), 0);
+    case.check("after the build output").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c50_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
+    let chain = chain_with_b_building_on(W1).await;
+    let case = &chain.case;
+    case.commit_nar(output_nar(B, B_OUT)).await;
+
+    report_b_output(&chain, W1).await;
+
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    case.wait_for_scheduler().await;
+    assert_eq!(taken(case.drain_picked_assignments(W1).first()), None);
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    case.admit_startable_moves().await;
+    assert!(case.tracked(&chain.a).await, "A queues normally");
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c51_it_prefers_the_worker_that_built_the_input() {
+    let chain = chain_with_b_building_on(W2).await;
+    let case = &chain.case;
+    case.connect(W1, w_all().slots(2)).await;
+    case.install_worker_local_store_bloom_filter(W1, &[B_OUT])
+        .await;
+    assert!(case.job_limit(W1, JobKind::Build, 2).await.is_empty());
+
+    report_b_output(&chain, W2).await;
+
+    assert_eq!(case.last_assign_job(W2).await.job_id, chain.a);
+    assert_eq!(taken(case.drain_picked_assignments(W1).first()), None);
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c52_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
+    let chain = chain_with_b_building_on(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+
+    case.fail(
+        W1,
+        &chain.b,
+        chain.b_assignment,
+        failure(BuildFailureKind::Transient),
+    )
+    .await;
+
+    assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+    assert_eq!(case.sb(A).await.status, BuildStatus::Created);
+    case.check("after the failure").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c53_aborting_the_dependent_or_ending_the_session_cancels_it() {
+    let aborted = chain_with_b_building_on(W1).await;
+    report_b_output(&aborted, W1).await;
+    assert_eq!(aborted.case.last_assign_job(W1).await.job_id, aborted.a);
+
+    aborted
+        .case
+        .abort_build(aborted.evaluation, A)
+        .await
+        .expect("the abort of A is accepted");
+
+    assert_eq!(
+        aborted.case.last_abort_job(W1).await,
+        Some(aborted.a.clone())
+    );
+    assert_eq!(
+        aborted
+            .case
+            .job_waits_for_input_commit(W1, &aborted.a)
+            .await,
+        None
+    );
+    aborted.case.check("after the abort").await;
+    aborted.case.finish().await;
+
+    let ended = chain_with_b_building_on(W1).await;
+    let case = &ended.case;
+    report_b_output(&ended, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, ended.a);
+
+    case.disconnect(W1).await;
+
+    assert_eq!(case.last_abort_job(W1).await, None);
+    case.connect(W2, w_all().slots(2)).await;
+    case.admit_startable_moves().await;
+    let claimed = case.job_limit(W2, JobKind::Build, 2).await;
+    assert_eq!(taken(claimed.first()), Some(ended.b.clone()), "W2 builds B");
+    case.report_building(W2, &ended.b).await;
+    report_b_output(&ended, W2).await;
+    assert_eq!(
+        case.last_assign_job(W2).await.job_id,
+        ended.a,
+        "the ended session left no assignment of A behind"
+    );
+    ended.case.finish().await;
+}

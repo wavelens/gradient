@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_pool::score::rules::worker_can_take_chain_step_past_limit;
 use gradient_pool::score::weights::{
@@ -27,10 +28,12 @@ use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
 use tracing::{info, warn};
 
 use crate::jobs::{
-    AssignDecision, Assignment, AwaitingReclaim, BoardActiveJob, CandidateDetail, HeldReclaim,
-    HigherScoringWorker, JobTracker, PendingBuildJob, PendingJob, PendingJobInfo, Reattached,
-    RefusedAndRevokedReattachedJobs, visible_to, worker_capability_flags_allow_job,
+    AssignDecision, Assignment, AssignmentRecord, AwaitingReclaim, BoardActiveJob, CandidateDetail,
+    DispatchAction, HeldReclaim, HigherScoringWorker, JobTracker, PendingBuildJob, PendingJob,
+    PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs, WorkerJobScore, visible_to,
+    worker_capability_flags_allow_job,
 };
+use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_pool::WorkerSlotFreeSoon;
 use gradient_pool::{ProjectAccess, WorkerCaps, WorkerInfo, WorkerPool};
@@ -44,6 +47,25 @@ fn should_send_demand(last_sent: u32, ready: u32) -> bool {
         && (last_sent == 0
             || ready == 0
             || u64::from(ready.abs_diff(last_sent)) * 4 >= u64::from(last_sent))
+}
+
+fn remove_uploading_outputs_from_closure(
+    rows: &[ClosureQueryRow],
+    build: DerivationId,
+    uncommitted_input_paths: &[String],
+) -> Vec<ClosureQueryRow> {
+    let uploading_output_basenames: HashSet<&str> = uncommitted_input_paths
+        .iter()
+        .filter_map(|path| path.rsplit('/').next())
+        .collect();
+    rows.iter()
+        .filter(|row| {
+            row.build == build
+                && !uploading_output_basenames
+                    .contains(format!("{}-{}", row.hash, row.name).as_str())
+        })
+        .cloned()
+        .collect()
 }
 
 fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
@@ -466,6 +488,22 @@ pub enum SchedulerMsg {
     BoardActiveJobs {
         reply: RpcReplyPort<Vec<BoardActiveJob>>,
     },
+    AssignDuringUpload {
+        reporting_worker: String,
+        parents: Vec<ParentWithPendingInput>,
+        parent_input_closures: Vec<ClosureQueryRow>,
+        parent_build_jobs: Vec<(String, PendingBuildJob)>,
+        uncommitted_input_paths: Vec<String>,
+    },
+    CancelInputAssignments {
+        input: DerivationId,
+    },
+    #[cfg(test)]
+    JobWaitsForInputCommit {
+        worker: String,
+        job_id: String,
+        reply: RpcReplyPort<Option<bool>>,
+    },
     #[cfg(test)]
     TrackedKeys {
         reply: RpcReplyPort<crate::jobs::TrackedKeys>,
@@ -599,6 +637,10 @@ impl SchedulerMsg {
             Self::Counts { .. } => "Counts",
             Self::PendingSnapshot { .. } => "PendingSnapshot",
             Self::BoardActiveJobs { .. } => "BoardActiveJobs",
+            Self::AssignDuringUpload { .. } => "AssignDuringUpload",
+            Self::CancelInputAssignments { .. } => "CancelInputAssignments",
+            #[cfg(test)]
+            Self::JobWaitsForInputCommit { .. } => "JobWaitsForInputCommit",
             #[cfg(test)]
             Self::TrackedKeys { .. } => "TrackedKeys",
             #[cfg(test)]
@@ -640,6 +682,7 @@ pub struct SchedulerCore {
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<Assignment>>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
+    uncommitted_assignments: UncommittedJobAssignments,
 }
 
 impl SchedulerCore {
@@ -821,6 +864,9 @@ impl SchedulerCore {
         job_id: &str,
         job_limit_exceeded: bool,
     ) {
+        if self.discard_waiting_assignment(worker, job_id) {
+            return;
+        }
         self.release_job(worker, job_id);
         if self.tracker.is_active_job_on_worker(worker, job_id) {
             if !job_limit_exceeded {
@@ -1129,10 +1175,188 @@ impl SchedulerCore {
 
     fn return_to_pending(&mut self, job_ids: &[String]) {
         for job_id in job_ids {
+            self.cancel_assignments_waiting_on_job(job_id);
             if self.tracker.release_to_pending(job_id) {
                 self.request_worker_fill();
             }
         }
+    }
+
+    fn assign_during_upload(
+        &mut self,
+        reporting_worker: &str,
+        parents: Vec<ParentWithPendingInput>,
+        parent_input_closures: &[ClosureQueryRow],
+        parent_build_jobs: Vec<(String, PendingBuildJob)>,
+        uncommitted_input_paths: &[String],
+    ) {
+        let mut parent_build_jobs: HashMap<String, PendingBuildJob> =
+            parent_build_jobs.into_iter().collect();
+        let mut handled_derivation_ids = HashSet::new();
+        for parent in parents {
+            if !handled_derivation_ids.insert(parent.derivation) {
+                continue;
+            }
+            let job_id = crate::jobs::build_job_key(parent.derivation_build);
+            if self.tracker.contains_job(&job_id)
+                || self
+                    .uncommitted_assignments
+                    .early_assignment_for_job(&job_id)
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(build) = parent_build_jobs.remove(&job_id) else {
+                continue;
+            };
+            let mut job = PendingJob::Build(build);
+            let Some((worker, mut record, score)) =
+                self.pick_worker_for_uploading_input(reporting_worker, &job_id, &job)
+            else {
+                continue;
+            };
+            let (_, caps) = self.auth_and_caps(&worker);
+            let Some(worker_job) = job.assigned_job(caps.as_ref(), &mut record, None) else {
+                continue;
+            };
+            let assignment = Assignment {
+                job: worker_job,
+                ram_need: job.ram_need_with(record.choice, score.outputs_present),
+                outputs_present: score.outputs_present,
+                project_id: job.project_id(),
+                assignment_record: record,
+                pending: job,
+                input_closure_rows: remove_uploading_outputs_from_closure(
+                    parent_input_closures,
+                    parent.derivation,
+                    uncommitted_input_paths,
+                ),
+                assignment_kind: DispatchAction::UncommittedInputAssignment {
+                    uncommitted_input_paths: uncommitted_input_paths.to_vec(),
+                },
+            };
+            self.pool.assign_slot_only_job(&worker, &job_id);
+            self.uncommitted_assignments.insert(
+                job_id,
+                worker.clone(),
+                assignment.assignment_id(),
+                parent.pending_input,
+            );
+            self.request_worker_fill();
+            self.send_assignment_to_worker(&worker, assignment);
+        }
+    }
+
+    fn pick_worker_for_uploading_input(
+        &self,
+        reporting_worker: &str,
+        job_id: &str,
+        job: &PendingJob,
+    ) -> Option<(String, AssignmentRecord, WorkerJobScore)> {
+        let instance = Arc::clone(&self.latest_instance_snapshot);
+        let build_slot_kind = crate::cluster::SlotKind::from(&JobKind::Build);
+        self.pool
+            .all_workers()
+            .into_iter()
+            .filter(|worker| {
+                !worker.draining
+                    && self.assignment_senders.contains_key(&worker.id)
+                    && self.pool.remaining_capacity(&worker.id, &JobKind::Build) > 0
+                    && !self
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|held| held.holds(&worker.id, build_slot_kind))
+            })
+            .filter_map(|worker| {
+                let (authorized, caps) = self.auth_and_caps(&worker.id);
+                if !visible_to(job, &authorized, caps.as_ref()) {
+                    return None;
+                }
+                let (record, score) = self.tracker.score_job_without_reservation(
+                    &worker.id,
+                    caps.as_ref(),
+                    self.pool.worker_local_store_bloom_filter(&worker.id),
+                    job_id,
+                    job,
+                    &*self.policy,
+                    &instance,
+                )?;
+                Some((worker.id, record, score))
+            })
+            .min_by_key(|(worker, _, score)| {
+                (
+                    worker != reporting_worker,
+                    score.missing_nar_size,
+                    score.missing_count,
+                    worker.clone(),
+                )
+            })
+    }
+
+    fn send_assignment_to_worker(&mut self, worker: &str, assignment: Assignment) {
+        let job_id = assignment.job_id().to_owned();
+        let sent = self
+            .assignment_senders
+            .get(worker)
+            .is_some_and(|sender| sender.send(assignment).is_ok());
+        if !sent {
+            self.assignment_senders.remove(worker);
+            self.uncommitted_assignments.remove(&job_id);
+            self.release_job(worker, &job_id);
+        }
+    }
+
+    fn cancel_assignments_waiting_on_job(&mut self, job_id: &str) {
+        if let Some(PendingJob::Build(build)) = self.tracker.active_job(job_id) {
+            let input = build.derivation;
+            self.abort_waiting_assignments_for_input(input);
+        }
+    }
+
+    fn abort_waiting_assignments_for_input(&mut self, input: DerivationId) {
+        for waiting in self
+            .uncommitted_assignments
+            .take_assignments_for_input(input)
+        {
+            self.abort_uncommitted_assignment(&waiting);
+        }
+    }
+
+    fn abort_waiting_assignments(
+        &mut self,
+        job_ids: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, String)> {
+        job_ids
+            .into_iter()
+            .filter_map(|job_id| self.abort_waiting_assignment(&job_id))
+            .map(|waiting| (waiting.worker, waiting.job_id))
+            .collect()
+    }
+
+    fn abort_waiting_assignment(&mut self, job_id: &str) -> Option<UncommittedJobAssignment> {
+        let waiting = self.uncommitted_assignments.remove(job_id)?;
+        self.abort_uncommitted_assignment(&waiting);
+        Some(waiting)
+    }
+
+    fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment) {
+        self.release_job(&waiting.worker, &waiting.job_id);
+        self.pool.send_abort(
+            &waiting.worker,
+            waiting.job_id.clone(),
+            "The server withdrew the job before its inputs finished uploading".to_owned(),
+        );
+    }
+
+    fn discard_waiting_assignment(&mut self, worker: &str, job_id: &str) -> bool {
+        let released = self
+            .uncommitted_assignments
+            .remove_job_assignment_for_worker(job_id, worker)
+            .is_some();
+        if released {
+            self.release_job(worker, job_id);
+        }
+        released
     }
 
     /// New values enter the pool before the idle worker signal at the end of the message. The next
@@ -1239,6 +1463,19 @@ impl SchedulerCore {
     ) -> crate::jobs::Disconnected {
         let observed_peak_ram_mb = self.pool.observed_build_ram(worker);
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
+        self.uncommitted_assignments
+            .remove_worker_assignments(worker);
+        let disconnected_worker_build_ids: Vec<DerivationId> = self
+            .tracker
+            .active_jobs()
+            .filter_map(|(_, on, job)| match job {
+                PendingJob::Build(build) if on == worker => Some(build.derivation),
+                _ => None,
+            })
+            .collect();
+        for input in disconnected_worker_build_ids {
+            self.abort_waiting_assignments_for_input(input);
+        }
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
@@ -1774,6 +2011,7 @@ impl Actor for CoreActor {
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
+            uncommitted_assignments: UncommittedJobAssignments::default(),
         })
     }
 
@@ -2176,6 +2414,7 @@ impl CoreActor {
                 reply,
             } => {
                 let exec_attempt = core.tracker.active_exec_attempt(&worker, &job_id);
+                core.discard_waiting_assignment(&worker, &job_id);
                 core.pool.release_job(&worker, &job_id);
                 if core.tracker.is_active_job_on_worker(&worker, &job_id) {
                     match reason {
@@ -2228,17 +2467,28 @@ impl CoreActor {
                 reason,
                 reply,
             } => {
-                let sent = core.pool.send_abort(&worker, job_id.clone(), reason);
-                if sent {
-                    core.tracker.mark_aborting(&job_id, Instant::now());
+                if core
+                    .uncommitted_assignments
+                    .early_assignment_for_job(&job_id)
+                    .is_some_and(|waiting| waiting.worker == worker)
+                {
+                    core.abort_waiting_assignment(&job_id);
+                    let _ = reply.send(true);
+                } else {
+                    let sent = core.pool.send_abort(&worker, job_id.clone(), reason);
+                    if sent {
+                        core.tracker.mark_aborting(&job_id, Instant::now());
+                    }
+                    let _ = reply.send(sent);
                 }
-
-                let _ = reply.send(sent);
             }
             SchedulerMsg::ReapOverdueAborts { grace, reply } => {
                 let reaped = core.tracker.take_overdue_aborts(Instant::now(), grace);
-                for (worker, job_id, _, _) in &reaped {
+                for (worker, job_id, _, job) in &reaped {
                     core.release_job(worker, job_id);
+                    if let PendingJob::Build(build) = job {
+                        core.abort_waiting_assignments_for_input(build.derivation);
+                    }
                 }
 
                 let _ = reply.send(
@@ -2253,12 +2503,19 @@ impl CoreActor {
                 aborted_shared_builds,
                 reply,
             } => {
+                let mut aborted_worker_jobs = core.abort_waiting_assignments(
+                    aborted_shared_builds
+                        .iter()
+                        .copied()
+                        .map(crate::jobs::build_job_key),
+                );
                 let aborted = crate::jobs::AbortedJobs {
                     evaluation: evaluation_id,
                     shared_builds: aborted_shared_builds.into_iter().collect(),
                 };
+                aborted_worker_jobs.extend(core.abort_running(|_, job| aborted.contains(job)));
                 let canceled = CanceledJobs {
-                    aborted_worker_jobs: core.abort_running(|_, job| aborted.contains(job)),
+                    aborted_worker_jobs,
                     removed_member_dispatches: core.tracker.remove_disconnected_worker_nodes(
                         |_, job| job.is_some_and(|job| aborted.contains(job)),
                     ),
@@ -2277,8 +2534,12 @@ impl CoreActor {
             }
             SchedulerMsg::CancelJobs { job_ids, reply } => {
                 let mut job_ids: HashSet<String> = job_ids.into_iter().collect();
+                let mut aborted_worker_jobs =
+                    core.abort_waiting_assignments(job_ids.iter().cloned());
+                aborted_worker_jobs
+                    .extend(core.abort_running(|job_id, _| job_ids.contains(job_id)));
                 let canceled = CanceledJobs {
-                    aborted_worker_jobs: core.abort_running(|job_id, _| job_ids.contains(job_id)),
+                    aborted_worker_jobs,
                     removed_member_dispatches: core
                         .tracker
                         .remove_disconnected_worker_nodes(|job_id, _| job_ids.contains(job_id)),
@@ -2384,7 +2645,13 @@ impl CoreActor {
             SchedulerMsg::Untracked { job_ids, reply } => {
                 let unknown = job_ids
                     .into_iter()
-                    .filter(|id| !core.tracker.contains_job(id))
+                    .filter(|id| {
+                        !core.tracker.contains_job(id)
+                            && core
+                                .uncommitted_assignments
+                                .early_assignment_for_job(id)
+                                .is_none()
+                    })
                     .collect();
                 let _ = reply.send(unknown);
             }
@@ -2449,6 +2716,30 @@ impl CoreActor {
             }
             SchedulerMsg::BoardActiveJobs { reply } => {
                 let _ = reply.send(core.tracker.board_active_jobs());
+            }
+            SchedulerMsg::AssignDuringUpload {
+                reporting_worker,
+                parents,
+                parent_input_closures,
+                parent_build_jobs,
+                uncommitted_input_paths,
+            } => core.assign_during_upload(
+                &reporting_worker,
+                parents,
+                &parent_input_closures,
+                parent_build_jobs,
+                &uncommitted_input_paths,
+            ),
+            SchedulerMsg::CancelInputAssignments { input } => {
+                core.abort_waiting_assignments_for_input(input);
+            }
+            #[cfg(test)]
+            SchedulerMsg::JobWaitsForInputCommit {
+                worker,
+                job_id,
+                reply,
+            } => {
+                let _ = reply.send(core.pool.assigned_job_waiting_for_input(&worker, &job_id));
             }
             #[cfg(test)]
             SchedulerMsg::TrackedKeys { reply } => {
@@ -3216,6 +3507,7 @@ mod tests {
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
+            uncommitted_assignments: UncommittedJobAssignments::default(),
         };
         let caps = GradientCapabilities {
             build: true,
@@ -3386,6 +3678,45 @@ mod tests {
         std::iter::from_fn(|| receiver.try_recv().ok())
             .map(|assignment| assignment.job_id().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_derivation_listed_twice_during_upload_is_assigned_once() {
+        let mut core = core_with_a_128_gb_worker();
+        let mut receiver = assignment_channel(&mut core, "w1");
+        let derivation = DerivationId::now_v7();
+        let (first, second) = (DerivationBuildId::now_v7(), DerivationBuildId::now_v7());
+        let parent = |derivation_build| ParentWithPendingInput {
+            derivation,
+            derivation_build,
+            pending_input: DerivationId::now_v7(),
+        };
+        let job_of = |derivation_build| {
+            (
+                crate::jobs::build_job_key(derivation_build),
+                PendingBuildJob {
+                    derivation,
+                    ..build_job(
+                        EvaluationId::now_v7(),
+                        ProjectId::now_v7(),
+                        derivation_build,
+                    )
+                },
+            )
+        };
+
+        core.assign_during_upload(
+            "w1",
+            vec![parent(first), parent(second)],
+            &[],
+            vec![job_of(first), job_of(second)],
+            &[],
+        );
+
+        assert_eq!(
+            received(&mut receiver),
+            vec![crate::jobs::build_job_key(first)]
+        );
     }
 
     fn fill(core: &mut SchedulerCore) -> bool {

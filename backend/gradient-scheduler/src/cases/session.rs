@@ -206,6 +206,7 @@ impl SchedulerCase {
                 project_access: ProjectAccess::no_project_access(),
                 last_seen: Default::default(),
                 jobs: HashMap::new(),
+                sent_ready_jobs: HashMap::new(),
             }
         });
         std::sync::Arc::clone(&session.port)

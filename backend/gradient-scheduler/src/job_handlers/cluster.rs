@@ -371,6 +371,7 @@ impl Scheduler {
                 assignment_record: seat.record,
                 pending: seat.job,
                 input_closure_rows: Vec::new(),
+                assignment_kind: crate::jobs::DispatchAction::ClaimAndAssign,
             };
             self.cluster
                 .prepared

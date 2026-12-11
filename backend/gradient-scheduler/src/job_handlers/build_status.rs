@@ -6,10 +6,13 @@
 
 use anyhow::Result;
 use chrono::NaiveDateTime;
-use gradient_db::lookup::by_id;
+use gradient_db::graph::can_start::ParentWithPendingInput;
+use gradient_db::lookup::{by_id, by_ids};
+use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use tracing::{info, warn};
 
 use gradient_db::scheduling::assignment_record::finish_dispatched_job;
+use gradient_entity::build::BuildStatus;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_graph::{
     BuildCompleted, BuildStart, ContinuationOutcome, FailedBuildDispatchReport, QueuedBuildOutput,
@@ -122,6 +125,10 @@ impl Scheduler {
         let metrics = self
             .request_limited_build_metrics(worker_id, job_id, metrics, build.job.build.build_cores)
             .await?;
+        let uncommitted_input_paths: Vec<String> = outputs
+            .iter()
+            .map(|output| output.store_path.clone())
+            .collect();
         let recorded = self
             .graph
             .queue_build_output(QueuedBuildOutput {
@@ -133,7 +140,16 @@ impl Scheduler {
             })
             .await;
         let logs = match recorded {
-            Ok(reply) => reply.substitute_logs,
+            Ok(reply) => {
+                self.assign_parents_during_upload(
+                    worker_id,
+                    uncommitted_input_paths,
+                    reply.parent_builds_ready_to_assign,
+                    reply.parent_input_closures,
+                )
+                .await;
+                reply.substitute_logs
+            }
             Err(e) => {
                 self.cast(
                     SchedulerMsg::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure {
@@ -155,6 +171,51 @@ impl Scheduler {
         );
         self.fetch_substitute_logs(logs);
         Ok(())
+    }
+
+    async fn assign_parents_during_upload(
+        &self,
+        reporting_worker: &str,
+        uncommitted_input_paths: Vec<String>,
+        parents: Vec<ParentWithPendingInput>,
+        parent_input_closures: Vec<ClosureQueryRow>,
+    ) {
+        if parents.is_empty() {
+            return;
+        }
+        let parent_build_ids: Vec<DerivationBuildId> = parents
+            .iter()
+            .map(|parent| parent.derivation_build)
+            .collect();
+        let parent_build_jobs = match self.load_created_build_jobs(&parent_build_ids).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                warn!(error = %e, "Failed to load parent builds and assign them during the input upload");
+                return;
+            }
+        };
+        let _ = self
+            .cast(SchedulerMsg::AssignDuringUpload {
+                reporting_worker: reporting_worker.to_owned(),
+                parents,
+                parent_input_closures,
+                parent_build_jobs,
+                uncommitted_input_paths,
+            })
+            .await;
+    }
+
+    async fn load_created_build_jobs(
+        &self,
+        build_ids: &[DerivationBuildId],
+    ) -> Result<Vec<(String, PendingBuildJob)>> {
+        let created_builds: Vec<MDerivationBuild> =
+            by_ids::<EDerivationBuild, _>(&self.db.worker_db, build_ids)
+                .await?
+                .into_values()
+                .filter(|build| build.status == BuildStatus::Created)
+                .collect();
+        crate::loops::pending_build_jobs(self, created_builds).await
     }
 
     pub fn fetch_substitute_logs(&self, logs: Vec<SubstituteLog>) {
@@ -368,6 +429,12 @@ impl Scheduler {
             warn!(%job_id, "job_failed for unknown job");
             return Ok(());
         };
+        if let PendingJob::Build(build) = &job {
+            self.cast(SchedulerMsg::CancelInputAssignments {
+                input: build.derivation,
+            })
+            .await?;
+        }
         let failure = Failure {
             error: error.to_owned(),
             kind,
