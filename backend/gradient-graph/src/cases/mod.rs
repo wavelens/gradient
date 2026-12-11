@@ -58,13 +58,12 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, Query
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::messages::{
-    DemoteReport, Demotion, EvaluationBatchDerivation, GcReport, GcRequest, NarCommit,
-    NarCommitContent, NarCommitted, OrphanCause, RequeueScope, StoredContentProducer, Transition,
-    TransitionReport, UpstreamHit,
+    BuildClaim, BuildClaimResult, DemoteReport, Demotion, EvaluationBatchDerivation, GcReport,
+    GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, RequeueScope,
+    StoredContentProducer, Transition, TransitionReport, UpstreamHit,
 };
 use crate::test_ctx::{
-    Batch, BatchReport, apply_in, claim_build, ctx_with_crypt_file, secret_file, send, signing_key,
-    worker_loss,
+    Batch, BatchReport, apply_in, ctx_with_crypt_file, secret_file, send, signing_key, worker_loss,
 };
 use crate::writer::{GraphMsg, GraphWriterTransactionLimits, transact};
 use crate::{Graph, testing};
@@ -72,6 +71,37 @@ use crate::{Graph, testing};
 pub(crate) use shared::*;
 
 pub(crate) type GraphRows = BTreeMap<&'static str, Vec<String>>;
+
+pub(crate) const NOTE_TRANSACTIONS: &str = "
+    CREATE TABLE written_in (source text, top_level text);
+    CREATE FUNCTION note_transaction() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO written_in VALUES (coalesce(TG_ARGV[0], TG_TABLE_NAME), pg_current_xact_id()::text);
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER note_derivation AFTER INSERT ON derivation
+        FOR EACH ROW EXECUTE FUNCTION note_transaction();
+    CREATE TRIGGER note_cached_path AFTER INSERT ON cached_path
+        FOR EACH ROW EXECUTE FUNCTION note_transaction();
+    CREATE TRIGGER note_dispatched_job AFTER INSERT ON dispatched_job
+        FOR EACH ROW EXECUTE FUNCTION note_transaction();
+";
+
+// Both futures send a message at the first poll of the single test thread.
+// Both messages wait in the mailbox ahead of the first flush.
+pub(crate) async fn together<F, S>(
+    first: impl Future<Output = F>,
+    second: impl Future<Output = S>,
+) -> (F, S) {
+    tokio::join!(first, second)
+}
+
+// Savepoints stamp xmin with a subtransaction.
+// The triggers note the top-level transaction of every new row instead.
+pub(crate) async fn transactions_writing(case: &Case, table: &str) -> Vec<String> {
+    let written = format!("SELECT top_level FROM written_in WHERE source = '{table}'");
+    case.db.texts(&written).await
+}
 
 pub(crate) struct Case {
     pub ctx: DbContext,
@@ -632,29 +662,66 @@ impl Case {
         output_names: Option<Vec<String>>,
     ) -> Option<DispatchedJobId> {
         let substitute = output_names.is_some();
-        let shared_build = self.sb(path).await.id;
-        let assignment = gradient_entity::dispatched_job::Model {
-            worker_connection: Some(self.db.ensure_open_worker_connection_id("worker").await),
-            ..build_assignment(
-                evaluation,
-                self.db.project_of(evaluation).await,
-                self.db.task_of(evaluation).await,
-                shared_build,
-                gradient_types::now(),
-            )
-        };
-        let dispatched_job = assignment.id;
-        if !claim_build(&self.ctx.worker_db, assignment, shared_build, output_names).await {
+        let claim = self.make_build_claim(evaluation, path, output_names).await;
+        let (dispatched_job, shared_build) = (claim.dispatch_row.id, claim.derivation_build);
+        if self.claim_builds(vec![claim]).await != [BuildClaimResult::Claimed] {
             return None;
         }
 
-        self.transition(Transition::Assigned { shared_build }).await;
         self.claims
             .lock()
             .expect("the claims")
             .insert(shared_build, (dispatched_job, substitute));
 
         Some(dispatched_job)
+    }
+
+    pub async fn claim_batch(&self, paths: &[&str]) -> Vec<BuildClaimResult> {
+        let evaluation = self.first_evaluation_id().await;
+        let mut claims = Vec::with_capacity(paths.len());
+        for path in paths {
+            claims.push(self.make_build_claim(evaluation, path, None).await);
+        }
+
+        self.claim_builds(claims).await
+    }
+
+    async fn make_build_claim(
+        &self,
+        evaluation: EvaluationId,
+        path: &str,
+        output_names_to_substitute: Option<Vec<String>>,
+    ) -> BuildClaim {
+        let derivation_build = self.sb(path).await.id;
+        BuildClaim {
+            dispatch_row: build_assignment(
+                evaluation,
+                self.db.project_of(evaluation).await,
+                self.db.task_of(evaluation).await,
+                derivation_build,
+                gradient_types::now(),
+            ),
+            derivation_build,
+            output_names_to_substitute,
+            build_context: serde_json::json!({}),
+        }
+    }
+
+    async fn claim_builds(&self, claims: Vec<BuildClaim>) -> Vec<BuildClaimResult> {
+        let connection = self.db.ensure_open_worker_connection_id("worker").await;
+        self.graph
+            .claim_build_batch("worker", connection, claims)
+            .await
+            .expect("the claim batch is written")
+    }
+
+    async fn first_evaluation_id(&self) -> EvaluationId {
+        self.db
+            .rows::<evaluation::Entity>()
+            .await
+            .first()
+            .expect("the case has an evaluation")
+            .id
     }
 
     pub async fn close_assignment(&self, path: &str) {
@@ -746,13 +813,7 @@ impl Case {
         &self,
         path: &str,
     ) -> DispatchedJobId {
-        let evaluation = self
-            .db
-            .rows::<evaluation::Entity>()
-            .await
-            .first()
-            .expect("the case has an evaluation")
-            .id;
+        let evaluation = self.first_evaluation_id().await;
         let assignment = build_assignment(
             evaluation,
             self.db.project_of(evaluation).await,

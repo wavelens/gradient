@@ -10,6 +10,7 @@ use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
 };
 use gradient_db::graph::repair::RepairScope;
+pub use gradient_db::scheduling::build_claim::{BuildClaim, BuildClaimResult};
 use gradient_db::status::BuildRefusal;
 use gradient_db::store_path_content_variant_trust::ProvenWorkerCredentialIds;
 use gradient_entity::exec_job_attempt::AttemptEndReason;

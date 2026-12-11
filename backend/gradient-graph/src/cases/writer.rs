@@ -39,8 +39,9 @@ use sea_orm::{
 
 use super::signing::add_waiting_build_that_depends_on_completed_build;
 use super::{
-    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, SOURCE, Z, Z_OUT, batch, chain, drv, nar,
-    walked_a_above_a_stub, with_attr, with_output, with_references,
+    A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, NOTE_TRANSACTIONS, SOURCE, Z, Z_OUT, batch,
+    chain, drv, nar, together, transactions_writing, walked_a_above_a_stub, with_attr, with_output,
+    with_references,
 };
 use crate::messages::{GcRequest, NarCommit, RequeueScope, Transition};
 use crate::test_ctx::{Batch, BatchReport};
@@ -48,19 +49,6 @@ use crate::writer::{
     DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
     GraphWriterTransactionLimits, postgres_sqlstate_from_error_chain,
 };
-
-const NOTE_TRANSACTIONS: &str = "
-    CREATE TABLE written_in (source text, top_level text);
-    CREATE FUNCTION note_transaction() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-        INSERT INTO written_in VALUES (coalesce(TG_ARGV[0], TG_TABLE_NAME), pg_current_xact_id()::text);
-        RETURN NULL;
-    END $$;
-    CREATE TRIGGER note_derivation AFTER INSERT ON derivation
-        FOR EACH ROW EXECUTE FUNCTION note_transaction();
-    CREATE TRIGGER note_cached_path AFTER INSERT ON cached_path
-        FOR EACH ROW EXECUTE FUNCTION note_transaction();
-";
 
 const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
     CREATE TRIGGER note_top_level_transaction_on_unwalked_inputs_update
@@ -86,12 +74,6 @@ enum Injection {
 struct Injected<T> {
     result: anyhow::Result<T>,
     attempts: u32,
-}
-
-// Both futures send a message at the first poll of the single test thread.
-// Both messages wait in the mailbox ahead of the first flush.
-async fn together<F, S>(first: impl Future<Output = F>, second: impl Future<Output = S>) -> (F, S) {
-    tokio::join!(first, second)
 }
 
 async fn poll_once_and_check_still_pending<T>(
@@ -184,13 +166,6 @@ async fn open_second_transaction_and_lock_derivation_build_row(
 
 fn entry_point(path: &str, output: &str, attr: &str) -> DiscoveredDerivation {
     with_attr(with_output(drv(path, &[]), output), attr)
-}
-
-// Savepoints stamp xmin with a subtransaction.
-// The triggers note the top-level transaction of every new row instead.
-async fn transactions_writing(case: &Case, table: &str) -> Vec<String> {
-    let written = format!("SELECT top_level FROM written_in WHERE source = '{table}'");
-    case.db.texts(&written).await
 }
 
 async fn distinct_top_level_transaction_ids_that_changed_counter_column(

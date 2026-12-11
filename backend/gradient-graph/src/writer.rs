@@ -13,8 +13,10 @@ use futures::future::BoxFuture;
 use gradient_db::DbContext;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
+use gradient_db::scheduling::build_claim::claim_build_batch;
 use gradient_entity::StorePath;
 use gradient_types::DerivationId;
+use gradient_types::ids::WorkerConnectionId;
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
@@ -23,8 +25,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    CachedNarAddedToStore, DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted,
-    RecordBatch, RecordReport, RequeueScope, Transition, TransitionReport, UpstreamHit,
+    BuildClaim, BuildClaimResult, CachedNarAddedToStore, DemoteReport, Demotion, GcReport,
+    GcRequest, NarCommit, NarCommitted, RecordBatch, RecordReport, RequeueScope, Transition,
+    TransitionReport, UpstreamHit,
 };
 use crate::record;
 use crate::{claims, demote, gc, nar, requeue, transition};
@@ -133,6 +136,12 @@ pub enum GraphMsg {
     Requeue(RequeueScope, Reply<u64>),
     Demote(Demotion, Reply<DemoteReport>),
     Gc(GcRequest, Reply<GcReport>),
+    ClaimBuildBatch {
+        worker_id: String,
+        connection: WorkerConnectionId,
+        claims: Vec<BuildClaim>,
+        reply: Reply<Vec<BuildClaimResult>>,
+    },
     Flush,
     RunNextMaintenanceUnit,
 }
@@ -293,6 +302,21 @@ fn handle_graph_message(
             GraphMsg::Transition(t, reply) => {
                 flush(&myself, st).await;
                 let _ = reply.send(apply_transition(st, t).await);
+            }
+            GraphMsg::ClaimBuildBatch {
+                worker_id,
+                connection,
+                claims,
+                reply,
+            } => {
+                let (worker_id, claims) = (worker_id.as_str(), claims.as_slice());
+                let limits = GraphWriterTransactionLimits::for_message_kind("claim_build_batch");
+                let result = transact(&st.ctx, limits, move |scoped| async move {
+                    Ok(claim_build_batch(&scoped, worker_id, connection, claims).await?)
+                })
+                .await;
+                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+                let _ = reply.send(result);
             }
         }
 

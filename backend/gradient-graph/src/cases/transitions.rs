@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::BTreeSet;
+
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
@@ -13,9 +15,11 @@ use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 
 use super::{
-    A, A_OUT, A2, A2_OUT, B, B_OUT, C, Case, D, I, I_OUT, P, P_OUT, Q, Q_OUT, R, R_OUT, chain,
-    chain_done, diamond, drv, nar, store_path, with_attr, with_output, with_references,
+    A, A_OUT, A2, A2_OUT, B, B_OUT, C, Case, D, I, I_OUT, NOTE_TRANSACTIONS, P, P_OUT, Q, Q_OUT, R,
+    R_OUT, chain, chain_done, diamond, drv, nar, store_path, transactions_writing, with_attr,
+    with_output, with_references,
 };
+use crate::messages::BuildClaimResult::{BuildAborted, Claimed};
 use crate::messages::{FailedBuildDispatchReport, OrphanCause, Transition};
 use crate::transition::find_worker_project_and_credentials_for_dispatched_job;
 
@@ -28,35 +32,41 @@ fn building(shape: Shape, path: &str) -> Shape {
 }
 
 #[tokio::test]
-async fn t01_build_started_moves_queued_to_building_with_a_running_attempt() {
+async fn t01_a_claim_moves_queued_to_building_with_a_running_attempt() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain(e1)).await;
+    let version = case.gv(e1).await;
 
     let assignment = case.assigned(e1, B, false).await;
 
-    assert!(assignment.is_some(), "step 1: Assigned(E1, B) is accepted");
-    case.zero_drift("step 1").await;
-    let version = case.gv(e1).await;
-
-    case.build_started(B).await;
-
+    assert!(assignment.is_some(), "after 1: the claim of B is accepted");
     let b = case.sb(B).await;
     assert_eq!(
         (b.status, b.wanted),
         (BuildStatus::Building, true),
-        "after 2: sb(B)"
+        "after 1: sb(B)"
     );
     assert_eq!(
         case.latest_attempt(B).await.outcome,
         AttemptOutcome::Running,
-        "after 2: attempt(B, latest)"
+        "after 1: attempt(B, latest)"
     );
-    assert!(case.gv(e1).await > version, "after 2: gv(E1) rose");
+    assert!(case.gv(e1).await > version, "after 1: gv(E1) rose");
     assert_eq!(
         case.counters(e1).await,
         [2, 2, 0, 0, 1],
-        "after 2: counters(E1)"
+        "after 1: counters(E1)"
     );
+    case.zero_drift("step 1").await;
+
+    case.build_started(B).await;
+
+    assert_eq!(
+        case.status(B).await,
+        BuildStatus::Building,
+        "after 2: sb(B)"
+    );
+    assert_eq!(case.attempts(B).await.len(), 1, "after 2: attempts(B)");
     case.zero_drift("step 2").await;
     case.finish().await;
 }
@@ -1233,5 +1243,83 @@ async fn t20_attempt_one_reports_substituted_but_storage_lacks_the_outputs_fails
         "after 2: attempts(B).outcome"
     );
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+fn three_queued_leaf_builds(evaluation: EvaluationId) -> Shape {
+    [
+        (P, P_OUT, "pkg.p"),
+        (Q, Q_OUT, "pkg.q"),
+        (R, R_OUT, "pkg.r"),
+    ]
+    .into_iter()
+    .fold(
+        shape().evaluation(evaluation),
+        |shape, (path, output, attr)| {
+            shape
+                .derivation(path)
+                .walked()
+                .entry_point(attr)
+                .job()
+                .probed()
+                .drv_cached()
+                .output(output)
+                .build_status(BuildStatus::Queued)
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_claim_batch_is_one_writer_transaction_and_an_abort_before_it_wins() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(three_queued_leaf_builds(e1)).await;
+    case.sql(NOTE_TRANSACTIONS).await;
+    case.abort_build(e1, R).await;
+    let distinct_transactions_writing_dispatch_rows = async || {
+        transactions_writing(&case, "dispatched_job")
+            .await
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let before = distinct_transactions_writing_dispatch_rows().await;
+    let claimed = case.ids(&[P, Q]).await;
+    let claimed_list = claimed
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>();
+    case.sql(&format!(
+        "DELETE FROM build_job WHERE derivation IN ({})",
+        claimed_list.join(", ")
+    ))
+    .await;
+    let memory = &case.ctx.memory;
+    memory.startable_set.take();
+    memory
+        .dependency_output_publish_requests
+        .drain_pending_requests();
+
+    let results = case.claim_batch(&[P, Q, R]).await;
+
+    assert_eq!(results, [Claimed, Claimed, BuildAborted]);
+    assert_eq!(
+        distinct_transactions_writing_dispatch_rows().await,
+        before + 1
+    );
+    assert_eq!(case.status(P).await, BuildStatus::Building);
+    assert_eq!(case.status(R).await, BuildStatus::Aborted);
+    assert!(case.latest_attempt(P).await.dispatched_job.is_some());
+    assert!(case.open_assignment(R).await.is_none());
+    let left_startable_set: BTreeSet<_> = memory.startable_set.take().left.into_iter().collect();
+    assert_eq!(left_startable_set, claimed);
+    let signature_sweep = memory
+        .dependency_output_publish_requests
+        .drain_pending_requests();
+    assert!(claimed.iter().all(|derivation| {
+        signature_sweep
+            .parent_build_derivation_ids_to_check_for_dependency_outputs_to_sign
+            .contains(derivation)
+    }));
+    case.zero_drift("after the claim").await;
     case.finish().await;
 }

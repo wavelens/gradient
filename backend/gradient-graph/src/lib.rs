@@ -38,6 +38,7 @@ use gradient_db::graph::consistency::{
 };
 use gradient_types::DerivationId;
 use gradient_types::events::{Event, EventBus, graph};
+use gradient_types::ids::WorkerConnectionId;
 use gradient_util::supervision::{ChildCtx, ChildSpec, SupervisorHealth};
 use gradient_util::sync::Mutex;
 use ractor::rpc::CallResult;
@@ -303,6 +304,26 @@ impl Graph {
             prioritized: report.prioritized_shared_builds.len(),
         });
         Ok(report)
+    }
+
+    pub async fn claim_build_batch(
+        &self,
+        worker_id: &str,
+        connection: WorkerConnectionId,
+        claims: Vec<BuildClaim>,
+    ) -> anyhow::Result<Vec<BuildClaimResult>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(vec![BuildClaimResult::Claimed; claims.len()]);
+        }
+        let worker_id = worker_id.to_owned();
+        self.call(|reply| GraphMsg::ClaimBuildBatch {
+            worker_id,
+            connection,
+            claims,
+            reply,
+        })
+        .await
     }
 
     /// Page reads and signatures happen outside the graph writer. Only inserts of a non-empty page
@@ -914,7 +935,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_ctx {
-    use gradient_db::{DbContext, WorkerDb};
+    use gradient_db::DbContext;
 
     pub(crate) use crate::messages::{RecordBatch as Batch, RecordReport as BatchReport};
     pub(crate) use crate::testing::{ctx_with_crypt_file, secret_file, signing_key};
@@ -925,23 +946,6 @@ pub(crate) mod test_ctx {
 
     pub(crate) async fn apply_in(scoped: &DbContext, batch: &Batch) -> anyhow::Result<BatchReport> {
         crate::record::apply_batch(scoped, batch).await
-    }
-
-    pub(crate) async fn claim_build(
-        db: &WorkerDb,
-        assignment: gradient_entity::dispatched_job::Model,
-        shared_build: gradient_types::ids::DerivationBuildId,
-        output_names_to_substitute: Option<Vec<String>>,
-    ) -> bool {
-        use gradient_db::scheduling::assignment_record::{ClaimGate, claim_assignment};
-
-        let build = ClaimGate::Build {
-            shared_build,
-            output_names_to_substitute,
-        };
-        claim_assignment(db, assignment, build)
-            .await
-            .expect("the claim runs")
     }
 
     pub(crate) fn worker_loss(

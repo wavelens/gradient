@@ -835,7 +835,7 @@ async fn f11_a_dependency_failure_leaves_a_dispatched_substitution_to_its_report
 
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 2: sb(A), its substitution is out"
     );
     case.zero_drift("step 2").await;
