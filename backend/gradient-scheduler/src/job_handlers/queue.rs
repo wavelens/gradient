@@ -84,7 +84,7 @@ impl Scheduler {
                     member_of: Some(*of),
                 }),
                 Route::Held => {}
-                Route::Dead => dead_jobs.push(job),
+                Route::Dead => dead_jobs.push((key, job)),
             }
         }
         if !entries.is_empty() {
@@ -96,8 +96,10 @@ impl Scheduler {
             kind: gradient_wire::types::BuildFailureKind::Aborted,
             missing_paths: Vec::new(),
         };
-        for job in dead_jobs {
-            self.settle_failed(job, &failure, None).await?;
+        for (key, job) in dead_jobs {
+            if let Err(error) = self.settle_failed(job, &failure, None).await {
+                warn!(%key, %error, "The scheduler did not settle a job. The cluster job for that job had failed or aborted.");
+            }
         }
         Ok(())
     }

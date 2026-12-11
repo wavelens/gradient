@@ -166,6 +166,11 @@ impl Graph {
         Ok(writer)
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn replace_writer(&self, writer: ActorRef<GraphMsg>) -> Option<ActorRef<GraphMsg>> {
+        self.writer.send_replace(Some(writer))
+    }
+
     fn announce<E: Into<Event>>(&self, event: impl FnOnce() -> E) {
         if let Some(bus) = self.events.get() {
             bus.publish(event());

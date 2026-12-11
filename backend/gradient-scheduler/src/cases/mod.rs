@@ -45,7 +45,7 @@ use gradient_entity::ids::DispatchedJobId;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::Shape;
 use gradient_graph::writer::GraphMsg;
-use gradient_graph::{Graph, testing};
+use gradient_graph::{Graph, Transition, testing};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::{EveryJobAllowed, ProjectAccess, WorkerJobPolicy};
 use gradient_test_support::state::TestState;
@@ -53,7 +53,8 @@ use gradient_types::{BuildArgs, RuntimeConfig};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::telemetry::MinuteStats;
 use gradient_wire::types::GradientCapabilities;
-use ractor::ActorRef;
+use ractor::{Actor, ActorProcessingErr, ActorRef};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tempfile::NamedTempFile;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -410,6 +411,171 @@ impl SchedulerCase {
         } = self;
         drop((ctx, scheduler, graph, probe));
         drop_database_if_last(db).await;
+    }
+
+    pub async fn admit_and_record_order(
+        &self,
+        after_first_enqueue_many: impl FnOnce(&Scheduler) -> Recorded + Send + 'static,
+    ) -> (Vec<Recorded>, Recorded) {
+        let log = RecordedLog::default();
+        let kick = Arc::new(Mutex::new(None));
+        let core = lock(&self.core).clone();
+        let writer = lock(&self.writer).clone();
+        let (core_forwarder, _) = Actor::spawn(
+            None,
+            RecordingForwarder,
+            SchedulerMessageForwarder {
+                core: core.clone(),
+                log: Arc::clone(&log),
+                scheduler: Arc::clone(&self.scheduler),
+                after_first_enqueue_many: Some(Box::new(after_first_enqueue_many)),
+                kick: Arc::clone(&kick),
+            },
+        )
+        .await
+        .expect("the recording forwarder in front of the scheduler core starts");
+        let (writer_forwarder, _) = Actor::spawn(
+            None,
+            ReadyTransitionRecorder,
+            (writer.clone(), Arc::clone(&log)),
+        )
+        .await
+        .expect("Start the recording forwarder in front of the graph writer.");
+        self.scheduler
+            .core
+            .send_replace(Some(core_forwarder.clone()));
+        self.graph.replace_writer(writer_forwarder.clone());
+
+        self.admit_startable_moves().await;
+
+        self.scheduler.core.send_replace(Some(core));
+        self.graph.replace_writer(writer);
+        for drained in [
+            core_forwarder.drain_and_wait(None).await,
+            writer_forwarder.drain_and_wait(None).await,
+        ] {
+            drained.expect("the recording forwarders forward their last messages and stop");
+        }
+        let events = std::mem::take(&mut *lock(&log));
+        let kick = lock(&kick)
+            .take()
+            .expect("the admit pass sent no EnqueueMany message");
+        (events, kick)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test can count rows with SQL outside the entity set."
+    )]
+    pub async fn count(&self, sql: &str) -> i64 {
+        self.db
+            .connection()
+            .query_one_raw(Statement::from_string(DbBackend::Postgres, sql))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+            .expect("The count query can return one integer.")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    Ready(usize),
+    EnqueueMany(usize),
+    Message(&'static str),
+}
+
+type RecordedLog = Arc<Mutex<Vec<Recorded>>>;
+type AfterFirstEnqueueManyCallback = Box<dyn FnOnce(&Scheduler) -> Recorded + Send>;
+
+pub(crate) fn position(events: &[Recorded], event: &Recorded) -> usize {
+    events
+        .iter()
+        .position(|recorded| recorded == event)
+        .unwrap_or_else(|| panic!("{event:?} is not among {events:?}"))
+}
+
+pub(crate) fn position_of_last_enqueue_many(events: &[Recorded]) -> usize {
+    events
+        .iter()
+        .rposition(|recorded| matches!(recorded, Recorded::EnqueueMany(_)))
+        .expect("The recorded events contain no EnqueueMany message.")
+}
+
+struct RecordingForwarder;
+
+struct SchedulerMessageForwarder {
+    core: ActorRef<SchedulerMsg>,
+    log: RecordedLog,
+    scheduler: Arc<Scheduler>,
+    after_first_enqueue_many: Option<AfterFirstEnqueueManyCallback>,
+    kick: Arc<Mutex<Option<Recorded>>>,
+}
+
+impl Actor for RecordingForwarder {
+    type Msg = SchedulerMsg;
+    type State = SchedulerMessageForwarder;
+    type Arguments = SchedulerMessageForwarder;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<SchedulerMsg>,
+        forwarder: SchedulerMessageForwarder,
+    ) -> Result<SchedulerMessageForwarder, ActorProcessingErr> {
+        Ok(forwarder)
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<SchedulerMsg>,
+        msg: SchedulerMsg,
+        forwarder: &mut SchedulerMessageForwarder,
+    ) -> Result<(), ActorProcessingErr> {
+        let event = match &msg {
+            SchedulerMsg::EnqueueMany { entries, .. } => Recorded::EnqueueMany(entries.len()),
+            other => Recorded::Message(other.variant_name()),
+        };
+        lock(&forwarder.log).push(event);
+        if matches!(event, Recorded::EnqueueMany(_))
+            && let Some(after_first_enqueue_many) = forwarder.after_first_enqueue_many.take()
+        {
+            *lock(&forwarder.kick) = Some(after_first_enqueue_many(&forwarder.scheduler));
+        }
+        forwarder
+            .core
+            .send_message(msg)
+            .map_err(|_| ActorProcessingErr::from("the scheduler core stopped"))
+    }
+}
+
+struct ReadyTransitionRecorder;
+
+impl Actor for ReadyTransitionRecorder {
+    type Msg = GraphMsg;
+    type State = (ActorRef<GraphMsg>, RecordedLog);
+    type Arguments = (ActorRef<GraphMsg>, RecordedLog);
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<GraphMsg>,
+        forwarder: Self::Arguments,
+    ) -> Result<Self::State, ActorProcessingErr> {
+        Ok(forwarder)
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<GraphMsg>,
+        msg: GraphMsg,
+        (writer, log): &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        if let GraphMsg::Transition(Transition::Ready { shared_builds, .. }, _) = &msg {
+            lock(log).push(Recorded::Ready(shared_builds.len()));
+        }
+        writer
+            .send_message(msg)
+            .map_err(|_| ActorProcessingErr::from("the graph writer stopped"))
     }
 }
 

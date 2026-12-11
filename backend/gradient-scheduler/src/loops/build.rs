@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use crate::assign_mode::decide_build_spec_kind;
 use crate::count::clamp_to_u32;
+use gradient_db::WorkerDb;
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
-use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -32,6 +32,7 @@ use crate::build_time_longest_chain::{
     critical_path_and_rank, derivation_rank_map, refresh_critical_paths, take_changed_evaluations,
     update_pending_build_rank,
 };
+use crate::cluster::{Membership, Route};
 use crate::jobs::PendingBuildJob;
 use crate::pending_job_input_store_paths::{
     build_pending_job_shared_inputs_from_stored_path_and_nar_size_pairs_with_optional_project_store_path_mapping,
@@ -45,7 +46,7 @@ use gradient_wire::types::{
     RequiredPath,
 };
 
-use super::{ASSIGN_BUDGET, ASSIGN_TICK, STARTABLE_RESYNC};
+use super::{ASSIGN_BUDGET, ASSIGN_TICK, STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC};
 
 pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     if let Err(e) = admit_startable_moves(scheduler).await {
@@ -1081,37 +1082,14 @@ async fn enqueue_startable_shared_builds(
     }
 
     let enqueued_ids: Vec<_> = new_shared_builds.iter().map(|a| a.id).collect();
-    let membership =
-        crate::cluster::Membership::load(&scheduler.db.worker_db, &[], &enqueued_ids, &[]).await?;
+    let membership = Membership::load(&scheduler.db.worker_db, &[], &enqueued_ids, &[]).await?;
 
     let maps = assign_maps(scheduler, &new_shared_builds).await?;
 
     let mut enqueued = 0usize;
-    for shared_build in new_shared_builds {
-        match maps.classify_assignment(&shared_build) {
-            AssignOutcome::Assign(job_id, pending) => {
-                let route = membership.route(&job_id);
-                if let Err(e) = scheduler
-                    .enqueue_routed(route, job_id, crate::jobs::PendingJob::Build(*pending))
-                    .await
-                {
-                    warn!(error = %e, "enqueue_build_job failed");
-                    continue;
-                }
-                enqueued += 1;
-            }
-            AssignOutcome::Skip(reason) => {
-                error!(derivation_build = %shared_build.id, reason, "dispatch skipped");
-            }
-        }
+    for slice in new_shared_builds.chunks(STARTABLE_ENQUEUE_BUDGET) {
+        enqueued += enqueue_build_slice(scheduler, &maps, &membership, slice).await;
     }
-
-    stamp_ready(
-        &scheduler.db,
-        &scheduler.graph,
-        enqueued_ids,
-        maps.computed_sizes,
-    );
 
     debug!(
         enqueued,
@@ -1120,6 +1098,47 @@ async fn enqueue_startable_shared_builds(
     );
 
     Ok(())
+}
+
+async fn enqueue_build_slice(
+    scheduler: &Scheduler,
+    maps: &BuildAssignMaps,
+    membership: &Membership,
+    slice: &[MDerivationBuild],
+) -> usize {
+    let mut routed = Vec::with_capacity(slice.len());
+    let mut ready = Vec::with_capacity(slice.len());
+    for shared_build in slice {
+        match maps.classify_assignment(shared_build) {
+            AssignOutcome::Assign(job_id, pending) => {
+                let route = membership.route(&job_id);
+                if !matches!(route, Route::Held | Route::Dead) {
+                    ready.push(shared_build.id);
+                }
+                routed.push((route, job_id, crate::jobs::PendingJob::Build(*pending)));
+            }
+            AssignOutcome::Skip(reason) => {
+                error!(derivation_build = %shared_build.id, reason, "dispatch skipped");
+            }
+        }
+    }
+    let closure_sizes = slice
+        .iter()
+        .filter_map(|b| Some((b.derivation, *maps.computed_sizes.get(&b.derivation)?)))
+        .collect();
+
+    let ready_builds = ready.len();
+    if let Err(error) = stamp_ready(&scheduler.graph, ready, closure_sizes).await {
+        warn!(%error, builds = ready_builds, "The scheduler cannot stamp the builds as ready. The builds still go into the queue.");
+    }
+    let enqueued = routed.len();
+    match scheduler.enqueue_many_routed(routed).await {
+        Ok(()) => enqueued,
+        Err(error) => {
+            warn!(%error, "The scheduler failed to enqueue startable builds.");
+            0
+        }
+    }
 }
 
 async fn assign_maps(
@@ -1380,22 +1399,18 @@ pub(crate) async fn pending_build_jobs(
         .collect())
 }
 
-fn stamp_ready(
-    db: &DbContext,
-    graph: &Arc<Graph>,
+async fn stamp_ready(
+    graph: &Graph,
     shared_builds: Vec<DerivationBuildId>,
-    closure_sizes: HashMap<DerivationId, i64>,
-) {
-    let graph = Arc::clone(graph);
-    db.shutdown.spawn(async move {
-        let ready = Transition::Ready {
+    closure_sizes: Vec<(DerivationId, i64)>,
+) -> anyhow::Result<()> {
+    graph
+        .transition(Transition::Ready {
             shared_builds,
-            closure_sizes: closure_sizes.into_iter().collect(),
-        };
-        if let Err(e) = graph.transition(ready).await {
-            error!(error = %e, "ready_at stamp did not reach the graph writer");
-        }
-    });
+            closure_sizes,
+        })
+        .await
+        .map(|_| ())
 }
 
 fn nonzero(v: u64) -> Option<u64> {

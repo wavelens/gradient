@@ -1214,3 +1214,54 @@ async fn enqueue_many_applies_member_held_and_dead_routes_and_signals_once() {
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
 }
+
+#[tokio::test]
+async fn five_thousand_startable_builds_are_enqueued_in_chunks_each_after_its_ready_stamp() {
+    use super::Recorded::{self, EnqueueMany, Ready};
+    use super::{count_of, position, position_of_last_enqueue_many};
+    use crate::actor::SchedulerMsg;
+    use gradient_util::telemetry::metric;
+
+    let case = SchedulerCase::start(ready_builds(shape(), EvaluationId::now_v7(), 5_000)).await;
+    case.connect(BUILD_WORKER, w_all()).await;
+    let stats = case.scheduler.minute_stats;
+    let before = count_of(stats, metric::SCHEDULER_MESSAGE_MS, "EnqueueMany");
+
+    let (events, kick) = case
+        .admit_and_record_order(|scheduler| {
+            let scheduler = scheduler.clone();
+            let shutdown = scheduler.db.shutdown.clone();
+            shutdown.spawn(async move { scheduler.cast(SchedulerMsg::ReOffer).await });
+            Recorded::Message("ReOffer")
+        })
+        .await;
+
+    let chunks: Vec<_> = events
+        .iter()
+        .filter(|e| !matches!(e, Recorded::Message(_)))
+        .collect();
+    assert_eq!(
+        chunks,
+        [
+            &Ready(2000),
+            &EnqueueMany(2000),
+            &Ready(2000),
+            &EnqueueMany(2000),
+            &Ready(1000),
+            &EnqueueMany(1000)
+        ]
+    );
+    assert_eq!(
+        count_of(stats, metric::SCHEDULER_MESSAGE_MS, "EnqueueMany"),
+        before + 3
+    );
+    assert!(position(&events, &kick) < position_of_last_enqueue_many(&events));
+    assert_eq!(
+        case.count(
+            r#"SELECT count(*) FROM derivation_build WHERE status = 1 AND ready_at IS NULL"#
+        )
+        .await,
+        0
+    );
+    case.finish().await;
+}

@@ -21,14 +21,18 @@ use sea_orm::{
 
 use super::Shape;
 
+const MAX_ROWS_PER_INSERT: usize = 1_000;
+
 macro_rules! insert {
     ($db:expr, $entity:ty, $rows:expr) => {
-        let rows = $rows;
-        if !rows.is_empty() {
+        let mut rows = $rows;
+        while !rows.is_empty() {
+            let rest = rows.split_off(rows.len().min(MAX_ROWS_PER_INSERT));
             <$entity>::insert_many(rows.into_iter().map(IntoActiveModel::into_active_model))
                 .exec_without_returning($db)
                 .await
                 .unwrap_or_else(|error| panic!("{}: {error}", stringify!($entity)));
+            rows = rest;
         }
     };
 }
