@@ -45,22 +45,21 @@ impl CacheQueryJob {
 /// 4000 sequential round trips in front of the 75 s deadline.
 #[derive(Default)]
 struct PullMetadata {
-    signatures: HashMap<CachedPathId, Vec<String>>,
+    signatures: HashMap<CachedPathId, Vec<(CacheId, String)>>,
 }
 
 impl PullMetadata {
     async fn load(
         db: &CacheDb,
         config: &RuntimeConfig,
-        rows: &ContentVariantByStoreHash,
+        ids: &[CachedPathId],
         readable_binary_cache_ids: &[CacheId],
     ) -> Result<Self, DbErr> {
-        if rows.is_empty() || readable_binary_cache_ids.is_empty() {
+        if ids.is_empty() || readable_binary_cache_ids.is_empty() {
             return Ok(Self::default());
         }
 
-        let ids: Vec<CachedPathId> = rows.values().map(|r| r.id).collect();
-        let signature_rows = gradient_db::fetch_in_chunks(&ids, |chunk| async move {
+        let signature_rows = gradient_db::fetch_in_chunks(ids, |chunk| async move {
             ECachedPathSignature::find()
                 .filter(CCachedPathSignature::CachedPath.is_in(chunk))
                 .filter(CCachedPathSignature::Cache.is_in(readable_binary_cache_ids.to_vec()))
@@ -79,22 +78,41 @@ impl PullMetadata {
             .collect();
 
         let serve_url = &config.server.serve_url;
-        let mut signatures: HashMap<CachedPathId, Vec<String>> = HashMap::new();
+        let mut signatures: HashMap<CachedPathId, Vec<(CacheId, String)>> = HashMap::new();
         for row in signature_rows {
             let (Some(stored), Some(cache_name)) = (row.signature, cache_names.get(&row.cache))
             else {
                 continue;
             };
-            signatures.entry(row.cached_path).or_default().push(
+            signatures.entry(row.cached_path).or_default().push((
+                row.cache,
                 gradient_sources::full_signature_token(&stored, serve_url, cache_name),
-            );
+            ));
         }
 
         Ok(Self { signatures })
     }
 
+    fn filter_by_caches(&self, caches: &[CacheId]) -> Self {
+        let signatures = self
+            .signatures
+            .iter()
+            .filter_map(|(id, signed)| {
+                let readable: Vec<(CacheId, String)> = signed
+                    .iter()
+                    .filter(|(cache, _)| caches.contains(cache))
+                    .cloned()
+                    .collect();
+                (!readable.is_empty()).then_some((*id, readable))
+            })
+            .collect();
+        Self { signatures }
+    }
+
     fn signatures(&self, id: CachedPathId) -> Option<Vec<String>> {
-        self.signatures.get(&id).cloned()
+        self.signatures
+            .get(&id)
+            .map(|signed| signed.iter().map(|(_, token)| token.clone()).collect())
     }
 }
 
@@ -677,7 +695,7 @@ async fn query(
             PullMetadata::load(
                 &handles.cache_db,
                 &handles.db.config,
-                &trusted,
+                &cached_path_ids(&trusted),
                 &readable_binary_cache_ids,
             )
             .await?
@@ -807,70 +825,121 @@ pub(super) async fn query_for_cache(
     let served = content_variants_served_by_cache(&handles.cache_db, cache_id, &hashes).await;
 
     let meta = match mode {
-        QueryMode::Pull => {
-            PullMetadata::load(&handles.cache_db, &handles.db.config, &served, &[cache_id])
-                .await
-                .unwrap_or_default()
-        }
+        QueryMode::Pull => PullMetadata::load(
+            &handles.cache_db,
+            &handles.db.config,
+            &cached_path_ids(&served),
+            &[cache_id],
+        )
+        .await
+        .unwrap_or_default(),
         _ => PullMetadata::default(),
     };
 
-    cached_paths_in_request_order(handles, &hash_path_pairs, &served, &meta, mode).await
+    cached_paths_in_request_order(
+        handles,
+        &hash_path_pairs,
+        |hash| served.get(hash),
+        &meta,
+        mode,
+    )
+    .await
 }
 
-pub(super) async fn query_local_cache_entries(
+fn cached_path_ids(rows: &ContentVariantByStoreHash) -> Vec<CachedPathId> {
+    rows.values().map(|row| row.id).collect()
+}
+
+pub(super) struct SharedBuildRequest {
+    pub(super) derivation_build: DerivationBuildId,
+    pub(super) project: ProjectId,
+    pub(super) paths: Vec<String>,
+}
+
+pub(super) async fn query_local_cache_entries_for_builds(
     handles: &SessionHandles,
-    job: CacheQueryJob,
-    paths: &[String],
-) -> Result<Vec<gradient_wire::types::CachedPath>, DbErr> {
-    let parsed = parse_stored_paths(paths);
-    let hash_path_pairs: Vec<(&str, &str)> = parsed
+    requests: &[SharedBuildRequest],
+) -> Result<HashMap<DerivationBuildId, Vec<gradient_wire::types::CachedPath>>, DbErr> {
+    let parsed: Vec<Vec<(StorePath, &str)>> = requests
         .iter()
-        .map(|(stored, path)| (stored.hash(), *path))
+        .map(|request| parse_stored_paths(&request.paths))
         .collect();
-    let hashes: Vec<String> = hash_path_pairs
+    let wanted: Vec<(DerivationBuildId, String)> = requests
         .iter()
-        .map(|(hash, _)| (*hash).to_owned())
+        .zip(&parsed)
+        .flat_map(|(request, paths)| {
+            paths
+                .iter()
+                .map(|(stored, _)| (request.derivation_build, stored.hash().to_owned()))
+        })
         .collect();
-    let trusted = gradient_db::store_path_content_variant_reader_choice::get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+    let trusted = gradient_db::store_path_content_variant_reader_choice::fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
         &handles.cache_db,
-        job.content_variant_reader,
-        &hashes,
+        &wanted,
     )
     .await?;
     if trusted.is_empty() {
-        return Ok(Vec::new());
+        return Ok(HashMap::new());
     }
-    let readable_binary_cache_ids =
-        gradient_db::cache_paths::project_read_caches(&handles.cache_db, job.project).await?;
+
+    let projects: Vec<ProjectId> = requests
+        .iter()
+        .map(|request| request.project)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let caches_by_project =
+        gradient_db::cache_paths::read_caches_for_projects(&handles.cache_db, &projects).await?;
+    let readable_by_any_project: Vec<CacheId> = caches_by_project
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let ids: Vec<CachedPathId> = trusted.values().map(|row| row.id).collect();
     let meta = PullMetadata::load(
         &handles.cache_db,
         &handles.db.config,
-        &trusted,
-        &readable_binary_cache_ids,
+        &ids,
+        &readable_by_any_project,
     )
     .await?;
-    Ok(cached_paths_in_request_order(
-        handles,
-        &hash_path_pairs,
-        &trusted,
-        &meta,
-        gradient_wire::types::QueryMode::Pull,
-    )
-    .await)
+
+    let mut found = HashMap::new();
+    for (request, paths) in requests.iter().zip(&parsed) {
+        let readable = caches_by_project
+            .get(&request.project)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let hash_path_pairs: Vec<(&str, &str)> = paths
+            .iter()
+            .map(|(stored, path)| (stored.hash(), *path))
+            .collect();
+        let entries = cached_paths_in_request_order(
+            handles,
+            &hash_path_pairs,
+            |hash| trusted.get(&(request.derivation_build, hash.to_owned())),
+            &meta.filter_by_caches(readable),
+            gradient_wire::types::QueryMode::Pull,
+        )
+        .await;
+        found.insert(request.derivation_build, entries);
+    }
+    Ok(found)
 }
 
-async fn cached_paths_in_request_order(
+async fn cached_paths_in_request_order<'a>(
     handles: &SessionHandles,
     hash_path_pairs: &[(&str, &str)],
-    rows: &ContentVariantByStoreHash,
+    row_for_hash: impl Fn(&str) -> Option<&'a gradient_entity::cached_path::Model>,
     meta: &PullMetadata,
     mode: gradient_wire::types::QueryMode,
 ) -> Vec<gradient_wire::types::CachedPath> {
     let expire = gradient_wire::messages::PRESIGN_TTL;
     let mut result = Vec::new();
     for (hash, path) in hash_path_pairs {
-        if let Some(row) = rows.get(*hash) {
+        if let Some(row) = row_for_hash(hash) {
             result.push(
                 build_cached_entry(
                     &handles.db.config,

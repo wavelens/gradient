@@ -11,7 +11,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter,
     QuerySelect, RelationTrait, Select, Value,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServedPath {
@@ -109,6 +109,25 @@ pub async fn project_read_caches<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await
+}
+
+pub async fn read_caches_for_projects<C: ConnectionTrait>(
+    db: &C,
+    projects: &[ProjectId],
+) -> Result<HashMap<ProjectId, Vec<CacheId>>, DbErr> {
+    let rows: Vec<(ProjectId, CacheId)> = project_cache_read_subscription_rows_select()
+        .select_only()
+        .column(CProjectCache::Project)
+        .column(CProjectCache::Cache)
+        .filter(CProjectCache::Project.is_in(projects.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut caches: HashMap<ProjectId, Vec<CacheId>> = HashMap::new();
+    for (project, cache) in rows {
+        caches.entry(project).or_default().push(cache);
+    }
+    Ok(caches)
 }
 
 pub async fn project_write_caches<C: ConnectionTrait>(

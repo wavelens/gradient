@@ -4240,9 +4240,15 @@ mod job_limit_tests {
     async fn session_with_build_of_a_on_b(
         extend: impl FnOnce(Shape) -> Shape,
     ) -> (NamedTempFile, RunningWorkerSessionTestSetup, BuildOfAOnB) {
+        session_with_build_of_a_on(derivation_file("b", &[]), extend).await
+    }
+
+    async fn session_with_build_of_a_on(
+        b: DerivationFileFromReportedFacts,
+        extend: impl FnOnce(Shape) -> Shape,
+    ) -> (NamedTempFile, RunningWorkerSessionTestSetup, BuildOfAOnB) {
         let (secret, _) = testing::secret_file();
         let secret_path = secret.path().to_string_lossy().into_owned();
-        let b = derivation_file("b", &[]);
         let a = derivation_file("a", &[&b]);
         let e1 = EvaluationId::now_v7();
         let (a_drv, b_drv) = (
@@ -4364,6 +4370,34 @@ mod job_limit_tests {
             vec![build.b.derivation.drv_path.clone()]
         );
         assert_eq!(job.build.missing_drv_files[0].drv_bytes, build.b.text);
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_drv_files_over_half_the_budget_leave_room_for_the_cached_input_paths() {
+        let placeholder = "0".repeat(32);
+        let large_b = DerivationFileFromReportedFacts::from_reported_derivation_facts(
+            &DiscoveredDerivation {
+                drv_path: format!("/nix/store/{placeholder}-b.drv"),
+                outputs: vec![DerivationOutput {
+                    name: "out".into(),
+                    path: format!("/nix/store/{placeholder}-b"),
+                }],
+                architecture: "x86_64-linux".into(),
+                pname: Some("x".repeat(3 * 1024 * 1024)),
+                ..Default::default()
+            },
+        );
+        let (_secret, mut setup, build) = session_with_build_of_a_on(large_b, |shape| shape).await;
+
+        let job = assigned_build(&mut setup.worker).await;
+
+        assert_eq!(job.build.drv_bytes, Some(build.a.text.clone()));
+        assert!(job.build.missing_drv_files.is_empty());
+        assert_eq!(
+            paths(&job.build.missing_input_paths),
+            vec![build.b.derivation.outputs[0].path.clone()]
+        );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 

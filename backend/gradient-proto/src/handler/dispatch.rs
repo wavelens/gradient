@@ -6,33 +6,21 @@
 
 use std::sync::Arc;
 
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
-use gradient_db::store_path_content_variant_reader_choice::StorePathContentVariantReader;
-use gradient_entity::store_path::STORE_DIR;
-use gradient_graph::read_derivation_from_trusted_nar::load_verified_trusted_derivation_records;
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::jobs::{Assignment, PendingJob};
-use gradient_types::StorePathMapper;
-use gradient_types::ids::ProjectId;
-use gradient_wire::codec::{Proto, to_bytes};
-use gradient_wire::messages::{
-    BuildFailureKind, ClusterMembership, MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS, ServerMessage,
-};
-use gradient_wire::types::{BuildSpec, InlineDrvFile, Job};
+use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
+use gradient_wire::types::Job;
 use ractor::ActorRef;
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug_span, warn};
 
 use super::SessionHandles;
-use super::cache::{CacheQueryJob, query_local_cache_entries};
+use super::build_job_inputs::{BuildJobToFill, fill_build_jobs_from_closures};
 use super::inbound::{ActiveJob, ActiveJobs, NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL};
 use super::refusal::refuse_waiting_requests;
 use super::session_actor::SessionMsg;
 use super::socket::{ProtoWriter, send_job_with_credentials};
 use super::store_paths::{outbound_message, project_mapper};
-
-const DRV_FILES_PER_READ: usize = 64;
-const LIST_LENGTH_PREFIX_BYTES: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct DispatchSession {
@@ -57,7 +45,7 @@ pub(super) async fn claim_and_assign_jobs(
             .scheduler
             .claim_assignments_for_worker(&session.peer_id, batch)
             .await;
-        if let Err(error) = cache_present_closures(&session, &mut claimed).await {
+        if let Err(error) = cache_present_closures(&session.handles, &mut claimed).await {
             warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
         }
         for assignment in claimed {
@@ -78,137 +66,32 @@ pub(super) async fn claim_and_assign_jobs(
     }
 }
 
-pub(super) async fn cache_present_closures(
-    session: &DispatchSession,
+async fn cache_present_closures(
+    handles: &SessionHandles,
     claimed: &mut [Assignment],
 ) -> anyhow::Result<()> {
-    let mut batch_bytes_left = MAX_PROTO_BATCH_BYTES;
-    for assignment in claimed {
-        let rows = std::mem::take(&mut assignment.input_closure_rows);
-        let PendingJob::Build(pending) = &assignment.pending else {
-            continue;
-        };
-        if pending.substitute {
-            continue;
-        }
-        let reader = CacheQueryJob {
-            project: assignment.project_id,
-            content_variant_reader: StorePathContentVariantReader::SharedBuild(
-                pending.derivation_build,
-                Default::default(),
-            ),
-        };
-        let Job::Build(job) = &mut assignment.job else {
-            continue;
-        };
-        let job_bytes = encoded_size(&*job) + LIST_LENGTH_PREFIX_BYTES;
-        let job_limit = batch_bytes_left.min(MAX_PROTO_BATCH_BYTES.saturating_sub(job_bytes));
-        let mut budget = MessageBytesRemaining(job_limit);
-        fill_job_from_input_closure(session, reader, &mut job.build, rows, &mut budget).await?;
-        batch_bytes_left -= job_limit - budget.0;
-    }
-    Ok(())
+    let jobs = claimed.iter_mut().filter_map(build_job_to_fill).collect();
+    fill_build_jobs_from_closures(handles, jobs).await
 }
 
-async fn fill_job_from_input_closure(
-    session: &DispatchSession,
-    reader: CacheQueryJob,
-    spec: &mut BuildSpec,
-    rows: Vec<ClosureQueryRow>,
-    budget: &mut MessageBytesRemaining,
-) -> anyhow::Result<()> {
-    let project = reader.project;
-    let Some(mapper) = project_mapper(&session.handles.db, project).await else {
-        return Ok(());
+fn build_job_to_fill(assignment: &mut Assignment) -> Option<BuildJobToFill<'_>> {
+    let rows = std::mem::take(&mut assignment.input_closure_rows);
+    let PendingJob::Build(pending) = &assignment.pending else {
+        return None;
     };
-    let Some(target) = load_verified_inline_derivations(
-        session,
-        &mapper,
-        project,
-        std::slice::from_ref(&spec.drv_path),
-    )
-    .await?
-    .pop() else {
-        return Ok(());
+    if pending.substitute {
+        return None;
+    }
+    let derivation_build = pending.derivation_build;
+    let Job::Build(job) = &mut assignment.job else {
+        return None;
     };
-    if !budget.take_if_fits(&target.drv_bytes) {
-        return Ok(());
-    }
-    spec.drv_bytes = Some(target.drv_bytes);
-
-    let (drv_rows, path_rows): (Vec<_>, Vec<_>) =
-        rows.into_iter().partition(|row| row.derivation.is_some());
-    let drv_paths: Vec<String> = drv_rows.iter().map(stored_store_path).collect();
-    for chunk in drv_paths.chunks(DRV_FILES_PER_READ) {
-        let files = load_verified_inline_derivations(session, &mapper, project, chunk).await?;
-        let complete = files.len() == chunk.len();
-        for file in files {
-            if !budget.take_if_fits(&file) {
-                return Ok(());
-            }
-            spec.missing_drv_files.push(file);
-        }
-        if !complete {
-            break;
-        }
-    }
-
-    let paths: Vec<String> = path_rows.iter().map(stored_store_path).collect();
-    for entry in query_local_cache_entries(&session.handles, reader, &paths).await? {
-        if !budget.take_if_fits(&entry) {
-            break;
-        }
-        spec.missing_input_paths.push(entry);
-    }
-    Ok(())
-}
-
-async fn load_verified_inline_derivations(
-    session: &DispatchSession,
-    mapper: &StorePathMapper,
-    project: ProjectId,
-    drv_paths: &[String],
-) -> anyhow::Result<Vec<InlineDrvFile>> {
-    let records = load_verified_trusted_derivation_records(
-        &session.handles.db.worker_db,
-        &session.handles.db.storage.nar_storage,
-        mapper,
-        project,
-        drv_paths,
-    )
-    .await?;
-    Ok(drv_paths
-        .iter()
-        .zip(records)
-        .map_while(|(path, record)| {
-            Some(InlineDrvFile {
-                path: path.clone(),
-                drv_bytes: record.ok()??.verified_derivation_file_bytes().to_vec(),
-            })
-        })
-        .collect())
-}
-
-fn stored_store_path(row: &ClosureQueryRow) -> String {
-    format!("{STORE_DIR}/{}-{}", row.hash, row.name)
-}
-
-fn encoded_size<T: Proto>(value: &T) -> usize {
-    to_bytes(value, *PROTO_VERSIONS.end()).map_or(usize::MAX, |bytes| bytes.len())
-}
-
-struct MessageBytesRemaining(usize);
-
-impl MessageBytesRemaining {
-    fn take_if_fits<T: Proto>(&mut self, item: &T) -> bool {
-        match self.0.checked_sub(encoded_size(item)) {
-            Some(left) => {
-                self.0 = left;
-                true
-            }
-            None => false,
-        }
-    }
+    Some(BuildJobToFill {
+        project: assignment.project_id,
+        derivation_build,
+        job,
+        rows,
+    })
 }
 
 pub(super) async fn send_assign_job(

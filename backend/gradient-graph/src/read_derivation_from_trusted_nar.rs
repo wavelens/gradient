@@ -116,53 +116,13 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
     project: ProjectId,
     drv_paths: &[String],
 ) -> anyhow::Result<Vec<anyhow::Result<Option<StorePathVerifiedDerivationRecord>>>> {
-    let derivation_store_paths = drv_paths
+    let files =
+        TrustedDerivationFiles::lookup_trusted_copies(db, nar_storage, mapper, project, drv_paths)
+            .await?;
+    let reads: Vec<_> = drv_paths
         .iter()
-        .map(|drv_path| {
-            let stored = StorePath::parse_stored(drv_path)?;
-            anyhow::ensure!(
-                stored.is_derivation(),
-                "{drv_path} is not a derivation file"
-            );
-            Ok(stored)
-        })
-        .collect::<Vec<_>>();
-    let hashes = derivation_store_paths
-        .iter()
-        .flatten()
-        .map(|stored| stored.hash().to_owned())
-        .collect::<Vec<_>>();
-    let variants_by_hash =
-        trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
-            db,
-            project,
-            &hashes,
-            MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
-        )
-        .await?;
-
-    let reads = drv_paths
-        .iter()
-        .zip(derivation_store_paths)
-        .map(|(drv_path, stored)| {
-            let variants = stored
-                .as_ref()
-                .ok()
-                .and_then(|stored| variants_by_hash.get(stored.hash()))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            async move {
-                read_and_verify_first_valid_trusted_variant(
-                    nar_storage,
-                    mapper,
-                    &stored?,
-                    drv_path,
-                    variants,
-                )
-                .await
-            }
-        })
-        .collect::<Vec<_>>();
+        .map(|drv_path| files.read_verified_derivation(drv_path))
+        .collect();
     let mut reads =
         futures::stream::iter(reads).buffered(MAX_CONCURRENT_VERIFIED_DERIVATION_FILE_READS);
     let mut results_up_to_first_unverified_file = Vec::with_capacity(drv_paths.len());
@@ -174,6 +134,66 @@ pub async fn load_verified_trusted_derivation_records<C: ConnectionTrait>(
         }
     }
     Ok(results_up_to_first_unverified_file)
+}
+
+pub struct TrustedDerivationFiles<'a> {
+    nar_storage: &'a NarStore,
+    mapper: &'a StorePathMapper,
+    variants_by_hash: HashMap<String, Vec<MCachedPath>>,
+}
+
+impl<'a> TrustedDerivationFiles<'a> {
+    pub async fn lookup_trusted_copies<C: ConnectionTrait>(
+        db: &C,
+        nar_storage: &'a NarStore,
+        mapper: &'a StorePathMapper,
+        project: ProjectId,
+        drv_paths: &[String],
+    ) -> anyhow::Result<Self> {
+        let hashes = drv_paths
+            .iter()
+            .filter_map(|drv_path| StorePath::parse_stored(drv_path).ok())
+            .filter(StorePath::is_derivation)
+            .map(|stored| stored.hash().to_owned())
+            .collect::<Vec<_>>();
+        let variants_by_hash =
+            trusted_content_variants_for_project_by_store_path_hash_best_ranked_first_up_to_count_per_hash(
+                db,
+                project,
+                &hashes,
+                MAX_TRUSTED_DRV_CONTENT_VARIANTS_READ_AND_VERIFIED_PER_FILE,
+            )
+            .await?;
+        Ok(Self {
+            nar_storage,
+            mapper,
+            variants_by_hash,
+        })
+    }
+
+    pub async fn read_verified_derivation(
+        &self,
+        drv_path: &str,
+    ) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
+        let stored = StorePath::parse_stored(drv_path)?;
+        anyhow::ensure!(
+            stored.is_derivation(),
+            "{drv_path} is not a derivation file"
+        );
+        let variants = self
+            .variants_by_hash
+            .get(stored.hash())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        read_and_verify_first_valid_trusted_variant(
+            self.nar_storage,
+            self.mapper,
+            &stored,
+            drv_path,
+            variants,
+        )
+        .await
+    }
 }
 
 async fn read_and_verify_first_valid_trusted_variant(

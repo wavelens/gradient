@@ -16,7 +16,8 @@ use crate::graph::predicates::{
 };
 use crate::sql::Query;
 use crate::store_path_content_variant_trust::{
-    project_trusts_content_variant_exists_sql, query_input_closure_store_path_hashes_for_build,
+    STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION, project_trusts_content_variant_exists_sql,
+    query_input_closure_store_path_hashes_for_build,
     query_input_closure_store_path_hashes_for_evaluation, variant_rank,
 };
 use gradient_types::*;
@@ -242,6 +243,50 @@ crate::sql_fn! {
         ),
     ),
         params = [CachedPathHashes(64), SharedBuildId, CachedPathHashes(64)];
+
+    BEST_BUILD_INPUT_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_IN_CLOSURE_QUERY = || format!(
+        r#"WITH RECURSIVE input_closure(build, hash) AS (
+    SELECT closure_build.id, dependency_output.hash
+    FROM derivation_build closure_build
+    JOIN derivation_dependency direct_dependency
+      ON direct_dependency.derivation = closure_build.derivation AND direct_dependency.kind IN (0, 2)
+    JOIN derivation_output dependency_output
+      ON dependency_output.derivation = direct_dependency.dependency
+     AND (direct_dependency.dependency_outputs IS NULL
+          OR dependency_output.name = ANY(direct_dependency.dependency_outputs))
+    WHERE closure_build.id = ANY($1::uuid[]) AND dependency_output.hash IS NOT NULL
+  UNION
+    SELECT input_closure.build, {STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION}
+    FROM input_closure
+    JOIN cached_path referencing_path ON referencing_path.hash = input_closure.hash
+    CROSS JOIN LATERAL unnest(string_to_array(referencing_path."references", ' ')) r(token)
+    WHERE r.token <> ''
+),
+wanted AS MATERIALIZED (
+    SELECT requested.build, requested.hash, allowed.build IS NOT NULL AS in_input_closure
+    FROM unnest($1::uuid[], $2::text[]) requested(build, hash)
+    LEFT JOIN (SELECT DISTINCT build, hash FROM input_closure) allowed
+      ON allowed.build = requested.build AND allowed.hash = requested.hash
+)
+SELECT wanted.build AS reader_build_id, chosen.*
+FROM wanted
+JOIN derivation_build reader_build ON reader_build.id = wanted.build AND {live}
+CROSS JOIN LATERAL ({choice}) chosen"#,
+        live = shared_build_has_build_job_not_aborted_and_evaluation_not_aborted_sql_predicate(
+            "reader_build"
+        ),
+        choice = trusted_variant_sql(
+            "wanted.hash",
+            &stored_copy_in_input_closure_or_trusted_by_every_project_with_build_job_on_shared_build_sql_condition(
+                &format!("{CHOSEN}.id"),
+                "reader_build",
+                "wanted.in_input_closure",
+            ),
+        ),
+    ),
+        params = [SharedBuildIds(64), CachedPathHashes(64)],
+        tier = Walk,
+        flags = [Walk];
 
     BEST_STORED_COPY_PER_WANTED_STORE_PATH_HASH_IN_ALLOWED_CLOSURE_HASHES_OR_TRUSTED_BY_PROJECT_SHARED_BY_EXEC_AND_EVALUATION_JOBS_QUERY = || per_wanted_hash(
         &build_best_cached_path_row_query_for_allowed_or_trusted_store_path_hash(
@@ -471,6 +516,33 @@ pub async fn get_stored_copy_readable_by_exec_job_for_each_store_path_hash<C: Co
         hashes,
     )
     .await
+}
+
+pub async fn fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes<
+    C: ConnectionTrait,
+>(
+    db: &C,
+    wanted: &[(DerivationBuildId, String)],
+) -> Result<HashMap<(DerivationBuildId, String), MCachedPath>, DbErr> {
+    let mut chosen = HashMap::new();
+    for chunk in wanted.chunks(crate::IN_CHUNK_SIZE) {
+        let (builds, hashes): (Vec<uuid::Uuid>, Vec<String>) = chunk
+            .iter()
+            .map(|(build, hash)| (build.into_inner(), hash.clone()))
+            .unzip();
+        let rows = db
+            .query_all_raw(
+                BEST_BUILD_INPUT_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_IN_CLOSURE_QUERY
+                    .bind([builds.into(), hashes.into()]),
+            )
+            .await?;
+        for row in rows {
+            let build = DerivationBuildId::new(row.try_get::<uuid::Uuid>("", "reader_build_id")?);
+            let variant = MCachedPath::from_query_result(&row, "")?;
+            chosen.insert((build, variant.hash.clone()), variant);
+        }
+    }
+    Ok(chosen)
 }
 
 pub async fn get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash<
@@ -1091,19 +1163,38 @@ mod tests {
                 .parse()
                 .expect("a uuid"),
         );
+        let read_package_name = async |input_closure_set: &StorePathInputClosureHashes| {
+            fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
+                &conn,
+                shared_build,
+                input_closure_set,
+                &[hash.to_owned()],
+            )
+            .await
+            .expect("The selection ran.")
+            .remove(hash)
+            .map(|row| row.package)
+        };
+        let package_name = read_package_name(input_closure_set).await;
+        let package_name_with_fresh_input_closure =
+            read_package_name(&StorePathInputClosureHashes::default()).await;
+        let wanted = (shared_build, hash.to_owned());
+        let package_name_read_in_batch =
+            fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
+                &conn,
+                std::slice::from_ref(&wanted),
+            )
+            .await
+            .expect("The selection ran.")
+            .remove(&wanted)
+            .map(|row| row.package);
+        assert_eq!(
+            package_name_read_in_batch,
+            package_name_with_fresh_input_closure
+        );
         ParentBuildStorePathThreeReaderAnswers {
             parent_build_has_zero_blocking_deps_after_recount,
-            package_name:
-                fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
-                    &conn,
-                    shared_build,
-                    input_closure_set,
-                    &[hash.to_owned()],
-                )
-                .await
-                .expect("The selection ran.")
-                .remove(hash)
-                .map(|row| row.package),
+            package_name,
             returned_store_path_copy_package_name:
                 get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash(
                     &conn,

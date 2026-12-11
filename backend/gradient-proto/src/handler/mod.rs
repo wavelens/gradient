@@ -5,6 +5,7 @@
  */
 
 mod auth;
+mod build_job_inputs;
 mod cache;
 mod cache_consumer;
 mod cache_session;
