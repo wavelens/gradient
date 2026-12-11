@@ -149,6 +149,23 @@ impl Scheduler {
         }
     }
 
+    pub async fn release_worker_slot(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+        job_succeeded: bool,
+    ) {
+        let _ = self
+            .cast(SchedulerMsg::JobFinished {
+                worker: worker_id.to_owned(),
+                job_id: job_id.to_owned(),
+                assignment_id,
+                job_succeeded,
+            })
+            .await;
+    }
+
     pub(crate) async fn drop_assignment(&self, worker_id: &str, job_id: &str) {
         let worker = worker_id.to_owned();
         let job_id = job_id.to_owned();
@@ -156,7 +173,6 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::Release {
                 worker,
                 job_id,
-                job_succeeded: false,
                 reply,
             })
             .await;

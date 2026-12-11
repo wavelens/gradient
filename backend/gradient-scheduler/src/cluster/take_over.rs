@@ -251,7 +251,6 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::Release {
                 worker: worker_id.to_owned(),
                 job_id: node.job_id.clone(),
-                job_succeeded: false,
                 reply,
             })
             .await;

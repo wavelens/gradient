@@ -158,7 +158,6 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::Release {
                 worker,
                 job_id: job_id.to_owned(),
-                job_succeeded: true,
                 reply,
             })
             .await?;
@@ -309,7 +308,6 @@ impl Scheduler {
             .call(|reply| SchedulerMsg::Release {
                 worker,
                 job_id: job_id.to_owned(),
-                job_succeeded: false,
                 reply,
             })
             .await?;

@@ -324,31 +324,41 @@ impl SchedulerCase {
     pub async fn claim_waiting_assignments(&self, worker: &str) -> Vec<Assignment> {
         let mut claimed = Vec::new();
         loop {
-            let picked: Vec<Assignment> = {
-                let mut receivers = lock(&self.assignment_receivers);
-                let Some(receiver) = receivers.get_mut(worker) else {
-                    return claimed;
-                };
-                std::iter::from_fn(|| receiver.try_recv().ok()).collect()
-            };
+            let picked = self.drain_picked_assignments(worker);
             if picked.is_empty() {
                 return claimed;
             }
-            for assignment in self
-                .scheduler
-                .claim_assignments_for_worker(worker, picked)
-                .await
-            {
-                self.remember(
-                    worker,
-                    assignment.job_id(),
-                    assignment.assignment_id(),
-                    assignment.pending.clone(),
-                );
-                claimed.push(assignment);
-            }
-            self.wait_for_scheduler().await;
+            claimed.extend(self.claim_picked_assignments(worker, picked).await);
         }
+    }
+
+    pub fn drain_picked_assignments(&self, worker: &str) -> Vec<Assignment> {
+        let mut receivers = lock(&self.assignment_receivers);
+        let Some(receiver) = receivers.get_mut(worker) else {
+            return Vec::new();
+        };
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    pub async fn claim_picked_assignments(
+        &self,
+        worker: &str,
+        picked: Vec<Assignment>,
+    ) -> Vec<Assignment> {
+        let claimed = self
+            .scheduler
+            .claim_assignments_for_worker(worker, picked)
+            .await;
+        for assignment in &claimed {
+            self.remember(
+                worker,
+                assignment.job_id(),
+                assignment.assignment_id(),
+                assignment.pending.clone(),
+            );
+        }
+        self.wait_for_scheduler().await;
+        claimed
     }
 
     pub async fn idle(&self, worker: &str, kind: JobKind) {
@@ -486,6 +496,9 @@ impl SchedulerCase {
             return;
         }
         self.scheduler
+            .release_worker_slot(worker, key, assignment, true)
+            .await;
+        self.scheduler
             .close_job_timeline(
                 assignment,
                 DispatchedJobOutcome::Completed,
@@ -508,6 +521,9 @@ impl SchedulerCase {
         {
             return;
         }
+        self.scheduler
+            .release_worker_slot(worker, key, assignment, false)
+            .await;
         let _ = self
             .scheduler
             .persist_job_timeline(

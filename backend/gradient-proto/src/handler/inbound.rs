@@ -556,6 +556,9 @@ impl<'a> InboundContext<'a> {
                 self.forget_uploads(&job_id, uploads).await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id)).await;
                 if let Some(assignment_id) = self.owned(&job_id, &assignment_id).await {
+                    self.scheduler
+                        .release_worker_slot(self.peer_id, &job_id, assignment_id, true)
+                        .await;
                     self.active.remove(&job_id);
                     self.job_events
                         .push(JobEvent::Completed {
@@ -588,6 +591,9 @@ impl<'a> InboundContext<'a> {
                 if self.scheduler.cluster_member_released(&job_id).await {
                     info!(peer_id = %self.peer_id, %job_id, %error, "waiting cluster member released before its start");
                 } else {
+                    self.scheduler
+                        .release_worker_slot(self.peer_id, &job_id, assignment_id, false)
+                        .await;
                     warn!(peer_id = %self.peer_id, %job_id, %error, ?kind, phases = report.spans.len(), "job failed");
                     self.scheduler
                         .close_failed_job_timeline(assignment_id, kind, report);

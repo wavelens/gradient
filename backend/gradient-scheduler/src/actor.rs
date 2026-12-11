@@ -323,8 +323,13 @@ pub enum SchedulerMsg {
     Release {
         worker: String,
         job_id: String,
-        job_succeeded: bool,
         reply: RpcReplyPort<Released>,
+    },
+    JobFinished {
+        worker: String,
+        job_id: String,
+        assignment_id: DispatchedJobId,
+        job_succeeded: bool,
     },
     AbortJob {
         worker: String,
@@ -537,6 +542,7 @@ impl SchedulerMsg {
             Self::Rejected { .. } => "Rejected",
             Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
             Self::Release { .. } => "Release",
+            Self::JobFinished { .. } => "JobFinished",
             Self::AbortJob { .. } => "AbortJob",
             Self::ReapOverdueAborts { .. } => "ReapOverdueAborts",
             Self::AbortEvaluation { .. } => "AbortEvaluation",
@@ -676,6 +682,46 @@ impl SchedulerCore {
     fn release_job(&mut self, worker: &str, job_id: &str) -> bool {
         self.request_worker_fill();
         self.pool.release_job(worker, job_id)
+    }
+
+    fn worker_finished_job(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        assignment_id: DispatchedJobId,
+        job_succeeded: bool,
+    ) {
+        if !self.tracker.owns_dispatch(worker, job_id, assignment_id) {
+            return;
+        }
+        self.release_job(worker, job_id);
+        let finished_build = self
+            .tracker
+            .active_job(job_id)
+            .filter(|job| job_succeeded && matches!(job, PendingJob::Build(_)))
+            .cloned();
+        if let Some(build) = finished_build {
+            self.add_build_store_paths_to_worker_bloom_filter(worker, &build);
+        }
+    }
+
+    fn add_build_store_paths_to_worker_bloom_filter(&mut self, worker: &str, build: &PendingJob) {
+        if !matches!(build, PendingJob::Build(_)) {
+            return;
+        }
+        let present = build
+            .direct_inputs()
+            .iter()
+            .map(|input| input.store_path_bloom_filter_probe_words)
+            .chain(
+                build
+                    .output_path_bloom_filter_probe_words_after_store_path_mapping()
+                    .iter()
+                    .copied(),
+            )
+            .flatten();
+        self.pool
+            .add_store_path_probe_words_to_worker_local_store_bloom_filter(worker, present);
     }
 
     fn return_rejected_job_to_pending(&mut self, worker: &str, job_id: &str) {
@@ -2087,7 +2133,6 @@ impl CoreActor {
             SchedulerMsg::Release {
                 worker,
                 job_id,
-                job_succeeded,
                 reply,
             } => {
                 let worker_idle = core.release_job(&worker, &job_id);
@@ -2098,29 +2143,18 @@ impl CoreActor {
                     .then(|| core.tracker.remove_active(&job_id))
                     .flatten()
                     .or_else(|| core.tracker.take_finished_job(&worker, &job_id));
-                if job_succeeded && let Some(built @ PendingJob::Build(_)) = &job {
-                    let present = built
-                        .direct_inputs()
-                        .iter()
-                        .map(|input| input.store_path_bloom_filter_probe_words)
-                        .chain(
-                            built
-                                .output_path_bloom_filter_probe_words_after_store_path_mapping()
-                                .iter()
-                                .copied(),
-                        )
-                        .flatten();
-                    core.pool
-                        .add_store_path_probe_words_to_worker_local_store_bloom_filter(
-                            &worker, present,
-                        );
-                }
                 let _ = reply.send(Released {
                     job,
                     dispatched_job,
                     worker_idle,
                 });
             }
+            SchedulerMsg::JobFinished {
+                worker,
+                job_id,
+                assignment_id,
+                job_succeeded,
+            } => core.worker_finished_job(&worker, &job_id, assignment_id, job_succeeded),
             SchedulerMsg::AbortJob {
                 worker,
                 job_id,
@@ -3197,6 +3231,112 @@ mod tests {
         handle_message(&mut core, lowered, &stats).await.unwrap();
 
         assert!(received(&mut assignments).is_empty());
+    }
+
+    fn one_slot_worker_with_an_assigned_build(
+        core: &mut SchedulerCore,
+        second_build: bool,
+    ) -> (tokio::sync::mpsc::UnboundedReceiver<Assignment>, Assignment) {
+        let mut assignments = assignment_channel(core, "w1");
+        core.pool.set_job_limit("w1", &JobKind::Build, 1);
+        pending_heavy_build(core, 1_000);
+        if second_build {
+            pending_heavy_build(core, 1_000);
+        }
+        fill(core);
+        let assigned = assignments.try_recv().expect("the fill assigns one build");
+        (assignments, assigned)
+    }
+
+    async fn release(core: &mut SchedulerCore, stats: &MinuteStats, job_id: &str) -> Released {
+        let (reply, released) = ractor::concurrency::oneshot();
+        let msg = SchedulerMsg::Release {
+            worker: "w1".into(),
+            job_id: job_id.to_owned(),
+            reply: reply.into(),
+        };
+        handle_message(core, msg, stats).await.unwrap();
+        released.await.expect("the release replies")
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_frees_its_slot_before_the_release_and_requests_a_fill() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let (mut assignments, first) = one_slot_worker_with_an_assigned_build(&mut core, true);
+        let first_job = first.job_id().to_owned();
+
+        core.worker_finished_job("w1", &first_job, first.assignment_id(), true);
+
+        assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 1);
+        assert!(core.tracker.is_active_job_on_worker("w1", &first_job));
+        assert!(core.signal_idle_workers_after_message);
+
+        core.fill_requested_workers();
+        let second = received(&mut assignments);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second[0], first_job);
+
+        let released = release(&mut core, &stats, &first_job).await;
+        assert!(released.job.is_some());
+        assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
+        assert!(core.tracker.is_active_job_on_worker("w1", &second[0]));
+    }
+
+    #[test]
+    fn a_finished_report_of_a_stale_assignment_frees_nothing() {
+        let mut core = core_with_a_128_gb_worker();
+        let (_assignments, first) = one_slot_worker_with_an_assigned_build(&mut core, false);
+
+        core.worker_finished_job("w1", first.job_id(), DispatchedJobId::now_v7(), true);
+
+        assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
+        assert!(!core.signal_idle_workers_after_message);
+    }
+
+    #[tokio::test]
+    async fn a_successful_build_adds_its_paths_to_the_worker_bloom_filter_at_job_finished() {
+        let stats = MinuteStats::default();
+        let output_hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let output_words =
+            gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(output_hash)
+                .expect("a valid store path hash");
+        let core_with_an_assigned_build = || {
+            let mut core = core_with_a_128_gb_worker();
+            core.pool.replace_worker_local_store_bloom_filter(
+                "w1",
+                WorkerStorePathBloomFilter::new_for_store_path_count(16),
+            );
+            let mut assignments = assignment_channel(&mut core, "w1");
+            let job_id = pending_build(&mut core, 1_000, |job| {
+                job.output_path_bloom_filter_probe_words_after_store_path_mapping =
+                    [Some(output_words)].into();
+            });
+            fill(&mut core);
+            let assigned = assignments.try_recv().expect("the fill assigns the build");
+            assert_eq!(assigned.job_id(), job_id);
+            (core, assigned)
+        };
+        let holds_output = |core: &SchedulerCore| {
+            core.pool
+                .worker_local_store_bloom_filter("w1")
+                .expect("the worker has a filter")
+                .probably_contains_probe_words(output_words)
+        };
+
+        let (mut core, assigned) = core_with_an_assigned_build();
+        let finished = SchedulerMsg::JobFinished {
+            worker: "w1".into(),
+            job_id: assigned.job_id().to_owned(),
+            assignment_id: assigned.assignment_id(),
+            job_succeeded: true,
+        };
+        handle_message(&mut core, finished, &stats).await.unwrap();
+        assert!(holds_output(&core));
+
+        let (mut core, assigned) = core_with_an_assigned_build();
+        release(&mut core, &stats, assigned.job_id()).await;
+        assert!(!holds_output(&core));
     }
 
     #[test]

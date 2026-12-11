@@ -2476,3 +2476,47 @@ async fn c_fill_a_lost_claim_returns_the_job_and_the_next_fill_assigns_the_other
     second.finish().await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn c_fill_a_completion_arriving_during_a_claim_batch_refills_the_slot() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().two(e1).startable(C, C_OUT)).await;
+    case.connect(W1, w_all().slots(2)).await;
+    let keys = [case.key(A).await, case.key(B).await, case.key(C).await];
+    case.admit_startable_moves().await;
+
+    let running = case.job_limit(W1, JobKind::Build, 1).await;
+    let [running] = running.as_slice() else {
+        panic!("one build runs, got {}", running.len());
+    };
+    case.report_building(W1, running.job_id()).await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 2).await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    let mut picked = case.drain_picked_assignments(W1);
+    assert_eq!(picked.len(), 1, "the second slot picks one build");
+
+    case.scheduler
+        .release_worker_slot(W1, running.job_id(), running.assignment_id(), true)
+        .await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    picked.extend(case.drain_picked_assignments(W1));
+    assert_eq!(picked.len(), 2, "the freed slot picks the third build");
+
+    let mut claimed: Vec<String> = case
+        .claim_picked_assignments(W1, picked)
+        .await
+        .iter()
+        .map(|c| c.job_id().to_owned())
+        .collect();
+    claimed.sort_unstable();
+    let mut waiting: Vec<String> = keys
+        .into_iter()
+        .filter(|key| key != running.job_id())
+        .collect();
+    waiting.sort_unstable();
+    assert_eq!(claimed, waiting, "both picked builds are claimed");
+    case.complete(W1, running.job_id(), running.assignment_id(), Vec::new(), 5)
+        .await;
+    case.check("after the completion").await;
+    case.finish().await;
+}
