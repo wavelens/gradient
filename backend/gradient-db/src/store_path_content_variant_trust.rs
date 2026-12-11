@@ -647,35 +647,58 @@ pub fn project_cache_row_has_active_read_write_subscription_that_signs_outputs_a
 
 fn build_transitive_referenced_store_path_content_variant_trust_sql_text(
     seed_store_path_hashes: &str,
+    copied_column: Option<&str>,
 ) -> String {
+    let (copied_column_list, copied_column_select) = copied_column.map_or_else(
+        || (String::new(), String::new()),
+        |column| {
+            (
+                format!("{column}, "),
+                format!("collected_store_path_hashes.{column}, "),
+            )
+        },
+    );
     format!(
-        r#"WITH RECURSIVE collected_store_path_hashes(hash) AS (
+        r#"WITH RECURSIVE collected_store_path_hashes({copied_column_list}hash) AS (
     {seed_store_path_hashes}
     UNION
-    SELECT {STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION}
+    SELECT {copied_column_select}{STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION}
     FROM collected_store_path_hashes
     JOIN cached_path cached_path_references_to_walk
       ON cached_path_references_to_walk.hash = collected_store_path_hashes.hash
     CROSS JOIN LATERAL unnest(string_to_array(cached_path_references_to_walk."references", ' ')) r(token)
     WHERE r.token <> ''
 )
-SELECT hash FROM collected_store_path_hashes"#
+SELECT {copied_column_list}hash FROM collected_store_path_hashes"#
     )
 }
 
 fn build_shared_build_derivation_direct_build_time_dependency_output_store_path_hash_seed_select_sql(
-    shared_build_derivation: &str,
+    shared_build_ids_sql: &str,
 ) -> String {
     format!(
-        r#"SELECT direct_dependency_outputs_used_as_inputs.hash
-    FROM derivation_dependency direct_dependencies_of_shared_build_derivation
+        r#"SELECT shared_build_derivation.id, direct_dependency_outputs_used_as_inputs.hash
+    FROM derivation_build shared_build_derivation
+    JOIN derivation_dependency direct_dependencies_of_shared_build_derivation
+      ON direct_dependencies_of_shared_build_derivation.derivation = shared_build_derivation.derivation
     JOIN derivation_output direct_dependency_outputs_used_as_inputs
       ON direct_dependency_outputs_used_as_inputs.derivation = direct_dependencies_of_shared_build_derivation.dependency
      AND (direct_dependencies_of_shared_build_derivation.dependency_outputs IS NULL
           OR direct_dependency_outputs_used_as_inputs.name = ANY(direct_dependencies_of_shared_build_derivation.dependency_outputs))
-    WHERE direct_dependencies_of_shared_build_derivation.derivation = {shared_build_derivation}
+    WHERE shared_build_derivation.id = ANY({shared_build_ids_sql})
       AND direct_dependencies_of_shared_build_derivation.kind IN (0, 2)
       AND direct_dependency_outputs_used_as_inputs.hash IS NOT NULL"#
+    )
+}
+
+pub(crate) fn shared_build_input_closure_store_path_hashes_sql(
+    shared_build_ids_sql: &str,
+) -> String {
+    build_transitive_referenced_store_path_content_variant_trust_sql_text(
+        &build_shared_build_derivation_direct_build_time_dependency_output_store_path_hash_seed_select_sql(
+            shared_build_ids_sql,
+        ),
+        Some("build"),
     )
 }
 
@@ -697,11 +720,7 @@ fn build_import_from_derivation_output_store_path_hash_seed_select_for_evaluatio
 
 crate::sql_fn! {
     SHARED_BUILD_INPUT_CLOSURE_STORE_PATH_HASHES_QUERY = || {
-        build_transitive_referenced_store_path_content_variant_trust_sql_text(
-            &build_shared_build_derivation_direct_build_time_dependency_output_store_path_hash_seed_select_sql(
-                "(SELECT derivation FROM derivation_build WHERE id = $1::uuid)",
-            ),
-        )
+        shared_build_input_closure_store_path_hashes_sql("ARRAY[$1::uuid]")
     },
         params = [SharedBuildId],
         tier = Walk,
@@ -712,6 +731,7 @@ crate::sql_fn! {
             &build_import_from_derivation_output_store_path_hash_seed_select_for_evaluation(
                 "$1::uuid",
             ),
+            None,
         )
     },
         params = [EvaluationId],

@@ -16,9 +16,9 @@ use crate::graph::predicates::{
 };
 use crate::sql::Query;
 use crate::store_path_content_variant_trust::{
-    STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION, project_trusts_content_variant_exists_sql,
-    query_input_closure_store_path_hashes_for_build,
-    query_input_closure_store_path_hashes_for_evaluation, variant_rank,
+    project_trusts_content_variant_exists_sql, query_input_closure_store_path_hashes_for_build,
+    query_input_closure_store_path_hashes_for_evaluation,
+    shared_build_input_closure_store_path_hashes_sql, variant_rank,
 };
 use gradient_types::*;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, Statement, Value};
@@ -245,33 +245,17 @@ crate::sql_fn! {
         params = [CachedPathHashes(64), SharedBuildId, CachedPathHashes(64)];
 
     BEST_BUILD_INPUT_STORED_COPY_BY_SHARED_BUILD_PATH_HASH_IN_CLOSURE_QUERY = || format!(
-        r#"WITH RECURSIVE input_closure(build, hash) AS (
-    SELECT closure_build.id, dependency_output.hash
-    FROM derivation_build closure_build
-    JOIN derivation_dependency direct_dependency
-      ON direct_dependency.derivation = closure_build.derivation AND direct_dependency.kind IN (0, 2)
-    JOIN derivation_output dependency_output
-      ON dependency_output.derivation = direct_dependency.dependency
-     AND (direct_dependency.dependency_outputs IS NULL
-          OR dependency_output.name = ANY(direct_dependency.dependency_outputs))
-    WHERE closure_build.id = ANY($1::uuid[]) AND dependency_output.hash IS NOT NULL
-  UNION
-    SELECT input_closure.build, {STORE_PATH_HASH_FROM_REFERENCE_TOKEN_SQL_EXPRESSION}
-    FROM input_closure
-    JOIN cached_path referencing_path ON referencing_path.hash = input_closure.hash
-    CROSS JOIN LATERAL unnest(string_to_array(referencing_path."references", ' ')) r(token)
-    WHERE r.token <> ''
-),
-wanted AS MATERIALIZED (
+        r#"WITH wanted AS MATERIALIZED (
     SELECT requested.build, requested.hash, allowed.build IS NOT NULL AS in_input_closure
     FROM unnest($1::uuid[], $2::text[]) requested(build, hash)
-    LEFT JOIN (SELECT DISTINCT build, hash FROM input_closure) allowed
+    LEFT JOIN ({input_closure}) allowed
       ON allowed.build = requested.build AND allowed.hash = requested.hash
 )
 SELECT wanted.build AS reader_build_id, chosen.*
 FROM wanted
 JOIN derivation_build reader_build ON reader_build.id = wanted.build AND {live}
 CROSS JOIN LATERAL ({choice}) chosen"#,
+        input_closure = shared_build_input_closure_store_path_hashes_sql("$1::uuid[]"),
         live = shared_build_has_build_job_not_aborted_and_evaluation_not_aborted_sql_predicate(
             "reader_build"
         ),
@@ -1322,6 +1306,77 @@ mod tests {
                 0
             ),
             "A project with no subscription to the private cache of another project can still use a stored copy in that cache as a build input. Both build readers return that copy. The build of that project does not wait for any dependency."
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_build_input_read_gives_a_copy_trusted_only_through_one_builds_input_closure_to_that_build_alone()
+     {
+        let private_binary_cache_id_not_read_by_either_reading_project = CacheId::now_v7();
+        let dependency = format!("/nix/store/{}-dependency.drv", "p".repeat(32));
+        let parent = format!("/nix/store/{}-parent.drv", "q".repeat(32));
+        let unrelated = format!("/nix/store/{}-unrelated.drv", "r".repeat(32));
+        let db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&dependency)
+            .output(DEPENDENCY_OUTPUT_STORE_PATH_HASH)
+            .job()
+            .shared_build_option(|b| b.fetchable = true)
+            .into_cache(private_binary_cache_id_not_read_by_either_reading_project)
+            .cached_path(DEPENDENCY_OUTPUT_STORE_PATH_HASH, "dependency")
+            .mark_uploaded_by_user()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&parent)
+            .depends_on(&dependency)
+            .job()
+            .evaluation(EvaluationId::now_v7())
+            .derivation(&unrelated)
+            .job()
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let parent_build = db.shared_build(&parent).await.id;
+        let unrelated_build = db.shared_build(&unrelated).await.id;
+        let parent_wants_dependency_output =
+            (parent_build, DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned());
+        let unrelated_wants_dependency_output = (
+            unrelated_build,
+            DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned(),
+        );
+        let mut read_in_one_batch =
+            fetch_best_stored_build_input_copies_for_shared_build_store_path_hashes(
+                &conn,
+                &[
+                    parent_wants_dependency_output.clone(),
+                    unrelated_wants_dependency_output.clone(),
+                ],
+            )
+            .await
+            .expect("The batched selection ran.");
+        let read_by_single_build_reader_for_unrelated_build =
+            fetch_stored_copy_usable_as_build_input_of_shared_build_for_each_store_path_hash(
+                &conn,
+                unrelated_build,
+                &StorePathInputClosureHashes::default(),
+                &[DEPENDENCY_OUTPUT_STORE_PATH_HASH.to_owned()],
+            )
+            .await
+            .expect("The single-build selection ran.")
+            .remove(DEPENDENCY_OUTPUT_STORE_PATH_HASH)
+            .map(|row| row.package);
+        db.finish().await;
+        assert_eq!(
+            (
+                read_in_one_batch
+                    .remove(&parent_wants_dependency_output)
+                    .map(|row| row.package),
+                read_in_one_batch
+                    .remove(&unrelated_wants_dependency_output)
+                    .map(|row| row.package),
+                read_by_single_build_reader_for_unrelated_build,
+            ),
+            (Some("dependency".to_owned()), None, None),
+            "A stored copy that only the input closure of one build trusts goes to that build alone, even when another build asks for the same hash in the same batch."
         );
     }
 
