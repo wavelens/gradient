@@ -329,3 +329,34 @@ fn a_removed_variant_stays_for_older_peers_only() {
         })
     ));
 }
+
+#[test]
+fn the_encoded_size_is_the_length_of_the_encoded_bytes_at_every_version() {
+    fn same<T: Proto>(value: &T) {
+        for version in 26..=30 {
+            assert_eq!(
+                value.encoded_size(version),
+                to_bytes(value, version).map(|bytes| bytes.len()),
+                "version {version}"
+            );
+        }
+    }
+    same(&Offer {
+        id: "offer".into(),
+        features: vec!["kvm".into(), "big-parallel".into()],
+    });
+    same(&Holder {
+        pinned: Some(Pinned {
+            id: "p".repeat(200),
+            system: "x86_64-linux".into(),
+        }),
+    });
+    same(&Trimmed {
+        id: "t".into(),
+        upload: Some(1.5),
+    });
+    same(&Message::Wrapped(Offer::default()));
+    same(&Refusal::Full { reason: "r".into() });
+    same(&Replaced::Old { url: "u".into() });
+    same(&vec![vec![7u8; 300], Vec::new()]);
+}

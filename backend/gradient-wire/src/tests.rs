@@ -1686,3 +1686,60 @@ fn inputs_committed_round_trips_and_uncommitted_input_paths_is_dropped_below_job
         Some(JobPhase::LastInputCommitWait)
     );
 }
+
+#[test]
+fn the_encoded_size_of_a_filled_build_job_is_its_encoded_length() {
+    use crate::codec::{Proto, to_bytes};
+    use crate::messages::PROTO_VERSIONS;
+    use crate::types::{
+        BuildJob, BuildRequirement, BuildSpec, BuildSpecKind, CachedPath, DerivationOutput,
+        InlineDrvFile, Realisation,
+    };
+
+    let job = BuildJob {
+        build: BuildSpec {
+            build_id: "build".into(),
+            drv_path: "/nix/store/a-a.drv".into(),
+            kind: BuildSpecKind::Substitute,
+            outputs: vec![DerivationOutput {
+                name: "out".into(),
+                path: "/nix/store/a-a".into(),
+            }],
+            timeout_secs: Some(3_600),
+            input_realisations: vec![Realisation {
+                drv_path: "/nix/store/b-b.drv".into(),
+                output: "out".into(),
+                path: "/nix/store/b-b".into(),
+            }],
+            drv_bytes: Some(vec![b'D'; 5_000]),
+            missing_input_paths: vec![CachedPath {
+                path: "/nix/store/b-b".into(),
+                cached: true,
+                nar_size: Some(1 << 40),
+                url: Some("https://cache/b.nar?token=secret".to_owned().into()),
+                references: Some(vec!["/nix/store/c-c".into()]),
+                ..Default::default()
+            }],
+            missing_drv_files: vec![
+                InlineDrvFile {
+                    path: "/nix/store/b-b.drv".into(),
+                    drv_bytes: vec![b'B'; 300],
+                };
+                3
+            ],
+            ..Default::default()
+        },
+        requirement: BuildRequirement {
+            architecture: "x86_64-linux".into(),
+            required_features: vec!["kvm".into()],
+        },
+    };
+
+    for version in PROTO_VERSIONS {
+        assert_eq!(
+            job.encoded_size(version),
+            to_bytes(&job, version).map(|bytes| bytes.len()),
+            "version {version}"
+        );
+    }
+}

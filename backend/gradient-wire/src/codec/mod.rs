@@ -56,6 +56,24 @@ pub trait Proto: Sized {
     fn encode(&self, version: u16, out: &mut BytesMut) -> Result<(), EncodeError>;
     fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError>;
     fn describe(version: u16, out: &mut String);
+
+    fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
+        let mut out = BytesMut::new();
+        self.encode(version, &mut out)?;
+        Ok(out.len())
+    }
+
+    fn encode_slice(items: &[Self], version: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
+        items.iter().try_for_each(|item| item.encode(version, out))
+    }
+
+    fn decode_vec(input: &mut Bytes, count: u64, version: u16) -> Result<Vec<Self>, DecodeError> {
+        (0..count).map(|_| Self::decode(input, version)).collect()
+    }
+
+    fn encoded_size_slice(items: &[Self], version: u16) -> Result<usize, EncodeError> {
+        items.iter().map(|item| item.encoded_size(version)).sum()
+    }
 }
 
 pub fn to_bytes<T: Proto>(value: &T, version: u16) -> Result<Bytes, EncodeError> {
@@ -109,6 +127,10 @@ pub fn put_varint(out: &mut BytesMut, mut value: u64) {
     out.put_u8((value & 0x7f) as u8);
 }
 
+pub const fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
 pub fn get_u8(input: &mut Bytes) -> Result<u8, DecodeError> {
     if !input.has_remaining() {
         return Err(DecodeError::Truncated);
@@ -158,6 +180,10 @@ macro_rules! impl_proto_for_shared_struct {
             ) -> Result<(), $crate::codec::EncodeError> {
                 $($crate::codec::Proto::encode(&self.$field, version, out)?;)+
                 Ok(())
+            }
+
+            fn encoded_size(&self, version: u16) -> Result<usize, $crate::codec::EncodeError> {
+                Ok(0 $(+ $crate::codec::Proto::encoded_size(&self.$field, version)?)+)
             }
 
             fn decode(

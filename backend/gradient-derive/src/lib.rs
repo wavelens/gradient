@@ -235,6 +235,28 @@ fn encode_fields(fields: &[Field], present_since: u16) -> TokenStream {
     quote!(#(#steps)*)
 }
 
+fn sum_encoded_field_lengths(fields: &[Field], present_since: u16) -> TokenStream {
+    let codec = codec();
+    let steps = fields.iter().map(|f| {
+        let binding = &f.binding;
+        let add = quote!(size += #codec::Proto::encoded_size(#binding, version)?;);
+        if f.default {
+            when_present(f.since.max(present_since), add)
+        } else {
+            add
+        }
+    });
+    quote!(#(#steps)*)
+}
+
+fn add_removed_default_len(removed: &[Removed]) -> TokenStream {
+    let codec = codec();
+    let steps = removed.iter().map(|Removed { until, ty }| {
+        quote!(if version < #until { size += #codec::Proto::encoded_size(&<#ty as ::core::default::Default>::default(), version)?; })
+    });
+    quote!(#(#steps)*)
+}
+
 fn decode_fields(fields: &[Field], present_since: u16) -> TokenStream {
     let codec = codec();
     let steps = fields.iter().map(|f| {
@@ -292,6 +314,7 @@ struct Body {
     encode: TokenStream,
     decode: TokenStream,
     describe: TokenStream,
+    encoded_size: Option<TokenStream>,
 }
 
 fn struct_body(shape: &Fields, removed: &[Removed]) -> syn::Result<Body> {
@@ -304,12 +327,19 @@ fn struct_body(shape: &Fields, removed: &[Removed]) -> syn::Result<Body> {
     let decode = decode_fields(&fs, 0);
     let decode_removed = decode_removed(removed);
     let bind = (!fs.is_empty()).then(|| quote!(let #pat = self;));
+    let sum = sum_encoded_field_lengths(&fs, 0);
+    let removed_len = add_removed_default_len(removed);
     Ok(Body {
         oldest,
         newest,
         encode: quote! { #bind #encode #encode_removed Ok(()) },
         decode: quote! { #decode #decode_removed Ok(#pat) },
         describe: describe_fields(&fs, removed, 0),
+        encoded_size: Some(if fs.is_empty() && removed.is_empty() {
+            quote!(Ok(0))
+        } else {
+            quote! { #bind let mut size = 0usize; #sum #removed_len Ok(size) }
+        }),
     })
 }
 
@@ -321,6 +351,7 @@ fn enum_body(name: &Ident, data: &syn::DataEnum) -> syn::Result<Body> {
         encode: TokenStream::new(),
         decode: TokenStream::new(),
         describe: TokenStream::new(),
+        encoded_size: None,
     };
     let mut encode_arms = Vec::new();
     let mut decode_arms = Vec::new();
@@ -485,6 +516,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         encode,
         decode,
         describe,
+        encoded_size,
     } = match &input.data {
         Data::Struct(data) => struct_body(&data.fields, &top.removed)?,
         Data::Enum(data) => enum_body(name, data)?,
@@ -499,6 +531,14 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let decode_version = param(&decode, "version");
     let describe_version = param(&describe, "version");
     let describe_out = param(&describe, "out");
+    let encoded_size = encoded_size.map(|body| {
+        let version = param(&body, "version");
+        quote! {
+            fn encoded_size(&self, #version: u16) -> ::core::result::Result<usize, #codec::EncodeError> {
+                #body
+            }
+        }
+    });
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     Ok(quote! {
         impl #impl_generics #codec::Proto for #name #ty_generics #where_clause {
@@ -516,6 +556,8 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn describe(#describe_version: u16, #describe_out: &mut ::std::string::String) {
                 #describe
             }
+
+            #encoded_size
         }
     })
 }

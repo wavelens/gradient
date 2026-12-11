@@ -10,7 +10,9 @@ use std::net::Ipv4Addr;
 use bytes::{BufMut, Bytes, BytesMut};
 use gradient_secret::{SecretBytes, SecretString};
 
-use super::{DecodeError, EncodeError, Proto, get_u8, get_varint, max, put_varint, take};
+use super::{
+    DecodeError, EncodeError, Proto, get_u8, get_varint, max, put_varint, take, varint_len,
+};
 
 macro_rules! unsigned {
     ($($ty:ty),*) => {$(
@@ -27,6 +29,10 @@ macro_rules! unsigned {
 
             fn describe(_: u16, out: &mut String) {
                 out.push_str(stringify!($ty));
+            }
+
+            fn encoded_size(&self, _: u16) -> Result<usize, EncodeError> {
+                Ok(varint_len(u64::from(*self)))
             }
         }
     )*};
@@ -46,6 +52,23 @@ impl Proto for u8 {
 
     fn describe(_: u16, out: &mut String) {
         out.push_str("u8");
+    }
+
+    fn encoded_size(&self, _: u16) -> Result<usize, EncodeError> {
+        Ok(1)
+    }
+
+    fn encode_slice(items: &[Self], _: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
+        out.put_slice(items);
+        Ok(())
+    }
+
+    fn decode_vec(input: &mut Bytes, count: u64, _: u16) -> Result<Vec<Self>, DecodeError> {
+        Ok(take(input, count)?.to_vec())
+    }
+
+    fn encoded_size_slice(items: &[Self], _: u16) -> Result<usize, EncodeError> {
+        Ok(items.len())
     }
 }
 
@@ -112,6 +135,10 @@ impl Proto for bool {
     fn describe(_: u16, out: &mut String) {
         out.push_str("bool");
     }
+
+    fn encoded_size(&self, _: u16) -> Result<usize, EncodeError> {
+        Ok(1)
+    }
 }
 
 impl Proto for String {
@@ -128,6 +155,10 @@ impl Proto for String {
 
     fn describe(_: u16, out: &mut String) {
         out.push_str("str");
+    }
+
+    fn encoded_size(&self, _: u16) -> Result<usize, EncodeError> {
+        Ok(varint_len(self.len() as u64) + self.len())
     }
 }
 
@@ -240,6 +271,13 @@ impl<T: Proto> Proto for Option<T> {
         T::describe(version, out);
         out.push('>');
     }
+
+    fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
+        match self {
+            None => Ok(1),
+            Some(value) => Ok(1 + value.encoded_size(version)?),
+        }
+    }
 }
 
 impl<T: Proto> Proto for Vec<T> {
@@ -248,7 +286,7 @@ impl<T: Proto> Proto for Vec<T> {
 
     fn encode(&self, version: u16, out: &mut BytesMut) -> Result<(), EncodeError> {
         put_varint(out, self.len() as u64);
-        self.iter().try_for_each(|item| item.encode(version, out))
+        T::encode_slice(self, version, out)
     }
 
     fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
@@ -257,7 +295,11 @@ impl<T: Proto> Proto for Vec<T> {
             return Err(DecodeError::Truncated);
         }
 
-        (0..count).map(|_| T::decode(input, version)).collect()
+        T::decode_vec(input, count, version)
+    }
+
+    fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
+        Ok(varint_len(self.len() as u64) + T::encoded_size_slice(self, version)?)
     }
 
     fn describe(version: u16, out: &mut String) {
@@ -283,6 +325,10 @@ impl<T: Proto> Proto for Box<T> {
 
     fn decode(input: &mut Bytes, version: u16) -> Result<Self, DecodeError> {
         T::decode(input, version).map(Box::new)
+    }
+
+    fn encoded_size(&self, version: u16) -> Result<usize, EncodeError> {
+        (**self).encoded_size(version)
     }
 
     fn describe(version: u16, out: &mut String) {
@@ -345,6 +391,23 @@ mod tests {
         let start = frame.as_ptr() as usize;
         let decoded: Bytes = from_bytes(frame.clone(), 27).expect("decodes");
         assert!((start..start + frame.len()).contains(&(decoded.as_ptr() as usize)));
+    }
+
+    #[test]
+    fn a_large_byte_vector_is_its_length_then_its_bytes_and_round_trips() {
+        let value: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut expected = bytes::BytesMut::new();
+        crate::codec::put_varint(&mut expected, value.len() as u64);
+        expected.extend_from_slice(&value);
+
+        let frame = to_bytes(&value, 27).expect("encodes");
+
+        assert_eq!(frame, expected.freeze());
+        assert_eq!(from_bytes::<Vec<u8>>(frame.clone(), 27), Ok(value));
+        assert_eq!(
+            from_bytes::<Vec<u8>>(frame.slice(..frame.len() - 1), 27),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
