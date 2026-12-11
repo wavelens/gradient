@@ -187,6 +187,7 @@ impl TestState {
                         bytes: u64::MAX,
                     },
                 ),
+                verified_drv_cache: Default::default(),
             },
         })
     }

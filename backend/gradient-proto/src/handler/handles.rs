@@ -11,6 +11,7 @@ use gradient_core::{EvalMemberThunks, ServerState, WorkerJobPolicy};
 use gradient_db::metrics::cache_traffic::CacheTraffic;
 use gradient_db::{CacheDb, DbContext};
 use gradient_graph::Graph;
+use gradient_graph::read_derivation_from_trusted_nar::VerifiedDerivationCache;
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::{BuildProgress, DerivationBuildId, EvaluationId, EvaluationProgress};
 use gradient_util::latest::Latest;
@@ -29,6 +30,7 @@ pub struct SessionHandles {
     pub eval_progress: Arc<Latest<EvaluationId, EvaluationProgress>>,
     pub eval_member_thunks: Arc<EvalMemberThunks>,
     pub worker_job_policy: Arc<dyn WorkerJobPolicy>,
+    pub verified_drv_cache: Arc<VerifiedDerivationCache>,
 }
 
 impl SessionHandles {
@@ -45,6 +47,7 @@ impl SessionHandles {
             eval_progress: Arc::clone(&state.memory.eval_progress),
             eval_member_thunks: Arc::clone(&state.memory.eval_member_thunks),
             worker_job_policy: Arc::clone(&state.extensions.worker_job_policy),
+            verified_drv_cache: Arc::clone(&state.memory.verified_drv_cache),
         }
     }
 }

@@ -537,6 +537,7 @@ pub async fn init_state(
             upstream_query,
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
+            verified_drv_cache: Default::default(),
         },
     });
     gradient_db::status::emit_transition_effects(&state.db(), &state_transitions)

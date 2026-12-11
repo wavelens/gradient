@@ -9,10 +9,12 @@ use std::collections::{HashMap, HashSet};
 use futures::StreamExt as _;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::store_path::STORE_DIR;
-use gradient_graph::read_derivation_from_trusted_nar::TrustedDerivationFiles;
+use gradient_graph::read_derivation_from_trusted_nar::{
+    TrustedDerivationFiles, VerifiedDerivationCache,
+};
 use gradient_types::StorePathMapper;
 use gradient_types::ids::{DerivationBuildId, ProjectId};
-use gradient_wire::codec::{Proto, to_bytes};
+use gradient_wire::codec::Proto;
 use gradient_wire::messages::{MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS};
 use gradient_wire::types::{BuildJob, CachedPath, InlineDrvFile};
 
@@ -45,7 +47,14 @@ pub(super) async fn fill_build_jobs_from_closures(
     for job in jobs {
         let files = &drv_files[&job.project];
         let paths = cached.remove(&job.derivation_build).unwrap_or_default();
-        batch_bytes_left -= fill_build_job(job, files, paths, batch_bytes_left).await;
+        batch_bytes_left -= fill_build_job(
+            job,
+            files,
+            &handles.verified_drv_cache,
+            paths,
+            batch_bytes_left,
+        )
+        .await;
     }
     Ok(())
 }
@@ -109,6 +118,7 @@ fn cache_requests(jobs: &[BuildJobToFill<'_>]) -> Vec<SharedBuildRequest> {
 async fn fill_build_job(
     job: BuildJobToFill<'_>,
     files: &TrustedDerivationFiles<'_>,
+    cache: &VerifiedDerivationCache,
     cached: Vec<CachedPath>,
     batch_bytes_left: usize,
 ) -> usize {
@@ -116,15 +126,18 @@ async fn fill_build_job(
     let share = batch_bytes_left.min(MAX_PROTO_BATCH_BYTES.saturating_sub(job_bytes));
     let mut drv_budget = MessageBytesRemaining(share / 2);
     let spec = &mut job.job.build;
-    let Ok(Some(own)) = files.read_verified_derivation(&spec.drv_path).await else {
+    let Ok(Some(own)) = files
+        .read_verified_derivation_bytes(&spec.drv_path, cache)
+        .await
+    else {
         return 0;
     };
-    let own = own.verified_derivation_file_bytes().to_vec();
+    let own = own.to_vec();
     if !drv_budget.take_if_fits(&own) {
         return 0;
     }
     spec.drv_bytes = Some(own);
-    spec.missing_drv_files = input_drv_files(files, &job.rows, &mut drv_budget).await;
+    spec.missing_drv_files = input_drv_files(files, cache, &job.rows, &mut drv_budget).await;
 
     let mut path_budget = MessageBytesRemaining(share - share / 2 + drv_budget.0);
     spec.missing_input_paths = cached
@@ -136,20 +149,21 @@ async fn fill_build_job(
 
 async fn input_drv_files(
     files: &TrustedDerivationFiles<'_>,
+    cache: &VerifiedDerivationCache,
     rows: &[ClosureQueryRow],
     budget: &mut MessageBytesRemaining,
 ) -> Vec<InlineDrvFile> {
     let mut reads = futures::stream::iter(input_drv_paths(rows))
         .map(|path| async move {
-            let record = files.read_verified_derivation(&path).await;
-            (path, record)
+            let bytes = files.read_verified_derivation_bytes(&path, cache).await;
+            (path, bytes)
         })
         .buffered(CONCURRENT_DRV_FILE_READS);
     let mut inline = Vec::new();
-    while let Some((path, Ok(Some(record)))) = reads.next().await {
+    while let Some((path, Ok(Some(bytes)))) = reads.next().await {
         let file = InlineDrvFile {
             path,
-            drv_bytes: record.verified_derivation_file_bytes().to_vec(),
+            drv_bytes: bytes.to_vec(),
         };
         if !budget.take_if_fits(&file) {
             break;
@@ -170,7 +184,9 @@ fn stored_store_path(row: &ClosureQueryRow) -> String {
 }
 
 fn encoded_size<T: Proto>(value: &T) -> usize {
-    to_bytes(value, *PROTO_VERSIONS.end()).map_or(usize::MAX, |bytes| bytes.len())
+    value
+        .encoded_size(*PROTO_VERSIONS.end())
+        .unwrap_or(usize::MAX)
 }
 
 struct MessageBytesRemaining(usize);
@@ -233,9 +249,20 @@ mod tests {
         hash_part_from_store_path(&file.derivation.outputs[0].path)
     }
 
-    async fn statements_and_inputs_to_fill_builds(
-        count: usize,
-    ) -> (usize, Vec<(Vec<String>, Vec<String>)>) {
+    struct BuildInputsFixture {
+        db: gradient_fixtures::database::TestDatabase,
+        _storage: tempfile::TempDir,
+        nar_storage: gradient_storage::NarStore,
+        handles: SessionHandles,
+        statements: Arc<AtomicUsize>,
+        builds: Vec<BuildOfAOnB>,
+        project: ProjectId,
+        untrusted_project_id: ProjectId,
+        targets: Vec<(DerivationId, DerivationBuildId)>,
+        rows: Vec<ClosureQueryRow>,
+    }
+
+    async fn make_build_job_inputs(count: usize) -> BuildInputsFixture {
         let builds: Vec<BuildOfAOnB> = (0..count)
             .map(|at| {
                 let b = derivation_file(&format!("b{at}"), &[]);
@@ -244,6 +271,7 @@ mod tests {
             })
             .collect();
         let evaluation = EvaluationId::now_v7();
+        let untrusted_evaluation = EvaluationId::now_v7();
         let fixture = builds.iter().enumerate().fold(
             shape()
                 .evaluation(evaluation)
@@ -269,8 +297,12 @@ mod tests {
                     .cached_output(&build.b.derivation.drv_path)
             },
         );
-        let db = fixture.into_database().await;
+        let db = fixture
+            .evaluation(untrusted_evaluation)
+            .into_database()
+            .await;
         let project = db.project_of(evaluation).await;
+        let untrusted_project_id = db.project_of(untrusted_evaluation).await;
         let storage = tempfile::TempDir::new().unwrap();
         let nar_storage = gradient_storage::NarStore::local(storage.path()).unwrap();
         for file in builds.iter().flat_map(|build| [&build.a, &build.b]) {
@@ -290,7 +322,7 @@ mod tests {
             .worker_db(counted.clone())
             .web_db(counted.clone())
             .cache_db(counted)
-            .nar_storage(nar_storage)
+            .nar_storage(nar_storage.clone())
             .build();
         let handles = SessionHandles::from_state(&state);
 
@@ -311,36 +343,62 @@ mod tests {
         let rows = load_input_closure_paths(&db.connection(), &derivations)
             .await
             .unwrap();
-        let mut jobs: Vec<BuildJob> = builds
-            .iter()
-            .map(|build| BuildJob {
-                build: BuildSpec {
-                    drv_path: build.a.derivation.drv_path.clone(),
-                    ..Default::default()
-                },
-                requirement: BuildRequirement::default(),
-            })
-            .collect();
-        let to_fill = jobs
-            .iter_mut()
-            .zip(&targets)
-            .map(|(job, (derivation, derivation_build))| BuildJobToFill {
-                project,
-                derivation_build: *derivation_build,
-                job,
-                rows: rows
-                    .iter()
-                    .filter(|row| row.build == *derivation)
-                    .cloned()
-                    .collect(),
-            })
-            .collect();
+        BuildInputsFixture {
+            db,
+            _storage: storage,
+            nar_storage,
+            handles,
+            statements,
+            builds,
+            project,
+            untrusted_project_id,
+            targets,
+            rows,
+        }
+    }
 
-        statements.store(0, Ordering::Relaxed);
-        fill_build_jobs_from_closures(&handles, to_fill)
-            .await
-            .unwrap();
-        let count = statements.load(Ordering::Relaxed);
+    impl BuildInputsFixture {
+        async fn create_filled_build_jobs(&self, project: ProjectId) -> Vec<BuildJob> {
+            let mut jobs: Vec<BuildJob> = self
+                .builds
+                .iter()
+                .map(|build| BuildJob {
+                    build: BuildSpec {
+                        drv_path: build.a.derivation.drv_path.clone(),
+                        ..Default::default()
+                    },
+                    requirement: BuildRequirement::default(),
+                })
+                .collect();
+            let to_fill = jobs
+                .iter_mut()
+                .zip(&self.targets)
+                .map(|(job, (derivation, derivation_build))| BuildJobToFill {
+                    project,
+                    derivation_build: *derivation_build,
+                    job,
+                    rows: self
+                        .rows
+                        .iter()
+                        .filter(|row| row.build == *derivation)
+                        .cloned()
+                        .collect(),
+                })
+                .collect();
+            fill_build_jobs_from_closures(&self.handles, to_fill)
+                .await
+                .unwrap();
+            jobs
+        }
+    }
+
+    async fn statements_and_inputs_to_fill_builds(
+        count: usize,
+    ) -> (usize, Vec<(Vec<String>, Vec<String>)>) {
+        let fixture = make_build_job_inputs(count).await;
+        fixture.statements.store(0, Ordering::Relaxed);
+        let jobs = fixture.create_filled_build_jobs(fixture.project).await;
+        let count = fixture.statements.load(Ordering::Relaxed);
 
         let inputs = jobs
             .iter()
@@ -359,8 +417,45 @@ mod tests {
                 )
             })
             .collect();
-        db.finish().await;
+        fixture.db.finish().await;
         (count, inputs)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_job_takes_its_verified_drv_files_from_memory_not_from_storage() {
+        let fixture = make_build_job_inputs(1).await;
+        let first = fixture.create_filled_build_jobs(fixture.project).await;
+        for file in fixture.builds.iter().flat_map(|build| [&build.a, &build.b]) {
+            let hash = hash_part_from_store_path(&file.derivation.drv_path);
+            fixture
+                .nar_storage
+                .delete(&format!("{hash}-abc"))
+                .await
+                .unwrap();
+        }
+
+        let second = fixture.create_filled_build_jobs(fixture.project).await;
+
+        assert!(first[0].build.drv_bytes.is_some());
+        assert_eq!(first[0].build.missing_drv_files.len(), 1);
+        assert_eq!(second, first);
+        fixture.db.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_project_without_a_trusted_copy_gets_no_drv_file_another_project_cached() {
+        let fixture = make_build_job_inputs(1).await;
+        let trusted = fixture.create_filled_build_jobs(fixture.project).await;
+
+        let untrusted = fixture
+            .create_filled_build_jobs(fixture.untrusted_project_id)
+            .await;
+
+        assert!(trusted[0].build.drv_bytes.is_some());
+        assert_eq!(trusted[0].build.missing_drv_files.len(), 1);
+        assert_eq!(untrusted[0].build.drv_bytes, None);
+        assert!(untrusted[0].build.missing_drv_files.is_empty());
+        fixture.db.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

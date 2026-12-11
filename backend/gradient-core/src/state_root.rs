@@ -23,6 +23,7 @@ use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
 use gradient_entity::{MappingError, StorePathMapper};
 use gradient_git_host::GitHostRegistry;
 use gradient_graph::Graph;
+use gradient_graph::read_derivation_from_trusted_nar::VerifiedDerivationCache;
 use gradient_notify::EmailSender;
 use gradient_storage::{LogStorage, NarStore, StorageCtx};
 use gradient_types::ids::ClusterAttemptId;
@@ -54,6 +55,7 @@ pub struct InstanceMemory {
     pub upstream_query: Arc<UpstreamQueryLimits>,
     pub nar_downloads: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
+    pub verified_drv_cache: Arc<VerifiedDerivationCache>,
 }
 
 #[derive(Debug)]

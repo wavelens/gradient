@@ -471,3 +471,24 @@ fn building_map_fails_when_verified_derivation_drv_path_is_not_store_path() {
     map_verified_derivation_records_by_store_path([&derivation_with_invalid_drv_path])
         .expect_err("Records with paths that don't parse make the map fail.");
 }
+
+#[test]
+fn the_verified_drv_cache_evicts_the_least_recently_used_file_to_stay_in_its_byte_budget() {
+    let key = |name: &str| VerifiedDrvCacheKey {
+        nar_object_storage_key: format!("{name}-nar"),
+        drv_path: format!("/nix/store/{name}.drv"),
+        original_client_derivation_store_path: format!("{name}.drv"),
+    };
+    let cache = VerifiedDerivationCache::new(10);
+    cache.insert(key("a"), Arc::from(*b"aaaa"));
+    cache.insert(key("b"), Arc::from(*b"bbbb"));
+    assert!(cache.get(&key("a")).is_some());
+
+    cache.insert(key("c"), Arc::from(*b"cccc"));
+    cache.insert(key("huge"), Arc::from([0u8; 11]));
+
+    assert_eq!(cache.get(&key("a")).as_deref(), Some(&b"aaaa"[..]));
+    assert_eq!(cache.get(&key("b")), None);
+    assert_eq!(cache.get(&key("c")).as_deref(), Some(&b"cccc"[..]));
+    assert_eq!(cache.get(&key("huge")), None);
+}

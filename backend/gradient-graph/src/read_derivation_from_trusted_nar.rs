@@ -10,13 +10,14 @@ use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
 use gradient_storage::NarStore;
 use gradient_types::*;
 use gradient_util::nar::{single_file_nar, single_file_nar_frame};
+use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use gradient_wire::types::DiscoveredDerivation;
 use harmonia_store_content_address::ContentAddress;
 use harmonia_store_path::{StorePath as NixStorePath, StorePathSet};
 use harmonia_utils_hash::Sha256;
 use sea_orm::ConnectionTrait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt as _;
 
@@ -175,6 +176,53 @@ impl<'a> TrustedDerivationFiles<'a> {
         &self,
         drv_path: &str,
     ) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
+        let (stored, variants) = self.trusted_variants_for_derivation(drv_path)?;
+        let verified = read_and_verify_first_valid_trusted_variant(
+            self.nar_storage,
+            self.mapper,
+            &stored,
+            drv_path,
+            variants,
+        )
+        .await?;
+        Ok(verified.map(|(_, record)| record))
+    }
+
+    pub async fn read_verified_derivation_bytes(
+        &self,
+        drv_path: &str,
+        cache: &VerifiedDerivationCache,
+    ) -> anyhow::Result<Option<Arc<[u8]>>> {
+        let (stored, variants) = self.trusted_variants_for_derivation(drv_path)?;
+        let original_client_derivation_store_path = self.mapper.outbound(&stored).base();
+        let key = |variant: &MCachedPath| VerifiedDrvCacheKey {
+            nar_object_storage_key: variant.nar_object_storage_key.clone(),
+            drv_path: drv_path.to_owned(),
+            original_client_derivation_store_path: original_client_derivation_store_path.clone(),
+        };
+        if let Some(bytes) = variants.iter().find_map(|variant| cache.get(&key(variant))) {
+            return Ok(Some(bytes));
+        }
+
+        let verified = read_and_verify_first_valid_trusted_variant(
+            self.nar_storage,
+            self.mapper,
+            &stored,
+            drv_path,
+            variants,
+        )
+        .await?;
+        Ok(verified.map(|(variant, record)| {
+            let bytes = record.verified_derivation_file_bytes;
+            cache.insert(key(variant), Arc::clone(&bytes));
+            bytes
+        }))
+    }
+
+    fn trusted_variants_for_derivation(
+        &self,
+        drv_path: &str,
+    ) -> anyhow::Result<(StorePath, &[MCachedPath])> {
         let stored = StorePath::parse_stored(drv_path)?;
         anyhow::ensure!(
             stored.is_derivation(),
@@ -185,24 +233,102 @@ impl<'a> TrustedDerivationFiles<'a> {
             .get(stored.hash())
             .map(Vec::as_slice)
             .unwrap_or_default();
-        read_and_verify_first_valid_trusted_variant(
-            self.nar_storage,
-            self.mapper,
-            &stored,
-            drv_path,
-            variants,
-        )
-        .await
+        Ok((stored, variants))
     }
 }
 
-async fn read_and_verify_first_valid_trusted_variant(
+pub const DEFAULT_DRV_BYTES_CACHE_CAPACITY: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VerifiedDrvCacheKey {
+    nar_object_storage_key: String,
+    drv_path: String,
+    original_client_derivation_store_path: String,
+}
+
+#[derive(Default)]
+struct DrvBytesCacheState {
+    entries: HashMap<VerifiedDrvCacheKey, (Arc<[u8]>, u64)>,
+    eviction_order: BTreeMap<u64, VerifiedDrvCacheKey>,
+    bytes: usize,
+    next_use_number: u64,
+}
+
+pub struct VerifiedDerivationCache {
+    capacity: usize,
+    state: Mutex<DrvBytesCacheState>,
+}
+
+impl std::fmt::Debug for VerifiedDerivationCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedDerivationCache")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for VerifiedDerivationCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_DRV_BYTES_CACHE_CAPACITY)
+    }
+}
+
+impl VerifiedDerivationCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(DrvBytesCacheState::default()),
+        }
+    }
+
+    fn get(&self, key: &VerifiedDrvCacheKey) -> Option<Arc<[u8]>> {
+        let mut state = self.state.lock();
+        let DrvBytesCacheState {
+            entries,
+            eviction_order,
+            next_use_number,
+            ..
+        } = &mut *state;
+        let (bytes, last_use) = entries.get_mut(key)?;
+        eviction_order.remove(last_use);
+        *last_use = *next_use_number;
+        *next_use_number += 1;
+        eviction_order.insert(*last_use, key.clone());
+        Some(Arc::clone(bytes))
+    }
+
+    fn insert(&self, key: VerifiedDrvCacheKey, bytes: Arc<[u8]>) {
+        if bytes.len() > self.capacity {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some((old, last_use)) = state.entries.remove(&key) {
+            state.eviction_order.remove(&last_use);
+            state.bytes -= old.len();
+        }
+        while state.bytes + bytes.len() > self.capacity {
+            let Some((_, evicted)) = state.eviction_order.pop_first() else {
+                break;
+            };
+            if let Some((old, _)) = state.entries.remove(&evicted) {
+                state.bytes -= old.len();
+            }
+        }
+        let use_number = state.next_use_number;
+        state.next_use_number += 1;
+        state.bytes += bytes.len();
+        state.eviction_order.insert(use_number, key.clone());
+        state.entries.insert(key, (bytes, use_number));
+    }
+}
+
+async fn read_and_verify_first_valid_trusted_variant<'v>(
     nar_storage: &NarStore,
     mapper: &StorePathMapper,
     stored: &StorePath,
     drv_path: &str,
-    variants: &[MCachedPath],
-) -> anyhow::Result<Option<StorePathVerifiedDerivationRecord>> {
+    variants: &'v [MCachedPath],
+) -> anyhow::Result<Option<(&'v MCachedPath, StorePathVerifiedDerivationRecord)>> {
     let mut storage_read_failure = None;
     let mut refusal = None;
     for variant in variants {
@@ -224,7 +350,7 @@ async fn read_and_verify_first_valid_trusted_variant(
             }
         };
         match verify_derivation_nar_against_store_path(mapper, stored, drv_path, &nar) {
-            Ok(record) => return Ok(Some(record)),
+            Ok(record) => return Ok(Some((variant, record))),
             Err(error) => {
                 tracing::warn!(
                     "Verification failed for the trusted copy of {drv_path} in storage. The server can check the next copy. {error:#}"
