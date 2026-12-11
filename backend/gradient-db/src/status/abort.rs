@@ -131,6 +131,7 @@ pub(super) async fn abort_shared_builds(
         PhaseSubjectKind::Build,
         &pe_ids,
         i16::from(BuildStatus::Aborted),
+        None,
         now,
     )
     .await?;

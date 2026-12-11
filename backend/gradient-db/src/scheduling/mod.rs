@@ -6,6 +6,7 @@
 
 pub mod assignment_record;
 pub mod build_attempt;
+pub mod build_claim;
 pub mod build_watchdog;
 pub mod cluster;
 pub mod priority;

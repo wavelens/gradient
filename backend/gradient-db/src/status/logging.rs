@@ -115,6 +115,7 @@ pub async fn record_phase_events(
     subject_kind: PhaseSubjectKind,
     subject_ids: &[uuid::Uuid],
     phase: i16,
+    worker_id: Option<&str>,
     at: chrono::NaiveDateTime,
 ) -> Result<(), sea_orm::DbErr> {
     let insert_chunk = 65535 / gradient_entity::phase_event::Column::iter().count();
@@ -127,7 +128,7 @@ pub async fn record_phase_events(
                 subject_id,
                 phase,
                 at,
-                worker_id: None,
+                worker_id: worker_id.map(str::to_owned),
                 ..Default::default()
             }
             .into_active_model()

@@ -11,9 +11,43 @@ use clap::Parser as _;
 use gradient_storage::{FileLogStorage, NarStore, StorageCtx};
 use gradient_types::{Cli, RuntimeConfig};
 use gradient_util::shutdown::Shutdown;
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, Statement,
+    TransactionTrait,
+};
 
 use crate::{DbContext, WebDb, WorkerDb};
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Test that counts rows with SQL the entity doesn't cover"
+)]
+pub(crate) async fn count(db: &impl ConnectionTrait, sql: &str) -> i64 {
+    db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get_by_index::<i64>(0).ok())
+        .expect("Expected the count query to return one integer")
+}
+
+pub(crate) async fn in_one_transaction<T>(
+    db: &DatabaseConnection,
+    f: impl AsyncFnOnce(&DbContext, &DatabaseTransaction) -> T,
+) -> T {
+    let (ctx, _pool) = ctx(db.clone()).await;
+    let transaction = Arc::new(db.begin().await.expect("Transaction opened"));
+    let scoped = ctx.in_transaction(Arc::clone(&transaction));
+    let result = f(&scoped, &transaction).await;
+    settle(scoped).await;
+    drop(ctx);
+    Arc::try_unwrap(transaction)
+        .expect("No handle can outlive the transaction.")
+        .commit()
+        .await
+        .expect("Commit the transaction");
+    result
+}
 
 /// Spawned tasks are holding `DbContext` clones that outlive a plain drop.
 /// `WorkerDb::into_transaction_log` is requiring the builder's handle to be the last one.
