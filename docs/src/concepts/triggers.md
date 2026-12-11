@@ -127,7 +127,7 @@ Pull request events from the Git host activate this trigger. Push events don't a
 | Option | Matches |
 |---|---|
 | `actions` | Action names of the event, by default `opened`, `synchronize`, `reopened`. An empty list fires on every action. |
-| `branches` | The source branch of the pull request, not the target branch |
+| `branches` | Target branch of the pull request (e.g. `main`). An empty list can match all target branches. |
 | `include_paths`, `exclude_paths` | Files changed between the tip of the target branch and the head of the pull request. See [Path Filters](#path-filters). Empty by default. |
 | `require_approval` | Commits in pull requests from forks wait for maintainer approval by default. Evaluations from Gradient start only after approval. Each new commit must get a new approval. Pull requests from the same repository start immediately. Fork pull requests start immediately only when their authors own the fork and can push to the repository. Fork pull requests on forks that belong to another person or an organization wait. Off: Fork pull requests start immediately without project secrets, project SSH keys, project HTTPS Git logins, or the `open_pr` and `start_evaluation` actions. Merge requests from forks always wait for approval on GitLab, even with the option off. The webhook from GitLab doesn't include the author of the merge request. |
 

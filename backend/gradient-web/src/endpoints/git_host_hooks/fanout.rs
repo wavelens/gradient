@@ -175,7 +175,6 @@ pub(super) async fn trigger_pr_for_connection(
     scheduler: &Arc<Scheduler>,
     connection_id: GitHostConnectionId,
     event_repo_urls: &[String],
-    branch: Option<&str>,
     base_branch: Option<&str>,
     action: &str,
     commit_hash: Vec<u8>,
@@ -188,7 +187,7 @@ pub(super) async fn trigger_pr_for_connection(
     source_comment: Option<serde_json::Value>,
 ) -> WebhookTriggerOutcome {
     let action_owned = action.to_string();
-    let branch_owned = branch.map(str::to_string);
+    let base_branch_owned = base_branch.map(str::to_string);
     let pull_request_key = approval_ctx.pr_number.map_or_else(
         || branch_key::NO_BRANCH.to_owned(),
         branch_key::pull_request,
@@ -218,7 +217,7 @@ pub(super) async fn trigger_pr_for_connection(
                         TaskEvaluationNotStartedReason::PullRequestActionNotInTrigger,
                     );
                 }
-                let matches = match branch_owned.as_deref() {
+                let matches = match base_branch_owned.as_deref() {
                     Some(b) => glob_matches(branches, b),
                     None => branches.is_empty(),
                 };
@@ -971,7 +970,7 @@ mod tests {
     ) -> (PullRequestCommitEvaluationStartDecision, Vec<String>) {
         let snapshot = gradient_ci::PullRequestSnapshot {
             head_sha: hex::encode(HEAD),
-            head_branch: "patch-1".into(),
+            base_branch: Some("main".into()),
             head_clone_url: None,
             is_fork,
             title: None,

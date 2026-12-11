@@ -108,7 +108,7 @@ pub struct ReactionTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestSnapshot {
     pub head_sha: String,
-    pub head_branch: String,
+    pub base_branch: Option<String>,
     pub head_clone_url: Option<gradient_types::RepositoryUrl>,
     pub is_fork: Option<bool>,
     pub title: Option<String>,

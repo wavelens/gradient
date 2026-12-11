@@ -129,7 +129,7 @@ impl From<GithubPrResponse> for PullRequestSnapshot {
         };
         Self {
             head_sha: pr.head.sha,
-            head_branch: pr.head.ref_,
+            base_branch: pr.base.map(|base| base.ref_),
             head_clone_url,
             is_fork,
             title: pr.title,

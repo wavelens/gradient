@@ -25,6 +25,11 @@ The sections for each release cover only the work that admins do after an upgrad
 - The module default for `autovacuum_max_parallel_workers` is `2`. See [Postgres Sizing](configuration.md#postgres-sizing).
 - Standalone containers and VMs convert PostgreSQL 18 data at first start. The old data is in `/var/lib/postgresql/18`. Delete that directory once the instance is up.
 
+### Pull Request Branch Filters
+
+- Pull Request triggers now apply the `branches` option to the target branch of a pull request, not the source branch.
+- Triggers with a pattern for a source branch such as `dependabot/*` stop firing. Replace each pattern with a pattern for a target branch such as `main`, or empty the list to match every pull request.
+
 ### Exec App Start
 
 - The exec app option `autostart` is gone. Apps that still set `autostart` fail at evaluation.

@@ -886,7 +886,6 @@ mod tests {
             commit_hash: vec![0xab],
             repository_urls: vec!["https://github.com/acme/infra".into()],
             action: action.into(),
-            branch: Some("feature".into()),
             base_branch: Some("main".into()),
             pr_number: Some(1),
             pr_author: Some("mallory".into()),

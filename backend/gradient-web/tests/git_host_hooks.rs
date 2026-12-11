@@ -324,8 +324,12 @@ fn reporter_push_releases_only_trigger() -> TriggerConfig {
 }
 
 fn reporter_pr_trigger(actions: Vec<&str>) -> TriggerConfig {
+    reporter_pr_trigger_with_branches(actions, vec![])
+}
+
+fn reporter_pr_trigger_with_branches(actions: Vec<&str>, branches: Vec<&str>) -> TriggerConfig {
     TriggerConfig::ReporterPullRequest {
-        branches: vec![],
+        branches: branches.into_iter().map(String::from).collect(),
         actions: actions.into_iter().map(String::from).collect(),
         require_approval: false,
         path_filter: ChangedFilePathFilter::default(),
@@ -1157,6 +1161,73 @@ async fn git_host_webhook_pr_action_mismatch_skipped() {
     let skipped = msg["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0]["reason"], "pull_request_action_not_in_trigger");
+}
+
+async fn send_gitea_pull_request_webhook_and_return_json_response(branches: Vec<&str>) -> Value {
+    let plaintext_secret = "test-secret-plaintext";
+    let crypt_path = temp_secret_file("this-is-a-32-byte-crypt-key!!!!");
+    let ciphertext = encrypt_webhook_secret(&crypt_path, plaintext_secret).expect("encrypt");
+
+    let pr_body = serde_json::json!({
+        "action": "opened",
+        "number": 7,
+        "pull_request": {
+            "head": {
+                "sha": VALID_SHA,
+                "ref": "feature-x",
+                "label": "feature-x",
+                "repo": { "full_name": "test-org/repo" }
+            },
+            "base": { "sha": VALID_SHA, "ref": "main", "repo": { "full_name": "test-org/repo" } }
+        },
+        "repository": {
+            "full_name": "test-org/repo",
+            "clone_url": "https://gitea.example.com/test-org/repo",
+            "ssh_url": "git@gitea.example.com:test-org/repo.git"
+        }
+    })
+    .to_string();
+
+    let db = mock_db()
+        .append_query_results([vec![project_row("test-project")]])
+        .append_query_results([vec![
+            test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
+        ]])
+        .append_query_results([vec![trigger_row(reporter_pr_trigger_with_branches(
+            vec!["opened"],
+            branches,
+        ))]])
+        .append_mocked_rows_for_repository_grant_check(
+            test_project_gitea_connection_row_for_webhook_events_with_encrypted_secret(&ciphertext),
+            task_row(),
+            vec![],
+        )
+        .append_query_results([vec![task_row()]])
+        .append_query_results([vec![project_row("test-project")]]);
+    let db = apply_trigger_db_chain(db).into_connection();
+
+    let state = make_state(db, Some(crypt_path), None);
+    let server = TestServer::new(create_router(state).expect("router"));
+    let body_bytes = pr_body.into_bytes();
+    let sig = gitea_signature(plaintext_secret, &body_bytes);
+    let response = server
+        .post("/api/v1/hooks/gitea/test-project/my-hook")
+        .add_header("X-Gitea-Event", "pull_request")
+        .add_header("X-Gitea-Signature", &sig)
+        .bytes(body_bytes.into())
+        .await;
+    response.assert_status_ok();
+    response.json()
+}
+
+#[tokio::test]
+async fn git_host_webhook_pr_target_branch_matched_source_branch_skipped() {
+    let target = send_gitea_pull_request_webhook_and_return_json_response(vec!["main"]).await;
+    assert_eq!(target["message"]["queued"].as_array().unwrap().len(), 1);
+
+    let source = send_gitea_pull_request_webhook_and_return_json_response(vec!["feature-x"]).await;
+    assert!(source["message"]["queued"].as_array().unwrap().is_empty());
+    assert_eq!(source["message"]["skipped"][0]["reason"], "filter");
 }
 
 #[tokio::test]

@@ -122,7 +122,7 @@ fn newest_user_approval_commit_id(
 impl From<GiteaPullRequest> for PullRequestSnapshot {
     fn from(pr: GiteaPullRequest) -> Self {
         Self {
-            head_branch: pr.head_branch().unwrap_or_default(),
+            base_branch: pr.base.as_ref().and_then(|base| base.git_ref.clone()),
             head_clone_url: pr
                 .fork_repo(None)
                 .and_then(|r| r.clone_url.as_deref())
@@ -576,7 +576,6 @@ mod tests {
         let snapshot = PullRequestSnapshot::from(pr);
         assert_eq!(snapshot.is_fork, None);
         assert_eq!(snapshot.head_clone_url, None);
-        assert_eq!(snapshot.head_branch, "refs/pull/7/head");
     }
 
     #[test]
