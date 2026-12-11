@@ -851,4 +851,9 @@ impl SchedulerCase {
             .expect("the graph writer starts again");
         *lock(&self.writer) = writer;
     }
+
+    pub async fn release_writer(&self) {
+        self.graph_writer_up().await;
+        self.settled().await;
+    }
 }

@@ -51,7 +51,7 @@ const SOURCE_HASH: &str = "1b9p07z77phvv2hf6gm9f28syp39f1ag";
 const SOURCE: &str = "/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-source";
 
 #[tokio::test]
-async fn r01_the_building_report_moves_queued_to_building_and_opens_the_attempt() {
+async fn r01_the_claim_moves_queued_to_building_and_opens_the_attempt() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
     case.connect(W1, w_all()).await;
@@ -60,10 +60,14 @@ async fn r01_the_building_report_moves_queued_to_building_and_opens_the_attempt(
     claim(&case, W1).await;
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 1: sb(A).status"
     );
-    assert_eq!(started(&case, A).await, vec![], "after 1: att(A) == []");
+    assert_eq!(
+        started(&case, A).await,
+        vec![(AttemptOutcome::Running, false)],
+        "after 1: att(A)"
+    );
     case.signals(W1);
     case.check("step 1").await;
 
@@ -76,7 +80,7 @@ async fn r01_the_building_report_moves_queued_to_building_and_opens_the_attempt(
     );
     assert_eq!(
         started(&case, A).await,
-        vec![(AttemptOutcome::Running, true)],
+        vec![(AttemptOutcome::Running, false)],
         "after 2: att(A)"
     );
     assert_eq!(
@@ -123,7 +127,11 @@ async fn r02_a_completion_without_a_building_report_leaves_no_second_running_att
         BuildStatus::Completed,
         "after 2: sb(A).status"
     );
-    assert_eq!(started(&case, A).await, vec![], "after 2: att(A) == []");
+    assert_eq!(
+        started(&case, A).await,
+        vec![(AttemptOutcome::Built, false)],
+        "after 2: att(A)"
+    );
     case.check("step 2").await;
 
     case.resync_startable_set().await;
@@ -2581,7 +2589,7 @@ async fn aborted_waiting_evaluation_does_not_hand_out_dependent_build_and_keeps_
 }
 
 #[tokio::test]
-async fn r13_a_canceled_build_closes_the_row_abandoned_and_requeues_without_an_attempt() {
+async fn r13_a_canceled_build_closes_the_row_abandoned_and_requeues_without_counting_an_attempt() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_all()).await;
@@ -2626,7 +2634,7 @@ async fn r13_a_canceled_build_closes_the_row_abandoned_and_requeues_without_an_a
     );
     assert_eq!(
         case.attempt_outcomes(A).await,
-        vec![AttemptOutcome::Aborted],
+        vec![AttemptOutcome::Aborted, AttemptOutcome::Running],
         "after 3: att(A)"
     );
     case.check("step 3").await;

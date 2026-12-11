@@ -63,11 +63,11 @@ fn nix_hash(kind: char, index: usize) -> String {
     format!("{kind}{index:031}")
 }
 
-fn package_path(kind: char, index: usize) -> String {
+pub(super) fn package_path(kind: char, index: usize) -> String {
     format!("{}-p{kind}{index}.drv", nix_hash(kind, index))
 }
 
-fn ready_builds(shape: Shape, evaluation: EvaluationId, count: usize) -> Shape {
+pub(super) fn ready_builds(shape: Shape, evaluation: EvaluationId, count: usize) -> Shape {
     (0..count).fold(
         shape
             .evaluation(evaluation)

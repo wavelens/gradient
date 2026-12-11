@@ -1354,6 +1354,12 @@ impl<'a> InboundContext<'a> {
         };
         self.forget_uploads(job_id, uploads).await;
 
+        if let (PendingJob::Build(_), None) = (&active.pending, active.cluster) {
+            self.scheduler
+                .requeue_unaccepted_assignments(self.peer_id, vec![job_id.to_owned()])
+                .await;
+            return;
+        }
         if let Err(e) = gradient_db::scheduling::assignment_record::abandon_open_assignment(
             &self.handles.db.worker_db,
             active.assignment_id,

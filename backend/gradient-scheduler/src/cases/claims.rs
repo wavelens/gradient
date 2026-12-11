@@ -9,10 +9,12 @@ use gradient_entity::build_attempt::AttemptOutcome;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{CacheId, CacheUpstreamId, DispatchedJobId, EvaluationId};
+use gradient_entity::ids::{
+    CacheId, CacheUpstreamId, DispatchedJobId, EvaluationId, WorkerConnectionId,
+};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::shape;
-use gradient_graph::{NarCommit, Transition};
+use gradient_graph::{BuildClaimResult, NarCommit, Transition};
 use gradient_pool::session_port::SessionSignal;
 use gradient_util::telemetry::metric;
 use gradient_wire::types::{
@@ -21,6 +23,7 @@ use gradient_wire::types::{
 };
 use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
 
+use super::throughput::{package_path, ready_builds};
 use super::{
     A, A_DEV, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, SchedulerCase, X,
     X_OUT, X86, ago, attr_of, build_output, count_of, drv, drv_path, eval_key, failure, from_now,
@@ -36,7 +39,7 @@ const W1: &str = "w1";
 const W2: &str = "w2";
 
 #[tokio::test]
-async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_start() {
+async fn c01_a_won_claim_opens_the_row_and_the_attempt_and_moves_the_build_to_building() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
     case.connect(W1, w_all()).await;
@@ -121,10 +124,18 @@ async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_sta
         (None, None),
         "after 4: open row"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 4: att(A) == []");
+    assert_eq!(
+        case.attempts(A)
+            .await
+            .iter()
+            .map(|t| (t.outcome, t.dispatched_job, t.build_started_at))
+            .collect::<Vec<_>>(),
+        vec![(AttemptOutcome::Running, Some(a1), None)],
+        "after 4: att(A)"
+    );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 4: sb(A).status"
     );
     assert!(!case.pending(&a).await, "after 4: pending(build:A)");
@@ -135,7 +146,7 @@ async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_sta
     );
     assert_eq!(
         case.counters(e1).await,
-        [1, 1, 0, 1, 0],
+        [1, 1, 0, 0, 1],
         "after 4: counters(E1)"
     );
     case.check("step 4").await;
@@ -171,7 +182,7 @@ async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_sta
             attempt.substitute,
             attempt.build_started_at.is_some(),
         ),
-        (AttemptOutcome::Running, Some(a1), false, true),
+        (AttemptOutcome::Running, Some(a1), false, false),
         "after 6: att(A)"
     );
     assert_eq!(
@@ -244,7 +255,15 @@ async fn c04_a_row_of_a_second_instance_makes_the_local_claim_lose() {
         .await
         .expect("after 2: open(build:A)");
     assert_eq!(open.worker_id, W2, "after 2: open(build:A).worker_id");
-    assert_eq!(case.attempts(A).await, vec![], "after 2: att(A) == []");
+    assert_eq!(
+        case.attempts(A)
+            .await
+            .iter()
+            .map(|t| (t.outcome, t.dispatched_job))
+            .collect::<Vec<_>>(),
+        vec![(AttemptOutcome::Running, Some(open.id))],
+        "after 2: att(A)"
+    );
     case.check("step 2").await;
     second.check("step 2").await;
 
@@ -265,7 +284,7 @@ async fn c04_a_row_of_a_second_instance_makes_the_local_claim_lose() {
     );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 3: sb(A).status"
     );
     case.check("step 3").await;
@@ -318,9 +337,19 @@ async fn c05_a_lost_claim_moves_on_to_the_next_candidate() {
     assert_eq!(case.assignments(&x).await.len(), 1, "after 3: dj(X) rows");
     assert!(!case.pending(&x).await, "after 3: I1.pending(X)");
     assert!(!case.pending(&y).await, "after 3: I1.pending(Y)");
-    for path in [A, B] {
-        let attempts = case.attempts(path).await;
-        assert_eq!(attempts, vec![], "after 3: att({path}) == []");
+    for (path, key) in [(A, &x), (B, &y)] {
+        let open = case.open_assignment(key).await.map(|row| row.id);
+        let attempts: Vec<_> = case
+            .attempts(path)
+            .await
+            .iter()
+            .map(|t| (t.outcome, t.dispatched_job))
+            .collect();
+        assert_eq!(
+            attempts,
+            vec![(AttemptOutcome::Running, open)],
+            "after 3: att({path})"
+        );
     }
     case.check("step 3").await;
     second.check("step 3").await;
@@ -485,14 +514,22 @@ async fn c08_an_upstream_hit_before_the_claim_fails_the_build_claim_and_offers_a
         substitute.pending.direct_inputs().is_empty(),
         "after 5: result.job.direct_inputs"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 5: att(A) == []");
+    assert_eq!(
+        case.attempts(A)
+            .await
+            .iter()
+            .map(|t| (t.outcome, t.substitute))
+            .collect::<Vec<_>>(),
+        vec![(AttemptOutcome::Running, true)],
+        "after 5: att(A)"
+    );
     assert!(
         case.open_assignment(&a).await.is_some(),
         "after 5: open(build:A)"
     );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 5: sb(A).status"
     );
     case.check("step 5").await;
@@ -748,7 +785,11 @@ async fn c12_a_reject_closes_the_row_and_returns_the_job_to_every_worker() {
         "after 4: dj(build:A)"
     );
     assert!(row.finished_at.is_some(), "after 4: finished_at set");
-    assert_eq!(case.attempts(A).await, vec![], "after 4: att(A) == []");
+    assert_eq!(
+        case.attempt_outcomes(A).await,
+        vec![AttemptOutcome::Aborted],
+        "after 4: att(A)"
+    );
     assert!(case.pending(&a).await, "after 4: pending(build:A)");
     assert_eq!(case.active(&a).await, None, "after 4: active(build:A)");
     assert_eq!(
@@ -787,7 +828,11 @@ async fn c12_a_reject_closes_the_row_and_returns_the_job_to_every_worker() {
         ],
         "after 6: dj(build:A)"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 6: att(A) == []");
+    assert_eq!(
+        case.attempt_outcomes(A).await,
+        vec![AttemptOutcome::Aborted, AttemptOutcome::Running],
+        "after 6: att(A)"
+    );
     case.check("step 6").await;
 
     case.report_building(W2, &a).await;
@@ -806,75 +851,186 @@ async fn c12_a_reject_closes_the_row_and_returns_the_job_to_every_worker() {
 }
 
 #[tokio::test]
-async fn c13_a_claim_whose_assigned_transition_fails_closes_its_row_and_keeps_the_job_pending() {
-    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
-    case.connect(W1, w_all()).await;
-    let a = case.key(A).await;
-
+async fn c13_eight_picked_builds_are_claimed_together_and_the_aborted_one_is_not_sent() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(ready_builds(shape(), e1, 9)).await;
+    case.connect(W1, w_all().slots(9)).await;
     case.admit_startable_moves().await;
-    case.check("step 1").await;
+    let picked = picked_build_assignments(&case, W1, 9).await;
+    assert_eq!(picked.len(), 9, "the fill picks all nine builds");
+    let aborted_path = package_path('a', 4);
+    let aborted_key = case.key(&aborted_path).await;
+    let shared_build = case.sb(&aborted_path).await.id;
+    case.transition(Transition::AbortBuild {
+        evaluation: e1,
+        shared_build,
+    })
+    .await;
+
+    let connection = worker_connection_id(&case, W1);
+    let results = case
+        .scheduler
+        .claim_picked_builds(W1, connection, picked)
+        .await
+        .ok()
+        .expect("the claim batch is written");
+
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(_, r)| *r == BuildClaimResult::Claimed)
+            .count(),
+        8
+    );
+    let aborted: Vec<&str> = results
+        .iter()
+        .filter(|(_, r)| *r == BuildClaimResult::BuildAborted)
+        .map(|(a, _)| a.job_id())
+        .collect();
+    assert_eq!(aborted, vec![aborted_key.as_str()]);
+    assert_eq!(case.sb(&aborted_path).await.status, BuildStatus::Aborted);
+    assert!(case.open_assignment(&aborted_key).await.is_none());
+    assert_eq!(
+        count_of(
+            case.scheduler.minute_stats,
+            metric::ABANDONED_DISPATCH_CLAIMS,
+            "aborted"
+        ),
+        1
+    );
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn c14_an_abort_after_the_claim_cancels_the_job() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let job_key = case.key(A).await;
+    case.admit_startable_moves().await;
+    let one = picked_build_assignments(&case, W1, 1).await;
+    case.signals(W1);
+
+    let connection = worker_connection_id(&case, W1);
+    case.scheduler
+        .claim_picked_builds(W1, connection, one)
+        .await
+        .ok()
+        .expect("the claim batch is written");
+    assert_eq!(case.sb(A).await.status, BuildStatus::Building);
+    case.abort_build(e1, A)
+        .await
+        .expect("the abort is accepted");
+    case.settled().await;
+
+    assert_eq!(case.sent_to(W1).aborts(), vec![job_key.clone()]);
+    assert_eq!(case.sb(A).await.status, BuildStatus::Aborted);
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn c15_a_claim_past_its_budget_is_counted_and_requeued_once() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(ready_builds(shape(), e1, 3), |c| {
+        c.proto.worker_heartbeat_timeout_secs = 2
+    })
+    .await;
+    case.connect(W1, w_all().slots(3)).await;
+    case.admit_startable_moves().await;
+    let picked = picked_build_assignments(&case, W1, 3).await;
+    assert_eq!(picked.len(), 3, "the fill picks all three builds");
+    let path = package_path('a', 0);
+    let job_key = case.key(&path).await;
 
     case.graph_writer_down().await;
-    let refused = case.request_job(W1, JobKind::Build).await;
-    assert!(refused.is_none(), "after 2: result == nothing");
-    let rows = case.assignments(&a).await;
-    let [row] = rows.as_slice() else {
-        panic!("after 2: dj(build:A) has a single row, got {rows:?}");
-    };
-    let a1 = row.id;
+    let stats = case.scheduler.minute_stats;
+    let before = count_of(stats, metric::ABANDONED_DISPATCH_CLAIMS, "error");
+    let claimed = case
+        .scheduler
+        .claim_assignments_for_worker(W1, picked)
+        .await;
+    assert!(claimed.is_empty());
     assert_eq!(
-        row.outcome,
-        Some(DispatchedJobOutcome::Abandoned),
-        "after 2: dj(build:A).outcome"
+        count_of(stats, metric::ABANDONED_DISPATCH_CLAIMS, "error"),
+        before + 3
     );
-    assert!(row.finished_at.is_some(), "after 2: finished_at set");
-    assert_eq!(case.attempts(A).await, vec![], "after 2: att(A)");
-    assert!(case.pending(&a).await, "after 2: pending(build:A)");
-    assert_eq!(case.active(&a).await, None, "after 2: active(build:A)");
+    assert!(
+        case.pending(&job_key).await,
+        "ClaimFailed returns the job to pending in memory"
+    );
+
+    case.release_writer().await;
+    assert_eq!(case.sb(&path).await.status, BuildStatus::Queued);
     assert_eq!(
-        case.sb(A).await.status,
-        BuildStatus::Queued,
-        "after 2: sb(A).status"
+        case.attempts(&path).await.last().map(|t| t.outcome),
+        Some(AttemptOutcome::Aborted),
+        "the late claim committed and its build went back to the queue"
     );
-    case.graph_writer_up().await;
-    case.check("step 2").await;
-
-    let retaken = case
-        .request_job(W1, JobKind::Build)
-        .await
-        .expect("after 3: W1 gets build:A");
-    let a2 = retaken.assignment_id();
-    assert_eq!(retaken.job_id(), a, "after 3: result.job_id");
-    let rows: Vec<_> = case
-        .assignments(&a)
-        .await
-        .into_iter()
-        .map(|r| (r.id, r.outcome))
-        .collect();
+    assert!(case.open_assignment(&job_key).await.is_none());
+    let enqueues = count_of(stats, metric::SCHEDULER_MESSAGE_MS, "EnqueueMany");
+    case.build_kick_pass().await;
+    case.build_kick_pass().await;
     assert_eq!(
-        rows,
-        vec![(a1, Some(DispatchedJobOutcome::Abandoned)), (a2, None)],
-        "after 3: dj(build:A)"
+        count_of(stats, metric::SCHEDULER_MESSAGE_MS, "EnqueueMany"),
+        enqueues + 1,
+        "the admission replaces the pending copies of the moved builds once"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 3: att(A) == []");
-    case.check("step 3").await;
-
-    case.report_building(W1, &a).await;
-
-    let attempts: Vec<_> = case
-        .attempts(A)
-        .await
-        .into_iter()
-        .map(|t| (t.outcome, t.dispatched_job))
-        .collect();
+    let reclaimed = case.claim_waiting_assignments(W1).await;
+    assert_eq!(reclaimed.len(), 3, "the next fill claims each build once");
     assert_eq!(
-        attempts,
-        vec![(AttemptOutcome::Running, Some(a2))],
-        "after 4: att(A)"
+        reclaimed.iter().filter(|a| a.job_id() == job_key).count(),
+        1
     );
-    case.check("step 4").await;
-
     case.finish().await;
+}
+
+#[tokio::test]
+async fn c16_a_rejected_assignment_returns_the_build_to_queued_with_an_aborted_attempt() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let job_key = case.key(A).await;
+    case.admit_startable_moves().await;
+    case.request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets build:A");
+    assert_eq!(case.sb(A).await.status, BuildStatus::Building);
+
+    case.scheduler
+        .requeue_unaccepted_assignments(W1, vec![job_key.clone()])
+        .await;
+
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    assert_eq!(
+        case.attempts(A).await.last().unwrap().outcome,
+        AttemptOutcome::Aborted
+    );
+    assert!(case.open_assignment(&job_key).await.is_none());
+    case.reject(W1, &job_key).await;
+    case.check("after the reject").await;
+    case.finish().await;
+}
+
+async fn picked_build_assignments(
+    case: &SchedulerCase,
+    worker: &str,
+    limit: u32,
+) -> Vec<Assignment> {
+    case.scheduler
+        .update_job_limit(worker, JobKind::Build, limit)
+        .await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    case.drain_picked_assignments(worker)
+}
+
+fn worker_connection_id(case: &SchedulerCase, worker: &str) -> WorkerConnectionId {
+    *case
+        .scheduler
+        .worker_connection_ids
+        .lock()
+        .get(worker)
+        .expect("the worker has an open connection")
 }
 
 #[tokio::test]
@@ -1513,7 +1669,15 @@ async fn c25_a_passthrough_is_a_substitute_job_and_finishes_substituted_without_
         substitute.pending.direct_inputs().is_empty(),
         "after 1: result.job.direct_inputs"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 1: att(A) == []");
+    assert_eq!(
+        case.attempts(A)
+            .await
+            .iter()
+            .map(|t| (t.outcome, t.substitute, t.dispatched_job))
+            .collect::<Vec<_>>(),
+        vec![(AttemptOutcome::Running, true, Some(a1))],
+        "after 1: att(A)"
+    );
     case.check("step 1").await;
 
     case.report_building(W1, &a).await;

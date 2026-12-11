@@ -121,10 +121,6 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             closed_dispatch,
             outcome,
         } => reapply_closed_dispatch_report(ctx, shared_build, closed_dispatch, outcome).await,
-        Transition::Assigned { shared_build } => {
-            stamp_dispatched_at(ctx, shared_build).await;
-            Ok(TransitionReport::default())
-        }
         Transition::OrphanedBuilds {
             shared_builds,
             cause,
@@ -1177,9 +1173,14 @@ async fn orphaned_builds(
             }
             worker_loss_streaks(&ctx.worker_db, &ids).await?
         }
-        OrphanCause::ClusterAttemptEnded | OrphanCause::AccessRevoked => {
+        OrphanCause::ClusterAttemptEnded
+        | OrphanCause::AccessRevoked
+        | OrphanCause::AssignmentNotAccepted => {
             let message = match cause {
                 OrphanCause::AccessRevoked => "the project revoked the worker's access",
+                OrphanCause::AssignmentNotAccepted => {
+                    "the worker did not accept the job. The build went back to the queue"
+                }
                 _ => "the cluster attempt ended before the build finished",
             };
             abort_running_attempts(&ctx.worker_db, &ids, None, message).await?;
@@ -1649,18 +1650,6 @@ async fn newest_attempt_dispatched_job_id(
         .ok()
         .flatten()
         .and_then(|attempt| attempt.dispatched_job)
-}
-
-async fn stamp_dispatched_at(ctx: &DbContext, derivation_build: DerivationBuildId) {
-    if let Err(e) = EDerivationBuild::update_many()
-        .col_expr(CDerivationBuild::DispatchedAt, Expr::value(now()))
-        .filter(CDerivationBuild::Id.eq(derivation_build))
-        .filter(CDerivationBuild::DispatchedAt.is_null())
-        .exec(&ctx.worker_db)
-        .await
-    {
-        warn!(error = %e, %derivation_build, "failed to stamp shared build dispatched_at");
-    }
 }
 
 async fn finalize_superseded_log(

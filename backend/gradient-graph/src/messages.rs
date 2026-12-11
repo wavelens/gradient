@@ -201,9 +201,6 @@ pub enum Transition {
         closed_dispatch: DispatchedJobId,
         outcome: gradient_entity::dispatched_job::DispatchedJobOutcome,
     },
-    Assigned {
-        shared_build: DerivationBuildId,
-    },
     OrphanedBuilds {
         shared_builds: Vec<DerivationBuildId>,
         cause: OrphanCause,
@@ -407,4 +404,5 @@ pub enum OrphanCause {
     WorkerLost,
     ClusterAttemptEnded,
     AccessRevoked,
+    AssignmentNotAccepted,
 }

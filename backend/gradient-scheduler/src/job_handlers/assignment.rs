@@ -5,19 +5,22 @@
  */
 
 use gradient_types::events::worker;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use tokio::task::JoinHandle;
 use tracing::{Instrument as _, warn};
 
 use gradient_db::DbContext;
-use gradient_graph::{Graph, Transition};
+use gradient_graph::{BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition};
 use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
 use crate::actor::{SchedulerMsg, UnclaimedReason};
-use crate::jobs::{Assignment, AssignmentRecord};
+use crate::jobs::{Assignment, AssignmentRecord, PendingJob};
 
 impl Scheduler {
     pub async fn claim_assignments_for_worker(
@@ -26,8 +29,29 @@ impl Scheduler {
         picked: Vec<Assignment>,
     ) -> Vec<Assignment> {
         let connection = self.worker_connection_ids.lock().get(worker_id).copied();
-        let mut claimed = Vec::with_capacity(picked.len());
-        for a in picked {
+        let (builds, others): (Vec<_>, Vec<_>) = picked
+            .into_iter()
+            .enumerate()
+            .partition(|(_, a)| a.assignment_record.derivation_build.is_some());
+        let mut kept = self
+            .claim_other_assignments(worker_id, connection, others)
+            .await;
+        kept.extend(
+            self.claim_picked_build_assignments(worker_id, connection, builds)
+                .await,
+        );
+        kept.sort_unstable_by_key(|(position, _)| *position);
+        kept.into_iter().map(|(_, a)| a).collect()
+    }
+
+    async fn claim_other_assignments(
+        &self,
+        worker_id: &str,
+        connection: Option<WorkerConnectionId>,
+        others: Vec<(usize, Assignment)>,
+    ) -> Vec<(usize, Assignment)> {
+        let mut claimed = Vec::with_capacity(others.len());
+        for (position, a) in others {
             match claim(
                 &self.db,
                 &self.graph,
@@ -41,7 +65,7 @@ impl Scheduler {
             {
                 Ok(true) => {
                     self.announce_assignment(worker_id, &a.assignment_record);
-                    claimed.push(a);
+                    claimed.push((position, a));
                 }
                 Ok(false) => {
                     self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimLost)
@@ -55,6 +79,166 @@ impl Scheduler {
             }
         }
         claimed
+    }
+
+    async fn claim_picked_build_assignments(
+        &self,
+        worker_id: &str,
+        connection: Option<WorkerConnectionId>,
+        builds: Vec<(usize, Assignment)>,
+    ) -> Vec<(usize, Assignment)> {
+        if builds.is_empty() {
+            return Vec::new();
+        }
+        let (positions, builds): (Vec<usize>, Vec<Assignment>) = builds.into_iter().unzip();
+        let claimed = match connection {
+            Some(connection) => {
+                self.claim_picked_builds(worker_id, connection, builds)
+                    .instrument(tracing::debug_span!("claim_build_batch"))
+                    .await
+            }
+            None => {
+                warn!(%worker_id, "The worker has no open connection on this server instance, so the scheduler did not write the dispatch row.");
+                Err(builds)
+            }
+        };
+        match claimed {
+            Ok(results) => {
+                self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
+                    .await
+            }
+            Err(picked) => {
+                for a in &picked {
+                    self.return_unclaimed_assignment(worker_id, a, UnclaimedReason::ClaimFailed)
+                        .await;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    async fn keep_claimed_assignments(
+        &self,
+        worker_id: &str,
+        results: impl Iterator<Item = (usize, (Assignment, BuildClaimResult))>,
+    ) -> Vec<(usize, Assignment)> {
+        let mut kept = Vec::new();
+        for (position, (a, result)) in results {
+            match result {
+                BuildClaimResult::Claimed => {
+                    self.announce_assignment(worker_id, &a.assignment_record);
+                    kept.push((position, a));
+                }
+                BuildClaimResult::ClaimRejected => {
+                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimLost)
+                        .await;
+                }
+                BuildClaimResult::BuildAborted => {
+                    self.drop_assignment(worker_id, a.job_id()).await;
+                }
+            }
+        }
+        kept
+    }
+
+    pub(crate) async fn claim_picked_builds(
+        &self,
+        worker_id: &str,
+        connection: WorkerConnectionId,
+        picked: Vec<Assignment>,
+    ) -> Result<Vec<(Assignment, BuildClaimResult)>, Vec<Assignment>> {
+        let now = now();
+        let claims = picked
+            .iter()
+            .map(|a| claim_from_assignment(a, worker_id, connection, now))
+            .collect();
+        let graph = Arc::clone(&self.graph);
+        let worker = worker_id.to_owned();
+        let mut claim = self
+            .db
+            .shutdown
+            .spawn(async move { graph.claim_build_batch(&worker, connection, claims).await });
+        let budget = transition_budget(self.db.config.proto.worker_heartbeat_timeout_secs);
+        let error = match tokio::time::timeout(budget, &mut claim).await {
+            Ok(Ok(Ok(results))) => {
+                let aborted = results
+                    .iter()
+                    .filter(|r| **r == BuildClaimResult::BuildAborted)
+                    .count();
+                self.record_abandoned_dispatch_claims("aborted", aborted);
+                return Ok(picked.into_iter().zip(results).collect());
+            }
+            Ok(Ok(Err(e))) => e,
+            Ok(Err(e)) => e.into(),
+            Err(_) => {
+                warn!(%worker_id, builds = picked.len(), budget_ms = budget.as_millis(), "The claim for a batch build exceeded its time budget. The builds return to pending. Builds that the claim can still commit return to the queue.");
+                self.record_abandoned_dispatch_claims("error", picked.len());
+                // A claim can run past its time budget and still commit. Workers don't take those
+                // builds. They go back to the queue at the end of the claim.
+                let job_ids = picked.iter().map(|a| a.job_id().to_owned()).collect();
+                let scheduler = self.clone();
+                let worker = worker_id.to_owned();
+                self.db.shutdown.spawn(async move {
+                    scheduler
+                        .requeue_late_claimed_builds(&worker, claim, job_ids)
+                        .await
+                });
+                return Err(picked);
+            }
+        };
+        warn!(error = format!("{error:#}"), %worker_id, builds = picked.len(), "The batch build claim failed. The builds go back to pending.");
+        self.record_abandoned_dispatch_claims("error", picked.len());
+        Err(picked)
+    }
+
+    async fn requeue_late_claimed_builds(
+        &self,
+        worker_id: &str,
+        claim: JoinHandle<anyhow::Result<Vec<BuildClaimResult>>>,
+        job_ids: Vec<String>,
+    ) {
+        let Ok(Ok(results)) = claim.await else {
+            return;
+        };
+        let claimed = job_ids
+            .into_iter()
+            .zip(results)
+            .filter(|(_, result)| *result == BuildClaimResult::Claimed)
+            .map(|(job_id, _)| job_id)
+            .collect();
+        self.requeue_unaccepted_assignments(worker_id, claimed)
+            .await;
+    }
+
+    pub async fn requeue_unaccepted_assignments(&self, worker_id: &str, job_ids: Vec<String>) {
+        let closed = match gradient_db::scheduling::assignment_record::close_worker_open_dispatches(
+            &self.db.worker_db,
+            worker_id,
+            &job_ids,
+        )
+        .await
+        {
+            Ok(closed) => closed,
+            Err(e) => {
+                warn!(error = %e, %worker_id, ?job_ids, "Dispatch rows for assignments that the worker did not accept remained open.");
+                return;
+            }
+        };
+        crate::build::requeue_closed_keys(
+            &self.db,
+            &self.graph,
+            &closed,
+            &HashMap::new(),
+            OrphanCause::AssignmentNotAccepted,
+        )
+        .await;
+    }
+
+    fn record_abandoned_dispatch_claims(&self, label: &str, claims: usize) {
+        for _ in 0..claims {
+            self.minute_stats
+                .record(metric::ABANDONED_DISPATCH_CLAIMS, label, 1.0);
+        }
     }
 
     async fn return_unclaimed_assignment(
@@ -199,26 +383,45 @@ pub(crate) fn assignment_row(
     }
 }
 
+fn claim_from_assignment(
+    a: &Assignment,
+    worker_id: &str,
+    connection: WorkerConnectionId,
+    now: chrono::NaiveDateTime,
+) -> BuildClaim {
+    let rec = &a.assignment_record;
+    BuildClaim {
+        dispatch_row: assignment_row(rec, worker_id, connection, now),
+        derivation_build: rec
+            .derivation_build
+            .expect("only build assignments are claimed in a batch"),
+        output_names_to_substitute: rec.substitute.then(|| rec.output_names.clone()),
+        build_context: match &a.pending {
+            PendingJob::Build(build) => build.build_context(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) => serde_json::Value::Null,
+        },
+    }
+}
+
 pub(crate) async fn assigned_transition(
     config: &RuntimeConfig,
     graph: &Graph,
     worker_id: &str,
     rec: &AssignmentRecord,
 ) -> anyhow::Result<bool> {
-    let transition = match (rec.derivation_build, &rec.exec) {
-        (Some(shared_build), _) => Transition::Assigned { shared_build },
-        (None, Some(exec)) => Transition::ExecJobAssigned {
-            exec_job: exec.exec_job,
-            attempt: exec.attempt,
-            number: exec.number,
-            assignment: rec.assignment_id,
-            worker: worker_id.to_owned(),
-            retries_cap: exec.retries_cap,
-            token_hash: exec.token_hash.clone(),
-            token_expires_at: exec.token_expires_at,
-            master_port: exec.master_port,
-        },
-        (None, None) => return Ok(true),
+    let Some(exec) = &rec.exec else {
+        return Ok(true);
+    };
+    let transition = Transition::ExecJobAssigned {
+        exec_job: exec.exec_job,
+        attempt: exec.attempt,
+        number: exec.number,
+        assignment: rec.assignment_id,
+        worker: worker_id.to_owned(),
+        retries_cap: exec.retries_cap,
+        token_hash: exec.token_hash.clone(),
+        token_expires_at: exec.token_expires_at,
+        master_port: exec.master_port,
     };
     let budget = transition_budget(config.proto.worker_heartbeat_timeout_secs);
     match tokio::time::timeout(budget, graph.transition(transition)).await {
@@ -232,10 +435,9 @@ pub(crate) async fn assigned_transition(
     }
 }
 
-/// The `dispatched_job` row is the only proof the job is out. It must exist before the assignment
-/// is handed back to the session, to keep a worker's first report from preceding it. A failed
-/// transition is closing the row it just wrote. A claim dropped on the budget can still leave the
-/// real dispatch untimestamped, since `Assigned` is stamping `dispatched_at` only once.
+/// The `dispatched_job` row is the only evidence that a job was dispatched. This row must exist
+/// before the session can receive the assignment. No earlier first report from the worker can
+/// occur. Close the row just written after a transition failure.
 async fn claim(
     db: &DbContext,
     graph: &Graph,
@@ -256,7 +458,7 @@ async fn claim(
     )
     .await
     .context("dispatched_job claim")?;
-    if !won || (rec.derivation_build.is_none() && rec.exec.is_none()) {
+    if !won || rec.exec.is_none() {
         return Ok(won);
     }
 

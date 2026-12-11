@@ -346,6 +346,24 @@ pub async fn abandon_open_assignments<C: ConnectionTrait>(
     abandon_open_returning_keys(db, id_is_any(assignments)).await
 }
 
+pub async fn close_worker_open_dispatches<C: ConnectionTrait>(
+    db: &C,
+    worker_id: &str,
+    job_ids: &[String],
+) -> Result<Vec<String>, DbErr> {
+    if job_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    abandon_open_returning_keys(
+        db,
+        CDispatchedJob::WorkerId
+            .eq(worker_id)
+            .and(CDispatchedJob::JobId.is_in(job_ids.iter().cloned())),
+    )
+    .await
+}
+
 pub async fn abandon_jobs_on_closed_connections<C>(
     db: &C,
     assignments: &[DispatchedJobId],

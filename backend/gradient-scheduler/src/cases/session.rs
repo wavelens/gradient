@@ -12,6 +12,7 @@ use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
 use gradient_pool::ProjectAccess;
+use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildOutput, BuildStage, BumpedInputWire, DiscoveredDerivation,
     EvalMessageLevel, EvalStatsReport, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
@@ -80,6 +81,20 @@ impl Failure {
     pub fn metrics(mut self, metrics: BuildMetrics) -> Self {
         self.metrics = Some(metrics);
         self
+    }
+}
+
+pub(crate) struct ReceivedSignals(Vec<SessionSignal>);
+
+impl ReceivedSignals {
+    pub fn aborts(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter_map(|signal| match signal {
+                SessionSignal::Abort { job_id, .. } => Some(job_id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -430,6 +445,10 @@ impl SchedulerCase {
             .await;
     }
 
+    pub fn sent_to(&self, worker: &str) -> ReceivedSignals {
+        ReceivedSignals(self.signals(worker))
+    }
+
     pub async fn reject(&self, worker: &str, key: &str) -> bool {
         self.reject_pending_assignment(worker, key, false).await
     }
@@ -445,7 +464,18 @@ impl SchedulerCase {
         job_limit_exceeded: bool,
     ) -> bool {
         if let Some(job) = self.forget(worker, key) {
-            aliases::abandon_row(&self.scheduler.db.worker_db, job.assignment_id).await;
+            let cluster = self
+                .open_assignment(key)
+                .await
+                .and_then(|row| row.cluster_attempt);
+            match (&job.job, cluster) {
+                (PendingJob::Build(_), None) => {
+                    self.scheduler
+                        .requeue_unaccepted_assignments(worker, vec![key.to_owned()])
+                        .await;
+                }
+                _ => aliases::abandon_row(&self.scheduler.db.worker_db, job.assignment_id).await,
+            }
         }
         let member = self.scheduler.cluster_member_rejected(key).await;
         if !member {

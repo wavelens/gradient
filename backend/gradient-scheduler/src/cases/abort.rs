@@ -767,7 +767,11 @@ async fn a09_a_building_report_for_an_aborted_build_is_answered_with_abort() {
         BuildStatus::Aborted,
         "after 3: sb(A).status"
     );
-    assert_eq!(case.attempts(A).await, vec![], "after 3: att(A) == []");
+    assert_eq!(
+        case.attempt_outcomes(A).await,
+        vec![AttemptOutcome::Aborted],
+        "after 3: att(A)"
+    );
     let signals = case.signals(W1);
     assert!(
         matches!(signals.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == a),
@@ -1007,8 +1011,8 @@ async fn a12_retry_of_build_aborted_in_running_evaluation_is_refused_until_worke
         .collect();
     assert_eq!(
         outcomes,
-        vec![AttemptOutcome::Aborted],
-        "after 6: att(A) == [{{Aborted}}]"
+        vec![AttemptOutcome::Aborted, AttemptOutcome::Running],
+        "after 6: att(A)"
     );
     case.check("step 6").await;
 
