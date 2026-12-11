@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -219,23 +220,12 @@ async fn read_small_readable_nars(
     parsed: &[(&String, StorePath)],
     selected: &HashMap<String, MCachedPath>,
 ) -> Vec<(CompressedNar, ServedNar)> {
-    let limit = i64::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(i64::MAX);
-    let wanted: Vec<(String, String, CachedPathId)> = parsed
-        .iter()
-        .filter_map(|(text, path)| {
-            let variant = selected.get(path.hash())?;
-            let store_path = mapper
-                .outbound_text(text)
-                .unwrap_or_else(|_| text.to_string());
-            (variant.nar_size <= limit).then(|| {
-                let key = variant.nar_object_storage_key.clone();
-                (store_path, key, variant.id)
-            })
-        })
-        .collect();
+    let wanted = pick_variants_within_budget(mapper, parsed, selected);
+    let remaining_read_bytes = AtomicUsize::new(MAX_PROTO_BATCH_BYTES);
+    let remaining_read_bytes = &remaining_read_bytes;
     futures::stream::iter(wanted)
         .map(|(store_path, key, content_variant)| async move {
-            let data = read_small_nar(handles, &key).await?;
+            let data = read_small_nar(handles, &key, remaining_read_bytes).await?;
             let served = ServedNar {
                 bytes: data.len() as u64,
                 content_variant,
@@ -248,14 +238,60 @@ async fn read_small_readable_nars(
         .await
 }
 
-async fn read_small_nar(handles: &SessionHandles, key: &str) -> Option<Bytes> {
+fn pick_variants_within_budget(
+    mapper: &StorePathMapper,
+    parsed: &[(&String, StorePath)],
+    selected: &HashMap<String, MCachedPath>,
+) -> Vec<(String, String, CachedPathId)> {
+    let limit = i64::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(i64::MAX);
+    let mut budget = MAX_PROTO_BATCH_BYTES;
+    let mut wanted = Vec::new();
+    for (text, path) in parsed {
+        let Some(variant) = selected.get(path.hash()) else {
+            continue;
+        };
+        if variant.nar_size > limit {
+            continue;
+        }
+        let store_path = mapper
+            .outbound_text(text)
+            .unwrap_or_else(|_| text.to_string());
+        let declared = variant.file_size.unwrap_or(variant.nar_size);
+        let Some(left) = usize::try_from(declared)
+            .ok()
+            .and_then(|declared| budget.checked_sub(declared + store_path.len()))
+        else {
+            break;
+        };
+        budget = left;
+        let key = variant.nar_object_storage_key.clone();
+        wanted.push((store_path, key, variant.id));
+    }
+    wanted
+}
+
+fn try_take_read_bytes(remaining_read_bytes: &AtomicUsize, bytes: usize) -> bool {
+    remaining_read_bytes
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(bytes)
+        })
+        .is_ok()
+}
+
+async fn read_small_nar(
+    handles: &SessionHandles,
+    key: &str,
+    remaining_read_bytes: &AtomicUsize,
+) -> Option<Bytes> {
     let nar_cfg = &handles.db.config.nar;
     let open_timeout = Duration::from_secs(nar_cfg.storage_open_timeout_secs.get());
     let chunk_timeout = Duration::from_secs(nar_cfg.send_chunk_timeout_secs.get());
     let limit = usize::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(usize::MAX);
     let opened = tokio::time::timeout(open_timeout, handles.db.storage.nar_storage.open(key, 0));
     match opened.await.ok()?.ok()?? {
-        NarSource::Hot(bytes) => (bytes.len() <= limit).then_some(bytes),
+        NarSource::Hot(bytes) => (bytes.len() <= limit
+            && try_take_read_bytes(remaining_read_bytes, bytes.len()))
+        .then_some(bytes),
         NarSource::Stream { size, mut stream } => {
             if size.is_some_and(|size| size > MAX_NAR_SIZE_IN_MULTI_NAR) {
                 return None;
@@ -265,10 +301,13 @@ async fn read_small_nar(handles: &SessionHandles, key: &str) -> Option<Bytes> {
                 .await
                 .ok()?
             {
-                buf.extend_from_slice(&chunk.ok()?);
-                if buf.len() > limit {
+                let chunk = chunk.ok()?;
+                if buf.len() + chunk.len() > limit
+                    || !try_take_read_bytes(remaining_read_bytes, chunk.len())
+                {
                     return None;
                 }
+                buf.extend_from_slice(&chunk);
             }
             Some(buf.freeze())
         }
@@ -1408,6 +1447,82 @@ mod serve_nar_tests {
             nars.iter()
                 .all(|nar| !nar.store_path.contains(&"g".repeat(32)))
         );
+    }
+
+    #[tokio::test]
+    async fn a_nar_batch_reads_at_most_the_message_budget_from_storage() {
+        use gradient_fixtures::shape::shape;
+        use gradient_storage::{HotNarCache, NarStore};
+        use gradient_types::ids::{CacheId, EvaluationId};
+        use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES};
+
+        let cache = CacheId::now_v7();
+        let hashes: Vec<String> = (1..=8).map(|digit| digit.to_string().repeat(32)).collect();
+        let db = hashes
+            .iter()
+            .fold(
+                shape().evaluation(EvaluationId::now_v7()).into_cache(cache),
+                |shape, hash| shape.cached_path(hash, "pkg"),
+            )
+            .into_database()
+            .await;
+        let size = MAX_NAR_SIZE_IN_MULTI_NAR;
+        db.execute(&format!(
+            "UPDATE cached_path SET nar_size = {size}, file_size = {size}; \
+             INSERT INTO cached_path_signature (id, cached_path, cache, signature, fetch_count, created_at) \
+             SELECT uuidv7(), id, '{cache}'::uuid, convert_to('signature', 'UTF8'), 0, now() \
+             FROM cached_path;"
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = NarStore::local(dir.path())
+            .unwrap()
+            .with_hot_cache(HotNarCache::new(64 << 20, 2 << 20));
+        for hash in &hashes {
+            storage
+                .put(
+                    &format!("{hash}-abc"),
+                    vec![7; usize::try_from(size).unwrap()],
+                )
+                .await
+                .unwrap();
+        }
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .nar_storage(storage)
+            .build();
+        let paths: Vec<String> = hashes
+            .iter()
+            .map(|hash| format!("/nix/store/{hash}-pkg"))
+            .collect();
+        let (writer, mut rx) = spy_writer(Duration::from_secs(5));
+
+        serve_nar_batch_request(
+            &SessionHandles::from_state(&state),
+            &writer,
+            &identity(),
+            StorePathContentVariantReader::Cache(cache),
+            "job-1",
+            &paths,
+        )
+        .await
+        .unwrap();
+
+        let nars = only_nar_batch(&mut rx);
+        let carried: usize = nars
+            .iter()
+            .map(|nar| nar.data.len() + nar.store_path.len())
+            .sum();
+        let read = state.nar_storage.hot().stats().bytes;
+        assert!(!nars.is_empty());
+        assert!(carried <= MAX_PROTO_BATCH_BYTES);
+        assert!(
+            read <= MAX_PROTO_BATCH_BYTES as u64,
+            "read {read} bytes from storage for one batch"
+        );
+        db.finish().await;
     }
 }
 
