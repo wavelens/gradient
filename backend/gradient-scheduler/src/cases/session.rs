@@ -345,6 +345,18 @@ impl SchedulerCase {
         }
     }
 
+    pub async fn next_assignment(&self, worker: &str) -> Assignment {
+        self.wait_for_scheduler().await;
+        lock(&self.assignment_receivers)
+            .get_mut(worker)
+            .and_then(|receiver| receiver.try_recv().ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{worker} has no job assignment after the scheduler handled every earlier message"
+                )
+            })
+    }
+
     pub fn drain_picked_assignments(&self, worker: &str) -> Vec<Assignment> {
         let mut receivers = lock(&self.assignment_receivers);
         let Some(receiver) = receivers.get_mut(worker) else {

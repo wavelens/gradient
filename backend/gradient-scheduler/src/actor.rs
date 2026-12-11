@@ -129,6 +129,12 @@ pub struct CanceledJobs {
     pub removed_member_dispatches: Vec<(String, DispatchedJobId)>,
 }
 
+pub struct EnqueueManyEntry {
+    pub key: String,
+    pub job: PendingJob,
+    pub member_of: Option<gradient_db::scheduling::cluster::MemberOf>,
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "one message per mailbox send; boxing only relocates the allocation"
@@ -229,10 +235,8 @@ pub enum SchedulerMsg {
         job: PendingJob,
         reply: RpcReplyPort<()>,
     },
-    EnqueueMember {
-        of: gradient_db::scheduling::cluster::MemberOf,
-        key: String,
-        job: PendingJob,
+    EnqueueMany {
+        entries: Vec<EnqueueManyEntry>,
         reply: RpcReplyPort<()>,
     },
     ClusterSnapshot {
@@ -525,7 +529,7 @@ impl SchedulerMsg {
             Self::MarkDraining { .. } => "MarkDraining",
             Self::EnterStage { .. } => "EnterStage",
             Self::Enqueue { .. } => "Enqueue",
-            Self::EnqueueMember { .. } => "EnqueueMember",
+            Self::EnqueueMany { .. } => "EnqueueMany",
             Self::ClusterSnapshot { .. } => "ClusterSnapshot",
             Self::TakePlacement { .. } => "TakePlacement",
             Self::RestoreCluster { .. } => "RestoreCluster",
@@ -1986,13 +1990,18 @@ impl CoreActor {
                 core.request_worker_fill();
                 let _ = reply.send(());
             }
-            SchedulerMsg::EnqueueMember {
-                of,
-                key,
-                job,
-                reply,
-            } => {
-                core.tracker.add_member(of, key, job);
+            SchedulerMsg::EnqueueMany { entries, reply } => {
+                for EnqueueManyEntry {
+                    key,
+                    job,
+                    member_of,
+                } in entries
+                {
+                    match member_of {
+                        Some(of) => core.tracker.add_member(of, key, job),
+                        None => core.tracker.add_pending(key, job),
+                    }
+                }
                 core.request_worker_fill();
                 let _ = reply.send(());
             }

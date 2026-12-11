@@ -816,11 +816,19 @@ fn chain_of_builds(base: Shape, evaluation: EvaluationId) -> Shape {
     )
 }
 
-async fn next_assignment(case: &SchedulerCase) -> Assignment {
+async fn await_and_claim_assignment(case: &SchedulerCase) -> Assignment {
     let waiting = Instant::now();
     loop {
-        if let Some(assignment) = case.request_job(BUILD_WORKER, JobKind::Build).await {
-            return assignment;
+        let has_assignment = lock(&case.assignment_receivers)
+            .get(BUILD_WORKER)
+            .is_some_and(|receiver| !receiver.is_empty());
+        if has_assignment {
+            let assignment = case.next_assignment(BUILD_WORKER).await;
+            return case
+                .claim_picked_assignments(BUILD_WORKER, vec![assignment])
+                .await
+                .pop()
+                .expect("The scheduler claimed the selected job assignment.");
         }
         if waiting.elapsed() >= Duration::from_secs(30) {
             let decisions: Vec<_> = case
@@ -904,7 +912,10 @@ async fn chain_keys(case: &SchedulerCase) -> Vec<String> {
 
 async fn walk_chain(case: &SchedulerCase, keys: &[String], label: &str) -> usize {
     let (mut to_pending, mut to_assigned, mut completing) = (Vec::new(), Vec::new(), Vec::new());
-    let first = next_assignment(case).await;
+    case.scheduler
+        .update_job_limit(BUILD_WORKER, JobKind::Build, 1)
+        .await;
+    let first = await_and_claim_assignment(case).await;
     assert_eq!(first.job_id(), keys[0], "the chain starts at its leaf");
     let uploading = Samples::default();
     let chain_started = Instant::now();
@@ -923,7 +934,7 @@ async fn walk_chain(case: &SchedulerCase, keys: &[String], label: &str) -> usize
             case.complete(BUILD_WORKER, &key, current.assignment_id(), Vec::new(), 0)
                 .await;
             completing.push(reported.elapsed());
-            let next = next_assignment(case).await;
+            let next = await_and_claim_assignment(case).await;
             assigned.store(true, Ordering::Relaxed);
             (next, reported.elapsed())
         };
@@ -1121,6 +1132,85 @@ async fn m5_dependency_hop_latency_through_the_dispatch_actor_with_busy_evaluati
     dispatch_actor_tree
         .cancel_and_drain(Duration::from_secs(10))
         .await;
+    case.stop_actors_and_delete_test_database_without_final_checks()
+        .await;
+}
+
+#[tokio::test]
+async fn enqueue_many_applies_member_held_and_dead_routes_and_signals_once() {
+    use crate::cluster::Route;
+    use gradient_entity::build::BuildStatus;
+    use gradient_entity::ids::ClusterJobId;
+
+    let case = SchedulerCase::start(ready_builds(shape(), EvaluationId::now_v7(), 4)).await;
+    case.connect(BUILD_WORKER, w_all()).await;
+    assert!(
+        case.job_limit(BUILD_WORKER, JobKind::Build, 1)
+            .await
+            .is_empty()
+    );
+    let paths: Vec<String> = (0..4).map(|i| package_path('a', i)).collect();
+    let mut shared_builds = Vec::new();
+    let mut keys = Vec::new();
+    for path in &paths {
+        shared_builds.push(case.sb(path).await);
+        keys.push(case.key(path).await);
+    }
+    let mut jobs: HashMap<String, crate::jobs::PendingBuildJob> =
+        crate::loops::pending_build_jobs(&case.scheduler, shared_builds)
+            .await
+            .expect("the startable builds load")
+            .into_iter()
+            .collect();
+    let cluster = ClusterJobId::now_v7();
+    let routes = [
+        Route::Single,
+        Route::Member(Box::new(crate::cluster::book::book_tests::member_of(
+            cluster, 2,
+        ))),
+        Route::Held,
+        Route::Dead,
+    ];
+    let routed = routes
+        .into_iter()
+        .zip(&keys)
+        .map(|(route, key)| {
+            let job = jobs.remove(key).expect("every startable build loads");
+            (route, key.clone(), crate::jobs::PendingJob::Build(job))
+        })
+        .collect();
+    let [single_key, member_key, held_key, _] = &keys[..] else {
+        unreachable!()
+    };
+    let stats = case.scheduler.minute_stats;
+    let before = super::count_of(
+        stats,
+        gradient_util::telemetry::metric::SCHEDULER_MESSAGE_MS,
+        "EnqueueMany",
+    );
+
+    case.scheduler.enqueue_many_routed(routed).await.unwrap();
+
+    assert_eq!(
+        case.next_assignment(BUILD_WORKER).await.job_id(),
+        single_key
+    );
+    let waiting = case
+        .waiting_cluster(cluster)
+        .await
+        .expect("the member's cluster waits");
+    let members: Vec<&str> = waiting.members.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(members, [member_key.as_str()]);
+    assert!(!case.pending(held_key).await);
+    assert_eq!(case.sb(&paths[3]).await.status, BuildStatus::Aborted);
+    assert_eq!(
+        super::count_of(
+            stats,
+            gradient_util::telemetry::metric::SCHEDULER_MESSAGE_MS,
+            "EnqueueMany"
+        ),
+        before + 1
+    );
     case.stop_actors_and_delete_test_database_without_final_checks()
         .await;
 }

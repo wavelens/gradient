@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 
 use crate::Scheduler;
-use crate::actor::SchedulerMsg;
+use crate::actor::{EnqueueManyEntry, SchedulerMsg};
+use crate::cluster::Route;
 use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
 use gradient_entity::store_path_mapping::StorePathMapper;
 use gradient_types::ids::ProjectId;
@@ -55,47 +56,50 @@ impl Scheduler {
         .await
     }
 
-    pub async fn enqueue_cluster_member(
-        &self,
-        of: gradient_db::scheduling::cluster::MemberOf,
-        key: String,
-        job: PendingJob,
-    ) -> anyhow::Result<()> {
-        self.call(|reply| SchedulerMsg::EnqueueMember {
-            of,
-            key,
-            job,
-            reply,
-        })
-        .await
-    }
-
     pub(crate) async fn enqueue_routed(
         &self,
-        route: crate::cluster::Route,
+        route: Route,
         key: String,
         job: PendingJob,
     ) -> anyhow::Result<()> {
-        match route {
-            crate::cluster::Route::Single => {
-                self.call(|reply| SchedulerMsg::Enqueue {
-                    job_id: key,
+        self.enqueue_many_routed(vec![(route, key, job)]).await
+    }
+
+    pub(crate) async fn enqueue_many_routed(
+        &self,
+        routed: Vec<(Route, String, PendingJob)>,
+    ) -> anyhow::Result<()> {
+        let mut entries = Vec::new();
+        let mut dead_jobs = Vec::new();
+        for (route, key, job) in routed {
+            match route {
+                Route::Single => entries.push(EnqueueManyEntry {
+                    key,
                     job,
-                    reply,
-                })
-                .await
-            }
-            crate::cluster::Route::Member(of) => self.enqueue_cluster_member(*of, key, job).await,
-            crate::cluster::Route::Held => Ok(()),
-            crate::cluster::Route::Dead => {
-                let failure = crate::cluster::Failure {
-                    error: "its cluster job failed or was aborted".into(),
-                    kind: gradient_wire::types::BuildFailureKind::Aborted,
-                    missing_paths: Vec::new(),
-                };
-                self.settle_failed(job, &failure, None).await
+                    member_of: None,
+                }),
+                Route::Member(of) => entries.push(EnqueueManyEntry {
+                    key,
+                    job,
+                    member_of: Some(*of),
+                }),
+                Route::Held => {}
+                Route::Dead => dead_jobs.push(job),
             }
         }
+        if !entries.is_empty() {
+            self.call(|reply| SchedulerMsg::EnqueueMany { entries, reply })
+                .await?;
+        }
+        let failure = crate::cluster::Failure {
+            error: "its cluster job failed or was aborted".into(),
+            kind: gradient_wire::types::BuildFailureKind::Aborted,
+            missing_paths: Vec::new(),
+        };
+        for job in dead_jobs {
+            self.settle_failed(job, &failure, None).await?;
+        }
+        Ok(())
     }
 
     pub async fn cluster_snapshot(&self) -> crate::cluster::ClusterSnapshot {

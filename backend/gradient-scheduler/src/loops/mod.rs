@@ -60,6 +60,7 @@ pub(super) const ASSIGN_TICK: Duration = Duration::from_secs(ASSIGN_TICK_SECS);
 pub(super) const STARTABLE_RESYNC: Duration = Duration::from_secs(60);
 pub(super) const ASSIGN_BUDGET: Duration = Duration::from_secs(120);
 pub(crate) const WAITING_REFRESH_TIME_BUDGET: Duration = Duration::from_secs(30);
+pub const STARTABLE_ENQUEUE_BUDGET: usize = 2_000;
 const METRICS_BUDGET: Duration = Duration::from_secs(60);
 const CONSISTENCY_BUDGET: Duration = Duration::from_secs(600);
 const BUILD_HISTORY_REFIT_PERIOD: Duration = Duration::from_secs(300);
