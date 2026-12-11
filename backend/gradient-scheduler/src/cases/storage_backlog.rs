@@ -45,7 +45,12 @@ fn storage_of_one_mb_per_sec() -> InstanceContext {
 
 async fn start(seed: Shape, instance: InstanceContext) -> SchedulerCase {
     let case = SchedulerCase::start(seed).await;
-    case.scheduler.scoring.instance.store(Arc::new(instance));
+    let instance = Arc::new(instance);
+    case.scheduler.scoring.instance.store(Arc::clone(&instance));
+    case.scheduler
+        .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(instance))
+        .await
+        .expect("the instance context reaches the scheduler");
     case.connect(W1, w_all().slots(4)).await;
     case
 }
@@ -82,7 +87,7 @@ async fn take_all(case: &SchedulerCase) -> BTreeMap<String, DispatchedJobId> {
 }
 
 async fn woken(case: &SchedulerCase) -> BTreeSet<String> {
-    case.answer_queued_jobs_available_for_requested_kinds_signals(W1)
+    case.job_limit(W1, JobKind::Build, 4)
         .await
         .iter()
         .map(|assignment| assignment.job_id().to_owned())

@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use gradient_pool::ProjectAccess;
 use gradient_pool::session_port::{SessionPort, SessionSignal};
+use gradient_scheduler::jobs::Assignment;
 use gradient_scheduler::{ConnectionFacts, Scheduler};
 use gradient_storage::admission::UploadAdmission;
 use gradient_types::ids::ProjectId;
@@ -28,6 +29,7 @@ use tracing::{debug, info, warn};
 
 use super::SessionHandles;
 use super::auth::{check_worker_tokens, load_inbound_worker_challenge};
+use super::dispatch::{DispatchSession, claim_and_assign_jobs};
 use super::guest_channel::outbound_guest_channel;
 use super::inbound::{ActiveJobs, InboundContext, RpcContext};
 use super::job_events::{JobEvents, SchedulerJobEvents};
@@ -43,7 +45,6 @@ use super::upload::{UploadSession, UploadTable, abandon_transfer};
 use gradient_wire::Rejection;
 use gradient_wire::messages::{ClientMessage, FailedPeer, GradientCapabilities, ServerMessage};
 use gradient_wire::session::frame::ProtoReader;
-use gradient_wire::types::JobKind;
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilterChunkCollector;
 
 const IN_FLIGHT_STAMP: Duration = Duration::from_secs(5);
@@ -63,6 +64,10 @@ pub enum SessionMsg {
     Admitted(gradient_storage::admission::Admitted),
     SweepUploads,
     RecheckAuthorization(RpcReplyPort<bool>),
+    WithdrawAssignment {
+        job_id: String,
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -105,6 +110,9 @@ pub struct SessionState {
     reader: JoinHandle<()>,
     authorization_recheck_task: JoinHandle<()>,
     upload_sweep_loop_task: JoinHandle<()>,
+    assignment_sender: tokio::sync::mpsc::UnboundedSender<Assignment>,
+    dispatch_session: DispatchSession,
+    dispatch_task: JoinHandle<()>,
 }
 
 pub struct SessionActor;
@@ -143,6 +151,7 @@ impl Actor for SessionActor {
             reclaims_jobs: proof.dialed_session().is_none() && protocol_version.is_some(),
             protocol_version: protocol_version.unwrap_or_default(),
         };
+        let (assignment_sender, picked) = tokio::sync::mpsc::unbounded_channel();
         let registered = match scheduler
             .register_worker(
                 &peer_id,
@@ -150,7 +159,7 @@ impl Actor for SessionActor {
                 ProjectAccess::OnlyListedProjects(authorized_peers.clone()),
                 port,
                 connection,
-                tokio::sync::mpsc::unbounded_channel().0,
+                assignment_sender.clone(),
             )
             .await
         {
@@ -184,6 +193,18 @@ impl Actor for SessionActor {
             peer_id.clone(),
             active.clone(),
         );
+        let dispatch_session = DispatchSession {
+            scheduler: Arc::clone(&scheduler),
+            writer: writer.clone(),
+            handles: handles.clone(),
+            peer_id: peer_id.clone(),
+            active: active.clone(),
+            session_actor: myself.clone(),
+        };
+        let dispatch_task = handles
+            .db
+            .shutdown
+            .spawn(claim_and_assign_jobs(picked, dispatch_session.clone()));
         let reader = handles.db.shutdown.spawn(read_loop(
             reader,
             myself,
@@ -222,6 +243,9 @@ impl Actor for SessionActor {
             reader,
             authorization_recheck_task,
             upload_sweep_loop_task,
+            assignment_sender,
+            dispatch_session,
+            dispatch_task,
         })
     }
 
@@ -292,17 +316,10 @@ impl Actor for SessionActor {
                 ctx.sweep_uploads(uploads).await;
                 ctx.expire_takeover_waits(std::time::Instant::now()).await;
             }
-            SessionMsg::Signal(SessionSignal::JobsAvailableForRequestedKinds {
-                requested_job_kinds_with_new_work,
-            }) => {
-                if !answer_waiting_job_requests_and_send_assignments(
-                    st,
-                    requested_job_kinds_with_new_work,
-                )
-                .await
-                {
-                    myself.stop(Some("write failed".into()));
-                }
+            SessionMsg::Signal(SessionSignal::JobsAvailableForRequestedKinds { .. }) => {}
+            SessionMsg::WithdrawAssignment { job_id, message } => {
+                let (mut ctx, uploads) = split_uploads(st);
+                ctx.fail_dispatch(&job_id, message, uploads).await;
             }
             SessionMsg::Signal(SessionSignal::Reauth) => {
                 if !reauthorize(st).await {
@@ -498,9 +515,15 @@ impl Actor for SessionActor {
                 let Some(prepared) = st.scheduler.cluster.prepared.take(&job_id).await else {
                     return Ok(());
                 };
+                let dispatch_session = st.dispatch_session.clone();
                 let (mut ctx, uploads) = split_uploads(st);
                 if !ctx
-                    .hand_out(prepared.assignment, Some(prepared.membership), uploads)
+                    .hand_out(
+                        &dispatch_session,
+                        prepared.assignment,
+                        Some(prepared.membership),
+                        uploads,
+                    )
                     .await
                 {
                     myself.stop(Some("write failed".into()));
@@ -532,7 +555,7 @@ impl Actor for SessionActor {
                         port,
                         active,
                         st.connection,
-                        tokio::sync::mpsc::unbounded_channel().0,
+                        st.assignment_sender.clone(),
                     )
                     .await
                 {
@@ -554,6 +577,7 @@ impl Actor for SessionActor {
         st.reader.abort();
         st.authorization_recheck_task.abort();
         st.upload_sweep_loop_task.abort();
+        st.dispatch_task.abort();
         for granted in st.uploads.table.drain_granted() {
             let db = st.handles.db.clone();
             st.handles
@@ -576,22 +600,6 @@ async fn outbound_to(
 ) -> Option<ServerMessage> {
     let mapper = project_mapper(&st.handles.db, project).await?;
     Some(outbound_message(msg, &mapper))
-}
-
-async fn answer_waiting_job_requests_and_send_assignments(
-    st: &mut SessionState,
-    job_kinds: Vec<JobKind>,
-) -> bool {
-    let (mut ctx, uploads) = split_uploads(st);
-    for kind in job_kinds {
-        if !ctx
-            .send_assign_job_for_available_requested_job_kind(kind, uploads)
-            .await
-        {
-            return false;
-        }
-    }
-    true
 }
 
 /// Unanswered frames are budgeted in bytes, not in count: a graph that lags behind holds up many
@@ -930,7 +938,7 @@ pub(in crate::handler) mod tests {
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-    struct DecliningSession;
+    pub(in crate::handler) struct DecliningSession;
 
     impl Actor for DecliningSession {
         type Msg = SessionMsg;

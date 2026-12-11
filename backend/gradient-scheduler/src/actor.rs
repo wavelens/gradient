@@ -103,7 +103,6 @@ pub enum AssignOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobRequestOrigin {
     WorkerRequestedJob,
-    ServerSessionAnswersWaitingJobRequestAfterJobsAvailableSignal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +317,6 @@ pub enum SchedulerMsg {
     ReturnUnclaimedAssignment {
         worker: String,
         job_id: String,
-        kind: JobKind,
         reason: UnclaimedReason,
         reply: RpcReplyPort<Option<gradient_types::ids::ExecJobAttemptId>>,
     },
@@ -462,6 +460,12 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<crate::jobs::TrackedKeys>,
     },
     #[cfg(test)]
+    WorkerJobKindCount {
+        worker: String,
+        kind: JobKind,
+        reply: RpcReplyPort<u32>,
+    },
+    #[cfg(test)]
     ActiveWorker {
         job_id: String,
         reply: RpcReplyPort<Option<String>>,
@@ -568,6 +572,8 @@ impl SchedulerMsg {
             #[cfg(test)]
             Self::TrackedKeys { .. } => "TrackedKeys",
             #[cfg(test)]
+            Self::WorkerJobKindCount { .. } => "WorkerJobKindCount",
+            #[cfg(test)]
             Self::ActiveWorker { .. } => "ActiveWorker",
             #[cfg(test)]
             Self::WaitingCluster { .. } => "WaitingCluster",
@@ -654,7 +660,7 @@ impl SchedulerCore {
         }
         self.assignment_senders.remove(worker);
         for job_id in failed_assignment_job_ids {
-            self.pool.release_job(worker, &job_id);
+            self.release_job(worker, &job_id);
             if let Some(job) = self.tracker.remove_active(&job_id) {
                 self.tracker.add_pending(job_id, job);
             }
@@ -739,7 +745,7 @@ impl SchedulerCore {
 
     fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
         let policy = Arc::clone(&self.policy);
-        let instance = Arc::new(self.with_live_transfers(instance));
+        let mut instance = Arc::new(self.with_live_transfers(instance));
         self.latest_instance_snapshot = Arc::clone(&instance);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -795,6 +801,7 @@ impl SchedulerCore {
                 };
                 self.reserve_assignment_on_worker(worker, &assignment, &instance);
                 picked.push(assignment);
+                instance = Arc::new(self.with_live_transfers(&instance));
             }
         }
         picked
@@ -1262,19 +1269,6 @@ impl SchedulerCore {
             self.record_worker_waiting_for_job_kind_when_capabilities_accept(worker, kind);
         }
         outcome
-    }
-
-    fn assign_for_waiting_job_request(
-        &mut self,
-        worker: &str,
-        kind: &JobKind,
-        instance: &InstanceContext,
-    ) -> AssignOutcome {
-        let slot = crate::cluster::SlotKind::from(kind);
-        if !self.idle.is_idle(worker, slot, Instant::now()) {
-            return AssignOutcome::Nothing;
-        }
-        self.try_assign_best_pending_job_to_worker(worker, kind, instance)
     }
 
     fn try_assign_best_pending_job_to_worker(
@@ -2048,17 +2042,11 @@ impl CoreActor {
             SchedulerMsg::Assign {
                 worker,
                 kind,
-                origin,
+                origin: JobRequestOrigin::WorkerRequestedJob,
                 instance,
                 reply,
             } => {
-                let outcome = match origin {
-                    JobRequestOrigin::WorkerRequestedJob => core.assign(&worker, &kind, &instance),
-                    JobRequestOrigin::ServerSessionAnswersWaitingJobRequestAfterJobsAvailableSignal => {
-                        core.assign_for_waiting_job_request(&worker, &kind, &instance)
-                    }
-                };
-                let _ = reply.send(outcome);
+                let _ = reply.send(core.assign(&worker, &kind, &instance));
             }
             SchedulerMsg::Rejected {
                 worker,
@@ -2071,7 +2059,6 @@ impl CoreActor {
             SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
                 job_id,
-                kind,
                 reason,
                 reply,
             } => {
@@ -2092,10 +2079,8 @@ impl CoreActor {
                         }
                     }
                 }
-                if core.pool.has_capacity(&worker, &kind) {
-                    core.record_worker_waiting_for_job_kind_when_capabilities_accept(
-                        &worker, &kind,
-                    );
+                if reason == UnclaimedReason::ClaimLost {
+                    core.request_worker_fill();
                 }
                 let _ = reply.send(exec_attempt);
             }
@@ -2352,6 +2337,14 @@ impl CoreActor {
             #[cfg(test)]
             SchedulerMsg::TrackedKeys { reply } => {
                 let _ = reply.send(core.tracker.tracked_keys());
+            }
+            #[cfg(test)]
+            SchedulerMsg::WorkerJobKindCount {
+                worker,
+                kind,
+                reply,
+            } => {
+                let _ = reply.send(core.pool.assigned_job_count(&worker, &kind));
             }
             #[cfg(test)]
             SchedulerMsg::ActiveWorker { job_id, reply } => {
@@ -3249,39 +3242,6 @@ mod tests {
         assert_eq!(core.free_build_slots("net", &three_core_builds), 5);
         core.pool.set_job_limit("net", &JobKind::Build, 2);
         assert_eq!(core.free_build_slots("net", &three_core_builds), 2);
-    }
-
-    #[test]
-    fn assign_for_waiting_job_request_keeps_idle_slot_timestamp_and_clears_slot_when_a_job_is_assigned()
-     {
-        use crate::cluster::{IDLE_SLOT_TTL, SlotKind};
-        let mut core = core_with_a_128_gb_worker();
-        let asked_at = Instant::now() - Duration::from_secs(10);
-        core.idle.record("w1", SlotKind::Build, asked_at);
-        let answer = |core: &mut SchedulerCore| {
-            core.assign_for_waiting_job_request("w1", &JobKind::Build, &InstanceContext::default())
-        };
-
-        assert!(matches!(answer(&mut core), AssignOutcome::Nothing));
-        let expires_at = asked_at + IDLE_SLOT_TTL;
-        assert!(
-            core.idle.is_idle("w1", SlotKind::Build, expires_at),
-            "empty queue: slot from the worker's own request still present"
-        );
-        assert!(
-            !core
-                .idle
-                .is_idle("w1", SlotKind::Build, expires_at + Duration::from_secs(1)),
-            "An answer with no result can't extend the slot past 25 seconds after the worker request."
-        );
-
-        pending_heavy_build(&mut core, 1_000);
-        pending_heavy_build(&mut core, 1_000);
-        assert!(matches!(answer(&mut core), AssignOutcome::Assigned(_)));
-        assert!(
-            matches!(answer(&mut core), AssignOutcome::Nothing),
-            "no waiting request left for the second response. the first response consumed that request."
-        );
     }
 
     #[test]

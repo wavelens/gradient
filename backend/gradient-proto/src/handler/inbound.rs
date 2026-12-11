@@ -17,15 +17,15 @@ use gradient_types::{
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
-use tracing::{Instrument as _, debug, debug_span, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
 use gradient_scheduler::{ReportedTimeline, Scheduler};
 use gradient_wire::messages::{
-    BuildFailureKind, CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobKind, JobUpdateKind,
-    RunningAssignment, ServerMessage,
+    CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind, RunningAssignment,
+    ServerMessage,
 };
 use gradient_wire::types::{
     BuildProgressPhase as WireBuildProgressPhase, EvalProgress as WireEvalProgress,
@@ -38,6 +38,7 @@ use gradient_wire::worker_store_path_bloom_filter::{
 use super::SessionHandles;
 use super::cache::{CacheQueryJob, handle_cache_query};
 use super::dialed::DialedSession;
+use super::dispatch::{DispatchSession, send_assign_job};
 use super::eval_cache::handle_eval_cache_pull;
 use super::eval_split::{
     answer_split_member_eval_shard_request, handle_eval_shards_planned, handle_eval_source_ready,
@@ -47,7 +48,7 @@ use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_request};
 use super::refusal::{refuse, refuse_waiting_requests};
-use super::socket::{ProtoWriter, send_error, send_job_with_credentials, send_server_msg};
+use super::socket::{ProtoWriter, send_error, send_server_msg};
 use super::store_paths::{inbound_or_refuse, outbound_message, project_mapper, unmapped_project};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
@@ -65,13 +66,13 @@ pub(crate) struct ActiveJob {
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
 const TAKEOVER_DEADLINE_FALLBACK_DELAY: Duration = Duration::from_secs(60);
-const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
+pub(super) const NODE_JOB_TAKEOVER_WAIT_ENDED_REFUSAL: &str =
     "the node job stopped waiting for its take-over after a server restart";
 
 pub(crate) struct WaitingJob {
     attempt: ClusterAttemptId,
     deadline: Instant,
-    messages: Vec<ClientMessage>,
+    pub(super) messages: Vec<ClientMessage>,
     total_message_bytes: usize,
     messages_over_budget: bool,
 }
@@ -480,7 +481,7 @@ impl<'a> InboundContext<'a> {
                 });
                 true
             }
-            ClientMessage::RequestJob { kind } => self.on_request_job(kind, uploads).await,
+            ClientMessage::RequestJob { .. } => true,
             ClientMessage::ClusterSignal {
                 attempt,
                 to,
@@ -870,7 +871,12 @@ impl<'a> InboundContext<'a> {
                 self.on_exec_metrics(job_id, metrics).await;
                 true
             }
-            ClientMessage::JobLimit { .. } => true,
+            ClientMessage::JobLimit { kind, limit } => {
+                self.scheduler
+                    .update_job_limit(self.peer_id, kind, limit)
+                    .await;
+                true
+            }
         }
     }
 
@@ -1143,15 +1149,6 @@ impl<'a> InboundContext<'a> {
             .await;
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(?kind, job_id = tracing::field::Empty))]
-    async fn on_request_job(&mut self, kind: JobKind, uploads: &mut UploadSession) -> bool {
-        trace!(peer_id = %self.peer_id, ?kind, "RequestJob");
-        match self.scheduler.request_job(self.peer_id, kind).await {
-            Some(assignment) => self.hand_out(assignment, None, uploads).await,
-            None => true,
-        }
-    }
-
     pub(super) async fn send_import_result_to_worker_and_clear_cached_input_closure_set_if_completed(
         &self,
         job_id: String,
@@ -1179,66 +1176,15 @@ impl<'a> InboundContext<'a> {
             .is_ok()
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(?kind, job_id = tracing::field::Empty))]
-    pub(super) async fn send_assign_job_for_available_requested_job_kind(
-        &mut self,
-        kind: JobKind,
-        uploads: &mut UploadSession,
-    ) -> bool {
-        match self
-            .scheduler
-            .fulfill_job_request_for_live_idle_slot(self.peer_id, kind)
-            .await
-        {
-            Some(assignment) => self.hand_out(assignment, None, uploads).await,
-            None => true,
-        }
-    }
-
     pub(super) async fn hand_out(
         &mut self,
+        session: &DispatchSession,
         assignment: Assignment,
         cluster: Option<ClusterMembership>,
         uploads: &mut UploadSession,
     ) -> bool {
-        tracing::Span::current().record("job_id", assignment.job_id());
-        self.end_takeover_wait(assignment.job_id()).await;
-        let Some(mapper) = project_mapper(&self.handles.db, assignment.project_id).await else {
-            return self.fail_unmappable(assignment.job_id()).await;
-        };
-        self.active.insert(
-            assignment.job_id().to_owned(),
-            ActiveJob {
-                assignment_id: assignment.assignment_id(),
-                pending: assignment.pending.clone(),
-                cluster: cluster.as_ref().and_then(|m| m.attempt.parse().ok()),
-                input_closure_set: Default::default(),
-            },
-        );
         let job_id = assignment.job_id().to_owned();
-        let assignment_id = assignment.assignment_id().to_string();
-        let sent = send_job_with_credentials(
-            self.writer,
-            &self.handles.db,
-            self.scheduler,
-            self.peer_id,
-            assignment,
-            |job, ssh_key, ssh_host_keys, https_git_credentials| {
-                let assign = ServerMessage::AssignJob {
-                    job_id: job_id.clone(),
-                    assignment_id,
-                    job,
-                    cluster: cluster.map(Box::new),
-                    ssh_key,
-                    ssh_host_keys,
-                    https_git_credentials,
-                };
-                outbound_message(assign, &mapper)
-            },
-        )
-        .instrument(debug_span!("assign_job", %job_id))
-        .await;
-        match sent {
+        match send_assign_job(session, assignment, cluster).await {
             Ok(sent) => sent,
             Err(message) => {
                 self.fail_dispatch(&job_id, message, uploads).await;
@@ -1247,7 +1193,12 @@ impl<'a> InboundContext<'a> {
         }
     }
 
-    async fn fail_dispatch(&mut self, job_id: &str, message: String, uploads: &mut UploadSession) {
+    pub(super) async fn fail_dispatch(
+        &mut self,
+        job_id: &str,
+        message: String,
+        uploads: &mut UploadSession,
+    ) {
         warn!(peer_id = %self.peer_id, %job_id, %message, "exec job fails at hand-out");
         self.withdraw_assignment(job_id, uploads).await;
         if let Err(e) = self
@@ -1257,24 +1208,6 @@ impl<'a> InboundContext<'a> {
         {
             warn!(peer_id = %self.peer_id, %job_id, error = %e, "failing an exec dispatch failed");
         }
-    }
-
-    async fn fail_unmappable(&self, job_id: &str) -> bool {
-        let failed = self
-            .scheduler
-            .handle_job_failed(
-                self.peer_id,
-                job_id,
-                "the project's store paths cannot be mapped",
-                BuildFailureKind::Transient,
-                &[],
-                None,
-            )
-            .await;
-        if let Err(e) = failed {
-            warn!(peer_id = %self.peer_id, %job_id, error = %e, "releasing an unmappable job failed");
-        }
-        true
     }
 
     async fn on_assign_job_response(
@@ -3097,6 +3030,7 @@ mod running_jobs_tests {
     use gradient_fixtures::mock::{empty_db, mock_db};
     use gradient_pool::ProjectAccess;
     use gradient_test_support::prelude::*;
+    use gradient_wire::messages::JobKind;
     use std::collections::HashSet;
     use std::time::Duration;
 
@@ -3673,7 +3607,23 @@ mod exec_report_tests {
             build: Default::default(),
             requirement: Default::default(),
         });
+        let (session_actor, _) = ractor::Actor::spawn(
+            None,
+            crate::handler::session_actor::tests::DecliningSession,
+            (),
+        )
+        .await
+        .expect("the session actor starts");
+        let dispatch_session = DispatchSession {
+            scheduler: Arc::clone(ctx.scheduler),
+            writer: ctx.writer.clone(),
+            handles: ctx.handles.clone(),
+            peer_id: ctx.peer_id.to_owned(),
+            active: ctx.active.clone(),
+            session_actor,
+        };
         ctx.hand_out(
+            &dispatch_session,
             job_assignment(&node.job_id, job, node.job.clone()),
             None,
             uploads,
@@ -3948,5 +3898,203 @@ mod eval_cache_pull_tests {
             pull_outcome(sent.try_recv().unwrap()),
             EvalCachePullOutcome::Miss
         ));
+    }
+}
+
+#[cfg(test)]
+mod job_limit_tests {
+    use std::time::Duration;
+
+    use gradient_entity::dispatched_job;
+    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_fixtures::database::TestDatabase;
+    use gradient_graph::testing;
+    use gradient_scheduler::jobs::eval_job_key;
+    use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId};
+    use gradient_wire::messages::{ClientMessage, ServerMessage};
+    use gradient_wire::types::JobKind;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+    use tempfile::NamedTempFile;
+
+    use crate::handler::stored_paths::{
+        RunningWorkerSessionTestSetup, WAIT, Worker, eventually,
+        start_worker_session_with_capabilities_for_test_database,
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database,
+        test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker,
+    };
+
+    async fn session_with_queued_evaluations(
+        evaluations: &[EvaluationId],
+    ) -> (NamedTempFile, RunningWorkerSessionTestSetup) {
+        let (secret, _) = testing::secret_file();
+        let secret_path = secret.path().to_string_lossy().into_owned();
+        let cache = CacheId::now_v7();
+        let first = test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
+            evaluations[0],
+            cache,
+            &secret_path,
+        );
+        let shape = evaluations[1..].iter().fold(first, |shape, evaluation| {
+            shape
+                .evaluation(*evaluation)
+                .evaluation_status(EvaluationStatus::Queued)
+                .repository("https://example.invalid/repo")
+                .into_cache(cache)
+                .keyed(testing::signing_key(&secret_path))
+                .worker_registration("w1")
+        });
+        let setup = start_worker_session_with_capabilities_for_test_database(
+            shape.into_database().await,
+            evaluations,
+            secret_path,
+        )
+        .await;
+        (secret, setup)
+    }
+
+    fn eval_job_limit(limit: u32) -> ClientMessage {
+        ClientMessage::JobLimit {
+            kind: JobKind::Flake,
+            limit,
+        }
+    }
+
+    async fn assigned(worker: &mut Worker, within: Duration) -> Option<(String, String)> {
+        worker
+            .next_within(within, |msg| match msg {
+                ServerMessage::AssignJob {
+                    job_id,
+                    assignment_id,
+                    ..
+                } => Some((job_id.clone(), assignment_id.clone())),
+                _ => None,
+            })
+            .await
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "pg_stat_activity is no table of ours"
+    )]
+    async fn claims_waiting_on_a_row_lock(db: &TestDatabase) -> i64 {
+        let row = db
+            .connection()
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*) AS waiting FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query LIKE 'INSERT INTO \"dispatched_job\"%'",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get("", "waiting").unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_limit_frame_reaches_the_scheduler_and_the_dispatch_task_sends_assign_job() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+
+        setup.worker.send(eval_job_limit(1)).await;
+
+        let (job_id, _) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the dispatch task sends AssignJob");
+        assert_eq!(job_id, eval_job_key(e1, 0));
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_job_frame_is_ignored() {
+        let e1 = EvaluationId::now_v7();
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1]).await;
+
+        setup
+            .worker
+            .send(ClientMessage::RequestJob {
+                kind: JobKind::Flake,
+            })
+            .await;
+
+        assert_eq!(
+            assigned(&mut setup.worker, Duration::from_secs(3)).await,
+            None,
+            "a RequestJob hands out nothing"
+        );
+        setup.worker.send(eval_job_limit(1)).await;
+        let (job_id, _) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the pending evaluation job goes out on JobLimit");
+        assert_eq!(job_id, eval_job_key(e1, 0));
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_completed_frame_is_handled_while_a_claim_is_blocked() {
+        let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let (_secret, mut setup) = session_with_queued_evaluations(&[e1, e2]).await;
+        setup.worker.send(eval_job_limit(1)).await;
+        let (running, assignment_id) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("one evaluation job goes out");
+        setup
+            .worker
+            .send(ClientMessage::AssignJobResponse {
+                job_id: running.clone(),
+                accepted: true,
+                reason: None,
+                endpoint: None,
+                job_limit_exceeded: false,
+            })
+            .await;
+        let blocked = [eval_job_key(e1, 0), eval_job_key(e2, 0)]
+            .into_iter()
+            .find(|key| *key != running)
+            .unwrap();
+        let open_row_of_another_server = setup.db.connection().begin().await.unwrap();
+        open_row_of_another_server
+            .execute_unprepared(&format!(
+                "INSERT INTO dispatched_job (id, kind, evaluation_id, project, worker_id, \
+                 queued_at, dispatched_at, score_breakdown, worker_context, job_context, \
+                 created_at, job_id) VALUES (gen_random_uuid(), 0, gen_random_uuid(), \
+                 gen_random_uuid(), 'w2', now(), now(), '{{}}', '{{}}', '{{}}', now(), '{blocked}')"
+            ))
+            .await
+            .unwrap();
+
+        setup.worker.send(eval_job_limit(2)).await;
+        eventually(&setup.db, async |db| {
+            claims_waiting_on_a_row_lock(db).await == 1
+        })
+        .await;
+        setup
+            .worker
+            .send(ClientMessage::JobCompleted {
+                job_id: running.clone(),
+                assignment_id: assignment_id.clone(),
+                spans: Vec::new(),
+                elapsed_ms: 0,
+            })
+            .await;
+
+        let finished: DispatchedJobId = assignment_id.parse().unwrap();
+        eventually(&setup.db, async |db| {
+            db.find::<dispatched_job::Entity>(finished)
+                .await
+                .is_some_and(|row| row.finished_at.is_some())
+        })
+        .await;
+        assert_eq!(
+            claims_waiting_on_a_row_lock(&setup.db).await,
+            1,
+            "the claim still waits"
+        );
+        open_row_of_another_server.rollback().await.unwrap();
+        let (job_id, _) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the claim goes through once the row is gone");
+        assert_eq!(job_id, blocked);
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 }

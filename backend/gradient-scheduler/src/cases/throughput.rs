@@ -14,7 +14,6 @@ use futures::StreamExt;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_fixtures::shape::{Shape, shape};
-use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{BuildOutput, DiscoveredDerivation, Job, JobKind};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use tracing::span::{Attributes, Id, Record};
@@ -818,11 +817,11 @@ fn chain_of_builds(base: Shape, evaluation: EvaluationId) -> Shape {
 }
 
 async fn next_assignment(case: &SchedulerCase) -> Assignment {
-    if let Some(assignment) = case.request_job(BUILD_WORKER, JobKind::Build).await {
-        return assignment;
-    }
     let waiting = Instant::now();
     loop {
+        if let Some(assignment) = case.request_job(BUILD_WORKER, JobKind::Build).await {
+            return assignment;
+        }
         if waiting.elapsed() >= Duration::from_secs(30) {
             let decisions: Vec<_> = case
                 .scheduler
@@ -837,15 +836,6 @@ async fn next_assignment(case: &SchedulerCase) -> Assignment {
             panic!(
                 "the dependent build is not handed out within 30 s: pending={counts:?} decisions={decisions:?}"
             );
-        }
-        for signal in case.signals(BUILD_WORKER) {
-            if matches!(signal, SessionSignal::JobsAvailableForRequestedKinds { .. })
-                && let Some(assignment) = case
-                    .fulfill_job_request_for_live_idle_slot(BUILD_WORKER, JobKind::Build)
-                    .await
-            {
-                return assignment;
-            }
         }
         tokio::time::sleep(POLL).await;
     }

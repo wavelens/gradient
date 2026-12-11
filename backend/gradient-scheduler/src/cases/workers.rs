@@ -26,9 +26,8 @@ use gradient_wire::types::{BuildFailureKind, FlakeStep, Job, JobKind};
 use super::exec::{inventory, spec, with_queued_job};
 use super::{
     A, A_OUT, B, B_OUT, CaseShapes, D, D_OUT, SchedulerCase, SlotKind, Totals, ago, eval_key,
-    failure, is_recent, jobs_available_signal_for_one_kind, output_nar,
-    remove_jobs_available_for_requested_kinds_signals, w_all, w_build, w_eval, w_exec,
-    w_network_build, w_network_eval,
+    failure, is_recent, output_nar, remove_jobs_available_for_requested_kinds_signals, w_all,
+    w_build, w_eval, w_exec, w_network_build, w_network_eval,
 };
 use crate::jobs::PendingJob;
 use crate::reclaim::Reclaimed;
@@ -2839,20 +2838,27 @@ async fn w43_a_worker_that_found_no_job_gets_a_later_build_without_asking_again_
 
     for worker in [W1, W2, W3] {
         case.idle(worker, JobKind::Build).await;
+        case.job_limit(worker, JobKind::Build, 1).await;
     }
     case.draining(W3).await;
-    drain_signals(&case, &[W1, W2, W3]);
     case.check("step 2").await;
 
     case.seed(shape().one(EvaluationId::now_v7(), B, B_OUT))
         .await;
     case.admit_startable_moves().await;
     let b = case.key(B).await;
-    assert!(case.pending(&b).await, "after 3: pending(build:B)");
-    assert_eq!(case.signals(W2), vec![], "after 3: signals(W2)");
-    assert_eq!(case.signals(W3), vec![], "after 3: signals(W3)");
+    assert_eq!(
+        case.claim_waiting_assignments(W2).await.len(),
+        0,
+        "after 3: the full W2 gets nothing"
+    );
+    assert_eq!(
+        case.claim_waiting_assignments(W3).await.len(),
+        0,
+        "after 3: the draining W3 gets nothing"
+    );
     let answered: Vec<String> = case
-        .answer_queued_jobs_available_for_requested_kinds_signals(W1)
+        .claim_waiting_assignments(W1)
         .await
         .iter()
         .map(|j| j.job_id().to_owned())
@@ -2868,41 +2874,29 @@ async fn w43_a_worker_that_found_no_job_gets_a_later_build_without_asking_again_
 }
 
 #[tokio::test]
-async fn w44_worker_with_two_build_slots_gets_two_jobs_available_for_requested_kinds_signals_for_two_queued_builds_but_answering_both_hands_out_one_build_and_its_next_request_job_takes_the_other()
+async fn w44_a_worker_with_two_build_slots_and_a_job_limit_of_one_gets_one_build_and_raising_the_limit_hands_out_the_other()
  {
     let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
     case.connect(W1, w_build().slots(2)).await;
-    case.idle(W1, JobKind::Build).await;
-
     case.admit_startable_moves().await;
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build); 2],
-        "after 1: W1 received one signal for each queued build"
-    );
     case.check("step 1").await;
 
-    let first = case
-        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
-        .await
-        .expect("After 2: build assignment from the first answer");
-    let second = case
-        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
-        .await;
-    assert!(
-        second.is_none(),
-        "W1 made only one request. The second response after 2 assigns nothing."
+    let first = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(
+        first.len(),
+        1,
+        "after 2: a job limit of one hands out one build"
     );
     case.check("step 2").await;
 
-    let other = case
-        .request_job(W1, JobKind::Build)
-        .await
-        .expect("after 3: W1's own request can pick up the other build.");
+    let other = case.job_limit(W1, JobKind::Build, 2).await;
     assert_eq!(
-        sorted(vec![first.job_id().to_owned(), other.job_id().to_owned()]),
+        sorted(vec![
+            first[0].job_id().to_owned(),
+            other[0].job_id().to_owned()
+        ]),
         sorted(vec![case.key(A).await, case.key(B).await]),
-        "after 3: W1's own request can pick up the other build."
+        "after 3: the raised limit hands out the other build"
     );
     case.check("step 3").await;
 

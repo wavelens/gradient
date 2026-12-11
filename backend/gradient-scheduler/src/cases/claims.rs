@@ -24,8 +24,8 @@ use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_t
 use super::{
     A, A_DEV, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, SchedulerCase,
     SlotKind, X, X_OUT, X86, ago, attr_of, build_output, count_of, drv, drv_path, eval_key,
-    failure, from_now, is_recent, jobs_available_signal_for_one_kind, narinfo, output_nar, span,
-    store_path, test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
+    failure, from_now, is_recent, narinfo, output_nar, span, store_path,
+    test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
 };
 use crate::jobs::Assignment;
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
@@ -185,7 +185,7 @@ async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_sta
 }
 
 #[tokio::test]
-async fn c02_a_second_request_on_a_free_slot_gets_nothing_and_leaves_an_idle_slot() {
+async fn c02_a_second_request_on_a_free_slot_gets_nothing() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all().slots(2)).await;
     let a = case.key(A).await;
@@ -207,12 +207,6 @@ async fn c02_a_second_request_on_a_free_slot_gets_nothing_and_leaves_an_idle_slo
         case.assignments(&a).await.len(),
         1,
         "after 3: dj(build:A) rows"
-    );
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots contains (W1, Build)"
     );
     case.check("step 3").await;
 
@@ -250,12 +244,6 @@ async fn c03_two_workers_ask_for_the_only_candidate_and_the_loser_idles() {
         case.assignments(&a).await.len(),
         1,
         "after 3: dj(build:A) rows"
-    );
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W2.into(), SlotKind::Build)),
-        "after 3: idle_slots contains (W2, Build)"
     );
     assert!(!case.pending(&a).await, "after 3: pending(build:A)");
     case.check("step 3").await;
@@ -371,7 +359,7 @@ async fn c05_a_lost_claim_moves_on_to_the_next_candidate() {
 }
 
 #[tokio::test]
-async fn c06_three_lost_claims_end_the_request_and_the_next_request_gets_the_fourth() {
+async fn c06_lost_claims_refill_the_worker_until_it_wins_the_fourth() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(
         shape()
@@ -417,40 +405,15 @@ async fn c06_three_lost_claims_end_the_request_and_the_next_request_gets_the_fou
     case.check("step 2").await;
     second.check("step 2").await;
 
-    let lost = case.request_job(W1, JobKind::Build).await;
-    assert!(lost.is_none(), "after 3: result == nothing");
-    assert_eq!(
-        open_rows(&case, &all_keys).await,
-        expected_w2,
-        "after 3: open rows over all four keys"
-    );
-    assert!(
-        case.pending(&remaining).await,
-        "after 3: I1.pending(remaining)"
-    );
-    for key in &lost_keys {
-        assert!(!case.pending(key).await, "after 3: I1.pending({key})");
-    }
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots contains (W1, Build)"
-    );
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 3: signals(W1) for the remaining job"
-    );
-    case.check("step 3").await;
-    second.check("step 3").await;
-
     let moved = case.request_job(W1, JobKind::Build).await;
     assert_eq!(
         taken(moved.as_ref()),
         Some(remaining.clone()),
-        "after 4: result.job_id == remaining key"
+        "after 3: the fill after each lost claim reaches the remaining key"
     );
+    for key in &lost_keys {
+        assert!(!case.pending(key).await, "after 3: I1.pending({key})");
+    }
     let open = case
         .open_assignment(&remaining)
         .await
@@ -493,12 +456,6 @@ async fn c07_a_build_that_left_queued_before_the_claim_hands_out_nothing() {
     assert_eq!(case.assignments(&a).await, vec![], "after 3: dj(build:A)");
     assert_eq!(case.attempts(A).await, vec![], "after 3: att(A)");
     assert!(!case.pending(&a).await, "after 3: pending(build:A)");
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots contains (W1, Build)"
-    );
     case.check("step 3").await;
 
     case.admit_startable_moves().await;
@@ -979,14 +936,6 @@ async fn c14_admission_enqueues_a_build_that_left_and_reentered_queued_once() {
     case.admit_startable_moves().await;
     assert!(case.pending(&a).await, "after 1: pending(build:A)");
     assert!(case.pending(&b).await, "after 1: pending(build:B)");
-    assert_eq!(
-        case.signals(W1),
-        vec![
-            jobs_available_signal_for_one_kind(JobKind::Build),
-            jobs_available_signal_for_one_kind(JobKind::Build),
-        ],
-        "after 1: signals(W1)"
-    );
     case.check("step 1").await;
 
     case.demote_path(&b_derivation_base_store_path).await;
@@ -1030,11 +979,6 @@ async fn c14_admission_enqueues_a_build_that_left_and_reentered_queued_once() {
     case.admit_startable_moves().await;
     assert!(case.pending(&b).await, "after 5: pending(build:B)");
     assert!(case.pending(&a).await, "after 5: pending(build:A)");
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 5: signals(W1)"
-    );
     case.check("step 5").await;
 
     case.finish().await;
@@ -1197,11 +1141,6 @@ async fn c17_a_server_drain_buffers_startable_moves_until_it_ends() {
 
     case.admit_startable_moves().await;
     assert!(case.pending(&a).await, "after 5: pending(build:A)");
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 5: signals(W1)"
-    );
     case.check("step 5").await;
 
     let taken_job = case.request_job(W1, JobKind::Build).await;
@@ -1483,7 +1422,7 @@ async fn c22_a_build_needing_a_feature_or_system_waits_for_matching_capabilities
 }
 
 #[tokio::test]
-async fn c23_idle_worker_receives_one_jobs_available_for_requested_kinds_signal_per_queued_build() {
+async fn c23_a_chain_enqueues_the_next_build_once_the_first_completes() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(e1)).await;
     case.connect(W1, w_all()).await;
@@ -1492,11 +1431,6 @@ async fn c23_idle_worker_receives_one_jobs_available_for_requested_kinds_signal_
 
     case.admit_startable_moves().await;
     assert!(case.pending(&b).await, "after 1: pending(build:B)");
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 1: signals(W1)"
-    );
     case.check("step 1").await;
 
     case.commit_nar(output_nar(B, B_OUT)).await;
@@ -1531,11 +1465,6 @@ async fn c23_idle_worker_receives_one_jobs_available_for_requested_kinds_signal_
     case.admit_startable_moves().await;
     assert!(case.pending(&a).await, "after 5: pending(build:A)");
     assert!(!case.pending(&b).await, "after 5: pending(build:B)");
-    assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 5: signals(W1)"
-    );
     case.check("step 5").await;
 
     case.finish().await;
@@ -2096,7 +2025,7 @@ async fn c32_a_reject_or_release_from_a_worker_that_does_not_run_the_job_keeps_t
 }
 
 #[tokio::test]
-async fn c33_a_capability_update_signals_an_idle_worker_that_can_now_build() {
+async fn c33_a_capability_update_fills_a_worker_that_can_now_build() {
     let case =
         SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT).system(ARM)).await;
     case.connect(W1, w_all()).await;
@@ -2105,27 +2034,16 @@ async fn c33_a_capability_update_signals_an_idle_worker_that_can_now_build() {
 
     case.admit_startable_moves().await;
     assert_eq!(
-        taken(
-            case.answer_queued_jobs_available_for_requested_kinds_signals(W1)
-                .await
-                .first()
-        ),
-        None,
+        case.job_limit(W1, JobKind::Build, 1).await.len(),
+        0,
         "after 1: the x86 worker W1 cannot take the ARM build:A"
     );
     case.check("step 1").await;
 
     case.capabilities(W1, w_all().arch(&[X86, ARM])).await;
+    let assignment = case.claim_waiting_assignments(W1).await;
     assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 2: signals(W1)"
-    );
-    let assignment = case
-        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
-        .await;
-    assert_eq!(
-        taken(assignment.as_ref()),
+        taken(assignment.first()),
         Some(a),
         "after 2: W1 takes build:A"
     );
@@ -2135,31 +2053,27 @@ async fn c33_a_capability_update_signals_an_idle_worker_that_can_now_build() {
 }
 
 #[tokio::test]
-async fn c34_a_reject_signals_the_other_idle_workers() {
+async fn c34_a_reject_fills_the_other_worker_with_a_free_slot() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_all()).await;
-    case.idle(W2, JobKind::Build).await;
     let a = case.key(A).await;
 
     case.admit_startable_moves().await;
-    case.signals(W2);
     case.request_job(W1, JobKind::Build)
         .await
         .expect("after 1: W1 gets build:A");
+    assert_eq!(
+        case.job_limit(W2, JobKind::Build, 1).await.len(),
+        0,
+        "after 1: nothing is left for W2"
+    );
     case.check("step 1").await;
 
     case.reject(W1, &a).await;
+    let assignment = case.claim_waiting_assignments(W2).await;
     assert_eq!(
-        case.signals(W2),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 2: signals(W2)"
-    );
-    let assignment = case
-        .fulfill_job_request_for_live_idle_slot(W2, JobKind::Build)
-        .await;
-    assert_eq!(
-        taken(assignment.as_ref()),
+        taken(assignment.first()),
         Some(a),
         "after 2: W2 takes build:A"
     );
@@ -2169,29 +2083,19 @@ async fn c34_a_reject_signals_the_other_idle_workers() {
 }
 
 #[tokio::test]
-async fn c35_a_claim_lost_while_answering_a_signal_keeps_the_idle_slot() {
+async fn c35_a_claim_lost_in_a_fill_drops_the_job() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
-    case.idle(W1, JobKind::Build).await;
     let a = case.key(A).await;
 
     case.admit_startable_moves().await;
-    case.signals(W1);
     case.demote_path(A).await;
     assert!(case.pending(&a).await, "after 1: pending(build:A)");
     case.check("step 1").await;
 
-    let lost = case
-        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
-        .await;
-    assert_eq!(taken(lost.as_ref()), None, "after 2: result == nothing");
+    let lost = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(taken(lost.first()), None, "after 2: result == nothing");
     assert!(!case.pending(&a).await, "after 2: pending(build:A)");
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 2: idle_slots contains (W1, Build)"
-    );
     case.check("step 2").await;
 
     case.finish().await;
@@ -2236,39 +2140,42 @@ async fn c36_a_resync_skips_a_build_that_finished_after_its_scan() {
 }
 
 #[tokio::test]
-async fn c37_a_failed_claim_keeps_the_job_pending_without_signalling_another_idle_worker() {
+async fn c37_a_failed_claim_keeps_the_job_pending_until_the_next_fill() {
     let case = SchedulerCase::start_with(shape().one(EvaluationId::now_v7(), A, A_OUT), |c| {
         c.proto.worker_heartbeat_timeout_secs = 2
     })
     .await;
     case.connect(W1, w_all()).await;
-    case.connect(W2, w_all()).await;
-    case.idle(W2, JobKind::Build).await;
     let a = case.key(A).await;
 
     case.admit_startable_moves().await;
-    case.signals(W2);
     case.check("step 1").await;
 
     case.graph_writer_down().await;
-    let refused = case.request_job(W1, JobKind::Build).await;
-    assert!(refused.is_none(), "after 2: result == nothing");
+    let refused = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(taken(refused.first()), None, "after 2: result == nothing");
     assert!(case.pending(&a).await, "after 2: pending(build:A)");
-    assert_eq!(case.signals(W2), vec![], "after 2: signals(W2)");
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 2: idle_slots contains (W1, Build)"
-    );
     case.graph_writer_up().await;
+    assert_eq!(
+        case.claim_waiting_assignments(W1).await.len(),
+        0,
+        "after 2: a failed claim requests no fill"
+    );
     case.check("step 2").await;
+
+    let assignment = case.job_limit(W1, JobKind::Build, 1).await;
+    assert_eq!(
+        taken(assignment.first()),
+        Some(a),
+        "after 3: the next fill hands build:A out again"
+    );
+    case.check("step 3").await;
 
     case.finish().await;
 }
 
 #[tokio::test]
-async fn c38_a_disconnect_signals_an_idle_worker_for_the_returned_build() {
+async fn c38_a_disconnect_fills_a_free_worker_with_the_returned_build() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_all()).await;
@@ -2279,20 +2186,13 @@ async fn c38_a_disconnect_signals_an_idle_worker_for_the_returned_build() {
         .await
         .expect("after 1: W1 gets build:A");
     case.idle(W2, JobKind::Build).await;
-    case.signals(W2);
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.check("step 1").await;
 
     case.disconnect(W1).await;
+    let assignment = case.claim_waiting_assignments(W2).await;
     assert_eq!(
-        case.signals(W2),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 2: signals(W2)"
-    );
-    let assignment = case
-        .fulfill_job_request_for_live_idle_slot(W2, JobKind::Build)
-        .await;
-    assert_eq!(
-        taken(assignment.as_ref()),
+        taken(assignment.first()),
         Some(a),
         "after 2: W2 takes build:A"
     );
@@ -2302,7 +2202,7 @@ async fn c38_a_disconnect_signals_an_idle_worker_for_the_returned_build() {
 }
 
 #[tokio::test]
-async fn c39_an_unreclaimed_build_signals_an_idle_worker_after_the_grace() {
+async fn c39_an_unreclaimed_build_fills_a_free_worker_after_the_grace() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect_reclaiming(W1, w_all()).await;
     let a = case.key(A).await;
@@ -2315,15 +2215,16 @@ async fn c39_an_unreclaimed_build_signals_an_idle_worker_after_the_grace() {
     case.disconnect(W1).await;
     case.connect(W2, w_all()).await;
     case.idle(W2, JobKind::Build).await;
-    case.signals(W2);
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.check("step 1").await;
 
     case.requeue_unreclaimed_after(std::time::Duration::from_secs(600))
         .await;
+    let assignment = case.claim_waiting_assignments(W2).await;
     assert_eq!(
-        case.signals(W2),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 2: signals(W2)"
+        taken(assignment.first()),
+        Some(a),
+        "after 2: W2 takes build:A"
     );
     case.check("step 2").await;
 
@@ -2331,42 +2232,7 @@ async fn c39_an_unreclaimed_build_signals_an_idle_worker_after_the_grace() {
 }
 
 #[tokio::test]
-async fn c40_a_restored_idle_slot_needs_free_capacity() {
-    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
-    case.connect(W1, w_all()).await;
-
-    case.admit_startable_moves().await;
-    case.request_job(W1, JobKind::Build)
-        .await
-        .expect("after 1: W1 gets build:A");
-    case.check("step 1").await;
-
-    case.scheduler
-        .call(
-            |reply| crate::actor::SchedulerMsg::ReturnUnclaimedAssignment {
-                worker: W1.to_owned(),
-                job_id: "build-of-another-request".to_owned(),
-                kind: JobKind::Build,
-                reason: crate::actor::UnclaimedReason::ClaimFailed,
-                reply,
-            },
-        )
-        .await
-        .expect("the scheduler core takes the message");
-    assert!(
-        !case
-            .idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 2: idle_slots does not contain (W1, Build)"
-    );
-    case.check("step 2").await;
-
-    case.finish().await;
-}
-
-#[tokio::test]
-async fn c42_a_job_request_that_arrives_before_the_final_report_gets_the_next_build_when_the_report_lands()
+async fn c42_a_job_limit_that_arrives_before_the_final_report_gets_the_next_build_when_the_report_lands()
  {
     let case = SchedulerCase::start(shape().two(EvaluationId::now_v7())).await;
     case.connect(W1, w_all()).await;
@@ -2384,12 +2250,11 @@ async fn c42_a_job_request_that_arrives_before_the_final_report_gets_the_next_bu
         (b, B, B_OUT, a)
     };
     case.report_building(W1, &finished).await;
-    case.signals(W1);
     case.check("step 1").await;
 
-    let early = case.request_job(W1, JobKind::Build).await;
+    let early = case.job_limit(W1, JobKind::Build, 2).await;
     assert_eq!(
-        taken(early.as_ref()),
+        taken(early.first()),
         None,
         "after 2: W1 is at capacity while its report is in flight"
     );
@@ -2399,16 +2264,9 @@ async fn c42_a_job_request_that_arrives_before_the_final_report_gets_the_next_bu
         .await;
     case.complete(W1, &finished, first.assignment_id(), Vec::new(), 5)
         .await;
+    let assignment = case.claim_waiting_assignments(W1).await;
     assert_eq!(
-        case.signals(W1),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 3: signals(W1)"
-    );
-    let assignment = case
-        .fulfill_job_request_for_live_idle_slot(W1, JobKind::Build)
-        .await;
-    assert_eq!(
-        taken(assignment.as_ref()),
+        taken(assignment.first()),
         Some(next),
         "after 3: W1 takes the other build without a heartbeat"
     );
@@ -2544,5 +2402,77 @@ async fn c45_a_claim_whose_build_start_fails_counts_as_an_abandoned_claim() {
     db.execute_unprepared("DROP TRIGGER refuse_build_start ON derivation_build;")
         .await
         .expect("the trigger drops");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn c_fill_a_job_limit_hands_out_claimed_assignments() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().two(e1)).await;
+    case.connect(W1, w_all().slots(2)).await;
+    let (a, b) = (case.key(A).await, case.key(B).await);
+    case.admit_startable_moves().await;
+
+    let claimed = case.job_limit(W1, JobKind::Build, 2).await;
+
+    let mut claimed_keys: Vec<String> = claimed.iter().map(|c| c.job_id().to_owned()).collect();
+    claimed_keys.sort_unstable();
+    let mut expected = vec![a.clone(), b.clone()];
+    expected.sort_unstable();
+    assert_eq!(claimed_keys, expected, "both builds are claimed");
+    assert_eq!(
+        open_rows(&case, &[a.clone(), b.clone()]).await,
+        vec![(a.clone(), W1.into()), (b.clone(), W1.into())],
+        "each build has one open row on W1"
+    );
+    assert_eq!(case.assignments(&a).await.len(), 1, "one row for build:A");
+    assert_eq!(case.assignments(&b).await.len(), 1, "one row for build:B");
+    case.check("after the fill").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn c_fill_a_lost_claim_returns_the_job_and_the_next_fill_assigns_the_other() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .one(e1, A, A_OUT)
+            .startable(B, B_OUT)
+            .add_missing_cached_build_input(B, X, X_OUT),
+    )
+    .await;
+    let second = case.second_instance().await;
+    case.connect(W1, w_all().slots(2)).await;
+    second.connect(W2, w_all()).await;
+    let (a, b) = (case.key(A).await, case.key(B).await);
+    case.admit_startable_moves().await;
+    second.resync_startable_set().await;
+
+    let taken_by_second = second.request_job(W2, JobKind::Build).await;
+    assert_eq!(
+        taken(taken_by_second.as_ref()),
+        Some(a.clone()),
+        "the second instance claims the better scored build:A"
+    );
+
+    let claimed = case.job_limit(W1, JobKind::Build, 2).await;
+
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|c| c.job_id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![b.clone()],
+        "only build:B is claimed on W1"
+    );
+    assert_eq!(
+        open_rows(&case, &[a.clone(), b.clone()]).await,
+        vec![(a.clone(), W2.into()), (b.clone(), W1.into())],
+        "build:A stays on W2"
+    );
+    assert!(!case.pending(&a).await, "the lost build:A leaves pending");
+    case.check("after the fill").await;
+    second.check("after the fill").await;
+    second.finish().await;
     case.finish().await;
 }

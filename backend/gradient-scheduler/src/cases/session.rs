@@ -12,7 +12,6 @@ use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DispatchedJobId, EvaluationId, ProjectId};
 use gradient_pool::ProjectAccess;
-use gradient_pool::session_port::SessionSignal;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, BuildOutput, BuildStage, BumpedInputWire, DiscoveredDerivation,
     EvalMessageLevel, EvalStatsReport, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
@@ -23,6 +22,7 @@ use super::aliases;
 use super::shapes::{Profile, eval_key, w_all};
 use super::{SchedulerCase, Session, SessionJob, lock, new_port};
 use crate::ReportedTimeline;
+use crate::actor::SchedulerMsg;
 use crate::job_handlers::timeline::failed_job_outcome;
 use crate::jobs::{Assignment, PendingJob, Reattached, build_job_key};
 use crate::reclaim::Reclaimed;
@@ -277,6 +277,10 @@ impl SchedulerCase {
 
     pub async fn request_reauth(&self, worker: &str) {
         self.scheduler.request_reauth(worker).await;
+        self.wait_for_scheduler().await;
+    }
+
+    async fn wait_for_scheduler(&self) {
         self.scheduler
             .counts()
             .await
@@ -296,53 +300,55 @@ impl SchedulerCase {
     }
 
     pub async fn request_job(&self, worker: &str, kind: JobKind) -> Option<Assignment> {
-        let assignment = self.scheduler.request_job(worker, kind).await?;
-        self.remember(
-            worker,
-            assignment.job_id(),
-            assignment.assignment_id(),
-            assignment.pending.clone(),
-        );
-        Some(assignment)
-    }
-
-    pub async fn answer_queued_jobs_available_for_requested_kinds_signals(
-        &self,
-        worker: &str,
-    ) -> Vec<Assignment> {
-        let mut assignments = Vec::new();
-        for signal in self.signals(worker) {
-            if let SessionSignal::JobsAvailableForRequestedKinds {
-                requested_job_kinds_with_new_work,
-            } = signal
-            {
-                for kind in requested_job_kinds_with_new_work {
-                    assignments.extend(
-                        self.fulfill_job_request_for_live_idle_slot(worker, kind)
-                            .await,
-                    );
-                }
-            }
-        }
-        assignments
-    }
-
-    pub async fn fulfill_job_request_for_live_idle_slot(
-        &self,
-        worker: &str,
-        kind: JobKind,
-    ) -> Option<Assignment> {
-        let assignment = self
+        let used = self
             .scheduler
-            .fulfill_job_request_for_live_idle_slot(worker, kind)
-            .await?;
-        self.remember(
-            worker,
-            assignment.job_id(),
-            assignment.assignment_id(),
-            assignment.pending.clone(),
-        );
-        Some(assignment)
+            .call(|reply| SchedulerMsg::WorkerJobKindCount {
+                worker: worker.to_owned(),
+                kind: kind.clone(),
+                reply,
+            })
+            .await
+            .expect("the scheduler counts the worker's jobs");
+        let claimed = self.job_limit(worker, kind.clone(), used + 1).await;
+        self.scheduler.update_job_limit(worker, kind, 0).await;
+        self.wait_for_scheduler().await;
+        claimed.into_iter().next()
+    }
+
+    pub async fn job_limit(&self, worker: &str, kind: JobKind, limit: u32) -> Vec<Assignment> {
+        self.scheduler.update_job_limit(worker, kind, limit).await;
+        self.wait_for_scheduler().await;
+        self.claim_waiting_assignments(worker).await
+    }
+
+    pub async fn claim_waiting_assignments(&self, worker: &str) -> Vec<Assignment> {
+        let mut claimed = Vec::new();
+        loop {
+            let picked: Vec<Assignment> = {
+                let mut receivers = lock(&self.assignment_receivers);
+                let Some(receiver) = receivers.get_mut(worker) else {
+                    return claimed;
+                };
+                std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+            };
+            if picked.is_empty() {
+                return claimed;
+            }
+            for assignment in self
+                .scheduler
+                .claim_assignments_for_worker(worker, picked)
+                .await
+            {
+                self.remember(
+                    worker,
+                    assignment.job_id(),
+                    assignment.assignment_id(),
+                    assignment.pending.clone(),
+                );
+                claimed.push(assignment);
+            }
+            self.wait_for_scheduler().await;
+        }
     }
 
     pub async fn idle(&self, worker: &str, kind: JobKind) {

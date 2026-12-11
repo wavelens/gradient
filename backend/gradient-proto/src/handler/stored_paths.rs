@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,7 +61,7 @@ const B_OUT: &str = "wsy3j3hj2sgar4m99y3h8y1dp9pvzyk8";
 const NIX_BASE32_HASH_PART_OF_INPUT_ADDRESSED_SOURCE_STORE_PATH: &str =
     "9w1fx1ad3jf8wnmzw5hi9dkxgs4lwxp3";
 const EVALUATION_JOB_SOURCE_STORE_PATH_FILE_CONTENT: &[u8] = b"contents of the source";
-const WAIT: Duration = Duration::from_secs(60);
+pub(super) const WAIT: Duration = Duration::from_secs(60);
 
 fn source_store_path_with_content_address() -> StorePathWithContentAddress {
     flat_fixed_output_store_path_and_content_address_from_file_name_and_bytes(
@@ -125,7 +124,7 @@ fn store_path(hash: &str, name: &str) -> String {
     format!("/nix/store/{hash}-{name}")
 }
 
-struct Worker {
+pub(super) struct Worker {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     received: Vec<ServerMessage>,
 }
@@ -137,12 +136,12 @@ struct Claimed {
 }
 
 impl Worker {
-    async fn send(&mut self, msg: ClientMessage) {
+    pub(super) async fn send(&mut self, msg: ClientMessage) {
         let bytes = to_bytes(&msg, *PROTO_VERSIONS.end()).unwrap();
         self.socket.send(Message::Binary(bytes)).await.unwrap();
     }
 
-    async fn next_within<T>(
+    pub(super) async fn next_within<T>(
         &mut self,
         limit: Duration,
         mut pick: impl FnMut(&ServerMessage) -> Option<T>,
@@ -176,8 +175,11 @@ impl Worker {
     async fn claim(&mut self, kind: JobKind, wanted: impl Fn(&Claimed) -> bool) -> Claimed {
         let deadline = tokio::time::Instant::now() + WAIT;
         while tokio::time::Instant::now() < deadline {
-            self.send(ClientMessage::RequestJob { kind: kind.clone() })
-                .await;
+            self.send(ClientMessage::JobLimit {
+                kind: kind.clone(),
+                limit: 1,
+            })
+            .await;
             let assigned = self
                 .next_within(Duration::from_secs(2), |msg| match msg {
                     ServerMessage::AssignJob {
@@ -294,7 +296,7 @@ impl Worker {
     }
 }
 
-async fn eventually(db: &TestDatabase, ready: impl AsyncFn(&TestDatabase) -> bool) {
+pub(super) async fn eventually(db: &TestDatabase, ready: impl AsyncFn(&TestDatabase) -> bool) {
     let deadline = tokio::time::Instant::now() + WAIT;
     while !ready(db).await {
         assert!(tokio::time::Instant::now() < deadline, "timed out");
@@ -356,18 +358,18 @@ fn discovered(drv: &str, out: &str, name: &str, attr: &str) -> DiscoveredDerivat
     }
 }
 
-struct RunningWorkerSessionTestSetup {
-    db: TestDatabase,
+pub(super) struct RunningWorkerSessionTestSetup {
+    pub db: TestDatabase,
     shutdown: Shutdown,
     storage: tempfile::TempDir,
     sessions: ActorRef<SessionsMsg>,
-    worker: Worker,
+    pub worker: Worker,
     project: ProjectId,
     end_flow: oneshot::Sender<()>,
     event_lines: JoinHandle<Vec<String>>,
 }
 
-fn test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
+pub(super) fn test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
     evaluation: EvaluationId,
     signing_cache: CacheId,
     secret_path: &str,
@@ -381,12 +383,16 @@ fn test_database_shape_with_queued_evaluation_repository_signing_cache_and_worke
         .worker_registration("w1")
 }
 
-async fn start_worker_session_with_capabilities_for_test_database(
+pub(super) async fn start_worker_session_with_capabilities_for_test_database(
     db: TestDatabase,
-    evaluation: EvaluationId,
+    evaluations: &[EvaluationId],
     secret_path: String,
 ) -> RunningWorkerSessionTestSetup {
-    let project = db.project_of(evaluation).await;
+    let mut projects = Vec::new();
+    for evaluation in evaluations {
+        projects.push(db.project_of(*evaluation).await);
+    }
+    let project = projects[0];
     let storage = tempfile::TempDir::new().unwrap();
     let graph = Graph::new();
     let state = TestState::new()
@@ -432,9 +438,12 @@ async fn start_worker_session_with_capabilities_for_test_database(
         socket,
         advertised_capabilities: capabilities.clone(),
         capabilities,
-        authorized_peers: HashSet::from([project]),
+        authorized_peers: projects.iter().copied().collect(),
         proof: HandshakeProof::WorkerDialed {
-            proven_peer_token_hashes: vec![(project.to_string(), "token-w1".into())],
+            proven_peer_token_hashes: projects
+                .iter()
+                .map(|project| (project.to_string(), "token-w1".into()))
+                .collect(),
         },
     };
     let CallResult::Success(Ok(_)) = sessions
@@ -623,7 +632,7 @@ async fn claim_build_job_for_derivation_a_as_fake_worker(worker: &mut Worker) ->
     build
 }
 
-async fn stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(
+pub(super) async fn stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(
     setup: RunningWorkerSessionTestSetup,
 ) -> Vec<String> {
     let _ = setup.end_flow.send(());
@@ -683,7 +692,7 @@ async fn after_an_evaluation_build_and_upload_no_original_hash_is_stored() {
     .into_database()
     .await;
     let mut setup =
-        start_worker_session_with_capabilities_for_test_database(db, e1, secret_path).await;
+        start_worker_session_with_capabilities_for_test_database(db, &[e1], secret_path).await;
 
     let eval = claim_evaluation_job_and_upload_test_paths(&mut setup.worker, e1).await;
     report_result_wait_for_derivation_a_store_send_cache_query_and_complete_job(
@@ -792,7 +801,7 @@ async fn input_addressed_path_in_build_output_closure_but_not_listed_output_and_
     ))
     .await;
     let mut setup =
-        start_worker_session_with_capabilities_for_test_database(db, e1, secret_path).await;
+        start_worker_session_with_capabilities_for_test_database(db, &[e1], secret_path).await;
     let eval = claim_evaluation_job_and_upload_test_paths(&mut setup.worker, e1).await;
     report_result_wait_for_derivation_a_store_send_cache_query_and_complete_job(
         &mut setup.worker,
@@ -913,7 +922,7 @@ async fn evaluation_worker_uploads_input_addressed_store_path_without_content_ad
     .into_database()
     .await;
     let mut setup =
-        start_worker_session_with_capabilities_for_test_database(db, e1, secret_path).await;
+        start_worker_session_with_capabilities_for_test_database(db, &[e1], secret_path).await;
     let eval = claim_evaluation_job_and_upload_test_paths(&mut setup.worker, e1).await;
 
     setup

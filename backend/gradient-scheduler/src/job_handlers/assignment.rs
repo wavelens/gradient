@@ -29,17 +29,41 @@ impl Scheduler {
             .await
     }
 
-    pub async fn fulfill_job_request_for_live_idle_slot(
+    pub async fn claim_assignments_for_worker(
         &self,
         worker_id: &str,
-        kind: JobKind,
-    ) -> Option<Assignment> {
-        self.request_and_claim_assignment(
-            worker_id,
-            kind,
-            JobRequestOrigin::ServerSessionAnswersWaitingJobRequestAfterJobsAvailableSignal,
-        )
-        .await
+        picked: Vec<Assignment>,
+    ) -> Vec<Assignment> {
+        let connection = self.worker_connection_ids.lock().get(worker_id).copied();
+        let mut claimed = Vec::with_capacity(picked.len());
+        for a in picked {
+            match claim(
+                &self.db,
+                &self.graph,
+                worker_id,
+                connection,
+                &a.assignment_record,
+                self.minute_stats,
+            )
+            .instrument(tracing::debug_span!("claim_dispatch"))
+            .await
+            {
+                Ok(true) => {
+                    self.announce_assignment(worker_id, &a.assignment_record);
+                    claimed.push(a);
+                }
+                Ok(false) => {
+                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimLost)
+                        .await;
+                }
+                Err(e) => {
+                    warn!(error = format!("{e:#}"), %worker_id, job_id = %a.job_id(), "dispatch record not written; assignment withdrawn");
+                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimFailed)
+                        .await;
+                }
+            }
+        }
+        claimed
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(?kind, ?origin))]
@@ -80,23 +104,13 @@ impl Scheduler {
                     return Some(a);
                 }
                 Ok(false) => {
-                    self.return_unclaimed_assignment(
-                        worker_id,
-                        &a,
-                        &kind,
-                        UnclaimedReason::ClaimLost,
-                    )
-                    .await;
+                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimLost)
+                        .await;
                 }
                 Err(e) => {
                     warn!(error = format!("{e:#}"), %worker_id, job_id = %a.job_id(), "dispatch record not written; assignment withdrawn");
-                    self.return_unclaimed_assignment(
-                        worker_id,
-                        &a,
-                        &kind,
-                        UnclaimedReason::ClaimFailed,
-                    )
-                    .await;
+                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimFailed)
+                        .await;
                     return None;
                 }
             }
@@ -110,15 +124,13 @@ impl Scheduler {
         &self,
         worker_id: &str,
         a: &Assignment,
-        kind: &JobKind,
         reason: UnclaimedReason,
     ) {
-        let (worker, job_id, kind) = (worker_id.to_owned(), a.job_id().to_owned(), kind.clone());
+        let (worker, job_id) = (worker_id.to_owned(), a.job_id().to_owned());
         let exec_attempt = self
             .call(|reply| SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
                 job_id,
-                kind,
                 reason,
                 reply,
             })

@@ -114,7 +114,7 @@ impl WorkerShared {
         self.count_jobs_of_kind(&JobKind::Build)
     }
 
-    fn count_jobs_of_kind(&self, kind: &JobKind) -> u32 {
+    pub fn count_jobs_of_kind(&self, kind: &JobKind) -> u32 {
         self.assigned_jobs
             .values()
             .filter(|job| job.kind == *kind)

@@ -472,6 +472,12 @@ impl WorkerPool {
         }
     }
 
+    pub fn assigned_job_count(&self, worker_id: &str, kind: &JobKind) -> u32 {
+        self.workers
+            .get(worker_id)
+            .map_or(0, |slot| slot.shared().count_jobs_of_kind(kind))
+    }
+
     pub fn has_capacity(&self, worker_id: &str, kind: &JobKind) -> bool {
         self.remaining_capacity(worker_id, kind) > 0
     }

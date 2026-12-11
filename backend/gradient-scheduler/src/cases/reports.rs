@@ -39,9 +39,8 @@ use sea_orm::{ActiveEnum, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter}
 use super::{
     A, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, S_OUT, SchedulerCase, X, X_OUT, X86,
     ago, attr_of, build_output, computed_out_output_path_hash, drv, eval_key, failure, is_recent,
-    jobs_available_signal_for_one_kind, nar, narinfo, output_nar, span,
-    test_derivation_store_file_name, w_all, w_eval, w_network_eval, with_attr, with_output,
-    with_references,
+    nar, narinfo, output_nar, span, test_derivation_store_file_name, w_all, w_eval, w_network_eval,
+    with_attr, with_output, with_references,
 };
 use crate::jobs::PendingJob;
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
@@ -2931,11 +2930,6 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
         case.evaluation_metric(e1).await.map(|m| m.fetch_ms),
         Some(900),
         "after 4: evaluation_metric(E1).fetch_ms"
-    );
-    assert_eq!(
-        case.signals(W2),
-        vec![jobs_available_signal_for_one_kind(JobKind::Flake)],
-        "after 4: signals(W2)"
     );
     case.check("step 4").await;
 

@@ -8,7 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use gradient_entity::build::BuildStatus;
-use gradient_entity::ids::{EvaluationId, ProjectId};
+use gradient_entity::ids::EvaluationId;
 use gradient_entity::{cache_role, evaluation};
 use gradient_fixtures::shape::{Shape, shape};
 use gradient_pool::session_port::SessionSignal;
@@ -17,7 +17,6 @@ use sea_orm::{EntityTrait, QuerySelect, TransactionTrait};
 
 use super::{SchedulerCase, w_build, w_eval};
 use crate::jobs::build_job_key;
-use crate::test_jobs::eval_job;
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
 const A_OUT: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
@@ -126,26 +125,13 @@ async fn a_seeded_queued_build_is_pending_after_admission() {
 async fn signals_are_taken_once() {
     let case = SchedulerCase::start(shape()).await;
     case.connect(W, w_eval()).await;
-    case.idle(W, JobKind::Flake).await;
-    let project = ProjectId::now_v7();
+    case.request_reauth(W).await;
+    case.request_reauth(W).await;
 
-    for key in ["eval-1", "eval-2"] {
-        case.scheduler
-            .enqueue_eval_job(key.into(), eval_job(project))
-            .await
-            .expect("the job enqueues");
-    }
-
-    let first = case.signals(W);
-    assert!(
-        matches!(
-            first.as_slice(),
-            [
-                SessionSignal::JobsAvailableForRequestedKinds { .. },
-                SessionSignal::JobsAvailableForRequestedKinds { .. }
-            ]
-        ),
-        "first call: {first:?}"
+    assert_eq!(
+        case.signals(W),
+        vec![SessionSignal::Reauth, SessionSignal::Reauth],
+        "first call"
     );
     assert_eq!(case.signals(W), vec![], "second call");
     case.finish().await;
