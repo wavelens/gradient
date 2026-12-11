@@ -152,16 +152,6 @@ ON CONFLICT (derivation, feature) DO NOTHING
 "#,
         params = [NewUuids(64), DerivationIds(64), Texts("kvm", 64)];
 
-    MARK_PROBED = r#"
-UPDATE derivation_build db
-SET probed = true, probed_at = (now() AT TIME ZONE 'UTC'), updated_at = (now() AT TIME ZONE 'UTC')
-WHERE db.derivation = ANY($1::uuid[]) AND NOT db.probed
-  AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.walked)
-  AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation)
-RETURNING db.derivation
-"#,
-        params = [DerivationIds(64)];
-
     PERSIST_NARINFO = r#"
 UPDATE derivation_output o SET
     external_url = h.external_url, verified_by_upstream = h.verified_by_upstream,
@@ -204,6 +194,9 @@ gradient_db::sql_fn! {
 
     FORGET_EARLIER_MISSES = forget_earlier_misses_sql,
         params = [DerivationIds(64), EvaluationId];
+
+    MARK_PROBED = mark_probed_sql,
+        params = [DerivationIds(64)];
 
     WAITING_INPUTS = waiting_inputs_sql,
         params = [DerivationIds(64)],
@@ -279,13 +272,25 @@ fn waiting_inputs_sql() -> String {
 
 fn forget_earlier_misses_sql() -> String {
     format!(
-        "UPDATE derivation_build db SET probed = false, probed_at = NULL, \
+        "UPDATE derivation_build db SET probed = db.wanted, probed_at = NULL, \
          updated_at = (now() AT TIME ZONE 'UTC') \
-         WHERE db.derivation = ANY($1::uuid[]) AND db.probed AND NOT db.cache_available \
-           AND NOT db.wanted AND db.status IN ({idle}) \
+         WHERE db.derivation = ANY($1::uuid[]) AND {droppable} \
            AND db.probed_at < (SELECT ev.created_at FROM evaluation ev WHERE ev.id = $2) \
          RETURNING db.derivation",
-        idle = gradient_db::sql::status::build_in(&[BuildStatus::Created, BuildStatus::Skipped]),
+        droppable = gradient_db::graph::predicates::cache_miss_can_be_dropped("db"),
+    )
+}
+
+fn mark_probed_sql() -> String {
+    format!(
+        "UPDATE derivation_build db \
+         SET probed = true, probed_at = (now() AT TIME ZONE 'UTC'), \
+             updated_at = (now() AT TIME ZONE 'UTC') \
+         WHERE db.derivation = ANY($1::uuid[]) AND (NOT db.probed OR {withdrawn}) \
+           AND EXISTS (SELECT 1 FROM derivation w WHERE w.id = db.derivation AND w.walked) \
+           AND EXISTS (SELECT 1 FROM derivation_output o WHERE o.derivation = db.derivation) \
+         RETURNING db.derivation",
+        withdrawn = gradient_db::graph::predicates::probe_answer_withdrawn("db"),
     )
 }
 
@@ -964,20 +969,29 @@ impl BatchWriter<'_> {
     ) -> Result<Vec<DerivationId>> {
         let named: Vec<DerivationId> = ids.values().copied().collect();
         let mut missed = Vec::new();
+        let mut changes = Vec::new();
         for chunk in named.chunks(gradient_db::IN_CHUNK_SIZE) {
-            let chunk: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
+            let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
             let evaluation = sea_orm::Value::Uuid(Some(self.evaluation_id.into_inner()));
             let rows = self
                 .db()
-                .query_all_raw(FORGET_EARLIER_MISSES.bind([chunk.into(), evaluation]))
+                .query_all_raw(FORGET_EARLIER_MISSES.bind([ids.into(), evaluation]))
                 .await
                 .context("forget the misses an earlier evaluation's probe answered")?;
-            missed.extend(
-                rows.iter()
-                    .filter_map(|r| r.try_get::<uuid::Uuid>("", "derivation").ok())
-                    .map(DerivationId::new),
+            let stale: Vec<DerivationId> = rows
+                .iter()
+                .filter_map(|r| r.try_get::<uuid::Uuid>("", "derivation").ok())
+                .map(DerivationId::new)
+                .collect();
+            changes.extend(
+                gradient_db::graph::can_start::unpromote_ungated(self.db(), &stale)
+                    .await
+                    .context("hold back the shared builds whose miss the probe must confirm")?,
             );
+            missed.extend(stale);
         }
+        gradient_db::status::emit_transition_effects(self.ctx, &changes).await?;
+
         Ok(missed)
     }
 
@@ -1399,7 +1413,7 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
             Some(task) => writer.process_entry_points(task, &derivations, ids).await?,
             None => (Vec::new(), 0),
         };
-        let forgotten = writer.forget_earlier_misses(ids).await?;
+        let stale_miss_builds = writer.forget_earlier_misses(ids).await?;
         report.to_probe = writer
             .advance_can_start(
                 &stored,
@@ -1416,7 +1430,7 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
                 .iter()
                 .filter_map(|h| resolved.by_hash.get(h).copied()),
         );
-        report.to_probe.extend(forgotten);
+        report.to_probe.extend(stale_miss_builds);
 
         gradient_db::task_board::dep_counts::bump_graph_version(writer.db(), &[evaluation_id])
             .await

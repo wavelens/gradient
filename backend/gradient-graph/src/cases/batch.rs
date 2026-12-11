@@ -779,6 +779,12 @@ async fn b17_derivations_walked_in_the_same_batch_are_not_stubbed_and_all_go_to_
 async fn b18_a_second_evaluation_walking_a_stored_subtree_names_all_of_it_and_walks_nothing() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = Case::start(chain(e1).evaluation(e2)).await;
+    for path in [A, B] {
+        case.override_sb(path, |build| {
+            build.probed_at = Some(chrono::Utc::now().naive_utc())
+        })
+        .await;
+    }
     let gv = (case.gv(e1).await, case.gv(e2).await);
 
     let report = walk(&case, e2, vec![a_above_b()]).await;

@@ -748,7 +748,7 @@ async fn waiting_on_upstream_caches(
     pending: &[MDerivationBuild],
     reason: WaitingReason,
 ) -> Result<WaitingReason> {
-    let unanswered = pending.iter().filter(|a| !a.probed).count();
+    let unanswered = pending.iter().filter(|a| a.probe_answer_missing()).count();
     if unanswered == 0
         || !matches!(&reason, WaitingReason::Workers { unmet, .. } if unmet.is_empty())
     {

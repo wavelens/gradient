@@ -86,6 +86,29 @@ fn builds_here(shared_build: &str, walked: &str, statuses: &[BuildStatus]) -> St
     )
 }
 
+pub fn cache_miss_can_be_dropped(alias: &str) -> String {
+    format!(
+        "({alias}.probed AND NOT {alias}.cache_available AND {alias}.status IN ({not_started}) \
+         AND {not_in_flight})",
+        not_started = crate::sql::status::build_in(&[
+            BuildStatus::Created,
+            BuildStatus::Queued,
+            BuildStatus::Aborted,
+            BuildStatus::FailedTransient,
+            BuildStatus::Skipped,
+        ]),
+        not_in_flight = crate::scheduling::assignment_record::no_open_assignment_predicate(
+            &crate::scheduling::assignment_record::build_job_key_sql(&format!("{alias}.id"))
+        ),
+    )
+}
+
+/// A later evaluation can clear `probed_at` of an older miss. The dependencies of the build stay
+/// needed after that miss. The build from source does not start before the next probe response.
+pub fn probe_answer_withdrawn(alias: &str) -> String {
+    format!("({alias}.probed AND {alias}.probed_at IS NULL)")
+}
+
 pub fn open_predicate(alias: &str) -> String {
     format!(
         "(NOT {alias}.fetchable AND {alias}.status NOT IN ({failed}))",
@@ -384,9 +407,10 @@ pub fn gates_predicate(alias: &str) -> String {
     AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = {alias}.derivation)
     AND {alias}.wanted
     AND ({alias}.cache_available
-         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present})))"#,
+         OR ({alias}.probed AND {alias}.blocking_deps = 0 AND {drv_present} AND NOT {withdrawn})))"#,
         walked = walked_predicate(alias),
         drv_present = drv_present_predicate(alias),
+        withdrawn = probe_answer_withdrawn(alias),
     )
 }
 
@@ -1072,7 +1096,7 @@ mod tests {
         };
         let shape = gradient_fixtures::shape::shape()
             .evaluation(gradient_entity::ids::EvaluationId::now_v7());
-        let shape = ["1", "4", "5", "6", "9"]
+        let shape = ["1", "4", "5", "6", "9", "a"]
             .into_iter()
             .fold(shape, ready_shape);
         let db = shape
@@ -1090,8 +1114,11 @@ mod tests {
             .job()
             .into_database()
             .await;
-        db.execute("UPDATE derivation_build SET wanted = true, probed = true, blocking_deps = 0")
-            .await;
+        db.execute(
+            "UPDATE derivation_build SET wanted = true, probed = true, probed_at = now(), \
+             blocking_deps = 0",
+        )
+        .await;
         db.execute(&format!(
             "UPDATE derivation_build SET wanted = false WHERE derivation = '{}'; \
              UPDATE derivation_build SET probed = false WHERE derivation = '{}'; \
@@ -1107,6 +1134,11 @@ mod tests {
             "UPDATE derivation_build SET cache_available = true, probed = false, blocking_deps = 5 \
              WHERE derivation = '{}'",
             db.id_of(&path("8")).await,
+        ))
+        .await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET probed_at = NULL WHERE derivation = '{}'",
+            db.id_of(&path("a")).await,
         ))
         .await;
 
