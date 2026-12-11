@@ -3277,6 +3277,7 @@ mod exec_report_tests {
 
     type Recorded = Arc<gradient_util::sync::Mutex<Vec<(String, usize)>>>;
 
+    #[derive(Clone)]
     struct Phases(Recorded);
 
     impl ApplyJobEvent for Phases {
@@ -3348,6 +3349,7 @@ mod exec_report_tests {
 
     type Reports = Arc<gradient_util::sync::Mutex<Vec<String>>>;
 
+    #[derive(Clone)]
     struct ReportRecorder(Reports);
 
     impl ApplyJobEvent for ReportRecorder {
@@ -3751,6 +3753,7 @@ mod eval_shard_request_tests {
     use std::collections::HashSet;
     use std::time::Duration;
 
+    #[derive(Clone)]
     struct NeverFinishingApplyJobEvent;
 
     impl ApplyJobEvent for NeverFinishingApplyJobEvent {

@@ -20,7 +20,7 @@ use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, ExecMetrics, FinishedShard, InputOutcome,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, debug_span, error, info, warn};
 
 use gradient_wire::messages::JobUpdateKind;
@@ -183,7 +183,11 @@ pub(super) struct JobEvents {
 }
 
 impl JobEvents {
-    pub(super) fn spawn(shutdown: &Shutdown, peer_id: &str, handler: impl ApplyJobEvent) -> Self {
+    pub(super) fn spawn(
+        shutdown: &Shutdown,
+        peer_id: &str,
+        handler: impl ApplyJobEvent + Clone,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(JOB_EVENT_QUEUE);
         let drained = shutdown.spawn(drain(rx, peer_id.to_owned(), handler));
         Self {
@@ -265,7 +269,12 @@ impl JobEvents {
     }
 }
 
-async fn drain(mut rx: mpsc::Receiver<QueuedEvent>, peer_id: String, handler: impl ApplyJobEvent) {
+async fn drain(
+    mut rx: mpsc::Receiver<QueuedEvent>,
+    peer_id: String,
+    handler: impl ApplyJobEvent + Clone,
+) {
+    let mut tasks = JoinSet::new();
     let mut held = None;
     loop {
         let next = match held.take() {
@@ -299,7 +308,11 @@ async fn drain(mut rx: mpsc::Receiver<QueuedEvent>, peer_id: String, handler: im
             queue_wait_us = u64::try_from(received.elapsed().as_micros()).unwrap_or(u64::MAX),
         );
         let started = Instant::now();
-        handler.apply(event).instrument(span).await;
+        if matches!(event, JobEvent::Completed { .. } | JobEvent::Failed { .. }) {
+            span.in_scope(|| apply_terminal_event(&mut tasks, handler.clone(), event));
+        } else {
+            handler.apply(event).instrument(span).await;
+        }
         for applied in combined_report_awaited_senders {
             let _ = applied.send(());
         }
@@ -308,8 +321,19 @@ async fn drain(mut rx: mpsc::Receiver<QueuedEvent>, peer_id: String, handler: im
             warn!(%peer_id, %job_id, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX), queued = rx.len(), "job event applied slowly; the graph is behind");
         }
     }
+    while tasks.join_next().await.is_some() {}
 }
 
+fn apply_terminal_event(
+    tasks: &mut JoinSet<()>,
+    handler: impl ApplyJobEvent + Clone,
+    event: JobEvent,
+) {
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move { handler.apply(event).await }.in_current_span());
+}
+
+#[derive(Clone)]
 pub(super) struct SchedulerJobEvents {
     pub scheduler: Arc<Scheduler>,
     pub peer_id: String,
@@ -571,6 +595,7 @@ mod tests {
     use super::*;
     use tokio::sync::{Notify, mpsc::UnboundedSender};
 
+    #[derive(Clone)]
     struct Recording {
         applied: UnboundedSender<String>,
         gate: Arc<Notify>,
@@ -620,6 +645,7 @@ mod tests {
         assert_eq!(update("j").kind(), "update");
     }
 
+    #[derive(Clone)]
     struct Labels(UnboundedSender<String>);
 
     impl ApplyJobEvent for Labels {
@@ -764,6 +790,7 @@ mod tests {
             .expect("the apply sends the signal");
     }
 
+    #[derive(Clone)]
     struct GatedRecordingApplyJobEvent {
         applied: UnboundedSender<&'static str>,
         gate: Arc<Notify>,
@@ -877,6 +904,91 @@ mod tests {
             events.queued_finishes.0.lock().is_empty(),
             "A failed finish must not leave the shard held by the job."
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct FlushGatedRecording {
+        applied_event_labels: Arc<Mutex<Vec<String>>>,
+        label_recorded: Arc<Notify>,
+    }
+
+    impl ApplyJobEvent for FlushGatedRecording {
+        async fn apply(&self, event: JobEvent) {
+            let label = format!("{} {}", event.kind(), event.job_id());
+            match event {
+                JobEvent::Completed { logs_flushed, .. }
+                | JobEvent::Failed { logs_flushed, .. } => {
+                    let _ = logs_flushed.await;
+                }
+                _ => tokio::task::yield_now().await,
+            }
+            self.applied_event_labels.lock().push(label);
+            self.label_recorded.notify_waiters();
+        }
+    }
+
+    impl FlushGatedRecording {
+        fn applied(&self) -> Vec<String> {
+            self.applied_event_labels.lock().clone()
+        }
+
+        async fn wait_for(&self, count: usize) {
+            let reached = async {
+                loop {
+                    let recorded = self.label_recorded.notified();
+                    if self.applied_event_labels.lock().len() >= count {
+                        return;
+                    }
+                    recorded.await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(1), reached)
+                .await
+                .expect("the events were applied");
+        }
+    }
+
+    fn spawn_lane_with_recorder() -> (JobEvents, FlushGatedRecording) {
+        let recording = FlushGatedRecording::default();
+        let lane = JobEvents::spawn(&Shutdown::new(), "w1", recording.clone());
+        (lane, recording)
+    }
+
+    fn completed(job_id: &str, logs_flushed: oneshot::Receiver<()>) -> JobEvent {
+        JobEvent::Completed {
+            job_id: job_id.to_owned(),
+            assignment_id: DispatchedJobId::now_v7(),
+            report: ReportedTimeline::received(Vec::new(), 0),
+            logs_flushed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_job_waiting_for_its_log_flush_does_not_delay_another_job() {
+        let (mut lane, recording) = spawn_lane_with_recorder();
+        let (flush_a_tx, flush_a_rx) = oneshot::channel();
+
+        lane.push(completed("job-a", flush_a_rx)).await;
+        lane.push(update("job-b")).await;
+        recording.wait_for(1).await;
+        assert_eq!(recording.applied(), vec!["update job-b"]);
+
+        flush_a_tx.send(()).unwrap();
+        lane.finish().await;
+        assert_eq!(recording.applied(), vec!["update job-b", "completed job-a"]);
+    }
+
+    #[tokio::test]
+    async fn a_jobs_own_updates_are_applied_before_its_completion() {
+        let (mut lane, recording) = spawn_lane_with_recorder();
+        let (flush_a_tx, flush_a_rx) = oneshot::channel();
+        flush_a_tx.send(()).unwrap();
+
+        lane.push(update("job-a")).await;
+        lane.push(completed("job-a", flush_a_rx)).await;
+        lane.finish().await;
+
+        assert_eq!(recording.applied(), vec!["update job-a", "completed job-a"]);
     }
 
     #[tokio::test]
