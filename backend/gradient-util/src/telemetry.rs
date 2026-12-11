@@ -48,6 +48,7 @@ pub mod metric {
     pub const WORKER_ASSIGNED_JOB_TIME_MS: &str = "worker.assigned_job_time_ms";
     pub const WORKER_FULL_LOAD_TIME_MS: &str = "worker.full_load_time_ms";
     pub const GRAPH_TRANSACTION_MS: &str = "graph.transaction_ms";
+    pub const GRAPH_WRITER_MESSAGES_RECEIVED: &str = "graph.writer_messages_received";
     pub const GRAPH_TRANSACTION_RETRIES: &str = "graph.transaction_retries";
     pub const GRAPH_LOCK_TIMEOUTS: &str = "graph.lock_timeouts";
     pub const SCHEDULER_MESSAGE_MS: &str = "scheduler.message_ms";

@@ -1857,3 +1857,37 @@ async fn m15_an_output_report_of_a_closed_dispatch_is_ignored() {
     );
     case.finish().await;
 }
+
+fn received_claim_cluster_messages() -> i64 {
+    gradient_util::telemetry::STATS
+        .snapshot()
+        .into_iter()
+        .filter(|(key, _)| {
+            key.metric == gradient_util::telemetry::metric::GRAPH_WRITER_MESSAGES_RECEIVED
+                && key.label == "claim_cluster"
+        })
+        .map(|(_, agg)| agg.count)
+        .sum()
+}
+
+#[tokio::test]
+async fn every_received_graph_message_is_counted_once() {
+    let case = Case::start(shape().evaluation(EvaluationId::now_v7())).await;
+    let before = received_claim_cluster_messages();
+
+    for _ in 0..3 {
+        let claim = crate::messages::ClusterClaim {
+            cluster: gradient_entity::ids::ClusterJobId::now_v7(),
+            attempt: gradient_entity::ids::ClusterAttemptId::now_v7(),
+            now: gradient_types::now(),
+            members: Vec::new(),
+        };
+        case.graph
+            .claim_cluster(claim)
+            .await
+            .expect("the graph writer answers the empty claim");
+    }
+
+    assert_eq!(received_claim_cluster_messages() - before, 3);
+    case.finish().await;
+}

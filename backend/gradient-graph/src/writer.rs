@@ -174,6 +174,29 @@ pub enum GraphMsg {
     RunNextMaintenanceUnit,
 }
 
+impl GraphMsg {
+    fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Record(..) => "record",
+            Self::UpstreamHits(..) => "upstream_hits",
+            Self::UpstreamProbed(..) => "upstream_probed",
+            Self::CommitNar(..) => "commit_nar",
+            Self::CachedNarAddedToStore(..) => "nar_added_to_store",
+            Self::Transition(..) => "transition",
+            Self::Requeue(..) => "requeue",
+            Self::Demote(..) => "demote",
+            Self::Gc(..) => "gc",
+            Self::ClaimBuildBatch { .. } => "claim_build_batch",
+            Self::ClaimClusterAttempt { .. } => "claim_cluster",
+            Self::BuildStarted(..) => "build_started",
+            Self::BuildOutput(..) => "build_output",
+            Self::BuildCompleted(..) => "build_completed",
+            Self::Flush => "flush",
+            Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
+        }
+    }
+}
+
 pub struct GraphArgs {
     pub ctx: DbContext,
     pub health: Option<Arc<SupervisorHealth>>,
@@ -257,6 +280,11 @@ impl Actor for GraphWriter {
         msg: Self::Msg,
         st: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
+        STATS.record(
+            metric::GRAPH_WRITER_MESSAGES_RECEIVED,
+            msg.metric_label(),
+            1.0,
+        );
         handle_graph_message(myself, msg, st).await
     }
 }
