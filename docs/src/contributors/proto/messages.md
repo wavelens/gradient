@@ -37,6 +37,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `CacheError` | Cache state unknown. The worker will retry | `query_id`, `message` |
 | `UploadGrant` | Upload admission: skip, passthrough (with resume offset), presigned PUT or multipart | `request_id`, `target` |
 | `UploadCommitted` | Upload outcome: ok, retry or rejected | `request_id`, `outcome` |
+| `UploadPathResults` | Reply to `UploadOutputs`: the paths that the server did not store, with the reason for each. Server versions since 75 store all other paths. | `request_id`, `rejected` |
 | `ImportResult` | Reply to `ImportRequest`, sent after the imported derivations finished: completed, failed with the build, or unknown | `job_id`, `request_id`, `outcome` |
 | `InputResult` | Reply to `InputRequest`: the fetch answer with the store path, or the download error | `job_id`, `request_id`, `outcome` |
 | `InputProgress` | Download bytes of the input fetch an `InputRequest` waits for | `job_id`, `request_id`, `bytes_done`, `bytes_total` |
@@ -82,6 +83,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `UploadChunk` (bulk) | Streams upload bytes through the server | `request_id`, `data`, `offset`, `is_final` |
 | `UploadFinished` | Marks an upload done and carries NAR metadata | `request_id`, `metadata` |
 | `UploadCancel` | Cancels an upload in progress | `request_id` |
+| `UploadOutputs` (bulk) | Upload compressed output NARs in one message. Each NAR: 1 MiB limit. Whole message: 4 MiB limit (since 75). | `job_id`, `request_id`, `nars` |
 | `ImportRequest` | Builds the given derivations now, because the evaluation needs them | `job_id`, `request_id`, `drv_paths` |
 | `InputRequest` | Asks for an input missing from the store and the cache, because the evaluation needs the input | `job_id`, `request_id`, `request` |
 | `InputFetchProgress` | Reports download bytes of a `FetchInput` | `fetch_id`, `bytes_done`, `bytes_total` |

@@ -102,6 +102,11 @@ pub(super) fn inbound_message(
             ..
         } => paths.path(store_path)?,
         ClientMessage::EvalSourceReady { store_path, .. } => paths.path(store_path)?,
+        ClientMessage::UploadOutputs { nars, .. } => {
+            for nar in nars {
+                paths.path(&mut nar.store_path)?;
+            }
+        }
         ClientMessage::InputRequest { request, .. } => paths.json_store_path(request)?,
         ClientMessage::InputFetched {
             outcome: InputOutcome::Fetched { response },
@@ -288,6 +293,11 @@ fn outbound_fields(
             ..
         } => paths.paths(&mut shard.drv_paths)?,
         ServerMessage::FetchInput { request, .. } => paths.json_store_path(request)?,
+        ServerMessage::UploadPathResults { rejected, .. } => {
+            for (store_path, _) in rejected {
+                paths.path(store_path)?;
+            }
+        }
         ServerMessage::InputResult {
             outcome: InputOutcome::Fetched { response },
             ..

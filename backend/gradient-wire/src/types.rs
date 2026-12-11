@@ -497,6 +497,13 @@ pub struct CompressedNar {
 }
 
 #[derive(Proto, Debug, Clone, PartialEq)]
+pub struct UploadedNar {
+    pub store_path: String,
+    pub data: bytes::Bytes,
+    pub metadata: NarUploadMetadata,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq)]
 pub struct RequiredPath {
     pub path: String,
     pub cache_info: Option<CacheInfo>,

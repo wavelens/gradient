@@ -823,6 +823,17 @@ impl<'a> InboundContext<'a> {
                     .await;
                 true
             }
+            ClientMessage::UploadOutputs {
+                job_id,
+                request_id,
+                nars,
+            } => {
+                if let Some(mapper) = mapper {
+                    self.on_upload_outputs(job_id, request_id, nars, mapper, uploads)
+                        .await;
+                }
+                true
+            }
             ClientMessage::LogChunk { job_id, data } => {
                 self.on_log_chunk(&job_id, &data).await;
                 true
@@ -1007,7 +1018,8 @@ impl<'a> InboundContext<'a> {
             | ClientMessage::EvalSourceReady { job_id, .. }
             | ClientMessage::ImportRequest { job_id, .. }
             | ClientMessage::InputRequest { job_id, .. }
-            | ClientMessage::UploadRequest { job_id, .. } => {
+            | ClientMessage::UploadRequest { job_id, .. }
+            | ClientMessage::UploadOutputs { job_id, .. } => {
                 let project = self.active.session_project(job_id);
                 if project.is_none() {
                     refuse(self.writer, &msg, "the job does not resolve to a project").await;

@@ -487,7 +487,9 @@ impl MessageLoopState {
             ServerMessage::CacheError { query_id, message } => {
                 self.on_cache_error(query_id, message);
             }
-            msg @ (ServerMessage::UploadGrant { .. } | ServerMessage::UploadCommitted { .. }) => {
+            msg @ (ServerMessage::UploadGrant { .. }
+            | ServerMessage::UploadCommitted { .. }
+            | ServerMessage::UploadPathResults { .. }) => {
                 self.jobs.uploads.deliver(msg);
             }
             ServerMessage::KnownDerivations { query_id, known } => {

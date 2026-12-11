@@ -7,6 +7,7 @@
 mod commit;
 mod output_bytes;
 mod table;
+mod upload_outputs;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -23,24 +24,27 @@ use gradient_storage::eval_cache_segment::{
     CheckedEvalCacheFingerprint, SEGMENT_MAX_BYTES, eval_cache_segment_key,
 };
 use gradient_storage::{PartialStore, StorageTarget, exec_output_key, upload_lease};
-use gradient_types::StorePath;
 use gradient_types::exec::{ContinueFileError, MAX_CONTINUE_FILE_BYTES};
 use gradient_types::ids::{CacheId, ProjectId};
+use gradient_types::{StorePath, StorePathMapper};
 use gradient_wire::messages::ServerMessage;
 use gradient_wire::types::{
-    CONTINUE_OUTPUT, GrantTarget, UploadMetadata, UploadObject, UploadOutcome, check_output_path,
+    CONTINUE_OUTPUT, GrantTarget, UploadMetadata, UploadObject, UploadOutcome, UploadedNar,
+    check_output_path,
 };
 use sha2::{Digest, Sha256};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::inbound::InboundContext;
-use super::socket::send_server_msg;
+use super::socket::{ProtoWriter, send_server_msg};
+use super::store_paths::outbound_message;
 use output_bytes::{InFlightOutputBytes, OutputByteReservation};
 pub(super) use table::{
     Granted, Lease, Queued, TemporaryNarUploadObject, Transfer, UploadTable,
     UploadedStorePathDeriverChoice,
 };
+pub(super) use upload_outputs::reject_outputs_with_reason;
 
 pub(super) struct UploadSession {
     pub admission: AdmissionSession,
@@ -533,6 +537,47 @@ impl InboundContext<'_> {
         self.handles.db.shutdown.spawn(commit::run(c));
     }
 
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub(super) async fn on_upload_outputs(
+        &mut self,
+        job_id: String,
+        request_id: u64,
+        nars: Vec<UploadedNar>,
+        mapper: StorePathMapper,
+        uploads: &mut UploadSession,
+    ) {
+        let writer = self.writer.clone();
+        let Some(project) = self.active.session_project(&job_id) else {
+            let reason = format!("This session does not run job {job_id}.");
+            let rejected = reject_outputs_with_reason(&nars, &reason);
+            return send_upload_path_results(&writer, request_id, rejected, &mapper).await;
+        };
+        let (nars, mut rejected) = upload_outputs::select_nars_by_size(nars);
+        let mut admitted = Vec::with_capacity(nars.len());
+        for nar in nars {
+            let size = nar.data.len() as u64;
+            match self
+                .admit_nar_upload_by_declared_size(&job_id, project, size, uploads)
+                .await
+            {
+                Some(refusal) => rejected.extend(
+                    upload_outputs::rejection_reason(refusal)
+                        .map(|reason| (nar.store_path, reason)),
+                ),
+                None => admitted.push(nar),
+            }
+        }
+        let task = upload_outputs::UploadTask {
+            handles: self.handles.clone(),
+            active: self.active.clone(),
+            peer_id: self.peer_id.to_owned(),
+        };
+        self.handles.db.shutdown.spawn(async move {
+            rejected.extend(task.verify_and_store_nars(&job_id, admitted).await);
+            send_upload_path_results(&writer, request_id, rejected, &mapper).await;
+        });
+    }
+
     pub(super) async fn on_upload_cancel(&mut self, request_id: u64, uploads: &mut UploadSession) {
         uploads.admission.cancel(request_id);
         if let Some(granted) = uploads.table.remove(request_id) {
@@ -635,6 +680,19 @@ impl InboundContext<'_> {
     async fn abandon(&self, granted: Granted) {
         abandon_transfer(&self.handles.db, granted).await;
     }
+}
+
+async fn send_upload_path_results(
+    writer: &ProtoWriter,
+    request_id: u64,
+    rejected: Vec<(String, String)>,
+    mapper: &StorePathMapper,
+) {
+    let results = ServerMessage::UploadPathResults {
+        request_id,
+        rejected,
+    };
+    let _ = send_server_msg(writer, &outbound_message(results, mapper)).await;
 }
 
 pub(super) async fn abandon_transfer(db: &DbContext, granted: Granted) {

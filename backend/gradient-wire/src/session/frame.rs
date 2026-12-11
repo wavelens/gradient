@@ -126,6 +126,7 @@ impl WireMessage for ClientMessage {
         matches!(
             self,
             ClientMessage::UploadChunk { .. }
+                | ClientMessage::UploadOutputs { .. }
                 | ClientMessage::NarRequestResume { .. }
                 | ClientMessage::LogChunk { .. }
                 | ClientMessage::JobCompleted { .. }

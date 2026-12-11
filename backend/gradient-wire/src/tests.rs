@@ -1545,3 +1545,55 @@ fn nar_batch_round_trips_from_job_limits_since() {
     assert!(WireMessage::is_bulk(&batch));
     assert_eq!(MAX_NAR_SIZE_IN_MULTI_NAR, 1024 * 1024);
 }
+
+#[test]
+fn upload_outputs_round_trip_from_job_limits_since() {
+    use crate::codec::{EncodeError, from_bytes, to_bytes};
+    use crate::messages::{ClientMessage, NarUploadMetadata, ServerMessage, UploadedNar};
+    use crate::{JOB_LIMITS_SINCE, WireMessage};
+
+    let since = JOB_LIMITS_SINCE;
+    let upload = ClientMessage::UploadOutputs {
+        job_id: "build:b".into(),
+        request_id: 7,
+        nars: vec![UploadedNar {
+            store_path: "/nix/store/a-x".into(),
+            data: bytes::Bytes::from_static(b"zstd"),
+            metadata: NarUploadMetadata {
+                file_hash: "sha256:f".into(),
+                file_size: 4,
+                nar_size: 8,
+                nar_hash: "sha256:n".into(),
+                references: vec!["/nix/store/b-y".into()],
+                deriver: None,
+                ca: None,
+                multipart: None,
+            },
+        }],
+    };
+    let results = ServerMessage::UploadPathResults {
+        request_id: 7,
+        rejected: vec![("/nix/store/a-x".into(), "bad hash".into())],
+    };
+
+    assert_eq!(
+        from_bytes::<ClientMessage>(to_bytes(&upload, since).unwrap(), since).unwrap(),
+        upload
+    );
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&results, since).unwrap(), since).unwrap(),
+        results
+    );
+    assert!(matches!(
+        to_bytes(&upload, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert!(matches!(
+        to_bytes(&results, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert_eq!(upload.job_id(), Some("build:b"));
+    assert_eq!(upload.variant_name(), "UploadOutputs");
+    assert_eq!(results.variant_name(), "UploadPathResults");
+    assert!(WireMessage::is_bulk(&upload));
+}

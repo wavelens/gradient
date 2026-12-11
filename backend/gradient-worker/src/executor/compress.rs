@@ -13,17 +13,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use gradient_util::store_path::nix_store_path;
-use gradient_wire::messages::{BuildProgressPhase, BuildStage, CachedPath};
+use gradient_wire::messages::{
+    BuildProgressPhase, BuildStage, CachedPath, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES,
+    chunk_by_encoded_size,
+};
+use gradient_wire::types::UploadedNar as BundledNar;
 
 use super::NarUpload;
 use crate::proto::job::JobUpdater;
 use crate::proto::progress::{BuildProgressSink, Progress, Tally, report_during};
-use gradient_worker_client::nar::{NarSource, PathMeta, PathMetaSource, UploadedNar};
+use gradient_worker_client::nar::{
+    NarSource, PathMeta, PathMetaSource, UploadedNar, read_compress_nar,
+};
 
 pub(crate) struct OutputNar<'a> {
     pub build_id: String,
     pub store_path: String,
     pub source: NarSource<'a>,
+}
+
+pub(crate) struct CompressedOutput<'a> {
+    pub fallback_upload: NarUpload<'a>,
+    pub nar_upload: BundledNar,
 }
 
 pub async fn push_outputs(
@@ -48,13 +59,145 @@ pub async fn push_outputs(
         .collect();
     let uploaded = report_during(
         &mut progress,
-        super::upload_all(updater, uploads, Some(abort)),
+        upload_job_outputs(updater, uploads, &resolved, abort),
     )
     .await;
     for build in &mut progress {
         build.finish().await;
     }
     uploaded
+}
+
+async fn upload_job_outputs(
+    updater: &JobUpdater,
+    uploads: Vec<NarUpload<'_>>,
+    resolved: &ResolvedMeta,
+    abort: &super::AbortSignal,
+) -> Result<UploadedNar> {
+    let (small, mut single) = split_small_uploads(updater, uploads, resolved);
+    let mut uploaded = UploadedNar::default();
+    for group in chunk_by_encoded_size(small, MAX_PROTO_BATCH_BYTES, |(nar_size, _)| {
+        usize::try_from(*nar_size).unwrap_or(usize::MAX)
+    }) {
+        abort.check()?;
+        let (compressed, uncompressed) = split_outputs_for_compression(group).await;
+        single.extend(uncompressed);
+        let sent = sum_uploaded_sizes(&compressed);
+        let rest = upload_small_outputs_together(updater, compressed).await?;
+        let kept = sum_uploaded_sizes(&rest);
+        uploaded += UploadedNar {
+            nar_size: sent.nar_size - kept.nar_size,
+            file_size: sent.file_size - kept.file_size,
+        };
+        single.extend(rest.into_iter().map(|output| output.fallback_upload));
+    }
+    uploaded += super::upload_all(updater, single, Some(abort)).await?;
+    Ok(uploaded)
+}
+
+fn split_small_uploads<'a>(
+    updater: &JobUpdater,
+    uploads: Vec<NarUpload<'a>>,
+    resolved: &ResolvedMeta,
+) -> (Vec<(u64, NarUpload<'a>)>, Vec<NarUpload<'a>>) {
+    if !updater.supports_multi_nar_requests() {
+        return (Vec::new(), uploads);
+    }
+    let mut small = Vec::new();
+    let mut single = Vec::new();
+    for upload in uploads {
+        let nar_size = upload
+            .source
+            .nar_size()
+            .or_else(|| resolved.nar_size(&upload.cached.path));
+        match nar_size {
+            Some(nar_size) if nar_size <= MAX_NAR_SIZE_IN_MULTI_NAR => {
+                small.push((nar_size, upload));
+            }
+            _ => single.push(upload),
+        }
+    }
+    (small, single)
+}
+
+async fn split_outputs_for_compression(
+    uploads: Vec<(u64, NarUpload<'_>)>,
+) -> (Vec<CompressedOutput<'_>>, Vec<NarUpload<'_>>) {
+    let mut compressed = Vec::new();
+    let mut uncompressed = Vec::new();
+    for (_, upload) in uploads {
+        match read_compress_nar(&upload.cached.path, &upload.source).await {
+            Ok(nar_upload) => compressed.push(CompressedOutput {
+                fallback_upload: upload,
+                nar_upload,
+            }),
+            Err(e) => {
+                tracing::debug!(store_path = %upload.cached.path, error = %e, "compressing a small output failed");
+                uncompressed.push(upload);
+            }
+        }
+    }
+    (compressed, uncompressed)
+}
+
+fn sum_uploaded_sizes(outputs: &[CompressedOutput<'_>]) -> UploadedNar {
+    let mut total = UploadedNar::default();
+    for output in outputs {
+        total += UploadedNar {
+            nar_size: output.nar_upload.metadata.nar_size,
+            file_size: output.nar_upload.metadata.file_size,
+        };
+    }
+    total
+}
+
+pub(crate) async fn upload_small_outputs_together<'a>(
+    updater: &JobUpdater,
+    outputs: Vec<CompressedOutput<'a>>,
+) -> Result<Vec<CompressedOutput<'a>>> {
+    if !updater.supports_multi_nar_requests() {
+        return Ok(outputs);
+    }
+    let (small, mut rest): (Vec<_>, Vec<_>) = outputs.into_iter().partition(|output| {
+        output.nar_upload.metadata.nar_size <= MAX_NAR_SIZE_IN_MULTI_NAR
+            && output.nar_upload.data.len() as u64 <= MAX_NAR_SIZE_IN_MULTI_NAR
+    });
+    for group in chunk_by_encoded_size(small, MAX_PROTO_BATCH_BYTES, |output| {
+        let nar = &output.nar_upload;
+        nar.data.len()
+            + nar.store_path.len()
+            + nar
+                .metadata
+                .references
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+    }) {
+        let nars = group
+            .iter()
+            .map(|output| output.nar_upload.clone())
+            .collect();
+        let rejected: HashMap<String, String> = updater
+            .uploads
+            .upload_outputs(&updater.job_id, nars)
+            .await?
+            .into_iter()
+            .collect();
+        for output in group {
+            let nar = &output.nar_upload;
+            match rejected.get(&nar.store_path) {
+                Some(reason) => {
+                    tracing::warn!(store_path = %nar.store_path, %reason, "The server does not store the bundled output. The worker can upload that output on its own.");
+                    rest.push(output);
+                }
+                None => output
+                    .fallback_upload
+                    .tally
+                    .count_transfer(nar.metadata.nar_size),
+            }
+        }
+    }
+    Ok(rest)
 }
 
 type Pending<'a> = Vec<(CachedPath, OutputNar<'a>)>;
@@ -219,7 +362,10 @@ mod tests {
 
     use gradient_test_support::prelude::MockProtoServer;
     use gradient_util::sync::Mutex;
-    use gradient_wire::messages::{CachedPath, ClientMessage, ServerMessage};
+    use gradient_wire::messages::{
+        CachedPath, ClientMessage, JOB_LIMITS_SINCE, MAX_NAR_SIZE_IN_MULTI_NAR, PROTO_VERSIONS,
+        ServerMessage,
+    };
     use gradient_wire::types::{GrantTarget, UploadObject, UploadOutcome};
 
     use crate::executor::timeline::JobTimeline;
@@ -230,11 +376,11 @@ mod tests {
     use gradient_worker_client::correlation::{
         AssignmentHandle, CacheWaiters, deliver_cache_reply,
     };
-    use gradient_worker_client::nar::NarSource;
+    use gradient_worker_client::nar::{NarSource, read_compress_nar};
     use gradient_worker_client::nar_recv::NarReceiver;
     use gradient_worker_client::upload::UploadClient;
 
-    use super::{OutputNar, push_outputs};
+    use super::{CompressedOutput, OutputNar, push_outputs, upload_small_outputs_together};
 
     fn uncached(path: &str) -> CachedPath {
         CachedPath {
@@ -391,7 +537,9 @@ mod tests {
         let url = server.url().to_owned();
         let cached_for_server = cached.clone();
         let server_task = tokio::spawn(async move {
-            let mut sc = server.accept().await;
+            let mut sc = server
+                .accept_worker_websocket_with_max_protocol_version(JOB_LIMITS_SINCE - 1)
+                .await;
             let mut queried: Vec<String> = Vec::new();
             let mut opened: Vec<String> = Vec::new();
             loop {
@@ -658,7 +806,9 @@ mod tests {
         let received_upload_store_paths: Arc<Mutex<Vec<String>>> = Arc::default();
         let received_by_server = received_upload_store_paths.clone();
         let server_task = tokio::spawn(async move {
-            let mut sc = server.accept().await;
+            let mut sc = server
+                .accept_worker_websocket_with_max_protocol_version(JOB_LIMITS_SINCE - 1)
+                .await;
             loop {
                 match sc.recv().await.unwrap() {
                     ClientMessage::CacheQuery {
@@ -782,6 +932,13 @@ mod tests {
                         })
                         .await
                         .unwrap(),
+                    ClientMessage::UploadOutputs { request_id, .. } => sc
+                        .send(ServerMessage::UploadPathResults {
+                            request_id,
+                            rejected: vec![],
+                        })
+                        .await
+                        .unwrap(),
                     ClientMessage::BuildProgress {
                         build_id,
                         phase,
@@ -845,6 +1002,118 @@ mod tests {
             ]
         );
         pump.abort();
+    }
+
+    async fn compressed_output(name: &str, nar_len: usize) -> CompressedOutput<'static> {
+        let path = format!("/nix/store/{}-{name}", "s".repeat(32));
+        let source = NarSource::Raw {
+            nar: vec![7u8; nar_len],
+            references: vec![],
+            deriver: None,
+            ca: None,
+        };
+        let nar_upload = read_compress_nar(&path, &source).await.unwrap();
+        CompressedOutput {
+            fallback_upload: crate::executor::NarUpload {
+                cached: uncached(&path),
+                source,
+                tally: Default::default(),
+            },
+            nar_upload,
+        }
+    }
+
+    async fn upload_with_server_capped_at(
+        max_protocol_version: u16,
+        outputs: Vec<CompressedOutput<'static>>,
+    ) -> (Vec<String>, Vec<&'static str>) {
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let received: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let received_by_server = received.clone();
+        let server_task = tokio::spawn(async move {
+            let mut sc = server
+                .accept_worker_websocket_with_max_protocol_version(max_protocol_version)
+                .await;
+            while let Ok(msg) = sc.recv().await {
+                received_by_server.lock().push(msg.variant_name());
+                if let ClientMessage::UploadOutputs { request_id, .. } = msg {
+                    sc.send(ServerMessage::UploadPathResults {
+                        request_id,
+                        rejected: vec![],
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let conn = ProtoConnection::open(&url).await.unwrap();
+        let (writer, reader, _flush) = conn.split();
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(writer.clone()), 8);
+        let cache_waiters: CacheWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let updater = updater(
+            "job-bundled-outputs",
+            writer,
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let pump = pump(reader, cache_waiters, uploads);
+
+        let rest = upload_small_outputs_together(&updater, outputs)
+            .await
+            .unwrap();
+
+        server_task.abort();
+        pump.abort();
+        let rest = rest
+            .into_iter()
+            .map(|output| output.nar_upload.store_path)
+            .collect();
+        let received = received.lock().clone();
+        (rest, received)
+    }
+
+    fn count_of(received: &[&str], variant: &str) -> usize {
+        received.iter().filter(|name| **name == variant).count()
+    }
+
+    #[tokio::test]
+    async fn outputs_up_to_1_mib_use_one_message_and_larger_ones_the_grant() {
+        let small_a = compressed_output("small-a", 1024).await;
+        let small_b = compressed_output(
+            "small-b",
+            usize::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap(),
+        )
+        .await;
+        let big = compressed_output(
+            "big",
+            2 * usize::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap(),
+        )
+        .await;
+        let big_path = big.nar_upload.store_path.clone();
+
+        let (rest, received) =
+            upload_with_server_capped_at(*PROTO_VERSIONS.end(), vec![small_a, big, small_b]).await;
+
+        assert_eq!(count_of(&received, "UploadOutputs"), 1);
+        assert_eq!(count_of(&received, "UploadRequest"), 0);
+        assert_eq!(rest, vec![big_path]);
+    }
+
+    #[tokio::test]
+    async fn an_older_server_gets_every_output_through_the_upload_grant() {
+        let small_a = compressed_output("small-a", 1024).await;
+        let small_b = compressed_output("small-b", 2048).await;
+        let expected = vec![
+            small_a.nar_upload.store_path.clone(),
+            small_b.nar_upload.store_path.clone(),
+        ];
+
+        let (rest, received) = upload_with_server_capped_at(69, vec![small_a, small_b]).await;
+
+        assert_eq!(count_of(&received, "UploadOutputs"), 0);
+        assert_eq!(rest, expected);
     }
 
     #[tokio::test]

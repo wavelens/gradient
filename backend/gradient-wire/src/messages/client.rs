@@ -13,7 +13,8 @@ use crate::types::{
     BuildFailureKind, BuildMetrics, BuildProgressPhase, ClusterAddress, EvalMessageLevel,
     EvalProgress, EvalShardSpec, ExecInventory, FinishedShard, GitSshHostKeyObservation,
     GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan, JobUpdateKind, QueryMode,
-    RunningAssignment, UploadMetadata, UploadObject, VmStateKind, WorkerReportAssignment,
+    RunningAssignment, UploadMetadata, UploadObject, UploadedNar, VmStateKind,
+    WorkerReportAssignment,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -301,6 +302,13 @@ pub enum ClientMessage {
         job_id: String,
         paths: Vec<String>,
     },
+
+    #[proto(75)]
+    UploadOutputs {
+        job_id: String,
+        request_id: u64,
+        nars: Vec<UploadedNar>,
+    },
 }
 
 impl ClientMessage {
@@ -321,6 +329,7 @@ impl ClientMessage {
             | ClientMessage::EvalMessage { job_id, .. }
             | ClientMessage::QueryKnownDerivations { job_id, .. }
             | ClientMessage::UploadRequest { job_id, .. }
+            | ClientMessage::UploadOutputs { job_id, .. }
             | ClientMessage::ImportRequest { job_id, .. }
             | ClientMessage::InputRequest { job_id, .. }
             | ClientMessage::EvalSourceReady { job_id, .. }
@@ -380,6 +389,7 @@ impl ClientMessage {
             }
             ClientMessage::ExecMetrics { .. } => "ExecMetrics",
             ClientMessage::NarBatchRequest { .. } => "NarBatchRequest",
+            ClientMessage::UploadOutputs { .. } => "UploadOutputs",
         }
     }
 

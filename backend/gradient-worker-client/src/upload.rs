@@ -13,7 +13,7 @@ use gradient_wire::messages::{
     ClientMessage, SMALL_UPLOADS_IN_FLIGHT, ServerMessage, is_small_upload,
 };
 use gradient_wire::session::frame::BULK_CHUNK_SIZE;
-use gradient_wire::types::{GrantTarget, UploadMetadata, UploadObject, UploadOutcome};
+use gradient_wire::types::{GrantTarget, UploadMetadata, UploadObject, UploadOutcome, UploadedNar};
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -27,10 +27,13 @@ struct Waiter {
     outcome: Option<oneshot::Sender<UploadOutcome>>,
 }
 
+type RejectedPathSender = oneshot::Sender<Vec<(String, String)>>;
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
     waiters: HashMap<u64, Waiter>,
+    result_waiters: HashMap<u64, (String, RejectedPathSender)>,
     jobs: HashMap<String, Weak<Semaphore>>,
 }
 
@@ -95,6 +98,14 @@ impl UploadClient {
                     let _ = tx.send(outcome);
                 }
             }
+            ServerMessage::UploadPathResults {
+                request_id,
+                rejected,
+            } => {
+                if let Some((_, tx)) = inner.result_waiters.remove(&request_id) {
+                    let _ = tx.send(rejected);
+                }
+            }
             _ => {}
         }
     }
@@ -122,6 +133,7 @@ impl UploadClient {
                 .map(|(id, _)| *id)
                 .collect();
             inner.waiters.retain(|_, w| w.job_id != job_id);
+            inner.result_waiters.retain(|_, (job, _)| job != job_id);
             ids
         };
         for request_id in ids {
@@ -133,7 +145,52 @@ impl UploadClient {
     }
 
     pub fn forget_job(&self, job_id: &str) {
-        self.inner.lock().waiters.retain(|_, w| w.job_id != job_id);
+        let mut inner = self.inner.lock();
+        inner.waiters.retain(|_, w| w.job_id != job_id);
+        inner.result_waiters.retain(|_, (job, _)| job != job_id);
+    }
+
+    pub async fn upload_outputs(
+        &self,
+        job_id: &str,
+        nars: Vec<UploadedNar>,
+    ) -> Result<Vec<(String, String)>> {
+        let session = self.writer.attached().await;
+        let (tx, rx) = oneshot::channel();
+        let request_id = {
+            let mut inner = self.inner.lock();
+            inner.next_id += 1;
+            let id = inner.next_id;
+            inner.result_waiters.insert(id, (job_id.to_owned(), tx));
+            id
+        };
+        let store_paths: Vec<String> = nars.iter().map(|nar| nar.store_path.clone()).collect();
+        let upload = ClientMessage::UploadOutputs {
+            job_id: job_id.to_owned(),
+            request_id,
+            nars,
+        };
+        let answered = if self.writer.send_now(upload).await.is_ok() {
+            tokio::select! {
+                biased;
+                rejected = rx => Some(rejected.context("upload cancelled before its results")?),
+                () = self.writer.lost(session) => None,
+            }
+        } else {
+            None
+        };
+        self.inner.lock().result_waiters.remove(&request_id);
+        Ok(answered.unwrap_or_else(|| {
+            store_paths
+                .into_iter()
+                .map(|path| {
+                    (
+                        path,
+                        "the session to the server ended before the server answered".to_owned(),
+                    )
+                })
+                .collect()
+        }))
     }
 
     fn register(

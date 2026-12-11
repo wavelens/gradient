@@ -9,6 +9,7 @@ use gradient_wire::types::{EvalCachePullOutcome, ImportOutcome, InputOutcome, Up
 use tracing::warn;
 
 use super::socket::{ProtoWriter, send_server_msg};
+use super::upload::reject_outputs_with_reason;
 
 fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<Vec<ServerMessage>> {
     let replies = match msg {
@@ -37,6 +38,12 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
                 outcome: UploadOutcome::Rejected { reason: message },
             }]
         }
+        ClientMessage::UploadOutputs {
+            request_id, nars, ..
+        } => vec![ServerMessage::UploadPathResults {
+            request_id: *request_id,
+            rejected: reject_outputs_with_reason(nars, &message),
+        }],
         ClientMessage::EvalCachePull { job_id, .. } => vec![ServerMessage::EvalCachePullResult {
             job_id: job_id.clone(),
             outcome: EvalCachePullOutcome::Miss,
@@ -189,6 +196,30 @@ mod tests {
                 request_id: 7,
                 outcome: UploadOutcome::Rejected { .. }
             }]
+        ));
+
+        let outputs = ClientMessage::UploadOutputs {
+            job_id: "j1".into(),
+            request_id: 8,
+            nars: vec![gradient_wire::types::UploadedNar {
+                store_path: "/nix/store/a".into(),
+                data: bytes::Bytes::new(),
+                metadata: gradient_wire::types::NarUploadMetadata {
+                    file_hash: String::new(),
+                    file_size: 0,
+                    nar_size: 0,
+                    nar_hash: String::new(),
+                    references: Vec::new(),
+                    deriver: None,
+                    ca: None,
+                    multipart: None,
+                },
+            }],
+        };
+        assert!(matches!(
+            refusal(&outputs, "no job").as_slice(),
+            [ServerMessage::UploadPathResults { request_id: 8, rejected }]
+                if rejected.len() == 1 && rejected[0].0 == "/nix/store/a"
         ));
 
         let import = ClientMessage::ImportRequest {

@@ -22,7 +22,7 @@ pub use crate::types::{
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,
-    SegmentSource, UploadMetadata, UploadObject, UploadOutcome,
+    SegmentSource, UploadMetadata, UploadObject, UploadOutcome, UploadedNar,
 };
 pub use crate::types::{
     DeviceClass, DeviceRequest, DeviceRequestError, ExecAllow, ExecDefaults, ExecInventory,

@@ -370,7 +370,9 @@ async fn settle(
         file_size: meta.file_size,
     });
     let stored = upload
-        .settle(sent.map(|(meta, multipart)| nar_metadata(meta, path, multipart)))
+        .settle(sent.map(|(meta, multipart)| {
+            UploadMetadata::Nar(Box::new(nar_metadata(meta, path, multipart)))
+        }))
         .await?;
 
     Ok(uploaded.filter(|_| stored))
@@ -380,8 +382,8 @@ fn nar_metadata(
     meta: CompressedNarMeta,
     path: &PathMeta,
     multipart: Option<CompletedMultipart>,
-) -> UploadMetadata {
-    UploadMetadata::Nar(Box::new(NarUploadMetadata {
+) -> NarUploadMetadata {
+    NarUploadMetadata {
         file_hash: meta.file_hash,
         file_size: meta.file_size,
         nar_size: meta.nar_size,
@@ -390,7 +392,56 @@ fn nar_metadata(
         deriver: path.deriver.clone(),
         ca: path.ca.clone(),
         multipart,
-    }))
+    }
+}
+
+pub async fn read_compress_nar(
+    store_path: &str,
+    source: &NarSource<'_>,
+) -> Result<gradient_wire::types::UploadedNar> {
+    let store_path = nix_store_path(store_path);
+    let (chunks, path_meta) = match source {
+        NarSource::Path { meta } => (
+            NarChunks::of_path(&store_path),
+            resolve_path_meta(*meta, &store_path).await?,
+        ),
+        NarSource::Raw {
+            nar,
+            references,
+            deriver,
+            ca,
+        } => (
+            NarChunks::of_reader(std::sync::Arc::new(nar.clone())),
+            PathMeta {
+                nar_size: Some(nar.len() as u64),
+                references: references.clone(),
+                deriver: deriver.clone(),
+                ca: ca.clone(),
+            },
+        ),
+        NarSource::Stream {
+            nar,
+            nar_size,
+            references,
+            deriver,
+            ca,
+        } => (
+            NarChunks::of_reader(std::sync::Arc::clone(nar)),
+            PathMeta {
+                nar_size: Some(*nar_size),
+                references: references.clone(),
+                deriver: deriver.clone(),
+                ca: ca.clone(),
+            },
+        ),
+    };
+    let threads = compression_threads(path_meta.nar_size);
+    let (compressed, meta) = pack_compress(chunks, threads, &mut |_| {}).await?;
+    Ok(gradient_wire::types::UploadedNar {
+        store_path,
+        data: Bytes::from(compressed),
+        metadata: nar_metadata(meta, &path_meta, None),
+    })
 }
 
 async fn measure_nar(store_path: &str) -> Result<u64> {

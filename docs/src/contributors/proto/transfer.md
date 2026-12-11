@@ -46,6 +46,9 @@ sequenceDiagram
     - The worker can retry a `Retry` up to 3 times. A `Rejected` answer made the upload fail.
     - Both rules also hold for an answer arriving before the grant.
     - A failed transfer or an abandoned request led to an `UploadCancel` message.
+- **Bundled Outputs:** Workers send uncached NAR outputs of up to 1 MiB each in one `UploadOutputs` message of up to 4 MiB (servers that run protocol 75 or later).
+    - The server can check the hash and size of each NAR in memory. The server can write the batch with one directory sync and record each path the same way as a completed single upload.
+    - `UploadPathResults` messages list each path that the server did not store, with a reason. Workers then upload those paths one at a time through `UploadRequest`.
 - **Commit:** The server does the calculation of the NAR hash, NAR size, file hash, and file size for all transfer types. It compares those values with the declared values from the worker. A mismatch makes the server reject the upload. The server inspects passthrough uploads inside the staged file, then moves them to the NAR store.
     - Presigned PUT requests and multipart uploads store data at a temporary object key. Commits read the object back. They decode it and run the same checks. Reads abort once the number of bytes read is above the declared size. Commits move the object to the NAR store key only when no other content is present at that path. Commits delete the object otherwise. S3 can copy only up to 5 GiB per request, so objects over 5 GiB on S3 stream to the final key. Deep garbage collection can remove remnants older than 14 days. 14 days is twice the longest upload lease.
 - **Leases:** A passthrough upload expired after `upload.leaseIdleSecs` (300 s) without progress. A failed job or closed session released its uploads.

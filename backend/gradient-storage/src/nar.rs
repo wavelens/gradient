@@ -107,10 +107,17 @@ fn create_local_store(base_path: &std::path::Path) -> Result<Arc<dyn ObjectStore
     Ok(Arc::new(TimedStore::new(Arc::new(store), &STATS, &GAUGES)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_SYNC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
     let Some(parent) = file.parent() else {
         return Ok(());
     };
+    #[cfg(test)]
+    DIRECTORY_SYNC_COUNT.with(|count| count.set(count.get() + 1));
     let directory = tokio::fs::File::open(parent)
         .await
         .context("Sync the object directory")?;
@@ -118,6 +125,30 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         .sync_all()
         .await
         .context("Sync the object directory")
+}
+
+async fn write_temp_file_sync_and_rename(dest: &std::path::Path, data: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .context("create the object directory")?;
+    }
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.partial", uuid::Uuid::now_v7()));
+    let temporary = dest.with_file_name(name);
+    let written = async {
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        file.write_all(data).await?;
+        file.sync_data().await?;
+        tokio::fs::rename(&temporary, dest).await
+    }
+    .await;
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    written.context("write the object file")
 }
 
 #[derive(Clone)]
@@ -598,6 +629,34 @@ impl NarStore {
         tokio::fs::remove_file(staged)
             .await
             .context("remove the staged file after upload")
+    }
+
+    pub async fn write_batch_and_sync(&self, objects: Vec<(String, Bytes)>) -> Result<()> {
+        let Some(base) = self.object_or_host.local_base() else {
+            for (key, data) in objects {
+                self.put_object(self.object_path(&key), data.to_vec())
+                    .await?;
+            }
+            return Ok(());
+        };
+        let destinations: Vec<(PathBuf, Bytes)> = objects
+            .into_iter()
+            .map(|(key, data)| (base.join(self.object_path(&key).as_ref()), data))
+            .collect();
+        futures::future::try_join_all(
+            destinations
+                .iter()
+                .map(|(dest, data)| write_temp_file_sync_and_rename(dest, data)),
+        )
+        .await?;
+        let one_file_per_directory: std::collections::BTreeMap<_, _> = destinations
+            .iter()
+            .filter_map(|(dest, _)| Some((dest.parent()?, dest)))
+            .collect();
+        for dest in one_file_per_directory.into_values() {
+            sync_directory_of(dest).await?;
+        }
+        Ok(())
     }
 
     async fn get_stream_from(
@@ -1400,6 +1459,52 @@ mod tests {
     use crate::eval_cache_segment::{eval_cache_segment_key, parse_new_layout_cache_segment_key};
     use futures::TryStreamExt as _;
     use tempfile::TempDir;
+
+    fn directory_syncs() -> usize {
+        DIRECTORY_SYNC_COUNT.with(std::cell::Cell::get)
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_objects_is_written_with_one_directory_sync() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        let (key_a, key_b) = (
+            format!("0a{}", "b".repeat(30)),
+            format!("0a{}", "c".repeat(30)),
+        );
+        let (a, b) = (Bytes::from_static(b"nar a"), Bytes::from_static(b"nar b"));
+        let before = directory_syncs();
+
+        store
+            .write_batch_and_sync(vec![(key_a.clone(), a.clone()), (key_b.clone(), b.clone())])
+            .await
+            .unwrap();
+
+        assert_eq!(store.get(&key_a).await.unwrap(), Some(a.to_vec()));
+        assert_eq!(store.get(&key_b).await.unwrap(), Some(b.to_vec()));
+        assert_eq!(directory_syncs() - before, 1);
+        let listed: Vec<String> = store
+            .list_shard("0a")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .collect();
+        assert_eq!(listed.len(), 2, "no temporary file is left: {listed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_on_an_object_store_uses_its_normal_put() {
+        let store = NarStore::over(Arc::new(object_store::memory::InMemory::new()));
+        let key = format!("0a{}", "b".repeat(30));
+
+        store
+            .write_batch_and_sync(vec![(key.clone(), Bytes::from_static(b"nar"))])
+            .await
+            .unwrap();
+
+        assert_eq!(store.get(&key).await.unwrap(), Some(b"nar".to_vec()));
+    }
 
     #[test]
     fn a_local_store_reports_its_disk_and_s3_reports_none() {

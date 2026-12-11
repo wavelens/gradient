@@ -42,6 +42,7 @@ client
 40:ExecMetrics{job_id:str,metrics:{sequence:u32,window_ms:u32,cpu_avg:f32,cpu_max:f32,ram_avg_bytes:u64,ram_max_bytes:u64,ram_total_bytes:u64,disk_max_bytes:u64,disk_total_bytes:u64}}
 41:JobLimit{kind:[0:Flake{},1:Build{},2:Exec{}],limit:u32}
 42:NarBatchRequest{job_id:str,paths:seq<str>}
+43:UploadOutputs{job_id:str,request_id:u64,nars:seq<{store_path:str,data:bytes,metadata:{file_hash:str,file_size:u64,nar_size:u64,nar_hash:str,references:seq<str>,deriver:opt<str>,ca:opt<str>,multipart:opt<{upload_id:str,etags:seq<str>}>}}>}
 server
 0:AuthChallenge{peers:seq<str>}
 1:InitAck{capabilities:{core:bool,federate:bool,eval:bool,build:bool,cache:bool,network:bool,secrets:bool,exec:bool},authorized_peers:seq<str>,failed_peers:seq<{peer_id:str,reason:str}>,user_url_destination_allowlist:seq<str>}
@@ -82,3 +83,4 @@ server
 36:DrainCancelled{}
 37:JobDemand{kind:[0:Flake{},1:Build{},2:Exec{}],ready:u32}
 38:NarBatch{job_id:str,nars:seq<{store_path:str,data:bytes}>}
+39:UploadPathResults{request_id:u64,rejected:seq<(str,str)>}

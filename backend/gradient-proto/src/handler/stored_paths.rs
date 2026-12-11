@@ -37,7 +37,7 @@ use gradient_wire::codec::{from_bytes, to_bytes};
 use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
 use gradient_wire::types::{
     BuildOutput, DerivationOutput, DiscoveredDerivation, GrantTarget, Job, JobKind, JobUpdateKind,
-    NarUploadMetadata, QueryMode, UploadMetadata, UploadObject, UploadOutcome,
+    NarUploadMetadata, QueryMode, UploadMetadata, UploadObject, UploadOutcome, UploadedNar,
 };
 use ractor::rpc::CallResult;
 use ractor::{Actor, ActorRef};
@@ -241,12 +241,14 @@ impl Worker {
         nar: Vec<u8>,
         stated: NarUploadNonHashFields,
     ) {
-        let compressed = zstd::encode_all(&nar[..], 3).unwrap();
+        let uploaded = build_uploaded_nar(path, &nar, stated);
         self.send(ClientMessage::UploadRequest {
             job_id: claimed.job_id.clone(),
             request_id,
-            object: UploadObject::Nar { store_path: path },
-            size: compressed.len() as u64,
+            object: UploadObject::Nar {
+                store_path: uploaded.store_path,
+            },
+            size: uploaded.data.len() as u64,
         })
         .await;
         let target = self
@@ -261,26 +263,14 @@ impl Worker {
         assert_eq!(target, GrantTarget::Passthrough { resume_offset: 0 });
         self.send(ClientMessage::UploadChunk {
             request_id,
-            data: compressed.clone().into(),
+            data: uploaded.data,
             offset: 0,
             is_final: true,
         })
         .await;
         self.send(ClientMessage::UploadFinished {
             request_id,
-            metadata: UploadMetadata::Nar(Box::new(NarUploadMetadata {
-                file_hash: gradient_storage::file_hash_sri(&compressed),
-                file_size: compressed.len() as u64,
-                nar_size: nar.len() as u64,
-                nar_hash: format!(
-                    "sha256:{}",
-                    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&nar))
-                ),
-                references: stated.references,
-                deriver: stated.deriver,
-                ca: stated.content_address,
-                multipart: None,
-            })),
+            metadata: UploadMetadata::Nar(Box::new(uploaded.metadata)),
         })
         .await;
         let outcome = self
@@ -293,6 +283,27 @@ impl Worker {
             })
             .await;
         assert_eq!(outcome, UploadOutcome::Ok);
+    }
+}
+
+fn build_uploaded_nar(path: String, nar: &[u8], stated: NarUploadNonHashFields) -> UploadedNar {
+    let compressed = zstd::encode_all(nar, 3).unwrap();
+    UploadedNar {
+        store_path: path,
+        metadata: NarUploadMetadata {
+            file_hash: gradient_storage::file_hash_sri(&compressed),
+            file_size: compressed.len() as u64,
+            nar_size: nar.len() as u64,
+            nar_hash: format!(
+                "sha256:{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(nar))
+            ),
+            references: stated.references,
+            deriver: stated.deriver,
+            ca: stated.content_address,
+            multipart: None,
+        },
+        data: compressed.into(),
     }
 }
 
@@ -986,6 +997,102 @@ async fn evaluation_worker_uploads_input_addressed_store_path_without_content_ad
     })
     .await;
     assert_eq!(setup.db.error_messages(e1).await, Vec::<String>::new());
+
+    stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uploaded_nar_with_a_wrong_hash_is_rejected_and_the_others_are_stored() {
+    const B_HASH: &str = "1b9pqxbrly6d5gm8w5z0z6l2b1vcn7f4";
+    let e1 = EvaluationId::now_v7();
+    let (secret, _) = testing::secret_file();
+    let secret_path = secret.path().to_string_lossy().into_owned();
+    let db = test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
+        e1,
+        CacheId::now_v7(),
+        &secret_path,
+    )
+    .into_database()
+    .await;
+    let mut setup =
+        start_worker_session_with_capabilities_for_test_database(db, &[e1], secret_path).await;
+    let eval = setup
+        .worker
+        .claim(JobKind::Flake, |c| c.job_id == eval_job_key(e1, 0))
+        .await;
+    let good_a = build_uploaded_nar(
+        store_path(&computed_source_store_path_hash_part(), "source"),
+        &single_file_nar(EVALUATION_JOB_SOURCE_STORE_PATH_FILE_CONTENT, false),
+        NarUploadNonHashFields {
+            references: Vec::new(),
+            deriver: None,
+            content_address: Some(source_store_path_with_content_address().content_address),
+        },
+    );
+    let mut corrupt_b = build_uploaded_nar(
+        store_path(B_HASH, "b"),
+        &single_file_nar(b"b", false),
+        NarUploadNonHashFields {
+            references: Vec::new(),
+            deriver: None,
+            content_address: None,
+        },
+    );
+    corrupt_b.metadata.file_hash = gradient_storage::file_hash_sri(b"other bytes");
+    let good_c = build_uploaded_nar(
+        store_path(
+            NIX_BASE32_HASH_PART_OF_INPUT_ADDRESSED_SOURCE_STORE_PATH,
+            "source",
+        ),
+        &single_file_nar(b"an input-addressed source", false),
+        NarUploadNonHashFields {
+            references: Vec::new(),
+            deriver: None,
+            content_address: None,
+        },
+    );
+    let b_path = corrupt_b.store_path.clone();
+
+    setup
+        .worker
+        .send(ClientMessage::UploadOutputs {
+            job_id: eval.job_id.clone(),
+            request_id: 9,
+            nars: vec![good_a, corrupt_b, good_c],
+        })
+        .await;
+    let rejected = setup
+        .worker
+        .next(|msg| match msg {
+            ServerMessage::UploadPathResults {
+                request_id: 9,
+                rejected,
+            } => Some(rejected.clone()),
+            _ => None,
+        })
+        .await;
+
+    assert_eq!(
+        rejected.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        vec![b_path.as_str()]
+    );
+    assert!(
+        setup
+            .db
+            .cached_path(&rotate(&computed_source_store_path_hash_part()))
+            .await
+            .is_some()
+    );
+    assert!(setup.db.cached_path(&rotate(B_HASH)).await.is_none());
+    assert!(
+        setup
+            .db
+            .cached_path(&rotate(
+                NIX_BASE32_HASH_PART_OF_INPUT_ADDRESSED_SOURCE_STORE_PATH
+            ))
+            .await
+            .is_some()
+    );
 
     stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
 }

@@ -20,9 +20,9 @@ use gradient_storage::{
     verify_zstd_nar_stream_sha256_and_sizes_against_claims,
 };
 use gradient_types::EExecJob;
-use gradient_types::NarStoreKind;
 use gradient_types::exec::ContinueFile;
 use gradient_types::ids::{CacheId, DispatchedJobId, ExecJobId, ProjectId};
+use gradient_types::{NarStoreKind, StorePathMapper};
 use gradient_wire::messages::ServerMessage;
 use gradient_wire::types::{
     CONTINUE_OUTPUT, NarUploadMetadata, UploadMetadata, UploadObject, UploadOutcome,
@@ -147,42 +147,12 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
 > {
     let temporary_upload = transfer.to_temporary_nar_upload_object();
     let placed = async {
-        let (stated, client_original_store_path) = match db.project_mapper(project).await {
-            Ok(mapper) => check_nar_upload_metadata(sent, &mapper)
-                .map(|stated| {
-                    let client_original_store_path = match object {
-                        CommittedUpload::Nar { store_path, .. } => {
-                            mapper.outbound_if_store_path(store_path)
-                        }
-                        CommittedUpload::Other(_) => String::new(),
-                    };
-                    (stated, client_original_store_path)
-                })
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(unmapped_project(&e)),
-        }
-        .map_err(rejected)?;
-        let stated = match object {
-            CommittedUpload::Nar {
-                deriver_decision, ..
-            } => match deriver_decision
-                .as_ref()
-                .map_err(|reason| rejected(reason.clone()))?
-            {
-                UploadedStorePathDeriverChoice::DispatchedBuildJobOutputDerivation {
-                    dispatched_deriver_path,
-                } => stated.map(|stated| {
-                    stated.with_server_known_derivation_path_from_dispatched_build_job(Some(
-                        dispatched_deriver_path.clone(),
-                    ))
-                }),
-                UploadedStorePathDeriverChoice::NoRecordedDeriver => stated.map(|stated| {
-                    stated.with_server_known_derivation_path_from_dispatched_build_job(None)
-                }),
-                UploadedStorePathDeriverChoice::UseWorkerStatedDeriver => stated,
-            },
-            CommittedUpload::Other(_) => stated,
-        };
+        let mapper = db
+            .project_mapper(project)
+            .await
+            .map_err(|e| rejected(unmapped_project(&e)))?;
+        let (stated, client_original_store_path) =
+            check_nar_upload_metadata_and_map_to_stored_form(&mapper, object, sent)?;
         ensure_nar_fits_free_storage(db, project, sent).await?;
         let placement = place(
             db,
@@ -205,7 +175,44 @@ async fn map_upload_metadata_to_stored_form_and_place_upload(
     placed
 }
 
-async fn ensure_nar_fits_free_storage(
+pub(super) fn check_nar_upload_metadata_and_map_to_stored_form(
+    mapper: &StorePathMapper,
+    object: &CommittedUpload,
+    sent: &UploadMetadata,
+) -> Result<
+    (
+        Option<CheckedUploadedStorePathReferencesDeriverAndContentAddress>,
+        String,
+    ),
+    UploadOutcome,
+> {
+    let stated = check_nar_upload_metadata(sent, mapper).map_err(|e| rejected(e.to_string()))?;
+    let CommittedUpload::Nar {
+        store_path,
+        deriver_decision,
+    } = object
+    else {
+        return Ok((stated, String::new()));
+    };
+    let stated = match deriver_decision
+        .as_ref()
+        .map_err(|reason| rejected(reason.clone()))?
+    {
+        UploadedStorePathDeriverChoice::DispatchedBuildJobOutputDerivation {
+            dispatched_deriver_path,
+        } => stated.map(|stated| {
+            stated.with_server_known_derivation_path_from_dispatched_build_job(Some(
+                dispatched_deriver_path.clone(),
+            ))
+        }),
+        UploadedStorePathDeriverChoice::NoRecordedDeriver => stated
+            .map(|stated| stated.with_server_known_derivation_path_from_dispatched_build_job(None)),
+        UploadedStorePathDeriverChoice::UseWorkerStatedDeriver => stated,
+    };
+    Ok((stated, mapper.outbound_if_store_path(store_path)))
+}
+
+pub(super) async fn ensure_nar_fits_free_storage(
     db: &DbContext,
     project: ProjectId,
     sent: &UploadMetadata,
@@ -234,7 +241,7 @@ fn retry(e: impl std::fmt::Display) -> UploadOutcome {
     }
 }
 
-fn rejected(reason: String) -> UploadOutcome {
+pub(super) fn rejected(reason: String) -> UploadOutcome {
     UploadOutcome::Rejected { reason }
 }
 
@@ -245,7 +252,7 @@ enum UploadPlacementResult {
     EvalCacheSegment,
 }
 
-fn upload_outcome_for_nar_verification_error(e: VerifyError) -> UploadOutcome {
+pub(super) fn upload_outcome_for_nar_verification_error(e: VerifyError) -> UploadOutcome {
     if e.is_caused_by_uploader() {
         rejected(e.to_string())
     } else {
@@ -253,7 +260,7 @@ fn upload_outcome_for_nar_verification_error(e: VerifyError) -> UploadOutcome {
     }
 }
 
-fn borrow_client_claimed_nar_upload_fields<'a>(
+pub(super) fn borrow_client_claimed_nar_upload_fields<'a>(
     store_path: &'a str,
     meta: &'a NarUploadMetadata,
 ) -> ClientClaimedNarUploadHashesAndSizes<'a> {
@@ -407,7 +414,7 @@ async fn record(
     }
 }
 
-async fn record_nar(
+pub(super) async fn record_nar(
     handles: &SessionHandles,
     worker: &NarUploadWorkerSession<'_>,
     store_path: &str,

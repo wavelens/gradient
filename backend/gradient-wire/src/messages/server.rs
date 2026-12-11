@@ -257,6 +257,12 @@ pub enum ServerMessage {
         job_id: String,
         nars: Vec<CompressedNar>,
     },
+
+    #[proto(75)]
+    UploadPathResults {
+        request_id: u64,
+        rejected: Vec<(String, String)>,
+    },
 }
 
 impl ServerMessage {
@@ -324,6 +330,7 @@ impl ServerMessage {
             }
             ServerMessage::DrainCancelled => "DrainCancelled",
             ServerMessage::NarBatch { .. } => "NarBatch",
+            ServerMessage::UploadPathResults { .. } => "UploadPathResults",
         }
     }
 
