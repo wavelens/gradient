@@ -375,6 +375,17 @@ impl SchedulerCase {
             .expect("the scheduler core reads the cluster book")
     }
 
+    pub async fn worker_store_holds(&self, worker: &str, store_path_hash: &str) -> bool {
+        self.scheduler
+            .call(|reply| SchedulerMsg::WorkerHasStorePath {
+                worker: worker.to_owned(),
+                store_path_hash: store_path_hash.to_owned(),
+                reply,
+            })
+            .await
+            .expect("The scheduler core can probe the Bloom filter of a worker.")
+    }
+
     pub async fn remaining_capacity(&self, worker: &str, kind: JobKind) -> u32 {
         self.scheduler
             .call(|reply| SchedulerMsg::WorkerJobKindRemaining {

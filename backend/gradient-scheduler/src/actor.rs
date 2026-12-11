@@ -482,6 +482,12 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<Option<String>>,
     },
     #[cfg(test)]
+    WorkerHasStorePath {
+        worker: String,
+        store_path_hash: String,
+        reply: RpcReplyPort<bool>,
+    },
+    #[cfg(test)]
     ExpireRejectionHolds {
         reply: RpcReplyPort<()>,
     },
@@ -594,6 +600,8 @@ impl SchedulerMsg {
             Self::WorkerJobKindRemaining { .. } => "WorkerJobKindRemaining",
             #[cfg(test)]
             Self::ActiveWorker { .. } => "ActiveWorker",
+            #[cfg(test)]
+            Self::WorkerHasStorePath { .. } => "WorkerHasStorePath",
             #[cfg(test)]
             Self::ExpireRejectionHolds { .. } => "ExpireRejectionHolds",
             #[cfg(test)]
@@ -2315,10 +2323,16 @@ impl CoreActor {
                 job_id,
                 reply,
             } => {
-                let _ = reply.send(
-                    core.tracker
-                        .accept_build_output_report_for_worker_job(&worker, &job_id),
-                );
+                let accepted = core
+                    .tracker
+                    .accept_build_output_report_for_worker_job(&worker, &job_id);
+                if let Some((_, build)) = &accepted {
+                    core.add_build_store_paths_to_worker_bloom_filter(
+                        &worker,
+                        &PendingJob::Build(build.clone()),
+                    );
+                }
+                let _ = reply.send(accepted);
             }
             SchedulerMsg::UndoBuildOutputReportAcceptanceAfterBuildGraphRecordFailure {
                 worker,
@@ -2434,6 +2448,19 @@ impl CoreActor {
             #[cfg(test)]
             SchedulerMsg::ActiveWorker { job_id, reply } => {
                 let _ = reply.send(core.tracker.active_worker(&job_id));
+            }
+            #[cfg(test)]
+            SchedulerMsg::WorkerHasStorePath {
+                worker,
+                store_path_hash,
+                reply,
+            } => {
+                let held = core
+                    .pool
+                    .worker_local_store_bloom_filter(&worker)
+                    .zip(gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(&store_path_hash))
+                    .is_some_and(|(filter, words)| filter.probably_contains_probe_words(words));
+                let _ = reply.send(held);
             }
             #[cfg(test)]
             SchedulerMsg::ExpireRejectionHolds { reply } => {

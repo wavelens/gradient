@@ -1820,6 +1820,26 @@ async fn critical_path_seconds_of(
     jobs[0].1.critical_path_seconds
 }
 
+#[tokio::test]
+async fn s30_reported_outputs_are_in_the_workers_bloom_filter_before_completion() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    case.install_worker_local_store_bloom_filter(W1, &[]).await;
+    let a = case.key(A).await;
+    case.admit_startable_moves().await;
+    case.request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 takes the build");
+    case.report_building(W1, &a).await;
+    assert!(!case.worker_store_holds(W1, A_OUT).await);
+
+    case.report_build_output(W1, &a, vec![build_output(A, A_OUT)], false, None)
+        .await;
+
+    assert!(case.worker_store_holds(W1, A_OUT).await);
+    case.finish().await;
+}
+
 async fn add_build_depending_on(case: &SchedulerCase, e: EvaluationId, path: &str, input: &str) {
     use gradient_entity::ids::{BuildJobId, DerivationBuildId, DerivationId, EntryPointId};
     use gradient_entity::{
