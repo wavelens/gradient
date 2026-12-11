@@ -688,6 +688,7 @@ mod tests {
             }),
             cluster: None,
             ssh_key: None,
+            uncommitted_input_paths: Vec::new(),
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
         };
@@ -734,6 +735,7 @@ mod tests {
             })),
             cluster: None,
             ssh_key: None,
+            uncommitted_input_paths: Vec::new(),
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
         };

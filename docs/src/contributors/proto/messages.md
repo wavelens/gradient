@@ -38,6 +38,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `UploadGrant` | Upload admission: skip, passthrough (with resume offset), presigned PUT or multipart | `request_id`, `target` |
 | `UploadCommitted` | Upload outcome: ok, retry or rejected | `request_id`, `outcome` |
 | `UploadPathResults` | Reply to `UploadOutputs`: the paths that the server did not store, with the reason for each. Server versions since 75 store all other paths. | `request_id`, `rejected` |
+| `InputsCommitted` | Notify the worker that the worker can fetch these input paths of the assigned job, now stored on the server (since 75). | `job_id`, `paths` |
 | `ImportResult` | Reply to `ImportRequest`, sent after the imported derivations finished: completed, failed with the build, or unknown | `job_id`, `request_id`, `outcome` |
 | `InputResult` | Reply to `InputRequest`: the fetch answer with the store path, or the download error | `job_id`, `request_id`, `outcome` |
 | `InputProgress` | Download bytes of the input fetch an `InputRequest` waits for | `job_id`, `request_id`, `bytes_done`, `bytes_total` |

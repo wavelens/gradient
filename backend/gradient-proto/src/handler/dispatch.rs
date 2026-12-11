@@ -104,6 +104,7 @@ pub(super) async fn send_assign_job(
                 ssh_key,
                 ssh_host_keys,
                 https_git_credentials,
+                uncommitted_input_paths: Vec::new(),
             };
             outbound_message(assign, &mapper)
         },

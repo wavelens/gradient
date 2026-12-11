@@ -724,10 +724,12 @@ pub enum JobPhase {
     NarFetch,
     NarImport,
     UploadWait,
+    #[proto(75)]
+    LastInputCommitWait,
 }
 
 impl JobPhase {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Fetch,
         Self::PushInputs,
         Self::EvalFlake,
@@ -746,6 +748,7 @@ impl JobPhase {
         Self::NarFetch,
         Self::NarImport,
         Self::UploadWait,
+        Self::LastInputCommitWait,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -768,6 +771,7 @@ impl JobPhase {
             Self::NarFetch => "nar_fetch",
             Self::NarImport => "nar_import",
             Self::UploadWait => "upload_wait",
+            Self::LastInputCommitWait => "last_input_commit_wait",
         }
     }
 
@@ -794,6 +798,7 @@ impl JobPhase {
             Self::NarFetch => 16,
             Self::NarImport => 17,
             Self::UploadWait => 18,
+            Self::LastInputCommitWait => 19,
         }
     }
 
@@ -817,6 +822,7 @@ impl JobPhase {
             16 => Self::NarFetch,
             17 => Self::NarImport,
             18 => Self::UploadWait,
+            19 => Self::LastInputCommitWait,
             _ => return None,
         })
     }

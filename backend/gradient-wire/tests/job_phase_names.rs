@@ -32,10 +32,12 @@ fn every_phase_round_trips_through_its_own_code() {
 fn every_phase_encodes_for_every_supported_peer() {
     for version in gradient_wire::PROTO_VERSIONS {
         for phase in JobPhase::ALL {
-            assert!(
-                gradient_wire::codec::to_bytes(&phase, version).is_ok(),
-                "{phase:?} at protocol {version}"
-            );
+            let encoded = gradient_wire::codec::to_bytes(&phase, version);
+            if phase == JobPhase::LastInputCommitWait && version < gradient_wire::JOB_LIMITS_SINCE {
+                assert!(encoded.is_err(), "{phase:?} at protocol {version}");
+            } else {
+                assert!(encoded.is_ok(), "{phase:?} at protocol {version}");
+            }
         }
     }
 }

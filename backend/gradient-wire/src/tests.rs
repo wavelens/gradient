@@ -1207,6 +1207,7 @@ fn assign_job_message_for_flake_with_git_ssh_key_and_host_keys() -> crate::messa
         ssh_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
         ssh_host_keys: vec![elektrat_host_key()],
         https_git_credentials: Vec::new(),
+        uncommitted_input_paths: Vec::new(),
     }
 }
 
@@ -1251,6 +1252,7 @@ fn assign_job_https_git_credentials_round_trip_at_protocol_version_66() {
             username: "x-access-token".into(),
             password: "ghp-secret".into(),
         }],
+        uncommitted_input_paths: Vec::new(),
     };
     assert!(msg.carries_secret());
     assert_eq!(
@@ -1339,6 +1341,7 @@ fn assign_job_carries_secret_with_ssh_key_and_does_not_without_ssh_key_or_https_
         ssh_key: None,
         ssh_host_keys,
         https_git_credentials: Vec::new(),
+        uncommitted_input_paths: Vec::new(),
     };
     assert!(!without_key.carries_secret());
 }
@@ -1624,4 +1627,62 @@ fn build_spec_closure_fields_round_trip_at_job_limits_version_and_are_dropped_be
     assert_eq!(old.drv_bytes, None);
     assert!(old.missing_input_paths.is_empty());
     assert!(old.missing_drv_files.is_empty());
+}
+
+#[test]
+fn inputs_committed_round_trips_and_uncommitted_input_paths_is_dropped_below_job_limits_version() {
+    use crate::JOB_LIMITS_SINCE;
+    use crate::codec::{EncodeError, from_bytes, to_bytes};
+    use crate::messages::ServerMessage;
+    use crate::types::{BuildJob, CachedPath, Job, JobPhase};
+
+    let since = JOB_LIMITS_SINCE;
+    let committed = ServerMessage::InputsCommitted {
+        job_id: "build:b".into(),
+        paths: vec![CachedPath {
+            path: "/nix/store/a-x".into(),
+            ..Default::default()
+        }],
+    };
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&committed, since).unwrap(), since).unwrap(),
+        committed
+    );
+    assert!(matches!(
+        to_bytes(&committed, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert_eq!(committed.job_id(), Some("build:b"));
+    assert_eq!(committed.variant_name(), "InputsCommitted");
+
+    let assign = ServerMessage::AssignJob {
+        job_id: "build:b".into(),
+        assignment_id: "a".into(),
+        job: Job::Build(BuildJob {
+            build: Default::default(),
+            requirement: Default::default(),
+        }),
+        cluster: None,
+        ssh_key: None,
+        ssh_host_keys: Vec::new(),
+        https_git_credentials: Vec::new(),
+        uncommitted_input_paths: vec!["/nix/store/a-x".into()],
+    };
+    let paths_at =
+        |version| match from_bytes::<ServerMessage>(to_bytes(&assign, version).unwrap(), version)
+            .unwrap()
+        {
+            ServerMessage::AssignJob {
+                uncommitted_input_paths,
+                ..
+            } => uncommitted_input_paths,
+            other => panic!("unexpected {other:?}"),
+        };
+    assert_eq!(paths_at(since), vec!["/nix/store/a-x".to_string()]);
+    assert!(paths_at(since - 1).is_empty());
+
+    assert_eq!(
+        JobPhase::from_i16(JobPhase::LastInputCommitWait.as_i16()),
+        Some(JobPhase::LastInputCommitWait)
+    );
 }

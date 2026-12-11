@@ -207,6 +207,7 @@ impl MockServerConn {
             ssh_key: None,
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            uncommitted_input_paths: Vec::new(),
         })
         .await?;
         self.recv_until(|msg| match msg {

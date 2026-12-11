@@ -412,6 +412,7 @@ impl MessageLoopState {
                 ssh_key,
                 ssh_host_keys,
                 https_git_credentials,
+                ..
             } => {
                 let credentials = self.take_credentials_for_job_assignment(
                     &job_id,
@@ -462,6 +463,7 @@ impl MessageLoopState {
                 self.session_slots.set_ready_job_count(&kind, ready);
             }
             ServerMessage::JobDemand { .. } => {}
+            ServerMessage::InputsCommitted { .. } => {}
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }
@@ -1465,6 +1467,7 @@ mod tests {
             ssh_key: None,
             ssh_host_keys: Vec::new(),
             https_git_credentials: Vec::new(),
+            uncommitted_input_paths: Vec::new(),
         }
     }
 

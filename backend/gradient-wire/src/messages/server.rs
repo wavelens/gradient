@@ -65,6 +65,8 @@ pub enum ServerMessage {
         ssh_key: Option<SecretString>,
         ssh_host_keys: Vec<GitServerSshHostKey>,
         https_git_credentials: Vec<HttpsGitCredential>,
+        #[proto(75, default)]
+        uncommitted_input_paths: Vec<String>,
     },
 
     AbortJob {
@@ -263,6 +265,12 @@ pub enum ServerMessage {
     },
 
     #[proto(75)]
+    InputsCommitted {
+        job_id: String,
+        paths: Vec<CachedPath>,
+    },
+
+    #[proto(75)]
     UploadPathResults {
         request_id: u64,
         rejected: Vec<(String, String)>,
@@ -276,6 +284,7 @@ impl ServerMessage {
             | ServerMessage::AbortJob { job_id, .. }
             | ServerMessage::NarPush { job_id, .. }
             | ServerMessage::NarBatch { job_id, .. }
+            | ServerMessage::InputsCommitted { job_id, .. }
             | ServerMessage::NarUnavailable { job_id, .. }
             | ServerMessage::NarAbort { job_id, .. }
             | ServerMessage::NarStreamHeader { job_id, .. }
@@ -334,6 +343,7 @@ impl ServerMessage {
             }
             ServerMessage::DrainCancelled => "DrainCancelled",
             ServerMessage::NarBatch { .. } => "NarBatch",
+            ServerMessage::InputsCommitted { .. } => "InputsCommitted",
             ServerMessage::UploadPathResults { .. } => "UploadPathResults",
         }
     }
