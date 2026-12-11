@@ -4156,6 +4156,41 @@ async fn substitute(case: &SchedulerCase, worker: &str, key: &str) -> Dispatched
     assignment.assignment_id()
 }
 
+#[tokio::test]
+async fn r60_the_waiting_phase_is_stored_with_the_job_timeline() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+    let assignment = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("after 1: W1 gets a build");
+    let (job, assignment) = (assignment.job_id().to_owned(), assignment.assignment_id());
+    case.report_building(W1, &job).await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    let spans = vec![
+        span(JobPhase::LastInputCommitWait, 0, 40),
+        span(JobPhase::Build, 45, 900),
+    ];
+    case.complete(W1, &job, assignment, spans, 900).await;
+
+    let stored: Vec<_> = case
+        .phases(assignment)
+        .await
+        .into_iter()
+        .map(|p| (p.phase, p.start_ms, p.end_ms))
+        .collect();
+    assert_eq!(
+        stored,
+        vec![
+            (JobPhase::LastInputCommitWait.as_i16(), 0, 40),
+            (JobPhase::Build.as_i16(), 45, 900),
+        ],
+        "after 2: dispatched_job_phase of {job}"
+    );
+    case.finish().await;
+}
+
 async fn retry_after(case: &SchedulerCase, secs: f64) {
     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
     case.requeue_transient_retries().await;

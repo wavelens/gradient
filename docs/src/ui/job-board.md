@@ -100,6 +100,7 @@ A slow job's timeline shows where the time went. The score explains why the serv
     | `compress` | Packing the job's outputs for upload |
     | `nar_push` | Uploading a batch of NARs, nested under `compress` for outputs |
     | `cache_query_wait` | Waiting for a cache status reply |
+    | `last_input_commit_wait` | Waiting for the last input of a dependent build to be committed on the server |
 
     Jobs record at most 2000 phases. Further phases still run without individual timing.
 

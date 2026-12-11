@@ -121,8 +121,35 @@ def summary(conn: sqlite3.Connection) -> str:
     if table_exists(conn, "message_timing"):
         out += _message_timing_lines(conn)
 
+    if table_exists(conn, "dispatched_job_phase"):
+        out += _input_commit_to_build_start_lines(conn)
+
     out += ["", manifest(conn)]
     return _lines(out)
+
+
+BUILD_PHASE = 10
+LAST_INPUT_COMMIT_WAIT_PHASE = 19
+
+
+def _input_commit_to_build_start_lines(conn: sqlite3.Connection) -> list[str]:
+    gaps = [
+        r["gap"]
+        for r in conn.execute(
+            "SELECT min(CASE WHEN phase = ? THEN start_ms END) "
+            "- max(CASE WHEN phase = ? THEN end_ms END) AS gap "
+            "FROM dispatched_job_phase WHERE phase IN (?, ?) "
+            "GROUP BY dispatched_job HAVING count(DISTINCT phase) = 2",
+            (BUILD_PHASE, LAST_INPUT_COMMIT_WAIT_PHASE, BUILD_PHASE, LAST_INPUT_COMMIT_WAIT_PHASE),
+        )
+    ]
+    if not gaps:
+        return []
+    return [
+        "",
+        "input committed -> dependent's build started:",
+        f"  n={len(gaps)} mean={sum(gaps) / len(gaps):.1f}ms max={max(gaps)}ms",
+    ]
 
 
 def _message_timing_lines(conn: sqlite3.Connection) -> list[str]:

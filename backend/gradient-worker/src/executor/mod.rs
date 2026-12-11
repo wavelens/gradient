@@ -1149,5 +1149,34 @@ mod tests {
             .await;
         assert!(fixture.store.has_path(B_OUT).await.unwrap());
         assert_eq!(fixture.server.cache_query_paths(), Vec::<String>::new());
+        assert!(recorded_phases(&fixture).contains(&JobPhase::LastInputCommitWait));
+    }
+
+    #[tokio::test]
+    async fn a_job_without_uncommitted_inputs_records_no_commit_wait() {
+        let fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![]).await;
+        let task = BuildSpec {
+            build_id: "build-1".to_owned(),
+            ..BuildSpec::default()
+        };
+        let mut abort = AbortSignal::never();
+        report_building_after_inputs(&fixture.store, &task, &fixture.updater, &mut abort, None)
+            .await
+            .unwrap();
+
+        assert!(!recorded_phases(&fixture).contains(&JobPhase::LastInputCommitWait));
+    }
+
+    fn recorded_phases(
+        fixture: &crate::proto::prefetch::multi_nar_tests::PrefetchTestFixture,
+    ) -> Vec<JobPhase> {
+        fixture
+            .updater
+            .timeline
+            .snapshot()
+            .spans
+            .iter()
+            .map(|span| span.phase)
+            .collect()
     }
 }

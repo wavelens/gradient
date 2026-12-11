@@ -209,6 +209,30 @@ def test_summary_shows_server_time_and_abandoned_claims(report):
     assert "abandoned claims: 3" in out
 
 
+def test_summary_shows_how_long_a_build_started_after_its_input_was_committed(tmp_path):
+    path = tmp_path / "waiting.db"
+    build_report(path, with_instance=False)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE dispatched_job_phase (dispatched_job TEXT, phase INTEGER, "
+        "start_ms INTEGER, end_ms INTEGER)"
+    )
+    conn.executemany(
+        "INSERT INTO dispatched_job_phase VALUES (?, ?, ?, ?)",
+        [("j1", 19, 0, 40), ("j1", 10, 45, 900), ("j2", 19, 0, 10), ("j2", 10, 40, 500),
+         ("j3", 10, 0, 100)],
+    )
+    conn.commit()
+    conn.close()
+    out = commands.summary(open_report(path))
+    assert "input committed -> dependent's build started:" in out
+    assert "  n=2 mean=17.5ms max=30ms" in out
+
+
+def test_summary_without_the_waiting_phase_prints_no_commit_gap(report):
+    assert "input committed ->" not in commands.summary(report)
+
+
 def test_summary_without_message_timing_table_prints_no_timing(tmp_path):
     path = tmp_path / "eval-only.db"
     build_report(path, with_instance=False)
