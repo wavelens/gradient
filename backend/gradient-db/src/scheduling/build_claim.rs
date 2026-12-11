@@ -7,6 +7,7 @@
 use crate::DbContext;
 use crate::scheduling::assignment_record::abandon_open_assignments;
 use crate::scheduling::build_attempt::latest_attempts;
+use crate::scheduling::build_input_closure::{ClosureQueryRow, load_input_closure_paths};
 use crate::sql::StatusWrite;
 use crate::status::logging::{PhaseSubjectKind, record_phase_events};
 use crate::status::{TransitionChange, emit_transition_effects, enqueue_log_finalize};
@@ -15,7 +16,7 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::dispatched_job::Model as MDispatchedJob;
 use gradient_entity::ids::{DerivationBuildId, DerivationId, DispatchedJobId, WorkerConnectionId};
 use sea_orm::{ConnectionTrait, DbErr};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 crate::sql! {
@@ -97,6 +98,12 @@ pub struct BuildClaim {
     pub build_context: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchClaimResult {
+    pub results: Vec<BuildClaimResult>,
+    pub input_closure_rows: Vec<ClosureQueryRow>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildClaimResult {
     Claimed,
@@ -109,9 +116,12 @@ pub async fn claim_build_batch(
     worker_id: &str,
     connection: WorkerConnectionId,
     claims: &[BuildClaim],
-) -> Result<Vec<BuildClaimResult>, DbErr> {
+) -> Result<BatchClaimResult, DbErr> {
     if claims.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BatchClaimResult {
+            results: Vec::new(),
+            input_closure_rows: Vec::new(),
+        });
     }
 
     let now = gradient_types::now();
@@ -126,7 +136,7 @@ async fn start_claimed_builds(
     claims: &[BuildClaim],
     won_dispatch_ids: &HashSet<DispatchedJobId>,
     now: NaiveDateTime,
-) -> Result<Vec<BuildClaimResult>, DbErr> {
+) -> Result<BatchClaimResult, DbErr> {
     let db = &ctx.worker_db;
     let won: Vec<&BuildClaim> = claims
         .iter()
@@ -155,7 +165,15 @@ async fn start_claimed_builds(
         .collect();
     let aborted = aborted_derivation_build_ids(db, &unstarted_build_ids).await?;
 
-    Ok(claims
+    let derivation_of_build: HashMap<DerivationBuildId, DerivationId> = moved.into_iter().collect();
+    let built_derivations: Vec<DerivationId> = started
+        .iter()
+        .filter(|claim| claim.output_names_to_substitute.is_none())
+        .map(|claim| derivation_of_build[&claim.derivation_build])
+        .collect();
+    let input_closure_rows = load_input_closure_paths(db, &built_derivations).await?;
+
+    let results = claims
         .iter()
         .map(|claim| {
             if started_dispatch_ids.contains(&claim.dispatch_row.id) {
@@ -166,7 +184,11 @@ async fn start_claimed_builds(
                 BuildClaimResult::ClaimRejected
             }
         })
-        .collect())
+        .collect();
+    Ok(BatchClaimResult {
+        results,
+        input_closure_rows,
+    })
 }
 
 pub(crate) async fn record_claims_that_started_building(
@@ -412,6 +434,7 @@ mod tests {
             claim_build_batch(ctx, "w1", connection, claims)
                 .await
                 .expect("Run the claim.")
+                .results
         })
         .await
     }
@@ -497,6 +520,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_substitute_claim_in_a_batch_gets_no_input_closure() {
+        let evaluation = EvaluationId::now_v7();
+        let (input, built, substituted) = (path(1), path(2), path(3));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&input)
+            .output("11111111111111111111111111111111")
+            .derivation(&built)
+            .depends_on(&input)
+            .build_status(BuildStatus::Queued)
+            .derivation(&substituted)
+            .depends_on(&input)
+            .output("22222222222222222222222222222222")
+            .build_status(BuildStatus::Queued)
+            .cache_available()
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let claims = [
+            claim_for(&db, evaluation, &built, None).await,
+            claim_for(&db, evaluation, &substituted, Some(vec!["out".into()])).await,
+        ];
+        let built_id = db.id_of(&built).await;
+
+        let claimed = in_one_transaction(&db.connection(), async |ctx, _| {
+            claim_build_batch(ctx, "w1", connection, &claims)
+                .await
+                .expect("Run the claim.")
+        })
+        .await;
+
+        assert_eq!(
+            claimed.results,
+            [BuildClaimResult::Claimed, BuildClaimResult::Claimed]
+        );
+        assert!(
+            claimed
+                .input_closure_rows
+                .iter()
+                .all(|r| r.build == built_id)
+        );
+        assert!(
+            claimed
+                .input_closure_rows
+                .iter()
+                .any(|r| r.build == built_id)
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_substitute_claim_missing_a_needed_output_name_is_rejected() {
         let evaluation = EvaluationId::now_v7();
         let available = path(1);
@@ -566,6 +640,7 @@ mod tests {
             start_claimed_builds(ctx, "w1", &claims, &won, now)
                 .await
                 .expect("Start the claimed builds.")
+                .results
         })
         .await;
 
@@ -740,6 +815,7 @@ mod tests {
             claim_build_batch(ctx, "w1", connection, std::slice::from_ref(claim))
                 .await
                 .expect("Run the batch claim.")
+                .results
                 == [BuildClaimResult::Claimed]
         })
         .await

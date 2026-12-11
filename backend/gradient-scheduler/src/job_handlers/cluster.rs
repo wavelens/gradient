@@ -370,6 +370,7 @@ impl Scheduler {
                 project_id: seat.job.project_id(),
                 assignment_record: seat.record,
                 pending: seat.job,
+                input_closure_rows: Vec::new(),
             };
             self.cluster
                 .prepared

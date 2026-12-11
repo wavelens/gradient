@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    BuildClaim, BuildClaimResult, BuildCompleted, BuildStart, CachedNarAddedToStore, ClusterClaim,
+    BatchClaimResult, BuildClaim, BuildCompleted, BuildStart, CachedNarAddedToStore, ClusterClaim,
     DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput,
     RecordBatch, RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport,
     UpstreamHit,
@@ -159,7 +159,7 @@ pub enum GraphMsg {
         worker_id: String,
         connection: WorkerConnectionId,
         claims: Vec<BuildClaim>,
-        reply: Reply<Vec<BuildClaimResult>>,
+        reply: Reply<BatchClaimResult>,
     },
     ClaimClusterAttempt {
         claim: ClusterClaim,

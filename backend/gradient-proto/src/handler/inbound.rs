@@ -2234,6 +2234,7 @@ pub(in crate::handler) mod fixture {
                 exec: None,
             },
             pending,
+            input_closure_rows: Vec::new(),
         }
     }
 

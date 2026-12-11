@@ -871,7 +871,8 @@ async fn c13_eight_picked_builds_are_claimed_together_and_the_aborted_one_is_not
         .claim_picked_builds(W1, connection, picked)
         .await
         .ok()
-        .expect("the claim batch is written");
+        .expect("the claim batch is written")
+        .results;
 
     assert_eq!(
         results

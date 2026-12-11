@@ -10,7 +10,7 @@ use gradient_db::graph::consistency::{
     BuildGraphConsistencyCheckStep, ConsistencyCheckRepairScopeChunkProgress,
 };
 use gradient_db::graph::repair::RepairScope;
-pub use gradient_db::scheduling::build_claim::{BuildClaim, BuildClaimResult};
+pub use gradient_db::scheduling::build_claim::{BatchClaimResult, BuildClaim, BuildClaimResult};
 pub use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_db::status::BuildRefusal;
 pub use gradient_db::status::SubstituteLog;

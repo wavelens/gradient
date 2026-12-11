@@ -725,6 +725,7 @@ impl Case {
             .claim_build_batch("worker", connection, claims)
             .await
             .expect("the claim batch is written")
+            .results
     }
 
     async fn first_evaluation_id(&self) -> EvaluationId {

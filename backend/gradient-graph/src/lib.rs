@@ -313,10 +313,13 @@ impl Graph {
         worker_id: &str,
         connection: WorkerConnectionId,
         claims: Vec<BuildClaim>,
-    ) -> anyhow::Result<Vec<BuildClaimResult>> {
+    ) -> anyhow::Result<BatchClaimResult> {
         #[cfg(feature = "stub")]
         if self.stub {
-            return Ok(vec![BuildClaimResult::Claimed; claims.len()]);
+            return Ok(BatchClaimResult {
+                results: vec![BuildClaimResult::Claimed; claims.len()],
+                input_closure_rows: Vec::new(),
+            });
         }
         let worker_id = worker_id.to_owned();
         self.call(|reply| GraphMsg::ClaimBuildBatch {

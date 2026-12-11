@@ -14,13 +14,16 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument as _, warn};
 
 use gradient_db::DbContext;
-use gradient_graph::{BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition};
+use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
+use gradient_graph::{
+    BatchClaimResult, BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition,
+};
 use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
 use crate::actor::{SchedulerMsg, UnclaimedReason};
-use crate::jobs::{Assignment, AssignmentRecord};
+use crate::jobs::{Assignment, AssignmentRecord, PendingJob};
 
 impl Scheduler {
     pub async fn claim_assignments_for_worker(
@@ -103,9 +106,15 @@ impl Scheduler {
             }
         };
         match claimed {
-            Ok(results) => {
-                self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
-                    .await
+            Ok(PickedBuildClaimResult {
+                results,
+                input_closure_rows,
+            }) => {
+                let mut kept = self
+                    .keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
+                    .await;
+                assign_won_build_inputs(&mut kept, input_closure_rows);
+                kept
             }
             Err(picked) => {
                 for a in &picked {
@@ -146,7 +155,7 @@ impl Scheduler {
         worker_id: &str,
         connection: WorkerConnectionId,
         picked: Vec<Assignment>,
-    ) -> Result<Vec<(Assignment, BuildClaimResult)>, Vec<Assignment>> {
+    ) -> Result<PickedBuildClaimResult, Vec<Assignment>> {
         let now = now();
         let claims = picked
             .iter()
@@ -160,13 +169,19 @@ impl Scheduler {
             .spawn(async move { graph.claim_build_batch(&worker, connection, claims).await });
         let budget = transition_budget(self.db.config.proto.worker_heartbeat_timeout_secs);
         let error = match tokio::time::timeout(budget, &mut claim).await {
-            Ok(Ok(Ok(results))) => {
+            Ok(Ok(Ok(BatchClaimResult {
+                results,
+                input_closure_rows,
+            }))) => {
                 let aborted = results
                     .iter()
                     .filter(|r| **r == BuildClaimResult::BuildAborted)
                     .count();
                 self.record_abandoned_dispatch_claims("aborted", aborted);
-                return Ok(picked.into_iter().zip(results).collect());
+                return Ok(PickedBuildClaimResult {
+                    results: picked.into_iter().zip(results).collect(),
+                    input_closure_rows,
+                });
             }
             Ok(Ok(Err(e))) => e,
             Ok(Err(e)) => e.into(),
@@ -194,10 +209,10 @@ impl Scheduler {
     async fn requeue_late_claimed_builds(
         &self,
         worker_id: &str,
-        claim: JoinHandle<anyhow::Result<Vec<BuildClaimResult>>>,
+        claim: JoinHandle<anyhow::Result<BatchClaimResult>>,
         job_ids: Vec<String>,
     ) {
-        let Ok(Ok(results)) = claim.await else {
+        let Ok(Ok(BatchClaimResult { results, .. })) = claim.await else {
             return;
         };
         let claimed = job_ids
@@ -380,6 +395,24 @@ pub(crate) fn assignment_row(
         missing_count: window_count(&rec.job_context, "missing_count"),
         dependency_count: window_count(&rec.job_context, "dependency_count"),
         ..Default::default()
+    }
+}
+
+pub(crate) struct PickedBuildClaimResult {
+    pub results: Vec<(Assignment, BuildClaimResult)>,
+    pub input_closure_rows: Vec<ClosureQueryRow>,
+}
+
+fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQueryRow>) {
+    let mut rows_of_build: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
+    for row in rows {
+        rows_of_build.entry(row.build).or_default().push(row);
+    }
+    for (_, assignment) in kept {
+        if let PendingJob::Build(build) = &assignment.pending {
+            assignment.input_closure_rows =
+                rows_of_build.remove(&build.derivation).unwrap_or_default();
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_db::scheduling::assignment_record::{ClaimGate, exec_job_of_continuation_key};
+use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_entity::dispatched_job::DispatchedJobKind;
 use gradient_entity::evaluation::WalkMode;
 use gradient_entity::store_path_mapping::StorePathMapper;
@@ -509,6 +510,7 @@ pub struct Assignment {
     pub project_id: ProjectId,
     pub assignment_record: AssignmentRecord,
     pub pending: PendingJob,
+    pub input_closure_rows: Vec<ClosureQueryRow>,
 }
 
 impl Assignment {
@@ -2157,6 +2159,7 @@ impl JobTracker {
             project_id: job.project_id(),
             assignment_record: record,
             pending: job.clone(),
+            input_closure_rows: Vec::new(),
         };
         self.active.insert(
             job_id.to_owned(),
