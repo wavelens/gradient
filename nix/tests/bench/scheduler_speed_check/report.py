@@ -19,6 +19,39 @@ def wall_time_limit_ms(baseline):
     return None if reference is None else reference * MAX_WALL_TIME_FACTOR
 
 
+def phase_speed_report(actual_ms, optimal_ms):
+    return {"phase_wall_time_ms": actual_ms, "optimal_wall_ms": optimal_ms,
+            "efficiency_percent": optimal_ms / actual_ms * 100 if actual_ms else 0.0}
+
+
+def compute_speed_report(measurements):
+    boundary = measurements["phases_ms"]["first_wide_assignment"]
+    optimal = measurements["optimal_wall_ms"]
+    graph = measurements["graph_measurement"]
+    chain = phase_speed_report(boundary, optimal["chain"])
+    chain["server_overhead_per_hop_ms"] = (boundary - optimal["chain"]) / graph["strict_chain_derivations"]
+    wide_ms = measurements["wall_ms"] - boundary
+    wide = phase_speed_report(wide_ms, optimal["wide"])
+    wide_builds = graph["wide_phase_derivation_count"]
+    wide["builds_per_second"] = wide_builds / wide_ms * 1000 if wide_ms else 0.0
+    wide["wide_phase_max_builds_per_second"] = wide_builds / optimal["wide"] * 1000 if optimal["wide"] else 0.0
+    return {"chain": chain, "wide": wide,
+            "total": phase_speed_report(measurements["wall_ms"], optimal["chain"] + optimal["wide"])}
+
+
+def phase_speed_gap_lines(distance):
+    chain, wide, total = distance["chain"], distance["wide"], distance["total"]
+    return [
+        f"chain phase {chain['phase_wall_time_ms']} ms, optimal {chain['optimal_wall_ms']} ms, "
+        f"efficiency {chain['efficiency_percent']:.1f}%, {chain['server_overhead_per_hop_ms']:.1f} ms overhead per hop",
+        f"wide phase {wide['phase_wall_time_ms']} ms, optimal {wide['optimal_wall_ms']} ms, "
+        f"efficiency {wide['efficiency_percent']:.1f}%, {wide['builds_per_second']:.1f} of "
+        f"{wide['wide_phase_max_builds_per_second']:.1f} builds/s",
+        f"total {total['phase_wall_time_ms']} ms, optimal {total['optimal_wall_ms']} ms, "
+        f"efficiency {total['efficiency_percent']:.1f}%",
+    ]
+
+
 def speed_check_failures(measurements, baseline):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
@@ -48,5 +81,6 @@ def format_speed_summary(measurements, baseline, failures):
         lines.append(f"wall time {measurements['wall_ms']} ms, reference missing, wall verdict skipped")
     else:
         lines.append(f"wall time {measurements['wall_ms']} ms, reference {reference} ms")
+    lines += phase_speed_gap_lines(compute_speed_report(measurements))
     lines.append("verdict: " + ("fail: " + "; ".join(failures) if failures else "pass"))
     return "\n".join(lines) + "\n"

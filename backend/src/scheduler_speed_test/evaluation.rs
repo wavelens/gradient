@@ -21,8 +21,8 @@ use gradient_wire::{MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS, chunk_by_encoded_size
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
-    SqlxPostgresConnector,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    QuerySelect, SqlxPostgresConnector,
 };
 
 use super::server::{EVAL_WORKER_ID, SpeedTestServer};
@@ -31,6 +31,11 @@ use super::workload::SyntheticGraph;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+gradient_db::sql! {
+    ANALYZE_SQL = "DO $$ BEGIN ANALYZE; END $$",
+        params = [];
+}
+
 pub(crate) struct ReportedEvaluation {
     pub evaluation: EvaluationId,
     pub claimed_at: Instant,
@@ -38,12 +43,12 @@ pub(crate) struct ReportedEvaluation {
     pub frames: WorkerFrameCounts,
 }
 
-pub(crate) struct StatusReadCounter {
+pub(crate) struct TransactionCountingConnection {
     connection: DatabaseConnection,
-    read_count: AtomicI64,
+    harness_transaction_count: AtomicI64,
 }
 
-impl StatusReadCounter {
+impl TransactionCountingConnection {
     pub async fn connect(database: &str) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -58,12 +63,13 @@ impl StatusReadCounter {
             .await?;
         Ok(Self {
             connection,
-            read_count: AtomicI64::new(0),
+            harness_transaction_count: AtomicI64::new(0),
         })
     }
 
     pub async fn read(&self, evaluation: EvaluationId) -> anyhow::Result<EvaluationStatus> {
-        self.read_count.fetch_add(1, Ordering::Relaxed);
+        self.harness_transaction_count
+            .fetch_add(1, Ordering::Relaxed);
         Ok(evaluation::Entity::find_by_id(evaluation)
             .one(&self.connection)
             .await?
@@ -71,8 +77,17 @@ impl StatusReadCounter {
             .status)
     }
 
-    pub fn database_read_count(&self) -> i64 {
-        self.read_count.load(Ordering::Relaxed)
+    pub async fn analyze_all_tables(&self) -> anyhow::Result<()> {
+        self.harness_transaction_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.connection
+            .execute_unprepared(&ANALYZE_SQL.text())
+            .await?;
+        Ok(())
+    }
+
+    pub fn harness_transaction_count(&self) -> i64 {
+        self.harness_transaction_count.load(Ordering::Relaxed)
     }
 }
 
@@ -121,7 +136,7 @@ pub(crate) async fn wait_for_evaluation_finished(
 ) -> anyhow::Result<Instant> {
     let mut worker_failure = std::pin::pin!(worker_failure);
     loop {
-        let status = server.status_counter.read(evaluation).await?;
+        let status = server.counting_connection.read(evaluation).await?;
         if status == EvaluationStatus::Completed {
             return Ok(Instant::now());
         }
@@ -193,7 +208,7 @@ async fn wait_until_completion_applied(
     give_up_at: Instant,
 ) -> anyhow::Result<()> {
     while matches!(
-        server.status_counter.read(server.evaluation).await?,
+        server.counting_connection.read(server.evaluation).await?,
         EvaluationStatus::Queued
             | EvaluationStatus::Fetching
             | EvaluationStatus::EvaluatingFlake

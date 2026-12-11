@@ -22,18 +22,27 @@ mod tests {
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
     };
     use super::measurement::{
-        PhaseOffsets, RunCounts, SpeedTestMeasurements, read_database_counters,
-        read_statement_snapshot, steady_build_rate, sum_sample_count, top_statements,
-        write_measurements_json,
+        PhaseOffsets, RunCounts, SpeedTestMeasurements, build_graph_measurement,
+        read_database_counters, read_statement_snapshot, steady_build_rate, sum_sample_count,
+        top_statements, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
-    use super::workers::SimulatedBuildWorkers;
-    use super::workload::make_synthetic_derivation_graph;
+    use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
+    use super::workload::{
+        SPEED_CHECK_GRAPH_PARAMETERS, TestGraphShape, make_synthetic_derivation_graph,
+        optimal_phase_wall_time,
+    };
+
+    const TINY_TEST_GRAPH_SHAPE: TestGraphShape = TestGraphShape {
+        chain_derivation_count: 4,
+        wide_layer_count: 2,
+        derivation_count: 12,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn tiny_graph_speed_run_completes() {
         let server = SpeedTestServer::start().await.unwrap();
-        let graph = make_synthetic_derivation_graph(1, 12);
+        let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
         let workers =
             SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(graph.output_nars.clone()))
                 .await
@@ -51,7 +60,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(workers.completion_times().len(), 12);
-        assert!(workers.first_assignment().is_some());
+        assert_eq!(workers.first_assigned_times().len(), 12);
         assert_eq!(
             count_completed_derivation_builds(&server, eval.evaluation)
                 .await
@@ -68,7 +77,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_never_finishes_fails_within_its_deadline() {
         let server = SpeedTestServer::start().await.unwrap();
-        let graph = make_synthetic_derivation_graph(1, 12);
+        let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
         let give_up_at = Instant::now() + Duration::from_secs(20);
         let eval = report_evaluation(&server, &graph, give_up_at)
             .await
@@ -89,7 +98,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_build_job_fails_the_run_at_once_and_names_the_job() {
         let server = SpeedTestServer::start().await.unwrap();
-        let graph = make_synthetic_derivation_graph(1, 12);
+        let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
         let workers = SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(HashMap::new()))
             .await
             .unwrap();
@@ -119,7 +128,15 @@ mod tests {
     async fn measure_full_scheduler_speed() {
         const SLOTS_PER_WORKER: u32 = 128;
         let server = SpeedTestServer::start().await.unwrap();
-        let graph = make_synthetic_derivation_graph(20261211, 20_000);
+        let graph = make_synthetic_derivation_graph(20261211, &SPEED_CHECK_GRAPH_PARAMETERS);
+        let dependencies = graph.dependency_indexes();
+        let graph_measurement = build_graph_measurement(&graph, &dependencies);
+        let optimal_wall_ms = optimal_phase_wall_time(
+            &dependencies,
+            graph.chain_derivation_count,
+            SIMULATED_WORKER_COUNT * usize::try_from(SLOTS_PER_WORKER).unwrap(),
+            BUILD_DURATION,
+        );
         let workers = SimulatedBuildWorkers::connect(
             &server,
             SIMULATED_WORKER_COUNT,
@@ -135,6 +152,11 @@ mod tests {
 
         let give_up_at = Instant::now() + Duration::from_secs(15 * 60);
         let eval = report_evaluation(&server, &graph, give_up_at)
+            .await
+            .unwrap();
+        server
+            .counting_connection
+            .analyze_all_tables()
             .await
             .unwrap();
         let finished_at = wait_for_evaluation_finished(
@@ -155,6 +177,13 @@ mod tests {
             .unwrap();
         let completions = workers.completion_times();
         let first_assignment = workers.first_assignment().expect("a build was assigned");
+        let assigned = workers.first_assigned_times();
+        let first_wide_assignment = graph.derivations[graph.chain_derivation_count..]
+            .iter()
+            .filter_map(|derivation| assigned.get(&derivation.drv_path))
+            .min()
+            .copied()
+            .expect("a wide-phase build was assigned");
         let last_completion = *completions.iter().max().expect("a build completed");
         let frames = workers.stop().await;
 
@@ -165,12 +194,16 @@ mod tests {
             workers: SIMULATED_WORKER_COUNT,
             slots_per_worker: SLOTS_PER_WORKER,
             wall_ms: since_claim(finished_at),
+            simulated_build_duration_ms: BUILD_DURATION.as_millis(),
             phases_ms: PhaseOffsets {
                 eval_reported: since_claim(eval.reported_at),
                 first_assignment: since_claim(first_assignment),
+                first_wide_assignment: since_claim(first_wide_assignment),
                 last_completion: since_claim(last_completion),
                 evaluation_finished: since_claim(finished_at),
             },
+            optimal_wall_ms,
+            graph_measurement,
             steady_builds_per_second: steady_build_rate(&completions),
             counts: RunCounts {
                 transactions: counters_after.transactions - counters_before.transactions,

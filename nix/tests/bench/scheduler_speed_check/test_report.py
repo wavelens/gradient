@@ -11,7 +11,7 @@ import unittest
 
 import write_report
 import page
-from report import divide_counts_by_builds, format_speed_summary, speed_check_failures
+from report import compute_speed_report, divide_counts_by_builds, format_speed_summary, speed_check_failures
 
 COUNTS = {"transactions": 40_000, "statements": 100_000}
 
@@ -20,11 +20,25 @@ def measurements(wall_ms=1000, builds=20_000):
     statement = {"query": "SELECT 1", "calls": 5, "total_ms": 1.5}
     return {"derivations": builds, "builds": builds, "workers": 16, "slots_per_worker": 128,
             "wall_ms": wall_ms,
-            "phases_ms": {"eval_reported": 10, "first_assignment": 50, "last_completion": 900,
-                          "evaluation_finished": 1000},
+            "simulated_build_duration_ms": 100,
+            "phases_ms": {"eval_reported": 10, "first_assignment": 50, "first_wide_assignment": 400,
+                          "last_completion": 900, "evaluation_finished": 1000},
+            "optimal_wall_ms": {"chain": 200, "wide": 100},
+            "graph_measurement": {"strict_chain_derivations": 2, "wide_phase_derivation_count": builds - 2,
+                                  "wide_dependency_levels": 1,
+                                  "closure_size_summary": {"min": 200, "median": 1400, "max": 5400}},
             "steady_builds_per_second": 12.5,
             "counts": COUNTS,
             "top_statements": {"by_total_time": [statement], "by_calls": [dict(statement, query="SELECT 2")]}}
+
+
+def chain_then_wide_run():
+    run = measurements(wall_ms=50_000, builds=2_000)
+    run["phases_ms"].update(first_wide_assignment=40_000, evaluation_finished=50_000)
+    run["optimal_wall_ms"] = {"chain": 20_000, "wide": 2_000}
+    run["graph_measurement"].update(strict_chain_derivations=200, wide_phase_derivation_count=1_800,
+                                    wide_dependency_levels=20)
+    return run
 
 
 def baseline(limits=None, reference=None):
@@ -68,6 +82,38 @@ class ReportTest(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(write_report.main([str(path), str(base), tmp]), 1)
             self.assertIn(str(path), err.getvalue())
+
+    def test_distance_from_optimal_splits_the_run_at_the_first_wide_assignment(self):
+        distance = compute_speed_report(chain_then_wide_run())
+        self.assertEqual(distance["chain"], {"phase_wall_time_ms": 40_000, "optimal_wall_ms": 20_000,
+                                             "efficiency_percent": 50.0, "server_overhead_per_hop_ms": 100.0})
+        self.assertEqual(distance["wide"], {"phase_wall_time_ms": 10_000, "optimal_wall_ms": 2_000,
+                                            "efficiency_percent": 20.0, "builds_per_second": 180.0,
+                                            "wide_phase_max_builds_per_second": 900.0})
+        self.assertEqual(distance["total"], {"phase_wall_time_ms": 50_000, "optimal_wall_ms": 22_000,
+                                             "efficiency_percent": 44.0})
+
+    def test_summary_and_page_show_the_distance_from_optimal(self):
+        run = chain_then_wide_run()
+        summary = format_speed_summary(run, baseline(), [])
+        self.assertIn("chain phase 40000 ms, optimal 20000 ms, efficiency 50.0%, 100.0 ms overhead per hop", summary)
+        self.assertIn("wide phase 10000 ms, optimal 2000 ms, efficiency 20.0%, 180.0 of 900.0 builds/s", summary)
+        self.assertIn("total 50000 ms, optimal 22000 ms, efficiency 44.0%", summary)
+        html = page.render_speed_check_page(run, baseline(), [])
+        for expected in ["Distance from optimal", "first wide-phase assignment", "50.0%", "100.0", "180.0",
+                         "900.0", "44.0%", "1400"]:
+            self.assertIn(expected, html)
+
+    def test_summary_json_holds_the_distance_from_optimal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "measurements.json"
+            base = pathlib.Path(tmp) / "baseline.json"
+            path.write_text(json.dumps(chain_then_wide_run()))
+            base.write_text(json.dumps(baseline()))
+            with contextlib.redirect_stdout(io.StringIO()):
+                write_report.main([str(path), str(base), tmp])
+            summary = json.loads((pathlib.Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["distance_from_optimal"]["total"]["efficiency_percent"], 44.0)
 
     def test_page_shows_value_baseline_and_change(self):
         html = page.render_speed_check_page(measurements(), baseline({"transactions": 1.6, "statements": 5}), [])

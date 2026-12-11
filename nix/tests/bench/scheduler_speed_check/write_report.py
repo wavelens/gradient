@@ -30,6 +30,7 @@ def main(argv):
         "per_build": report.divide_counts_by_builds(measurements),
         "wall_ms": measurements["wall_ms"],
         "failures": failures,
+        "distance_from_optimal": report.compute_speed_report(measurements),
     }, indent=2))
     summary = report.format_speed_summary(measurements, baseline, failures)
     (out / "summary.txt").write_text(summary)

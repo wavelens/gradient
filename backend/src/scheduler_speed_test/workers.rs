@@ -5,7 +5,7 @@
  */
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use super::server::{SpeedTestServer, build_worker_id};
 
 const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const BUILD_DURATION: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WorkerFrameCounts {
@@ -28,7 +29,7 @@ pub(crate) struct WorkerFrameCounts {
 
 #[derive(Default)]
 struct JobTimestamps {
-    first_assignment: OnceLock<Instant>,
+    first_assigned_at_by_drv: Mutex<HashMap<String, Instant>>,
     completions: Mutex<Vec<Instant>>,
 }
 
@@ -98,8 +99,16 @@ impl SimulatedBuildWorkers {
             .clone()
     }
 
+    pub fn first_assigned_times(&self) -> HashMap<String, Instant> {
+        self.timestamps
+            .first_assigned_at_by_drv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn first_assignment(&self) -> Option<Instant> {
-        self.timestamps.first_assignment.get().copied()
+        self.first_assigned_times().into_values().min()
     }
 
     pub fn wait_for_first_failure(&self) -> impl Future<Output = anyhow::Error> + use<> {
@@ -167,7 +176,14 @@ async fn run_worker_message_loop(
                 uncommitted_input_paths,
                 ..
             } => {
-                timestamps.first_assignment.get_or_init(Instant::now);
+                if let Job::Build(build) = &job {
+                    timestamps
+                        .first_assigned_at_by_drv
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry(build.build.drv_path.clone())
+                        .or_insert_with(Instant::now);
+                }
                 let inputs_committed_rx = (!uncommitted_input_paths.is_empty()).then(|| {
                     let (wake, woken) = oneshot::channel();
                     job_wake_senders_by_id.insert(job_id.clone(), wake);
@@ -271,6 +287,7 @@ async fn run_build_job(
         build_id: build.build_id.clone(),
     }))
     .await?;
+    tokio::time::sleep(BUILD_DURATION).await;
     peer.send(update(JobUpdateKind::BuildOutput {
         build_id: build.build_id.clone(),
         outputs: build

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,11 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
-use super::evaluation::StatusReadCounter;
+use super::evaluation::TransactionCountingConnection;
 use super::server::SpeedTestServer;
+use super::workload::{
+    ClosureSizeSummary, SyntheticGraph, compute_derivation_levels, summarize_input_closure_sizes,
+};
 
 // A backend can flush counts of pending transactions up to 10 seconds after the start of an idle period (PGSTAT_IDLE_INTERVAL).
 const STATISTICS_FLUSH_WAIT: Duration = Duration::from_secs(11);
@@ -72,8 +75,23 @@ pub(crate) struct StatementTopTenLists {
 pub(crate) struct PhaseOffsets {
     pub eval_reported: u128,
     pub first_assignment: u128,
+    pub first_wide_assignment: u128,
     pub last_completion: u128,
     pub evaluation_finished: u128,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct OptimalWallMillis {
+    pub chain: u128,
+    pub wide: u128,
+}
+
+#[derive(Serialize)]
+pub(crate) struct GraphMeasurement {
+    pub strict_chain_derivations: usize,
+    pub wide_phase_derivation_count: usize,
+    pub wide_dependency_levels: usize,
+    pub closure_size_summary: ClosureSizeSummary,
 }
 
 #[derive(Serialize)]
@@ -93,10 +111,30 @@ pub(crate) struct SpeedTestMeasurements {
     pub workers: usize,
     pub slots_per_worker: u32,
     pub wall_ms: u128,
+    pub simulated_build_duration_ms: u128,
     pub phases_ms: PhaseOffsets,
+    pub optimal_wall_ms: OptimalWallMillis,
+    pub graph_measurement: GraphMeasurement,
     pub steady_builds_per_second: f64,
     pub counts: RunCounts,
     pub top_statements: StatementTopTenLists,
+}
+
+pub(crate) fn build_graph_measurement(
+    graph: &SyntheticGraph,
+    dependencies: &[Vec<usize>],
+) -> GraphMeasurement {
+    let chain = graph.chain_derivation_count;
+    let wide_levels: HashSet<usize> = compute_derivation_levels(dependencies)[chain..]
+        .iter()
+        .copied()
+        .collect();
+    GraphMeasurement {
+        strict_chain_derivations: chain,
+        wide_phase_derivation_count: graph.derivations.len() - chain,
+        wide_dependency_levels: wide_levels.len(),
+        closure_size_summary: summarize_input_closure_sizes(dependencies, chain),
+    }
 }
 
 pub(crate) async fn connect_to_stats_database() -> anyhow::Result<DatabaseConnection> {
@@ -111,7 +149,7 @@ pub(crate) async fn read_database_counters(
     server: &SpeedTestServer,
 ) -> anyhow::Result<DatabaseCounters> {
     let stats = connect_to_stats_database().await?;
-    read_counters_through(&stats, server.db.name(), &server.status_counter).await
+    read_counters_through(&stats, server.db.name(), &server.counting_connection).await
 }
 
 pub(crate) async fn read_statement_snapshot(
@@ -132,7 +170,7 @@ pub(crate) async fn top_statements(
 async fn read_counters_through(
     stats: &DatabaseConnection,
     database: &str,
-    status_counter: &StatusReadCounter,
+    counting_connection: &TransactionCountingConnection,
 ) -> anyhow::Result<DatabaseCounters> {
     tokio::time::sleep(STATISTICS_FLUSH_WAIT).await;
     let transactions: i64 = TRANSACTION_COMMIT_COUNT
@@ -144,10 +182,10 @@ async fn read_counters_through(
         .values()
         .map(|(calls, _)| calls)
         .sum();
-    let harness_reads = status_counter.database_read_count();
+    let harness_transaction_count = counting_connection.harness_transaction_count();
     Ok(DatabaseCounters {
-        transactions: transactions - harness_reads,
-        statements: statements - harness_reads,
+        transactions: transactions - harness_transaction_count,
+        statements: statements - harness_transaction_count,
     })
 }
 
@@ -286,12 +324,14 @@ mod tests {
     #[tokio::test]
     async fn statement_counters_fail_with_a_named_error_without_pg_stat_statements() {
         let db = TestDatabase::create().await;
-        let status_counter = StatusReadCounter::connect(db.name()).await.unwrap();
-        let error = match read_counters_through(&db.connection(), db.name(), &status_counter).await
-        {
-            Ok(_) => panic!("the counters need pg_stat_statements"),
-            Err(error) => error,
-        };
+        let counting_connection = TransactionCountingConnection::connect(db.name())
+            .await
+            .unwrap();
+        let error =
+            match read_counters_through(&db.connection(), db.name(), &counting_connection).await {
+                Ok(_) => panic!("the counters need pg_stat_statements"),
+                Err(error) => error,
+            };
         assert!(
             format!("{error:#}").contains("pg_stat_statements"),
             "{error:#}"
@@ -305,14 +345,42 @@ mod tests {
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
         let stats = connect_to_stats_database().await.unwrap();
-        let status_counter = StatusReadCounter::connect(db.name()).await.unwrap();
-        let before = read_counters_through(&stats, db.name(), &status_counter)
+        let counting_connection = TransactionCountingConnection::connect(db.name())
+            .await
+            .unwrap();
+        let before = read_counters_through(&stats, db.name(), &counting_connection)
             .await
             .unwrap();
         for _ in 0..20 {
-            status_counter.read(evaluation).await.unwrap();
+            counting_connection.read(evaluation).await.unwrap();
         }
-        let after = read_counters_through(&stats, db.name(), &status_counter)
+        let after = read_counters_through(&stats, db.name(), &counting_connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                after.transactions - before.transactions,
+                after.statements - before.statements
+            ),
+            (0, 0)
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "scheduler speed check, run by the unittest derivation"]
+    async fn the_harness_analyze_adds_nothing_to_the_counts() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        let stats = connect_to_stats_database().await.unwrap();
+        let counting_connection = TransactionCountingConnection::connect(db.name())
+            .await
+            .unwrap();
+        let before = read_counters_through(&stats, db.name(), &counting_connection)
+            .await
+            .unwrap();
+        counting_connection.analyze_all_tables().await.unwrap();
+        let after = read_counters_through(&stats, db.name(), &counting_connection)
             .await
             .unwrap();
         assert_eq!(
@@ -347,11 +415,24 @@ mod tests {
             workers: 1,
             slots_per_worker: 1,
             wall_ms: 1,
+            simulated_build_duration_ms: 1,
             phases_ms: PhaseOffsets {
                 eval_reported: 1,
                 first_assignment: 1,
+                first_wide_assignment: 1,
                 last_completion: 1,
                 evaluation_finished: 1,
+            },
+            optimal_wall_ms: OptimalWallMillis { chain: 1, wide: 1 },
+            graph_measurement: GraphMeasurement {
+                strict_chain_derivations: 1,
+                wide_phase_derivation_count: 1,
+                wide_dependency_levels: 1,
+                closure_size_summary: ClosureSizeSummary {
+                    min: 1,
+                    median: 1,
+                    max: 1,
+                },
             },
             steady_builds_per_second: 1.0,
             counts: RunCounts {
@@ -373,7 +454,10 @@ mod tests {
                 "workers",
                 "slots_per_worker",
                 "wall_ms",
+                "simulated_build_duration_ms",
                 "phases_ms",
+                "optimal_wall_ms",
+                "graph_measurement",
                 "steady_builds_per_second",
                 "counts",
                 "top_statements"
@@ -384,9 +468,27 @@ mod tests {
             BTreeSet::from([
                 "eval_reported",
                 "first_assignment",
+                "first_wide_assignment",
                 "last_completion",
                 "evaluation_finished"
             ])
+        );
+        assert_eq!(
+            keys(&json["optimal_wall_ms"]),
+            BTreeSet::from(["chain", "wide"])
+        );
+        assert_eq!(
+            keys(&json["graph_measurement"]),
+            BTreeSet::from([
+                "strict_chain_derivations",
+                "wide_phase_derivation_count",
+                "wide_dependency_levels",
+                "closure_size_summary"
+            ])
+        );
+        assert_eq!(
+            keys(&json["graph_measurement"]["closure_size_summary"]),
+            BTreeSet::from(["min", "median", "max"])
         );
         assert_eq!(
             keys(&json["counts"]),

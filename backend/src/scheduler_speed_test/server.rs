@@ -27,7 +27,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use sha2::Digest;
 use tempfile::{NamedTempFile, TempDir};
 
-use super::evaluation::StatusReadCounter;
+use super::evaluation::TransactionCountingConnection;
 
 pub(crate) const SIMULATED_WORKER_COUNT: usize = 16;
 const TEST_WORKER_TOKEN: &str = "scheduler-speed-test-worker-token";
@@ -42,7 +42,7 @@ pub(crate) struct SpeedTestServer {
     pub state: Arc<ServerState>,
     pub proto_url: String,
     pub evaluation: EvaluationId,
-    pub status_counter: StatusReadCounter,
+    pub counting_connection: TransactionCountingConnection,
     project: ProjectId,
     cache_signing_key_secret_file: NamedTempFile,
     nar_upload_dir: TempDir,
@@ -69,13 +69,13 @@ impl SpeedTestServer {
             .graph(Graph::new())
             .build();
         let proto_url = start_worker_server(&state).await?;
-        let status_counter = StatusReadCounter::connect(db.name()).await?;
+        let counting_connection = TransactionCountingConnection::connect(db.name()).await?;
         Ok(Self {
             db,
             state,
             proto_url,
             evaluation,
-            status_counter,
+            counting_connection,
             project,
             cache_signing_key_secret_file,
             nar_upload_dir,
