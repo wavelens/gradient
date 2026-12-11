@@ -59,18 +59,18 @@ sequenceDiagram
 Before any build work starts, workers fetch all inputs that the local store does not have yet.
 
 1. Query missing paths with `CacheQuery { mode: Pull }`. A path without a cache entry aborts the build with failure kind `InputsUnavailable`.
-2. Use ``NarBatchRequest`` messages of up to 4 MiB to fetch paths with NARs of up to 1 MiB in one batch (servers with protocol 75 and later). Fall back to the next step for paths absent from the ``NarBatch`` response, or paths with an incorrect NAR hash.
+2. Use `NarBatchRequest` messages of up to 4 MiB to fetch paths with NARs of up to 1 MiB in one batch (servers that run protocol 75 or later). Retry a path once when the path is absent from the `NarBatch` response, or when the NAR hash is incorrect. Paths with `url` use a presigned download. Other paths use a single `NarRequest`.
 3. Download paths with a presigned `url` directly: 8 downloads in parallel, 4 attempts each. The timeout applies to the time without a byte (30 s), not to total length.
 4. Fetch all other paths through `NarRequest`. The server answers each path with `NarStreamHeader` followed by `NarPush` frames of `nar.chunkBytes`, or with a `NarUnavailable` / `NarAbort` message.
 5. Recover a broken stream with `NarRequestResume { received_bytes, stream_token }`, based on the partial data in `<baseDir>/nar-partial`.
 6. Import the NARs into the Nix store in dependency order.
 
-- Presigned downloads and `NarPush` streams both stage the compressed NAR under `<baseDir>/nar-partial`.
-- Jobs on the same worker share the transfer of a path, presigned or streamed. Later jobs read the same staged file.
+- Presigned downloads, `NarPush` streams, and verified NARs in `NarBatch` responses all stage the compressed NAR under `<baseDir>/nar-partial`.
+- Jobs on the same worker share transfers for presigned paths and streamed paths. Later jobs read the same staged file. The NARs in a `NarBatch` response stay outside this sharing. Each job can request its own batch.
 - The staged file disappears with its last job, including failed or aborted jobs.
 - Jobs waiting on a failed transfer fail with it.
 - A NAR that does not pass the size and hash check leaves the shared transfers. The next job downloads it again.
-- Workers decompress each NAR from its staged file as a stream, first for the size and hash check, then into the Nix daemon.
+- Workers stream each NAR out of the staged file. The checks for size and hash receive the stream first. The Nix daemon can receive the stream next. `NarBatch` NARs from the response receive checks for size and hash in memory before staging.
 - Workers skip the import of a path that another job imported in the meantime.
 
 | Condition | Delivered As |

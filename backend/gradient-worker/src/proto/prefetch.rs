@@ -689,12 +689,17 @@ impl<'a> InputPrefetcher<'a> {
         let mut remaining: HashMap<String, CachedPath> =
             small.into_iter().map(|cp| (cp.path.clone(), cp)).collect();
 
+        let staging = Staging::from(self.updater);
         let mut received = Vec::new();
         for group in groups {
             let paths = group.into_iter().map(|cp| cp.path).collect();
             let nars = self.updater.request_nar_batch(paths).await;
             for (path, verified) in verify_prefetched_nars(nars, &remaining).await {
-                match verified {
+                let staged = match verified {
+                    Ok(body) => stage_batch_nar(staging, &path, &body).await,
+                    failed => failed,
+                };
+                match staged {
                     Ok(body) => {
                         if let Some(cp) = remaining.remove(&path) {
                             tally.count_transfer(body.byte_len().await);
@@ -704,7 +709,7 @@ impl<'a> InputPrefetcher<'a> {
                     Err(e) => warn!(
                         %path,
                         error = %e,
-                        "NAR in multi-NAR response failed validation. Fetch it alone."
+                        "NAR from multi-NAR response unusable. Fetch that NAR on its own."
                     ),
                 }
             }
@@ -748,6 +753,16 @@ async fn verify_prefetched_nars(
         })
     });
     futures::future::join_all(checks).await
+}
+
+async fn stage_batch_nar(
+    staging: Staging<'_>,
+    path: &str,
+    body: &NarPayload,
+) -> Result<NarPayload> {
+    let mut sink = staging.open(path).await?;
+    sink.append(&body.read_bytes().await?).await?;
+    sink.finish().await
 }
 
 async fn download_by_url(
@@ -1543,7 +1558,10 @@ mod multi_nar_tests {
             gradient_worker_client::connection::ProtoConnection::open(server.url()),
         );
         tokio::spawn(Arc::clone(&fake).record_and_reply(conn));
-        let (updater, reader) = make_updater("job-1".to_owned(), client.unwrap());
+        let (mut updater, reader) = make_updater("job-1".to_owned(), client.unwrap());
+        updater.nar_recv = NarReceiver::with_partial_store(
+            gradient_storage::PartialStore::new(dir.path().join("nar-partial")).unwrap(),
+        );
         forward_worker_messages(reader, &updater);
         (dir, store, updater, fake)
     }
@@ -1567,6 +1585,33 @@ mod multi_nar_tests {
         assert_eq!(server.single_nar_transfers(), vec![BIG_OUT.to_owned()]);
         for path in &wanted {
             assert!(store.has_path(path).await.unwrap(), "{path} imported");
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_bundled_nars_wait_for_the_import_as_staged_files() {
+        let entries = vec![
+            make_nar_with_cache_metadata(A_OUT, SMALL),
+            make_nar_with_cache_metadata(B_OUT, SMALL),
+        ];
+        let wanted: Vec<CachedPath> = entries.iter().map(|(cp, _)| cp.clone()).collect();
+        let (_dir, store, updater, server) =
+            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+        let prefetcher = InputPrefetcher::for_path(&store, "bundle".to_owned(), &updater);
+        let tally = Progress::silent().tally();
+
+        let (fetched, by_url, by_request) = prefetcher
+            .fetch_grouped_requests(Vec::new(), wanted, &tally)
+            .await;
+
+        assert_eq!(server.count("NarBatchRequest"), 1);
+        assert!(by_url.is_empty() && by_request.is_empty());
+        assert_eq!(fetched.len(), 2);
+        for (path, body, _) in &fetched {
+            assert!(
+                matches!(body, NarPayload::File(_)),
+                "{path} is held as {body:?}"
+            );
         }
     }
 
