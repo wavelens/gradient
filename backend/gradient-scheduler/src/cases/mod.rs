@@ -105,7 +105,7 @@ struct Session {
     last_seen: Arc<AtomicI64>,
     jobs: HashMap<String, SessionJob>,
     sent_ready_jobs: HashMap<JobKind, u32>,
-    withdrawn_waiting_job_ids: Vec<String>,
+    withdrawn_waiting_job_reasons: Vec<(String, String)>,
     received_inputs_committed_messages: Vec<InputsCommitted>,
     should_drop_inputs_committed: bool,
 }
@@ -310,6 +310,12 @@ impl SchedulerCase {
     }
 
     pub async fn last_abort_job(&self, worker: &str) -> Option<String> {
+        self.last_abort_job_with_reason(worker)
+            .await
+            .map(|(job_id, _)| job_id)
+    }
+
+    pub async fn last_abort_job_with_reason(&self, worker: &str) -> Option<(String, String)> {
         self.scheduler
             .counts()
             .await
@@ -317,11 +323,11 @@ impl SchedulerCase {
         self.process_queued_dispatch(worker).await;
         let withdrawn = lock(&self.sessions)
             .get_mut(worker)
-            .map(|session| std::mem::take(&mut session.withdrawn_waiting_job_ids))
+            .map(|session| std::mem::take(&mut session.withdrawn_waiting_job_reasons))
             .unwrap_or_default();
         withdrawn
             .into_iter()
-            .chain(self.sent_to(worker).aborts())
+            .chain(self.sent_to(worker).aborts_with_reasons())
             .last()
     }
 

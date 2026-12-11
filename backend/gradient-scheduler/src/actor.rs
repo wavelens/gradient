@@ -153,13 +153,14 @@ pub struct CanceledJobs {
 }
 
 const WAITING_ASSIGNMENT_ABORT_REASON: &str =
-    "The server withdrew the job before its inputs finished uploading";
-const WAITING_JOB_WITHDRAWN_REASON: &str = "The input uploads finished. The worker no longer had capacity for that job, so the server withdrew the job and requeued the build.";
+    "The server withdrew the job before the build started on this worker.";
+pub(crate) const INSUFFICIENT_CAPACITY_REASON: &str = "The input uploads finished. The worker no longer had capacity for that job, so the server withdrew the job and requeued the build.";
+pub(crate) const PROJECT_ACCESS_LOST_REASON: &str = "The input uploads finished. The worker no longer had access to the project of that build, so the server withdrew the job and requeued the build.";
 const CLUSTER_JOB_WITHDRAWAL_REASON: &str =
     "The server withdrew the build from this worker because the build was part of a cluster job.";
 pub(crate) const BUILD_ALREADY_TAKEN_REASON: &str =
     "Another worker took the build before this worker started it.";
-pub(crate) const JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE: &str =
+pub(crate) const DATABASE_ERROR_REASON: &str =
     "The server failed to record this worker's job. The build is back in the queue.";
 pub(crate) const ABORTED_BUILD_REASON: &str = "Aborted before build start on this worker.";
 
@@ -964,15 +965,13 @@ impl SchedulerCore {
         job: &PendingJob,
         instance: &InstanceContext,
     ) -> bool {
-        let (authorized, caps) = self.auth_and_caps(worker);
-        visible_to(job, &authorized, caps.as_ref())
-            && self.tracker.job_fits_worker(
-                job,
-                self.pool.worker_local_store_bloom_filter(worker),
-                &self.build_worker_score_input(worker),
-                &*self.policy,
-                instance,
-            )
+        self.tracker.job_fits_worker(
+            job,
+            self.pool.worker_local_store_bloom_filter(worker),
+            &self.build_worker_score_input(worker),
+            &*self.policy,
+            instance,
+        )
     }
 
     fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
@@ -1410,39 +1409,45 @@ impl SchedulerCore {
         else {
             return Some(job);
         };
-        if self.commit_early_assignment(&waiting, &mut job) {
-            return None;
+        match self.commit_early_assignment(&waiting, &mut job) {
+            Ok(()) => None,
+            Err(reason) => {
+                self.abort_waiting_assignment(job_id, reason);
+                Some(job)
+            }
         }
-        self.abort_waiting_assignment(job_id, WAITING_JOB_WITHDRAWN_REASON);
-        Some(job)
     }
 
     fn commit_early_assignment(
         &mut self,
         waiting: &UncommittedJobAssignment,
         job: &mut PendingJob,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let worker = waiting.worker.as_str();
+        let (authorized, caps) = self.auth_and_caps(worker);
+        if !visible_to(job, &authorized, caps.as_ref()) {
+            return Err(PROJECT_ACCESS_LOST_REASON);
+        }
         let instance = Arc::clone(&self.latest_instance_snapshot);
         if !self.worker_can_take_build(worker, job, &instance) {
-            return false;
+            return Err(INSUFFICIENT_CAPACITY_REASON);
         }
-        let (_, caps) = self.auth_and_caps(worker);
-        let Some((mut record, score)) = self.tracker.score_job_without_reservation(
-            worker,
-            caps.as_ref(),
-            self.pool.worker_local_store_bloom_filter(worker),
-            &waiting.job_id,
-            job,
-            &*self.policy,
-            &instance,
-        ) else {
-            return false;
-        };
+        let (mut record, score) = self
+            .tracker
+            .score_job_without_reservation(
+                worker,
+                caps.as_ref(),
+                self.pool.worker_local_store_bloom_filter(worker),
+                &waiting.job_id,
+                job,
+                &*self.policy,
+                &instance,
+            )
+            .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         record.assignment_id = waiting.assignment_id;
-        let Some(worker_job) = job.assigned_job(caps.as_ref(), &mut record, None) else {
-            return false;
-        };
+        let worker_job = job
+            .assigned_job(caps.as_ref(), &mut record, None)
+            .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         let ram_need = job.ram_need_with(record.choice, score.outputs_present);
         let reserved_cpu_millicores = if job.is_derivation_build(score.outputs_present) {
             self.expected_millicores_on(worker, job)
@@ -1456,7 +1461,7 @@ impl SchedulerCore {
             reserved_cpu_millicores,
             estimated_end_instant(record.slot_busy_seconds),
         ) {
-            return false;
+            return Err(INSUFFICIENT_CAPACITY_REASON);
         }
         let assignment = Assignment {
             job: worker_job,
@@ -1471,14 +1476,14 @@ impl SchedulerCore {
             },
         };
         if !self.send_assignment(worker, AssignmentMessage::JobAssignment(assignment)) {
-            return false;
+            return Err(INSUFFICIENT_CAPACITY_REASON);
         }
         self.tracker.restore_active(
             worker,
             Reattached::single(waiting.job_id.clone(), waiting.assignment_id, job.clone()),
         );
         self.request_worker_fill();
-        true
+        Ok(())
     }
 
     fn release_early_assignment_worker_slot(&mut self, waiting: &UncommittedJobAssignment) {
@@ -2639,7 +2644,7 @@ impl CoreActor {
                     .early_assignment_for_job(&job_id)
                     .is_some_and(|waiting| waiting.worker == worker)
                 {
-                    core.abort_waiting_assignment(&job_id, WAITING_ASSIGNMENT_ABORT_REASON);
+                    core.abort_waiting_assignment(&job_id, &reason);
                     let _ = reply.send(true);
                 } else {
                     let sent = core.pool.send_abort(&worker, job_id.clone(), reason);

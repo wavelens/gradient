@@ -29,6 +29,7 @@ use super::{
     failure, from_now, is_recent, narinfo, output_nar, span, store_path,
     test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
 };
+use crate::actor::{INSUFFICIENT_CAPACITY_REASON, PROJECT_ACCESS_LOST_REASON};
 use crate::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
@@ -2761,7 +2762,7 @@ async fn report_b_output(chain: &UploadingChain, builder: &str) {
 }
 
 #[tokio::test]
-async fn c50_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
+async fn c46_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
 
@@ -2786,7 +2787,7 @@ async fn c50_a_chain_link_is_assigned_in_memory_at_its_inputs_build_output() {
 }
 
 #[tokio::test]
-async fn c50_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
+async fn c47_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     case.commit_nar(output_nar(B, B_OUT)).await;
@@ -2803,7 +2804,7 @@ async fn c50_a_parent_queued_by_the_same_report_gets_no_assignment_in_memory() {
 }
 
 #[tokio::test]
-async fn c51_it_prefers_the_worker_that_built_the_input() {
+async fn c48_it_prefers_the_worker_that_built_the_input() {
     let chain = chain_with_b_building_on(W2, 2).await;
     let case = &chain.case;
     case.connect(W1, w_all().slots(2)).await;
@@ -2820,7 +2821,7 @@ async fn c51_it_prefers_the_worker_that_built_the_input() {
 }
 
 #[tokio::test]
-async fn c52_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
+async fn c49_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     report_b_output(&chain, W1).await;
@@ -2842,7 +2843,7 @@ async fn c52_an_input_failing_or_requeued_cancels_it_and_frees_the_slot() {
 }
 
 #[tokio::test]
-async fn c52_the_abort_of_a_still_queued_waiting_assignment_follows_it() {
+async fn c50_the_abort_of_a_still_queued_waiting_assignment_follows_it() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     report_b_output(&chain, W1).await;
@@ -2876,7 +2877,7 @@ async fn c52_the_abort_of_a_still_queued_waiting_assignment_follows_it() {
 }
 
 #[tokio::test]
-async fn c52_an_input_returned_to_the_queue_cancels_it_and_frees_the_slot() {
+async fn c51_an_input_returned_to_the_queue_cancels_it_and_frees_the_slot() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;
     report_b_output(&chain, W1).await;
@@ -3052,7 +3053,10 @@ async fn c56_a_commit_without_core_headroom_cancels_it_and_queues_the_build() {
     complete_input_build(&chain, W1).await;
     case.admit_startable_moves().await;
 
-    assert_eq!(case.last_abort_job(W1).await, Some(chain.a.clone()));
+    assert_eq!(
+        case.last_abort_job_with_reason(W1).await,
+        Some((chain.a.clone(), INSUFFICIENT_CAPACITY_REASON.to_owned()))
+    );
     assert!(case.last_inputs_committed(W1).await.is_none());
     assert!(case.pending(&chain.a).await, "A waits in the normal queue");
     assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
@@ -3097,7 +3101,10 @@ async fn c58_a_worker_that_lost_access_gets_its_waiting_job_withdrawn_at_commit(
     complete_input_build(&chain, W1).await;
     case.admit_startable_moves().await;
 
-    assert_eq!(case.last_abort_job(W2).await, Some(chain.a.clone()));
+    assert_eq!(
+        case.last_abort_job_with_reason(W2).await,
+        Some((chain.a.clone(), PROJECT_ACCESS_LOST_REASON.to_owned()))
+    );
     assert!(case.last_inputs_committed(W2).await.is_none());
     assert_eq!(case.job_waits_for_input_commit(W2, &chain.a).await, None);
     assert!(case.tracked(&chain.a).await, "A queues normally");
@@ -3270,5 +3277,29 @@ async fn c63_a_commit_carries_no_input_closure_rows() {
         "{:?}",
         committed.input_closure_rows
     );
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c64_an_abort_after_the_commit_carries_the_reason_of_the_caller() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+
+    assert!(
+        case.scheduler
+            .abort_job(W1, chain.a.clone(), "the caller's reason".to_owned())
+            .await
+    );
+
+    assert_eq!(
+        case.last_abort_job_with_reason(W1).await,
+        Some((chain.a.clone(), "the caller's reason".to_owned()))
+    );
+    assert_eq!(case.pool_reserved_cores(W1).await, 0);
+    case.check("after the abort").await;
     chain.case.finish().await;
 }

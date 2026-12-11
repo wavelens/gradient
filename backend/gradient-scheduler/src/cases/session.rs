@@ -89,10 +89,17 @@ pub(crate) struct ReceivedSignals(Vec<SessionSignal>);
 
 impl ReceivedSignals {
     pub fn aborts(&self) -> Vec<String> {
+        self.aborts_with_reasons()
+            .into_iter()
+            .map(|(job_id, _)| job_id)
+            .collect()
+    }
+
+    pub fn aborts_with_reasons(&self) -> Vec<(String, String)> {
         self.0
             .iter()
             .filter_map(|signal| match signal {
-                SessionSignal::Abort { job_id, .. } => Some(job_id.clone()),
+                SessionSignal::Abort { job_id, reason } => Some((job_id.clone(), reason.clone())),
                 _ => None,
             })
             .collect()
@@ -209,7 +216,7 @@ impl SchedulerCase {
                 last_seen: Default::default(),
                 jobs: HashMap::new(),
                 sent_ready_jobs: HashMap::new(),
-                withdrawn_waiting_job_ids: Vec::new(),
+                withdrawn_waiting_job_reasons: Vec::new(),
                 received_inputs_committed_messages: Vec::new(),
                 should_drop_inputs_committed: false,
             }
@@ -423,10 +430,10 @@ impl SchedulerCase {
     ) -> Option<Assignment> {
         match message {
             AssignmentMessage::JobAssignment(assignment) => Some(assignment),
-            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, .. } => {
+            AssignmentMessage::CancelAssignmentAwaitingUpload { job_id, reason } => {
                 self.forget(worker, &job_id);
                 if let Some(session) = lock(&self.sessions).get_mut(worker) {
-                    session.withdrawn_waiting_job_ids.push(job_id);
+                    session.withdrawn_waiting_job_reasons.push((job_id, reason));
                 }
                 None
             }

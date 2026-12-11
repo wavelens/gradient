@@ -23,8 +23,8 @@ use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
 use crate::actor::{
-    ABORTED_BUILD_REASON, BUILD_ALREADY_TAKEN_REASON, JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE,
-    SchedulerMsg, UnclaimedReason,
+    ABORTED_BUILD_REASON, BUILD_ALREADY_TAKEN_REASON, DATABASE_ERROR_REASON, SchedulerMsg,
+    UnclaimedReason,
 };
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
@@ -160,12 +160,6 @@ impl Scheduler {
     ) {
         let project_ids_by_derivation: HashMap<DerivationId, ProjectId> = kept
             .iter()
-            .filter(|(_, a)| {
-                !matches!(
-                    a.assignment_kind,
-                    DispatchAction::EarlyAssignmentInputsCommitted { .. }
-                )
-            })
             .filter_map(|(_, a)| match &a.pending {
                 PendingJob::Build(build) => Some((build.derivation, build.project_id)),
                 _ => None,
@@ -281,7 +275,7 @@ impl Scheduler {
                     .await;
             }
             None => {
-                self.withdraw_waiting_assignment(&a, JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE)
+                self.withdraw_waiting_assignment(&a, DATABASE_ERROR_REASON)
                     .await;
             }
         }
@@ -575,6 +569,10 @@ fn claim_from_assignment(
             .expect("only build assignments are claimed in a batch"),
         output_names_to_substitute: rec.substitute.then(|| rec.output_names.clone()),
         build_context: a.pending.build_context_or_null(),
+        needs_input_closure: !matches!(
+            a.assignment_kind,
+            DispatchAction::EarlyAssignmentInputsCommitted { .. }
+        ),
     }
 }
 

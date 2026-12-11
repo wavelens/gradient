@@ -96,6 +96,7 @@ pub struct BuildClaim {
     pub derivation_build: DerivationBuildId,
     pub output_names_to_substitute: Option<Vec<String>>,
     pub build_context: serde_json::Value,
+    pub needs_input_closure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +169,7 @@ async fn start_claimed_builds(
     let derivation_of_build: HashMap<DerivationBuildId, DerivationId> = moved.into_iter().collect();
     let built_derivations: Vec<DerivationId> = started
         .iter()
-        .filter(|claim| claim.output_names_to_substitute.is_none())
+        .filter(|claim| claim.needs_input_closure && claim.output_names_to_substitute.is_none())
         .map(|claim| derivation_of_build[&claim.derivation_build])
         .collect();
     let input_closure_rows = load_input_closure_paths(db, &built_derivations).await?;
@@ -422,6 +423,7 @@ mod tests {
             derivation_build,
             output_names_to_substitute,
             build_context: serde_json::json!({}),
+            needs_input_closure: true,
         }
     }
 
@@ -566,6 +568,55 @@ mod tests {
                 .input_closure_rows
                 .iter()
                 .any(|r| r.build == built_id)
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_without_need_for_the_input_closure_loads_no_closure_rows() {
+        let evaluation = EvaluationId::now_v7();
+        let (input, built, committed) = (path(1), path(2), path(3));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&input)
+            .output("11111111111111111111111111111111")
+            .derivation(&built)
+            .depends_on(&input)
+            .build_status(BuildStatus::Queued)
+            .derivation(&committed)
+            .depends_on(&input)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let claims = [
+            claim_for(&db, evaluation, &built, None).await,
+            BuildClaim {
+                needs_input_closure: false,
+                ..claim_for(&db, evaluation, &committed, None).await
+            },
+        ];
+        let committed_id = db.id_of(&committed).await;
+
+        let claimed = in_one_transaction(&db.connection(), async |ctx, _| {
+            claim_build_batch(ctx, "w1", connection, &claims)
+                .await
+                .expect("Run the claim.")
+        })
+        .await;
+
+        assert_eq!(
+            claimed.results,
+            [BuildClaimResult::Claimed, BuildClaimResult::Claimed]
+        );
+        assert!(!claimed.input_closure_rows.is_empty());
+        assert!(
+            claimed
+                .input_closure_rows
+                .iter()
+                .all(|r| r.build != committed_id),
+            "{:?}",
+            claimed.input_closure_rows
         );
         db.finish().await;
     }
