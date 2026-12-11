@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gradient_db::DbContext;
+use gradient_db::scheduling::job_timeline::QueuedJobTimeline;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::derivation_build;
 use gradient_entity::ids::DispatchedJobId;
@@ -56,6 +57,7 @@ use gradient_wire::types::GradientCapabilities;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use tempfile::NamedTempFile;
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::Scheduler;
@@ -91,6 +93,8 @@ pub(crate) struct SchedulerCase {
     unstored_outputs: AtomicI64,
     secret: Arc<NamedTempFile>,
     probe: crate::probe::UpstreamProbe,
+    timeline_writer_pause_guard:
+        Mutex<Option<OwnedMutexGuard<UnboundedReceiver<QueuedJobTimeline>>>>,
 }
 
 struct Session {
@@ -252,6 +256,7 @@ impl SchedulerCase {
             unstored_outputs: AtomicI64::new(0),
             secret,
             probe,
+            timeline_writer_pause_guard: Mutex::default(),
         }
     }
 
@@ -279,6 +284,26 @@ impl SchedulerCase {
             .filter(|worker| !own.contains(*worker))
             .cloned()
             .collect()
+    }
+
+    pub async fn pause_timeline_writer(&self) {
+        let receiver = Arc::clone(&self.scheduler.timeline_batch_writer.receiver);
+        let guard = receiver.lock_owned().await;
+        *lock(&self.timeline_writer_pause_guard) = Some(guard);
+    }
+
+    pub fn resume_timeline_writer(&self) {
+        lock(&self.timeline_writer_pause_guard).take();
+    }
+
+    pub async fn wait_for_timelines(&self) {
+        if lock(&self.timeline_writer_pause_guard).is_some() {
+            return;
+        }
+        let receiver = &self.scheduler.timeline_batch_writer.receiver;
+        while !receiver.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     pub async fn settled(&self) {

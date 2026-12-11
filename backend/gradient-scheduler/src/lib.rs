@@ -64,11 +64,12 @@ use ractor::{Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
 
 use actor::{CALL_TIMEOUT, CoreActor, CoreArgs, Counts, SchedulerMsg};
 use cluster::ClusterAttempts;
+use job_handlers::timeline::TimelineBatchWriter;
 use loops::BuildKick;
 use scoring::Scoring;
 
 pub use job_handlers::guest_channel::{GuestChannelOpened, GuestChannelRefusal};
-pub use job_handlers::timeline::ReportedTimeline;
+pub use job_handlers::timeline::{ReportedTimeline, failed_job_outcome};
 pub use jobs::{AssignDecision, BoardActiveJob, DecisionCandidate, PendingJobInfo};
 pub use worker_lifecycle::ConnectionFacts;
 
@@ -112,6 +113,7 @@ pub struct Scheduler {
     pub(crate) admitted_evaluations:
         Arc<gradient_util::sync::Mutex<std::collections::HashMap<EvaluationId, ProjectId>>>,
     pub(crate) minute_stats: &'static MinuteStats,
+    pub(crate) timeline_batch_writer: TimelineBatchWriter,
     #[cfg(test)]
     pub(crate) critical_path_recompute_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -159,6 +161,7 @@ impl Scheduler {
             critical_path_cache: Arc::default(),
             admitted_evaluations: Arc::default(),
             minute_stats: &STATS,
+            timeline_batch_writer: TimelineBatchWriter::default(),
             #[cfg(test)]
             critical_path_recompute_count: Arc::default(),
             #[cfg(test)]

@@ -22,7 +22,7 @@ use tracing::{debug, info, trace, warn};
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
-use gradient_scheduler::{ReportedTimeline, Scheduler};
+use gradient_scheduler::{ReportedTimeline, Scheduler, failed_job_outcome};
 use gradient_wire::messages::{
     CACHE_QUERY_BUDGET, ClientMessage, ClusterMembership, JobUpdateKind, RunningAssignment,
     ServerMessage,
@@ -610,8 +610,11 @@ impl<'a> InboundContext<'a> {
                         .release_worker_slot(self.peer_id, &job_id, assignment_id, false)
                         .await;
                     warn!(peer_id = %self.peer_id, %job_id, %error, ?kind, phases = report.spans.len(), "job failed");
-                    self.scheduler
-                        .close_failed_job_timeline(assignment_id, kind, report);
+                    self.scheduler.enqueue_job_timeline(
+                        assignment_id,
+                        failed_job_outcome(kind),
+                        report,
+                    );
                     self.job_events
                         .push(JobEvent::Failed {
                             job_id,

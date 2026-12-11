@@ -9,5 +9,6 @@ pub mod build_attempt;
 pub mod build_claim;
 pub mod build_watchdog;
 pub mod cluster;
+pub mod job_timeline;
 pub mod priority;
 pub mod startable_set;

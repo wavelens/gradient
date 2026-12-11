@@ -22,12 +22,11 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use super::aliases;
 use super::shapes::{Profile, eval_key, w_all};
 use super::{SchedulerCase, Session, SessionJob, lock, new_port};
-use crate::ReportedTimeline;
 use crate::actor::SchedulerMsg;
-use crate::job_handlers::timeline::failed_job_outcome;
 use crate::jobs::{Assignment, PendingJob, Reattached, build_job_key};
 use crate::reclaim::Reclaimed;
 use crate::test_jobs;
+use crate::{ReportedTimeline, failed_job_outcome};
 
 const BUILD_PREFIX: &str = "build:";
 const EVAL_PREFIX: &str = "eval:";
@@ -568,14 +567,13 @@ impl SchedulerCase {
         self.scheduler
             .release_worker_slot(worker, key, assignment, true)
             .await;
-        self.scheduler
-            .close_job_timeline(
-                assignment,
-                DispatchedJobOutcome::Completed,
-                ReportedTimeline::received(spans, elapsed_ms),
-            )
-            .await;
+        self.scheduler.enqueue_job_timeline(
+            assignment,
+            DispatchedJobOutcome::Completed,
+            ReportedTimeline::received(spans, elapsed_ms),
+        );
         let _ = self.scheduler.handle_job_completed(worker, key).await;
+        self.wait_for_timelines().await;
     }
 
     pub async fn fail(
@@ -594,14 +592,11 @@ impl SchedulerCase {
         self.scheduler
             .release_worker_slot(worker, key, assignment, false)
             .await;
-        let _ = self
-            .scheduler
-            .persist_job_timeline(
-                assignment,
-                failed_job_outcome(failure.kind),
-                ReportedTimeline::received(failure.spans, failure.elapsed_ms),
-            )
-            .await;
+        self.scheduler.enqueue_job_timeline(
+            assignment,
+            failed_job_outcome(failure.kind),
+            ReportedTimeline::received(failure.spans, failure.elapsed_ms),
+        );
         let _ = self
             .scheduler
             .handle_job_failed(
@@ -613,6 +608,7 @@ impl SchedulerCase {
                 failure.metrics,
             )
             .await;
+        self.wait_for_timelines().await;
     }
 
     pub async fn evalrun(&self, worker: &str, evaluation: EvaluationId) -> DispatchedJobId {
@@ -965,4 +961,71 @@ impl SchedulerCase {
 fn build_id(key: &str) -> &str {
     key.strip_prefix(BUILD_PREFIX)
         .unwrap_or_else(|| panic!("{key} is no build job key"))
+}
+
+#[tokio::test]
+async fn a_completed_job_event_returns_before_its_timeline_is_written() {
+    use super::{A, A_OUT, B, B_OUT, CaseShapes, output_nar, span};
+    use gradient_entity::build::BuildStatus;
+    use gradient_wire::types::JobPhase;
+
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(gradient_fixtures::shape::shape().two(e1)).await;
+    case.connect("w1", w_all()).await;
+    case.connect("w2", w_all()).await;
+    case.admit_startable_moves().await;
+    let first = case
+        .request_job("w1", JobKind::Build)
+        .await
+        .expect("w1 gets a build");
+    let second = case
+        .request_job("w2", JobKind::Build)
+        .await
+        .expect("w2 gets a build");
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.commit_nar(output_nar(B, B_OUT)).await;
+
+    case.pause_timeline_writer().await;
+    for (worker, assignment) in [("w1", &first), ("w2", &second)] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            case.complete(
+                worker,
+                assignment.job_id(),
+                assignment.assignment_id(),
+                vec![span(JobPhase::Build, 100, 900)],
+                1_000,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the completion of {worker} returns while the writer is paused")
+        });
+    }
+    assert_eq!(
+        (case.sb(A).await.status, case.sb(B).await.status),
+        (BuildStatus::Completed, BuildStatus::Completed),
+        "both completions are applied before any timeline is written"
+    );
+    let elapsed = |rows: Vec<dispatched_job::Model>| -> Vec<Option<i64>> {
+        rows.into_iter().map(|row| row.worker_elapsed_ms).collect()
+    };
+    assert_eq!(
+        elapsed(case.assignments(first.job_id()).await),
+        vec![None],
+        "the paused writer has not written the first timeline"
+    );
+
+    case.resume_timeline_writer();
+    case.wait_for_timelines().await;
+    for assignment in [&first, &second] {
+        assert_eq!(
+            elapsed(case.assignments(assignment.job_id()).await),
+            vec![Some(1_000)],
+            "the timeline of {} is written after the writer resumes",
+            assignment.job_id()
+        );
+    }
+    case.check("after the writer resumes").await;
+    case.finish().await;
 }

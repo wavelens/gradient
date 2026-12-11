@@ -516,8 +516,7 @@ impl SchedulerJobEvents {
         let peer_id = self.peer_id.as_str();
         info!(%peer_id, %job_id, phases = report.spans.len(), "job completed");
         self.scheduler
-            .close_job_timeline(assignment_id, DispatchedJobOutcome::Completed, report)
-            .await;
+            .enqueue_job_timeline(assignment_id, DispatchedJobOutcome::Completed, report);
         if let Err(e) = self.scheduler.handle_job_completed(peer_id, &job_id).await {
             error!(%peer_id, %job_id, error = %e, "handle_job_completed failed");
         }
