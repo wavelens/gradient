@@ -512,6 +512,20 @@ in {
         };
       };
 
+      github.accessTokenFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          File with a GitHub access token for read requests from the Gradient server to github.com.
+          Those read requests cover repository polling and commit details. Gradient can only use
+          this token, when no HTTPS credentials for
+          github.com exist in the project. The installation of the GitHub App for tasks must provide
+          no token. Workers never receive this token. Use a fine-grained token with read-only access
+          to public repositories. Set `null` to send anonymous requests. GitHub can allow only 60
+          anonymous requests per hour.
+        '';
+      };
+
       githubApp = {
         enable = lib.mkEnableOption "the GitHub App integration for webhooks and CI status reports";
 
@@ -729,6 +743,8 @@ in {
               "gradient_ssh_host_key:${cfg.ssh.hostKeyFile}"
             ++ lib.optional (cfg.metrics.tokenFile != null)
               "gradient_metrics_token:${cfg.metrics.tokenFile}"
+            ++ lib.optional (cfg.github.accessTokenFile != null)
+              "gradient_github_access_token:${cfg.github.accessTokenFile}"
             ++ userPasswordFiles ++ projectPrivateKeyFiles ++ projectSecretFiles ++ projectPasswordLoadCredentialEntries ++ cacheSigningKeyFiles ++ upstreamCacheCredentialFiles ++ apiKeyFiles
               ++ workerTokenFiles ++ gitHostConnectionLoadCredentialEntries
               ++ actionSecretFiles ++ taskPostRequestTriggerSecretFileLoadCredentialEntries;
@@ -764,6 +780,8 @@ in {
             GRADIENT_SSH_HOST_KEY_FILE = "%d/gradient_ssh_host_key";
           } // lib.optionalAttrs (cfg.metrics.tokenFile != null) {
             GRADIENT_METRICS_TOKEN_FILE = "%d/gradient_metrics_token";
+          } // lib.optionalAttrs (cfg.github.accessTokenFile != null) {
+            GRADIENT_GITHUB_ACCESS_TOKEN_FILE = "%d/gradient_github_access_token";
           } // serverOptions.environment cfg // lib.mapAttrs (_: environmentValue) cfg.environmentVariables;
         };
       };

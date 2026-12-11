@@ -44,6 +44,7 @@ enum TestGitHttpServerResponse {
     ServeRepository(PathBuf),
     Unauthorized,
     AnswersEveryRequestWithNotFound,
+    RateLimitedUntilUnixSecond(u64),
     RedirectTo(String),
     ServeUploadPackAdvertisement(Vec<u8>),
     ServeRefAdvertisementAndUploadPackResponse {
@@ -120,6 +121,11 @@ fn serve_one_http_request_and_record_head(
         TestGitHttpServerResponse::AnswersEveryRequestWithNotFound => {
             ("404 Not Found", String::new(), Vec::new())
         }
+        TestGitHttpServerResponse::RateLimitedUntilUnixSecond(reset) => (
+            "403 Forbidden",
+            format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"),
+            Vec::new(),
+        ),
         TestGitHttpServerResponse::RedirectTo(location) => (
             "302 Found",
             format!("Location: {location}{target}\r\n"),
@@ -480,6 +486,37 @@ fn git_smart_http_list_and_fetch_same_host_redirect_succeeds() {
 
     assert_eq!(branch_head(&refs, None).unwrap().commit, tip.as_bytes());
     assert!(!redirecting.recorded_http_request_heads().is_empty());
+}
+
+#[test]
+fn a_rate_limited_ref_listing_names_the_host_and_the_reset_time() {
+    let reset = chrono::Utc::now() + chrono::TimeDelta::minutes(30);
+    let server = start_git_http_test_server_with_header_recording(
+        TestGitHttpServerResponse::RateLimitedUntilUnixSecond(reset.timestamp() as u64),
+    );
+    let url: RepositoryUrl = format!("http://127.0.0.1:{}/r.git", server.port)
+        .parse()
+        .unwrap();
+    let credentials = git_operation_credentials_with_admin_allowlist_from_entries(&["127.0.0.0/8"]);
+
+    let error = list_remote_refs(&url, &credentials).map(drop).unwrap_err();
+
+    let SourceError::HostRateLimitRefused {
+        host,
+        rate_limit_reset_at: Some(reset_at),
+    } = &error
+    else {
+        panic!("Expected a rate limit refusal, but got {error:?}.");
+    };
+    assert_eq!(host, "127.0.0.1");
+    assert!((reset_at.timestamp() - reset.timestamp()).abs() <= 2);
+    let reason = error.short_reason_for_user();
+    assert!(
+        reason.starts_with("127.0.0.1 rejected the request due to rate limiting. Limits reset at "),
+        "{reason}"
+    );
+    assert!(reason.contains("server-wide GitHub token"), "{reason}");
+    assert_eq!(server.recorded_http_request_heads().len(), 1);
 }
 
 #[test]

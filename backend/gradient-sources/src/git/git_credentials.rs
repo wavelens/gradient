@@ -19,7 +19,7 @@ use std::thread::LocalKey;
 thread_local! {
     pub(super) static CURRENT_THREAD_GIT_CREDENTIALS: RefCell<GitOperationCredentials> =
         RefCell::new(GitOperationCredentials::default());
-    pub(super) static CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT: RefCell<Option<String>> =
+    pub(super) static CURRENT_THREAD_GIT_TRANSPORT_ERROR: RefCell<Option<SourceError>> =
         const { RefCell::new(None) };
 }
 
@@ -72,13 +72,11 @@ pub(crate) fn run_blocking_libgit2_operation_with_git_credentials<T, E: From<Sou
     register_git_transports_once();
     let previous = CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS.replace(Some(limits));
     let _restore = Restore(&CURRENT_THREAD_BLOCKING_LIBGIT2_FETCH_LIMITS, previous);
-    let previous_refusal = CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT.take();
-    let _restore_refusal = Restore(&CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT, previous_refusal);
+    let previous_error = CURRENT_THREAD_GIT_TRANSPORT_ERROR.take();
+    let _restore_error = Restore(&CURRENT_THREAD_GIT_TRANSPORT_ERROR, previous_error);
     let result = run_with_replaced_thread_local_git_credentials(credentials.clone(), operation);
-    match (result, CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT.take()) {
-        (Err(_), Some(reason)) => {
-            Err(SourceError::GitServerAddressRefusedByAdminAllowlist { reason }.into())
-        }
+    match (result, CURRENT_THREAD_GIT_TRANSPORT_ERROR.take()) {
+        (Err(_), Some(error)) => Err(error.into()),
         (result, _) => result,
     }
 }

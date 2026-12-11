@@ -164,7 +164,7 @@ An installation can create a task for each new flake repository. A push to a new
 - **First Evaluation**: The push or pull request that created the task. Gradient can evaluate repositories from a scan or repositories newly added to the installation only after the first push or pull request.
 - **Opt-out**: **Deactivate** on an added task can exclude the repository from CI. Gradient can add a removed task again on the next push or scan.
 - Existing tasks take precedence. Gradient cannot add a task in any project or any connection for a repository with an existing task on the instance.
-- **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no task. Added tasks fetch `https://github.com/<owner>/<repo>` with the credentials of the project, not with the installation token. A private repository needs [HTTPS credentials](../concepts/projects-and-tasks.md#repository-url) for `github.com` in the project. The SSH key of the project does not apply to `https` URLs.
+- **Private Repositories**: Gradient can read `flake.nix` only on repositories that the installation can access. Repositories outside the installation get no tasks. Added tasks use the project's HTTPS credentials for `github.com` to fetch `https://github.com/<owner>/<repo>`. Gradient can use the read token from the installation for task repositories when no project credentials exist. See [Read Requests to github.com](#read-requests-to-githubcom) for details. SSH keys of a project don't apply to `https` URLs.
 
 #### Task Settings for Added Tasks
 
@@ -221,6 +221,36 @@ A wildcard, commit status settings and triggers for added tasks belong to each c
     | Permissions | `metadata: read`, `contents: read`, `pull_requests: write`, `issues: write`, `statuses: write`, `checks: write`, `merge_queues: read` |
     | Events | `push`, `pull_request`, `release`, `check_run`, `issue_comment`, `pull_request_review`, `merge_group` |
 
+### Read Requests to github.com
+
+Anonymous read requests to GitHub have a limit of 60 per hour per IP address. Tokens let Gradient authenticate repository polling, commit checks, and flake.lock input updates. Gradient can pick the first available source.
+
+1. HTTPS credentials for `github.com` in the project.
+2. A read token from the installation of the GitHub App for the task. This token can read only the contents of the task repository. The token is valid for 1 hour. Set up a connection and a repository grant on the task.
+3. Server-wide GitHub token from `services.gradient.github.accessTokenFile`. Only the server can use this token for its own requests. Workers don't receive it.
+4. No token.
+
+Create a fine-grained token on GitHub under Settings -> Developer settings -> Personal access tokens. Select read-only access to public repositories. Store only the token in the file.
+
+```sh
+install -d -m 700 /var/lib/gradient-secrets
+install -m 600 /dev/null /var/lib/gradient-secrets/github-token
+printf '%s' 'github_pat_...' > /var/lib/gradient-secrets/github-token
+```
+
+```nix
+services.gradient.github.accessTokenFile = "/var/lib/gradient-secrets/github-token";
+```
+
+!!! note
+    Updates to flake.lock on workers use only the HTTPS credentials of the project for github.com or a read token from the installation of a GitHub App. Fork pull requests without approval receive no token.
+
+Rate-limited responses from Git hosts follow the handling steps below.
+
+- **flake.lock Updates**: Gradient can wait up to 5 minutes for the limit reset, then retry once. Longer waits can produce an update failure with the host and reset time.
+- **Polling Triggers**: The next poll can start after the limit reset, not before. Errors from a task fetch show the host and reset time.
+- **Git Fetches**: Errors show the host and reset time instead of a bare code for the HTTP status.
+
 ### Troubleshooting
 
 | Symptom | Fix |
@@ -237,6 +267,7 @@ A wildcard, commit status settings and triggers for added tasks belong to each c
 | "GitHub App installed on <account>, but the project has no repository grant for it" | Missing grant of the project for the installation. Connect a GitHub account with push access to the repository under **Settings > Profile > Connected Accounts**, then select `github-<account>` on the task's **Repository** page. Otherwise ask an instance admin for a grant. |
 | `422 Repository <repository> is not part of the GitHub App installation for <account>` | Access of the installation on GitHub is limited to selected repositories. Add the repository under **Repository access** in the installation settings of the account on GitHub. |
 | No status on the commit | **Report commit status** is off on the task's **Repository** page |
+| `github.com rejected the request due to rate limiting` | Gradient sent anonymous requests or exhausted the token limit. Save HTTPS credentials for `github.com` in the project, connect the task to the GitHub App, or set `services.gradient.github.accessTokenFile` |
 | `403 forbidden_source_ip` | The connection's allowed source IPs don't cover the GitHub `hooks` ranges from `https://api.github.com/meta` |
 
 ## Next Steps

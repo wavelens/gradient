@@ -22,6 +22,7 @@ pub struct Model {
     pub active: bool,
     pub is_default: bool,
     pub last_fired_at: Option<NaiveDateTime>,
+    pub rate_limit_reset_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub encrypted_secret: Option<String>,
@@ -37,6 +38,7 @@ impl std::fmt::Debug for Model {
             .field("active", &self.active)
             .field("is_default", &self.is_default)
             .field("last_fired_at", &self.last_fired_at)
+            .field("rate_limit_reset_at", &self.rate_limit_reset_at)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .field(

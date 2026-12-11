@@ -39,11 +39,12 @@ mod nix_cache;
 pub use self::actions::{ActionConfig, ActionType, PatchGeneratorKind, PrGranularity, VerifyGate};
 pub use self::cli::{
     BuildArgs, CacheArgs, CidrParseError, CreatePermission, DatabaseArgs, EmailArgs, EvalArgs,
-    ExecArgs, GcArgs, GitHostSoftwareChoice, GitHubAppArgs, GiteaOAuth2ApplicationArgs,
-    GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, NarStoreKind, NixStoreArgs, OidcArgs,
-    OutboundConnectionArgs, PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, S3Args,
-    SchedulerArgs, ScimArgs, ScoringPolicy, SecretsArgs, SentryArgs, ServerArgs, SshArgs,
-    StateArgs, StorageKindArgs, TrustArgs, UploadArgs, in_any, parse_cidr_list,
+    ExecArgs, GcArgs, GitHostSoftwareChoice, GitHubAppArgs, GitHubTokenArgs,
+    GiteaOAuth2ApplicationArgs, GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs,
+    NarStoreKind, NixStoreArgs, OidcArgs, OutboundConnectionArgs, PermissionsArgs, ProtoArgs,
+    PullRequestsArgs, RegistrationArgs, S3Args, SchedulerArgs, ScimArgs, ScoringPolicy,
+    SecretsArgs, SentryArgs, ServerArgs, SshArgs, StateArgs, StorageKindArgs, TrustArgs,
+    UploadArgs, in_any, parse_cidr_list,
 };
 pub use self::config::{
     ConfigError, EmailConfig, GitHubAppConfig, GiteaOAuthConfig, MetricsConfig, NetworkConfig,
@@ -145,6 +146,8 @@ pub struct Cli {
     pub nix_store: NixStoreArgs,
     #[command(flatten)]
     pub github_app: GitHubAppArgs,
+    #[command(flatten)]
+    pub github: GitHubTokenArgs,
     #[command(flatten)]
     pub gitea_app: GiteaOAuth2ApplicationArgs,
     #[command(flatten)]

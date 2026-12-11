@@ -12,6 +12,7 @@ mod context;
 mod git_credentials;
 mod git_network_limits;
 mod git_transport_registration;
+mod github_read_token;
 mod guarded_git_network_connections;
 mod remote;
 mod ssh;
@@ -39,6 +40,7 @@ pub use context::{
 };
 pub use git_credentials::{GitOperationCredentials, HttpsGitCredential};
 pub use git_transport_registration::register_git_transports_once;
+pub use github_read_token::{add_server_read_credential, add_worker_read_credential};
 pub use guarded_git_network_connections::set_default_git_http_client;
 pub use remote::BranchHead;
 
@@ -133,7 +135,8 @@ pub async fn resolve_remote_ref(
     url: &RepositoryUrl,
     branch: Option<&str>,
 ) -> Result<Vec<u8>, SourceError> {
-    let credentials = load_project_git_credentials_for_repository_url(ctx, project, url).await?;
+    let credentials =
+        load_project_git_credentials_for_repository_url(ctx, project, None, url).await?;
     list_remote_refs_find_branch_head_and_save_host_keys(
         &ctx.worker_db,
         project.id,

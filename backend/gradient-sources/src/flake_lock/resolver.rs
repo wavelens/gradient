@@ -10,13 +10,17 @@ use gradient_types::RepositoryUrl;
 use gradient_wire::traits::InputProgressSink;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
+
+use crate::{SourceError, rate_limit_error_from_response};
 
 use super::lock::{GITHUB_HOST, GITLAB_HOST, LockedRef};
 use super::narhash::{nar_hash_of_dir, tarball_source_nar_hash};
 
 const USER_AGENT: &str = "gradient-flake-lock";
 const GITHUB_API: &str = "https://api.github.com";
+const MAX_RATE_LIMIT_RESET_WAIT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRev {
@@ -37,17 +41,14 @@ pub trait RevisionResolver: Send + Sync {
 
 pub struct HttpRevisionResolver {
     client: reqwest::Client,
-    github_token: Option<String>,
-    gitlab_token: Option<String>,
+    github_api_base_url: Url,
     git_credentials: crate::git::GitOperationCredentials,
 }
 
 impl std::fmt::Debug for HttpRevisionResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redact = |o: &Option<String>| o.as_ref().map(|_| "<redacted>");
         f.debug_struct("HttpRevisionResolver")
-            .field("github_token", &redact(&self.github_token))
-            .field("gitlab_token", &redact(&self.gitlab_token))
+            .field("github_api_base_url", &self.github_api_base_url.as_str())
             .field("git_credentials", &self.git_credentials)
             .finish_non_exhaustive()
     }
@@ -57,19 +58,13 @@ impl HttpRevisionResolver {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
-            github_token: None,
-            gitlab_token: None,
+            github_api_base_url: Url::parse(GITHUB_API).expect("the GitHub API URL is valid"),
             git_credentials: crate::git::GitOperationCredentials::default(),
         }
     }
 
-    pub fn with_github_token(mut self, token: Option<String>) -> Self {
-        self.github_token = token;
-        self
-    }
-
-    pub fn with_gitlab_token(mut self, token: Option<String>) -> Self {
-        self.gitlab_token = token;
+    pub fn with_api_base_url(mut self, github_api_base_url: Url) -> Self {
+        self.github_api_base_url = github_api_base_url;
         self
     }
 
@@ -89,17 +84,12 @@ impl HttpRevisionResolver {
         progress: &dyn InputProgressSink,
     ) -> Result<ResolvedRev> {
         let r = ref_.clone().unwrap_or_else(|| "HEAD".to_owned());
-        let github = Url::parse(GITHUB_API).context("Parse a URL for the GitHub API")?;
-        let url = url_with_percent_encoded_path_segments(
-            &github,
-            &["repos", owner, repo, "commits", &r],
-        )?;
+        let github = &self.github_api_base_url;
+        let url =
+            url_with_percent_encoded_path_segments(github, &["repos", owner, repo, "commits", &r])?;
         let commit: GithubCommit = self
-            .github_get(url)
-            .send()
+            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(url.clone()))
             .await
-            .context("github commit lookup")?
-            .error_for_status()
             .context("look up the github commit")?
             .json()
             .await
@@ -107,10 +97,14 @@ impl HttpRevisionResolver {
 
         let last_modified = parse_rfc3339(&commit.commit.committer.date)?;
         let tarball = url_with_percent_encoded_path_segments(
-            &github,
+            github,
             &["repos", owner, repo, "tarball", &commit.sha],
         )?;
-        let nar_hash = tarball_source_nar_hash(self.github_get(tarball), progress).await?;
+        let tarball = self
+            .get_with_rate_limit_wait(GITHUB_HOST, || self.github_get(tarball.clone()))
+            .await
+            .context("request the source tarball")?;
+        let nar_hash = tarball_source_nar_hash(tarball, progress).await?;
 
         Ok(ResolvedRev {
             rev: commit.sha,
@@ -133,11 +127,8 @@ impl HttpRevisionResolver {
         let url =
             url_with_percent_encoded_path_segments(&project_api, &["repository", "commits", &r])?;
         let commit: GitlabCommit = self
-            .gitlab_get(url)
-            .send()
+            .get_with_rate_limit_wait(host, || self.gitlab_get(url.clone()))
             .await
-            .context("gitlab commit lookup")?
-            .error_for_status()
             .context("look up the gitlab commit")?
             .json()
             .await
@@ -149,7 +140,11 @@ impl HttpRevisionResolver {
             &["repository", "archive.tar.gz"],
         )?;
         tarball.query_pairs_mut().append_pair("sha", &commit.id);
-        let nar_hash = tarball_source_nar_hash(self.gitlab_get(tarball), progress).await?;
+        let tarball = self
+            .get_with_rate_limit_wait(host, || self.gitlab_get(tarball.clone()))
+            .await
+            .context("request the source tarball")?;
+        let nar_hash = tarball_source_nar_hash(tarball, progress).await?;
 
         Ok(ResolvedRev {
             rev: commit.id,
@@ -180,27 +175,60 @@ impl HttpRevisionResolver {
         })
     }
 
+    async fn get_with_rate_limit_wait(
+        &self,
+        host: &str,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let mut waited = false;
+        loop {
+            let response = request().send().await.context("send the request")?;
+            let Some(refusal) =
+                rate_limit_error_from_response(host, response.status(), response.headers())
+            else {
+                return Ok(response.error_for_status()?);
+            };
+            let wait = match &refusal {
+                SourceError::HostRateLimitRefused {
+                    rate_limit_reset_at: Some(reset_at),
+                    ..
+                } => (*reset_at - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default(),
+                _ => return Err(refusal.into()),
+            };
+            if waited || wait > MAX_RATE_LIMIT_RESET_WAIT {
+                return Err(refusal.into());
+            }
+            tracing::debug!(%host, wait_secs = wait.as_secs(), "waiting for the rate limit to reset");
+            tokio::time::sleep(wait).await;
+            waited = true;
+        }
+    }
+
+    fn github_token(&self) -> Option<&str> {
+        self.git_credentials
+            .https_git_credentials
+            .iter()
+            .find(|credential| credential.host == GITHUB_HOST)
+            .map(|credential| credential.password.expose())
+    }
+
     fn github_get(&self, url: Url) -> reqwest::RequestBuilder {
-        let mut req = self
+        let req = self
             .client
             .get(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(token) = &self.github_token {
-            req = req.header("Authorization", format!("Bearer {token}"));
+        match self.github_token() {
+            Some(token) => req.bearer_auth(token),
+            None => req,
         }
-
-        req
     }
 
     fn gitlab_get(&self, url: Url) -> reqwest::RequestBuilder {
-        let mut req = self.client.get(url).header("User-Agent", USER_AGENT);
-        if let Some(token) = &self.gitlab_token {
-            req = req.header("PRIVATE-TOKEN", token);
-        }
-
-        req
+        self.client.get(url).header("User-Agent", USER_AGENT)
     }
 }
 
@@ -371,6 +399,102 @@ mod tests {
             url.as_str(),
             "https://api.github.com/repos/owner/repo/commits/feature%2Fx%3Fy%23z"
         );
+    }
+
+    fn resolver_with_github_credential_against(
+        server: &wiremock::MockServer,
+    ) -> HttpRevisionResolver {
+        let credential = crate::git::HttpsGitCredential {
+            host: GITHUB_HOST.to_owned(),
+            username: "x-access-token".to_owned(),
+            password: "ghp_project".into(),
+        };
+        HttpRevisionResolver::new(gradient_util::http::build_client().unwrap())
+            .with_api_base_url(server.uri().parse().unwrap())
+            .with_git_credentials(
+                crate::git::GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
+                    None,
+                    vec![credential],
+                ),
+            )
+    }
+
+    async fn get_commit_through(server: &wiremock::MockServer) -> Result<reqwest::Response> {
+        let resolver = resolver_with_github_credential_against(server);
+        let url = Url::parse(&format!("{}/repos/o/r/commits/HEAD", server.uri())).unwrap();
+        resolver
+            .get_with_rate_limit_wait(GITHUB_HOST, || resolver.github_get(url.clone()))
+            .await
+    }
+
+    fn rate_limit_reply(status: u16) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(status).insert_header("retry-after", "1")
+    }
+
+    #[tokio::test]
+    async fn a_short_rate_limit_is_waited_out_and_the_request_is_sent_again_with_the_github_token()
+    {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(rate_limit_reply(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::header(
+            "authorization",
+            "Bearer ghp_project",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+        let response = get_commit_through(&server).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_that_resets_later_than_five_minutes_fails_at_once_with_host_and_token_hint()
+     {
+        let server = wiremock::MockServer::start().await;
+        let reset = chrono::Utc::now().timestamp() + 3000;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", reset.to_string()),
+            )
+            .mount(&server)
+            .await;
+
+        let error = get_commit_through(&server).await.unwrap_err().to_string();
+
+        assert!(
+            error.starts_with(
+                "github.com rejected the request due to rate limiting. Limits reset at "
+            ),
+            "{error}"
+        );
+        assert!(error.contains("server-wide GitHub token"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_waited_out_only_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(rate_limit_reply(429))
+            .mount(&server)
+            .await;
+
+        let error = get_commit_through(&server).await.unwrap_err();
+
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(SourceError::HostRateLimitRefused { host, .. }) if host == GITHUB_HOST
+        ));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[test]

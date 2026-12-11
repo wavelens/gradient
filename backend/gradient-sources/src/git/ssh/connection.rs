@@ -7,7 +7,7 @@
 use super::SshGitPrivateKeyKnownHostsAndObservations;
 use super::target::SshTarget;
 use crate::SourceError;
-use crate::git::git_credentials::CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT;
+use crate::git::git_credentials::CURRENT_THREAD_GIT_TRANSPORT_ERROR;
 use crate::git::git_network_limits::STALLED_SERVER_TIMEOUT;
 use crate::git::guarded_git_network_connections::{
     ConnectError, block_on_git_network_runtime_from_blocking_thread,
@@ -91,7 +91,11 @@ impl SshCommandStream {
         )
         .map_err(|error| {
             if let ConnectError::DestinationRejectedByAdminAllowlist(refusal) = &error {
-                CURRENT_THREAD_GIT_ALLOWLIST_REFUSAL_TEXT.set(Some(refusal.to_string()));
+                CURRENT_THREAD_GIT_TRANSPORT_ERROR.set(Some(
+                    SourceError::GitServerAddressRefusedByAdminAllowlist {
+                        reason: refusal.to_string(),
+                    },
+                ));
             }
             io::Error::other(error)
         })?;

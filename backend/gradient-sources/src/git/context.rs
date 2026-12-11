@@ -5,8 +5,10 @@
  */
 
 use super::git_credentials::{GitOperationCredentials, HttpsGitCredential};
+use super::github_read_token::add_server_read_credential;
 use super::ssh::SshGitPrivateKeyKnownHostsAndObservations;
 use crate::SourceError;
+use crate::flake_lock::lock::GITHUB_HOST;
 use gradient_db::DbContext;
 use gradient_db::project_git_https_credentials::{list, one_for_project_and_host};
 use gradient_db::project_ssh_host_keys::{
@@ -36,7 +38,8 @@ impl<'a> TaskGitContext<'a> {
                 .await
                 .map_err(database_error)?
                 .ok_or(SourceError::ProjectNotFound { id: task.project })?;
-            load_project_git_credentials_for_repository_url(ctx, &project, &repository).await?
+            load_project_git_credentials_for_repository_url(ctx, &project, Some(task), &repository)
+                .await?
         } else {
             GitOperationCredentials::default()
         };
@@ -57,13 +60,18 @@ pub fn repository_url_may_need_stored_credentials(url: &RepositoryUrl) -> bool {
 pub async fn load_project_git_credentials_for_repository_url(
     ctx: &DbContext,
     project: &MProject,
+    task: Option<&MTask>,
     url: &RepositoryUrl,
 ) -> Result<GitOperationCredentials, SourceError> {
+    let mut https_credentials =
+        load_decrypted_project_https_credentials_for_repository_url_host(ctx, project, url).await?;
+    if https_host_from_repository_url(url.git_connection_url()).as_deref() == Some(GITHUB_HOST) {
+        add_server_read_credential(ctx, task, &mut https_credentials).await;
+    }
     Ok(
         GitOperationCredentials::from_ssh_key_known_hosts_and_https_credentials(
             load_ssh_private_key_and_known_hosts(ctx, project, url).await?,
-            load_decrypted_project_https_credentials_for_repository_url_host(ctx, project, url)
-                .await?,
+            https_credentials,
         ),
     )
 }

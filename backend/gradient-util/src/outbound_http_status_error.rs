@@ -53,6 +53,10 @@ impl OutboundHttpNonSuccessStatusError {
         }
     }
 
+    pub fn is_rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
     pub fn is_not_retryable(&self) -> bool {
         self.status.is_client_error()
             && !self.rate_limited
@@ -121,6 +125,8 @@ mod tests {
             ],
         );
         assert!(!limited.is_not_retryable());
+        assert!(limited.is_rate_limited());
+        assert!(!error(403, &[("x-ratelimit-reset", reset.to_string())]).is_rate_limited());
         let wait = limited.retry_after_duration.unwrap();
         assert!(wait > Duration::from_secs(590) && wait <= Duration::from_secs(600));
 

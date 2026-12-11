@@ -115,15 +115,23 @@ async fn resolve_job_credentials(
             &assignment.job,
             allows_project_credentials_and_privileged_actions,
         ) {
-            (
+            let ssh_key_and_host_keys =
                 load_project_ssh_key_and_saved_git_server_ssh_host_keys(db, assignment.project_id)
-                    .await,
+                    .await;
+            let mut https_git_credentials =
                 load_and_decrypt_all_project_https_git_credentials_for_worker(
                     db,
                     assignment.project_id,
                 )
-                .await,
+                .await;
+            let task = load_task_if_github_app(db, assignment.assignment_record.task).await;
+            gradient_sources::git::add_worker_read_credential(
+                db,
+                task.as_ref(),
+                &mut https_git_credentials,
             )
+            .await;
+            (ssh_key_and_host_keys, https_git_credentials)
         } else {
             (None, Vec::new())
         };
@@ -263,6 +271,17 @@ async fn load_and_decrypt_all_project_https_git_credentials_for_worker(
         Err(e) => {
             warn!(%project_id, error = %e, "The server failed to load or decrypt the HTTPS git credentials for the project. It doesn't pass those credentials to the worker.");
             Vec::new()
+        }
+    }
+}
+
+async fn load_task_if_github_app(db: &DbContext, task: Option<TaskId>) -> Option<MTask> {
+    db.config.github_app.as_ref()?;
+    match by_id::<ETask, _>(&db.worker_db, task?).await {
+        Ok(task) => task,
+        Err(error) => {
+            debug!(%error, "loading the task for a GitHub App read token failed");
+            None
         }
     }
 }
@@ -654,6 +673,7 @@ mod tests {
 
     fn state_with_project_ssh_key(
         stored_https_credential_password: Option<&str>,
+        server_github_token: Option<&str>,
         then_secret_lookup: impl FnOnce(sea_orm::MockDatabase) -> sea_orm::MockDatabase,
     ) -> std::sync::Arc<gradient_core::ServerState> {
         let crypt_file = tempfile::NamedTempFile::new().unwrap();
@@ -684,8 +704,20 @@ mod tests {
                 .append_query_results([https_credentials]),
         )
         .into_connection();
+        let server_github_token_file = server_github_token.map(|token| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), format!("{token}\n")).unwrap();
+            file.into_temp_path()
+                .keep()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        });
         gradient_test_support::state::TestState::new()
-            .cli(move |cli| cli.secrets.crypt_file = crypt_file)
+            .cli(move |cli| {
+                cli.secrets.crypt_file = crypt_file;
+                cli.github.access_token_file = server_github_token_file;
+            })
             .worker_db(worker_db)
             .build()
     }
@@ -694,11 +726,12 @@ mod tests {
     async fn an_unresolvable_server_secret_sends_no_credential_frame() {
         use super::super::inbound::fixture::TestSession;
 
-        let project_db =
-            super::super::SessionHandles::from_state(&state_with_project_ssh_key(None, |db| {
-                db.append_query_errors([sea_orm::DbErr::Custom("connection lost".into())])
-            }))
-            .db;
+        let project_db = super::super::SessionHandles::from_state(&state_with_project_ssh_key(
+            None,
+            None,
+            |db| db.append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
+        ))
+        .db;
         let state = gradient_test_support::state::test_state(
             gradient_fixtures::mock::worker_registration_db(),
         );
@@ -746,11 +779,13 @@ mod tests {
     async fn frames_sent_for(
         assignment: Assignment,
         stored_https_credential_password: Option<&str>,
+        server_github_token: Option<&str>,
     ) -> Vec<ServerMessage> {
         use super::super::inbound::fixture::{TestSession, decode};
 
         let project_db = super::super::SessionHandles::from_state(&state_with_project_ssh_key(
             stored_https_credential_password,
+            server_github_token,
             |db| db,
         ))
         .db;
@@ -770,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_current_worker_gets_the_ssh_key_inside_assign_job_only() {
-        let frames = frames_sent_for(exec_assignment(true, &[]), None).await;
+        let frames = frames_sent_for(exec_assignment(true, &[]), None, None).await;
 
         assert!(matches!(
             frames.as_slice(),
@@ -783,7 +818,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fork_job_gets_no_ssh_key_in_either_form() {
-        let frames = frames_sent_for(exec_assignment(false, &[]), None).await;
+        let frames = frames_sent_for(exec_assignment(false, &[]), None, None).await;
 
         assert!(matches!(
             frames.as_slice(),
@@ -797,7 +832,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unapproved_fork_job_gets_no_https_git_credential_and_no_other_frame_is_sent() {
-        let frames = frames_sent_for(exec_assignment(false, &[]), Some("token")).await;
+        let frames = frames_sent_for(exec_assignment(false, &[]), Some("token"), None).await;
 
         assert!(matches!(
             frames.as_slice(),
@@ -812,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn an_approved_job_sent_to_a_worker_with_secrets_capability_gets_project_https_git_credentials_inside_assign_job_as_only_frame()
      {
-        let frames = frames_sent_for(exec_assignment(true, &[]), Some("token")).await;
+        let frames = frames_sent_for(exec_assignment(true, &[]), Some("token"), None).await;
 
         assert!(matches!(
             frames.as_slice(),
@@ -826,6 +861,60 @@ mod tests {
                 password: "token".into(),
             }]
         ));
+    }
+
+    fn github_credentials_of(frames: &[ServerMessage]) -> Vec<HttpsGitCredential> {
+        match frames {
+            [
+                ServerMessage::AssignJob {
+                    https_git_credentials,
+                    ..
+                },
+            ] => https_git_credentials.clone(),
+            other => panic!("Expected one AssignJob frame, but got {other:?}."),
+        }
+    }
+
+    #[tokio::test]
+    async fn server_github_reads_use_admin_token_worker_jobs_use_project_token() {
+        let server_db = super::super::SessionHandles::from_state(&state_with_project_ssh_key(
+            None,
+            Some("ghp_admin"),
+            |db| db,
+        ))
+        .db;
+        let mut server_read_credentials = Vec::new();
+        gradient_sources::git::add_server_read_credential(
+            &server_db,
+            None,
+            &mut server_read_credentials,
+        )
+        .await;
+        assert_eq!(
+            server_read_credentials,
+            [HttpsGitCredential {
+                host: "github.com".into(),
+                username: "x-access-token".into(),
+                password: "ghp_admin".into(),
+            }]
+        );
+
+        let approved = frames_sent_for(exec_assignment(true, &[]), None, Some("ghp_admin")).await;
+        assert!(github_credentials_of(&approved).is_empty());
+
+        let with_project_credential =
+            frames_sent_for(exec_assignment(true, &[]), Some("token"), Some("ghp_admin")).await;
+        assert_eq!(
+            github_credentials_of(&with_project_credential),
+            [HttpsGitCredential {
+                host: "github.com".into(),
+                username: "x-access-token".into(),
+                password: "token".into(),
+            }]
+        );
+
+        let fork = frames_sent_for(exec_assignment(false, &[]), None, Some("ghp_admin")).await;
+        assert!(github_credentials_of(&fork).is_empty());
     }
 
     #[tokio::test]

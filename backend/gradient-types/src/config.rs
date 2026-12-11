@@ -6,10 +6,10 @@
 
 use super::Cli;
 use super::cli::{
-    BuildArgs, CacheArgs, DatabaseArgs, EvalArgs, ExecArgs, GcArgs, GradientCiArgs, HttpArgs,
-    LogArgs, MetricsArgs, NarArgs, NarStoreKind, OutboundConnectionArgs, PermissionsArgs,
-    ProtoArgs, PullRequestsArgs, RegistrationArgs, SchedulerArgs, SecretsArgs, SentryArgs,
-    ServerArgs, SshArgs, StateArgs, TrustArgs, UploadArgs,
+    BuildArgs, CacheArgs, DatabaseArgs, EvalArgs, ExecArgs, GcArgs, GitHubTokenArgs,
+    GradientCiArgs, HttpArgs, LogArgs, MetricsArgs, NarArgs, NarStoreKind, OutboundConnectionArgs,
+    PermissionsArgs, ProtoArgs, PullRequestsArgs, RegistrationArgs, SchedulerArgs, SecretsArgs,
+    SentryArgs, ServerArgs, SshArgs, StateArgs, TrustArgs, UploadArgs,
 };
 use ipnet::IpNet;
 use std::path::{Component, Path, PathBuf};
@@ -286,6 +286,7 @@ pub struct RuntimeConfig {
     pub email: Option<EmailConfig>,
     pub s3: Option<S3Config>,
     pub github_app: Option<GitHubAppConfig>,
+    pub github: GitHubTokenArgs,
     pub gitea_app: Option<GiteaOAuthConfig>,
     pub metrics: Option<MetricsConfig>,
     /// These pipeline settings are always present. The `metrics` field is gating only the
@@ -327,6 +328,7 @@ impl RuntimeConfig {
             email: cli.email_config(),
             s3: cli.s3_config(),
             github_app: cli.github_app_config(),
+            github: cli.github.clone(),
             gitea_app: cli.gitea_app_config(),
             metrics: cli.metrics_config(),
             metrics_args: cli.metrics.clone(),

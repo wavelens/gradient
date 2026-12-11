@@ -21,6 +21,7 @@ workspace = true
 gradient-types = { workspace = true }
 gradient-derivation = { workspace = true }
 gradient-db    = { workspace = true }
+gradient-git-host = { workspace = true }
 gradient-util  = { workspace = true }
 gradient-wildcard = { workspace = true }
 gradient-wire  = { workspace = true }
@@ -64,3 +65,4 @@ rand = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true }
+wiremock = { workspace = true }
