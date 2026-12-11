@@ -46,7 +46,7 @@ use super::eval_split::{
 };
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
-use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_request};
+use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
 use super::refusal::{refuse, refuse_waiting_requests};
 use super::socket::{ProtoWriter, send_error, send_server_msg};
 use super::store_paths::{inbound_or_refuse, outbound_message, project_mapper, unmapped_project};
@@ -269,6 +269,14 @@ impl ActiveJobs {
             self.fetch_project(job_id)
                 .map(StorePathContentVariantReader::Project)
         })
+    }
+
+    fn job_nar_read_target(
+        &self,
+        job_id: &str,
+    ) -> Option<(StorePathContentVariantReader, Option<ProjectId>)> {
+        let reader = self.store_path_content_variant_reader_for_job(job_id)?;
+        Some((reader, self.session_project(job_id)))
     }
 
     pub(crate) fn clear_cached_input_closure_set(&self, job_id: &str) {
@@ -624,6 +632,12 @@ impl<'a> InboundContext<'a> {
             ClientMessage::NarRequest { job_id, paths } => {
                 if let Some(mapper) = mapper {
                     self.on_nar_request(job_id, paths, mapper).await;
+                }
+                true
+            }
+            ClientMessage::NarBatchRequest { job_id, paths } => {
+                if let Some(mapper) = mapper {
+                    self.on_nar_batch_request(job_id, paths, mapper).await;
                 }
                 true
             }
@@ -987,6 +1001,7 @@ impl<'a> InboundContext<'a> {
             ClientMessage::JobUpdate { job_id, .. }
             | ClientMessage::JobFailed { job_id, .. }
             | ClientMessage::NarRequest { job_id, .. }
+            | ClientMessage::NarBatchRequest { job_id, .. }
             | ClientMessage::NarRequestResume { job_id, .. }
             | ClientMessage::EvalCachePull { job_id, .. }
             | ClientMessage::EvalSourceReady { job_id, .. }
@@ -1444,13 +1459,9 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarRequest");
-        let Some(reader) = self
-            .active
-            .store_path_content_variant_reader_for_job(&job_id)
-        else {
+        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
             return;
         };
-        let project = self.active.session_project(&job_id);
         let shutdown = self.handles.db.shutdown.clone();
         for store_path in paths {
             let handles = self.handles.clone();
@@ -1490,6 +1501,45 @@ impl<'a> InboundContext<'a> {
         }
     }
 
+    async fn on_nar_batch_request(
+        &mut self,
+        job_id: String,
+        paths: Vec<String>,
+        mapper: StorePathMapper,
+    ) {
+        trace!(peer_id = %self.peer_id, %job_id, count = paths.len(), "NarBatchRequest");
+        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
+            let empty = ServerMessage::NarBatch {
+                job_id,
+                nars: Vec::new(),
+            };
+            let _ = send_server_msg(self.writer, &empty).await;
+            return;
+        };
+        let handles = self.handles.clone();
+        let writer = self.writer.clone();
+        let permit = Arc::clone(self.nar_serve_semaphore);
+        let peer_id = self.peer_id.to_owned();
+        let shutdown = handles.db.shutdown.clone();
+        shutdown.spawn(async move {
+            let server = Arc::clone(&handles.nar_downloads);
+            let Some(_slot) = ServeSlot::acquire(permit, server).await else {
+                return;
+            };
+            match serve_nar_batch_request(&handles, &writer, &mapper, reader, &job_id, &paths).await
+            {
+                Ok(served) => {
+                    if let Some(project) = project {
+                        for nar in &served {
+                            nar.record_worker_download(&handles, project);
+                        }
+                    }
+                }
+                Err(e) => warn!(%peer_id, %job_id, error = %e, "NarBatchRequest serve failed"),
+            }
+        });
+    }
+
     async fn on_nar_request_resume(
         &mut self,
         job_id: String,
@@ -1499,13 +1549,9 @@ impl<'a> InboundContext<'a> {
         mapper: StorePathMapper,
     ) {
         trace!(peer_id = %self.peer_id, %job_id, %store_path, received_bytes, "NarRequestResume");
-        let Some(reader) = self
-            .active
-            .store_path_content_variant_reader_for_job(&job_id)
-        else {
+        let Some((reader, project)) = self.active.job_nar_read_target(&job_id) else {
             return;
         };
-        let project = self.active.session_project(&job_id);
         let handles = self.handles.clone();
         let writer = self.writer.clone();
         let permit = Arc::clone(self.nar_serve_semaphore);

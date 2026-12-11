@@ -59,10 +59,11 @@ sequenceDiagram
 Before any build work starts, workers fetch all inputs that the local store does not have yet.
 
 1. Query missing paths with `CacheQuery { mode: Pull }`. A path without a cache entry aborts the build with failure kind `InputsUnavailable`.
-2. Download paths with a presigned `url` directly: 8 downloads in parallel, 4 attempts each. The timeout applies to the time without a byte (30 s), not to total length.
-3. Fetch all other paths through `NarRequest`. The server answers each path with `NarStreamHeader` followed by `NarPush` frames of `nar.chunkBytes`, or with a `NarUnavailable` / `NarAbort` message.
-4. Recover a broken stream with `NarRequestResume { received_bytes, stream_token }`, based on the partial data in `<baseDir>/nar-partial`.
-5. Import the NARs into the Nix store in dependency order.
+2. Use ``NarBatchRequest`` messages of up to 4 MiB to fetch paths with NARs of up to 1 MiB in one batch (servers with protocol 75 and later). Fall back to the next step for paths absent from the ``NarBatch`` response, or paths with an incorrect NAR hash.
+3. Download paths with a presigned `url` directly: 8 downloads in parallel, 4 attempts each. The timeout applies to the time without a byte (30 s), not to total length.
+4. Fetch all other paths through `NarRequest`. The server answers each path with `NarStreamHeader` followed by `NarPush` frames of `nar.chunkBytes`, or with a `NarUnavailable` / `NarAbort` message.
+5. Recover a broken stream with `NarRequestResume { received_bytes, stream_token }`, based on the partial data in `<baseDir>/nar-partial`.
+6. Import the NARs into the Nix store in dependency order.
 
 - Presigned downloads and `NarPush` streams both stage the compressed NAR under `<baseDir>/nar-partial`.
 - Jobs on the same worker share the transfer of a path, presigned or streamed. Later jobs read the same staged file.

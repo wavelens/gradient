@@ -147,6 +147,7 @@ impl WireMessage for ServerMessage {
         matches!(
             self,
             ServerMessage::NarPush { .. }
+                | ServerMessage::NarBatch { .. }
                 | ServerMessage::NarStreamHeader { .. }
                 | ServerMessage::NarUnavailable { .. }
                 | ServerMessage::NarAbort { .. }

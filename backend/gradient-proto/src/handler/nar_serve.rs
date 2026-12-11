@@ -4,23 +4,29 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
 use gradient_db::metrics::cache_traffic::minute_bucket;
 use gradient_db::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache,
 };
 use gradient_graph::Demotion;
+use gradient_storage::NarSource;
 use gradient_storage::passthrough::{
     PassthroughError, PassthroughLimits, PassthroughRequest, send_nar,
 };
 use gradient_types::ids::{CachedPathId, ProjectId};
 use gradient_types::{MCachedPath, StorePath, StorePathMapper};
 use gradient_util::telemetry::{GAUGES, Gauges};
-use gradient_wire::messages::ServerMessage;
+use gradient_wire::messages::{CompressedNar, ServerMessage};
 use gradient_wire::session::frame::send_server_msg;
+use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size};
+use sea_orm::DbErr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
@@ -121,13 +127,9 @@ pub(super) async fn serve_nar_request(
         unavailable(writer, job_id, &original, &reason).await;
         return Err(anyhow::anyhow!(reason));
     };
-    let selected = get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
-        &handles.db.worker_db,
-        reader,
-        &[path.hash().to_owned()],
-    )
-    .await
-    .map(|mut selected| selected.remove(path.hash()));
+    let selected = readable_content_variant_per_hash(handles, reader, &[path.hash().to_owned()])
+        .await
+        .map(|mut selected| selected.remove(path.hash()));
     let Ok(Some(content_variant)) = selected else {
         let reason = match selected {
             Err(e) => format!("content variant lookup failed for {original}: {e}"),
@@ -154,6 +156,122 @@ pub(super) async fn serve_nar_request(
             Err(anyhow::anyhow!(reason))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+async fn readable_content_variant_per_hash(
+    handles: &SessionHandles,
+    reader: StorePathContentVariantReader,
+    hashes: &[String],
+) -> Result<HashMap<String, MCachedPath>, DbErr> {
+    get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+        &handles.db.worker_db,
+        reader,
+        hashes,
+    )
+    .await
+}
+
+pub(super) async fn serve_nar_batch_request(
+    handles: &SessionHandles,
+    writer: &ProtoWriter,
+    mapper: &StorePathMapper,
+    reader: StorePathContentVariantReader,
+    job_id: &str,
+    paths: &[String],
+) -> anyhow::Result<Vec<ServedNar>> {
+    let parsed: Vec<(&String, StorePath)> = paths
+        .iter()
+        .filter_map(|text| Some((text, StorePath::parse_stored(text).ok()?)))
+        .collect();
+    let hashes: Vec<String> = parsed
+        .iter()
+        .map(|(_, path)| path.hash().to_owned())
+        .collect();
+    let selected = readable_content_variant_per_hash(handles, reader, &hashes).await;
+    let read = match &selected {
+        Ok(selected) => read_small_readable_nars(handles, mapper, &parsed, selected).await,
+        Err(_) => Vec::new(),
+    };
+    let (nars, served): (Vec<CompressedNar>, Vec<ServedNar>) =
+        chunk_by_encoded_size(read, MAX_PROTO_BATCH_BYTES, |(nar, _)| {
+            nar.data.len() + nar.store_path.len()
+        })
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .unzip();
+    let reply = ServerMessage::NarBatch {
+        job_id: job_id.to_owned(),
+        nars,
+    };
+    send_server_msg(writer, &reply).await?;
+    selected?;
+    Ok(served)
+}
+
+const BATCH_READ_CONCURRENCY: usize = 16;
+
+async fn read_small_readable_nars(
+    handles: &SessionHandles,
+    mapper: &StorePathMapper,
+    parsed: &[(&String, StorePath)],
+    selected: &HashMap<String, MCachedPath>,
+) -> Vec<(CompressedNar, ServedNar)> {
+    let limit = i64::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(i64::MAX);
+    let wanted: Vec<(String, String, CachedPathId)> = parsed
+        .iter()
+        .filter_map(|(text, path)| {
+            let variant = selected.get(path.hash())?;
+            let store_path = mapper
+                .outbound_text(text)
+                .unwrap_or_else(|_| text.to_string());
+            (variant.nar_size <= limit).then(|| {
+                let key = variant.nar_object_storage_key.clone();
+                (store_path, key, variant.id)
+            })
+        })
+        .collect();
+    futures::stream::iter(wanted)
+        .map(|(store_path, key, content_variant)| async move {
+            let data = read_small_nar(handles, &key).await?;
+            let served = ServedNar {
+                bytes: data.len() as u64,
+                content_variant,
+            };
+            Some((CompressedNar { store_path, data }, served))
+        })
+        .buffered(BATCH_READ_CONCURRENCY)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+async fn read_small_nar(handles: &SessionHandles, key: &str) -> Option<Bytes> {
+    let nar_cfg = &handles.db.config.nar;
+    let open_timeout = Duration::from_secs(nar_cfg.storage_open_timeout_secs.get());
+    let chunk_timeout = Duration::from_secs(nar_cfg.send_chunk_timeout_secs.get());
+    let limit = usize::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap_or(usize::MAX);
+    let opened = tokio::time::timeout(open_timeout, handles.db.storage.nar_storage.open(key, 0));
+    match opened.await.ok()?.ok()?? {
+        NarSource::Hot(bytes) => (bytes.len() <= limit).then_some(bytes),
+        NarSource::Stream { size, mut stream } => {
+            if size.is_some_and(|size| size > MAX_NAR_SIZE_IN_MULTI_NAR) {
+                return None;
+            }
+            let mut buf = BytesMut::new();
+            while let Some(chunk) = tokio::time::timeout(chunk_timeout, stream.next())
+                .await
+                .ok()?
+            {
+                buf.extend_from_slice(&chunk.ok()?);
+                if buf.len() > limit {
+                    return None;
+                }
+            }
+            Some(buf.freeze())
+        }
     }
 }
 
@@ -1175,6 +1293,121 @@ mod serve_nar_tests {
             "{FIRST_KEY} retired"
         );
         readers.db.finish().await;
+    }
+
+    fn only_nar_batch(
+        rx: &mut mpsc::Receiver<Bytes>,
+    ) -> Vec<gradient_wire::messages::CompressedNar> {
+        let ServerMessage::NarBatch { job_id, nars } = decode(rx.try_recv().expect("one frame"))
+        else {
+            panic!("expected a NarBatch");
+        };
+        assert_eq!(job_id, "job-1");
+        assert!(rx.try_recv().is_err(), "a batch request has one reply");
+        nars
+    }
+
+    #[tokio::test]
+    async fn a_nar_batch_serves_only_what_a_single_nar_request_may_read() {
+        use gradient_fixtures::store_path_content_variants::{
+            SECOND_KEY, SHARED, UNTRUSTED, two_variants_of_one_hash_and_one_untrusted_hash,
+        };
+
+        let readers = two_variants_of_one_hash_and_one_untrusted_hash().await;
+        let state = TestState::new()
+            .worker_db(readers.db.connection())
+            .web_db(readers.db.connection())
+            .cache_db(readers.db.connection())
+            .build();
+        state
+            .nar_storage
+            .put(SECOND_KEY, b"variant of project B".to_vec())
+            .await
+            .unwrap();
+        let (writer, mut rx) = spy_writer(Duration::from_secs(5));
+        let shared = format!("/nix/store/{SHARED}-shared");
+        let paths = vec![
+            shared.clone(),
+            format!("/nix/store/{UNTRUSTED}-untrusted"),
+            format!("/nix/store/{}-unknown", "f".repeat(32)),
+        ];
+
+        let served = serve_nar_batch_request(
+            &SessionHandles::from_state(&state),
+            &writer,
+            &identity(),
+            StorePathContentVariantReader::Project(readers.project_b),
+            "job-1",
+            &paths,
+        )
+        .await
+        .unwrap();
+
+        let nars = only_nar_batch(&mut rx);
+        assert_eq!(served.len(), 1);
+        assert_eq!(nars.len(), 1);
+        assert_eq!(nars[0].store_path, shared);
+        assert_eq!(&nars[0].data[..], b"variant of project B");
+        readers.db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_nar_batch_skips_large_nars_and_stops_at_the_message_budget() {
+        use gradient_wire::{MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES};
+
+        let limit = i64::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap();
+        let rows: Vec<MCachedPath> = ["a", "b", "c", "d", "f", "g"]
+            .into_iter()
+            .map(|letter| MCachedPath {
+                hash: letter.repeat(32),
+                nar_object_storage_key: format!("{letter}-object"),
+                nar_size: if letter == "g" { limit + 1 } else { limit },
+                created_at: gradient_types::now() - chrono::Duration::days(1),
+                ..Default::default()
+            })
+            .collect();
+        let state = test_state(
+            mock_db()
+                .append_query_results([rows.clone()])
+                .into_connection(),
+        );
+        for row in &rows {
+            let size = if row.hash.starts_with('g') {
+                1
+            } else {
+                usize::try_from(MAX_NAR_SIZE_IN_MULTI_NAR).unwrap()
+            };
+            state
+                .nar_storage
+                .put(&row.nar_object_storage_key, vec![7; size])
+                .await
+                .unwrap();
+        }
+        let paths: Vec<String> = rows
+            .iter()
+            .map(|row| format!("/nix/store/{}-pkg", row.hash))
+            .collect();
+        let (writer, mut rx) = spy_writer(Duration::from_secs(5));
+
+        serve_nar_batch_request(
+            &SessionHandles::from_state(&state),
+            &writer,
+            &identity(),
+            any_cache(),
+            "job-1",
+            &paths,
+        )
+        .await
+        .unwrap();
+
+        let nars = only_nar_batch(&mut rx);
+        let carried: usize = nars.iter().map(|nar| nar.data.len()).sum();
+        assert_eq!(nars.len(), 3);
+        assert!(carried <= MAX_PROTO_BATCH_BYTES);
+        assert!(
+            nars.iter()
+                .all(|nar| !nar.store_path.contains(&"g".repeat(32)))
+        );
     }
 }
 

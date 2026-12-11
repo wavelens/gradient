@@ -516,7 +516,8 @@ impl MessageLoopState {
             ServerMessage::NarPush { .. }
             | ServerMessage::NarStreamHeader { .. }
             | ServerMessage::NarUnavailable { .. }
-            | ServerMessage::NarAbort { .. } => {
+            | ServerMessage::NarAbort { .. }
+            | ServerMessage::NarBatch { .. } => {
                 warn!("a NAR frame reached the control dispatch");
             }
             ServerMessage::ImportResult {

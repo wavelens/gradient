@@ -1502,3 +1502,46 @@ fn chunks_stay_within_the_byte_budget() {
     assert!(chunk_by_encoded_size(Vec::<usize>::new(), 6, |n| *n).is_empty());
     assert_eq!(MAX_PROTO_BATCH_BYTES, 4 * 1024 * 1024);
 }
+
+#[test]
+fn nar_batch_round_trips_from_job_limits_since() {
+    use crate::codec::{EncodeError, from_bytes, to_bytes};
+    use crate::messages::{ClientMessage, CompressedNar, MAX_NAR_SIZE_IN_MULTI_NAR, ServerMessage};
+    use crate::{JOB_LIMITS_SINCE, WireMessage};
+
+    let since = JOB_LIMITS_SINCE;
+    let request = ClientMessage::NarBatchRequest {
+        job_id: "build:b".into(),
+        paths: vec!["/nix/store/a-x".into(), "/nix/store/b-y".into()],
+    };
+    let batch = ServerMessage::NarBatch {
+        job_id: "build:b".into(),
+        nars: vec![CompressedNar {
+            store_path: "/nix/store/a-x".into(),
+            data: bytes::Bytes::from_static(b"zstd"),
+        }],
+    };
+
+    assert_eq!(
+        from_bytes::<ClientMessage>(to_bytes(&request, since).unwrap(), since).unwrap(),
+        request
+    );
+    assert_eq!(
+        from_bytes::<ServerMessage>(to_bytes(&batch, since).unwrap(), since).unwrap(),
+        batch
+    );
+    assert!(matches!(
+        to_bytes(&request, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert!(matches!(
+        to_bytes(&batch, since - 1),
+        Err(EncodeError::NewerThanPeer { .. })
+    ));
+    assert_eq!(request.job_id(), Some("build:b"));
+    assert_eq!(batch.job_id(), Some("build:b"));
+    assert_eq!(request.variant_name(), "NarBatchRequest");
+    assert_eq!(batch.variant_name(), "NarBatch");
+    assert!(WireMessage::is_bulk(&batch));
+    assert_eq!(MAX_NAR_SIZE_IN_MULTI_NAR, 1024 * 1024);
+}

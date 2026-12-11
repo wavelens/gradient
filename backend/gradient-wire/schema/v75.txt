@@ -41,6 +41,7 @@ client
 39:WorkerLocalStoreBloomFilterChunk{bit_count:u64,probe_count:u8,offset:u64,bits:bytes,is_final:bool}
 40:ExecMetrics{job_id:str,metrics:{sequence:u32,window_ms:u32,cpu_avg:f32,cpu_max:f32,ram_avg_bytes:u64,ram_max_bytes:u64,ram_total_bytes:u64,disk_max_bytes:u64,disk_total_bytes:u64}}
 41:JobLimit{kind:[0:Flake{},1:Build{},2:Exec{}],limit:u32}
+42:NarBatchRequest{job_id:str,paths:seq<str>}
 server
 0:AuthChallenge{peers:seq<str>}
 1:InitAck{capabilities:{core:bool,federate:bool,eval:bool,build:bool,cache:bool,network:bool,secrets:bool,exec:bool},authorized_peers:seq<str>,failed_peers:seq<{peer_id:str,reason:str}>,user_url_destination_allowlist:seq<str>}
@@ -80,3 +81,4 @@ server
 35:GuestChannelTotalOutputBytesRead{channel_id:u64,total:u64}
 36:DrainCancelled{}
 37:JobDemand{kind:[0:Flake{},1:Build{},2:Exec{}],ready:u32}
+38:NarBatch{job_id:str,nars:seq<{store_path:str,data:bytes}>}

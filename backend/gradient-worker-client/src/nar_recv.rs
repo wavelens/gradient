@@ -12,7 +12,7 @@ use std::sync::{Arc, Weak};
 use anyhow::Result;
 use bytes::Bytes;
 use gradient_storage::{PartialStore, PartialWriter};
-use gradient_wire::messages::{ServerMessage, TRANSFER_TIMEOUT};
+use gradient_wire::messages::{CompressedNar, ServerMessage, TRANSFER_TIMEOUT};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -259,7 +259,10 @@ struct Inner {
     streams: HashMap<Key, mpsc::Sender<NarChunk>>,
     waiters: HashMap<Key, Waiter>,
     staging: HashMap<Key, CancellationToken>,
+    batch_reply_senders: HashMap<String, oneshot::Sender<Vec<CompressedNar>>>,
 }
+
+pub type PendingNarBatch = oneshot::Receiver<Vec<CompressedNar>>;
 
 #[derive(Clone, Default)]
 pub struct NarReceiver {
@@ -681,6 +684,20 @@ impl NarReceiver {
         g.streams.retain(|(j, _), _| j != job_id);
         g.waiters.retain(|(j, _), _| j != job_id);
         g.staging.retain(|(j, _), _| j != job_id);
+        g.batch_reply_senders.remove(job_id);
+    }
+
+    pub fn try_register_batch_waiter(&self, job_id: &str) -> Option<PendingNarBatch> {
+        let mut g = self.inner.lock();
+        if g.batch_reply_senders
+            .get(job_id)
+            .is_some_and(|tx| !tx.is_closed())
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        g.batch_reply_senders.insert(job_id.to_owned(), tx);
+        Some(rx)
     }
 
     pub async fn interrupt(&self, job_id: &str, store_path: &str) {
@@ -739,6 +756,13 @@ impl NarReceiver {
             } => {
                 warn!(%job_id, %store_path, %reason, "server aborted a NAR transfer");
                 self.fail(&job_id, &store_path, TransferFailure::Transient(reason));
+                None
+            }
+            ServerMessage::NarBatch { job_id, nars } => {
+                let waiter = self.inner.lock().batch_reply_senders.remove(&job_id);
+                if waiter.is_none_or(|tx| tx.send(nars).is_err()) {
+                    debug!(%job_id, "NarBatch with no waiter - discarding");
+                }
                 None
             }
             other => Some(other),
@@ -1246,6 +1270,30 @@ mod tests {
         assert!(gone.downcast_ref::<NarUnavailable>().is_some());
         let dropped = r.await_pending(dropped).await.unwrap_err();
         assert!(dropped.downcast_ref::<NarUnavailable>().is_none());
+    }
+
+    #[tokio::test]
+    async fn one_nar_batch_per_job_is_in_flight_and_its_reply_reaches_it() {
+        let r = NarReceiver::new();
+        let pending = r.try_register_batch_waiter("j").unwrap();
+        assert!(r.try_register_batch_waiter("j").is_none());
+        assert!(r.try_register_batch_waiter("other").is_some());
+
+        let nar = CompressedNar {
+            store_path: "/nix/store/p".into(),
+            data: Bytes::from_static(b"zst"),
+        };
+        let reply = ServerMessage::NarBatch {
+            job_id: "j".into(),
+            nars: vec![nar.clone()],
+        };
+        assert!(r.absorb(reply).await.is_none());
+        assert_eq!(pending.await.unwrap(), vec![nar]);
+
+        drop(r.try_register_batch_waiter("j").unwrap());
+        let abandoned = r.try_register_batch_waiter("j").unwrap();
+        r.forget_job("j");
+        assert!(abandoned.await.is_err());
     }
 
     #[tokio::test]

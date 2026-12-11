@@ -295,6 +295,12 @@ pub enum ClientMessage {
         kind: JobKind,
         limit: u32,
     },
+
+    #[proto(75)]
+    NarBatchRequest {
+        job_id: String,
+        paths: Vec<String>,
+    },
 }
 
 impl ClientMessage {
@@ -308,6 +314,7 @@ impl ClientMessage {
             | ClientMessage::EvalProgress { job_id, .. }
             | ClientMessage::LogChunk { job_id, .. }
             | ClientMessage::NarRequest { job_id, .. }
+            | ClientMessage::NarBatchRequest { job_id, .. }
             | ClientMessage::NarRequestResume { job_id, .. }
             | ClientMessage::EvalCachePull { job_id, .. }
             | ClientMessage::CacheQuery { job_id, .. }
@@ -372,6 +379,7 @@ impl ClientMessage {
                 "WorkerLocalStoreBloomFilterChunk"
             }
             ClientMessage::ExecMetrics { .. } => "ExecMetrics",
+            ClientMessage::NarBatchRequest { .. } => "NarBatchRequest",
         }
     }
 

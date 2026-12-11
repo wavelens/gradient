@@ -92,6 +92,9 @@ pub(super) fn inbound_message(
         | ClientMessage::ImportRequest { drv_paths, .. } => paths.paths(drv_paths)?,
         ClientMessage::NarRequest {
             paths: requested, ..
+        }
+        | ClientMessage::NarBatchRequest {
+            paths: requested, ..
         } => paths.paths(requested)?,
         ClientMessage::NarRequestResume { store_path, .. }
         | ClientMessage::UploadRequest {

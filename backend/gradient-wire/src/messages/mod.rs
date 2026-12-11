@@ -10,15 +10,15 @@ pub mod server;
 pub use crate::types::{
     AssignmentId, BuildFailureKind, BuildJob, BuildMetrics, BuildOutput, BuildProduct,
     BuildProgressPhase, BuildRequirement, BuildSpec, BuildSpecKind, BuildStage, BumpedInputWire,
-    CacheInfo, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CredentialKind,
-    DerivationOutput, DiscoveredDerivation, EvalAttrCost, EvalCachePullOutcome, EvalMessageLevel,
-    EvalProgress, EvalSetCost, EvalShard, EvalShardOutcome, EvalShardSpec, EvalStatsReport,
-    EvalSubtreeCost, FinishedShard, FlakeInputOverride, FlakeInputSourceWire, FlakeJob,
-    FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey, GitSshHostKeyObservation,
-    GradientCapabilities, GuestChannelKind, HttpsGitCredential, InputFetch, InputFetchState,
-    InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan, JobUpdateKind, NixChannelInput,
-    NixChannelInputPinned, NixChannelPin, QueryMode, Realisation, RequiredPath, RunningAssignment,
-    VmStateKind, WorkerReportAssignment,
+    CacheInfo, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar,
+    CredentialKind, DerivationOutput, DiscoveredDerivation, EvalAttrCost, EvalCachePullOutcome,
+    EvalMessageLevel, EvalProgress, EvalSetCost, EvalShard, EvalShardOutcome, EvalShardSpec,
+    EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeInputOverride, FlakeInputSourceWire,
+    FlakeJob, FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey,
+    GitSshHostKeyObservation, GradientCapabilities, GuestChannelKind, HttpsGitCredential,
+    InputFetch, InputFetchState, InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan,
+    JobUpdateKind, NixChannelInput, NixChannelInputPinned, NixChannelPin, QueryMode, Realisation,
+    RequiredPath, RunningAssignment, VmStateKind, WorkerReportAssignment,
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,
@@ -56,6 +56,8 @@ pub const SMALL_UPLOAD_BYTES: u64 = 1024 * 1024;
 pub const JOB_LIMITS_SINCE: u16 = 75;
 
 pub const MAX_PROTO_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+pub const MAX_NAR_SIZE_IN_MULTI_NAR: u64 = 1024 * 1024;
 
 pub fn chunk_by_encoded_size<T>(
     items: Vec<T>,

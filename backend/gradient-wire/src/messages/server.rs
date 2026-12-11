@@ -9,7 +9,7 @@ use gradient_secret::{SecretBytes, SecretString};
 
 use crate::codec::Proto;
 use crate::types::{
-    CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CredentialKind,
+    CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar, CredentialKind,
     EvalCachePullOutcome, EvalShardOutcome, GitServerSshHostKey, GradientCapabilities, GrantTarget,
     GuestChannelKind, HttpsGitCredential, ImportOutcome, InputOutcome, Job, JobKind, UploadOutcome,
     WarmGuests,
@@ -251,6 +251,12 @@ pub enum ServerMessage {
         kind: JobKind,
         ready: u32,
     },
+
+    #[proto(75)]
+    NarBatch {
+        job_id: String,
+        nars: Vec<CompressedNar>,
+    },
 }
 
 impl ServerMessage {
@@ -259,6 +265,7 @@ impl ServerMessage {
             ServerMessage::AssignJob { job_id, .. }
             | ServerMessage::AbortJob { job_id, .. }
             | ServerMessage::NarPush { job_id, .. }
+            | ServerMessage::NarBatch { job_id, .. }
             | ServerMessage::NarUnavailable { job_id, .. }
             | ServerMessage::NarAbort { job_id, .. }
             | ServerMessage::NarStreamHeader { job_id, .. }
@@ -316,6 +323,7 @@ impl ServerMessage {
                 "GuestChannelTotalOutputBytesRead"
             }
             ServerMessage::DrainCancelled => "DrainCancelled",
+            ServerMessage::NarBatch { .. } => "NarBatch",
         }
     }
 

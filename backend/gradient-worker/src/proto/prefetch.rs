@@ -11,9 +11,11 @@ use anyhow::{Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_util::store_path::nix_store_path;
-use gradient_wire::CachedPathInfo;
-use gradient_wire::messages::{BuildSpec, CachedPath, QueryMode, Realisation};
+use gradient_wire::messages::{BuildSpec, CachedPath, CompressedNar, QueryMode, Realisation};
 use gradient_wire::types::{BuildProgressPhase, JobPhase, UrlWithSecretQuery};
+use gradient_wire::{
+    CachedPathInfo, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size,
+};
 use tracing::{debug, error, warn};
 
 use crate::count::clamp_to_u32;
@@ -657,7 +659,9 @@ impl<'a> InputPrefetcher<'a> {
     ) -> Result<Vec<(String, NarPayload, CachedPath)>> {
         let mut fetch = self.updater.phase(JobPhase::NarFetch);
         let started = std::time::Instant::now();
-        let mut batch = self.fetch_by_request(by_request, tally).await?;
+        let (mut batch, by_url, by_request) =
+            self.fetch_grouped_requests(by_url, by_request, tally).await;
+        batch.extend(self.fetch_by_request(by_request, tally).await?);
         let staging = Staging::from(self.updater);
         batch.extend(download_by_url(by_url, staging, tally).await?);
         let nar_bytes = batch.iter().filter_map(|(_, _, cp)| cp.nar_size).sum();
@@ -665,6 +669,85 @@ impl<'a> InputPrefetcher<'a> {
         fetch.record(clamp_to_u32(batch.len()), payload_bytes(&batch).await);
         Ok(batch)
     }
+
+    async fn fetch_grouped_requests(
+        &self,
+        by_url: Vec<CachedPath>,
+        by_request: Vec<CachedPath>,
+        tally: &Tally,
+    ) -> (FetchedNars, Vec<CachedPath>, Vec<CachedPath>) {
+        if !self.updater.supports_multi_nar_requests() {
+            return (Vec::new(), by_url, by_request);
+        }
+        let (small_by_url, mut by_url) = split_cached_paths_for_multi_nar(by_url);
+        let (small_by_request, mut by_request) = split_cached_paths_for_multi_nar(by_request);
+        let small: Vec<CachedPath> = small_by_url.into_iter().chain(small_by_request).collect();
+        let groups = chunk_by_encoded_size(small.clone(), MAX_PROTO_BATCH_BYTES, |cp| {
+            let size = cp.file_size.or(cp.nar_size).unwrap_or(0);
+            usize::try_from(size).unwrap_or(usize::MAX) + cp.path.len()
+        });
+        let mut remaining: HashMap<String, CachedPath> =
+            small.into_iter().map(|cp| (cp.path.clone(), cp)).collect();
+
+        let mut received = Vec::new();
+        for group in groups {
+            let paths = group.into_iter().map(|cp| cp.path).collect();
+            let nars = self.updater.request_nar_batch(paths).await;
+            for (path, verified) in verify_prefetched_nars(nars, &remaining).await {
+                match verified {
+                    Ok(body) => {
+                        if let Some(cp) = remaining.remove(&path) {
+                            tally.count_transfer(body.byte_len().await);
+                            received.push((path, body, cp));
+                        }
+                    }
+                    Err(e) => warn!(
+                        %path,
+                        error = %e,
+                        "NAR in multi-NAR response failed validation. Fetch it alone."
+                    ),
+                }
+            }
+        }
+
+        for cp in remaining.into_values() {
+            match cp.url {
+                Some(_) => by_url.push(cp),
+                None => by_request.push(cp),
+            }
+        }
+        (received, by_url, by_request)
+    }
+}
+
+type FetchedNars = Vec<(String, NarPayload, CachedPath)>;
+
+fn split_cached_paths_for_multi_nar(
+    entries: Vec<CachedPath>,
+) -> (Vec<CachedPath>, Vec<CachedPath>) {
+    entries.into_iter().partition(|cp| {
+        cp.nar_size
+            .is_some_and(|size| size <= MAX_NAR_SIZE_IN_MULTI_NAR)
+    })
+}
+
+async fn verify_prefetched_nars(
+    nars: Vec<CompressedNar>,
+    expected: &HashMap<String, CachedPath>,
+) -> Vec<(String, Result<NarPayload>)> {
+    let checks = nars.into_iter().filter_map(|nar| {
+        let cp = expected.get(&nar.store_path)?;
+        Some(async move {
+            let body = NarPayload::from(nar.data.to_vec());
+            let verified = if holds_claimed_nar(&body, cp).await {
+                Ok(body)
+            } else {
+                Err(anyhow::Error::new(CorruptCachedNar(nar.store_path.clone())))
+            };
+            (nar.store_path, verified)
+        })
+    });
+    futures::future::join_all(checks).await
 }
 
 async fn download_by_url(
@@ -1189,5 +1272,359 @@ mod tests {
                 "status {s} must not retry"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_nar_tests {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "tests stand in for their peers by hand"
+    )]
+
+    use super::*;
+    use crate::proto::job::tests::make_updater;
+    use bytes::Bytes;
+    use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
+    use gradient_util::sync::Mutex;
+    use gradient_wire::JOB_LIMITS_SINCE;
+    use gradient_wire::messages::{ClientMessage, CompressedNar, ServerMessage};
+    use gradient_worker_client::correlation::deliver_cache_reply;
+    use gradient_worker_client::nar::sha256_nix32;
+    use harmonia_protocol::daemon::{
+        DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
+        ResultLogExt as _, TrustLevel,
+    };
+    use harmonia_protocol::valid_path_info::ValidPathInfo;
+    use harmonia_store_path::{StoreDir, StorePath};
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    const A_OUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
+    const B_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
+    const C_OUT: &str = "/nix/store/cccccccccccccccccccccccccccccccc-c";
+    const BIG_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-big";
+    const SMALL: usize = 10 * 1024;
+    const BIG: usize = 2 * 1024 * 1024;
+
+    struct RecordingDaemonConnection(Arc<Mutex<HashSet<String>>>);
+
+    impl HandshakeDaemonStore for RecordingDaemonConnection {
+        type Store = Self;
+
+        fn handshake(self) -> impl ResultLog<Output = DaemonResult<Self>> + Send {
+            std::future::ready(Ok(self)).empty_logs()
+        }
+    }
+
+    impl DaemonStore for RecordingDaemonConnection {
+        fn trust_level(&self) -> Option<TrustLevel> {
+            None
+        }
+
+        fn shutdown(&mut self) -> impl Future<Output = DaemonResult<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+
+        fn is_valid_path<'a>(
+            &'a mut self,
+            path: &'a StorePath,
+        ) -> impl ResultLog<Output = DaemonResult<bool>> + Send + 'a {
+            std::future::ready(Ok(self.0.lock().contains(&path.to_string()))).empty_logs()
+        }
+
+        fn add_to_store_nar<'s, 'r, 'i, R>(
+            &'s mut self,
+            info: &'i ValidPathInfo,
+            mut source: R,
+            _repair: bool,
+            _dont_check_sigs: bool,
+        ) -> Pin<Box<dyn ResultLog<Output = DaemonResult<()>> + Send + 'r>>
+        where
+            R: tokio::io::AsyncBufRead + Send + Unpin + 'r,
+            's: 'r,
+            'i: 'r,
+        {
+            let imported = Arc::clone(&self.0);
+            async move {
+                let mut nar = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut source, &mut nar).await;
+                imported.lock().insert(info.path.to_string());
+                Ok(())
+            }
+            .empty_logs()
+            .boxed_result()
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeGradientServer {
+        nars: HashMap<String, (CachedPath, Vec<u8>)>,
+        corrupted: Mutex<HashSet<String>>,
+        received: Mutex<Vec<ClientMessage>>,
+    }
+
+    impl FakeGradientServer {
+        fn corrupt(&self, path: &str) {
+            self.corrupted.lock().insert(path.to_owned());
+        }
+
+        fn count(&self, variant: &str) -> usize {
+            self.received
+                .lock()
+                .iter()
+                .filter(|msg| msg.variant_name() == variant)
+                .count()
+        }
+
+        fn nar_batch_request_paths(&self) -> Vec<String> {
+            let mut paths: Vec<String> = self
+                .received
+                .lock()
+                .iter()
+                .filter_map(|msg| match msg {
+                    ClientMessage::NarBatchRequest { paths, .. } => Some(paths.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            paths.sort();
+            paths
+        }
+
+        fn single_nar_transfers(&self) -> Vec<String> {
+            let mut paths: Vec<String> = self
+                .received
+                .lock()
+                .iter()
+                .filter_map(|msg| match msg {
+                    ClientMessage::NarRequest { paths, .. } => Some(paths.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            paths.sort();
+            paths
+        }
+
+        async fn record_and_reply(self: Arc<Self>, mut conn: MockServerConn) {
+            while let Ok(msg) = conn.recv().await {
+                let replies = self.replies_for_message(&msg);
+                self.received.lock().push(msg);
+                for reply in replies {
+                    if conn.send(reply).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn replies_for_message(&self, msg: &ClientMessage) -> Vec<ServerMessage> {
+            match msg {
+                ClientMessage::CacheQuery {
+                    query_id, paths, ..
+                } => vec![ServerMessage::CacheStatus {
+                    query_id: query_id.clone(),
+                    cached: paths
+                        .iter()
+                        .filter_map(|path| self.nars.get(path).map(|(cp, _)| cp.clone()))
+                        .collect(),
+                }],
+                ClientMessage::NarBatchRequest { job_id, paths } => {
+                    let corrupted = self.corrupted.lock();
+                    let nars = paths
+                        .iter()
+                        .filter_map(|path| {
+                            let (_, data) = self.nars.get(path)?;
+                            let data = if corrupted.contains(path) {
+                                zstd::encode_all(&b"not the claimed archive"[..], 0).unwrap()
+                            } else {
+                                data.clone()
+                            };
+                            Some(CompressedNar {
+                                store_path: path.clone(),
+                                data: Bytes::from(data),
+                            })
+                        })
+                        .collect();
+                    vec![ServerMessage::NarBatch {
+                        job_id: job_id.clone(),
+                        nars,
+                    }]
+                }
+                ClientMessage::NarRequest { job_id, paths } => paths
+                    .iter()
+                    .filter_map(|path| {
+                        let (_, data) = self.nars.get(path)?;
+                        Some(ServerMessage::NarPush {
+                            job_id: job_id.clone(),
+                            store_path: path.clone(),
+                            data: Bytes::from(data.clone()),
+                            offset: 0,
+                            is_final: true,
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    fn make_nar_with_cache_metadata(path: &str, contents: usize) -> (CachedPath, Vec<u8>) {
+        let nar = gradient_util::nar::single_file_nar(&vec![7u8; contents], false);
+        let compressed = zstd::encode_all(nar.as_slice(), 0).unwrap();
+        let cp = CachedPath {
+            path: path.to_owned(),
+            cached: true,
+            file_size: Some(compressed.len() as u64),
+            nar_size: Some(nar.len() as u64),
+            nar_hash: Some(sha256_nix32(&nar)),
+            file_hash: Some(sha256_nix32(&compressed)),
+            references: Some(Vec::new()),
+            ..CachedPath::default()
+        };
+        (cp, compressed)
+    }
+
+    fn forward_worker_messages(
+        mut reader: gradient_worker_client::connection::ProtoReader,
+        updater: &JobUpdater,
+    ) {
+        let nars = updater.nar_recv.clone();
+        let cache_waiters = Arc::clone(&updater.cache_waiters);
+        tokio::spawn(async move {
+            while let Some(msg) = reader.recv().await {
+                if let Some(ServerMessage::CacheStatus { query_id, cached }) =
+                    nars.absorb(msg).await
+                {
+                    deliver_cache_reply(&cache_waiters, &query_id, Ok(cached));
+                }
+            }
+        });
+    }
+
+    async fn start_fake_daemon_and_updater(
+        version: u16,
+        entries: Vec<(CachedPath, Vec<u8>)>,
+    ) -> (
+        tempfile::TempDir,
+        LocalNixStore,
+        JobUpdater,
+        Arc<FakeGradientServer>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let imported = Arc::new(Mutex::new(HashSet::new()));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = RecordingDaemonConnection(Arc::clone(&imported));
+                tokio::spawn(async move {
+                    let (read, write) = tokio::io::split(stream);
+                    let _ = harmonia_daemon::server::Builder::new()
+                        .set_store_dir(StoreDir::default())
+                        .serve_connection(read, write, handler)
+                        .await;
+                });
+            }
+        });
+        let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 4).unwrap();
+
+        let fake = Arc::new(FakeGradientServer {
+            nars: entries
+                .into_iter()
+                .map(|(cp, data)| (cp.path.clone(), (cp, data)))
+                .collect(),
+            ..FakeGradientServer::default()
+        });
+        let server = MockProtoServer::bind().await;
+        let (conn, client) = tokio::join!(
+            server.accept_worker_websocket_with_max_protocol_version(version),
+            gradient_worker_client::connection::ProtoConnection::open(server.url()),
+        );
+        tokio::spawn(Arc::clone(&fake).record_and_reply(conn));
+        let (updater, reader) = make_updater("job-1".to_owned(), client.unwrap());
+        forward_worker_messages(reader, &updater);
+        (dir, store, updater, fake)
+    }
+
+    #[tokio::test]
+    async fn small_nars_travel_as_one_bundle() {
+        let entries = vec![
+            make_nar_with_cache_metadata(A_OUT, SMALL),
+            make_nar_with_cache_metadata(B_OUT, SMALL),
+            make_nar_with_cache_metadata(C_OUT, SMALL),
+            make_nar_with_cache_metadata(BIG_OUT, BIG),
+        ];
+        let (_dir, store, updater, server) =
+            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+        let wanted = [A_OUT, B_OUT, C_OUT, BIG_OUT].map(str::to_owned).to_vec();
+
+        pull_cached(&store, wanted.clone(), &updater).await.unwrap();
+
+        assert_eq!(server.count("NarBatchRequest"), 1);
+        assert_eq!(server.nar_batch_request_paths().len(), 3);
+        assert_eq!(server.single_nar_transfers(), vec![BIG_OUT.to_owned()]);
+        for path in &wanted {
+            assert!(store.has_path(path).await.unwrap(), "{path} imported");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_nar_fails_only_its_path() {
+        let (b, b_data) = make_nar_with_cache_metadata(B_OUT, SMALL);
+        let (c, c_data) = make_nar_with_cache_metadata(C_OUT, SMALL);
+        let expected: HashMap<String, CachedPath> = [b.clone(), c.clone()]
+            .map(|cp| (cp.path.clone(), cp))
+            .into();
+        let bundle = vec![
+            CompressedNar {
+                store_path: B_OUT.to_owned(),
+                data: Bytes::from(zstd::encode_all(&b"tampered"[..], 0).unwrap()),
+            },
+            CompressedNar {
+                store_path: C_OUT.to_owned(),
+                data: Bytes::from(c_data.clone()),
+            },
+        ];
+        let verified: HashMap<String, Result<NarPayload>> =
+            verify_prefetched_nars(bundle, &expected)
+                .await
+                .into_iter()
+                .collect();
+        assert!(verified[B_OUT].is_err());
+        assert!(verified[C_OUT].is_ok());
+
+        let (_dir, store, updater, server) =
+            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(b, b_data), (c, c_data)]).await;
+        server.corrupt(B_OUT);
+
+        pull_cached(&store, vec![B_OUT.to_owned(), C_OUT.to_owned()], &updater)
+            .await
+            .unwrap();
+
+        assert_eq!(server.single_nar_transfers(), vec![B_OUT.to_owned()]);
+        assert!(store.has_path(C_OUT).await.unwrap());
+        assert!(store.has_path(B_OUT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_server_before_job_limits_gets_only_single_nar_requests() {
+        let entries = vec![
+            make_nar_with_cache_metadata(A_OUT, SMALL),
+            make_nar_with_cache_metadata(B_OUT, SMALL),
+        ];
+        let (_dir, store, updater, server) =
+            start_fake_daemon_and_updater(JOB_LIMITS_SINCE - 1, entries).await;
+
+        pull_cached(&store, vec![A_OUT.to_owned(), B_OUT.to_owned()], &updater)
+            .await
+            .unwrap();
+
+        assert_eq!(server.count("NarBatchRequest"), 0);
+        assert_eq!(
+            server.single_nar_transfers(),
+            vec![A_OUT.to_owned(), B_OUT.to_owned()]
+        );
     }
 }

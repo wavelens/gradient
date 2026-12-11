@@ -29,6 +29,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `NarPush` (bulk) | One NAR pull chunk of `nar.chunkBytes` zstd | `job_id`, `store_path`, `data`, `offset`, `is_final` |
 | `NarUnavailable` | Storage holds no object for the path. No chunks will follow | `job_id`, `store_path`, `reason` |
 | `NarAbort` | Pull failed before or during the stream on a storage error or timeout. Retryable | `job_id`, `store_path`, `reason` |
+| `NarBatch` (bulk) | Reply to ``NarBatchRequest``: compressed NARs that the job can read, up to 4 MiB total (since 75) | `job_id`, `nars` |
 | `EvalCachePullResult` | Reply to `EvalCachePull`: `Miss` or `Segments`, see [Evaluation Cache Messages](#evaluation-cache-messages) | `job_id`, `outcome` |
 | `EvalCacheChunk` (bulk) | One chunk of an inline evaluation cache segment | `job_id`, `data`, `offset`, `is_final` |
 | `CacheStatus` | Reply to `CacheQuery` | `query_id`, `cached` |
@@ -73,6 +74,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `EvalMessage` | Carries a warning or error from the evaluation | `job_id`, `level`, `source`, `message` |
 | `NarRequest` | Pulls the given paths | `job_id`, `paths` |
 | `NarRequestResume` | Resumes a pull from a byte offset | `job_id`, `store_path`, `received_bytes`, `stream_token` |
+| `NarBatchRequest` | Fetch the NAR for the given paths in a single reply (each at most 1 MiB, version 75 and later) | `job_id`, `paths` |
 | `EvalCachePull` | Requests the evaluation cache segments not applied yet | `job_id`, `fingerprint`, `applied` (since 38) |
 | `CacheQuery` | Performs a bulk cache lookup | `job_id`, `query_id`, `paths`, `mode`, `nar_sizes`, `external` |
 | `QueryKnownDerivations` | Asks which `.drv` files the server knows, to shorten the walk | `job_id`, `query_id`, `drv_paths` |

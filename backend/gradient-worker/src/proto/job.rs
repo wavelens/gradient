@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_wire::messages::{
-    BuildMetrics, BuildOutput, CachedPath, ClientMessage, DiscoveredDerivation,
+    BuildMetrics, BuildOutput, CachedPath, ClientMessage, CompressedNar, DiscoveredDerivation,
     EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
-    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, WorkerReportAssignment,
+    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, TRANSFER_TIMEOUT, WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -542,6 +542,34 @@ impl JobUpdater {
         }
     }
 
+    pub(crate) fn supports_multi_nar_requests(&self) -> bool {
+        self.writer
+            .current_protocol_version()
+            .is_some_and(|version| version >= JOB_LIMITS_SINCE)
+    }
+
+    pub(crate) async fn request_nar_batch(&self, paths: Vec<String>) -> Vec<CompressedNar> {
+        let Some(session) = self.writer.current_session() else {
+            return Vec::new();
+        };
+        let Some(pending) = self.nar_recv.try_register_batch_waiter(&self.job_id) else {
+            return Vec::new();
+        };
+        let request = ClientMessage::NarBatchRequest {
+            job_id: self.job_id.clone(),
+            paths,
+        };
+        if self.writer.send_now(request).await.is_err() {
+            return Vec::new();
+        }
+        tokio::select! {
+            reply = tokio::time::timeout(TRANSFER_TIMEOUT, pending) => {
+                reply.ok().and_then(Result::ok).unwrap_or_default()
+            }
+            () = self.writer.lost(session) => Vec::new(),
+        }
+    }
+
     async fn shared_nar(&self, store_path: &str, tally: &Tally) -> Result<Option<NarPayload>> {
         let mut requested = false;
         let request = async {
@@ -984,7 +1012,7 @@ impl JobReporter for JobUpdater {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::disallowed_methods,
         reason = "tests stand in for their peers by hand"
@@ -1015,7 +1043,7 @@ mod tests {
         }};
     }
 
-    fn make_updater(
+    pub(crate) fn make_updater(
         job_id: String,
         conn: gradient_worker_client::connection::ProtoConnection,
     ) -> (JobUpdater, gradient_worker_client::connection::ProtoReader) {

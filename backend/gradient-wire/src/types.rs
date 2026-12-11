@@ -491,6 +491,12 @@ pub struct CachedPath {
 }
 
 #[derive(Proto, Debug, Clone, PartialEq)]
+pub struct CompressedNar {
+    pub store_path: String,
+    pub data: bytes::Bytes,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq)]
 pub struct RequiredPath {
     pub path: String,
     pub cache_info: Option<CacheInfo>,

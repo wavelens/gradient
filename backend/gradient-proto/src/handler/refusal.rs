@@ -26,6 +26,10 @@ fn refusal_for_waiting_request(msg: &ClientMessage, message: String) -> Option<V
         ClientMessage::NarRequestResume {
             job_id, store_path, ..
         } => vec![nar_unavailable(job_id, store_path, &message)],
+        ClientMessage::NarBatchRequest { job_id, .. } => vec![ServerMessage::NarBatch {
+            job_id: job_id.clone(),
+            nars: Vec::new(),
+        }],
         ClientMessage::UploadRequest { request_id, .. }
         | ClientMessage::UploadFinished { request_id, .. } => {
             vec![ServerMessage::UploadCommitted {
