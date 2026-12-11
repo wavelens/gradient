@@ -42,6 +42,7 @@ use super::{
     nar, narinfo, output_nar, span, test_derivation_store_file_name, w_all, w_eval, w_network_eval,
     with_attr, with_output, with_references,
 };
+use crate::DispatchedJobCompletion;
 use crate::jobs::PendingJob;
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 
@@ -2966,6 +2967,109 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
 }
 
 #[tokio::test]
+async fn split_mode_eval_worker_claims_cached_follow_up_while_timeline_writer_paused() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    let k = eval_key(e1);
+    case.connect(W1, w_network_eval()).await;
+    case.connect(W2, w_eval()).await;
+    case.assign_queued_evals().await;
+    let a1 = case
+        .request_job(W1, JobKind::Flake)
+        .await
+        .expect("after 1: W1 gets the fetch job of eval:E1")
+        .assignment_id();
+    case.report_status(W1, &k, EvaluationStatus::Fetching).await;
+    case.report_flake_source(W1, &k, SOURCE).await;
+    case.signals(W2);
+
+    case.pause_timeline_writer().await;
+    case.complete(W1, &k, a1, vec![span(JobPhase::Fetch, 0, 900)], 900)
+        .await;
+    assert_eq!(
+        elapsed(&case, &k).await,
+        vec![(a1, Some(DispatchedJobOutcome::Completed), None)],
+        "after 2: the completion closes dj(eval:E1) before its timeline is written"
+    );
+
+    let a2 = case
+        .request_job(W2, JobKind::Flake)
+        .await
+        .expect("after 3: W2 claims the cached follow-up of eval:E1")
+        .assignment_id();
+
+    case.resume_timeline_writer();
+    case.wait_for_timelines().await;
+    assert_eq!(
+        elapsed(&case, &k).await,
+        vec![
+            (a1, Some(DispatchedJobOutcome::Completed), Some(900)),
+            (a2, None, None),
+        ],
+        "after 4: dj(eval:E1)"
+    );
+    assert_eq!(
+        case.evaluation_metric(e1).await.map(|m| m.fetch_ms),
+        Some(900),
+        "after 4: evaluation_metric(E1).fetch_ms"
+    );
+    case.check("step 4").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_before_timeline_write_keeps_completed_dispatch() {
+    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+    let a1 = claim(&case, W1).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(
+        W1,
+        &a,
+        vec![output_without_size("out", A_OUT)],
+        false,
+        Some(BuildMetrics {
+            build_time_ms: Some(3000),
+            ..Default::default()
+        }),
+    )
+    .await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+
+    case.pause_timeline_writer().await;
+    case.complete(W1, &a, a1, vec![span(JobPhase::Compress, 100, 800)], 1_000)
+        .await;
+    case.disconnect(W1).await;
+    case.connect(W1, w_all()).await;
+    case.resume_timeline_writer();
+    case.wait_for_timelines().await;
+
+    assert_eq!(
+        elapsed(&case, &a).await,
+        vec![(a1, Some(DispatchedJobOutcome::Completed), Some(1_000))],
+        "after 2: dj(build:A)"
+    );
+    assert_eq!(
+        case.derivation_metrics(A)
+            .await
+            .into_iter()
+            .map(|m| (m.output_nar_bytes, m.upload_ms))
+            .collect::<Vec<_>>(),
+        vec![(Some(stored_nar_bytes(&case, &[A_OUT]).await), Some(700))],
+        "after 2: derivation_metric(A)"
+    );
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Completed,
+        "after 2: sb(A).status"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r18_a_completed_fetch_job_without_a_flake_source_fails_the_evaluation() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
@@ -4555,8 +4659,16 @@ async fn test_graph_writer_crash_between_report_batches_fails_evaluation_and_que
             .expect("The test removed the trigger that blocked updates to the evaluation table.");
     }
 
+    let job_completion = DispatchedJobCompletion {
+        dispatched_job: case
+            .open_assignment(&k1)
+            .await
+            .expect("the evaluation job is assigned")
+            .id,
+        received_at: gradient_types::now(),
+    };
     case.scheduler
-        .handle_job_completed(W1, &k1)
+        .handle_job_completed(W1, &k1, job_completion)
         .await
         .expect("The scheduler can process completion of evaluation jobs.");
     assert_eq!(

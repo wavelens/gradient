@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 
@@ -73,22 +72,6 @@ pub(crate) const fn spends_substitute_budget(kind: BuildFailureKind) -> bool {
             | BuildFailureKind::InputsUnavailable
             | BuildFailureKind::Transient
     )
-}
-
-pub(crate) fn terminal_success_status(outputs_already_valid: bool) -> BuildStatus {
-    if outputs_already_valid {
-        BuildStatus::Substituted
-    } else {
-        BuildStatus::Completed
-    }
-}
-
-pub(crate) fn terminal_success_outcome(outputs_already_valid: bool) -> AttemptOutcome {
-    if outputs_already_valid {
-        AttemptOutcome::Substituted
-    } else {
-        AttemptOutcome::Built
-    }
 }
 
 /// A `Requeue` and its closing `Exhausted` always have the reason `SubstituteUnavailable`.
@@ -254,10 +237,8 @@ mod tests {
         attempt_reason_for, decide_failure_outcome, failure_log_entry, history_sample,
         inputs_unavailable_circuit_open, out_of_memory, out_of_memory_outcome, retried_as,
         retry_backoff_elapsed, retry_failed_eval, spends_substitute_budget,
-        strip_url_credentials_and_truncate_failure_message, terminal_success_outcome,
-        terminal_success_status,
+        strip_url_credentials_and_truncate_failure_message,
     };
-    use gradient_entity::build::BuildStatus;
     use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
     use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 
@@ -732,28 +713,6 @@ mod tests {
             ),
             attempt_reason(BuildFailureKind::Permanent)
         );
-    }
-
-    #[test]
-    fn terminal_status_is_substituted_only_when_outputs_were_already_valid() {
-        assert_eq!(terminal_success_status(true), BuildStatus::Substituted);
-        assert_eq!(terminal_success_status(false), BuildStatus::Completed);
-    }
-
-    #[test]
-    fn terminal_outcome_records_success_and_never_stays_running() {
-        assert_eq!(terminal_success_outcome(true), AttemptOutcome::Substituted);
-        assert_eq!(terminal_success_outcome(false), AttemptOutcome::Built);
-        for already_valid in [true, false] {
-            assert_ne!(
-                terminal_success_outcome(already_valid),
-                AttemptOutcome::Running
-            );
-            assert_ne!(
-                terminal_success_outcome(already_valid),
-                AttemptOutcome::Aborted
-            );
-        }
     }
 
     #[test]

@@ -1542,10 +1542,14 @@ async fn c23_a_chain_enqueues_the_next_build_once_the_first_completes() {
     assert!(case.pending(&b).await, "after 1: pending(build:B)");
     case.check("step 1").await;
 
+    let b1 = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("after 2: W1 gets build:B")
+        .assignment_id();
+    case.report_building(W1, &b).await;
     case.commit_nar(output_nar(B, B_OUT)).await;
-    let shared_build = case.sb(B).await.id;
-    case.transition(Transition::BuildCompleted { shared_build })
-        .await;
+    case.complete(W1, &b, b1, Vec::new(), 5).await;
     let build_b = case.sb(B).await;
     assert_eq!(
         (build_b.status, build_b.fetchable),

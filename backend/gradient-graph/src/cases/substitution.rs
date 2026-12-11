@@ -62,7 +62,6 @@ async fn substitute_b(case: &Case, evaluation: EvaluationId, outputs: &[(&str, &
     }
     case.build_output(B, true).await;
     case.build_completed(B).await;
-    case.close_assignment(B).await;
 }
 
 #[tokio::test]

@@ -76,7 +76,7 @@ async fn r02_completed_build_after_upload_of_content_addressed_output_with_path_
     case.built_outputs(A, vec![realised(A_OUT, "a")], false)
         .await;
     case.commit_nar(nar(A_OUT, "a")).await;
-    case.build_completed(A).await;
+    case.mark_building_and_complete(A).await;
 
     let a = case.sb(A).await;
     assert_eq!(

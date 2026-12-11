@@ -26,7 +26,7 @@ use crate::actor::SchedulerMsg;
 use crate::jobs::{Assignment, PendingJob, Reattached, build_job_key};
 use crate::reclaim::Reclaimed;
 use crate::test_jobs;
-use crate::{ReportedTimeline, failed_job_outcome};
+use crate::{DispatchedJobCompletion, ReportedTimeline, failed_job_outcome};
 
 const BUILD_PREFIX: &str = "build:";
 const EVAL_PREFIX: &str = "eval:";
@@ -567,12 +567,17 @@ impl SchedulerCase {
         self.scheduler
             .release_worker_slot(worker, key, assignment, true)
             .await;
-        self.scheduler.enqueue_job_timeline(
-            assignment,
-            DispatchedJobOutcome::Completed,
-            ReportedTimeline::received(spans, elapsed_ms),
-        );
-        let _ = self.scheduler.handle_job_completed(worker, key).await;
+        let report = ReportedTimeline::received(spans, elapsed_ms);
+        let job_completion = DispatchedJobCompletion {
+            dispatched_job: assignment,
+            received_at: report.received_at,
+        };
+        self.scheduler
+            .enqueue_job_timeline(assignment, DispatchedJobOutcome::Completed, report);
+        let _ = self
+            .scheduler
+            .handle_job_completed(worker, key, job_completion)
+            .await;
         self.wait_for_timelines().await;
     }
 

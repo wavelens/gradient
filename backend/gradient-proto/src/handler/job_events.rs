@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_graph::writer::RECORD_ROW_BUDGET;
-use gradient_scheduler::{ReportedTimeline, Scheduler};
+use gradient_scheduler::{DispatchedJobCompletion, ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
@@ -515,9 +515,17 @@ impl SchedulerJobEvents {
     ) {
         let peer_id = self.peer_id.as_str();
         info!(%peer_id, %job_id, phases = report.spans.len(), "job completed");
+        let job_completion = DispatchedJobCompletion {
+            dispatched_job: assignment_id,
+            received_at: report.received_at,
+        };
         self.scheduler
             .enqueue_job_timeline(assignment_id, DispatchedJobOutcome::Completed, report);
-        if let Err(e) = self.scheduler.handle_job_completed(peer_id, &job_id).await {
+        if let Err(e) = self
+            .scheduler
+            .handle_job_completed(peer_id, &job_id, job_completion)
+            .await
+        {
             error!(%peer_id, %job_id, error = %e, "handle_job_completed failed");
         }
     }

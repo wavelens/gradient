@@ -330,6 +330,25 @@ pub async fn abandon_open_assignment<C: ConnectionTrait>(
     abandon_open(db, Some(CDispatchedJob::Id.eq(assignment_id))).await
 }
 
+pub async fn finish_dispatched_job<C: ConnectionTrait>(
+    db: &C,
+    dispatched_job: DispatchedJobId,
+    received_at: chrono::NaiveDateTime,
+) -> Result<u64, DbErr> {
+    let finished = EDispatchedJob::update_many()
+        .col_expr(CDispatchedJob::FinishedAt, Expr::value(received_at))
+        .col_expr(
+            CDispatchedJob::Outcome,
+            Expr::value(i16::from(DispatchedJobOutcome::Completed)),
+        )
+        .filter(CDispatchedJob::Id.eq(dispatched_job))
+        .filter(CDispatchedJob::FinishedAt.is_null())
+        .exec(db)
+        .await?;
+
+    Ok(finished.rows_affected)
+}
+
 fn id_is_any(ids: &[DispatchedJobId]) -> Expr {
     let ids: Vec<uuid::Uuid> = ids.iter().map(|d| d.into_inner()).collect();
     Expr::cust_with_values(r#""dispatched_job"."id" = ANY($1)"#, [Value::from(ids)])

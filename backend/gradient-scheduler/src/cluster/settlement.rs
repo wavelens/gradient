@@ -11,6 +11,7 @@ use gradient_types::ids::{ClusterAttemptId, DispatchedJobId};
 use gradient_wire::types::BuildFailureKind;
 
 use super::coordinator::AttemptMember;
+use crate::job_handlers::build_status::DispatchedJobCompletion;
 use crate::job_handlers::exec_status::attempt_end_reason;
 use crate::jobs::PendingJob;
 
@@ -25,6 +26,7 @@ pub struct Failure {
 pub enum MemberReport {
     Completed {
         job: PendingJob,
+        job_completion: DispatchedJobCompletion,
     },
     Failed {
         job: PendingJob,
@@ -67,7 +69,7 @@ impl MemberReport {
 
     pub fn job(&self) -> Option<&PendingJob> {
         match self {
-            Self::Completed { job } | Self::Failed { job, .. } | Self::Lost { job, .. } => {
+            Self::Completed { job, .. } | Self::Failed { job, .. } | Self::Lost { job, .. } => {
                 Some(job)
             }
             Self::Aborted { job } => job.as_ref(),
@@ -150,7 +152,7 @@ pub struct Resolution {
 
 #[derive(Debug)]
 pub enum Disposition {
-    Complete(PendingJob),
+    Complete(PendingJob, DispatchedJobCompletion),
     Fail(PendingJob, Failure),
     Requeue(PendingJob),
     Nothing,
@@ -256,7 +258,7 @@ pub fn dispose(resolution: Resolution, report: MemberReport) -> Disposition {
 
     if resolution.requeued {
         return match report {
-            MemberReport::Completed { job }
+            MemberReport::Completed { job, .. }
             | MemberReport::Failed { job, .. }
             | MemberReport::Lost { job, .. }
             | MemberReport::Aborted { job: Some(job) } => Disposition::Requeue(job),
@@ -266,13 +268,25 @@ pub fn dispose(resolution: Resolution, report: MemberReport) -> Disposition {
 
     match (resolution.fate, report) {
         (_, MemberReport::Aborted { job: None }) => Disposition::Nothing,
-        (Fate::Complete, MemberReport::Completed { job }) => Disposition::Complete(job),
+        (
+            Fate::Complete,
+            MemberReport::Completed {
+                job,
+                job_completion,
+            },
+        ) => Disposition::Complete(job, job_completion),
         (Fate::Complete, MemberReport::Failed { job, .. } | MemberReport::Lost { job, .. })
         | (Fate::Complete, MemberReport::Aborted { job: Some(job) }) => Disposition::Fail(
             job,
             aborted("its cluster completed through the primary member"),
         ),
-        (_, MemberReport::Completed { job }) => Disposition::Complete(job),
+        (
+            _,
+            MemberReport::Completed {
+                job,
+                job_completion,
+            },
+        ) => Disposition::Complete(job, job_completion),
         (_, MemberReport::Failed { job, failure }) => Disposition::Fail(job, terminal(failure)),
         (_, MemberReport::Lost { job, .. }) => Disposition::Fail(
             job,
@@ -387,7 +401,13 @@ mod tests {
     }
 
     fn completed() -> MemberReport {
-        MemberReport::Completed { job: job() }
+        MemberReport::Completed {
+            job: job(),
+            job_completion: crate::job_handlers::build_status::DispatchedJobCompletion {
+                dispatched_job: DispatchedJobId::now_v7(),
+                received_at: gradient_types::now(),
+            },
+        }
     }
 
     fn exec_member_job() -> PendingJob {
@@ -572,7 +592,7 @@ mod tests {
         }
         assert!(matches!(
             dispose(resolution, completed()),
-            Disposition::Complete(_)
+            Disposition::Complete(..)
         ));
     }
 

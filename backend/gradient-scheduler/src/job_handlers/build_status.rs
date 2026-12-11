@@ -5,13 +5,15 @@
  */
 
 use anyhow::Result;
+use chrono::NaiveDateTime;
 use gradient_db::lookup::by_id;
 use tracing::{info, warn};
 
+use gradient_db::scheduling::assignment_record::finish_dispatched_job;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
 use gradient_graph::{
-    BuildStart, ContinuationOutcome, FailedBuildDispatchReport, QueuedBuildOutput, SubstituteLog,
-    Transition,
+    BuildCompleted, BuildStart, ContinuationOutcome, FailedBuildDispatchReport, QueuedBuildOutput,
+    SubstituteLog, Transition,
 };
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
@@ -21,6 +23,12 @@ use crate::actor::SchedulerMsg;
 use crate::cluster::{Failure, MemberReport};
 use crate::exec_secrets::SecretResolutionError;
 use crate::jobs::{PendingBuildJob, PendingEvalJob, PendingJob};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchedJobCompletion {
+    pub dispatched_job: DispatchedJobId,
+    pub received_at: NaiveDateTime,
+}
 
 impl Scheduler {
     pub async fn handle_build_status_update(&self, build_id_str: &str, worker_id: &str) {
@@ -159,7 +167,12 @@ impl Scheduler {
         self.build_kick.kick();
     }
 
-    pub async fn handle_job_completed(&self, worker_id: &str, job_id: &str) -> Result<()> {
+    pub async fn handle_job_completed(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        job_completion: DispatchedJobCompletion,
+    ) -> Result<()> {
         let worker = worker_id.to_owned();
         let released = self
             .call(|reply| SchedulerMsg::Release {
@@ -176,14 +189,36 @@ impl Scheduler {
             && !crate::jobs::is_fetch_only_job(&job)
         {
             return self
-                .on_cluster_member_closed(job_id, MemberReport::Completed { job })
+                .on_cluster_member_closed(
+                    job_id,
+                    MemberReport::Completed {
+                        job,
+                        job_completion,
+                    },
+                )
                 .await;
         }
 
-        self.settle_completed(job, released.worker_idle).await
+        self.settle_completed(job, job_completion, released.worker_idle)
+            .await
     }
 
-    pub(crate) async fn settle_completed(&self, job: PendingJob, worker_idle: bool) -> Result<()> {
+    pub(crate) async fn settle_completed(
+        &self,
+        job: PendingJob,
+        job_completion: DispatchedJobCompletion,
+        worker_idle: bool,
+    ) -> Result<()> {
+        if !matches!(job, PendingJob::Build(_))
+            && let Err(e) = finish_dispatched_job(
+                &self.db.worker_db,
+                job_completion.dispatched_job,
+                job_completion.received_at,
+            )
+            .await
+        {
+            warn!(dispatch = %job_completion.dispatched_job, error = %e, "Failed to close the dispatch row for a completed job. The writer of the job timeline can close that row later.");
+        }
         if let PendingJob::Eval(PendingEvalJob {
             derivation_batch_save_failure_message: Some(error),
             ..
@@ -256,10 +291,17 @@ impl Scheduler {
                 r
             }
             PendingJob::Build(j) => {
-                self.send_transition_and_fetch_substitute_log(Transition::BuildCompleted {
-                    shared_build: j.derivation_build,
-                })
-                .await?;
+                let substitute_log = self
+                    .graph
+                    .queue_build_result(BuildCompleted {
+                        shared_build: j.derivation_build,
+                        dispatched_job: job_completion.dispatched_job,
+                        received_at: job_completion.received_at,
+                    })
+                    .await?;
+                if let Some(log) = substitute_log {
+                    self.spawn_substituted_build_log_fetch(log);
+                }
                 crate::build_time_longest_chain::remove_finished_derivation_from_cache(
                     &self.critical_path_cache,
                     j.derivation,

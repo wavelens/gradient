@@ -35,7 +35,7 @@ impl Scheduler {
                 assignment_id,
                 report,
             } => {
-                if let MemberReport::Completed { job }
+                if let MemberReport::Completed { job, .. }
                 | MemberReport::Failed { job, .. }
                 | MemberReport::Lost { job, .. } = report
                     && !matches!(job, PendingJob::Exec(_))
@@ -180,7 +180,9 @@ impl Scheduler {
         let mut requeue = Vec::new();
         for disposition in dispositions {
             let settled = match disposition {
-                Disposition::Complete(job) => self.settle_completed(job, false).await,
+                Disposition::Complete(job, job_completion) => {
+                    self.settle_completed(job, job_completion, false).await
+                }
                 Disposition::Fail(job, failure) if failure.kind == BuildFailureKind::Aborted => {
                     self.abort_survivor(job, &failure, &mut requeue).await
                 }
@@ -228,7 +230,10 @@ impl Scheduler {
 
     async fn settle_single(&self, report: MemberReport) -> Result<()> {
         match report {
-            MemberReport::Completed { job } => self.settle_completed(job, false).await,
+            MemberReport::Completed {
+                job,
+                job_completion,
+            } => self.settle_completed(job, job_completion, false).await,
             MemberReport::Failed { job, failure } => self.settle_failed(job, &failure, None).await,
             MemberReport::Lost { assignment_id, .. } => {
                 crate::build::close_dispatch_rows_and_requeue_jobs(
@@ -273,7 +278,10 @@ fn split_completion(resolution: Resolution, reports: &[MemberReport]) -> Option<
     }
 
     reports.iter().find_map(|report| match report {
-        MemberReport::Completed { job } => Some(Disposition::Complete(job.clone())),
+        MemberReport::Completed {
+            job,
+            job_completion,
+        } => Some(Disposition::Complete(job.clone(), *job_completion)),
         _ => None,
     })
 }

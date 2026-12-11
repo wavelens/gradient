@@ -1071,7 +1071,7 @@ async fn w16_reattaching_a_job_of_a_closed_row_does_not_reopen_the_row() {
     );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Completed,
+        BuildStatus::Queued,
         "after 3: sb(A).status"
     );
     assert_eq!(case.attempts(A).await, vec![], "after 3: att(A) == []");

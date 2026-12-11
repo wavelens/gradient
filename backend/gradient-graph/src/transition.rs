@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use gradient_db::{
     DbContext,
@@ -34,7 +36,7 @@ use sea_orm::{
 use tracing::{error, info, warn};
 
 use crate::messages::{
-    BuildStart, FailedBuildDispatchReport, OrphanCause, SubstituteLog, Transition, TransitionReport,
+    BuildStart, FailedBuildDispatchReport, OrphanCause, Transition, TransitionReport,
 };
 use crate::policy::{self, FailureOutcome, OrphanedBuild};
 use crate::{continuation, exec};
@@ -54,10 +56,6 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
             eval_failed(ctx, evaluation, &error, kind, &missing_paths).await?;
             Ok(TransitionReport::default())
         }
-        Transition::BuildCompleted { shared_build } => Ok(TransitionReport {
-            substitute_log: build_completed(ctx, shared_build).await?,
-            ..Default::default()
-        }),
         Transition::BuildFailed {
             shared_build,
             error,
@@ -635,28 +633,16 @@ pub(crate) async fn report_missing_artefacts(
     Ok(())
 }
 
-async fn build_completed(
+pub(crate) async fn fail_builds_with_missing_outputs(
     ctx: &DbContext,
-    derivation_build: DerivationBuildId,
-) -> Result<Option<SubstituteLog>> {
-    let Some(shared_build) = EDerivationBuild::find_by_id(derivation_build)
-        .one(&ctx.worker_db)
-        .await?
-    else {
-        warn!(%derivation_build, "shared build not found on job_completed");
-        return Ok(None);
-    };
-
-    let missing_from_store =
-        gradient_db::caches::demotion::find_needed_output_paths_missing_from_store(
-            &ctx.worker_db,
-            derivation_build,
-        )
-        .await?;
-    if !missing_from_store.is_empty() {
-        let paths = missing_from_store.join(", ");
+    missing: HashMap<DerivationBuildId, Vec<String>>,
+) -> Result<()> {
+    let mut missing: Vec<_> = missing.into_iter().collect();
+    missing.sort_unstable_by_key(|(build, _)| *build);
+    for (derivation_build, paths) in missing {
         let error = policy::strip_url_credentials_and_truncate_failure_message(&format!(
-            "The build reported completion. These required outputs have no stored copy: {paths}"
+            "The build reported completion. These required outputs have no stored copy: {}",
+            paths.join(", ")
         ));
         build_failed(
             ctx,
@@ -668,49 +654,9 @@ async fn build_completed(
             None,
         )
         .await?;
-        return Ok(None);
     }
 
-    let derivation_id = shared_build.derivation;
-    let was_external_cached = shared_build.cache_available;
-
-    let terminal = policy::terminal_success_status(shared_build.substituted);
-    if let Err(e) = finish_latest_attempt(
-        &ctx.worker_db,
-        derivation_build,
-        policy::terminal_success_outcome(shared_build.substituted),
-        None,
-        None,
-    )
-    .await
-    {
-        warn!(%derivation_build, error = %e, "failed to record attempt success");
-    }
-    update_derivation_build_status(ctx, shared_build, terminal).await?;
-    check_referencing_evals_done(ctx, derivation_id).await?;
-
-    if !was_external_cached {
-        return Ok(None);
-    }
-
-    match EDerivation::find_by_id(derivation_id)
-        .one(&ctx.worker_db)
-        .await
-    {
-        Ok(Some(d)) => Ok(Some(SubstituteLog {
-            shared_build: derivation_build,
-            derivation: derivation_id,
-            drv_path: d.drv_path(),
-        })),
-        Ok(None) => {
-            warn!(%derivation_build, %derivation_id, "substitute_log: derivation row missing");
-            Ok(None)
-        }
-        Err(e) => {
-            warn!(%derivation_build, error = %e, "substitute_log: derivation lookup failed");
-            Ok(None)
-        }
-    }
+    Ok(())
 }
 
 async fn requeue_imports(
@@ -1426,7 +1372,9 @@ async fn reapply_closed_dispatch_report(
     }
     match outcome {
         DispatchedJobOutcome::Completed => Ok(TransitionReport {
-            substitute_log: build_completed(ctx, shared_build).await?,
+            substitute_log: crate::writer::complete_or_fail_shared_builds(ctx, &[shared_build])
+                .await?
+                .pop(),
             ..Default::default()
         }),
         DispatchedJobOutcome::Failed => {

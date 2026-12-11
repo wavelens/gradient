@@ -21,7 +21,9 @@ use super::{
     with_output, with_references,
 };
 use crate::messages::BuildClaimResult::{BuildAborted, Claimed};
-use crate::messages::{BuildStart, FailedBuildDispatchReport, OrphanCause, Transition};
+use crate::messages::{
+    BuildCompleted, BuildStart, FailedBuildDispatchReport, OrphanCause, SubstituteLog, Transition,
+};
 use crate::transition::find_worker_project_and_credentials_for_dispatched_job;
 
 fn building(shape: Shape, path: &str) -> Shape {
@@ -1214,7 +1216,6 @@ async fn t20_attempt_one_reports_substituted_but_storage_lacks_the_outputs_fails
     case.build_started(B).await;
     case.build_output(B, true).await;
     case.build_completed(B).await;
-    case.close_assignment(B).await;
 
     let b = case.sb(B).await;
     assert_eq!(
@@ -1398,5 +1399,178 @@ async fn a_building_update_writes_the_attempt_context_and_changes_no_status() {
     assert_eq!(case.status(B).await, BuildStatus::Building);
     assert_eq!(case.sb(B).await.updated_at, updated_at);
     assert_eq!(case.attempts(B).await.len(), 1);
+    case.finish().await;
+}
+
+const NOTE_DISPATCHED_JOB_UPDATES: &str = "
+    CREATE TRIGGER note_dispatched_job_update AFTER UPDATE ON dispatched_job
+        FOR EACH ROW EXECUTE FUNCTION note_transaction('dispatched_job_update');
+";
+
+fn building_with_output(shape: Shape, path: &str, output: &str) -> Shape {
+    shape
+        .derivation(path)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(output)
+        .build_status(BuildStatus::Building)
+        .attempt(AttemptOutcome::Running, None)
+        .open_assignment()
+}
+
+#[tokio::test]
+async fn a_build_with_nothing_to_upload_completes_on_job_completed() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1).cached_output(B)).await;
+    case.assigned(e1, B, false)
+        .await
+        .expect("the claim of B is accepted");
+
+    case.build_completed(B).await;
+
+    assert_eq!(case.status(B).await, BuildStatus::Completed);
+    assert!(case.open_assignment(B).await.is_none());
+    assert_eq!(case.status(A).await, BuildStatus::Queued);
+    case.zero_drift("after the report").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn job_completed_with_a_needed_output_not_stored_fails_the_build_as_transient() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(building(chain(e1), B)).await;
+
+    case.build_completed(B).await;
+
+    assert_eq!(case.status(B).await, BuildStatus::FailedTransient);
+    let message = case
+        .latest_attempt(B)
+        .await
+        .failure_message
+        .unwrap_or_default();
+    assert!(
+        message.starts_with(
+            "The build reported completion. These required outputs have no stored copy: /nix/store/"
+        ),
+        "{message}"
+    );
+    assert!(case.open_assignment(B).await.is_none());
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn job_completed_after_the_commit_completed_the_build_only_closes_the_dispatch_row() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(building(chain(e1), B).cached_output(B)).await;
+    case.built_outputs(B, vec![super::reported_output(B_OUT, "b")], false)
+        .await;
+    assert_eq!(case.status(B).await, BuildStatus::Completed);
+    assert!(case.open_assignment(B).await.is_some());
+    let before = case.rows().await;
+
+    let substitute_log = case.build_completed(B).await;
+
+    assert_eq!(substitute_log, None);
+    assert!(case.open_assignment(B).await.is_none());
+    let mut after = case.rows().await;
+    after.remove("dispatched_job");
+    let mut expected = before;
+    expected.remove("dispatched_job");
+    assert_eq!(after, expected);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_thousand_job_completed_reports_commit_in_batches() {
+    let e1 = EvaluationId::now_v7();
+    let builds: Vec<(String, String)> = (0..1000)
+        .map(|i| (format!("{i:032}-n{i}.drv"), format!("v{i:031}")))
+        .collect();
+    let seeded = builds.iter().fold(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building),
+        |shape, (path, output)| building_with_output(shape, path, output).cached_output(path),
+    );
+    let case = Case::start(seeded).await;
+    let mut reports = Vec::with_capacity(builds.len());
+    for (path, _) in &builds {
+        reports.push(BuildCompleted {
+            shared_build: case.sb(path).await.id,
+            dispatched_job: case.open_assignment(path).await.expect("a dispatch").id,
+            received_at: gradient_types::now(),
+        });
+    }
+    case.sql(NOTE_TRANSACTIONS).await;
+    case.sql(NOTE_DISPATCHED_JOB_UPDATES).await;
+
+    let replies = futures::future::join_all(
+        reports
+            .into_iter()
+            .map(|report| case.graph.queue_build_result(report)),
+    )
+    .await;
+
+    assert!(replies.iter().all(Result::is_ok), "every report is written");
+    let transactions: BTreeSet<String> = transactions_writing(&case, "dispatched_job_update")
+        .await
+        .into_iter()
+        .collect();
+    assert!(
+        transactions.len() <= 20,
+        "{} transactions",
+        transactions.len()
+    );
+    assert_eq!(
+        case.count("SELECT count(*) FROM derivation_build WHERE status = 3")
+            .await,
+        1000
+    );
+    assert_eq!(
+        case.count("SELECT count(*) FROM dispatched_job WHERE finished_at IS NULL")
+            .await,
+        0
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_build_still_goes_through_the_single_transition() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(building(chain(e1), B)).await;
+
+    let committed = case
+        .record_writer_order(case.build_failed(B, BuildFailureKind::Transient, &[]))
+        .await;
+
+    assert_eq!(committed, ["transition"]);
+    assert_eq!(case.status(B).await, BuildStatus::FailedTransient);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_substituted_cached_build_returns_its_substitute_log() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        building(chain(e1), B)
+            .cache_available()
+            .shared_build_option(|b| b.substituted = true)
+            .cached_output(B),
+    )
+    .await;
+
+    let substitute_log = case.build_completed(B).await;
+
+    assert_eq!(case.status(B).await, BuildStatus::Substituted);
+    assert_eq!(
+        substitute_log,
+        Some(SubstituteLog {
+            shared_build: case.sb(B).await.id,
+            derivation: case.db.id_of(B).await,
+            drv_path: case.derivation(B).await.drv_path(),
+        })
+    );
     case.finish().await;
 }

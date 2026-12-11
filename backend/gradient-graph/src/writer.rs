@@ -20,21 +20,25 @@ use gradient_db::scheduling::build_claim::claim_build_batch;
 use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
+    find_needed_output_paths_missing_from_store_by_build,
 };
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
-use gradient_types::{DerivationId, EvaluationId};
+use gradient_types::{DerivationBuildId, DerivationId, EvaluationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::telemetry::{STATS, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
-use sea_orm::{ConnectionTrait, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    BuildClaim, BuildClaimResult, BuildStart, CachedNarAddedToStore, ClusterClaim, DemoteReport,
-    Demotion, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput, RecordBatch,
-    RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport, UpstreamHit,
+    BuildClaim, BuildClaimResult, BuildCompleted, BuildStart, CachedNarAddedToStore, ClusterClaim,
+    DemoteReport, Demotion, GcReport, GcRequest, NarCommit, NarCommitted, QueuedBuildOutput,
+    RecordBatch, RecordReport, RequeueScope, SubstituteLog, Transition, TransitionReport,
+    UpstreamHit,
 };
 use crate::record;
 use crate::{build_output, claims, demote, gc, nar, requeue, transition};
@@ -163,6 +167,7 @@ pub enum GraphMsg {
     },
     BuildStarted(BuildStart),
     BuildOutput(QueuedBuildOutput, Reply<Vec<SubstituteLog>>),
+    BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
     Flush,
     RunNextMaintenanceUnit,
 }
@@ -181,6 +186,7 @@ pub struct GraphState {
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
     build_outputs: Vec<(QueuedBuildOutput, Reply<Vec<SubstituteLog>>)>,
+    build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
@@ -236,6 +242,7 @@ impl Actor for GraphWriter {
             nars: Vec::new(),
             build_starts: Vec::new(),
             build_outputs: Vec::new(),
+            build_completions: Vec::new(),
             flush_pending: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
@@ -323,6 +330,10 @@ fn handle_graph_message(
             }
             GraphMsg::BuildOutput(report, reply) => {
                 st.build_outputs.push((report, reply));
+                queue_flush(&myself, st).await;
+            }
+            GraphMsg::BuildCompleted(completed, reply) => {
+                st.build_completions.push((completed, reply));
                 queue_flush(&myself, st).await;
             }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
@@ -608,6 +619,7 @@ async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if st.queued_rows >= RECORD_ROW_BUDGET
         || st.nars.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
+        || st.build_completions.len() >= NAR_COMMIT_BUDGET
     {
         flush(myself, st).await;
     } else if !st.flush_pending {
@@ -623,6 +635,7 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
         && st.nars.is_empty()
         && st.build_starts.is_empty()
         && st.build_outputs.is_empty()
+        && st.build_completions.is_empty()
     {
         return;
     }
@@ -633,6 +646,7 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
     let build_output_reports = std::mem::take(&mut st.build_outputs);
     let commits = std::mem::take(&mut st.nars);
+    let job_completed_reports = std::mem::take(&mut st.build_completions);
     st.queued_rows = 0;
     for (group, replies) in groups {
         write_record_batch_group_in_own_transaction(myself, st, group, replies).await;
@@ -645,6 +659,9 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
     if !commits.is_empty() {
         commit_queued_nar_uploads(myself, st, commits).await;
+    }
+    if !job_completed_reports.is_empty() {
+        commit_queued_job_completed_reports(st, job_completed_reports).await;
     }
 }
 
@@ -790,7 +807,12 @@ async fn write_queued_build_reports_and_check_completion(
     let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
     let result = transact(&st.ctx, limits, move |scoped| async move {
         let derivations = build_output::write_build_outputs(&scoped, reports_ref).await?;
-        complete_reported_builds(&scoped, &derivations).await
+        complete_reported_builds(
+            &scoped,
+            &derivations,
+            CompletionCheckBuildSet::BuildsWithReportedOutputs,
+        )
+        .await
     })
     .await;
     st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
@@ -818,18 +840,114 @@ async fn write_queued_build_reports_and_check_completion(
 async fn complete_reported_builds(
     scoped: &DbContext,
     derivations: &[DerivationId],
+    set: CompletionCheckBuildSet,
 ) -> anyhow::Result<Vec<SubstituteLog>> {
     let txn = scoped.worker_db.as_transaction().context(
         "Build completion checks run only inside a transaction of the graph writer. The shared builds that these checks lock stay locked until commit.",
     )?;
-    let done = complete_builds(
+    let done = complete_builds(scoped, txn, derivations, set).await?;
+    Ok(done.substitute_logs)
+}
+
+gradient_db::sql! {
+    COMMIT_QUEUED_JOB_COMPLETED_REPORTS_CLOSE_ROWS = r#"
+UPDATE dispatched_job dj SET finished_at = v.received_at, outcome = 0
+FROM unnest($1::uuid[], $2::timestamp[]) AS v(id, received_at)
+WHERE dj.id = v.id AND dj.finished_at IS NULL
+"#,
+        params = [NewUuids(64), Texts("2026-01-01 00:00:00", 64)];
+
+    COMMIT_QUEUED_JOB_COMPLETED_REPORTS_STILL_BUILDING = r#"
+SELECT id FROM derivation_build WHERE id = ANY($1::uuid[]) AND status = 2
+"#,
+        params = [SharedBuildIds(64)];
+}
+
+async fn commit_queued_job_completed_reports(
+    st: &mut GraphState,
+    queued: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
+) {
+    let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
+    let reports_ref = &reports;
+    let limits = GraphWriterTransactionLimits::for_message_kind("build_completed");
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        commit_job_completed_reports(&scoped, reports_ref).await
+    })
+    .await;
+    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    match result {
+        Ok(logs) => {
+            let mut substitute_logs_by_build_id: HashMap<_, _> = logs
+                .into_iter()
+                .map(|log| (log.shared_build, log))
+                .collect();
+            for (report, reply) in reports.iter().zip(replies) {
+                let _ = reply.send(Ok(substitute_logs_by_build_id.remove(&report.shared_build)));
+            }
+        }
+        Err(e) => {
+            for reply in replies {
+                let _ = reply.send(Err(anyhow!("{e:#}")));
+            }
+        }
+    }
+}
+
+async fn commit_job_completed_reports(
+    scoped: &DbContext,
+    reports: &[BuildCompleted],
+) -> anyhow::Result<Vec<SubstituteLog>> {
+    let (dispatched_jobs, received_ats): (Vec<uuid::Uuid>, Vec<chrono::NaiveDateTime>) = reports
+        .iter()
+        .map(|report| (report.dispatched_job.into_inner(), report.received_at))
+        .unzip();
+    scoped
+        .worker_db
+        .execute_raw(
+            COMMIT_QUEUED_JOB_COMPLETED_REPORTS_CLOSE_ROWS
+                .bind([dispatched_jobs.into(), received_ats.into()]),
+        )
+        .await?;
+
+    let shared_builds: Vec<DerivationBuildId> =
+        reports.iter().map(|report| report.shared_build).collect();
+    complete_or_fail_shared_builds(scoped, &shared_builds).await
+}
+
+pub(crate) async fn complete_or_fail_shared_builds(
+    scoped: &DbContext,
+    shared_builds: &[DerivationBuildId],
+) -> anyhow::Result<Vec<SubstituteLog>> {
+    let shared_builds: Vec<uuid::Uuid> = shared_builds.iter().map(|b| b.into_inner()).collect();
+    let derivations: Vec<DerivationId> = gradient_entity::derivation_build::Entity::find()
+        .select_only()
+        .column(gradient_entity::derivation_build::Column::Derivation)
+        .filter(gradient_entity::derivation_build::Column::Id.is_in(shared_builds.clone()))
+        .into_tuple()
+        .all(&scoped.worker_db)
+        .await?;
+    let substitute_logs = complete_reported_builds(
         scoped,
-        txn,
-        derivations,
-        CompletionCheckBuildSet::BuildsWithReportedOutputs,
+        &derivations,
+        CompletionCheckBuildSet::JobReportedCompletion,
     )
     .await?;
-    Ok(done.substitute_logs)
+
+    let still_building: Vec<DerivationBuildId> = scoped
+        .worker_db
+        .query_all_raw(
+            COMMIT_QUEUED_JOB_COMPLETED_REPORTS_STILL_BUILDING.bind([shared_builds.into()]),
+        )
+        .await?
+        .iter()
+        .map(|row| Ok(DerivationBuildId::new(row.try_get::<uuid::Uuid>("", "id")?)))
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    let missing =
+        find_needed_output_paths_missing_from_store_by_build(&scoped.worker_db, &still_building)
+            .await?;
+    transition::fail_builds_with_missing_outputs(scoped, missing).await?;
+
+    Ok(substitute_logs)
 }
 
 async fn commit_queued_nar_uploads(
@@ -1031,7 +1149,12 @@ async fn claim_landed_paths(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let substitute_logs = complete_reported_builds(scoped, &derivations).await?;
+    let substitute_logs = complete_reported_builds(
+        scoped,
+        &derivations,
+        CompletionCheckBuildSet::BuildsWithReportedOutputs,
+    )
+    .await?;
     queue_builds_for_stored_inputs(scoped, hashes).await?;
     Ok(substitute_logs_per_commit(
         &commit_store_path_hashes,

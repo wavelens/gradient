@@ -366,6 +366,18 @@ impl Graph {
             .await
     }
 
+    pub async fn queue_build_result(
+        &self,
+        completed: BuildCompleted,
+    ) -> anyhow::Result<Option<SubstituteLog>> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(None);
+        }
+        self.call(|reply| GraphMsg::BuildCompleted(completed, reply))
+            .await
+    }
+
     /// Page reads and signatures happen outside the graph writer. Only inserts of a non-empty page
     /// go out as exactly one writer message. Rounds stopped by the deadline always keep the cursor
     /// and always request one more signature sweep wake.

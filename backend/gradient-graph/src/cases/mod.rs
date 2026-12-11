@@ -58,9 +58,10 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, Query
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::messages::{
-    BuildClaim, BuildClaimResult, BuildStart, DemoteReport, Demotion, EvaluationBatchDerivation,
-    GcReport, GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, QueuedBuildOutput,
-    RequeueScope, StoredContentProducer, SubstituteLog, Transition, TransitionReport, UpstreamHit,
+    BuildClaim, BuildClaimResult, BuildCompleted, BuildStart, DemoteReport, Demotion,
+    EvaluationBatchDerivation, GcReport, GcRequest, NarCommit, NarCommitContent, NarCommitted,
+    OrphanCause, QueuedBuildOutput, RequeueScope, StoredContentProducer, SubstituteLog, Transition,
+    TransitionReport, UpstreamHit,
 };
 use crate::test_ctx::{
     Batch, BatchReport, apply_in, ctx_with_crypt_file, secret_file, send, signing_key, worker_loss,
@@ -864,10 +865,25 @@ impl Case {
             .expect("the build output report is written")
     }
 
-    pub async fn build_completed(&self, path: &str) -> TransitionReport {
-        let shared_build = self.sb(path).await.id;
-        self.transition(Transition::BuildCompleted { shared_build })
+    pub async fn build_completed(&self, path: &str) -> Option<SubstituteLog> {
+        let dispatched_job = match self.open_assignment(path).await {
+            Some(assignment) => assignment.id,
+            None => DispatchedJobId::now_v7(),
+        };
+        self.graph
+            .queue_build_result(BuildCompleted {
+                shared_build: self.sb(path).await.id,
+                dispatched_job,
+                received_at: gradient_types::now(),
+            })
             .await
+            .expect("the job completed report is written")
+    }
+
+    pub async fn mark_building_and_complete(&self, path: &str) -> Option<SubstituteLog> {
+        self.override_sb(path, |build| build.status = BuildStatus::Building)
+            .await;
+        self.build_completed(path).await
     }
 
     pub async fn build_failed(

@@ -231,7 +231,7 @@ async fn exec_case(spec: ExecSpec) -> (Case, EvaluationId) {
     let (case, e1) = walked_exec(spec).await;
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
         .await;
-    case.build_completed(A).await;
+    case.mark_building_and_complete(A).await;
     (case, e1)
 }
 
@@ -984,7 +984,7 @@ async fn a_continue_file_adds_entry_points_once_and_keeps_the_evaluation_buildin
     );
 
     case.commit_nar(nar(B_OUT, "b")).await;
-    case.build_completed(B).await;
+    case.mark_building_and_complete(B).await;
     assert_eq!(
         case.evaluation_status(e1).await,
         EvaluationStatus::Completed,
@@ -1517,7 +1517,7 @@ async fn a_run_before_the_build_queues_the_job_once_the_build_completes() {
 
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
         .await;
-    case.build_completed(A).await;
+    case.mark_building_and_complete(A).await;
     assert_eq!(
         case.evaluation_status(e1).await,
         EvaluationStatus::Building,
@@ -1586,7 +1586,7 @@ async fn manual_and_follower_case() -> (Case, EvaluationId) {
     for (path, out, name) in [(A, A_OUT, "a"), (B, B_OUT, "b")] {
         case.commit_nar(with_references(nar(out, name), &[(out, name)]))
             .await;
-        case.build_completed(path).await;
+        case.mark_building_and_complete(path).await;
     }
     case.transition(Transition::SettleExecJobs).await;
     (case, e1)

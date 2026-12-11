@@ -56,7 +56,7 @@ pub fn node_ends(
 ) -> Vec<ExecNodeEnd> {
     let (survivor_reason, why) = survivors_end;
     let reported = reports.into_iter().filter_map(|report| match report {
-        MemberReport::Completed { job } => node_end(&job, AttemptEndReason::Completed, None),
+        MemberReport::Completed { job, .. } => node_end(&job, AttemptEndReason::Completed, None),
         MemberReport::Failed { job, failure } => node_end(
             &job,
             failure_reason(&job, failure.kind),
@@ -151,7 +151,7 @@ mod tests {
     use crate::cluster::Failure;
     use crate::jobs::ExecAssignment;
     use gradient_types::exec::ExecSpec;
-    use gradient_types::ids::ExecJobAttemptId;
+    use gradient_types::ids::{DispatchedJobId, ExecJobAttemptId};
     use gradient_wire::types::BuildFailureKind;
 
     fn resolution(fate: Fate, requeued: bool) -> Resolution {
@@ -239,7 +239,13 @@ mod tests {
 
         let (ends, next) = settle_late_node_report_after_cluster_resolution(
             resolution(Fate::Restart, true),
-            MemberReport::Completed { job: node(late) },
+            MemberReport::Completed {
+                job: node(late),
+                job_completion: crate::job_handlers::build_status::DispatchedJobCompletion {
+                    dispatched_job: DispatchedJobId::now_v7(),
+                    received_at: gradient_types::now(),
+                },
+            },
         );
 
         assert_eq!(
@@ -258,7 +264,13 @@ mod tests {
         );
         let (_, ended) = settle_late_node_report_after_cluster_resolution(
             resolution(Fate::Fail, false),
-            MemberReport::Completed { job: node(late) },
+            MemberReport::Completed {
+                job: node(late),
+                job_completion: crate::job_handlers::build_status::DispatchedJobCompletion {
+                    dispatched_job: DispatchedJobId::now_v7(),
+                    received_at: gradient_types::now(),
+                },
+            },
         );
         assert_eq!(ended, ClusterNext::End);
     }

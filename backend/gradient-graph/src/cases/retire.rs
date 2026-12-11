@@ -24,7 +24,7 @@ fn drv_file_hash(drv: &str) -> &str {
 
 async fn rebuild(case: &Case, path: &str, commit: NarCommit) {
     case.commit_nar(commit).await;
-    case.build_completed(path).await;
+    case.mark_building_and_complete(path).await;
 }
 
 async fn state_of_the_chain(case: &Case, evaluation: EvaluationId) -> Vec<String> {
