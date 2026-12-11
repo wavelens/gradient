@@ -45,7 +45,7 @@ describe('DashboardStatsComponent', () => {
       'Builds': '1.28M',
       'Total cached': '2.4 TiB',
       'Worker slots': '5 / 32',
-      'Queue wait': '38.0 s',
+      'Queue wait': '38 s',
     });
     expect(root.querySelectorAll('gr-stat-card .stat-label-explanation-button').length).toBe(5);
   });

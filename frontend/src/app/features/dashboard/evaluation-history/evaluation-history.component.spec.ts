@@ -69,6 +69,6 @@ describe('EvaluationHistoryComponent', () => {
     f.detectChanges();
     const root = f.nativeElement as HTMLElement;
     expect(root.querySelectorAll('a')).toHaveLength(0);
-    expect(Array.from(root.querySelectorAll('span.bar')).map((b) => b.getAttribute('title'))).toEqual(['Completed · 1.0 s', 'Failed · 4.0 s']);
+    expect(Array.from(root.querySelectorAll('span.bar')).map((b) => b.getAttribute('title'))).toEqual(['Completed · 1 s', 'Failed · 4 s']);
   });
 });

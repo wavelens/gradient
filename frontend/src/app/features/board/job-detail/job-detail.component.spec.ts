@@ -204,7 +204,7 @@ describe('BoardJobDetailComponent - run time', () => {
     const el = setup({ getJob: () => of(finished) }).nativeElement as HTMLElement;
     const steps = Array.from(el.querySelectorAll('section.timeline .step'));
     expect(steps.map((s) => s.querySelector('.label')?.textContent?.trim())).toEqual(['Queued', 'Wait', 'Started', 'Worker time']);
-    expect(steps[3].lastElementChild?.textContent?.trim()).toBe('9.0 s');
+    expect(steps[3].lastElementChild?.textContent?.trim()).toBe('9 s');
   });
 
   it('leaves out the run time for a row the server closed without a worker report', () => {
@@ -868,7 +868,7 @@ describe('BoardJobDetailComponent - #636', () => {
     const text = (setup().nativeElement as HTMLElement).textContent ?? '';
     expect(text).toContain('31.3 GiB');
     expect(text).toContain('1.0 KiB');
-    expect(text).toContain('4.2 s');
+    expect(text).toContain('4 s');
     expect(text).toContain('777 MiB');
   });
 

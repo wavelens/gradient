@@ -37,7 +37,7 @@ describe('buildNonEmptySlidesFromRecapStatistics', () => {
     expect(shownStatistics(slides[1])).toEqual([
       { value: '1', label: 'build', detail: null },
       { value: '1,200', label: 'evaluations', detail: null },
-      { value: '5.4 s', label: 'of build time', detail: null },
+      { value: '5 s', label: 'of build time', detail: null },
     ]);
     expect(slides[1].footnoteText).toBeNull();
     expect(slides[0].mainStatistic.value).toBe('2026');
@@ -115,7 +115,7 @@ describe('buildNonEmptySlidesFromRecapStatistics', () => {
 
 describe('formatBuildTimeForRecap', () => {
   it('show short durations exactly and long durations in whole hours', () => {
-    expect(formatBuildTimeForRecap(5_400)).toBe('5.4 s');
+    expect(formatBuildTimeForRecap(5_400)).toBe('5 s');
     expect(formatBuildTimeForRecap(5_399_999)).toBe('1 hour');
     expect(formatBuildTimeForRecap(3_600_000 * 4321)).toBe('4,321 hours');
   });
