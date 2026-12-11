@@ -23,9 +23,8 @@ use gradient_wire::types::{
 };
 
 use super::{
-    A, A_OUT, B, B_OUT, CaseShapes, ClusterAssignment, D, D_OUT, SchedulerCase, SlotKind, ago,
-    attr_of, drv, eval_key, failure, output_nar, remove_jobs_available_for_requested_kinds_signals,
-    w_all, w_eval, w_network_eval, with_attr, with_output,
+    A, A_OUT, B, B_OUT, CaseShapes, ClusterAssignment, D, D_OUT, SchedulerCase, ago, attr_of, drv,
+    eval_key, failure, output_nar, w_all, w_eval, w_network_eval, with_attr, with_output,
 };
 
 const W1: &str = "w1";
@@ -52,17 +51,15 @@ async fn k01_members_join_the_book_and_are_not_handed_out_as_single_jobs() {
     case.signals(W1);
     case.check("step 1").await;
 
-    let assignment = case.request_job(W1, JobKind::Flake).await;
-    assert!(assignment.is_none(), "after 2: result == nothing");
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
     assert!(
         case.assignments_of(W1).await.is_empty(),
         "after 2: dj == []"
     );
-    assert!(
-        case.idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Eval)),
-        "after 2: idle_slots contains (W1, Flake)"
+    assert_eq!(
+        case.remaining_capacity(W1, JobKind::Flake).await,
+        1,
+        "after 2: remaining_capacity(W1, Flake)"
     );
     case.check("step 2").await;
 
@@ -102,8 +99,8 @@ async fn k02_a_planning_pass_claims_the_attempt_and_both_member_rows() {
     case.admit_startable_moves().await;
     case.check("step 1").await;
 
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
     case.signals(W1);
     case.signals(W2);
     case.check("step 2").await;
@@ -176,14 +173,14 @@ async fn k02_a_planning_pass_claims_the_attempt_and_both_member_rows() {
         "after 3: cluster_job(C)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![SessionSignal::ClusterAssign {
             job_id: eval.clone()
         }],
         "after 3: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![SessionSignal::ClusterAssign {
             job_id: build.clone()
         }],
@@ -211,7 +208,14 @@ async fn k02_a_planning_pass_claims_the_attempt_and_both_member_rows() {
         },
         "after 3: AssignJob of W2"
     );
-    assert_eq!(case.idle_slots().await, vec![], "after 3: idle_slots");
+    assert_eq!(
+        (
+            case.remaining_capacity(W1, JobKind::Flake).await,
+            case.remaining_capacity(W2, JobKind::Build).await,
+        ),
+        (0, 0),
+        "after 3: remaining_capacity of both seats"
+    );
     assert!(
         case.tracked(&eval).await && case.tracked(&build).await,
         "after 3: tracked(eval:E1) and tracked(build:A)"
@@ -259,15 +263,11 @@ async fn k03_the_last_acceptance_starts_the_attempt_and_sends_the_roster() {
         roster: vec![peer("head", W1), peer("node", W2)],
     };
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![start.clone()],
         "after 2: signals(W1)"
     );
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
-        vec![start],
-        "after 2: signals(W2)"
-    );
+    assert_eq!(case.signals(W2), vec![start], "after 2: signals(W2)");
     case.check("step 2").await;
 
     let before = cluster_rows(&case, c, &[&eval, &build]).await;
@@ -381,20 +381,20 @@ async fn k05_a_prepare_that_times_out_is_closed_by_the_next_planning_pass() {
 
     case.assign_queued_evals().await;
     case.admit_startable_moves().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
     case.signals(W1);
     case.signals(W2);
     case.plan_clusters().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![SessionSignal::ClusterAssign {
             job_id: eval.clone()
         }],
         "after 1: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![SessionSignal::ClusterAssign {
             job_id: build.clone()
         }],
@@ -457,8 +457,8 @@ async fn k07_a_member_open_as_a_single_assignment_makes_the_whole_claim_lose() {
 
     case.assign_queued_evals().await;
     case.admit_startable_moves().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
     case.check("step 1").await;
 
     let seeded = case.open_build_row(e2, A, "other", ago(60)).await;
@@ -512,10 +512,14 @@ async fn k08_an_attempt_of_a_second_instance_makes_the_local_claim_insert_nothin
     case.admit_startable_moves().await;
     second.assign_queued_evals().await;
     second.resync_startable_set().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
-    second.idle(W3, JobKind::Flake).await;
-    second.idle(W4, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
+    second
+        .limit_above_used_returns_none(W3, JobKind::Flake)
+        .await;
+    second
+        .limit_above_used_returns_none(W4, JobKind::Build)
+        .await;
     case.signals(W1);
     case.signals(W2);
     case.check("step 1").await;
@@ -841,7 +845,7 @@ async fn k17_aborting_a_member_evaluation_aborts_the_attempt_and_the_survivors()
         EvaluationStatus::Aborted,
         "after 1: evaluation(E1).status"
     );
-    let signals = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let signals = case.signals(W1);
     assert!(
         matches!(signals.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == eval),
         "after 1: signals(W1) == [Abort{{eval:E1, _}}], got {signals:?}"
@@ -857,11 +861,7 @@ async fn k17_aborting_a_member_evaluation_aborts_the_attempt_and_the_survivors()
         ClusterJobStatus::Running,
         "after 1: cluster_job(C).status"
     );
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
-        vec![],
-        "after 1: signals(W2)"
-    );
+    assert_eq!(case.signals(W2), vec![], "after 1: signals(W2)");
     assert_eq!(
         case.sb(A).await.status,
         BuildStatus::Building,
@@ -1014,7 +1014,7 @@ async fn k27_a_cluster_created_long_ago_but_only_now_able_to_start_is_not_aged_a
     );
     case.check("step 1").await;
 
-    case.idle(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
     case.plan_clusters().await;
     assert!(
         case.reservation().await.is_none(),
@@ -1138,8 +1138,8 @@ async fn k30_a_split_cluster_shrinks_to_the_free_seats() {
     );
     case.check("step 1").await;
 
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
     case.plan_clusters().await;
     assert_eq!(
         split_indexes(&case, c).await,
@@ -1164,7 +1164,7 @@ async fn k31_a_split_cluster_with_one_free_seat_dissolves_at_once() {
     let case = SchedulerCase::start(split_of_three(c, e1)).await;
     case.connect(W1, w_eval()).await;
     case.assign_queued_evals().await;
-    case.idle(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
     case.check("step 1").await;
 
     case.plan_clusters().await;
@@ -1296,12 +1296,13 @@ async fn k34_a_split_cluster_retried_after_its_place_deadline_is_not_dissolved()
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
     case.plan_clusters().await;
     let mut seated = Vec::new();
     for worker in [W1, W2] {
-        let key = remove_jobs_available_for_requested_kinds_signals(case.signals(worker))
+        let key = case
+            .signals(worker)
             .into_iter()
             .find_map(|signal| match signal {
                 SessionSignal::ClusterAssign { job_id } => Some(job_id),
@@ -1354,12 +1355,13 @@ async fn k35_rejected_member_report_aborts_every_member_job_and_ends_cluster_job
     case.connect(W1, w_network_eval()).await;
     case.connect(W2, w_eval()).await;
     case.assign_queued_evals().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Flake).await;
     case.plan_clusters().await;
     let mut seated = Vec::new();
     for worker in [W1, W2] {
-        let key = remove_jobs_available_for_requested_kinds_signals(case.signals(worker))
+        let key = case
+            .signals(worker)
             .into_iter()
             .find_map(|signal| match signal {
                 SessionSignal::ClusterAssign { job_id } => Some(job_id),
@@ -1456,8 +1458,8 @@ async fn second_instance_reports_reconnected_dispatch_row_unknown() {
     case.connect(W2, w_all()).await;
     case.assign_queued_evals().await;
     case.admit_startable_moves().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
     case.plan_clusters().await;
     let rows = case.assignments(&eval_key(e1)).await;
     let [eval_row] = rows.as_slice() else {
@@ -1551,8 +1553,8 @@ async fn claim(case: &SchedulerCase, cluster: ClusterJobId, e1: EvaluationId) ->
     case.connect(W2, w_all()).await;
     case.assign_queued_evals().await;
     case.admit_startable_moves().await;
-    case.idle(W1, JobKind::Flake).await;
-    case.idle(W2, JobKind::Build).await;
+    case.limit_above_used_returns_none(W1, JobKind::Flake).await;
+    case.limit_above_used_returns_none(W2, JobKind::Build).await;
     case.plan_clusters().await;
     let attempt = only_attempt(case, cluster).await.id;
     let eval = case.take_cluster_assignment(W1, &eval_key(e1)).await;
@@ -1683,7 +1685,7 @@ fn peer(role: &str, worker: &str) -> ClusterPeer {
 fn aborts_cluster(signals: &[SessionSignal], attempt: ClusterAttemptId) -> bool {
     let attempt = attempt.to_string();
     matches!(
-        remove_jobs_available_for_requested_kinds_signals(signals.to_vec()).as_slice(),
+        signals.to_vec().as_slice(),
         [SessionSignal::AbortCluster { attempt: aborted, .. }] if *aborted == attempt
     )
 }

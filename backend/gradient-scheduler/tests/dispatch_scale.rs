@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use gradient_pool::estimate::LogCurve;
 use gradient_pool::score::{
-    BuildEstimate, ChainRank, InstanceContext, WorkerContext, WorkerMetricsView, policy_for,
+    BuildEstimate, ChainRank, InstanceContext, ScoringPolicy, WorkerContext, WorkerMetricsView,
+    policy_for,
 };
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
-    HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob, PendingJob,
-    build_job_key,
+    Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob,
+    PendingJob, build_job_key,
 };
 use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
 use gradient_types::ids::{DerivationBuildId, DerivationId, EvaluationId, ProjectId};
@@ -240,6 +241,36 @@ fn build_worker_caps_for_arch(architecture: &str) -> WorkerCaps {
     }
 }
 
+fn rank_then_assign_next(
+    tracker: &mut JobTracker,
+    worker_id: &str,
+    caps: &WorkerCaps,
+    local_store: Option<&WorkerStorePathBloomFilter>,
+    policy: &dyn ScoringPolicy,
+    instance: &InstanceContext,
+    higher_scoring_workers: &[HigherScoringWorker<'_>],
+) -> Option<Assignment> {
+    let mut ranked = tracker.rank_jobs_of_kind(
+        worker_id,
+        &ProjectAccess::AllProjects,
+        Some(caps),
+        local_store,
+        &JobKind::Build,
+        policy,
+        instance,
+        &[],
+        higher_scoring_workers,
+    );
+    tracker.assign_next_passing_candidate(
+        &mut ranked,
+        Some(caps),
+        local_store,
+        higher_scoring_workers,
+        policy,
+        instance,
+    )
+}
+
 struct ScaleTestRunRecord {
     total_requests_wall_clock_time: Duration,
     peak_allocated_bytes_above_pre_worker_filter_baseline: usize,
@@ -277,15 +308,13 @@ fn run_request_rounds_for_workers_and_return_elapsed_time_peak_allocation_growth
     let started = Instant::now();
     for _ in 0..requests_per_worker {
         for worker in 0..worker_count {
-            let assignment = tracker.take_best_of_kind(
+            let assignment = rank_then_assign_next(
+                &mut tracker,
                 &worker_ids[worker],
-                &ProjectAccess::AllProjects,
-                Some(&caps[worker]),
+                &caps[worker],
                 Some(&filters[worker]),
-                &JobKind::Build,
                 &*policy,
                 &instance,
-                &[],
                 &[],
             );
             assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));
@@ -347,15 +376,13 @@ fn visible_builds_below_request_limit_are_returned_within_time() {
     let started = Instant::now();
     let assigned = (0..WORKER_COUNT)
         .filter_map(|_| {
-            tracker.take_best_of_kind(
+            rank_then_assign_next(
+                &mut tracker,
                 "riscv-worker",
-                &ProjectAccess::AllProjects,
-                Some(&caps),
+                &caps,
                 Some(&filter),
-                &JobKind::Build,
                 &*policy,
                 &InstanceContext::default(),
-                &[],
                 &[],
             )
         })
@@ -586,15 +613,13 @@ fn measure_one_request_per_worker(
         .collect();
     let started = Instant::now();
     for (index, (worker_id, filter)) in worker_ids.iter().zip(&filters).enumerate() {
-        let assignment = tracker.take_best_of_kind(
+        let assignment = rank_then_assign_next(
+            &mut tracker,
             worker_id,
-            &ProjectAccess::AllProjects,
-            Some(&caps),
+            &caps,
             scenario.workers_send_bloom_filters.then_some(filter),
-            &JobKind::Build,
             &*policy,
             &instance,
-            &[],
             &higher_scoring_workers[index + 1..],
         );
         assigned_job_ids.extend(assignment.map(|a| a.job_id().to_owned()));

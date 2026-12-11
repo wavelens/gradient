@@ -25,9 +25,8 @@ use gradient_wire::types::{BuildFailureKind, FlakeStep, Job, JobKind};
 
 use super::exec::{inventory, spec, with_queued_job};
 use super::{
-    A, A_OUT, B, B_OUT, CaseShapes, D, D_OUT, SchedulerCase, SlotKind, Totals, ago, eval_key,
-    failure, is_recent, output_nar, remove_jobs_available_for_requested_kinds_signals, w_all,
-    w_build, w_eval, w_exec, w_network_build, w_network_eval,
+    A, A_OUT, B, B_OUT, CaseShapes, D, D_OUT, SchedulerCase, Totals, ago, eval_key, failure,
+    is_recent, output_nar, w_all, w_build, w_eval, w_exec, w_network_build, w_network_eval,
 };
 use crate::jobs::PendingJob;
 use crate::reclaim::Reclaimed;
@@ -751,12 +750,10 @@ async fn w12_a_draining_worker_keeps_its_job_and_gets_no_offers_and_no_new_job()
         Some(W1),
         "after 3: active(build:A)"
     );
-    assert!(
-        !case
-            .idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots does not contain (W1, Build)"
+    assert_eq!(
+        case.remaining_capacity(W1, JobKind::Build).await,
+        0,
+        "after 3: remaining_capacity(W1, Build)"
     );
     assert_eq!(case.signals(W1), vec![], "after 3: signals(W1)");
     case.check("step 3").await;
@@ -774,14 +771,14 @@ async fn w12_a_draining_worker_keeps_its_job_and_gets_no_offers_and_no_new_job()
         case.assignments_of(W1).await,
         case.pending(&b).await,
         case.active(&a).await,
-        case.idle_slots().await,
+        case.remaining_capacity(W1, JobKind::Build).await,
     );
     case.draining(W1).await;
     let after = (
         case.assignments_of(W1).await,
         case.pending(&b).await,
         case.active(&a).await,
-        case.idle_slots().await,
+        case.remaining_capacity(W1, JobKind::Build).await,
     );
     assert_eq!(after, before, "after 6: nothing changed");
     assert_eq!(case.signals(W1), vec![], "after 6: signals(W1)");
@@ -1340,7 +1337,7 @@ async fn w22_a_reauth_result_without_a_granted_project_aborts_its_running_job() 
     );
     assert_eq!(case.active(&a).await, None, "after 2: active(build:A)");
     assert!(case.pending(&a).await, "after 2: pending(build:A)");
-    let signals = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let signals = case.signals(W1);
     assert!(
         matches!(signals.as_slice(), [
             SessionSignal::Abort { job_id, reason },
@@ -1659,7 +1656,7 @@ async fn w48_same_project_access_aborts_nothing_then_revoking_one_project_requeu
         Some(W1),
         "after 2: active(build:B)"
     );
-    let signals = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let signals = case.signals(W1);
     assert!(
         !signals
             .iter()
@@ -1679,7 +1676,7 @@ async fn w48_same_project_access_aborts_nothing_then_revoking_one_project_requeu
         "The state after 3 is pending(build:B)."
     );
     assert_eq!(case.active(&b).await, None, "After 3: active(build:B)");
-    let signals = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let signals = case.signals(W1);
     assert!(
         matches!(signals.as_slice(), [
             SessionSignal::Abort { job_id, reason },

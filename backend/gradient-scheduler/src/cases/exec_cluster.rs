@@ -23,12 +23,10 @@ use gradient_wire::types::GuestChannelKind;
 use gradient_wire::types::{BuildFailureKind, ClusterPeer, ExecJob, Job, JobKind};
 
 use super::exec::{W1, W2, exec_shape, inventory, pre_warms, spec};
-use super::{
-    SchedulerCase, SlotKind, failure, remove_jobs_available_for_requested_kinds_signals, w_exec,
-};
+use super::{SchedulerCase, SlotKind, failure, w_exec};
 use crate::GuestChannelRefusal;
 use crate::cluster::ReconnectedWorkerNode;
-use crate::jobs::exec_job_key;
+use crate::jobs::{Assignment, PendingJob, exec_job_key};
 use crate::test_jobs::allow_all;
 
 const ZONE: &str = "lab";
@@ -109,20 +107,20 @@ pub(super) async fn connect_pair(case: &SchedulerCase) {
 
 pub(super) async fn place_pair(case: &SchedulerCase) {
     case.assign_exec_jobs().await;
-    case.idle(W1, JobKind::Exec).await;
-    case.idle(W2, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W1, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W2, JobKind::Exec).await;
     case.plan_clusters().await;
 }
 
 pub(super) fn assigned_key(case: &SchedulerCase, worker: &str) -> String {
-    let assigned: Vec<String> =
-        remove_jobs_available_for_requested_kinds_signals(case.signals(worker))
-            .into_iter()
-            .filter_map(|signal| match signal {
-                SessionSignal::ClusterAssign { job_id } => Some(job_id),
-                _ => None,
-            })
-            .collect();
+    let assigned: Vec<String> = case
+        .signals(worker)
+        .into_iter()
+        .filter_map(|signal| match signal {
+            SessionSignal::ClusterAssign { job_id } => Some(job_id),
+            _ => None,
+        })
+        .collect();
     let [key] = assigned.as_slice() else {
         panic!("{worker} got one cluster member, got {assigned:?}");
     };
@@ -170,12 +168,10 @@ pub(super) async fn start_pair(case: &SchedulerCase) -> Vec<StartedNode> {
 }
 
 fn started_roster(signals: Vec<SessionSignal>) -> Option<Vec<ClusterPeer>> {
-    remove_jobs_available_for_requested_kinds_signals(signals)
-        .into_iter()
-        .find_map(|signal| match signal {
-            SessionSignal::StartCluster { roster, .. } => Some(roster),
-            _ => None,
-        })
+    signals.into_iter().find_map(|signal| match signal {
+        SessionSignal::StartCluster { roster, .. } => Some(roster),
+        _ => None,
+    })
 }
 
 fn aborts_cluster(signals: Vec<SessionSignal>) -> bool {
@@ -630,7 +626,7 @@ async fn a_two_node_job_never_runs_as_single_jobs() {
     case.connect(W1, w_exec(pair_inventory()).zone(ZONE)).await;
 
     case.assign_exec_jobs().await;
-    case.idle(W1, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W1, JobKind::Exec).await;
     case.plan_clusters().await;
 
     assert!(
@@ -728,15 +724,15 @@ async fn cluster_reserved_on_w1_and_w2() -> (SchedulerCase, EvaluationId, Cluste
 async fn assert_w2_and_w3_take_the_cluster_and_w1_gets_nothing(case: &SchedulerCase) {
     case.connect(W3, w_exec(pair_inventory()).zone(ZONE)).await;
     case.assign_exec_jobs().await;
-    case.idle(W1, JobKind::Exec).await;
-    case.idle(W2, JobKind::Exec).await;
-    case.idle(W3, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W1, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W2, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W3, JobKind::Exec).await;
     case.plan_clusters().await;
-    let on_w1: Vec<SessionSignal> =
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1))
-            .into_iter()
-            .filter(|signal| matches!(signal, SessionSignal::ClusterAssign { .. }))
-            .collect();
+    let on_w1: Vec<SessionSignal> = case
+        .signals(W1)
+        .into_iter()
+        .filter(|signal| matches!(signal, SessionSignal::ClusterAssign { .. }))
+        .collect();
     assert!(on_w1.is_empty(), "after 3: W1 gets no member: {on_w1:?}");
     assigned_key(case, W2);
     assigned_key(case, W3);
@@ -793,8 +789,8 @@ async fn a_planned_cluster_seat_never_starts_on_a_worker_that_lost_the_project()
         w_exec(pair_inventory()).caps,
     )
     .await;
-    case.idle(W1, JobKind::Exec).await;
-    case.idle(W2, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W1, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W2, JobKind::Exec).await;
     let taken = case
         .scheduler
         .take_placement(planned, ClusterAttemptId::now_v7())
@@ -828,7 +824,7 @@ async fn a_reservation_planned_before_the_project_was_removed_does_not_seat_the_
 }
 
 #[tokio::test]
-async fn a_disconnect_that_ends_the_reservation_signals_the_held_idle_worker() {
+async fn a_disconnect_that_ends_the_reservation_hands_the_held_idle_worker_its_job() {
     let (case, _, _) = cluster_reserved_on_w1_and_w2().await;
     let single = serde_json::to_string(&spec()).expect("the spec encodes");
     case.db
@@ -848,7 +844,7 @@ async fn a_disconnect_that_ends_the_reservation_signals_the_held_idle_worker() {
         )
         .await;
     case.assign_exec_jobs().await;
-    case.idle(W2, JobKind::Exec).await;
+    case.limit_above_used_returns_none(W2, JobKind::Exec).await;
     case.signals(W2);
     case.check("step 1").await;
 
@@ -857,10 +853,16 @@ async fn a_disconnect_that_ends_the_reservation_signals_the_held_idle_worker() {
         case.reservation().await.is_none(),
         "after 2: cluster_snapshot.reservation == none"
     );
-    assert_eq!(
-        case.signals(W2),
-        vec![super::jobs_available_signal_for_one_kind(JobKind::Exec)],
-        "after 2: signals(W2)"
+    let execs = case.claim_waiting_assignments(W2).await;
+    assert!(
+        matches!(
+            execs.as_slice(),
+            [Assignment {
+                pending: PendingJob::Exec(_),
+                ..
+            }]
+        ),
+        "after 2: W2 takes the single exec job"
     );
     case.check("step 2").await;
 

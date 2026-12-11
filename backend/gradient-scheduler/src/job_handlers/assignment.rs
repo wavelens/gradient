@@ -5,30 +5,21 @@
  */
 
 use gradient_types::events::worker;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use tracing::{Instrument as _, info, warn};
+use tracing::{Instrument as _, warn};
 
 use gradient_db::DbContext;
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
-use gradient_wire::types::JobKind;
 
 use crate::Scheduler;
-use crate::actor::{AssignOutcome, JobRequestOrigin, SchedulerMsg, UnclaimedReason};
+use crate::actor::{SchedulerMsg, UnclaimedReason};
 use crate::jobs::{Assignment, AssignmentRecord};
 
-const CLAIM_ATTEMPTS: usize = 3;
-
 impl Scheduler {
-    pub async fn request_job(&self, worker_id: &str, kind: JobKind) -> Option<Assignment> {
-        self.request_and_claim_assignment(worker_id, kind, JobRequestOrigin::WorkerRequestedJob)
-            .await
-    }
-
     pub async fn claim_assignments_for_worker(
         &self,
         worker_id: &str,
@@ -64,60 +55,6 @@ impl Scheduler {
             }
         }
         claimed
-    }
-
-    #[tracing::instrument(level = "debug", skip_all, fields(?kind, ?origin))]
-    async fn request_and_claim_assignment(
-        &self,
-        worker_id: &str,
-        kind: JobKind,
-        origin: JobRequestOrigin,
-    ) -> Option<Assignment> {
-        let instance = self.scoring.instance.load_full();
-        for attempt in 0..CLAIM_ATTEMPTS {
-            let a = match self.try_assign(worker_id, &kind, origin, &instance).await {
-                AssignOutcome::Assigned(a) => a,
-                AssignOutcome::AtCapacity => return None,
-                AssignOutcome::Nothing => {
-                    if origin == JobRequestOrigin::WorkerRequestedJob {
-                        self.cluster.wake.notify_one();
-                    }
-                    return None;
-                }
-            };
-
-            let connection = self.worker_connection_ids.lock().get(worker_id).copied();
-            match claim(
-                &self.db,
-                &self.graph,
-                worker_id,
-                connection,
-                &a.assignment_record,
-                self.minute_stats,
-            )
-            .instrument(tracing::debug_span!("claim_dispatch"))
-            .await
-            {
-                Ok(true) => {
-                    self.announce_assignment(worker_id, &a.assignment_record);
-                    info!(%worker_id, job_id = %a.job_id(), ?kind, attempt, "job assigned via RequestJob");
-                    return Some(a);
-                }
-                Ok(false) => {
-                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimLost)
-                        .await;
-                }
-                Err(e) => {
-                    warn!(error = format!("{e:#}"), %worker_id, job_id = %a.job_id(), "dispatch record not written; assignment withdrawn");
-                    self.return_unclaimed_assignment(worker_id, &a, UnclaimedReason::ClaimFailed)
-                        .await;
-                    return None;
-                }
-            }
-        }
-
-        let _ = self.cast(SchedulerMsg::ReOffer).await;
-        None
     }
 
     async fn return_unclaimed_assignment(
@@ -196,34 +133,6 @@ impl Scheduler {
 
     pub async fn project_for_job(&self, job_id: &str) -> Option<ProjectId> {
         self.active_job(job_id).await.map(|j| j.project_id())
-    }
-
-    async fn try_assign(
-        &self,
-        worker_id: &str,
-        kind: &JobKind,
-        origin: JobRequestOrigin,
-        instance: &Arc<gradient_pool::score::InstanceContext>,
-    ) -> AssignOutcome {
-        let worker = worker_id.to_owned();
-        let kind = kind.clone();
-        let instance = Arc::clone(instance);
-        match self
-            .call(|reply| SchedulerMsg::Assign {
-                worker,
-                kind,
-                origin,
-                instance,
-                reply,
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                warn!(error = %e, %worker_id, "RequestJob did not reach the scheduler");
-                AssignOutcome::Nothing
-            }
-        }
     }
 
     pub(crate) fn announce_assignment(&self, worker_id: &str, record: &AssignmentRecord) {

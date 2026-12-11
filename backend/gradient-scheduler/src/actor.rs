@@ -23,7 +23,7 @@ use gradient_util::telemetry::{MinuteStats, metric};
 use gradient_wire::types::{BuildMetrics, BuildStage, GradientCapabilities, JobKind};
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use ractor::{Actor, ActorProcessingErr, ActorRef, RpcReplyPort};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::jobs::{
     AssignDecision, Assignment, AwaitingReclaim, BoardActiveJob, CandidateDetail, HeldReclaim,
@@ -88,21 +88,6 @@ pub struct WorkerMetrics {
     pub build_peak_ram_mb: Option<Vec<(String, u64)>>,
     pub exits_at: Option<Instant>,
     pub exec: Option<gradient_wire::types::ExecInventory>,
-}
-
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one assignment per RequestJob reply; boxing only relocates the allocation"
-)]
-pub enum AssignOutcome {
-    AtCapacity,
-    Nothing,
-    Assigned(Assignment),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobRequestOrigin {
-    WorkerRequestedJob,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,13 +287,6 @@ pub enum SchedulerMsg {
         attempt: ClusterAttemptId,
         reply: RpcReplyPort<()>,
     },
-    Assign {
-        worker: String,
-        kind: JobKind,
-        origin: JobRequestOrigin,
-        instance: Arc<InstanceContext>,
-        reply: RpcReplyPort<AssignOutcome>,
-    },
     Rejected {
         worker: String,
         job_id: String,
@@ -472,6 +450,12 @@ pub enum SchedulerMsg {
         reply: RpcReplyPort<u32>,
     },
     #[cfg(test)]
+    WorkerJobKindRemaining {
+        worker: String,
+        kind: JobKind,
+        reply: RpcReplyPort<u32>,
+    },
+    #[cfg(test)]
     ActiveWorker {
         job_id: String,
         reply: RpcReplyPort<Option<String>>,
@@ -539,7 +523,6 @@ impl SchedulerMsg {
             Self::DropWaitingMembers { .. } => "DropWaitingMembers",
             Self::IsAborting { .. } => "IsAborting",
             Self::ReturnMember { .. } => "ReturnMember",
-            Self::Assign { .. } => "Assign",
             Self::Rejected { .. } => "Rejected",
             Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
             Self::Release { .. } => "Release",
@@ -581,6 +564,8 @@ impl SchedulerMsg {
             #[cfg(test)]
             Self::WorkerJobKindCount { .. } => "WorkerJobKindCount",
             #[cfg(test)]
+            Self::WorkerJobKindRemaining { .. } => "WorkerJobKindRemaining",
+            #[cfg(test)]
             Self::ActiveWorker { .. } => "ActiveWorker",
             #[cfg(test)]
             Self::WaitingCluster { .. } => "WaitingCluster",
@@ -605,7 +590,6 @@ pub struct SchedulerCore {
     pool: WorkerPool,
     tracker: JobTracker,
     policy: Arc<dyn ScoringPolicy>,
-    idle: crate::cluster::IdleSlots,
     reservation: Option<crate::cluster::Reservation>,
     latest_instance_snapshot: Arc<InstanceContext>,
     signal_idle_workers_after_message: bool,
@@ -751,13 +735,13 @@ impl SchedulerCore {
                 || self.can_take_chain_step_past_limit(worker, instance))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a later task must read it on every free slot count"
-        )
-    )]
+    fn worker_job_capacity(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> u32 {
+        match kind {
+            JobKind::Build => self.free_build_slots(worker, instance),
+            JobKind::Flake | JobKind::Exec => self.pool.remaining_capacity(worker, kind),
+        }
+    }
+
     fn free_build_slots(&self, worker: &str, instance: &InstanceContext) -> u32 {
         let full_cores = self.pool.metrics_for(worker).map_or(0, |m| m.full_cores());
         let default_build_millicores = gradient_pool::estimate::cores::expected_millicores(
@@ -1130,7 +1114,6 @@ impl SchedulerCore {
         let reclaims_jobs = self.pool.reclaims_jobs(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
-        self.idle.forget_worker(worker);
         self.release_cluster_reservation_if(|_, held| held.seats_worker(worker));
         self.tracker.raise_predicted_ram(&observed_peak_ram_mb);
         let hold = if reclaims_jobs { grace } else { Duration::ZERO };
@@ -1312,69 +1295,6 @@ impl SchedulerCore {
         (authorized, self.pool.worker_caps(worker))
     }
 
-    fn assign(
-        &mut self,
-        worker: &str,
-        kind: &JobKind,
-        instance: &InstanceContext,
-    ) -> AssignOutcome {
-        let outcome = self.try_assign_best_pending_job_to_worker(worker, kind, instance);
-        if matches!(outcome, AssignOutcome::Nothing | AssignOutcome::AtCapacity) {
-            self.record_worker_waiting_for_job_kind_when_capabilities_accept(worker, kind);
-        }
-        outcome
-    }
-
-    fn try_assign_best_pending_job_to_worker(
-        &mut self,
-        worker: &str,
-        kind: &JobKind,
-        instance: &InstanceContext,
-    ) -> AssignOutcome {
-        let slot = crate::cluster::SlotKind::from(kind);
-        if !self.can_take_job(worker, kind, instance) {
-            debug!(%worker, ?kind, "RequestJob kept as an idle slot until the worker has free capacity");
-            return AssignOutcome::AtCapacity;
-        }
-        let (authorized, caps) = self.auth_and_caps(worker);
-        if self
-            .reservation
-            .as_ref()
-            .is_some_and(|r| r.holds(worker, slot))
-        {
-            return AssignOutcome::Nothing;
-        }
-        let policy = Arc::clone(&self.policy);
-        let instance = Arc::new(self.with_live_transfers(instance));
-        self.latest_instance_snapshot = Arc::clone(&instance);
-        let exec_peers = self.warm_exec_peers(worker, kind);
-        self.tracker.replace_connected_workers(
-            self.collect_connected_non_draining_worker_access_and_capabilities(),
-        );
-        let higher_scoring_workers = attach_local_store_filters(
-            &self.pool,
-            self.list_higher_scoring_workers(worker, kind, &instance),
-        );
-        match self.tracker.take_best_of_kind(
-            worker,
-            &authorized,
-            caps.as_ref(),
-            self.pool.worker_local_store_bloom_filter(worker),
-            kind,
-            &*policy,
-            &instance,
-            &exec_peers,
-            &higher_scoring_workers,
-        ) {
-            Some(assignment) => {
-                self.idle.clear(worker, slot);
-                self.reserve_assignment_on_worker(worker, &assignment, &instance);
-                AssignOutcome::Assigned(assignment)
-            }
-            None => AssignOutcome::Nothing,
-        }
-    }
-
     fn list_higher_scoring_workers(
         &self,
         worker: &str,
@@ -1395,9 +1315,7 @@ impl SchedulerCore {
                 match freeing {
                     None => HigherScoringWorker {
                         local_store: None,
-                        available_build_slots: self
-                            .pool
-                            .remaining_capacity(&other, &JobKind::Build),
+                        available_build_slots: self.free_build_slots(&other, instance),
                         time_until_free: None,
                         worker_id: other,
                         authorized,
@@ -1430,22 +1348,23 @@ impl SchedulerCore {
         if !matches!(kind, JobKind::Build) {
             return Vec::new();
         }
-        self.idle
-            .live(Instant::now())
-            .filter(|(other, slot)| *other != worker && *slot == SlotKind::Build)
-            .filter(|(other, slot)| {
-                self.pool.has_capacity(other, &JobKind::Build)
+        self.pool
+            .all_workers()
+            .into_iter()
+            .filter(|other| !other.draining && other.id != worker)
+            .map(|other| other.id)
+            .filter(|other| {
+                self.free_build_slots(other, instance) > 0
                     && !self
                         .reservation
                         .as_ref()
-                        .is_some_and(|r| r.holds(other, *slot))
+                        .is_some_and(|r| r.holds(other, SlotKind::Build))
                     && (!self.vetoes_all_builds(other, kind, instance)
                         || worker_can_take_chain_step_past_limit(
                             &self.build_worker_score_input(other),
                             instance,
                         ))
             })
-            .map(|(other, _)| other.to_owned())
             .collect()
     }
 
@@ -1472,21 +1391,6 @@ impl SchedulerCore {
             .collect()
     }
 
-    fn record_worker_waiting_for_job_kind_when_capabilities_accept(
-        &mut self,
-        worker: &str,
-        kind: &JobKind,
-    ) {
-        if self
-            .pool
-            .worker_caps(worker)
-            .is_some_and(|c| c.takes_jobs_of(kind))
-        {
-            self.idle
-                .record(worker, crate::cluster::SlotKind::from(kind), Instant::now());
-        }
-    }
-
     fn take_placement(
         &mut self,
         placement: &crate::cluster::Placement,
@@ -1495,17 +1399,23 @@ impl SchedulerCore {
     ) -> Option<crate::cluster::Committing> {
         use crate::cluster::{CommittedSeat, SlotKind};
 
-        let now = Instant::now();
         let (seats_free, master_port) = {
             let cluster = self
                 .tracker
                 .waiting_cluster(placement.cluster)
                 .filter(|c| c.ready())?;
-            let seats_free = placement.seats.iter().all(|s| {
+            let mut seats_by_worker_slot: HashMap<(&str, SlotKind), u32> = HashMap::new();
+            for s in &placement.seats {
                 let kind = SlotKind::from(&cluster.members[s.member]);
-                self.idle.is_idle(&s.worker, kind, now)
-                    && self.pool.has_capacity(&s.worker, &kind.job_kind())
-            });
+                *seats_by_worker_slot
+                    .entry((s.worker.as_str(), kind))
+                    .or_default() += 1;
+            }
+            let seats_free = seats_by_worker_slot
+                .iter()
+                .all(|(&(worker, kind), &seats)| {
+                    seats <= self.worker_job_capacity(worker, &kind.job_kind(), instance)
+                });
             (seats_free, self.placement_master_port(cluster, placement))
         };
         if !seats_free || !self.every_seated_worker_can_run_its_assigned_member(placement) {
@@ -1538,7 +1448,6 @@ impl SchedulerCore {
                 let m = &cluster.members[s.member];
                 let mut job = m.job.clone()?;
                 let caps = self.pool.worker_caps(&s.worker);
-                self.idle.clear(&s.worker, SlotKind::from(m));
                 let mut record = self.tracker.member_record(
                     caps.as_ref(),
                     self.pool.worker_local_store_bloom_filter(&s.worker),
@@ -1650,36 +1559,29 @@ impl SchedulerCore {
             .filter(|c| c.not_before.is_none_or(|t| t <= now))
             .cloned()
             .collect();
-        let mut slots: Vec<_> = self
-            .idle
-            .live(now)
-            .filter(|(worker, kind)| self.pool.has_capacity(worker, &kind.job_kind()))
-            .filter_map(|(worker, kind)| {
-                let (authorized, caps) = self.auth_and_caps(worker);
-                let caps = caps?;
-                Some(crate::cluster::Slot {
-                    worker: worker.to_owned(),
-                    kind,
-                    zone: caps.zone.clone(),
-                    caps,
-                    authorized,
-                })
+        let instance = Arc::clone(&self.latest_instance_snapshot);
+        let connected = self.connected_slots();
+        let mut slots: Vec<_> = connected
+            .iter()
+            .flat_map(|slot| {
+                let free = self.worker_job_capacity(&slot.worker, &slot.kind.job_kind(), &instance);
+                std::iter::repeat_n(slot.clone(), usize::try_from(free).unwrap_or(usize::MAX))
             })
             .collect();
         clusters.sort_by_key(|c| (!c.prioritized(), c.queued_at, c.id));
         slots.sort_by(|a: &crate::cluster::Slot, b| (&a.worker, a.kind).cmp(&(&b.worker, b.kind)));
-        let connected = self.pool.all_workers().into_iter().map(|worker| {
-            let local_store = self.pool.worker_local_store_bloom_filter(&worker.id);
-            (worker.id, local_store)
-        });
         let scores = crate::jobs::score_waiting_cluster_member_jobs_for_connected_workers(
-            &clusters, connected,
+            &clusters,
+            self.pool.all_workers().into_iter().map(|worker| {
+                let local_store = self.pool.worker_local_store_bloom_filter(&worker.id);
+                (worker.id, local_store)
+            }),
         );
         crate::cluster::ClusterSnapshot {
             clusters,
             slots,
             scores,
-            connected: self.connected_slots(),
+            connected,
             reservation: self.reservation.clone(),
         }
     }
@@ -1730,7 +1632,6 @@ impl Actor for CoreActor {
             pool: WorkerPool::with_job_policy(args.job_policy),
             tracker,
             policy: args.policy,
-            idle: Default::default(),
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
@@ -1963,7 +1864,6 @@ impl CoreActor {
             }
             SchedulerMsg::MarkDraining { worker, reply } => {
                 core.pool.mark_draining(&worker);
-                core.idle.forget_worker(&worker);
                 core.tracker.forget_waiting_build(&worker);
                 let _ = reply.send(());
             }
@@ -2092,15 +1992,6 @@ impl CoreActor {
             } => {
                 core.release_job(&worker, &crate::input_waits::input_fetch_key(&fetch_id));
                 let _ = reply.send(());
-            }
-            SchedulerMsg::Assign {
-                worker,
-                kind,
-                origin: JobRequestOrigin::WorkerRequestedJob,
-                instance,
-                reply,
-            } => {
-                let _ = reply.send(core.assign(&worker, &kind, &instance));
             }
             SchedulerMsg::Rejected {
                 worker,
@@ -2390,6 +2281,14 @@ impl CoreActor {
                 let _ = reply.send(core.pool.assigned_job_count(&worker, &kind));
             }
             #[cfg(test)]
+            SchedulerMsg::WorkerJobKindRemaining {
+                worker,
+                kind,
+                reply,
+            } => {
+                let _ = reply.send(core.pool.remaining_capacity(&worker, &kind));
+            }
+            #[cfg(test)]
             SchedulerMsg::ActiveWorker { job_id, reply } => {
                 let _ = reply.send(core.tracker.active_worker(&job_id));
             }
@@ -2554,7 +2453,6 @@ mod tests {
                 Some(now + ends_in),
             );
         }
-        core.idle.record("w2", crate::cluster::SlotKind::Build, now);
         let hashes = crate::test_jobs::store_path_hashes(50);
         core.pool.replace_worker_local_store_bloom_filter(
             "w2",
@@ -2598,8 +2496,6 @@ mod tests {
                 .assign_job(worker, &format!("build:{i}"), JobKind::Build, 0, 0, None);
         }
         core.latest_instance_snapshot = Arc::new(eight_percent_slowdown());
-        core.idle
-            .record(worker, crate::cluster::SlotKind::Build, Instant::now());
         pending_heavy_build(core, 1_000);
     }
 
@@ -2618,6 +2514,107 @@ mod tests {
             .pool
             .mark_job_over_throughput_limit("w1", "build:0");
         assert!(idle_others(&at_limit).is_empty());
+    }
+
+    fn register_build_and_eval_worker(core: &mut SchedulerCore, worker: &str) {
+        let caps = GradientCapabilities {
+            build: true,
+            eval: true,
+            ..GradientCapabilities::default()
+        };
+        core.pool
+            .register(worker.into(), caps, ProjectAccess::AllProjects, port().0);
+        core.pool.update_capabilities(
+            worker,
+            gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 32,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn the_cluster_snapshot_lists_every_free_slot_of_a_worker() {
+        use crate::cluster::SlotKind;
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        register_build_and_eval_worker(&mut core, "w2");
+        core.pool.set_job_limit("w2", &JobKind::Build, 3);
+        core.pool.set_job_limit("w2", &JobKind::Flake, 2);
+        core.pool
+            .assign_job("w2", "build:running", JobKind::Build, 0, 0, None);
+
+        let snapshot = core.cluster_snapshot(Instant::now());
+        let slots: Vec<(&str, SlotKind)> = snapshot
+            .slots
+            .iter()
+            .map(|slot| (slot.worker.as_str(), slot.kind))
+            .collect();
+
+        assert_eq!(
+            slots,
+            [
+                ("w2", SlotKind::Eval),
+                ("w2", SlotKind::Eval),
+                ("w2", SlotKind::Build),
+                ("w2", SlotKind::Build),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_placement_with_two_seats_on_one_worker_needs_two_free_slots() {
+        let take_with_build_limit = |limit: u32| {
+            let mut core = core_with_a_128_gb_worker();
+            core.pool.set_job_limit("w1", &JobKind::Build, limit);
+            let cluster = gradient_types::ids::ClusterJobId::now_v7();
+            for _ in 0..2 {
+                let shared_build = DerivationBuildId::now_v7();
+                core.tracker.add_member(
+                    crate::cluster::book::book_tests::member_of(cluster, 2),
+                    crate::jobs::build_job_key(shared_build),
+                    PendingJob::Build(build_job(
+                        EvaluationId::now_v7(),
+                        ProjectId::now_v7(),
+                        shared_build,
+                    )),
+                );
+            }
+            let placement = crate::cluster::Placement {
+                cluster,
+                seats: (0..2)
+                    .map(|member| crate::cluster::Seat {
+                        member,
+                        worker: "w1".into(),
+                    })
+                    .collect(),
+            };
+            core.take_placement(
+                &placement,
+                ClusterAttemptId::now_v7(),
+                &InstanceContext::default(),
+            )
+        };
+
+        assert!(take_with_build_limit(1).is_none());
+        assert!(take_with_build_limit(2).is_some());
+    }
+
+    #[test]
+    fn another_worker_counts_as_idle_by_its_free_capacity() {
+        let mut core = core_with_a_128_gb_worker();
+        register_build_and_eval_worker(&mut core, "w2");
+        let idle_others = |core: &SchedulerCore| {
+            core.other_idle_build_worker_ids("w1", &JobKind::Build, &InstanceContext::default())
+        };
+
+        core.pool.set_job_limit("w2", &JobKind::Build, 1);
+        assert_eq!(idle_others(&core), ["w2"]);
+
+        core.pool.set_job_limit("w2", &JobKind::Build, 0);
+        assert!(idle_others(&core).is_empty());
     }
 
     #[test]
@@ -2658,12 +2655,10 @@ mod tests {
         add_pending_chain_step(&mut core, &hashes, 20_000);
 
         assert!(!core.can_take_job("w1", &JobKind::Build, &core.latest_instance_snapshot));
-        let outcome = core.try_assign_best_pending_job_to_worker(
-            "w1",
-            &JobKind::Build,
-            &eight_percent_slowdown(),
+        assert_eq!(
+            assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
+            None
         );
-        assert!(matches!(outcome, AssignOutcome::AtCapacity));
     }
 
     #[test]
@@ -2673,11 +2668,8 @@ mod tests {
         core.pool.set_reclaims_jobs("w1", true);
         let hashes = crate::test_jobs::store_path_hashes(50);
         add_pending_chain_step(&mut core, &hashes, 10_000);
-        let AssignOutcome::Assigned(assignment) =
-            core.assign("w1", &JobKind::Build, &eight_percent_slowdown())
-        else {
-            panic!("the chain step is assigned");
-        };
+        let assignment = fill_one_build_slot(&mut core, "w1", &eight_percent_slowdown())
+            .expect("the chain step is assigned");
         core.unregister("w1", Duration::from_secs(60), &HashSet::new());
         let caps = GradientCapabilities {
             build: true,
@@ -2774,13 +2766,10 @@ mod tests {
     fn a_worker_at_its_parallel_build_limit_is_at_capacity_without_scoring() {
         let mut core = core_with_running_builds(10);
 
-        let outcome = core.try_assign_best_pending_job_to_worker(
-            "w1",
-            &JobKind::Build,
-            &eight_percent_slowdown(),
+        assert_eq!(
+            assigned_build_with(&mut core, "w1", &eight_percent_slowdown()),
+            None
         );
-
-        assert!(matches!(outcome, AssignOutcome::AtCapacity));
         assert!(core.tracker.recent_decisions().is_empty());
     }
 
@@ -2938,7 +2927,6 @@ mod tests {
             pool: WorkerPool::new(),
             tracker: JobTracker::new(),
             policy: gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware),
-            idle: Default::default(),
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             signal_idle_workers_after_message: false,
@@ -2981,10 +2969,22 @@ mod tests {
         worker: &str,
         instance: &InstanceContext,
     ) -> Option<String> {
-        match core.assign(worker, &JobKind::Build, instance) {
-            AssignOutcome::Assigned(a) => Some(a.job_id().to_owned()),
-            _ => None,
-        }
+        fill_one_build_slot(core, worker, instance).map(|a| a.job_id().to_owned())
+    }
+
+    fn fill_one_build_slot(
+        core: &mut SchedulerCore,
+        worker: &str,
+        instance: &InstanceContext,
+    ) -> Option<Assignment> {
+        let assigned_build_jobs = core.pool.assigned_job_count(worker, &JobKind::Build);
+        core.pool
+            .set_job_limit(worker, &JobKind::Build, assigned_build_jobs + 1);
+        let picked = core.assign_pending_jobs(worker, instance);
+        core.pool.set_job_limit(worker, &JobKind::Build, 128);
+        picked
+            .into_iter()
+            .find(|a| matches!(a.pending, PendingJob::Build(_)))
     }
 
     const MB: u64 = 1_000_000;
@@ -3562,11 +3562,8 @@ mod tests {
         core.update_capabilities("w1", sixteen_core_profile());
         core.pool.set_reclaims_jobs("w1", true);
         pending_heavy_build(&mut core, 2_000);
-        let AssignOutcome::Assigned(assignment) =
-            core.assign("w1", &JobKind::Build, &fleet_averaging_three_cores())
-        else {
-            panic!("the build is assigned");
-        };
+        let assignment = fill_one_build_slot(&mut core, "w1", &fleet_averaging_three_cores())
+            .expect("the build is assigned");
         core.unregister("w1", Duration::from_secs(60), &HashSet::new());
         core.latest_instance_snapshot = Arc::default();
         let caps = GradientCapabilities {
@@ -3618,11 +3615,8 @@ mod tests {
                 .metrics_for("w1")
                 .map(|m| m.running_build_millicores)
         };
-        let AssignOutcome::Assigned(assignment) =
-            core.assign("w1", &JobKind::Build, &fleet_averaging_three_cores)
-        else {
-            panic!("the build is assigned");
-        };
+        let assignment = fill_one_build_slot(&mut core, "w1", &fleet_averaging_three_cores)
+            .expect("the build is assigned");
         assert_eq!(running_build_millicores(&core), Some(3_000));
 
         core.unregister("w1", Duration::from_secs(60), &HashSet::new());

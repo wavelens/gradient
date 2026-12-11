@@ -20,8 +20,7 @@ use std::sync::LazyLock;
 use super::{
     CaseShapes, P, P_OUT, SchedulerCase, X, X_OUT, Y, Y_OUT, attr_of, build_output,
     computed_out_output_path_hash, drv, drv_path, eval_key, failure, output_nar,
-    remove_jobs_available_for_requested_kinds_signals, test_derivation_store_file_name, w_all,
-    with_attr, with_ifd, with_output,
+    test_derivation_store_file_name, w_all, with_attr, with_ifd, with_output,
 };
 use crate::job_handlers::import::NO_ENTRY_POINT;
 
@@ -310,7 +309,7 @@ async fn f03c_a_substituted_import_without_its_output_path_is_rebuilt_before_the
         "after 2: output(X,out).hash"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",
@@ -351,16 +350,12 @@ async fn f04_an_import_of_a_running_build_waits_and_answers_completed_exactly_on
     ))
     .await;
     case.complete(W2, &x, a2, Vec::new(), 5).await;
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 3: signals(W1)"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 3: signals(W1)");
     case.check("step 3").await;
 
     case.build_kick_pass().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",
@@ -373,11 +368,7 @@ async fn f04_an_import_of_a_running_build_waits_and_answers_completed_exactly_on
     case.check("step 4").await;
 
     case.complete(W2, &x, a2, Vec::new(), 5).await;
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 5: no second ImportResult"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 5: no second ImportResult");
     case.check("step 5").await;
 
     case.finish().await;
@@ -443,7 +434,7 @@ async fn f05_an_import_of_an_aborted_build_requeues_it_and_answers_after_the_reb
         "after 2: sb(X).status"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",
@@ -594,11 +585,7 @@ async fn f07_two_paths_settle_when_both_are_terminal_and_the_first_failure_wins(
     case.check("step 3").await;
 
     case.build_kick_pass().await;
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 4: signals(W1)"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 4: signals(W1)");
     case.check("step 4").await;
 
     case.commit_nar(output_nar(
@@ -609,7 +596,7 @@ async fn f07_two_paths_settle_when_both_are_terminal_and_the_first_failure_wins(
     case.complete(W2, &y, a3, Vec::new(), 1).await;
     case.build_kick_pass().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",
@@ -665,7 +652,7 @@ async fn f08_a_transient_failure_waits_through_the_retry_and_ends_on_the_permane
         "after 3: sb(X).status"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",
@@ -707,11 +694,7 @@ async fn f08b_a_transient_failure_with_attempts_left_keeps_the_import_waiting() 
         BuildStatus::FailedTransient,
         "after 3: sb(X).status"
     );
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 3: signals(W1)"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 3: signals(W1)");
     case.signals(W2);
     case.check("step 3").await;
 
@@ -734,7 +717,7 @@ async fn f09_aborting_the_importing_evaluation_drops_its_waits() {
     let key = eval_key(e1);
 
     case.abort_evaluation(e1).await;
-    let evaluator = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let evaluator = case.signals(W1);
     assert!(
         matches!(evaluator.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == key),
         "after 1: signals(W1) == [Abort{{eval:E1, _}}], got {evaluator:?}"
@@ -749,7 +732,7 @@ async fn f09_aborting_the_importing_evaluation_drops_its_waits() {
         BuildStatus::Aborted,
         "after 1: sb(X).status"
     );
-    let builder = remove_jobs_available_for_requested_kinds_signals(case.signals(W2));
+    let builder = case.signals(W2);
     assert!(
         matches!(builder.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == x),
         "after 1: signals(W2) == [Abort{{build:X, _}}], got {builder:?}"
@@ -763,11 +746,7 @@ async fn f09_aborting_the_importing_evaluation_drops_its_waits() {
     .await;
     case.complete(W2, &x, a2, Vec::new(), 5).await;
     case.build_kick_pass().await;
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 2: signals(W1)"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 2: signals(W1)");
     let outcomes: Vec<_> = case
         .assignments(&x)
         .await
@@ -846,11 +825,7 @@ async fn f10_a_lost_evaluating_worker_gets_no_answer_and_the_rerun_gets_a_fresh_
 
     case.import_request(W3, &key, "r1", &[drv_path(&X_DERIVATION_STORE_FILE_NAME)])
         .await;
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W3)),
-        vec![],
-        "after 3: no ImportResult yet"
-    );
+    assert_eq!(case.signals(W3), vec![], "after 3: no ImportResult yet");
     case.check("step 3").await;
 
     case.commit_nar(output_nar(
@@ -861,7 +836,7 @@ async fn f10_a_lost_evaluating_worker_gets_no_answer_and_the_rerun_gets_a_fresh_
     case.complete(W2, &x, a2, Vec::new(), 5).await;
     case.build_kick_pass().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W3)),
+        case.signals(W3),
         vec![answer(
             e1,
             "r1",
@@ -905,7 +880,7 @@ async fn f11_an_import_request_from_a_session_not_running_the_job_is_ignored() {
     .await;
     for worker in [W1, W2, W3] {
         assert_eq!(
-            remove_jobs_available_for_requested_kinds_signals(case.signals(worker)),
+            case.signals(worker),
             vec![],
             "after 1: no ImportResult to {worker}"
         );
@@ -919,7 +894,7 @@ async fn f11_an_import_request_from_a_session_not_running_the_job_is_ignored() {
     case.complete(W2, &x, a2, Vec::new(), 5).await;
     case.build_kick_pass().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W3)),
+        case.signals(W3),
         vec![],
         "after 1: completing X sends no signal to W3"
     );
@@ -1000,7 +975,7 @@ async fn f13_worker_resending_same_import_request_keeps_one_wait_and_gets_one_an
     case.complete(W2, &x, a2, Vec::new(), 5).await;
     case.build_kick_pass().await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![answer(
             e1,
             "r1",

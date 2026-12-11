@@ -316,7 +316,6 @@ impl Actor for SessionActor {
                 ctx.sweep_uploads(uploads).await;
                 ctx.expire_takeover_waits(std::time::Instant::now()).await;
             }
-            SessionMsg::Signal(SessionSignal::JobsAvailableForRequestedKinds { .. }) => {}
             SessionMsg::WithdrawAssignment { job_id, message } => {
                 let (mut ctx, uploads) = split_uploads(st);
                 ctx.fail_dispatch(&job_id, message, uploads).await;

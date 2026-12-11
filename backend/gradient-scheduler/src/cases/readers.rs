@@ -20,10 +20,10 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 
 use super::SchedulerCase;
 use crate::actor::SchedulerMsg;
-use crate::cluster::{PendingCluster, Reservation, SlotKind};
+use crate::cluster::{PendingCluster, Reservation};
 use crate::jobs::{PendingBuildJob, PendingJob, build_job_key};
 use crate::probe::ProbePlan;
-use gradient_wire::types::FlakeJob;
+use gradient_wire::types::{FlakeJob, JobKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Totals {
@@ -357,21 +357,22 @@ impl SchedulerCase {
         self.scheduler.import_waits.waiting_requests()
     }
 
-    pub async fn idle_slots(&self) -> Vec<(String, SlotKind)> {
-        self.scheduler
-            .cluster_snapshot()
-            .await
-            .slots
-            .into_iter()
-            .map(|slot| (slot.worker, slot.kind))
-            .collect()
-    }
-
     pub async fn waiting_cluster(&self, cluster: ClusterJobId) -> Option<PendingCluster> {
         self.scheduler
             .call(|reply| SchedulerMsg::WaitingCluster { cluster, reply })
             .await
             .expect("the scheduler core reads the cluster book")
+    }
+
+    pub async fn remaining_capacity(&self, worker: &str, kind: JobKind) -> u32 {
+        self.scheduler
+            .call(|reply| SchedulerMsg::WorkerJobKindRemaining {
+                worker: worker.to_owned(),
+                kind,
+                reply,
+            })
+            .await
+            .expect("The scheduler core can read the free capacity of a worker.")
     }
 
     pub async fn reservation(&self) -> Option<Reservation> {

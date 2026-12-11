@@ -1256,43 +1256,6 @@ impl JobTracker {
         clippy::too_many_arguments,
         reason = "arg-heavy; refactor tracked in #503"
     )]
-    pub fn take_best_of_kind(
-        &mut self,
-        worker_id: &str,
-        authorized: &ProjectAccess,
-        caps: Option<&WorkerCaps>,
-        local_store: Option<&WorkerStorePathBloomFilter>,
-        kind: &JobKind,
-        policy: &dyn ScoringPolicy,
-        instance: &gradient_pool::score::InstanceContext,
-        exec_peers: &[ExecPeer],
-        higher_scoring_workers: &[HigherScoringWorker<'_>],
-    ) -> Option<Assignment> {
-        let mut ranked = self.rank_jobs_of_kind(
-            worker_id,
-            authorized,
-            caps,
-            local_store,
-            kind,
-            policy,
-            instance,
-            exec_peers,
-            higher_scoring_workers,
-        );
-        self.assign_next_passing_candidate(
-            &mut ranked,
-            caps,
-            local_store,
-            higher_scoring_workers,
-            policy,
-            instance,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
     pub fn rank_jobs_of_kind(
         &mut self,
         worker_id: &str,
@@ -2855,6 +2818,45 @@ mod tests {
         GuestSize,
     };
     use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
+
+    impl JobTracker {
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "arg-heavy; refactor tracked in #503"
+        )]
+        fn take_best_of_kind(
+            &mut self,
+            worker_id: &str,
+            authorized: &ProjectAccess,
+            caps: Option<&WorkerCaps>,
+            local_store: Option<&WorkerStorePathBloomFilter>,
+            kind: &JobKind,
+            policy: &dyn ScoringPolicy,
+            instance: &gradient_pool::score::InstanceContext,
+            exec_peers: &[ExecPeer],
+            higher_scoring_workers: &[HigherScoringWorker<'_>],
+        ) -> Option<Assignment> {
+            let mut ranked = self.rank_jobs_of_kind(
+                worker_id,
+                authorized,
+                caps,
+                local_store,
+                kind,
+                policy,
+                instance,
+                exec_peers,
+                higher_scoring_workers,
+            );
+            self.assign_next_passing_candidate(
+                &mut ranked,
+                caps,
+                local_store,
+                higher_scoring_workers,
+                policy,
+                instance,
+            )
+        }
+    }
 
     fn take_exec(tracker: &mut JobTracker, worker: &str, caps: &WorkerCaps) -> Option<Assignment> {
         take_exec_beside(tracker, worker, caps, &[])

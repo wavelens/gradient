@@ -22,10 +22,10 @@ use gradient_wire::types::{
 use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
 
 use super::{
-    A, A_DEV, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, SchedulerCase,
-    SlotKind, X, X_OUT, X86, ago, attr_of, build_output, count_of, drv, drv_path, eval_key,
-    failure, from_now, is_recent, narinfo, output_nar, span, store_path,
-    test_derivation_store_file_name, w_all, w_network_build, with_attr, with_output,
+    A, A_DEV, A_OUT, ARM, B, B_OUT, C, C_OUT, CaseShapes, D, D_OUT, REPOSITORY, SchedulerCase, X,
+    X_OUT, X86, ago, attr_of, build_output, count_of, drv, drv_path, eval_key, failure, from_now,
+    is_recent, narinfo, output_nar, span, store_path, test_derivation_store_file_name, w_all,
+    w_network_build, with_attr, with_output,
 };
 use crate::jobs::Assignment;
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
@@ -180,35 +180,6 @@ async fn c01_a_won_claim_opens_the_row_and_leaves_the_build_queued_until_the_sta
         "after 6: sb(A).status"
     );
     case.check("step 6").await;
-
-    case.finish().await;
-}
-
-#[tokio::test]
-async fn c02_a_second_request_on_a_free_slot_gets_nothing() {
-    let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
-    case.connect(W1, w_all().slots(2)).await;
-    let a = case.key(A).await;
-
-    case.admit_startable_moves().await;
-    case.check("step 1").await;
-
-    let first = case.request_job(W1, JobKind::Build).await;
-    assert_eq!(
-        first.as_ref().map(|j| j.job_id().to_owned()),
-        Some(a.clone()),
-        "after 2: result.job_id"
-    );
-    case.check("step 2").await;
-
-    let second = case.request_job(W1, JobKind::Build).await;
-    assert!(second.is_none(), "after 3: result == nothing");
-    assert_eq!(
-        case.assignments(&a).await.len(),
-        1,
-        "after 3: dj(build:A) rows"
-    );
-    case.check("step 3").await;
 
     case.finish().await;
 }
@@ -394,13 +365,6 @@ async fn c06_lost_claims_refill_the_worker_until_it_wins_the_fourth() {
         open_rows(&case, &all_keys).await,
         expected_w2,
         "after 2: open rows on W2"
-    );
-    assert!(
-        !second
-            .idle_slots()
-            .await
-            .contains(&(W2.into(), SlotKind::Build)),
-        "after 2: I2.idle_slots does not contain (W2, Build)"
     );
     case.check("step 2").await;
     second.check("step 2").await;
@@ -1151,7 +1115,7 @@ async fn c17_a_server_drain_buffers_startable_moves_until_it_ends() {
 }
 
 #[tokio::test]
-async fn c18_a_draining_worker_gets_no_offers_no_job_and_no_idle_slot() {
+async fn c18_a_draining_worker_gets_no_offers_no_job_and_no_free_slot() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     case.connect(W1, w_all()).await;
     case.connect(W2, w_all()).await;
@@ -1168,12 +1132,10 @@ async fn c18_a_draining_worker_gets_no_offers_no_job_and_no_idle_slot() {
 
     let refused = case.request_job(W1, JobKind::Build).await;
     assert!(refused.is_none(), "after 3: result == nothing");
-    assert!(
-        !case
-            .idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots does not contain (W1, Build)"
+    assert_eq!(
+        case.remaining_capacity(W1, JobKind::Build).await,
+        0,
+        "after 3: remaining_capacity(W1, Build)"
     );
     assert_eq!(case.assignments(&a).await, vec![], "after 3: dj(build:A)");
     case.check("step 3").await;
@@ -1208,13 +1170,6 @@ async fn c19_a_worker_with_full_build_slots_is_refused_until_the_completion() {
 
     let refused = case.request_job(W1, JobKind::Build).await;
     assert!(refused.is_none(), "after 3: result == nothing");
-    assert!(
-        !case
-            .idle_slots()
-            .await
-            .contains(&(W1.into(), SlotKind::Build)),
-        "after 3: idle_slots does not contain (W1, Build)"
-    );
     assert!(case.pending(&b).await, "after 3: pending(build:B)");
     case.check("step 3").await;
 
@@ -2152,15 +2107,15 @@ async fn c37_a_failed_claim_keeps_the_job_pending_until_the_next_fill() {
     case.check("step 1").await;
 
     case.graph_writer_down().await;
-    let refused = case.job_limit(W1, JobKind::Build, 1).await;
-    assert_eq!(taken(refused.first()), None, "after 2: result == nothing");
-    assert!(case.pending(&a).await, "after 2: pending(build:A)");
-    case.graph_writer_up().await;
+    let refused = case.request_job(W1, JobKind::Build).await;
+    assert_eq!(taken(refused.as_ref()), None, "after 2: result == nothing");
     assert_eq!(
         case.claim_waiting_assignments(W1).await.len(),
         0,
-        "after 2: a failed claim requests no fill"
+        "after 2: a pick of the fill timer fails its claim too"
     );
+    assert!(case.pending(&a).await, "after 2: pending(build:A)");
+    case.graph_writer_up().await;
     case.check("step 2").await;
 
     let assignment = case.job_limit(W1, JobKind::Build, 1).await;
@@ -2455,15 +2410,31 @@ async fn c_fill_a_lost_claim_returns_the_job_and_the_next_fill_assigns_the_other
         "the second instance claims the better scored build:A"
     );
 
-    let claimed = case.job_limit(W1, JobKind::Build, 2).await;
+    case.scheduler.update_job_limit(W1, JobKind::Build, 2).await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    let picked = case.drain_picked_assignments(W1);
+    let mut picked_keys: Vec<String> = picked.iter().map(|p| p.job_id().to_owned()).collect();
+    picked_keys.sort();
+    let mut both = vec![a.clone(), b.clone()];
+    both.sort();
+    assert_eq!(
+        picked_keys, both,
+        "the fill picks build:A and build:B for W1"
+    );
 
+    let claimed = case.claim_picked_assignments(W1, picked).await;
     assert_eq!(
         claimed
             .iter()
             .map(|c| c.job_id().to_owned())
             .collect::<Vec<_>>(),
         vec![b.clone()],
-        "only build:B is claimed on W1"
+        "the claim of build:A is lost, only build:B is claimed on W1"
+    );
+    assert_eq!(
+        case.claim_waiting_assignments(W1).await.len(),
+        0,
+        "the fill after the lost claim has nothing left for W1"
     );
     assert_eq!(
         open_rows(&case, &[a.clone(), b.clone()]).await,

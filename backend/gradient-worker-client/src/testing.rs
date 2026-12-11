@@ -157,7 +157,8 @@ impl ProtoPeer {
     }
 
     pub async fn claim(&mut self, kind: JobKind) -> Result<Assignment> {
-        self.send(ClientMessage::RequestJob { kind }).await?;
+        self.send(ClientMessage::JobLimit { kind, limit: 1 })
+            .await?;
         let assignment = self
             .recv_until(|msg| match msg {
                 ServerMessage::AssignJob {

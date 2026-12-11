@@ -300,19 +300,32 @@ impl SchedulerCase {
     }
 
     pub async fn request_job(&self, worker: &str, kind: JobKind) -> Option<Assignment> {
-        let used = self
-            .scheduler
+        let used = self.assigned_job_count(worker, &kind).await;
+        let claimed = self.job_limit(worker, kind.clone(), used + 1).await;
+        self.scheduler.update_job_limit(worker, kind, 0).await;
+        self.wait_for_scheduler().await;
+        claimed.into_iter().next()
+    }
+
+    pub async fn limit_above_used_returns_none(&self, worker: &str, kind: JobKind) {
+        let used = self.assigned_job_count(worker, &kind).await;
+        let claimed = self.job_limit(worker, kind, used + 1).await;
+        assert!(
+            claimed.is_empty(),
+            "{worker} can hold a free slot only with no job assignment, but {worker} received {:?}.",
+            claimed.iter().map(|a| a.job_id()).collect::<Vec<_>>()
+        );
+    }
+
+    async fn assigned_job_count(&self, worker: &str, kind: &JobKind) -> u32 {
+        self.scheduler
             .call(|reply| SchedulerMsg::WorkerJobKindCount {
                 worker: worker.to_owned(),
                 kind: kind.clone(),
                 reply,
             })
             .await
-            .expect("the scheduler counts the worker's jobs");
-        let claimed = self.job_limit(worker, kind.clone(), used + 1).await;
-        self.scheduler.update_job_limit(worker, kind, 0).await;
-        self.wait_for_scheduler().await;
-        claimed.into_iter().next()
+            .expect("the scheduler counts the worker's jobs")
     }
 
     pub async fn job_limit(&self, worker: &str, kind: JobKind, limit: u32) -> Vec<Assignment> {

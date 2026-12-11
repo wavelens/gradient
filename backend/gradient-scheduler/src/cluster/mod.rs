@@ -28,7 +28,7 @@ pub use planner::{Placement, ScoreLookup, Seat, fillable_seats, plan};
 pub use prepared::{PreparedMember, PreparedMembers};
 pub use reservation::*;
 pub use settlement::*;
-pub use slots::{ClusterSnapshot, IDLE_SLOT_TTL, IdleSlots, Slot, SlotKind};
+pub use slots::{ClusterSnapshot, Slot, SlotKind};
 pub use take_over::{AttemptReconnectWait, HeldAttempts, ReconnectedWorkerNode, TakenOverJobs};
 
 use std::sync::Arc;

@@ -14,8 +14,7 @@ use gradient_types::InputError;
 use gradient_wire::types::{InputOutcome, JobKind};
 
 use super::{
-    A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, jobs_available_signal_for_one_kind,
-    output_nar, remove_jobs_available_for_requested_kinds_signals, w_all, w_network_eval,
+    A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
     w_network_secrets,
 };
 
@@ -48,7 +47,9 @@ async fn i01_an_input_request_goes_to_a_network_and_secrets_worker() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, super::w_network()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
@@ -129,6 +130,7 @@ async fn an_unpinned_nix_channel_of_the_job_is_fetched_with_pure_eval_off() {
     enable_project_nix_channel(&case, e1).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_network_secrets().slots(2)).await;
+    case.job_limit(W2, JobKind::Build, 2).await;
 
     case.input_request(
         W1,
@@ -169,6 +171,7 @@ async fn unlocked_tarballs_outside_the_unpinned_nix_channels_of_the_job_keep_pur
     .expect("the channel pin is written");
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_network_secrets().slots(2)).await;
+    case.job_limit(W2, JobKind::Build, 2).await;
 
     case.input_request(
         W1,
@@ -264,6 +267,7 @@ async fn public_https_git_input_fetch_signal_has_needs_secrets_false_for_network
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -307,7 +311,9 @@ async fn https_git_input_with_stored_https_credential_is_assigned_only_to_secret
     .await
     .unwrap();
     case.connect(W2, super::w_network()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -340,6 +346,7 @@ async fn i02_two_evaluations_share_one_fetch() {
     evaluating(&case, W1, e1).await;
     evaluating(&case, W2, e2).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
@@ -353,12 +360,12 @@ async fn i02_two_evaluations_share_one_fetch() {
     case.input_fetched(W3, &fetches[0].fetch_id, fetched())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 2: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![result(e2, "r2", fetched())],
         "after 2: signals(W2)"
     );
@@ -375,7 +382,9 @@ async fn two_projects_fetching_one_unpinned_ssh_input_get_separate_fetches() {
     evaluating(&case, W1, e1).await;
     evaluating(&case, W2, e2).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.connect(W4, w_fetch()).await;
+    case.job_limit(W4, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -409,7 +418,9 @@ async fn two_projects_fetching_one_unpinned_https_tarball_get_separate_fetches_a
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(shape().evalq(e1).evalq(e2)).await;
     evaluating_only_for_its_project(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     evaluating_only_for_its_project(&case, W2, e2).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     let (p1, p2) = (case.db.project_of(e1).await, case.db.project_of(e2).await);
 
     case.input_request(
@@ -441,12 +452,12 @@ async fn two_projects_fetching_one_unpinned_https_tarball_get_separate_fetches_a
     case.input_fetched(W1, &fetches[0].fetch_id, fetched())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 2: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![],
         "after 2: the answer for project 1 never reaches project 2"
     );
@@ -462,7 +473,9 @@ async fn two_projects_fetching_one_content_pinned_input_get_separate_fetches_and
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(shape().evalq(e1).evalq(e2)).await;
     evaluating_only_for_its_project(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     evaluating_only_for_its_project(&case, W2, e2).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     let (p1, p2) = (case.db.project_of(e1).await, case.db.project_of(e2).await);
 
     case.input_request(
@@ -496,12 +509,12 @@ async fn two_projects_fetching_one_content_pinned_input_get_separate_fetches_and
     case.input_fetched(W1, &fetches[0].fetch_id, pinned.clone())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", pinned)],
         "after 2: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![],
         "after 2: the answer for project 1 never reaches project 2"
     );
@@ -530,7 +543,9 @@ async fn two_projects_fetching_one_pinned_https_git_input_with_stored_credential
     .await
     .unwrap();
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.connect(W4, w_fetch()).await;
+    case.job_limit(W4, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -566,6 +581,7 @@ async fn i03_a_failed_fetch_answers_every_waiter() {
     evaluating(&case, W1, e1).await;
     evaluating(&case, W2, e2).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     case.input_request(W2, &eval_key(e2), "r2", SSH_REQUEST)
@@ -579,12 +595,12 @@ async fn i03_a_failed_fetch_answers_every_waiter() {
     case.input_fetched(W3, &fetch.fetch_id, failed.clone())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", failed.clone())],
         "after 2: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![result(e2, "r2", failed)],
         "after 2: signals(W2)"
     );
@@ -599,7 +615,9 @@ async fn i04_a_lost_fetch_worker_hands_the_fetch_to_another() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     let first = single_fetch(&case, &[W1, W2, W3]);
@@ -618,7 +636,7 @@ async fn i04_a_lost_fetch_worker_hands_the_fetch_to_another() {
 
     case.input_fetched(W2, &first.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![],
         "after 3: the late answer of W2 is ignored"
     );
@@ -626,7 +644,7 @@ async fn i04_a_lost_fetch_worker_hands_the_fetch_to_another() {
 
     case.input_fetched(W3, &second.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 4: signals(W1)"
     );
@@ -661,11 +679,7 @@ async fn i05_an_abort_drops_the_input_wait() {
         vec![],
         "after 3: no FetchInput for an aborted evaluation"
     );
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
-        vec![],
-        "after 3: no InputResult"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 3: no InputResult");
     case.check("step 3").await;
 
     case.finish().await;
@@ -695,6 +709,7 @@ async fn i06_without_a_fetch_worker_the_evaluation_says_it_waits() {
     case.check("step 1").await;
 
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.build_kick_pass().await;
     let fetch = single_fetch(&case, &[W1, W2]);
     assert_eq!(fetch.worker, W2, "after 2: the new worker gets the fetch");
@@ -726,7 +741,7 @@ async fn i07_an_input_request_from_a_build_job_is_dropped() {
     case.input_request(W1, build.job_id(), "r1", SSH_REQUEST)
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![SessionSignal::InputResult {
             job_id: build.job_id().to_owned(),
             request_id: "r1".into(),
@@ -758,7 +773,7 @@ async fn an_input_request_for_a_host_path_is_refused_without_a_fetch() {
     )
     .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(
             e1,
             "r1",
@@ -782,7 +797,9 @@ async fn i08_fetch_progress_reaches_every_waiting_evaluation() {
     evaluating(&case, W1, e1).await;
     evaluating(&case, W2, e2).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.connect(W4, w_fetch()).await;
+    case.job_limit(W4, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     case.input_request(W2, &eval_key(e2), "r2", SSH_REQUEST)
@@ -793,12 +810,12 @@ async fn i08_fetch_progress_reaches_every_waiting_evaluation() {
     case.input_fetch_progress(&first.worker, &first.fetch_id, 512, Some(1024))
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![progress(e1, "r1", 512, Some(1024))],
         "after 2: signals(W1)"
     );
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![progress(e2, "r2", 512, Some(1024))],
         "after 2: signals(W2)"
     );
@@ -811,7 +828,7 @@ async fn i08_fetch_progress_reaches_every_waiting_evaluation() {
         .await;
     for worker in [W1, W2] {
         assert_eq!(
-            remove_jobs_available_for_requested_kinds_signals(case.signals(worker)),
+            case.signals(worker),
             vec![],
             "after 3: progress of the replaced fetch reaches no {worker}"
         );
@@ -819,7 +836,7 @@ async fn i08_fetch_progress_reaches_every_waiting_evaluation() {
     case.input_fetch_progress(&second.worker, &second.fetch_id, 64, None)
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![progress(e1, "r1", 64, None)],
         "after 3: signals(W1)"
     );
@@ -871,7 +888,10 @@ async fn i10_a_running_fetch_takes_a_build_slot() {
     let case = SchedulerCase::start(shape().evalq(e1).one(e2, A, A_OUT)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_all()).await;
-    case.idle(W2, JobKind::Build).await;
+    assert!(
+        case.job_limit(W2, JobKind::Build, 1).await.is_empty(),
+        "after 0: W2 has nothing to build yet"
+    );
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
@@ -887,25 +907,29 @@ async fn i10_a_running_fetch_takes_a_build_slot() {
         vec![],
         "After 2: fetch took W2's only build slot. No signal reached W2."
     );
-    let taken = case.request_job(W2, JobKind::Build).await;
+    let taken = case.claim_waiting_assignments(W2).await;
     assert!(
-        taken.is_none(),
+        taken.is_empty(),
         "after 2: the fetch holds the only slot, got {:?}",
-        taken.map(|t| t.job_id().to_owned())
+        taken.iter().map(|t| t.job_id()).collect::<Vec<_>>()
     );
     case.check("step 2").await;
 
     case.input_fetched(W2, fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 3: signals(W1)"
     );
-    let build = case
-        .request_job(W2, JobKind::Build)
-        .await
-        .expect("after 3: the released slot takes build:A");
-    assert_eq!(build.job_id(), case.key(A).await, "after 3: build:A");
+    let builds = case.claim_waiting_assignments(W2).await;
+    assert_eq!(
+        builds
+            .iter()
+            .map(|b| b.job_id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![case.key(A).await],
+        "after 3: the released slot takes build:A"
+    );
     case.signals(W2);
     case.check("step 3").await;
 
@@ -913,12 +937,15 @@ async fn i10_a_running_fetch_takes_a_build_slot() {
 }
 
 #[tokio::test]
-async fn i10b_a_finished_fetch_signals_its_worker_for_a_build_queued_during_the_fetch() {
+async fn i10b_a_finished_fetch_hands_its_worker_a_build_queued_during_the_fetch() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(shape().evalq(e1).one(e2, A, A_OUT)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_all()).await;
-    case.idle(W2, JobKind::Build).await;
+    assert!(
+        case.job_limit(W2, JobKind::Build, 1).await.is_empty(),
+        "after 0: W2 has nothing to build yet"
+    );
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
@@ -936,10 +963,14 @@ async fn i10b_a_finished_fetch_signals_its_worker_for_a_build_queued_during_the_
 
     case.input_fetched(W2, fetch_id, fetched()).await;
     case.signals(W1);
+    let builds = case.claim_waiting_assignments(W2).await;
     assert_eq!(
-        case.signals(W2),
-        vec![jobs_available_signal_for_one_kind(JobKind::Build)],
-        "after 2: signals(W2)"
+        builds
+            .iter()
+            .map(|a| a.job_id().to_owned())
+            .collect::<Vec<_>>(),
+        vec![case.key(A).await],
+        "after 2: the released slot of W2 takes build:A"
     );
     case.check("step 2").await;
 
@@ -952,7 +983,9 @@ async fn i11_an_unplaced_fetch_goes_to_another_worker() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     let first = single_fetch(&case, &[W1, W2, W3]);
@@ -970,7 +1003,7 @@ async fn i11_an_unplaced_fetch_goes_to_another_worker() {
 
     case.input_fetched(W3, &second.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 3: the evaluation gets the result of W3"
     );
@@ -985,6 +1018,7 @@ async fn i12_an_unplaced_fetch_waits_when_no_other_worker_qualifies() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     let first = single_fetch(&case, &[W1, W2]);
@@ -1011,6 +1045,7 @@ async fn i12_an_unplaced_fetch_waits_when_no_other_worker_qualifies() {
     case.check("step 2").await;
 
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.build_kick_pass().await;
     assert_eq!(
         single_fetch(&case, &[W1, W2, W3]).worker,
@@ -1028,8 +1063,11 @@ async fn pinned_input_wrong_store_path_is_not_passed_to_evaluation_worker_is_not
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(
         W1,
         &eval_key(e1),
@@ -1062,7 +1100,7 @@ async fn pinned_input_wrong_store_path_is_not_passed_to_evaluation_worker_is_not
     case.input_fetched(W2, &second.fetch_id, pinned.clone())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", pinned)],
         "after 3: only the pinned answer of W2 reaches the evaluation"
     );
@@ -1077,7 +1115,9 @@ async fn pinned_input_answer_without_store_path_is_not_passed_to_evaluation_and_
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(
         W1,
         &eval_key(e1),
@@ -1111,6 +1151,7 @@ async fn pinned_input_wrong_store_path_fails_waiting_evaluation_without_waiting_
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     case.input_request(
         W1,
         &eval_key(e1),
@@ -1129,7 +1170,7 @@ async fn pinned_input_wrong_store_path_fails_waiting_evaluation_without_waiting_
         ),
     )
     .await;
-    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let answers = case.signals(W1);
     assert!(
         matches!(
             answers.as_slice(),
@@ -1153,6 +1194,7 @@ async fn pinned_input_fetch_with_pinned_store_path_reaches_evaluation() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(
         W1,
         &eval_key(e1),
@@ -1167,7 +1209,7 @@ async fn pinned_input_fetch_with_pinned_store_path_reaches_evaluation() {
     case.input_fetched(&fetch.worker, &fetch.fetch_id, pinned.clone())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", pinned)],
         "after 1: the evaluation gets the pinned answer"
     );
@@ -1183,7 +1225,9 @@ async fn answer_from_worker_not_assigned_input_fetch_is_ignored_and_evaluation_k
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     let fetch = single_fetch(&case, &[W1, W2, W3]);
@@ -1192,7 +1236,7 @@ async fn answer_from_worker_not_assigned_input_fetch_is_ignored_and_evaluation_k
 
     case.input_fetched(W3, &fetch.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![],
         "after 2: the answer of W3 never reaches the evaluation"
     );
@@ -1206,7 +1250,7 @@ async fn answer_from_worker_not_assigned_input_fetch_is_ignored_and_evaluation_k
 
     case.input_fetched(W2, &fetch.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 3: the answer of W2 reaches the evaluation"
     );
@@ -1221,7 +1265,9 @@ async fn input_fetch_timeout_moves_to_second_worker_and_drops_late_first_answer(
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     let first = single_fetch(&case, &[W1, W2, W3]);
@@ -1245,7 +1291,7 @@ async fn input_fetch_timeout_moves_to_second_worker_and_drops_late_first_answer(
 
     case.input_fetched(W2, &first.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![],
         "after 4: the late answer of W2 is dropped"
     );
@@ -1261,13 +1307,14 @@ async fn input_fetch_timeout_fails_waiting_evaluation() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     single_fetch(&case, &[W1, W2]);
 
     case.run_input_fetch_expiry_after(Duration::from_secs(3600))
         .await;
-    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let answers = case.signals(W1);
     assert!(
         matches!(
             answers.as_slice(),
@@ -1312,7 +1359,7 @@ async fn input_fetch_timeout_fails_evaluation_waiting_for_input_no_connected_wor
 
     case.run_input_fetch_expiry_after(Duration::from_secs(3600))
         .await;
-    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let answers = case.signals(W1);
     assert!(
         matches!(
             answers.as_slice(),
@@ -1338,6 +1385,7 @@ async fn i13_duplicate_input_request_keeps_one_waiting_request_and_answers_once(
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     evaluating(&case, W1, e1).await;
     case.connect(W2, w_fetch()).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
@@ -1348,7 +1396,7 @@ async fn i13_duplicate_input_request_keeps_one_waiting_request_and_answers_once(
 
     case.input_fetched(W2, &fetch.fetch_id, fetched()).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 2: one answer to W1"
     );
@@ -1368,7 +1416,7 @@ async fn evaluation_without_project_credentials_gets_failure_for_input_needing_p
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
-    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let answers = case.signals(W1);
     assert!(
         matches!(
             answers.as_slice(),
@@ -1399,7 +1447,7 @@ async fn ssh_input_without_key_fails_without_fetch_or_wait() {
 
     case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
         .await;
-    let answers = remove_jobs_available_for_requested_kinds_signals(case.signals(W1));
+    let answers = case.signals(W1);
     let expected = crate::exec_secrets::SecretResolutionError::SshPrivateKeyMissing {
         url: "git+ssh://git@example.invalid/input.git".into(),
     }
@@ -1428,6 +1476,7 @@ async fn unapproved_fork_pull_request_https_input_fetches_without_stored_credent
     let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;
     let project = case.db.project_of(e1).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     store_example_invalid_https_git_credential_in_project(&case, project).await;
 
     case.input_request(
@@ -1463,6 +1512,7 @@ async fn test_unapproved_fork_credentialless_fetch_failure_sends_credentials_wit
     let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;
     let project = case.db.project_of(e1).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     store_example_invalid_https_git_credential_in_project(&case, project).await;
     case.input_request(
         W1,
@@ -1479,7 +1529,7 @@ async fn test_unapproved_fork_credentialless_fetch_failure_sends_credentials_wit
     };
     case.input_fetched(W1, &fetch.fetch_id, failed).await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(
             e1,
             "r1",
@@ -1502,9 +1552,12 @@ async fn same_project_unapproved_credentialless_and_approved_credentialed_fetche
         SchedulerCase::start(same_project(e1, e2).mark_not_allowed_project_credentials()).await;
     let project = case.db.project_of(e1).await;
     evaluating(&case, W1, e1).await;
+    case.job_limit(W1, JobKind::Build, 1).await;
     evaluating(&case, W2, e2).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
     store_example_invalid_https_git_credential_in_project(&case, project).await;
     case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
 
     case.input_request(
         W1,
@@ -1534,15 +1587,11 @@ async fn same_project_unapproved_credentialless_and_approved_credentialed_fetche
     case.input_fetched(&credentialed.worker, &credentialed.fetch_id, fetched())
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W1)),
+        case.signals(W1),
         vec![result(e1, "r1", fetched())],
         "after 2: signals(W1)"
     );
-    assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
-        vec![],
-        "after 2: signals(W2)"
-    );
+    assert_eq!(case.signals(W2), vec![], "after 2: signals(W2)");
     case.check("step 2").await;
 
     let credentialless = fetches.iter().find(|f| !f.needs_secrets).unwrap();
@@ -1552,7 +1601,7 @@ async fn same_project_unapproved_credentialless_and_approved_credentialed_fetche
     case.input_fetched(&credentialless.worker, &credentialless.fetch_id, failed)
         .await;
     assert_eq!(
-        remove_jobs_available_for_requested_kinds_signals(case.signals(W2)),
+        case.signals(W2),
         vec![result(
             e2,
             "r2",
@@ -1613,10 +1662,10 @@ fn unplaced() -> InputOutcome {
 async fn building_on_w2(case: &SchedulerCase) -> (String, gradient_entity::ids::DispatchedJobId) {
     let a = case.key(A).await;
     case.admit_startable_moves().await;
-    let assignment = case
-        .request_job(W2, JobKind::Build)
-        .await
-        .expect("after 1: W2 gets build:A");
+    let claimed = case.job_limit(W2, JobKind::Build, 1).await;
+    let [assignment] = claimed.as_slice() else {
+        panic!("after 1: W2 gets build:A only, got {} jobs", claimed.len());
+    };
     assert_eq!(assignment.job_id(), a, "after 1: build:A");
     case.report_building(W2, &a).await;
     case.signals(W2);
@@ -1668,7 +1717,7 @@ async fn run_evaluation(case: &SchedulerCase, worker: &str, evaluation: Evaluati
 fn fetches_of(case: &SchedulerCase, workers: &[&str]) -> Vec<Fetch> {
     let mut fetches = Vec::new();
     for worker in workers {
-        for signal in remove_jobs_available_for_requested_kinds_signals(case.signals(worker)) {
+        for signal in case.signals(worker) {
             match signal {
                 SessionSignal::FetchInput {
                     fetch_id,
