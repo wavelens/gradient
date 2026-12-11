@@ -5,6 +5,7 @@
  */
 
 mod evaluation;
+mod measurement;
 mod server;
 mod workers;
 mod workload;
@@ -15,8 +16,15 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use gradient_util::telemetry::metric::{GRAPH_TRANSACTION_MS, GRAPH_WRITER_MESSAGES_RECEIVED};
+
     use super::evaluation::{report_evaluation, wait_for_evaluation_finished};
-    use super::server::SpeedTestServer;
+    use super::measurement::{
+        PhaseOffsets, RunCounts, SpeedTestMeasurements, read_database_counters,
+        read_statement_snapshot, steady_build_rate, sum_sample_count, top_statements,
+        write_measurements_json,
+    };
+    use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
     use super::workers::SimulatedBuildWorkers;
     use super::workload::make_synthetic_derivation_graph;
 
@@ -102,6 +110,72 @@ mod tests {
         assert!(message.contains("the simulated build job"), "{message}");
         assert!(message.contains("no NAR for the output"), "{message}");
         workers.stop().await;
+        server.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "scheduler speed check, run by the unittest derivation"]
+    async fn measure_full_scheduler_speed() {
+        const SLOTS_PER_WORKER: u32 = 128;
+        let server = SpeedTestServer::start().await.unwrap();
+        let graph = make_synthetic_derivation_graph(20261211, 20_000);
+        let workers = SimulatedBuildWorkers::connect(
+            &server,
+            SIMULATED_WORKER_COUNT,
+            SLOTS_PER_WORKER,
+            Arc::new(graph.output_nars.clone()),
+        )
+        .await
+        .unwrap();
+        let counters_before = read_database_counters(&server).await.unwrap();
+        let statements_before = read_statement_snapshot(&server).await.unwrap();
+        let messages_before = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
+        let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_MS);
+
+        let eval = report_evaluation(&server, &graph).await.unwrap();
+        let finished_at = wait_for_evaluation_finished(
+            &server,
+            eval.evaluation,
+            Duration::from_secs(15 * 60),
+            workers.wait_for_first_failure(),
+        )
+        .await
+        .unwrap();
+
+        let counters_after = read_database_counters(&server).await.unwrap();
+        let top_statements = top_statements(&server, &statements_before).await.unwrap();
+        let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
+        let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_MS);
+        let completions = workers.completion_times();
+        let first_assignment = workers.first_assignment().expect("a build was assigned");
+        let last_completion = *completions.iter().max().expect("a build completed");
+        let frames = workers.stop().await;
+
+        let since_claim = |at: Instant| at.duration_since(eval.claimed_at).as_millis();
+        let measurements = SpeedTestMeasurements {
+            derivations: graph.derivations.len(),
+            builds: completions.len(),
+            workers: SIMULATED_WORKER_COUNT,
+            slots_per_worker: SLOTS_PER_WORKER,
+            wall_ms: since_claim(finished_at),
+            phases_ms: PhaseOffsets {
+                eval_reported: since_claim(eval.reported_at),
+                first_assignment: since_claim(first_assignment),
+                last_completion: since_claim(last_completion),
+                evaluation_finished: since_claim(finished_at),
+            },
+            steady_builds_per_second: steady_build_rate(&completions),
+            counts: RunCounts {
+                transactions: counters_after.transactions - counters_before.transactions,
+                statements: counters_after.statements - counters_before.statements,
+                writer_messages: messages_after - messages_before,
+                writer_transactions: writer_transactions_after - writer_transactions_before,
+                frames_to_server: frames.to_server + eval.frames.to_server,
+                frames_from_server: frames.from_server + eval.frames.from_server,
+            },
+            top_statements,
+        };
+        write_measurements_json(&measurements).unwrap();
         server.stop().await;
     }
 }

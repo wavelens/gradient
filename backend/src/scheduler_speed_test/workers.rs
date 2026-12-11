@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::server::{SpeedTestServer, build_worker_id};
+
+const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WorkerFrameCounts {
@@ -69,6 +71,7 @@ impl SimulatedBuildWorkers {
                 limit: slots,
             })
             .await?;
+            message_loops.spawn(send_heartbeat(Arc::clone(&peer)));
             message_loops.spawn(run_worker_message_loop(
                 Arc::clone(&peer),
                 messages,
@@ -120,6 +123,28 @@ impl SimulatedBuildWorkers {
                     from_server: total.from_server + received,
                 }
             })
+    }
+}
+
+async fn send_heartbeat(peer: Arc<ProtoPeer>) {
+    let mut ticks = tokio::time::interval(LIVENESS_FRAME_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let sent = peer
+            .send(ClientMessage::WorkerMetrics {
+                cpu_usage_pct: 0.0,
+                ram_free_mb: 1_000_000,
+                disk_speed_mbps: None,
+                upload_speed_mbps: None,
+                download_speed_mbps: None,
+                build_peak_ram_mb: None,
+                lifetime_left_secs: None,
+                exec: None,
+            })
+            .await;
+        if sent.is_err() {
+            return;
+        }
     }
 }
 

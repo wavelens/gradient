@@ -145,7 +145,7 @@ async fn send_result_batches(
 }
 
 async fn wait_until_completion_applied(server: &SpeedTestServer) -> anyhow::Result<()> {
-    let give_up_at = Instant::now() + Duration::from_secs(60);
+    let give_up_at = Instant::now() + Duration::from_secs(15 * 60);
     while matches!(
         read_evaluation_status(server, server.evaluation).await?,
         EvaluationStatus::Queued

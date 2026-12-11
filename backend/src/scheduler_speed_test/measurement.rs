@@ -1,0 +1,346 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use gradient_util::telemetry::STATS;
+use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
+use serde::Serialize;
+
+use super::server::SpeedTestServer;
+
+const STATISTICS_FLUSH_WAIT: Duration = Duration::from_millis(1_500);
+const TOP_STATEMENT_COUNT: usize = 10;
+const SHOWN_QUERY_CHARACTERS: usize = 200;
+const STEADY_RATE_LOWER_MARK: usize = 10;
+const STEADY_RATE_UPPER_MARK: usize = 90;
+
+gradient_db::sql! {
+    TRANSACTION_COMMIT_COUNT = "SELECT xact_commit::bigint AS transactions \
+        FROM pg_stat_database WHERE datname = $1",
+        params = [Text("test")];
+}
+
+gradient_db::sql! {
+    DATABASE_QUERY_STATS = "SELECT regexp_replace(s.query, '\\s+', ' ', 'g') AS query, \
+        s.calls::bigint AS calls, s.total_exec_time::float8 AS total_ms \
+        FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid \
+        WHERE d.datname = $1",
+        params = [Text("test")];
+}
+
+pub(crate) struct DatabaseCounters {
+    pub transactions: i64,
+    pub statements: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct StatementSnapshot(BTreeMap<String, (i64, f64)>);
+
+#[derive(Serialize, Default)]
+pub(crate) struct StatementCallTime {
+    pub query: String,
+    pub calls: i64,
+    pub total_ms: f64,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct StatementTopTenLists {
+    pub by_total_time: Vec<StatementCallTime>,
+    pub by_calls: Vec<StatementCallTime>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PhaseOffsets {
+    pub eval_reported: u128,
+    pub first_assignment: u128,
+    pub last_completion: u128,
+    pub evaluation_finished: u128,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RunCounts {
+    pub transactions: i64,
+    pub statements: i64,
+    pub writer_messages: i64,
+    pub writer_transactions: i64,
+    pub frames_to_server: u64,
+    pub frames_from_server: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SpeedTestMeasurements {
+    pub derivations: usize,
+    pub builds: usize,
+    pub workers: usize,
+    pub slots_per_worker: u32,
+    pub wall_ms: u128,
+    pub phases_ms: PhaseOffsets,
+    pub steady_builds_per_second: f64,
+    pub counts: RunCounts,
+    pub top_statements: StatementTopTenLists,
+}
+
+pub(crate) async fn connect_to_stats_database() -> anyhow::Result<DatabaseConnection> {
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(PgConnectOptions::new())
+        .await?;
+    Ok(SqlxPostgresConnector::from_sqlx_postgres_pool(pool))
+}
+
+pub(crate) async fn read_database_counters(
+    server: &SpeedTestServer,
+) -> anyhow::Result<DatabaseCounters> {
+    let stats = connect_to_stats_database().await?;
+    read_counters_through(&stats, server.db.name()).await
+}
+
+pub(crate) async fn read_statement_snapshot(
+    server: &SpeedTestServer,
+) -> anyhow::Result<StatementSnapshot> {
+    let stats = connect_to_stats_database().await?;
+    snapshot_through(&stats, server.db.name()).await
+}
+
+pub(crate) async fn top_statements(
+    server: &SpeedTestServer,
+    since: &StatementSnapshot,
+) -> anyhow::Result<StatementTopTenLists> {
+    let now = read_statement_snapshot(server).await?;
+    Ok(diff_top_statements(since, &now))
+}
+
+async fn read_counters_through(
+    stats: &DatabaseConnection,
+    database: &str,
+) -> anyhow::Result<DatabaseCounters> {
+    tokio::time::sleep(STATISTICS_FLUSH_WAIT).await;
+    let transactions = TRANSACTION_COMMIT_COUNT
+        .scalar(stats, [database.into()], "transactions")
+        .await?;
+    let statements = snapshot_through(stats, database)
+        .await?
+        .0
+        .values()
+        .map(|(calls, _)| calls)
+        .sum();
+    Ok(DatabaseCounters {
+        transactions,
+        statements,
+    })
+}
+
+async fn snapshot_through(
+    stats: &DatabaseConnection,
+    database: &str,
+) -> anyhow::Result<StatementSnapshot> {
+    use sea_orm::ConnectionTrait;
+
+    let rows = stats
+        .query_all_raw(DATABASE_QUERY_STATS.bind([database.into()]))
+        .await
+        .context(
+            "Failed to read pg_stat_statements. Start Postgres with shared_preload_libraries=pg_stat_statements and run CREATE EXTENSION pg_stat_statements in the database that PGDATABASE names.",
+        )?;
+    let mut snapshot = StatementSnapshot::default();
+    for row in rows {
+        let entry = snapshot
+            .0
+            .entry(row.try_get("", "query")?)
+            .or_insert((0, 0.0));
+        entry.0 += row.try_get::<i64>("", "calls")?;
+        entry.1 += row.try_get::<f64>("", "total_ms")?;
+    }
+    Ok(snapshot)
+}
+
+fn diff_top_statements(since: &StatementSnapshot, now: &StatementSnapshot) -> StatementTopTenLists {
+    let mut changed: Vec<StatementCallTime> = now
+        .0
+        .iter()
+        .filter_map(|(query, (calls, total_ms))| {
+            let (calls_before, total_ms_before) = since.0.get(query).copied().unwrap_or_default();
+            (*calls > calls_before).then(|| StatementCallTime {
+                query: query.chars().take(SHOWN_QUERY_CHARACTERS).collect(),
+                calls: calls - calls_before,
+                total_ms: total_ms - total_ms_before,
+            })
+        })
+        .collect();
+    changed.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
+    let by_total_time = take_top(&changed);
+    changed.sort_by_key(|statement| std::cmp::Reverse(statement.calls));
+    StatementTopTenLists {
+        by_total_time,
+        by_calls: take_top(&changed),
+    }
+}
+
+fn take_top(sorted: &[StatementCallTime]) -> Vec<StatementCallTime> {
+    sorted
+        .iter()
+        .take(TOP_STATEMENT_COUNT)
+        .map(|statement| StatementCallTime {
+            query: statement.query.clone(),
+            calls: statement.calls,
+            total_ms: statement.total_ms,
+        })
+        .collect()
+}
+
+pub(crate) fn sum_sample_count(metric: &str) -> i64 {
+    STATS
+        .snapshot()
+        .into_iter()
+        .filter(|(key, _)| key.metric == metric)
+        .map(|(_, aggregate)| aggregate.count)
+        .sum()
+}
+
+pub(crate) fn steady_build_rate(completions: &[Instant]) -> f64 {
+    let mut sorted = completions.to_vec();
+    sorted.sort_unstable();
+    let lower = sorted.len() * STEADY_RATE_LOWER_MARK / 100;
+    let upper = sorted.len() * STEADY_RATE_UPPER_MARK / 100;
+    if upper <= lower {
+        return 0.0;
+    }
+    let span = sorted[upper].saturating_duration_since(sorted[lower]);
+    (upper - lower) as f64 / span.as_secs_f64().max(f64::EPSILON)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Read the directory for measurements.json from a variable of the test harness. Server options don't set that directory."
+)]
+pub(crate) fn write_measurements_json(measurements: &SpeedTestMeasurements) -> anyhow::Result<()> {
+    let directory = std::env::var("SPEED_TEST_JSON_DIR")
+        .map(PathBuf::from)
+        .context(
+            "SPEED_TEST_JSON_DIR has no value. The test has nowhere to write measurements.json.",
+        )?;
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join("measurements.json"),
+        serde_json::to_vec_pretty(measurements)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use gradient_fixtures::database::TestDatabase;
+
+    use super::*;
+
+    fn keys(value: &serde_json::Value) -> BTreeSet<&str> {
+        value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn statement_counters_fail_with_a_named_error_without_pg_stat_statements() {
+        let db = TestDatabase::create().await;
+        let error = match read_counters_through(&db.connection(), db.name()).await {
+            Ok(_) => panic!("the counters need pg_stat_statements"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("pg_stat_statements"),
+            "{error:#}"
+        );
+        db.finish().await;
+    }
+
+    #[test]
+    fn the_measurements_serialize_to_the_report_contract() {
+        let measurements = SpeedTestMeasurements {
+            derivations: 1,
+            builds: 1,
+            workers: 1,
+            slots_per_worker: 1,
+            wall_ms: 1,
+            phases_ms: PhaseOffsets {
+                eval_reported: 1,
+                first_assignment: 1,
+                last_completion: 1,
+                evaluation_finished: 1,
+            },
+            steady_builds_per_second: 1.0,
+            counts: RunCounts {
+                transactions: 1,
+                statements: 1,
+                writer_messages: 1,
+                writer_transactions: 1,
+                frames_to_server: 1,
+                frames_from_server: 1,
+            },
+            top_statements: StatementTopTenLists::default(),
+        };
+        let json = serde_json::to_value(&measurements).unwrap();
+        assert_eq!(
+            keys(&json),
+            BTreeSet::from([
+                "derivations",
+                "builds",
+                "workers",
+                "slots_per_worker",
+                "wall_ms",
+                "phases_ms",
+                "steady_builds_per_second",
+                "counts",
+                "top_statements"
+            ])
+        );
+        assert_eq!(
+            keys(&json["phases_ms"]),
+            BTreeSet::from([
+                "eval_reported",
+                "first_assignment",
+                "last_completion",
+                "evaluation_finished"
+            ])
+        );
+        assert_eq!(
+            keys(&json["counts"]),
+            BTreeSet::from([
+                "transactions",
+                "statements",
+                "writer_messages",
+                "writer_transactions",
+                "frames_to_server",
+                "frames_from_server"
+            ])
+        );
+        assert_eq!(
+            keys(&json["top_statements"]),
+            BTreeSet::from(["by_total_time", "by_calls"])
+        );
+    }
+
+    #[test]
+    fn the_steady_rate_ignores_the_first_and_last_tenth_of_completions() {
+        let start = Instant::now();
+        let mut completions: Vec<Instant> = (0..100)
+            .map(|index| start + Duration::from_millis(index))
+            .collect();
+        completions.push(start + Duration::from_secs(60));
+        completions.insert(0, start);
+        let rate = steady_build_rate(&completions);
+        assert!((900.0..1100.0).contains(&rate), "{rate}");
+    }
+}
