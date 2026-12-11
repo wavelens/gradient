@@ -25,7 +25,8 @@ WITH RECURSIVE drv_closure(build, derivation, hash, name) AS (
 )
 SELECT build, derivation, hash, name FROM drv_closure LIMIT $2
 "#,
-        params = [DerivationIds(64), Int(16_384)];
+        params = [DerivationIds(64), Int(8_192)],
+        tier = Walk;
 
     INPUT_CLOSURE_STORE_PATHS_SQL = r#"
 WITH RECURSIVE path_closure(build, hash, name) AS (
@@ -33,7 +34,7 @@ WITH RECURSIVE path_closure(build, hash, name) AS (
     FROM derivation_dependency e
     JOIN derivation_output o ON o.derivation = e.dependency
         AND (e.dependency_outputs IS NULL OR o.name = ANY(e.dependency_outputs))
-    WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2) AND o.hash IS NOT NULL
+    WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2) AND o.hash IS NOT NULL AND o.package IS NOT NULL
   UNION
     SELECT s.derivation, s.hash, substr(regexp_replace(s.store_path, '^.*/', ''), 34)
     FROM derivation_input_source s
@@ -41,17 +42,18 @@ WITH RECURSIVE path_closure(build, hash, name) AS (
   UNION
     SELECT m.build, s.hash, substr(regexp_replace(s.store_path, '^.*/', ''), 34)
     FROM unnest($2::uuid[], $3::uuid[]) AS m(build, derivation)
-    JOIN derivation_input_source s ON s.derivation = m.derivation
+    CROSS JOIN LATERAL (SELECT s.hash, s.store_path FROM derivation_input_source s WHERE s.derivation = m.derivation OFFSET 0) s
   UNION
     SELECT p.build, left(r.entry, 32), substr(r.entry, 34)
     FROM path_closure p
-    JOIN cached_path cp ON cp.hash = p.hash
-    CROSS JOIN LATERAL regexp_split_to_table(cp."references", ' ') AS r(entry)
+    CROSS JOIN LATERAL (SELECT cp."references" AS refs FROM cached_path cp WHERE cp.hash = p.hash OFFSET 0) c
+    CROSS JOIN LATERAL regexp_split_to_table(c.refs, ' ') AS r(entry)
     WHERE r.entry <> ''
 )
 SELECT build, hash, name FROM path_closure LIMIT $4
 "#,
-        params = [DerivationIds(64), DerivationIds(64), DerivationIds(64), Int(16_384)];
+        params = [DerivationIds(64), DerivationIds(64), DerivationIds(64), Int(16_384)],
+        tier = Walk;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +75,8 @@ pub async fn load_input_closure_paths(
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
     let mut rows = db
         .query_all_raw(
-            DERIVATION_DEPENDENCY_CLOSURE_SQL.bind([ids.clone().into(), MAX_ROWS_PER_BATCH.into()]),
+            DERIVATION_DEPENDENCY_CLOSURE_SQL
+                .bind([ids.clone().into(), (MAX_ROWS_PER_BATCH / 2).into()]),
         )
         .await?
         .iter()
@@ -169,14 +172,70 @@ mod tests {
         let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
 
         let expected = [
-            hash('b'),
-            hash('B'),
-            hash('C'),
-            hash('D'),
-            hash('X'),
-            hash('s'),
-        ];
-        assert_eq!(hashes_of(&rows, a_id), BTreeSet::from(expected));
+            (hash('b'), "b.drv"),
+            (hash('B'), "b"),
+            (hash('C'), "c"),
+            (hash('D'), "d"),
+            (hash('X'), "x"),
+            (hash('s'), "src"),
+        ]
+        .map(|(hash, name)| (hash, name.to_owned()));
+        let found: BTreeSet<(String, String)> = rows
+            .iter()
+            .filter(|row| row.build == a_id)
+            .map(|row| (row.hash.clone(), row.name.clone()))
+            .collect();
+        assert_eq!(found, BTreeSet::from(expected));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_drv_closure_beyond_its_half_of_the_budget_still_leaves_room_for_direct_outputs() {
+        let (a, b) = (drv('a', "a"), drv('b', "b"));
+        let leaves: Vec<String> = (0..17_000)
+            .map(|i| format!("/nix/store/{i:0>32}-leaf{i}.drv"))
+            .collect();
+        let mut fixture = shape().derivation(&b).output(&hash('B'));
+        for leaf in &leaves {
+            fixture = fixture.derivation(leaf);
+        }
+        fixture = fixture.derivation(&a).depends_on(&b);
+        for leaf in &leaves {
+            fixture = fixture.depends_on(leaf);
+        }
+        let db = fixture.into_database().await;
+        let a_id = db.id_of(&a).await;
+        let txn = db.connection().begin().await.unwrap();
+
+        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+
+        assert_eq!(
+            rows.iter().filter(|row| row.derivation.is_some()).count() as i64,
+            MAX_ROWS_PER_BATCH / 2
+        );
+        assert!(hashes_of(&rows, a_id).contains(&hash('B')));
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_output_without_a_package_does_not_fail_the_closure() {
+        let (a, b) = (drv('a', "a"), drv('b', "b"));
+        let db = shape()
+            .derivation(&b)
+            .output(&hash('B'))
+            .derivation(&a)
+            .depends_on(&b)
+            .into_database()
+            .await;
+        let a_id = db.id_of(&a).await;
+        let txn = db.connection().begin().await.unwrap();
+        txn.execute_unprepared("UPDATE derivation_output SET package = NULL")
+            .await
+            .unwrap();
+
+        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+
+        assert_eq!(hashes_of(&rows, a_id), BTreeSet::from([hash('b')]));
         db.finish().await;
     }
 

@@ -515,6 +515,81 @@ async fn claim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_jobs::build_job;
+    use gradient_wire::types::Job;
+
+    fn build_assignment(derivation: DerivationId) -> (usize, Assignment) {
+        let now = now();
+        let mut pending = build_job(
+            EvaluationId::now_v7(),
+            ProjectId::now_v7(),
+            DerivationBuildId::now_v7(),
+        );
+        pending.derivation = derivation;
+        let assignment = Assignment {
+            job: Job::Build(pending.job.clone()),
+            ram_need: Default::default(),
+            outputs_present: false,
+            project_id: pending.project_id,
+            assignment_record: AssignmentRecord {
+                job_id: "build:x".into(),
+                assignment_id: DispatchedJobId::now_v7(),
+                kind: gradient_entity::dispatched_job::DispatchedJobKind::Build,
+                derivation_build: Some(pending.derivation_build),
+                evaluation_id: pending.evaluation_id,
+                project: pending.project_id,
+                task: None,
+                score: 0.0,
+                queued_at: now,
+                ready_at: now,
+                score_breakdown: serde_json::Value::Null,
+                worker_context: serde_json::Value::Null,
+                job_context: serde_json::Value::Null,
+                instance_context: serde_json::Value::Null,
+                substitute: false,
+                output_names: vec![],
+                choice: None,
+                slot_busy_seconds: None,
+                exec: None,
+            },
+            pending: PendingJob::Build(pending),
+            input_closure_rows: Vec::new(),
+        };
+        (0, assignment)
+    }
+
+    fn row(build: DerivationId, hash: &str) -> ClosureQueryRow {
+        ClosureQueryRow {
+            build,
+            hash: hash.into(),
+            name: "n".into(),
+            derivation: None,
+        }
+    }
+
+    #[test]
+    fn closure_rows_reach_only_the_assignment_of_their_build() {
+        let (first, second, other) = (
+            DerivationId::now_v7(),
+            DerivationId::now_v7(),
+            DerivationId::now_v7(),
+        );
+        let mut kept = [build_assignment(first), build_assignment(second)];
+        let rows = vec![row(first, "a"), row(other, "z"), row(first, "b")];
+
+        assign_won_build_inputs(&mut kept, rows);
+
+        let hashes = |at: usize| -> Vec<&str> {
+            kept[at]
+                .1
+                .input_closure_rows
+                .iter()
+                .map(|r| r.hash.as_str())
+                .collect()
+        };
+        assert_eq!(hashes(0), ["a", "b"]);
+        assert!(hashes(1).is_empty());
+    }
 
     #[test]
     fn the_budget_expires_before_the_liveness_deadline() {
