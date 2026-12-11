@@ -26,6 +26,8 @@ use gradient_worker_client::nar::{
     NarSource, PathMeta, PathMetaSource, UploadedNar, read_compress_nar,
 };
 
+const MAX_IN_FLIGHT_BUNDLES: usize = 4;
+
 pub(crate) struct OutputNar<'a> {
     pub build_id: String,
     pub store_path: String,
@@ -74,23 +76,51 @@ async fn upload_job_outputs(
     resolved: &ResolvedMeta,
     abort: &super::AbortSignal,
 ) -> Result<UploadedNar> {
-    let (small, mut single) = split_small_uploads(updater, uploads, resolved);
-    let mut uploaded = UploadedNar::default();
-    for group in chunk_by_encoded_size(small, MAX_PROTO_BATCH_BYTES, |(nar_size, _)| {
+    let (small, single) = split_small_uploads(updater, uploads, resolved);
+    let (mut uploaded, large) = futures::try_join!(
+        upload_small_outputs(updater, small, abort),
+        super::upload_all(updater, single, Some(abort)),
+    )?;
+    uploaded += large;
+    Ok(uploaded)
+}
+
+async fn upload_small_outputs(
+    updater: &JobUpdater,
+    small: Vec<(u64, NarUpload<'_>)>,
+    abort: &super::AbortSignal,
+) -> Result<UploadedNar> {
+    use futures::stream::StreamExt as _;
+
+    let bundles: Vec<_> = chunk_by_encoded_size(small, MAX_PROTO_BATCH_BYTES, |(nar_size, _)| {
         usize::try_from(*nar_size).unwrap_or(usize::MAX)
-    }) {
-        abort.check()?;
-        let (compressed, uncompressed) = split_outputs_for_compression(group).await;
-        single.extend(uncompressed);
-        let sent = sum_uploaded_sizes(&compressed);
-        let rest = upload_small_outputs_together(updater, compressed).await?;
-        let kept = sum_uploaded_sizes(&rest);
-        uploaded += UploadedNar {
-            nar_size: sent.nar_size - kept.nar_size,
-            file_size: sent.file_size - kept.file_size,
-        };
-        single.extend(rest.into_iter().map(|output| output.fallback_upload));
+    })
+    .into_iter()
+    .map(|bundle| upload_bundle_then_per_path(updater, bundle, abort))
+    .collect();
+    let mut running = futures::stream::iter(bundles).buffer_unordered(MAX_IN_FLIGHT_BUNDLES);
+    let mut total = UploadedNar::default();
+    while let Some(uploaded) = running.next().await {
+        total += uploaded?;
     }
+    Ok(total)
+}
+
+async fn upload_bundle_then_per_path(
+    updater: &JobUpdater,
+    bundle: Vec<(u64, NarUpload<'_>)>,
+    abort: &super::AbortSignal,
+) -> Result<UploadedNar> {
+    abort.check()?;
+    let (compressed, mut single) = split_outputs_for_compression(bundle).await;
+    let sent = sum_uploaded_sizes(&compressed);
+    let rest = upload_small_outputs_together(updater, compressed).await?;
+    let kept = sum_uploaded_sizes(&rest);
+    single.extend(rest.into_iter().map(|output| output.fallback_upload));
+    let mut uploaded = UploadedNar {
+        nar_size: sent.nar_size - kept.nar_size,
+        file_size: sent.file_size - kept.file_size,
+    };
     uploaded += super::upload_all(updater, single, Some(abort)).await?;
     Ok(uploaded)
 }
@@ -1110,10 +1140,112 @@ mod tests {
             small_b.nar_upload.store_path.clone(),
         ];
 
-        let (rest, received) = upload_with_server_capped_at(69, vec![small_a, small_b]).await;
+        let (rest, received) =
+            upload_with_server_capped_at(JOB_LIMITS_SINCE - 1, vec![small_a, small_b]).await;
 
         assert_eq!(count_of(&received, "UploadOutputs"), 0);
         assert_eq!(rest, expected);
+    }
+
+    #[tokio::test]
+    async fn a_bundled_output_the_server_rejects_is_uploaded_through_the_grant() {
+        let path = |name: &str| format!("/nix/store/{}-{name}", "f".repeat(32));
+        let (kept, refused) = (path("kept"), path("refused"));
+
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let refused_by_server = refused.clone();
+        let bundled: Arc<Mutex<Vec<String>>> = Arc::default();
+        let granted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (bundled_by_server, granted_by_server) = (bundled.clone(), granted.clone());
+        let server_task = tokio::spawn(async move {
+            let mut sc = server.accept().await;
+            loop {
+                match sc.recv().await.unwrap() {
+                    ClientMessage::CacheQuery {
+                        query_id, paths, ..
+                    } => {
+                        let cached = paths.iter().map(|p| uncached(p)).collect();
+                        sc.send(ServerMessage::CacheStatus { query_id, cached })
+                            .await
+                            .unwrap();
+                    }
+                    ClientMessage::UploadOutputs {
+                        request_id, nars, ..
+                    } => {
+                        bundled_by_server
+                            .lock()
+                            .extend(nars.into_iter().map(|nar| nar.store_path));
+                        sc.send(ServerMessage::UploadPathResults {
+                            request_id,
+                            rejected: vec![(refused_by_server.clone(), "corrupt".to_owned())],
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    ClientMessage::UploadRequest {
+                        request_id,
+                        object: UploadObject::Nar { store_path },
+                        ..
+                    } => {
+                        granted_by_server.lock().push(store_path);
+                        sc.send(ServerMessage::UploadGrant {
+                            request_id,
+                            target: GrantTarget::Passthrough { resume_offset: 0 },
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    ClientMessage::UploadFinished { request_id, .. } => {
+                        sc.send(ServerMessage::UploadCommitted {
+                            request_id,
+                            outcome: UploadOutcome::Ok,
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let conn = ProtoConnection::open(&url).await.unwrap();
+        let (writer, reader, _flush) = conn.split();
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(writer.clone()), 8);
+        let cache_waiters: CacheWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let mut updater = updater(
+            "job-bundle-rejected",
+            writer,
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let pump = pump(reader, cache_waiters, uploads);
+        let (_tx, abort) = crate::executor::AbortSignal::channel();
+        let raw = |store_path: &str| OutputNar {
+            build_id: "b1".to_owned(),
+            store_path: store_path.to_owned(),
+            source: NarSource::Raw {
+                nar: vec![3u8; 64],
+                references: vec![],
+                deriver: None,
+                ca: None,
+            },
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            push_outputs(&mut updater, vec![raw(&kept), raw(&refused)], &abort),
+        )
+        .await
+        .expect("The push finishes.")
+        .unwrap();
+
+        server_task.abort();
+        pump.abort();
+        let mut bundled = bundled.lock().clone();
+        bundled.sort_unstable();
+        assert_eq!(bundled, vec![kept, refused.clone()]);
+        assert_eq!(*granted.lock(), vec![refused]);
     }
 
     #[tokio::test]

@@ -571,10 +571,12 @@ impl InboundContext<'_> {
             handles: self.handles.clone(),
             active: self.active.clone(),
             peer_id: self.peer_id.to_owned(),
+            project,
+            mapper,
         };
         self.handles.db.shutdown.spawn(async move {
             rejected.extend(task.verify_and_store_nars(&job_id, admitted).await);
-            send_upload_path_results(&writer, request_id, rejected, &mapper).await;
+            send_upload_path_results(&writer, request_id, rejected, &task.mapper).await;
         });
     }
 

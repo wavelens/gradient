@@ -20,7 +20,7 @@ const MIB: u64 = 1024 * 1024;
 const MIN_PART_BYTES: u64 = 64 * MIB;
 const MAX_PARTS: u64 = 10_000;
 const MAX_SIGV4_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-const MINIMUM_TEMPORARY_NAR_UPLOAD_OBJECT_AGE_BEFORE_GARBAGE_COLLECTION: Duration =
+pub(crate) const MINIMUM_TEMPORARY_NAR_UPLOAD_OBJECT_AGE_BEFORE_GARBAGE_COLLECTION: Duration =
     Duration::from_secs(2 * MAX_SIGV4_TTL.as_secs());
 const COMPLETE_BUDGET: Duration = Duration::from_secs(600);
 

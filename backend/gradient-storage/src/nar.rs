@@ -127,7 +127,11 @@ async fn sync_directory_of(file: &std::path::Path) -> Result<()> {
         .context("Sync the object directory")
 }
 
-async fn write_temp_file_sync_and_rename(dest: &std::path::Path, data: &[u8]) -> Result<()> {
+async fn write_temp_file_sync_and_rename(
+    temporary_upload_dir: &std::path::Path,
+    dest: &std::path::Path,
+    data: &[u8],
+) -> Result<()> {
     use tokio::io::AsyncWriteExt as _;
 
     if let Some(parent) = dest.parent() {
@@ -137,7 +141,7 @@ async fn write_temp_file_sync_and_rename(dest: &std::path::Path, data: &[u8]) ->
     }
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.partial", uuid::Uuid::now_v7()));
-    let temporary = dest.with_file_name(name);
+    let temporary = temporary_upload_dir.join(name);
     let written = async {
         let mut file = tokio::fs::File::create(&temporary).await?;
         file.write_all(data).await?;
@@ -643,11 +647,13 @@ impl NarStore {
             .into_iter()
             .map(|(key, data)| (base.join(self.object_path(&key).as_ref()), data))
             .collect();
-        futures::future::try_join_all(
-            destinations
-                .iter()
-                .map(|(dest, data)| write_temp_file_sync_and_rename(dest, data)),
-        )
+        let temporary_upload_dir = base.join(format!("{}{TEMPORARY_NAR_UPLOADS}", self.prefix));
+        tokio::fs::create_dir_all(&temporary_upload_dir)
+            .await
+            .context("create the temporary upload directory")?;
+        futures::future::try_join_all(destinations.iter().map(|(dest, data)| {
+            write_temp_file_sync_and_rename(&temporary_upload_dir, dest, data)
+        }))
         .await?;
         let one_file_per_directory: std::collections::BTreeMap<_, _> = destinations
             .iter()
@@ -1483,14 +1489,38 @@ mod tests {
         assert_eq!(store.get(&key_a).await.unwrap(), Some(a.to_vec()));
         assert_eq!(store.get(&key_b).await.unwrap(), Some(b.to_vec()));
         assert_eq!(directory_syncs() - before, 1);
-        let listed: Vec<String> = store
-            .list_shard("0a")
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(hash, _)| hash)
-            .collect();
-        assert_eq!(listed.len(), 2, "no temporary file is left: {listed:?}");
+        let files_in = |subdirectory: &str| -> Vec<std::ffi::OsString> {
+            std::fs::read_dir(dir.path().join(subdirectory))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(files_in("nars/0a").len(), 2, "{:?}", files_in("nars/0a"));
+        assert_eq!(
+            files_in(TEMPORARY_NAR_UPLOADS),
+            Vec::<std::ffi::OsString>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_file_left_by_a_crash_is_removed_by_the_temporary_upload_sweep() {
+        let dir = TempDir::new().unwrap();
+        let store = NarStore::local(dir.path()).unwrap();
+        let uploads = dir.path().join(TEMPORARY_NAR_UPLOADS);
+        std::fs::create_dir_all(&uploads).unwrap();
+        let left =
+            std::fs::File::create(uploads.join("b.nar.zst.0190-partial-id.partial")).unwrap();
+        let old_enough =
+            crate::multipart::MINIMUM_TEMPORARY_NAR_UPLOAD_OBJECT_AGE_BEFORE_GARBAGE_COLLECTION
+                + std::time::Duration::from_secs(60);
+        left.set_modified(std::time::SystemTime::now() - old_enough)
+            .unwrap();
+
+        assert_eq!(
+            store.delete_expired_temporary_nar_uploads().await.unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
     }
 
     #[tokio::test]

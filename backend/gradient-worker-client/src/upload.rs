@@ -909,6 +909,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_session_returns_every_bundled_path_for_the_single_upload() {
+        let client = UploadClient::new(ReconnectingWriter::new(), 4);
+        let (mut server, _pump) = reattach(&client).await;
+        let paths: Vec<String> = ["a", "b"]
+            .iter()
+            .map(|name| format!("/nix/store/{}-{name}", "a".repeat(32)))
+            .collect();
+        let mut nars = Vec::new();
+        for path in &paths {
+            let source = crate::nar::NarSource::Raw {
+                nar: b"nar".to_vec(),
+                references: Vec::new(),
+                deriver: None,
+                ca: None,
+            };
+            nars.push(crate::nar::read_compress_nar(path, &source).await.unwrap());
+        }
+        let upload = tokio::spawn({
+            let client = client.clone();
+            async move { client.upload_outputs("build:1", nars).await }
+        });
+
+        let received = tokio::time::timeout(Duration::from_secs(5), server.recv())
+            .await
+            .expect("the bundle is sent on this session");
+        assert!(matches!(received, Ok(ClientMessage::UploadOutputs { .. })));
+        client.writer().detach();
+
+        let rejected: Vec<String> = upload
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(rejected, paths);
+    }
+
+    #[tokio::test]
     async fn a_lost_session_before_the_grant_spends_no_upload_attempt() {
         let client = UploadClient::new(ReconnectingWriter::new(), 4);
         let upload = tokio::spawn({

@@ -6,7 +6,8 @@
 
 use gradient_db::DbContext;
 use gradient_db::store_path_content_variant_trust::{
-    find_worker_credentials_for_project_job, verified_ids_without_trusted_producer,
+    ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
+    verified_ids_without_trusted_producer,
 };
 use gradient_graph::{Graph, NarCommit, NarCommitContent, StoredContentProducer};
 use gradient_storage::ServerComputedNarAndCompressedFileHashesAndSizes;
@@ -36,6 +37,7 @@ pub(super) async fn mark_nar_stored(
     graph: &Graph,
     db: &DbContext,
     worker: &NarUploadWorkerSession<'_>,
+    credentials: ProvenWorkerCredentialIds,
     store_path: &str,
     record: &NarUploadRecord<'_>,
 ) -> anyhow::Result<()> {
@@ -43,9 +45,6 @@ pub(super) async fn mark_nar_stored(
         return Ok(());
     };
 
-    let credentials =
-        find_worker_credentials_for_project_job(&db.worker_db, worker.worker_id, worker.project)
-            .await?;
     let committed = graph
         .commit_nar(NarCommit {
             store_path: store_path.to_owned(),

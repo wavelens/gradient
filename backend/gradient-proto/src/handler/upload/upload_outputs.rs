@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use bytes::Bytes;
+use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_project_job;
 use gradient_storage::{
     ServerComputedNarAndCompressedFileHashesAndSizes,
     verify_zstd_nar_stream_sha256_and_sizes_against_claims,
@@ -20,11 +21,10 @@ use gradient_wire::types::{UploadMetadata, UploadOutcome, UploadedNar};
 use super::super::SessionHandles;
 use super::super::inbound::ActiveJobs;
 use super::super::nar::NarUploadWorkerSession;
-use super::super::store_paths::unmapped_project;
 use super::commit::{
-    CommittedUpload, borrow_client_claimed_nar_upload_fields,
-    check_nar_upload_metadata_and_map_to_stored_form, ensure_nar_fits_free_storage, record_nar,
-    rejected, upload_outcome_for_nar_verification_error,
+    CommittedUpload, borrow_client_claimed_nar_upload_fields, cache_index_record_failed_outcome,
+    check_nar_upload_metadata_and_map_to_stored_form, ensure_nar_fits_free_storage,
+    record_nar_with_credentials, rejected, upload_outcome_for_nar_verification_error,
 };
 use super::nar_key;
 
@@ -32,6 +32,8 @@ pub(super) struct UploadTask {
     pub handles: SessionHandles,
     pub active: ActiveJobs,
     pub peer_id: String,
+    pub project: ProjectId,
+    pub mapper: StorePathMapper,
 }
 
 struct CheckedNar {
@@ -48,21 +50,11 @@ impl UploadTask {
         job_id: &str,
         nars: Vec<UploadedNar>,
     ) -> Vec<(String, String)> {
-        let Some(project) = self.active.session_project(job_id) else {
-            return reject_outputs_with_reason(
-                &nars,
-                &format!("This session does not run job {job_id}."),
-            );
-        };
-        let mapper = match self.handles.db.project_mapper(project).await {
-            Ok(mapper) => mapper,
-            Err(e) => return reject_outputs_with_reason(&nars, &unmapped_project(&e)),
-        };
         let mut rejected = Vec::new();
         let mut checked = Vec::with_capacity(nars.len());
         for nar in nars {
             let store_path = nar.store_path.clone();
-            match self.verify_nar(job_id, project, &mapper, nar).await {
+            match self.verify_nar(job_id, nar).await {
                 Ok(nar) => checked.push(nar),
                 Err(outcome) => {
                     rejected.extend(rejection_reason(outcome).map(|reason| (store_path, reason)));
@@ -70,30 +62,66 @@ impl UploadTask {
             }
         }
         let stored = self.store_missing_nars(checked, &mut rejected).await;
+        rejected.extend(self.index_bundle_nars(job_id, stored).await);
+        rejected
+    }
+
+    async fn index_bundle_nars(
+        &self,
+        job_id: &str,
+        stored: Vec<CheckedNar>,
+    ) -> Vec<(String, String)> {
+        if stored.is_empty() {
+            return Vec::new();
+        }
         let worker = NarUploadWorkerSession {
             worker_id: &self.peer_id,
-            project,
+            project: self.project,
             dispatched_job: self.active.assignment_id(job_id),
         };
-        for nar in stored {
-            let outcome = record_nar(
-                &self.handles,
-                &worker,
-                &nar.store_path,
-                &nar.stated,
-                &nar.verified,
-            )
-            .await;
-            rejected.extend(rejection_reason(outcome).map(|reason| (nar.store_path, reason)));
-        }
-        rejected
+        let credentials = match find_worker_credentials_for_project_job(
+            &self.handles.db.worker_db,
+            worker.worker_id,
+            worker.project,
+        )
+        .await
+        {
+            Ok(credentials) => credentials,
+            Err(e) => {
+                return stored
+                    .into_iter()
+                    .filter_map(|nar| {
+                        let outcome = cache_index_record_failed_outcome(&nar.store_path, &e);
+                        rejection_reason(outcome).map(|reason| (nar.store_path, reason))
+                    })
+                    .collect();
+            }
+        };
+        let records = stored.iter().map(|nar| {
+            let (worker, credentials) = (&worker, credentials.clone());
+            async move {
+                let outcome = record_nar_with_credentials(
+                    &self.handles,
+                    worker,
+                    credentials,
+                    &nar.store_path,
+                    &nar.stated,
+                    &nar.verified,
+                )
+                .await;
+                rejection_reason(outcome).map(|reason| (nar.store_path.clone(), reason))
+            }
+        });
+        futures::future::join_all(records)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     async fn verify_nar(
         &self,
         job_id: &str,
-        project: ProjectId,
-        mapper: &StorePathMapper,
         nar: UploadedNar,
     ) -> Result<CheckedNar, UploadOutcome> {
         let Some(hash) = nar_key(&nar.store_path) else {
@@ -107,10 +135,10 @@ impl UploadTask {
         };
         let sent = UploadMetadata::Nar(Box::new(nar.metadata.clone()));
         let (stated, client_original_store_path) =
-            check_nar_upload_metadata_and_map_to_stored_form(mapper, &object, &sent)?;
+            check_nar_upload_metadata_and_map_to_stored_form(&self.mapper, &object, &sent)?;
         let stated =
             stated.ok_or_else(|| rejected("metadata does not match the upload object".into()))?;
-        ensure_nar_fits_free_storage(&self.handles.db, project, &sent).await?;
+        ensure_nar_fits_free_storage(&self.handles.db, self.project, &sent).await?;
         let verified = verify_zstd_nar_stream_sha256_and_sizes_against_claims(
             &nar.data[..],
             &borrow_client_claimed_nar_upload_fields(&client_original_store_path, &nar.metadata),

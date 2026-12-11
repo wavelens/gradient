@@ -10,6 +10,9 @@ use gradient_db::cache_paths::project_write_caches;
 use gradient_db::caches::capacity::FreeBytesForUploads;
 use gradient_db::eval_cache::{EvalCacheStoreRowKey, record_segment};
 use gradient_db::exec_jobs::{continuations, outputs};
+use gradient_db::store_path_content_variant_trust::{
+    ProvenWorkerCredentialIds, find_worker_credentials_for_project_job,
+};
 use gradient_db::{DbContext, WorkerDb};
 use gradient_storage::admission::{ObjectKey, UploadPermit};
 use gradient_storage::eval_cache_segment::CheckedEvalCacheFingerprint;
@@ -421,18 +424,57 @@ pub(super) async fn record_nar(
     stated: &CheckedUploadedStorePathReferencesDeriverAndContentAddress,
     verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
 ) -> UploadOutcome {
+    let credentials = find_worker_credentials_for_project_job(
+        &handles.db.worker_db,
+        worker.worker_id,
+        worker.project,
+    )
+    .await;
+    match credentials {
+        Ok(credentials) => {
+            record_nar_with_credentials(handles, worker, credentials, store_path, stated, verified)
+                .await
+        }
+        Err(e) => cache_index_record_failed_outcome(store_path, e),
+    }
+}
+
+pub(super) async fn record_nar_with_credentials(
+    handles: &SessionHandles,
+    worker: &NarUploadWorkerSession<'_>,
+    credentials: ProvenWorkerCredentialIds,
+    store_path: &str,
+    stated: &CheckedUploadedStorePathReferencesDeriverAndContentAddress,
+    verified: &ServerComputedNarAndCompressedFileHashesAndSizes,
+) -> UploadOutcome {
     let record = NarUploadRecord {
         verified,
         references: stated.references(),
         deriver: stated.deriver(),
         ca: stated.checked_content_address_text(),
     };
-    if let Err(e) = mark_nar_stored(&handles.graph, &handles.db, worker, store_path, &record).await
-    {
-        return retry(format!("recording {store_path} in the cache index: {e:#}"));
+    let stored = mark_nar_stored(
+        &handles.graph,
+        &handles.db,
+        worker,
+        credentials,
+        store_path,
+        &record,
+    )
+    .await;
+    match stored {
+        Ok(()) => UploadOutcome::Ok,
+        Err(e) => cache_index_record_failed_outcome(store_path, e),
     }
+}
 
-    UploadOutcome::Ok
+pub(super) fn cache_index_record_failed_outcome(
+    store_path: &str,
+    error: impl std::fmt::Display,
+) -> UploadOutcome {
+    retry(format!(
+        "recording {store_path} in the cache index: {error:#}"
+    ))
 }
 
 async fn record_eval_cache_segment(
