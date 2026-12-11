@@ -18,7 +18,7 @@ use crate::nix::wildcard_walk;
 use crate::worker_pool::WorkerPoolResolver;
 use anyhow::{Context, Result};
 use futures::future::{BoxFuture, FutureExt as _};
-use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt as _};
+use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt as _, TryStreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_eval::pool::MemoryGuard;
 use gradient_sources::{
@@ -30,6 +30,7 @@ use gradient_types::fetch_source_allowlist_and_request_validation::{
 };
 use gradient_wire::messages::{
     DiscoveredDerivation, EvalAttrCost, EvalStatsReport, FlakeJob, FlakeOutputNode, FlakeSource,
+    MAX_PROTO_BATCH_BYTES,
 };
 use gradient_wire::types::{
     EvalMessageLevel, ExecSpec, License, attr_eval_source, exec_image_attr,
@@ -414,7 +415,7 @@ async fn eval_input_overrides(
 async fn parse_drv_wave(
     drv_reader: &dyn DrvReader,
     wave: &[Queued],
-) -> Result<Vec<(gradient_derivation::Derivation, u64)>> {
+) -> Result<Vec<(gradient_derivation::Derivation, Vec<u8>)>> {
     let mut futs: FuturesUnordered<_> = wave
         .iter()
         .enumerate()
@@ -433,12 +434,12 @@ async fn parse_drv_wave(
                          to avoid silently dropping dependencies"
                     )
                 })?;
-                Ok::<_, anyhow::Error>((i, (parsed, drv_nar_size(bytes.len()))))
+                Ok::<_, anyhow::Error>((i, (parsed, bytes)))
             }
         })
         .collect();
 
-    let mut slots: Vec<Option<(gradient_derivation::Derivation, u64)>> =
+    let mut slots: Vec<Option<(gradient_derivation::Derivation, Vec<u8>)>> =
         (0..wave.len()).map(|_| None).collect();
     while let Some(result) = futs.next().await {
         let (i, drv) = result?;
@@ -453,21 +454,31 @@ async fn parse_drv_wave(
 
 const PUBLISH_BACKLOG: usize = 64;
 
+#[derive(Default)]
 struct Flush {
     paths: Vec<(String, Option<u64>)>,
+    concurrent_paths: Vec<(String, Option<u64>)>,
     derivations: Vec<DiscoveredDerivation>,
 }
 
 async fn publish(reporter: &dyn JobReporter, mut flushes: mpsc::Receiver<Flush>) -> Result<()> {
     let mut pushed = HashSet::new();
     let mut pushes = FuturesOrdered::new();
+    let mut concurrent_source_uploads = FuturesUnordered::new();
     loop {
         tokio::select! {
             biased;
+            Some(uploaded) = concurrent_source_uploads.next(), if !concurrent_source_uploads.is_empty() => uploaded?,
             Some(cached) = pushes.next(), if !pushes.is_empty() => report(reporter, cached?).await?,
             flush = flushes.recv() => match flush {
                 Some(mut flush) => {
-                    let fresh = fresh_paths(&mut pushed, &mut flush);
+                    let fresh = fresh_paths(&mut pushed, std::mem::take(&mut flush.paths));
+                    let concurrent =
+                        fresh_paths(&mut pushed, std::mem::take(&mut flush.concurrent_paths));
+                    if !concurrent.is_empty() {
+                        concurrent_source_uploads
+                            .push(async move { reporter.push_paths(&concurrent).await });
+                    }
                     pushes.push_back(async move {
                         reporter.push_paths(&fresh).await?;
                         Ok::<_, anyhow::Error>(flush)
@@ -477,15 +488,22 @@ async fn publish(reporter: &dyn JobReporter, mut flushes: mpsc::Receiver<Flush>)
             },
         }
     }
-    while let Some(cached) = pushes.next().await {
-        report(reporter, cached?).await?;
-    }
+    let reports = async {
+        while let Some(cached) = pushes.next().await {
+            report(reporter, cached?).await?;
+        }
+        Ok(())
+    };
+    tokio::try_join!(reports, concurrent_source_uploads.try_collect::<()>())?;
 
     Ok(())
 }
 
-fn fresh_paths(pushed: &mut HashSet<String>, flush: &mut Flush) -> Vec<(String, Option<u64>)> {
-    std::mem::take(&mut flush.paths)
+fn fresh_paths(
+    pushed: &mut HashSet<String>,
+    paths: Vec<(String, Option<u64>)>,
+) -> Vec<(String, Option<u64>)> {
+    paths
         .into_iter()
         .filter(|(path, _)| pushed.insert(path.clone()))
         .collect()
@@ -574,8 +592,8 @@ pub(super) async fn walk_and_publish(
             .await?;
         walker
             .flush(Flush {
-                paths: Vec::new(),
                 derivations,
+                ..Default::default()
             })
             .await
     };
@@ -649,12 +667,16 @@ struct ClosureWalker<'a> {
     walked: usize,
     start: Instant,
     paths: Vec<(String, Option<u64>)>,
+    concurrent_paths: Vec<(String, Option<u64>)>,
+    push_drv_files: bool,
     flushes: mpsc::Sender<Flush>,
 }
 
 impl<'a> ClosureWalker<'a> {
     fn new(imports: Imports<'a>, flushes: mpsc::Sender<Flush>) -> Self {
         Self {
+            push_drv_files: imports.reporter.should_push_drv_files(),
+            concurrent_paths: Vec::new(),
             imports,
             known_queries: FuturesOrdered::new(),
             derivation_records_waiting_for_inputs: DerivationRecordsWaitingForInputs::default(),
@@ -753,16 +775,20 @@ impl<'a> ClosureWalker<'a> {
         );
     }
 
+    fn take_flush(&mut self, derivations: Vec<DiscoveredDerivation>) -> Flush {
+        Flush {
+            paths: std::mem::take(&mut self.paths),
+            concurrent_paths: std::mem::take(&mut self.concurrent_paths),
+            derivations,
+        }
+    }
+
     async fn send_derivation_and_source_paths_to_publisher(&mut self) -> Result<()> {
-        if self.paths.is_empty() {
+        if self.paths.is_empty() && self.concurrent_paths.is_empty() {
             return Ok(());
         }
-        let paths = std::mem::take(&mut self.paths);
-        self.flush(Flush {
-            paths,
-            derivations: Vec::new(),
-        })
-        .await
+        let flush = self.take_flush(Vec::new());
+        self.flush(flush).await
     }
 
     async fn send_pending_paths_and_report_batches_to_publisher(&mut self) -> Result<()> {
@@ -770,10 +796,10 @@ impl<'a> ClosureWalker<'a> {
             .derivation_records_waiting_for_inputs
             .take_report_batches_ready_to_send()
         {
-            let paths = std::mem::take(&mut self.paths);
-            self.flush(Flush { paths, derivations }).await?;
+            let flush = self.take_flush(derivations);
+            self.flush(flush).await?;
         }
-        if self.paths.len() >= EVAL_BATCH_SIZE {
+        if self.paths.len() + self.concurrent_paths.len() >= EVAL_BATCH_SIZE {
             self.send_derivation_and_source_paths_to_publisher().await?;
         }
         Ok(())
@@ -789,8 +815,8 @@ impl<'a> ClosureWalker<'a> {
         let last_report_batch = batches.pop().unwrap_or_default();
         for derivations in batches {
             self.flush(Flush {
-                paths: Vec::new(),
                 derivations,
+                ..Default::default()
             })
             .await?;
         }
@@ -800,6 +826,7 @@ impl<'a> ClosureWalker<'a> {
     async fn flush(&mut self, flush: Flush) -> Result<()> {
         debug!(
             paths = flush.paths.len(),
+            concurrent_paths = flush.concurrent_paths.len(),
             count = flush.derivations.len(),
             "flushing eval batch"
         );
@@ -836,7 +863,7 @@ impl<'a> ClosureWalker<'a> {
     async fn parse_while_asking(
         &mut self,
         wave: &[Queued],
-    ) -> Result<Vec<(gradient_derivation::Derivation, u64)>> {
+    ) -> Result<Vec<(gradient_derivation::Derivation, Vec<u8>)>> {
         let drv_reader = self.imports.drv_reader;
         let parse = parse_drv_wave(drv_reader, wave);
         tokio::pin!(parse);
@@ -852,7 +879,7 @@ impl<'a> ClosureWalker<'a> {
 
     fn unvisited_inputs(
         &mut self,
-        parsed: &[(gradient_derivation::Derivation, u64)],
+        parsed: &[(gradient_derivation::Derivation, Vec<u8>)],
         produced: &[Vec<String>],
     ) -> Vec<String> {
         let inputs = parsed
@@ -902,22 +929,41 @@ impl<'a> ClosureWalker<'a> {
             .mark_derivation_paths_as_stored(known);
     }
 
+    fn prepare_derivation_upload(
+        &mut self,
+        discovered: &mut DiscoveredDerivation,
+        drv: &gradient_derivation::Derivation,
+        drv_bytes: Vec<u8>,
+    ) {
+        if self.push_drv_files || drv_bytes.len() > MAX_PROTO_BATCH_BYTES {
+            self.paths.push((
+                discovered.drv_path.clone(),
+                Some(drv_nar_size(drv_bytes.len())),
+            ));
+        } else {
+            discovered.drv_bytes = Some(drv_bytes);
+        }
+        let sources = drv.input_sources.iter().map(|src| (src.clone(), None));
+        if self.push_drv_files {
+            self.paths.extend(sources);
+        } else {
+            self.concurrent_paths.extend(sources);
+        }
+    }
+
     fn record_wave(
         &mut self,
         wave: Vec<Queued>,
-        parsed_drvs: Vec<(gradient_derivation::Derivation, u64)>,
+        parsed_drvs: Vec<(gradient_derivation::Derivation, Vec<u8>)>,
         produced: Vec<Vec<String>>,
     ) {
-        for ((queued, (drv, nar_size)), produced) in wave.into_iter().zip(parsed_drvs).zip(produced)
+        for ((queued, (drv, drv_bytes)), produced) in
+            wave.into_iter().zip(parsed_drvs).zip(produced)
         {
-            self.paths
-                .push((queued.drv_path().to_owned(), Some(nar_size)));
-            self.paths
-                .extend(drv.input_sources.iter().map(|src| (src.clone(), None)));
+            let mut discovered = queued.discovered(&drv, produced);
+            self.prepare_derivation_upload(&mut discovered, &drv, drv_bytes);
             self.derivation_records_waiting_for_inputs
-                .add_derivation_record_or_hold_until_inputs_reported(
-                    queued.discovered(&drv, produced),
-                );
+                .add_derivation_record_or_hold_until_inputs_reported(discovered);
             self.walked += 1;
 
             if self.walked.is_multiple_of(500) {
@@ -934,7 +980,7 @@ impl<'a> ClosureWalker<'a> {
 
 async fn produced_drvs(
     imports: &Imports<'_>,
-    parsed: &[(gradient_derivation::Derivation, u64)],
+    parsed: &[(gradient_derivation::Derivation, Vec<u8>)],
 ) -> Result<Vec<Vec<String>>> {
     futures::future::try_join_all(
         parsed
@@ -1707,12 +1753,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pushes_batch_closure_before_reporting_it() {
+    async fn a_new_server_gets_drv_contents_inline_and_no_drv_push() {
         let fixture = load_store(&fixture_dir());
         let repo = "https://example.com/repo";
         let (resolver, drv_reader) = setup_from_fixture(&fixture, repo, "hello");
         let job = make_flake_job(repo);
         let mut reporter = RecordingJobReporter::new();
+
+        evaluate_derivations_with(
+            &resolver,
+            &drv_reader,
+            &job,
+            None,
+            &mut reporter,
+            &mut never_abort(),
+        )
+        .await
+        .unwrap();
+
+        let pushed = reporter.all_pushed_paths();
+        assert!(pushed.iter().all(|p| !p.ends_with(".drv")), "{pushed:?}");
+        let reported_derivations = reporter.all_eval_derivations();
+        assert_eq!(reported_derivations.len(), fixture.derivations.len());
+        for d in &reported_derivations {
+            assert_eq!(
+                d.drv_bytes.as_ref(),
+                Some(&fixture.raw_drvs[&d.drv_path]),
+                "{}",
+                d.drv_path
+            );
+            for src in &d.input_sources {
+                assert!(
+                    pushed.contains(src),
+                    "{src} of {} was never pushed",
+                    d.drv_path
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_server_still_gets_every_drv_pushed_before_its_report() {
+        let fixture = load_store(&fixture_dir());
+        let repo = "https://example.com/repo";
+        let (resolver, drv_reader) = setup_from_fixture(&fixture, repo, "hello");
+        let job = make_flake_job(repo);
+        let mut reporter = RecordingJobReporter::new().with_required_drv_uploads();
 
         evaluate_derivations_with(
             &resolver,
@@ -1753,6 +1839,12 @@ mod tests {
         }
 
         assert!(!pushed.is_empty(), "expected at least one push");
+        assert!(
+            reporter
+                .all_eval_derivations()
+                .iter()
+                .all(|d| d.drv_bytes.is_none())
+        );
     }
 
     #[tokio::test]
@@ -1822,6 +1914,7 @@ mod tests {
                         drv_path: drv.into(),
                         ..Default::default()
                     }],
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -1878,7 +1971,9 @@ mod tests {
             .map(|d| d.drv_path.clone())
             .filter(|p| *p != fixture.entry_point)
             .collect();
-        let mut reporter = RecordingJobReporter::new().with_known_drv_paths(known);
+        let mut reporter = RecordingJobReporter::new()
+            .with_required_drv_uploads()
+            .with_known_drv_paths(known);
 
         evaluate_derivations_with(
             &resolver,
@@ -2403,6 +2498,80 @@ mod tests {
         .into_bytes()
     }
 
+    fn drv_padded_to_len(len: usize) -> Vec<u8> {
+        let drv = |pad: &str| {
+            format!(
+                r#"Derive([("out","/nix/store/{:032}-out","","")],[],[],"x86_64-linux","/bin/sh",[],[("name","n"),("pad","{pad}")])"#,
+                0
+            )
+        };
+        let pad = "x".repeat(len - drv("").len());
+        drv(&pad).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn an_inline_batch_stays_within_the_payload_budget() {
+        use gradient_wire::JOB_LIMITS_SINCE;
+        use gradient_wire::codec::to_bytes;
+
+        let wide: Vec<String> = (1..=20).map(numbered_drv).collect();
+        let root = numbered_drv(1_000_000);
+        let mut drvs: std::collections::HashMap<String, Vec<u8>> = wide
+            .iter()
+            .map(|path| (path.clone(), drv_padded_to_len(300 * 1024)))
+            .collect();
+        drvs.insert(root.clone(), drv_needing(&wide));
+        let reporter = RecordingJobReporter::new();
+
+        walk_and_publish_fake_raw_derivations_from_entry_paths_as_attribute_names_to_recording_reporter(
+            &reporter,
+            drvs,
+            &[&root],
+        )
+        .await;
+
+        let reports = reported_eval_result_derivations_per_batch(&reporter);
+        assert_eq!(reports.concat().len(), 21);
+        assert!(reports.concat().iter().all(|d| d.drv_bytes.is_some()));
+        assert!(reports.len() > 1);
+        assert!(reports.iter().all(|batch| {
+            to_bytes(batch, JOB_LIMITS_SINCE).unwrap().len() <= MAX_PROTO_BATCH_BYTES
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_drv_larger_than_the_payload_budget_is_pushed_before_the_report() {
+        let big_drv_path = numbered_drv(1);
+        let small_drv_path = numbered_drv(2);
+        let drvs = std::collections::HashMap::from([
+            (
+                big_drv_path.clone(),
+                drv_padded_to_len(MAX_PROTO_BATCH_BYTES + 1),
+            ),
+            (small_drv_path.clone(), drv_needing(&[])),
+        ]);
+        let reporter = RecordingJobReporter::new();
+
+        walk_and_publish_fake_raw_derivations_from_entry_paths_as_attribute_names_to_recording_reporter(
+            &reporter,
+            drvs,
+            &[&big_drv_path, &small_drv_path],
+        )
+        .await;
+
+        assert_eq!(
+            reporter
+                .all_pushed_paths()
+                .iter()
+                .filter(|p| p.ends_with(".drv"))
+                .collect::<Vec<_>>(),
+            vec![&big_drv_path]
+        );
+        assert!(reporter.push_finished_before_report(&big_drv_path));
+        assert_eq!(reporter.reported(&big_drv_path).drv_bytes, None);
+        assert!(reporter.reported(&small_drv_path).drv_bytes.is_some());
+    }
+
     #[tokio::test]
     async fn the_walk_goes_deep_before_finishing_a_wide_level() {
         let repo = "https://example.com/repo";
@@ -2588,7 +2757,7 @@ mod tests {
             .map(|path| (path.clone(), drv_needing(&[])))
             .collect();
         drvs.insert(root.clone(), drv_needing(&wide));
-        let reporter = RecordingJobReporter::new();
+        let reporter = RecordingJobReporter::new().with_required_drv_uploads();
 
         walk_and_publish_fake_raw_derivations_from_entry_paths_as_attribute_names_to_recording_reporter(
             &reporter,
@@ -2618,7 +2787,7 @@ mod tests {
             .map(|path| (path.clone(), drv_needing(&[])))
             .collect();
         drvs.insert(root.clone(), drv_needing(&wide));
-        let reporter = RecordingJobReporter::new();
+        let reporter = RecordingJobReporter::new().with_required_drv_uploads();
 
         walk_and_publish_fake_raw_derivations_from_entry_paths_as_attribute_names_to_recording_reporter(
             &reporter,
@@ -2995,7 +3164,7 @@ mod tests {
             ]
             .into(),
         );
-        let reporter = RecordingJobReporter::new();
+        let reporter = RecordingJobReporter::new().with_required_drv_uploads();
         let abort = never_abort();
         let (found_tx, mut found_rx) = mpsc::unbounded_channel();
         let (flushes, published) = mpsc::channel(PUBLISH_BACKLOG);

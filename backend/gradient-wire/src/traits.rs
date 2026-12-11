@@ -81,9 +81,8 @@ pub trait JobReporter: Send + Sync {
         errors: Vec<String>,
     ) -> Result<()>;
 
-    /// Every batch must be pushed before [`report_eval_result`](Self::report_eval_result). A build
-    /// of the batch is then able to pull everything once the server can dispatch it. A failed
-    /// upload is failing the evaluation instead of a later build.
+    fn should_push_drv_files(&self) -> bool;
+
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()>;
 
     async fn pull_paths(&self, paths: Vec<String>) -> Result<()>;

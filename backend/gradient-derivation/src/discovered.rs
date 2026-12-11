@@ -50,6 +50,7 @@ pub fn discovered_derivation(
         licenses: Vec::new(),
         exec: None,
         dependency_outputs,
+        drv_bytes: None,
     }
 }
 

@@ -16,8 +16,8 @@ use bytes::Bytes;
 use gradient_util::http_base_url::presigned_url_without_signature_credential_user_info_and_fragment_for_error_and_log_messages_or_placeholder;
 use gradient_wire::messages::{
     BuildMetrics, BuildOutput, CachedPath, ClientMessage, DiscoveredDerivation,
-    EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation, JobPhase,
-    JobUpdateKind, QueryMode, WorkerReportAssignment,
+    EvalCachePullOutcome, EvalMessageLevel, EvalStatsReport, GitSshHostKeyObservation,
+    JOB_LIMITS_SINCE, JobPhase, JobUpdateKind, QueryMode, WorkerReportAssignment,
 };
 use gradient_worker_client::correlation::{
     AssignmentHandle, CacheWaiters, ImportWaiters, InputWaiters, KnownDerivationWaiters,
@@ -886,6 +886,12 @@ impl JobReporter for JobUpdater {
         .await
     }
 
+    fn should_push_drv_files(&self) -> bool {
+        self.writer
+            .current_protocol_version()
+            .is_none_or(|version| version < JOB_LIMITS_SINCE)
+    }
+
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()> {
         let Some(store) = self.store.clone() else {
             return Ok(());
@@ -1428,6 +1434,20 @@ mod tests {
             ram_total_bytes: 4,
             disk_max_bytes: 1,
             disk_total_bytes: 8,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_server_before_job_limits_needs_drv_files_pushed() {
+        for (version, pushes) in [(JOB_LIMITS_SINCE - 1, true), (JOB_LIMITS_SINCE, false)] {
+            let server = MockProtoServer::bind().await;
+            let (_sc, conn) = tokio::join!(
+                server.accept_worker_websocket_with_max_protocol_version(version),
+                gradient_worker_client::connection::ProtoConnection::open(server.url()),
+            );
+            let (updater, _reader) = make_updater("job-a".to_owned(), conn.unwrap());
+
+            assert_eq!(updater.should_push_drv_files(), pushes, "version {version}");
         }
     }
 

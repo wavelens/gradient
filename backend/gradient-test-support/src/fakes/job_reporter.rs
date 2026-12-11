@@ -88,6 +88,7 @@ pub struct RecordingJobReporter {
     pub import_outcomes: std::collections::HashMap<String, ImportOutcome>,
     pub input_outcomes: Vec<(String, InputOutcome)>,
     pub input_progress: Vec<(u64, Option<u64>)>,
+    pub push_drv_files: bool,
 }
 
 impl RecordingJobReporter {
@@ -102,6 +103,11 @@ impl RecordingJobReporter {
 
     pub fn with_known_drv_paths(mut self, paths: Vec<String>) -> Self {
         self.known_drv_paths = paths;
+        self
+    }
+
+    pub fn with_required_drv_uploads(mut self) -> Self {
+        self.push_drv_files = true;
         self
     }
 
@@ -177,6 +183,24 @@ impl RecordingJobReporter {
             .flatten()
             .map(|(path, _)| path)
             .collect()
+    }
+
+    pub fn push_finished_before_report(&self, path: &str) -> bool {
+        let events = self.events();
+        let pushed_at = events.iter().position(|e| {
+            matches!(e, ReportedEvent::PathsPushed { paths } if paths.iter().any(|(p, _)| p == path))
+        });
+        let reported_at = events.iter().position(|e| {
+            matches!(e, ReportedEvent::EvalResult { derivations, .. } if derivations.iter().any(|d| d.drv_path == path))
+        });
+        matches!((pushed_at, reported_at), (Some(pushed), Some(reported)) if pushed < reported)
+    }
+
+    pub fn reported(&self, drv_path: &str) -> DiscoveredDerivation {
+        self.all_eval_derivations()
+            .into_iter()
+            .find(|d| d.drv_path == drv_path)
+            .unwrap_or_else(|| panic!("{drv_path} was never reported"))
     }
 
     pub fn all_eval_derivations(&self) -> Vec<DiscoveredDerivation> {
@@ -310,6 +334,10 @@ impl JobReporter for RecordingJobReporter {
             errors,
         });
         Ok(())
+    }
+
+    fn should_push_drv_files(&self) -> bool {
+        self.push_drv_files
     }
 
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()> {

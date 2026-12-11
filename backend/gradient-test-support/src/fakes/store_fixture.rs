@@ -119,6 +119,7 @@ pub fn load_store(dir: &Path) -> StoreFixture {
             licenses: vec![],
             exec: None,
             dependency_outputs: Vec::new(),
+            drv_bytes: None,
         });
     }
 

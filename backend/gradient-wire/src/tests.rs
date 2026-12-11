@@ -1463,6 +1463,29 @@ fn job_limit_exceeded_is_absent_below_job_limits_since() {
 }
 
 #[test]
+fn drv_bytes_is_dropped_for_a_peer_before_job_limits() {
+    use crate::JOB_LIMITS_SINCE;
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::DiscoveredDerivation;
+
+    let bytes = b"Derive([(\"out\",\"/nix/store/a-out\",\"\",\"\")],[],[],\"x\",\"/bin/sh\",[],[])"
+        .to_vec();
+    let derivation = DiscoveredDerivation {
+        drv_path: "/nix/store/a.drv".into(),
+        drv_bytes: Some(bytes.clone()),
+        ..Default::default()
+    };
+    let drv_bytes_at = |version| {
+        from_bytes::<DiscoveredDerivation>(to_bytes(&derivation, version).unwrap(), version)
+            .unwrap()
+            .drv_bytes
+    };
+
+    assert_eq!(drv_bytes_at(JOB_LIMITS_SINCE - 1), None);
+    assert_eq!(drv_bytes_at(JOB_LIMITS_SINCE), Some(bytes));
+}
+
+#[test]
 fn proto_versions_end_at_job_limits_since() {
     use crate::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
 
