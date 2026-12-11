@@ -90,6 +90,7 @@
       test-topologies = import ./nix/tests/harness/check.nix { inherit pkgs; inherit (pkgs) lib; };
       evalbench-summarize = import ./nix/tests/bench/evalbench/check.nix { inherit pkgs; };
       evalbench-multinode-report = import ./nix/tests/bench/evalbench-multinode/check.nix { inherit pkgs; };
+      scheduler-speed-report-tests = import ./nix/tests/bench/scheduler_speed_check/check.nix { inherit pkgs; };
       reuse = import ./nix/tests/reuse.nix { inherit pkgs; inherit (pkgs) lib; };
     } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       invalid-exec-subnet = import ./nix/tests/invalid-exec-subnet/check.nix { inherit pkgs; inherit (pkgs) lib; };
