@@ -15,8 +15,8 @@ use gradient_types::ids::ProjectId;
 use gradient_types::{MappingError, StorePathMapper};
 use gradient_wire::messages::{BuildFailureKind, ClientMessage, ServerMessage};
 use gradient_wire::types::{
-    EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job, JobUpdateKind, Realisation,
-    UploadMetadata, UploadObject,
+    CachedPath, EvalShardOutcome, FlakeSource, ImportOutcome, InputOutcome, Job, JobUpdateKind,
+    Realisation, UploadMetadata, UploadObject,
 };
 use serde_json::Value;
 
@@ -248,6 +248,12 @@ fn outbound_fields(
                     paths.path(&mut output.path)?;
                 }
                 outbound_realisations(&mut spec.input_realisations, paths)?;
+                for entry in &mut spec.missing_input_paths {
+                    to_worker_path(entry, paths)?;
+                }
+                for file in &mut spec.missing_drv_files {
+                    paths.path(&mut file.path)?;
+                }
             }
             Job::Flake(flake) => {
                 if let FlakeSource::Cached { store_path, .. } = &mut flake.source {
@@ -266,13 +272,7 @@ fn outbound_fields(
         },
         ServerMessage::CacheStatus { cached, .. } => {
             for entry in cached {
-                paths.path(&mut entry.path)?;
-                if let Some(references) = &mut entry.references {
-                    paths.paths(references)?;
-                }
-                if let Some(deriver) = &mut entry.deriver {
-                    paths.path(deriver)?;
-                }
+                to_worker_path(entry, paths)?;
             }
         }
         ServerMessage::KnownDerivations { known, .. } => paths.paths(known)?,
@@ -314,6 +314,20 @@ fn outbound_realisations(
     for realisation in realisations {
         paths.path(&mut realisation.drv_path)?;
         paths.path(&mut realisation.path)?;
+    }
+    Ok(())
+}
+
+fn to_worker_path(
+    entry: &mut CachedPath,
+    paths: &TextMapper<Infallible>,
+) -> Result<(), Infallible> {
+    paths.path(&mut entry.path)?;
+    if let Some(references) = &mut entry.references {
+        paths.paths(references)?;
+    }
+    if let Some(deriver) = &mut entry.deriver {
+        paths.path(deriver)?;
     }
     Ok(())
 }

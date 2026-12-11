@@ -24,6 +24,7 @@ use gradient_util::telemetry::{MinuteStats, metric};
 use crate::Scheduler;
 use crate::actor::{SchedulerMsg, UnclaimedReason};
 use crate::jobs::{Assignment, AssignmentRecord, PendingJob};
+use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
 
 impl Scheduler {
     pub async fn claim_assignments_for_worker(
@@ -113,7 +114,8 @@ impl Scheduler {
                 let mut kept = self
                     .keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
                     .await;
-                assign_won_build_inputs(&mut kept, input_closure_rows);
+                self.assign_missing_input_closure(worker_id, &mut kept, input_closure_rows)
+                    .await;
                 kept
             }
             Err(picked) => {
@@ -124,6 +126,66 @@ impl Scheduler {
                 Vec::new()
             }
         }
+    }
+
+    async fn assign_missing_input_closure(
+        &self,
+        worker_id: &str,
+        kept: &mut [(usize, Assignment)],
+        rows: Vec<ClosureQueryRow>,
+    ) {
+        let project_ids_by_derivation = kept
+            .iter()
+            .filter_map(|(_, a)| match &a.pending {
+                PendingJob::Build(build) => Some((build.derivation, build.project_id)),
+                _ => None,
+            })
+            .collect();
+        let missing = self
+            .missing_input_closure_rows(worker_id, rows, &project_ids_by_derivation)
+            .await;
+        assign_won_build_inputs(kept, missing);
+    }
+
+    pub async fn missing_input_closure_rows(
+        &self,
+        worker_id: &str,
+        rows: Vec<ClosureQueryRow>,
+        project_ids_by_derivation: &HashMap<DerivationId, ProjectId>,
+    ) -> Vec<ClosureQueryRow> {
+        if rows.is_empty() {
+            return rows;
+        }
+        let mut mappers = HashMap::new();
+        for project in project_ids_by_derivation.values() {
+            if !mappers.contains_key(project) {
+                mappers.insert(*project, self.db.project_mapper(*project).await.ok());
+            }
+        }
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                let mapper = project_ids_by_derivation
+                    .get(&row.build)
+                    .and_then(|project| mappers.get(project)?.as_ref());
+                let words = stored_store_path_to_bloom_filter_probe_words(
+                    mapper,
+                    &format!("{}-{}", row.hash, row.name),
+                );
+                (row, words)
+            })
+            .collect();
+        let worker = worker_id.to_owned();
+        self.call(|reply| SchedulerMsg::MissingInputClosureRows {
+            worker,
+            rows,
+            reply,
+        })
+        .await
+        .unwrap_or_else(|e| {
+            warn!(%worker_id, error = %e, "The scheduler failed to check which paths in the input closure the worker already had. The scheduler sent the build without the input closure and the worker fetched the inputs itself.");
+            Vec::new()
+        })
     }
 
     async fn keep_claimed_assignments(

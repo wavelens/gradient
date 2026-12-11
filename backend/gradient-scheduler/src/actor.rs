@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_pool::score::rules::worker_can_take_chain_step_past_limit;
 use gradient_pool::score::weights::{
     MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
@@ -216,6 +217,11 @@ pub enum SchedulerMsg {
         worker: String,
         filter: WorkerStorePathBloomFilter,
         reply: RpcReplyPort<()>,
+    },
+    MissingInputClosureRows {
+        worker: String,
+        rows: Vec<(ClosureQueryRow, Option<[u64; 2]>)>,
+        reply: RpcReplyPort<Vec<ClosureQueryRow>>,
     },
     CancelDraining {
         worker: String,
@@ -536,6 +542,7 @@ impl SchedulerMsg {
             Self::UpdateCapabilities { .. } => "UpdateCapabilities",
             Self::UpdateMetrics { .. } => "UpdateMetrics",
             Self::UpdateWorkerLocalStoreBloomFilter { .. } => "UpdateWorkerLocalStoreBloomFilter",
+            Self::MissingInputClosureRows { .. } => "MissingInputClosureRows",
             Self::CancelDraining { .. } => "CancelDraining",
             Self::MarkDraining { .. } => "MarkDraining",
             Self::EnterStage { .. } => "EnterStage",
@@ -1975,6 +1982,24 @@ impl CoreActor {
                     .replace_worker_local_store_bloom_filter(&worker, filter);
                 core.request_worker_fill();
                 let _ = reply.send(());
+            }
+            SchedulerMsg::MissingInputClosureRows {
+                worker,
+                rows,
+                reply,
+            } => {
+                let filter = core.pool.worker_local_store_bloom_filter(&worker);
+                let missing = rows
+                    .into_iter()
+                    .filter(|(_, words)| match (filter, words) {
+                        (Some(filter), Some(words)) => {
+                            !filter.probably_contains_probe_words(*words)
+                        }
+                        _ => true,
+                    })
+                    .map(|(row, _)| row)
+                    .collect();
+                let _ = reply.send(missing);
             }
             SchedulerMsg::UpdateMetrics {
                 worker,

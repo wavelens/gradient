@@ -2391,6 +2391,34 @@ async fn c42_a_job_limit_that_arrives_before_the_final_report_gets_the_next_buil
 }
 
 #[tokio::test]
+async fn c40_a_claimed_build_carries_only_the_closure_rows_the_worker_lacks() {
+    let seed = shape()
+        .one(EvaluationId::now_v7(), A, A_OUT)
+        .add_missing_cached_build_input(A, B, B_OUT)
+        .references(&[(C_OUT, "c")])
+        .cached_path(C_OUT, "c");
+    let case = SchedulerCase::start(seed).await;
+    case.connect(W1, w_all()).await;
+    case.install_worker_local_store_bloom_filter(W1, &[C_OUT])
+        .await;
+    case.admit_startable_moves().await;
+
+    let assignment = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets the build of A");
+
+    let hashes: Vec<&str> = assignment
+        .input_closure_rows
+        .iter()
+        .map(|row| row.hash.as_str())
+        .collect();
+    assert!(hashes.contains(&B_OUT), "{hashes:?}");
+    assert!(!hashes.contains(&C_OUT), "{hashes:?}");
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn c41_a_resync_admits_untracked_builds_without_waking_the_kick_pass() {
     let case = SchedulerCase::start(shape().one(EvaluationId::now_v7(), A, A_OUT)).await;
     let build_kick = case.scheduler.build_kick.clone();

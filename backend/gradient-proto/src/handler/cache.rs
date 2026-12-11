@@ -815,11 +815,62 @@ pub(super) async fn query_for_cache(
         _ => PullMetadata::default(),
     };
 
-    let expire = gradient_wire::messages::PRESIGN_TTL;
-    let mut result: Vec<gradient_wire::types::CachedPath> = Vec::new();
+    cached_paths_in_request_order(handles, &hash_path_pairs, &served, &meta, mode).await
+}
 
-    for (hash, path) in &hash_path_pairs {
-        if let Some(row) = served.get(*hash) {
+pub(super) async fn query_local_cache_entries(
+    handles: &SessionHandles,
+    job: CacheQueryJob,
+    paths: &[String],
+) -> Result<Vec<gradient_wire::types::CachedPath>, DbErr> {
+    let parsed = parse_stored_paths(paths);
+    let hash_path_pairs: Vec<(&str, &str)> = parsed
+        .iter()
+        .map(|(stored, path)| (stored.hash(), *path))
+        .collect();
+    let hashes: Vec<String> = hash_path_pairs
+        .iter()
+        .map(|(hash, _)| (*hash).to_owned())
+        .collect();
+    let trusted = gradient_db::store_path_content_variant_reader_choice::get_trusted_content_variant_for_each_store_path_hash_for_project_shared_build_or_binary_cache(
+        &handles.cache_db,
+        job.content_variant_reader,
+        &hashes,
+    )
+    .await?;
+    if trusted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let readable_binary_cache_ids =
+        gradient_db::cache_paths::project_read_caches(&handles.cache_db, job.project).await?;
+    let meta = PullMetadata::load(
+        &handles.cache_db,
+        &handles.db.config,
+        &trusted,
+        &readable_binary_cache_ids,
+    )
+    .await?;
+    Ok(cached_paths_in_request_order(
+        handles,
+        &hash_path_pairs,
+        &trusted,
+        &meta,
+        gradient_wire::types::QueryMode::Pull,
+    )
+    .await)
+}
+
+async fn cached_paths_in_request_order(
+    handles: &SessionHandles,
+    hash_path_pairs: &[(&str, &str)],
+    rows: &ContentVariantByStoreHash,
+    meta: &PullMetadata,
+    mode: gradient_wire::types::QueryMode,
+) -> Vec<gradient_wire::types::CachedPath> {
+    let expire = gradient_wire::messages::PRESIGN_TTL;
+    let mut result = Vec::new();
+    for (hash, path) in hash_path_pairs {
+        if let Some(row) = rows.get(*hash) {
             result.push(
                 build_cached_entry(
                     &handles.db.config,
@@ -828,13 +879,12 @@ pub(super) async fn query_for_cache(
                     mode,
                     expire,
                     row,
-                    &meta,
+                    meta,
                 )
                 .await,
             );
         }
     }
-
     result
 }
 

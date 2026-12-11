@@ -4002,19 +4002,28 @@ mod eval_cache_pull_tests {
 mod job_limit_tests {
     use std::time::Duration;
 
+    use gradient_entity::derivation_build::BuildStatus;
     use gradient_entity::dispatched_job;
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_fixtures::database::TestDatabase;
+    use gradient_fixtures::shape::{Shape, shape};
     use gradient_graph::testing;
     use gradient_scheduler::jobs::eval_job_key;
+    use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
     use gradient_types::ids::{CacheId, DispatchedJobId, EvaluationId};
-    use gradient_wire::messages::{ClientMessage, ServerMessage};
-    use gradient_wire::types::JobKind;
+    use gradient_wire::codec::to_bytes;
+    use gradient_wire::messages::{
+        ClientMessage, JOB_LIMITS_SINCE, MAX_PROTO_BATCH_BYTES, ServerMessage,
+    };
+    use gradient_wire::types::{
+        BuildJob, CachedPath, DerivationOutput, DiscoveredDerivation, InlineDrvFile, Job, JobKind,
+    };
+    use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
     use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
     use tempfile::NamedTempFile;
 
     use crate::handler::stored_paths::{
-        RunningWorkerSessionTestSetup, WAIT, Worker, eventually,
+        RunningWorkerSessionTestSetup, WAIT, Worker, eventually, hash_part_from_store_path, rotate,
         start_worker_session_with_capabilities_for_test_database,
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database,
         test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker,
@@ -4192,6 +4201,211 @@ mod job_limit_tests {
             .await
             .expect("the claim goes through once the row is gone");
         assert_eq!(job_id, blocked);
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    struct BuildOfAOnB {
+        a: DerivationFileFromReportedFacts,
+        b: DerivationFileFromReportedFacts,
+    }
+
+    fn derivation_file(
+        name: &str,
+        dependencies: &[&DerivationFileFromReportedFacts],
+    ) -> DerivationFileFromReportedFacts {
+        let placeholder = "0".repeat(32);
+        DerivationFileFromReportedFacts::from_reported_derivation_facts(&DiscoveredDerivation {
+            drv_path: format!("/nix/store/{placeholder}-{name}.drv"),
+            outputs: vec![DerivationOutput {
+                name: "out".into(),
+                path: format!("/nix/store/{placeholder}-{name}"),
+            }],
+            dependencies: dependencies
+                .iter()
+                .map(|dependency| dependency.derivation.drv_path.clone())
+                .collect(),
+            architecture: "x86_64-linux".into(),
+            ..Default::default()
+        })
+    }
+
+    fn stored(original: &str) -> String {
+        let name = &original["/nix/store/".len() + 33..];
+        format!(
+            "/nix/store/{}-{name}",
+            rotate(&hash_part_from_store_path(original))
+        )
+    }
+
+    async fn session_with_build_of_a_on_b(
+        extend: impl FnOnce(Shape) -> Shape,
+    ) -> (NamedTempFile, RunningWorkerSessionTestSetup, BuildOfAOnB) {
+        let (secret, _) = testing::secret_file();
+        let secret_path = secret.path().to_string_lossy().into_owned();
+        let b = derivation_file("b", &[]);
+        let a = derivation_file("a", &[&b]);
+        let e1 = EvaluationId::now_v7();
+        let (a_drv, b_drv) = (
+            stored(&a.derivation.drv_path),
+            stored(&b.derivation.drv_path),
+        );
+        let shape = shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building)
+            .repository("https://example.invalid/repo")
+            .into_cache(CacheId::now_v7())
+            .keyed(testing::signing_key(&secret_path))
+            .worker_registration("w1")
+            .derivation(&a_drv)
+            .walked()
+            .probed()
+            .drv_cached()
+            .entry_point("packages.x86_64-linux.a")
+            .job()
+            .output(&rotate(&hash_part_from_store_path(
+                &a.derivation.outputs[0].path,
+            )))
+            .build_status(BuildStatus::Queued)
+            .depends_on(&b_drv)
+            .derivation(&b_drv)
+            .walked()
+            .probed()
+            .drv_cached()
+            .output(&rotate(&hash_part_from_store_path(
+                &b.derivation.outputs[0].path,
+            )))
+            .build_status(BuildStatus::Completed)
+            .cached_output(&b_drv);
+        let setup = start_worker_session_with_capabilities_for_test_database(
+            extend(shape).into_database().await,
+            &[e1],
+            secret_path,
+        )
+        .await;
+        let nar_storage = gradient_storage::NarStore::local(setup.storage.path()).unwrap();
+        for file in [&a, &b] {
+            let stored_hash = rotate(&hash_part_from_store_path(&file.derivation.drv_path));
+            let nar =
+                zstd::encode_all(file.uncompressed_nar_archive_bytes().as_slice(), 0).unwrap();
+            nar_storage
+                .put(&format!("{stored_hash}-abc"), nar)
+                .await
+                .unwrap();
+        }
+        (secret, setup, BuildOfAOnB { a, b })
+    }
+
+    async fn set_worker_store_paths(worker: &mut Worker, hashes: &[&str]) {
+        let filter = WorkerStorePathBloomFilter::from_store_path_hash_parts(hashes);
+        for chunk in filter.into_wire_chunks_of_at_most_max_chunk_size_with_last_final() {
+            worker
+                .send(ClientMessage::WorkerLocalStoreBloomFilterChunk {
+                    bit_count: chunk.bit_count,
+                    probe_count: chunk.probe_count,
+                    offset: chunk.offset,
+                    bits: chunk.bits,
+                    is_final: chunk.is_final,
+                })
+                .await;
+        }
+    }
+
+    async fn assigned_build(worker: &mut Worker) -> BuildJob {
+        worker
+            .send(ClientMessage::JobLimit {
+                kind: JobKind::Build,
+                limit: 1,
+            })
+            .await;
+        worker
+            .next_within(WAIT, |msg| match msg {
+                ServerMessage::AssignJob {
+                    job: Job::Build(build),
+                    ..
+                } => Some(build.clone()),
+                _ => None,
+            })
+            .await
+            .expect("the dispatch task sends the build of a")
+    }
+
+    fn paths(cached: &[CachedPath]) -> Vec<String> {
+        cached.iter().map(|entry| entry.path.clone()).collect()
+    }
+
+    fn drv_paths(files: &[InlineDrvFile]) -> Vec<String> {
+        files.iter().map(|file| file.path.clone()).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_assign_job_carries_the_derivation_and_the_closure_the_worker_lacks() {
+        let c_out = "c0".repeat(16);
+        let (_secret, mut setup, build) = session_with_build_of_a_on_b(|shape| {
+            shape
+                .references(&[(&rotate(&c_out), "c")])
+                .cached_path(&rotate(&c_out), "c")
+        })
+        .await;
+
+        set_worker_store_paths(&mut setup.worker, &[&c_out]).await;
+        let job = assigned_build(&mut setup.worker).await;
+
+        assert_eq!(job.build.drv_bytes, Some(build.a.text.clone()));
+        assert_eq!(
+            paths(&job.build.missing_input_paths),
+            vec![build.b.derivation.outputs[0].path.clone()]
+        );
+        assert!(
+            job.build.missing_input_paths[0].cached
+                && job.build.missing_input_paths[0].nar_size.is_some()
+        );
+        assert_eq!(
+            drv_paths(&job.build.missing_drv_files),
+            vec![build.b.derivation.drv_path.clone()]
+        );
+        assert_eq!(job.build.missing_drv_files[0].drv_bytes, build.b.text);
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_assign_job_with_a_closure_over_the_budget_is_cut_and_stays_under_4_mib() {
+        let long_name = |prefix: &str| format!("{prefix}{}", "x".repeat(189));
+        let hash = |seed: usize| format!("{seed:0>32}");
+        let direct: Vec<String> = (1..=200).map(hash).collect();
+        let (_secret, mut setup, _) = session_with_build_of_a_on_b(|shape| {
+            let p = long_name("p");
+            let q = long_name("q");
+            let direct_references: Vec<(&str, &str)> = direct
+                .iter()
+                .map(|hash| (hash.as_str(), p.as_str()))
+                .collect();
+            direct.iter().enumerate().fold(
+                shape.references(&direct_references),
+                |shape, (i, direct_hash)| {
+                    let indirect: Vec<String> =
+                        (0..200).map(|j| hash(10_000 + i * 200 + j)).collect();
+                    let indirect_references: Vec<(&str, &str)> = indirect
+                        .iter()
+                        .map(|hash| (hash.as_str(), q.as_str()))
+                        .collect();
+                    shape
+                        .cached_path(direct_hash, &p)
+                        .references(&indirect_references)
+                },
+            )
+        })
+        .await;
+
+        let job = assigned_build(&mut setup.worker).await;
+
+        let encoded = to_bytes(&Job::Build(job.clone()), JOB_LIMITS_SINCE).unwrap();
+        assert!(encoded.len() <= MAX_PROTO_BATCH_BYTES, "{}", encoded.len());
+        assert!(job.build.drv_bytes.is_some());
+        assert!(
+            (1..=direct.len()).contains(&job.build.missing_input_paths.len()),
+            "{}",
+            job.build.missing_input_paths.len()
+        );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
 }

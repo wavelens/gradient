@@ -95,7 +95,7 @@ fn create_derivation_b_file() -> DerivationFileFromReportedFacts {
     ))
 }
 
-fn hash_part_from_store_path(path: &str) -> String {
+pub(super) fn hash_part_from_store_path(path: &str) -> String {
     path["/nix/store/".len()..][..32].to_owned()
 }
 
@@ -111,7 +111,7 @@ fn all_five_original_store_path_hash_parts() -> [String; 5] {
     ]
 }
 
-fn rotate(original: &str) -> String {
+pub(super) fn rotate(original: &str) -> String {
     RotatedHashMapping
         .inbound(
             MappingContext::Cache(CacheId::nil()),
@@ -372,7 +372,7 @@ fn discovered(drv: &str, out: &str, name: &str, attr: &str) -> DiscoveredDerivat
 pub(super) struct RunningWorkerSessionTestSetup {
     pub db: TestDatabase,
     shutdown: Shutdown,
-    storage: tempfile::TempDir,
+    pub(super) storage: tempfile::TempDir,
     sessions: ActorRef<SessionsMsg>,
     pub worker: Worker,
     project: ProjectId,
