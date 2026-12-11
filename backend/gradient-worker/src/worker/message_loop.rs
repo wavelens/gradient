@@ -26,7 +26,7 @@ use crate::exec::exec_messages::{ExecInbox, GuestChannelCommand};
 use crate::exec::job::lease_guest_address;
 use crate::executor::eval_split::SplitMember;
 use crate::executor::timeline::{JobTimeline, TimelineSnapshot};
-use crate::executor::{AbortSignal, JobExecutor};
+use crate::executor::{AbortSignal, EarlyBuildInputs, JobExecutor};
 use crate::exit_clock;
 use crate::proto::credentials::{CredentialStore, JobCredentials};
 use crate::proto::job::JobUpdater;
@@ -412,7 +412,7 @@ impl MessageLoopState {
                 ssh_key,
                 ssh_host_keys,
                 https_git_credentials,
-                ..
+                uncommitted_input_paths,
             } => {
                 let credentials = self.take_credentials_for_job_assignment(
                     &job_id,
@@ -420,8 +420,15 @@ impl MessageLoopState {
                     ssh_host_keys,
                     https_git_credentials,
                 );
-                self.on_assign_job(job_id, assignment_id, job, cluster.map(|m| *m), credentials)
-                    .await?;
+                self.on_assign_job(
+                    job_id,
+                    assignment_id,
+                    job,
+                    cluster.map(|m| *m),
+                    credentials,
+                    uncommitted_input_paths,
+                )
+                .await?;
             }
             ServerMessage::StartCluster { attempt, roster } => {
                 self.on_start_cluster(attempt, roster).await?;
@@ -463,7 +470,11 @@ impl MessageLoopState {
                 self.session_slots.set_ready_job_count(&kind, ready);
             }
             ServerMessage::JobDemand { .. } => {}
-            ServerMessage::InputsCommitted { .. } => {}
+            ServerMessage::InputsCommitted { job_id, paths } => {
+                if !self.jobs.deliver_inputs(&job_id, paths) {
+                    debug!(%job_id, "InputsCommitted for a job that waits for no inputs; dropped");
+                }
+            }
             ServerMessage::Error { code, message } => {
                 error!(code, %message, "protocol error from server");
             }
@@ -654,17 +665,19 @@ impl MessageLoopState {
     }
 
     async fn on_job_done(&mut self, job_id: String, result: Result<()>) -> Result<()> {
-        let job = self
-            .jobs
-            .registry
-            .lock()
-            .finish(&job_id)
-            .expect("a job task is registered before it is spawned");
+        let Some(job) = self.jobs.registry.lock().finish(&job_id) else {
+            debug!(%job_id, "a job dropped at the session end stopped");
+            return Ok(());
+        };
         if let Some(attempt) = &job.cluster {
             self.channels.close(attempt);
         }
         self.jobs.forget_job(&job_id);
         job.log.remove();
+        if job.awaiting_inputs_commit {
+            debug!(%job_id, "job stopped before its inputs were committed; the server holds no claim to report to");
+            return Ok(());
+        }
 
         let completed_kind = job.kind;
         let assignment_id = job.assignment_id.get();
@@ -759,6 +772,7 @@ impl MessageLoopState {
         job: Job,
         cluster: Option<ClusterMembership>,
         credentials: JobCredentials,
+        uncommitted_input_paths: Vec<String>,
     ) -> Result<()> {
         let kind = match &job {
             Job::Flake(_) => JobKind::Flake,
@@ -883,6 +897,7 @@ impl MessageLoopState {
             None,
             None,
             credentials,
+            uncommitted_input_paths,
         );
 
         Ok(())
@@ -936,10 +951,21 @@ impl MessageLoopState {
         split: Option<SplitMember>,
         exec_member: Option<ClusterStart>,
         credentials: JobCredentials,
+        uncommitted_input_paths: Vec<String>,
     ) {
-        let registered = self
-            .jobs
-            .register(job_id.clone(), kind, assignment_id, cluster);
+        let registered = self.jobs.register(
+            job_id.clone(),
+            kind,
+            assignment_id,
+            cluster,
+            !uncommitted_input_paths.is_empty(),
+        );
+        let early_inputs = registered
+            .committed_inputs
+            .map(|committed| EarlyBuildInputs {
+                uncommitted_input_paths,
+                committed,
+            });
         let executor = self.executor.clone();
         let mut updater = self.jobs.updater(
             job_id.clone(),
@@ -967,6 +993,7 @@ impl MessageLoopState {
                 split,
                 exec_inbox,
                 exec_member,
+                early_inputs,
             )
             .await;
             if let Some(jobs) = jobs.upgrade() {
@@ -1037,6 +1064,7 @@ impl MessageLoopState {
             split,
             exec_member,
             held.credentials,
+            Vec::new(),
         );
 
         Ok(())
@@ -1246,6 +1274,7 @@ async fn run_job(
     split: Option<SplitMember>,
     exec_inbox: ExecInbox,
     exec_member: Option<ClusterStart>,
+    early_inputs: Option<EarlyBuildInputs>,
 ) -> Result<()> {
     let job_abort = abort.clone();
     match job {
@@ -1255,7 +1284,7 @@ async fn run_job(
             until_aborted(run, abort).await
         }
         Job::Build(build_job) => {
-            let run = executor.execute_build_job(build_job, updater, job_abort);
+            let run = executor.execute_build_job(build_job, updater, job_abort, early_inputs);
             until_aborted(run, abort).await
         }
         Job::Exec(exec_job) => {
@@ -1512,6 +1541,7 @@ mod tests {
             JobKind::Flake,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
         assert_eq!(
             state.occupied(JobKind::Flake),
@@ -1565,6 +1595,7 @@ mod tests {
                 JobKind::Build,
                 format!("dispatch-{n}"),
                 None,
+                false,
             );
         }
         state
@@ -1676,6 +1707,7 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
 
         state
@@ -1741,6 +1773,7 @@ mod tests {
             JobKind::Build,
             "dispatch-b1".to_owned(),
             None,
+            false,
         );
         state.send_changed_job_limits().await.unwrap();
         assert_eq!(state.session_slots.used_slot_count(&JobKind::Build), 1);
@@ -1963,6 +1996,7 @@ mod tests {
             JobKind::Build,
             "dispatch-b1".to_owned(),
             None,
+            false,
         );
 
         let _session_slots = state.disconnect_and_return_slots();

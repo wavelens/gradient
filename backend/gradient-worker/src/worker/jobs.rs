@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 #[cfg(feature = "exec")]
 use futures::future::BoxFuture;
 use gradient_util::sync::Mutex;
-use gradient_wire::messages::{ClientMessage, GuestChannelKind, JobKind, RunningAssignment};
+use gradient_wire::messages::{
+    CachedPath, ClientMessage, GuestChannelKind, JobKind, RunningAssignment,
+};
 use gradient_worker_client::connection::ProtoWriter;
 use gradient_worker_client::connection::reconnecting::ReconnectingWriter;
 use gradient_worker_client::correlation::{
@@ -21,7 +23,7 @@ use gradient_worker_client::correlation::{
 };
 use gradient_worker_client::nar_recv::NarReceiver;
 use gradient_worker_client::upload::UploadClient;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
 use crate::config::WorkerConfig;
@@ -54,6 +56,8 @@ pub(super) struct ActiveJob {
     read_bytes_by_guest_channel_sender: watch::Sender<GuestChannelReadBytesByChannelId>,
     keep_vm_running: watch::Sender<bool>,
     work_finished: bool,
+    pub(super) awaiting_inputs_commit: bool,
+    committed_inputs_sender: Option<oneshot::Sender<Vec<CachedPath>>>,
 }
 
 pub(super) struct JobRegistry {
@@ -76,6 +80,7 @@ pub(super) struct Registered {
     pub(super) log: JobLog,
     pub(super) done_tx: mpsc::UnboundedSender<JobDone>,
     pub(super) exec_inbox: ExecInbox,
+    pub(super) committed_inputs: Option<oneshot::Receiver<Vec<CachedPath>>>,
 }
 
 impl JobRegistry {
@@ -104,7 +109,7 @@ impl JobRegistry {
         self.running.len()
     }
 
-    #[cfg(feature = "exec")]
+    #[cfg(any(test, feature = "exec"))]
     pub(super) fn runs(&self, job_id: &str) -> bool {
         self.running.contains_key(job_id)
     }
@@ -116,6 +121,7 @@ impl JobRegistry {
         assignment_id: String,
         cluster: Option<String>,
         log: JobLog,
+        awaiting_inputs_commit: bool,
     ) -> Registered {
         let assignment_id = AssignmentHandle::new(assignment_id);
         let (abort, abort_rx) = AbortSignal::channel();
@@ -124,6 +130,13 @@ impl JobRegistry {
         let (keep_vm_running, keep_vm_running_updates) = watch::channel(false);
         let (read_bytes_by_guest_channel_sender, channel_read_totals_watch) =
             watch::channel(GuestChannelReadBytesByChannelId::new());
+        let (committed_inputs_sender, committed_inputs) = match awaiting_inputs_commit {
+            true => {
+                let (sender, receiver) = oneshot::channel();
+                (Some(sender), Some(receiver))
+            }
+            false => (None, None),
+        };
         self.running.insert(
             job_id,
             ActiveJob {
@@ -131,6 +144,8 @@ impl JobRegistry {
                 read_bytes_by_guest_channel_sender,
                 keep_vm_running,
                 work_finished: false,
+                awaiting_inputs_commit,
+                committed_inputs_sender,
                 kind,
                 assignment_id: assignment_id.clone(),
                 abort,
@@ -150,7 +165,32 @@ impl JobRegistry {
                 channel_read_totals_watch,
                 keep_vm_running: keep_vm_running_updates,
             },
+            committed_inputs,
         }
+    }
+
+    fn deliver_inputs(&mut self, job_id: &str, paths: Vec<CachedPath>) -> bool {
+        let Some(job) = self.running.get_mut(job_id) else {
+            return false;
+        };
+        let Some(sender) = job.committed_inputs_sender.take() else {
+            return false;
+        };
+        job.awaiting_inputs_commit = false;
+        sender.send(paths).is_ok()
+    }
+
+    fn abort_awaiting_last_input(&mut self) -> Vec<String> {
+        let waiting: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, job)| job.awaiting_inputs_commit)
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        for job_id in &waiting {
+            self.finish(job_id);
+        }
+        waiting
     }
 
     pub(super) fn keep_vm_running(&self, job_id: &str, keep: bool) -> bool {
@@ -330,7 +370,7 @@ impl JobRegistry {
     fn running_assignments(&self) -> Vec<RunningAssignment> {
         self.running
             .values()
-            .filter(|j| !*j.abort.borrow())
+            .filter(|j| !*j.abort.borrow() && !j.awaiting_inputs_commit)
             .map(|j| RunningAssignment {
                 assignment_id: j.assignment_id.get(),
                 kind: j.kind.clone(),
@@ -442,6 +482,7 @@ impl WorkerJobs {
         kind: JobKind,
         assignment_id: String,
         cluster: Option<String>,
+        awaiting_inputs_commit: bool,
     ) -> Registered {
         self.writer.forget_reports(&job_id);
         let log = match kind {
@@ -450,9 +491,18 @@ impl WorkerJobs {
                 JobLog::open(&self.log_dir, &job_id, JOB_LOG_BUFFER_CAP)
             }
         };
-        self.registry
-            .lock()
-            .register(job_id, kind, assignment_id, cluster, log)
+        self.registry.lock().register(
+            job_id,
+            kind,
+            assignment_id,
+            cluster,
+            log,
+            awaiting_inputs_commit,
+        )
+    }
+
+    pub(super) fn deliver_inputs(&self, job_id: &str, paths: Vec<CachedPath>) -> bool {
+        self.registry.lock().deliver_inputs(job_id, paths)
     }
 
     #[cfg(feature = "exec")]
@@ -474,6 +524,7 @@ impl WorkerJobs {
             assignment_id,
             cluster,
             log,
+            false,
         );
         let updater = self.updater(
             job_id.clone(),
@@ -617,9 +668,17 @@ impl WorkerJobs {
         let mut registry = self.registry.lock();
         registry.close_guest_channels();
         let members = registry.abort_non_vm_members();
+        let waiting = registry.abort_awaiting_last_input();
         drop(registry);
+        for job_id in &waiting {
+            self.forget_job(job_id);
+        }
         self.recount_running_jobs();
-        debug!(members, "session ended; running jobs continue");
+        debug!(
+            members,
+            waiting = waiting.len(),
+            "session ended; running jobs continue"
+        );
     }
 }
 
@@ -661,6 +720,39 @@ mod tests {
         (WorkerJobs::new(&config, slot_usage), base)
     }
 
+    impl WorkerJobs {
+        fn register_waiting(&self, job_id: &str, assignment_id: &str) -> Registered {
+            self.register(
+                job_id.to_owned(),
+                JobKind::Build,
+                assignment_id.to_owned(),
+                None,
+                true,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_job_is_not_listed_in_running_jobs_until_its_inputs_are_committed() {
+        let (jobs, _base) = worker_jobs();
+        let _waiting = jobs.register_waiting("a", "as1");
+
+        assert_eq!(jobs.running_assignments(), vec![]);
+        assert!(jobs.deliver_inputs("a", vec![]));
+        assert_eq!(jobs.running_assignments().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_end_drops_waiting_jobs() {
+        let (jobs, _base) = worker_jobs();
+        let waiting = jobs.register_waiting("a", "as1");
+
+        jobs.end_session();
+
+        assert!(!jobs.registry.lock().runs("a"));
+        assert!(waiting.abort.is_aborted());
+    }
+
     #[test]
     fn a_reassigned_running_job_keeps_its_task_and_takes_the_new_assignment_id() {
         let (mut jobs, _done_rx) = registry();
@@ -670,6 +762,7 @@ mod tests {
             "dispatch-1".to_owned(),
             None,
             log(),
+            false,
         );
 
         assert_eq!(jobs.readopt("job-1", "dispatch-2"), Readoption::Readopted);
@@ -705,6 +798,7 @@ mod tests {
             "dispatch-1".to_owned(),
             None,
             log(),
+            false,
         );
         assert!(jobs.abort("job-1"));
 
@@ -726,6 +820,7 @@ mod tests {
             "dispatch-1".to_owned(),
             None,
             log(),
+            false,
         );
         let exec = jobs.register(
             "exec:y".to_owned(),
@@ -733,6 +828,7 @@ mod tests {
             "dispatch-2".to_owned(),
             None,
             log(),
+            false,
         );
 
         assert_eq!(jobs.abort_for_stop(true), 1);
@@ -754,6 +850,7 @@ mod tests {
             "dispatch-1".to_owned(),
             None,
             log(),
+            false,
         );
         let exec = jobs.register(
             "exec:y".to_owned(),
@@ -761,6 +858,7 @@ mod tests {
             "dispatch-2".to_owned(),
             None,
             log(),
+            false,
         );
 
         assert_eq!(jobs.abort_for_stop(false), 2);
@@ -778,6 +876,7 @@ mod tests {
             "dispatch-1".to_owned(),
             Some("a1".to_owned()),
             log(),
+            false,
         );
         let single = jobs.register(
             "build:y".to_owned(),
@@ -785,6 +884,7 @@ mod tests {
             "dispatch-2".to_owned(),
             None,
             log(),
+            false,
         );
 
         assert_eq!(jobs.abort_attempt("a1"), 1);
@@ -802,6 +902,7 @@ mod tests {
             "dispatch-1".to_owned(),
             None,
             log(),
+            false,
         );
         jobs.readopt("job-1", "dispatch-2");
 
@@ -820,12 +921,14 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
         let idle = jobs.register(
             "eval:y".to_owned(),
             JobKind::Flake,
             "dispatch-2".to_owned(),
             None,
+            false,
         );
         let mut job = std::pin::pin!(super::super::message_loop::until_aborted(
             std::future::pending(),
@@ -857,6 +960,7 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
 
         jobs.end_session();
@@ -879,18 +983,21 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
         let member = jobs.register(
             "build:y".to_owned(),
             JobKind::Build,
             "dispatch-2".to_owned(),
             Some("a1".to_owned()),
+            false,
         );
         let node = jobs.register(
             "exec:z".to_owned(),
             JobKind::Exec,
             "dispatch-3".to_owned(),
             Some("a2".to_owned()),
+            false,
         );
 
         jobs.end_session();
@@ -988,6 +1095,7 @@ mod tests {
             JobKind::Build,
             "dispatch-2".to_owned(),
             None,
+            false,
         );
 
         assert_eq!(
@@ -1008,6 +1116,7 @@ mod tests {
             "d-a".to_owned(),
             None,
             log(),
+            false,
         );
         let mut b = jobs.register(
             "exec:b".to_owned(),
@@ -1015,6 +1124,7 @@ mod tests {
             "d-b".to_owned(),
             None,
             log(),
+            false,
         );
         let data = |channel_id| GuestChannelCommand::Data {
             channel_id,
@@ -1048,6 +1158,7 @@ mod tests {
             "d-a".to_owned(),
             None,
             log(),
+            false,
         );
         let mut channel_read_totals_watch = job.exec_inbox.channel_read_totals_watch.clone();
         assert!(jobs.open_guest_channel("exec:a", 9, GuestChannelKind::Console, Some(1024)));
@@ -1070,8 +1181,20 @@ mod tests {
     #[tokio::test]
     async fn a_session_end_closes_the_channels_of_every_exec_job() {
         let (jobs, _base) = worker_jobs();
-        let mut a = jobs.register("exec:a".to_owned(), JobKind::Exec, "d-a".to_owned(), None);
-        let mut b = jobs.register("exec:b".to_owned(), JobKind::Exec, "d-b".to_owned(), None);
+        let mut a = jobs.register(
+            "exec:a".to_owned(),
+            JobKind::Exec,
+            "d-a".to_owned(),
+            None,
+            false,
+        );
+        let mut b = jobs.register(
+            "exec:b".to_owned(),
+            JobKind::Exec,
+            "d-b".to_owned(),
+            None,
+            false,
+        );
 
         jobs.end_session();
 

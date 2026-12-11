@@ -543,6 +543,7 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
         finished
             .done_tx
@@ -632,6 +633,7 @@ mod tests {
             JobKind::Build,
             "dispatch-1".to_owned(),
             None,
+            false,
         );
         let (mut sc, worker) = reconnected(worker).await;
         let stop = CancellationToken::new();
@@ -729,6 +731,7 @@ mod tests {
                     JobKind::Build,
                     format!("dispatch-{n}"),
                     None,
+                    false,
                 )
             })
             .collect();

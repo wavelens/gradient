@@ -130,8 +130,6 @@ async fn body_holds_the_nar(body: &NarPayload, cp: &CachedPath) -> bool {
         || holds_claimed_nar(body, cp).await
 }
 
-/// A download is staged where pushed NARs of the job are. A receiver without a staging store is
-/// keeping the body in memory.
 #[derive(Clone, Copy)]
 pub(crate) struct Staging<'a> {
     nars: &'a NarReceiver,
@@ -270,13 +268,19 @@ struct InputPrefetcher<'a> {
     drv_path: String,
     build_id: String,
     input_realisations: &'a [Realisation],
+    uncommitted_input_paths: &'a [String],
     updater: &'a JobUpdater,
     valid_paths: HashSet<String>,
     drv_files: HashMap<String, &'a [u8]>,
 }
 
 impl<'a> InputPrefetcher<'a> {
-    fn new(store: &'a LocalNixStore, task: &'a BuildSpec, updater: &'a JobUpdater) -> Self {
+    fn new(
+        store: &'a LocalNixStore,
+        task: &'a BuildSpec,
+        updater: &'a JobUpdater,
+        uncommitted_input_paths: &'a [String],
+    ) -> Self {
         let inline_build_drv = task
             .drv_bytes
             .as_deref()
@@ -292,6 +296,7 @@ impl<'a> InputPrefetcher<'a> {
             drv_path: task.drv_path.clone(),
             build_id: task.build_id.clone(),
             input_realisations: &task.input_realisations,
+            uncommitted_input_paths,
             updater,
             valid_paths: HashSet::new(),
             drv_files,
@@ -304,6 +309,7 @@ impl<'a> InputPrefetcher<'a> {
             drv_path: label.clone(),
             build_id: label,
             input_realisations: &[],
+            uncommitted_input_paths: &[],
             updater,
             valid_paths: HashSet::new(),
             drv_files: HashMap::new(),
@@ -353,14 +359,8 @@ impl<'a> InputPrefetcher<'a> {
             })
             .cloned()
             .collect();
-        let paths_to_import: Vec<String> = missing_cache_entries
-            .iter()
-            .map(|cp| cp.path.clone())
-            .chain(unlisted_missing_paths.iter().cloned())
-            .collect();
-
         let mut prefetched = Prefetched::default();
-        if !paths_to_import.is_empty() {
+        if !missing_cache_entries.is_empty() || !unlisted_missing_paths.is_empty() {
             prefetched = self
                 .fetch_closure_with_cached_paths(
                     missing_cache_entries,
@@ -369,7 +369,6 @@ impl<'a> InputPrefetcher<'a> {
                     progress,
                 )
                 .await?;
-            self.valid_paths.extend(paths_to_import);
         }
         self.write_missing_drvs(inline_drv_store_paths).await?;
         Ok(prefetched)
@@ -432,9 +431,6 @@ impl<'a> InputPrefetcher<'a> {
         }
     }
 
-    /// The target `.drv` is usually missing here because evaluation ran on another worker.
-    /// The fetch is pulling its whole reference chain too.
-    /// `add_to_store_nar` is rejecting a `.drv` whose declared references are absent locally.
     async fn ensure_self_drv_present(
         &mut self,
         progress: &mut Progress<impl ProgressSink>,
@@ -477,6 +473,7 @@ impl<'a> InputPrefetcher<'a> {
             );
         }
         wanted.extend(self.input_realisations.iter().map(|r| r.path.clone()));
+        wanted.retain(|path| !self.uncommitted_input_paths.contains(path));
 
         Ok(wanted)
     }
@@ -552,12 +549,14 @@ impl<'a> InputPrefetcher<'a> {
             .collect())
     }
 
-    async fn import_all(&self, results: Vec<(String, NarPayload, CachedPath)>) -> Result<usize> {
+    async fn import_all(
+        &self,
+        results: Vec<(String, NarPayload, CachedPath)>,
+    ) -> Result<Vec<String>> {
         let store = self.store;
         let downloads = self.updater.nar_recv.shared_downloads();
-        let total = results.len();
-        if total == 0 {
-            return Ok(0);
+        if results.is_empty() {
+            return Ok(Vec::new());
         }
 
         let download_paths: HashSet<String> = results.iter().map(|(p, _, _)| p.clone()).collect();
@@ -587,7 +586,7 @@ impl<'a> InputPrefetcher<'a> {
             .collect();
 
         let mut imports: FuturesUnordered<_> = FuturesUnordered::new();
-        let mut completed = 0usize;
+        let mut imported = Vec::new();
 
         loop {
             while !ready.is_empty() && imports.len() < PREFETCH_CONCURRENCY {
@@ -608,7 +607,6 @@ impl<'a> InputPrefetcher<'a> {
                 break;
             };
 
-            completed += 1;
             if let Err(e) = result {
                 error!(path = %path, error = ?e, "dep NAR import failed; aborting prefetch");
                 return Err(e.context(format!("prefetch import failed for {}", path)));
@@ -624,6 +622,7 @@ impl<'a> InputPrefetcher<'a> {
                     }
                 }
             }
+            imported.push(path);
         }
 
         if !pending_deps.is_empty() {
@@ -633,7 +632,7 @@ impl<'a> InputPrefetcher<'a> {
             );
         }
 
-        Ok(completed)
+        Ok(imported)
     }
 
     async fn run(
@@ -807,12 +806,14 @@ impl<'a> InputPrefetcher<'a> {
         );
 
         let mut import = self.updater.phase(JobPhase::NarImport);
-        let imported = clamp_to_u32(self.import_all(all_results).await?);
-        import.record(imported, fetched_bytes);
-        debug!(build_id = %self.build_id, imported, "prefetch complete");
+        let imported = self.import_all(all_results).await?;
+        let imported_count = clamp_to_u32(imported.len());
+        self.valid_paths.extend(imported);
+        import.record(imported_count, fetched_bytes);
+        debug!(build_id = %self.build_id, imported = imported_count, "prefetch complete");
 
         Ok(Prefetched {
-            paths: imported,
+            paths: imported_count,
             bytes: fetched_bytes,
         })
     }
@@ -1021,11 +1022,46 @@ pub async fn prefetch_inputs(
     updater: &mut JobUpdater,
 ) -> Result<Prefetched> {
     let mut progress = updater.build_progress(task.build_id.clone(), BuildProgressPhase::Prefetch);
-    let result = InputPrefetcher::new(store, task, updater)
+    let result = InputPrefetcher::new(store, task, updater, &[])
         .run(task, &mut progress)
         .await;
     progress.finish().await;
     result
+}
+
+pub async fn prefetch_committed_inputs(
+    store: &LocalNixStore,
+    task: &BuildSpec,
+    updater: &JobUpdater,
+    uncommitted_input_paths: &[String],
+) -> Result<Prefetched> {
+    InputPrefetcher::new(store, task, updater, uncommitted_input_paths)
+        .run(task, &mut Progress::silent())
+        .await
+}
+
+pub async fn fetch_missing_paths(
+    store: &LocalNixStore,
+    committed: Vec<CachedPath>,
+    updater: &JobUpdater,
+) -> Result<Prefetched> {
+    let paths: Vec<String> = committed.iter().map(|cp| cp.path.clone()).collect();
+    let present = store.query_valid_paths(&paths).await?;
+    let missing: Vec<CachedPath> = committed
+        .into_iter()
+        .filter(|cp| !present.contains(&cp.path))
+        .collect();
+    if missing.is_empty() {
+        return Ok(Prefetched::default());
+    }
+    InputPrefetcher::for_path(store, "committed inputs".to_owned(), updater)
+        .fetch_closure_with_cached_paths(
+            missing,
+            Vec::new(),
+            paths.into_iter().collect(),
+            &mut Progress::silent(),
+        )
+        .await
 }
 
 pub async fn ensure_path(
@@ -1452,7 +1488,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod multi_nar_tests {
+pub(crate) mod multi_nar_tests {
     #![allow(
         clippy::disallowed_methods,
         reason = "tests stand in for their peers by hand"
@@ -1479,10 +1515,10 @@ mod multi_nar_tests {
     use std::sync::Arc;
 
     const A_OUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a";
-    const B_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
-    const C_OUT: &str = "/nix/store/cccccccccccccccccccccccccccccccc-c";
+    pub(crate) const B_OUT: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b";
+    pub(crate) const C_OUT: &str = "/nix/store/cccccccccccccccccccccccccccccccc-c";
     const BIG_OUT: &str = "/nix/store/dddddddddddddddddddddddddddddddd-big";
-    const SMALL: usize = 10 * 1024;
+    pub(crate) const SMALL: usize = 10 * 1024;
     const BIG: usize = 2 * 1024 * 1024;
 
     #[derive(Default)]
@@ -1569,13 +1605,47 @@ mod multi_nar_tests {
     }
 
     #[derive(Default)]
-    struct FakeGradientServer {
+    pub(crate) struct FakeGradientServer {
         nars: HashMap<String, (CachedPath, Vec<u8>)>,
         corrupted: Mutex<HashSet<String>>,
         received: Mutex<Vec<ClientMessage>>,
     }
 
     impl FakeGradientServer {
+        pub(crate) async fn wait_for_message_condition(&self, condition: impl Fn(&Self) -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !condition(self) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the worker sent the awaited messages");
+        }
+
+        pub(crate) async fn expect_fetched(&self, paths: &[&str]) {
+            let mut expected: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            expected.sort();
+            self.wait_for_message_condition(|server| {
+                let mut fetched = server.nar_batch_request_paths();
+                fetched.extend(server.single_nar_transfers());
+                fetched.sort();
+                fetched == expected
+            })
+            .await;
+        }
+
+        pub(crate) fn build_started(&self) -> bool {
+            self.received.lock().iter().any(|msg| {
+                matches!(
+                    msg,
+                    ClientMessage::JobUpdate {
+                        update: gradient_wire::types::JobUpdateKind::Building { .. },
+                        ..
+                    }
+                )
+            })
+        }
+
         fn corrupt(&self, path: &str) {
             self.corrupted.lock().insert(path.to_owned());
         }
@@ -1588,7 +1658,7 @@ mod multi_nar_tests {
                 .count()
         }
 
-        fn cache_query_paths(&self) -> Vec<String> {
+        pub(crate) fn cache_query_paths(&self) -> Vec<String> {
             self.received
                 .lock()
                 .iter()
@@ -1693,7 +1763,10 @@ mod multi_nar_tests {
         }
     }
 
-    fn make_nar_with_cache_metadata(path: &str, contents: usize) -> (CachedPath, Vec<u8>) {
+    pub(crate) fn make_nar_with_cache_metadata(
+        path: &str,
+        contents: usize,
+    ) -> (CachedPath, Vec<u8>) {
         let nar = gradient_util::nar::single_file_nar(&vec![7u8; contents], false);
         let compressed = zstd::encode_all(nar.as_slice(), 0).unwrap();
         let cp = CachedPath {
@@ -1726,15 +1799,15 @@ mod multi_nar_tests {
         });
     }
 
-    struct PrefetchTestFixture {
+    pub(crate) struct PrefetchTestFixture {
         _dir: tempfile::TempDir,
-        store: LocalNixStore,
-        updater: JobUpdater,
-        server: Arc<FakeGradientServer>,
+        pub(crate) store: LocalNixStore,
+        pub(crate) updater: JobUpdater,
+        pub(crate) server: Arc<FakeGradientServer>,
         daemon: Arc<FakeDaemon>,
     }
 
-    async fn start_fake_daemon_and_updater(
+    pub(crate) async fn start_fake_daemon_and_updater(
         version: u16,
         entries: Vec<(CachedPath, Vec<u8>)>,
     ) -> PrefetchTestFixture {
@@ -1784,11 +1857,16 @@ mod multi_nar_tests {
         }
     }
 
-    fn store_path(hash_char: char, name: &str) -> String {
+    pub(crate) fn store_path(hash_char: char, name: &str) -> String {
         format!("/nix/store/{}-{name}", hash_char.to_string().repeat(32))
     }
 
-    fn drv_file(name: &str, output: &str, input_drvs: &[&str], sources: &[&str]) -> InlineDrvFile {
+    pub(crate) fn drv_file(
+        name: &str,
+        output: &str,
+        input_drvs: &[&str],
+        sources: &[&str],
+    ) -> InlineDrvFile {
         let quoted = |paths: &[&str]| -> Vec<String> {
             paths.iter().map(|path| format!("\"{path}\"")).collect()
         };
