@@ -10,6 +10,4 @@ use thiserror::Error;
 pub enum WorkerError {
     #[error("job aborted during flake input fetch")]
     FlakeInputFetchAborted,
-    #[error("store.has_path failed for {path}: {cause}")]
-    StoreHasPathFailed { path: String, cause: anyhow::Error },
 }

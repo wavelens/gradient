@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::stream::{FuturesUnordered, StreamExt as _};
+use futures::stream::{FuturesUnordered, StreamExt as _, TryStreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_util::store_path::nix_store_path;
 use gradient_wire::messages::{BuildSpec, CachedPath, CompressedNar, QueryMode, Realisation};
@@ -19,8 +19,7 @@ use gradient_wire::{
 use tracing::{debug, error, warn};
 
 use crate::count::clamp_to_u32;
-use crate::error::WorkerError;
-use crate::nix::store::LocalNixStore;
+use crate::nix::store::{LocalNixStore, referenced_store_paths};
 use crate::proto::compression::drv_closure_seeds_from_compressed_nar;
 use crate::proto::job::JobUpdater;
 use crate::proto::nar_daemon_import::{holds_claimed_nar, import_received_nar};
@@ -40,6 +39,17 @@ const PRESIGNED_RETRY_BASE: Duration = Duration::from_millis(500);
 pub struct Prefetched {
     pub paths: u32,
     pub bytes: u64,
+}
+
+impl std::ops::Add for Prefetched {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            paths: self.paths.saturating_add(other.paths),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -261,16 +271,30 @@ struct InputPrefetcher<'a> {
     build_id: String,
     input_realisations: &'a [Realisation],
     updater: &'a JobUpdater,
+    valid_paths: HashSet<String>,
+    drv_files: HashMap<String, &'a [u8]>,
 }
 
 impl<'a> InputPrefetcher<'a> {
     fn new(store: &'a LocalNixStore, task: &'a BuildSpec, updater: &'a JobUpdater) -> Self {
+        let inline_build_drv = task
+            .drv_bytes
+            .as_deref()
+            .map(|bytes| (nix_store_path(&task.drv_path), bytes));
+        let drv_files = task
+            .missing_drv_files
+            .iter()
+            .map(|file| (nix_store_path(&file.path), file.drv_bytes.as_slice()))
+            .chain(inline_build_drv)
+            .collect();
         Self {
             store,
             drv_path: task.drv_path.clone(),
             build_id: task.build_id.clone(),
             input_realisations: &task.input_realisations,
             updater,
+            valid_paths: HashSet::new(),
+            drv_files,
         }
     }
 
@@ -281,6 +305,130 @@ impl<'a> InputPrefetcher<'a> {
             build_id: label,
             input_realisations: &[],
             updater,
+            valid_paths: HashSet::new(),
+            drv_files: HashMap::new(),
+        }
+    }
+
+    async fn fetch_assignment_inputs(
+        &mut self,
+        task: &BuildSpec,
+        progress: &mut Progress<impl ProgressSink>,
+    ) -> Result<Prefetched> {
+        let inline_drv_store_paths = self.drv_file_references()?;
+        let mut spec_store_paths: HashSet<String> = task
+            .missing_input_paths
+            .iter()
+            .flat_map(|cp| {
+                std::iter::once(cp.path.clone()).chain(cp.references.clone().unwrap_or_default())
+            })
+            .collect();
+        for (path, references) in &inline_drv_store_paths {
+            spec_store_paths.insert(path.clone());
+            spec_store_paths.extend(references.iter().cloned());
+        }
+        self.valid_paths = self
+            .store
+            .query_valid_paths(&spec_store_paths.iter().cloned().collect::<Vec<_>>())
+            .await?;
+
+        let missing_cache_entries: Vec<CachedPath> = task
+            .missing_input_paths
+            .iter()
+            .filter(|cp| !self.valid_paths.contains(&cp.path))
+            .cloned()
+            .collect();
+        let build_spec_paths: HashSet<&str> = missing_cache_entries
+            .iter()
+            .map(|cp| cp.path.as_str())
+            .chain(self.drv_files.keys().map(String::as_str))
+            .collect();
+        // Bloom filter hits tell the server to skip all inputs already on this worker. False
+        // positives leave that input missing on the worker. The worker can request that input
+        // from the server cache in the same round.
+        let unlisted_missing_paths: Vec<String> = spec_store_paths
+            .iter()
+            .filter(|path| {
+                !self.valid_paths.contains(*path) && !build_spec_paths.contains(path.as_str())
+            })
+            .cloned()
+            .collect();
+        let paths_to_import: Vec<String> = missing_cache_entries
+            .iter()
+            .map(|cp| cp.path.clone())
+            .chain(unlisted_missing_paths.iter().cloned())
+            .collect();
+
+        let mut prefetched = Prefetched::default();
+        if !paths_to_import.is_empty() {
+            prefetched = self
+                .fetch_closure_with_cached_paths(
+                    missing_cache_entries,
+                    unlisted_missing_paths,
+                    spec_store_paths,
+                    progress,
+                )
+                .await?;
+            self.valid_paths.extend(paths_to_import);
+        }
+        self.write_missing_drvs(inline_drv_store_paths).await?;
+        Ok(prefetched)
+    }
+
+    fn drv_file_references(&self) -> Result<Vec<(String, Vec<String>)>> {
+        self.drv_files
+            .iter()
+            .map(|(path, bytes)| {
+                let drv =
+                    parse_drv(bytes).with_context(|| format!("parse .drv {path} for prefetch"))?;
+                Ok((path.clone(), referenced_store_paths(&drv)))
+            })
+            .collect()
+    }
+
+    async fn write_missing_drvs(
+        &mut self,
+        inline_drv_store_paths: Vec<(String, Vec<String>)>,
+    ) -> Result<()> {
+        let mut unwritten_drvs: Vec<(String, Vec<String>)> = inline_drv_store_paths
+            .into_iter()
+            .filter(|(path, _)| !self.valid_paths.contains(path))
+            .collect();
+        loop {
+            let (writable_drvs, waiting_drvs): (Vec<_>, Vec<_>) =
+                unwritten_drvs.into_iter().partition(|(_, references)| {
+                    references.iter().all(|r| self.valid_paths.contains(r))
+                });
+            if writable_drvs.is_empty() {
+                if !waiting_drvs.is_empty() {
+                    debug!(
+                        build_id = %self.build_id,
+                        drvs = waiting_drvs.len(),
+                        "inline drvs wait on missing references; the fallback prefetch fetches them"
+                    );
+                }
+                return Ok(());
+            }
+            let writes: Vec<_> = writable_drvs
+                .iter()
+                .map(|(path, _)| self.store.write_derivation(path, self.drv_files[path]))
+                .collect();
+            futures::stream::iter(writes)
+                .buffer_unordered(PREFETCH_CONCURRENCY)
+                .try_collect::<Vec<()>>()
+                .await?;
+            self.valid_paths
+                .extend(writable_drvs.into_iter().map(|(path, _)| path));
+            unwritten_drvs = waiting_drvs;
+        }
+    }
+
+    async fn read_drv(&self, drv_path: &str) -> Result<gradient_derivation::Derivation> {
+        match self.drv_files.get(&nix_store_path(drv_path)) {
+            Some(bytes) => {
+                parse_drv(bytes).with_context(|| format!("parse .drv {drv_path} for prefetch"))
+            }
+            None => read_local_drv(drv_path).await,
         }
     }
 
@@ -292,7 +440,9 @@ impl<'a> InputPrefetcher<'a> {
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<()> {
         let full_drv_path = nix_store_path(&self.drv_path);
-        if tokio::fs::try_exists(&full_drv_path).await.unwrap_or(false) {
+        if self.valid_paths.contains(&full_drv_path)
+            || tokio::fs::try_exists(&full_drv_path).await.unwrap_or(false)
+        {
             return Ok(());
         }
 
@@ -316,10 +466,10 @@ impl<'a> InputPrefetcher<'a> {
     }
 
     async fn enumerate_inputs(&self) -> Result<HashSet<String>> {
-        let drv = read_local_drv(&self.drv_path).await?;
+        let drv = self.read_drv(&self.drv_path).await?;
         let mut wanted: HashSet<String> = drv.input_sources.iter().cloned().collect();
         for input in &drv.input_derivations {
-            let input_drv = read_local_drv(&input.path).await?;
+            let input_drv = self.read_drv(&input.path).await?;
             wanted.extend(
                 input_drv
                     .requested_output_paths(&input.outputs)
@@ -332,18 +482,15 @@ impl<'a> InputPrefetcher<'a> {
     }
 
     async fn filter_missing(&self, wanted: HashSet<String>) -> Result<Vec<String>> {
-        let mut missing = Vec::new();
-        for p in wanted {
-            match self.store.has_path(&p).await {
-                Ok(true) => {}
-                Ok(false) => missing.push(p),
-                Err(e) => {
-                    error!(path = %p, error = %e, "store.has_path failed during prefetch; aborting build");
-                    return Err(WorkerError::StoreHasPathFailed { path: p, cause: e }.into());
-                }
-            }
-        }
-        Ok(missing)
+        let paths_to_check: Vec<String> = wanted
+            .into_iter()
+            .filter(|path| !self.valid_paths.contains(path))
+            .collect();
+        let present = self.store.query_valid_paths(&paths_to_check).await?;
+        Ok(paths_to_check
+            .into_iter()
+            .filter(|path| !present.contains(path))
+            .collect())
     }
 
     async fn query_and_split(
@@ -489,9 +636,17 @@ impl<'a> InputPrefetcher<'a> {
         Ok(completed)
     }
 
-    async fn run(&mut self, progress: &mut Progress<impl ProgressSink>) -> Result<Prefetched> {
+    async fn run(
+        &mut self,
+        task: &BuildSpec,
+        progress: &mut Progress<impl ProgressSink>,
+    ) -> Result<Prefetched> {
+        let mut prefetched = Prefetched::default();
+        if task.drv_bytes.is_some() {
+            prefetched = self.fetch_assignment_inputs(task, progress).await?;
+        }
         self.ensure_self_drv_present(progress).await?;
-        let prefetched = self.fetch_missing_inputs(progress).await?;
+        prefetched = prefetched + self.fetch_missing_inputs(progress).await?;
         self.store
             .register_realisations(self.input_realisations)
             .await
@@ -524,21 +679,40 @@ impl<'a> InputPrefetcher<'a> {
         initial_missing: Vec<String>,
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Prefetched> {
+        let queried = initial_missing.iter().cloned().collect();
+        self.fetch_closure_with_cached_paths(Vec::new(), initial_missing, queried, progress)
+            .await
+    }
+
+    async fn fetch_closure_with_cached_paths(
+        &mut self,
+        cached_paths: Vec<CachedPath>,
+        initial_missing: Vec<String>,
+        mut queried: HashSet<String>,
+        progress: &mut Progress<impl ProgressSink>,
+    ) -> Result<Prefetched> {
         const MAX_ITERATIONS: usize = 1024;
 
         debug!(
             build_id = %self.build_id,
+            known = cached_paths.len(),
             missing = initial_missing.len(),
             "prefetching missing paths from server cache (closure-expanding)"
         );
 
+        let asked: Vec<String> = cached_paths.iter().map(|cp| cp.path.clone()).collect();
+        let Classified {
+            mut by_url,
+            mut by_request,
+            uncached,
+        } = classify_cached_entries(&asked, cached_paths);
         let mut all_results: Vec<(String, NarPayload, CachedPath)> = Vec::new();
         let mut fetched_bytes = 0u64;
-        let mut queried: HashSet<String> = initial_missing.iter().cloned().collect();
         let mut to_query: Vec<String> = initial_missing;
+        to_query.extend(uncached);
         let mut iterations = 0usize;
 
-        while !to_query.is_empty() {
+        while !to_query.is_empty() || !by_url.is_empty() || !by_request.is_empty() {
             iterations += 1;
             if iterations > MAX_ITERATIONS {
                 warn!(
@@ -549,14 +723,22 @@ impl<'a> InputPrefetcher<'a> {
                 break;
             }
 
-            let (by_url, by_request) = self.query_and_split(to_query).await?;
+            if !to_query.is_empty() {
+                let (url, request) = self.query_and_split(std::mem::take(&mut to_query)).await?;
+                by_url.extend(url);
+                by_request.extend(request);
+            }
             progress.expect(
                 download_size(by_url.iter().chain(&by_request)),
                 clamp_to_u32(by_url.len() + by_request.len()),
             );
             let tally = progress.tally();
             let batch = progress
-                .during(self.fetch_round(by_url, by_request, &tally))
+                .during(self.fetch_round(
+                    std::mem::take(&mut by_url),
+                    std::mem::take(&mut by_request),
+                    &tally,
+                ))
                 .await?;
             fetched_bytes += payload_bytes(&batch).await;
 
@@ -606,30 +788,14 @@ impl<'a> InputPrefetcher<'a> {
 
             all_results.extend(batch);
 
-            let mut next_batch = Vec::with_capacity(refs.len());
-            for r in refs {
-                match self.store.has_path(&r).await {
-                    Ok(true) => {
-                        tracing::trace!(path = %r, "closure walk: ref already in local store");
-                        queried.insert(r);
-                    }
-                    Ok(false) => {
-                        tracing::trace!(path = %r, "closure walk: ref missing locally, queuing");
-                        queried.insert(r.clone());
-                        next_batch.push(r);
-                    }
-                    Err(e) => {
-                        error!(
-                            path = %r,
-                            error = %e,
-                            "store.has_path failed during closure expansion; aborting build"
-                        );
-                        return Err(WorkerError::StoreHasPathFailed { path: r, cause: e }.into());
-                    }
-                }
-            }
-
-            to_query = next_batch;
+            let refs: Vec<String> = refs.into_iter().collect();
+            let present = self.store.query_valid_paths(&refs).await?;
+            queried.extend(refs.iter().cloned());
+            to_query = refs.into_iter().filter(|r| !present.contains(r)).collect();
+            tracing::trace!(
+                missing = to_query.len(),
+                "closure walk: refs missing locally"
+            );
         }
 
         let total_queried = all_results.len();
@@ -831,11 +997,6 @@ async fn import_missing_nar(
     nar: NarPayload,
     meta: &CachedPath,
 ) -> Result<()> {
-    if store.has_path(path).await? {
-        debug!(%path, "another job imported the path meanwhile");
-        return Ok(());
-    }
-
     import_received_nar(store, path, nar, meta)
         .await
         .inspect_err(|e| {
@@ -861,7 +1022,7 @@ pub async fn prefetch_inputs(
 ) -> Result<Prefetched> {
     let mut progress = updater.build_progress(task.build_id.clone(), BuildProgressPhase::Prefetch);
     let result = InputPrefetcher::new(store, task, updater)
-        .run(&mut progress)
+        .run(task, &mut progress)
         .await;
     progress.finish().await;
     result
@@ -1300,10 +1461,12 @@ mod multi_nar_tests {
     use super::*;
     use crate::proto::job::tests::make_updater;
     use bytes::Bytes;
+    use gradient_test_support::content_address_and_store_path::compute_derivation_store_path_and_text_content_address;
     use gradient_test_support::prelude::{MockProtoServer, MockServerConn};
     use gradient_util::sync::Mutex;
     use gradient_wire::JOB_LIMITS_SINCE;
     use gradient_wire::messages::{ClientMessage, CompressedNar, ServerMessage};
+    use gradient_wire::types::InlineDrvFile;
     use gradient_worker_client::correlation::deliver_cache_reply;
     use gradient_worker_client::nar::sha256_nix32;
     use harmonia_protocol::daemon::{
@@ -1311,7 +1474,7 @@ mod multi_nar_tests {
         ResultLogExt as _, TrustLevel,
     };
     use harmonia_protocol::valid_path_info::ValidPathInfo;
-    use harmonia_store_path::{StoreDir, StorePath};
+    use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
     use std::pin::Pin;
     use std::sync::Arc;
 
@@ -1322,7 +1485,23 @@ mod multi_nar_tests {
     const SMALL: usize = 10 * 1024;
     const BIG: usize = 2 * 1024 * 1024;
 
-    struct RecordingDaemonConnection(Arc<Mutex<HashSet<String>>>);
+    #[derive(Default)]
+    struct FakeDaemon {
+        valid: Mutex<HashSet<String>>,
+        ops: Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeDaemon {
+        fn record(&self, op: &'static str) {
+            self.ops.lock().push(op);
+        }
+
+        fn count(&self, op: &str) -> usize {
+            self.ops.lock().iter().filter(|seen| **seen == op).count()
+        }
+    }
+
+    struct RecordingDaemonConnection(Arc<FakeDaemon>);
 
     impl HandshakeDaemonStore for RecordingDaemonConnection {
         type Store = Self;
@@ -1345,7 +1524,23 @@ mod multi_nar_tests {
             &'a mut self,
             path: &'a StorePath,
         ) -> impl ResultLog<Output = DaemonResult<bool>> + Send + 'a {
-            std::future::ready(Ok(self.0.lock().contains(&path.to_string()))).empty_logs()
+            self.0.record("is_valid_path");
+            std::future::ready(Ok(self.0.valid.lock().contains(&path.to_string()))).empty_logs()
+        }
+
+        fn query_valid_paths<'a>(
+            &'a mut self,
+            paths: &'a StorePathSet,
+            _substitute: bool,
+        ) -> impl ResultLog<Output = DaemonResult<StorePathSet>> + Send + 'a {
+            self.0.record("query_valid_paths");
+            let valid = self.0.valid.lock();
+            let found = paths
+                .iter()
+                .filter(|path| valid.contains(&path.to_string()))
+                .cloned()
+                .collect();
+            std::future::ready(Ok(found)).empty_logs()
         }
 
         fn add_to_store_nar<'s, 'r, 'i, R>(
@@ -1360,11 +1555,12 @@ mod multi_nar_tests {
             's: 'r,
             'i: 'r,
         {
-            let imported = Arc::clone(&self.0);
+            self.0.record("add_to_store_nar");
+            let daemon = Arc::clone(&self.0);
             async move {
                 let mut nar = Vec::new();
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut source, &mut nar).await;
-                imported.lock().insert(info.path.to_string());
+                daemon.valid.lock().insert(info.path.to_string());
                 Ok(())
             }
             .empty_logs()
@@ -1390,6 +1586,18 @@ mod multi_nar_tests {
                 .iter()
                 .filter(|msg| msg.variant_name() == variant)
                 .count()
+        }
+
+        fn cache_query_paths(&self) -> Vec<String> {
+            self.received
+                .lock()
+                .iter()
+                .filter_map(|msg| match msg {
+                    ClientMessage::CacheQuery { paths, .. } => Some(paths.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
         }
 
         fn nar_batch_request_paths(&self) -> Vec<String> {
@@ -1518,22 +1726,26 @@ mod multi_nar_tests {
         });
     }
 
+    struct PrefetchTestFixture {
+        _dir: tempfile::TempDir,
+        store: LocalNixStore,
+        updater: JobUpdater,
+        server: Arc<FakeGradientServer>,
+        daemon: Arc<FakeDaemon>,
+    }
+
     async fn start_fake_daemon_and_updater(
         version: u16,
         entries: Vec<(CachedPath, Vec<u8>)>,
-    ) -> (
-        tempfile::TempDir,
-        LocalNixStore,
-        JobUpdater,
-        Arc<FakeGradientServer>,
-    ) {
+    ) -> PrefetchTestFixture {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let imported = Arc::new(Mutex::new(HashSet::new()));
+        let daemon = Arc::new(FakeDaemon::default());
+        let serving = Arc::clone(&daemon);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let handler = RecordingDaemonConnection(Arc::clone(&imported));
+                let handler = RecordingDaemonConnection(Arc::clone(&serving));
                 tokio::spawn(async move {
                     let (read, write) = tokio::io::split(stream);
                     let _ = harmonia_daemon::server::Builder::new()
@@ -1563,7 +1775,165 @@ mod multi_nar_tests {
             gradient_storage::PartialStore::new(dir.path().join("nar-partial")).unwrap(),
         );
         forward_worker_messages(reader, &updater);
-        (dir, store, updater, fake)
+        PrefetchTestFixture {
+            _dir: dir,
+            store,
+            updater,
+            server: fake,
+            daemon,
+        }
+    }
+
+    fn store_path(hash_char: char, name: &str) -> String {
+        format!("/nix/store/{}-{name}", hash_char.to_string().repeat(32))
+    }
+
+    fn drv_file(name: &str, output: &str, input_drvs: &[&str], sources: &[&str]) -> InlineDrvFile {
+        let quoted = |paths: &[&str]| -> Vec<String> {
+            paths.iter().map(|path| format!("\"{path}\"")).collect()
+        };
+        let inputs: Vec<String> = quoted(input_drvs)
+            .into_iter()
+            .map(|path| format!("({path},[\"out\"])"))
+            .collect();
+        let text = format!(
+            r#"Derive([("out","{output}","","")],[{}],[{}],"x86_64-linux","/bin/sh",[],[("name","{name}")])"#,
+            inputs.join(","),
+            quoted(sources).join(",")
+        );
+        let references: Vec<String> = input_drvs
+            .iter()
+            .chain(sources)
+            .map(|path| (*path).to_owned())
+            .collect();
+        let path = compute_derivation_store_path_and_text_content_address(
+            &format!("{name}.drv"),
+            text.as_bytes(),
+            &references,
+        )
+        .store_path;
+        InlineDrvFile {
+            path,
+            drv_bytes: text.into_bytes(),
+        }
+    }
+
+    fn assignment(
+        drv: &InlineDrvFile,
+        missing_input_paths: Vec<CachedPath>,
+        missing_drv_files: Vec<InlineDrvFile>,
+    ) -> BuildSpec {
+        BuildSpec {
+            build_id: "build-1".to_owned(),
+            drv_path: drv.path.clone(),
+            drv_bytes: Some(drv.drv_bytes.clone()),
+            missing_input_paths,
+            missing_drv_files,
+            ..BuildSpec::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_5_level_input_closure_arrives_in_one_round() {
+        let levels: Vec<String> = ['1', '2', '3', '4', '5']
+            .iter()
+            .map(|c| store_path(*c, &format!("level-{c}")))
+            .collect();
+        let entries: Vec<(CachedPath, Vec<u8>)> = levels
+            .iter()
+            .enumerate()
+            .map(|(depth, path)| {
+                let (mut cp, data) = make_nar_with_cache_metadata(path, SMALL);
+                cp.references = Some(levels[..depth].last().cloned().into_iter().collect());
+                (cp, data)
+            })
+            .collect();
+        let dependency = drv_file("dependency", &levels[4], &[], &[]);
+        let target = drv_file(
+            "target",
+            &store_path('9', "target"),
+            &[&dependency.path],
+            &[],
+        );
+        let task = assignment(
+            &target,
+            entries.iter().map(|(cp, _)| cp.clone()).collect(),
+            vec![dependency],
+        );
+        let mut fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+
+        prefetch_inputs(&fixture.store, &task, &mut fixture.updater)
+            .await
+            .unwrap();
+
+        assert_eq!(fixture.server.count("CacheQuery"), 0);
+        assert_eq!(fixture.daemon.count("query_valid_paths"), 1);
+        assert_eq!(fixture.daemon.count("is_valid_path"), 0);
+        assert!(fixture.store.has_path(&task.drv_path).await.unwrap());
+        for level in &levels {
+            assert!(
+                fixture.store.has_path(level).await.unwrap(),
+                "{level} imported"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bloom_false_positive_falls_back_to_a_cache_query() {
+        let source = make_nar_with_cache_metadata(A_OUT, SMALL);
+        let entries = vec![source.clone(), make_nar_with_cache_metadata(C_OUT, SMALL)];
+        let dependency = drv_file("dependency", C_OUT, &[], &[]);
+        let target = drv_file(
+            "target",
+            &store_path('9', "target"),
+            &[&dependency.path],
+            &[A_OUT],
+        );
+        let task = assignment(&target, vec![source.0], vec![dependency]);
+        let mut fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+
+        prefetch_inputs(&fixture.store, &task, &mut fixture.updater)
+            .await
+            .unwrap();
+
+        assert_eq!(fixture.server.cache_query_paths(), vec![C_OUT.to_owned()]);
+        assert!(fixture.store.has_path(C_OUT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_missing_closure_reference_is_fetched_before_the_path_that_needs_it() {
+        let (mut top, top_data) = make_nar_with_cache_metadata(B_OUT, SMALL);
+        top.references = Some(vec![C_OUT.to_owned()]);
+        let entries = vec![
+            (top.clone(), top_data),
+            make_nar_with_cache_metadata(C_OUT, SMALL),
+        ];
+        let target = drv_file("target", &store_path('9', "target"), &[], &[B_OUT]);
+        let task = assignment(&target, vec![top], Vec::new());
+        let mut fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+
+        prefetch_inputs(&fixture.store, &task, &mut fixture.updater)
+            .await
+            .unwrap();
+
+        assert_eq!(fixture.server.cache_query_paths(), vec![C_OUT.to_owned()]);
+        assert!(fixture.store.has_path(C_OUT).await.unwrap());
+        assert!(fixture.store.has_path(&task.drv_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_older_server_keeps_the_depth_round_prefetch() {
+        let target = drv_file("target", &store_path('9', "target"), &[], &[]);
+        let task = BuildSpec {
+            drv_bytes: None,
+            ..assignment(&target, Vec::new(), Vec::new())
+        };
+        let mut fixture = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, Vec::new()).await;
+
+        let prefetched = prefetch_inputs(&fixture.store, &task, &mut fixture.updater).await;
+
+        assert!(prefetched.is_err(), "the server cache holds no target drv");
+        assert_eq!(fixture.server.cache_query_paths(), vec![task.drv_path]);
     }
 
     #[tokio::test]
@@ -1574,8 +1944,13 @@ mod multi_nar_tests {
             make_nar_with_cache_metadata(C_OUT, SMALL),
             make_nar_with_cache_metadata(BIG_OUT, BIG),
         ];
-        let (_dir, store, updater, server) =
-            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+        let PrefetchTestFixture {
+            _dir,
+            store,
+            updater,
+            server,
+            ..
+        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
         let wanted = [A_OUT, B_OUT, C_OUT, BIG_OUT].map(str::to_owned).to_vec();
 
         pull_cached(&store, wanted.clone(), &updater).await.unwrap();
@@ -1595,8 +1970,13 @@ mod multi_nar_tests {
             make_nar_with_cache_metadata(B_OUT, SMALL),
         ];
         let wanted: Vec<CachedPath> = entries.iter().map(|(cp, _)| cp.clone()).collect();
-        let (_dir, store, updater, server) =
-            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
+        let PrefetchTestFixture {
+            _dir,
+            store,
+            updater,
+            server,
+            ..
+        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, entries).await;
         let prefetcher = InputPrefetcher::for_path(&store, "bundle".to_owned(), &updater);
         let tally = Progress::silent().tally();
 
@@ -1640,8 +2020,13 @@ mod multi_nar_tests {
         assert!(verified[B_OUT].is_err());
         assert!(verified[C_OUT].is_ok());
 
-        let (_dir, store, updater, server) =
-            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(b, b_data), (c, c_data)]).await;
+        let PrefetchTestFixture {
+            _dir,
+            store,
+            updater,
+            server,
+            ..
+        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(b, b_data), (c, c_data)]).await;
         server.corrupt(B_OUT);
 
         pull_cached(&store, vec![B_OUT.to_owned(), C_OUT.to_owned()], &updater)
@@ -1659,8 +2044,13 @@ mod multi_nar_tests {
             make_nar_with_cache_metadata(A_OUT, SMALL),
             make_nar_with_cache_metadata(B_OUT, SMALL),
         ];
-        let (_dir, store, updater, server) =
-            start_fake_daemon_and_updater(JOB_LIMITS_SINCE - 1, entries).await;
+        let PrefetchTestFixture {
+            _dir,
+            store,
+            updater,
+            server,
+            ..
+        } = start_fake_daemon_and_updater(JOB_LIMITS_SINCE - 1, entries).await;
 
         pull_cached(&store, vec![A_OUT.to_owned(), B_OUT.to_owned()], &updater)
             .await

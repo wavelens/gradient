@@ -8,7 +8,7 @@
 //! The guard is discarding the connection unless the op returned cleanly.
 //! A recycled mid-protocol socket would surface as `serialised integer N is too large`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -17,13 +17,16 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt as _};
+use gradient_derivation::{Derivation, parse_drv};
 use gradient_sources::StoreDaemonError;
+use gradient_util::nar::single_file_nar;
 use gradient_util::store_path::strip_store_prefix;
 use gradient_util::sync::Mutex;
+use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use harmonia_protocol::valid_path_info::{UnkeyedValidPathInfo, ValidPathInfo};
 use harmonia_store_content_address::{ContentAddress, make_store_path_from_ca};
 use harmonia_store_derivation::realisation::{DrvOutput, Realisation, UnkeyedRealisation};
-use harmonia_store_path::{StoreDir, StorePath, StorePathName};
+use harmonia_store_path::{StoreDir, StorePath, StorePathName, StorePathSet};
 use harmonia_store_remote::DaemonStore as _;
 use harmonia_store_remote::pool::{ConnectionPool, PoolConfig, PooledConnectionGuard};
 use harmonia_utils_hash::{Algorithm, Hash};
@@ -183,6 +186,38 @@ impl LocalNixStore {
             .map_err(|e| anyhow::anyhow!("is_valid_path failed for {store_path}: {e}"))
     }
 
+    pub async fn query_valid_paths(&self, store_paths: &[String]) -> Result<HashSet<String>> {
+        if store_paths.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let caller_path_by_store_path: BTreeMap<StorePath, &String> = store_paths
+            .iter()
+            .map(|path| Ok((parse_store_path(path)?, path)))
+            .collect::<Result<_>>()?;
+        let asked: StorePathSet = caller_path_by_store_path.keys().cloned().collect();
+
+        let (_permit, mut guard) = self.acquire_lookup_permit_and_connection().await?;
+        let valid = DaemonStallClock::start()
+            .run_with_stall_timeout(
+                guard
+                    .execute(|client| async move { client.query_valid_paths(&asked, false).await }),
+            )
+            .await
+            .context("query_valid_paths")?
+            .map_err(|e| anyhow::anyhow!("query_valid_paths failed: {e}"))?;
+        Ok(valid
+            .iter()
+            .filter_map(|path| caller_path_by_store_path.get(path))
+            .map(|path| (*path).clone())
+            .collect())
+    }
+
+    pub async fn write_derivation(&self, drv_path: &str, drv_bytes: &[u8]) -> Result<()> {
+        let nar = single_file_nar(drv_bytes, false);
+        let info = build_text_drv_valid_path_info(drv_path, drv_bytes, &nar)?;
+        self.import_nar(&info, nar.as_slice()).await
+    }
+
     pub async fn local_store_valid_path_hashes(&self) -> Result<Vec<String>> {
         let mut guard = self.acquire().await?;
         let paths = DaemonStallClock::start()
@@ -332,6 +367,52 @@ fn parse_store_path(path: &str) -> Result<StorePath> {
     })
 }
 
+pub(crate) fn referenced_store_paths(drv: &Derivation) -> Vec<String> {
+    drv.input_derivations
+        .iter()
+        .map(|input| input.path.clone())
+        .chain(drv.input_sources.iter().cloned())
+        .collect()
+}
+
+fn build_text_drv_valid_path_info(
+    drv_path: &str,
+    drv_bytes: &[u8],
+    nar: &[u8],
+) -> Result<ValidPathInfo> {
+    let path = parse_store_path(drv_path)?;
+    let drv =
+        parse_drv(drv_bytes).with_context(|| format!("parse {drv_path} to find its references"))?;
+    let references: StorePathSet = referenced_store_paths(&drv)
+        .iter()
+        .map(|reference| parse_store_path(reference))
+        .collect::<Result<_>>()?;
+    let ca = ContentAddress::Text(harmonia_utils_hash::Sha256::digest(drv_bytes));
+    let computed = path_for(path.name().as_ref(), &ca, &references)?;
+    anyhow::ensure!(
+        computed == path,
+        "The text of {drv_path} does not match its store path: its text and references hash to {computed}"
+    );
+    let nar_hash = Hash::new(Algorithm::SHA256, &Sha256::digest(nar))
+        .try_into()
+        .map_err(|e| anyhow::anyhow!("nar hash: {e}"))?;
+
+    Ok(ValidPathInfo {
+        path,
+        info: UnkeyedValidPathInfo {
+            deriver: None,
+            nar_hash,
+            references,
+            registration_time: None,
+            nar_size: nar.len() as u64,
+            ultimate: false,
+            signatures: BTreeSet::new(),
+            ca: Some(ca),
+            store_dir: StoreDir::default(),
+        },
+    })
+}
+
 fn daemon_realisation(realisation: &WireRealisation) -> Result<Realisation> {
     Ok(Realisation {
         key: DrvOutput {
@@ -441,7 +522,7 @@ mod tests {
     use super::*;
     use harmonia_protocol::daemon::{
         DaemonResult, DaemonStore, FutureResultExt as _, HandshakeDaemonStore, ResultLog,
-        TrustLevel,
+        ResultLogExt as _, TrustLevel,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -525,6 +606,137 @@ mod tests {
             imported = import => imported,
             never = writer => match never {},
         }
+    }
+
+    struct DaemonRecordingImports(Arc<Mutex<Vec<ValidPathInfo>>>);
+
+    impl HandshakeDaemonStore for DaemonRecordingImports {
+        type Store = Self;
+
+        fn handshake(self) -> impl ResultLog<Output = DaemonResult<Self>> + Send {
+            std::future::ready(Ok(self)).empty_logs()
+        }
+    }
+
+    impl DaemonStore for DaemonRecordingImports {
+        fn trust_level(&self) -> Option<TrustLevel> {
+            None
+        }
+
+        fn shutdown(&mut self) -> impl Future<Output = DaemonResult<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+
+        fn add_to_store_nar<'s, 'r, 'i, R>(
+            &'s mut self,
+            info: &'i ValidPathInfo,
+            mut source: R,
+            _repair: bool,
+            _dont_check_sigs: bool,
+        ) -> Pin<Box<dyn ResultLog<Output = DaemonResult<()>> + Send + 'r>>
+        where
+            R: tokio::io::AsyncBufRead + Send + Unpin + 'r,
+            's: 'r,
+            'i: 'r,
+        {
+            let imported = Arc::clone(&self.0);
+            async move {
+                let mut nar = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut source, &mut nar).await;
+                imported.lock().push(info.clone());
+                Ok(())
+            }
+            .empty_logs()
+            .boxed_result()
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "tests stand in for their peers by hand"
+    )]
+    async fn store_recording_imports() -> (
+        tempfile::TempDir,
+        LocalNixStore,
+        Arc<Mutex<Vec<ValidPathInfo>>>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let imported = Arc::new(Mutex::new(Vec::new()));
+        let recording = Arc::clone(&imported);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = DaemonRecordingImports(Arc::clone(&recording));
+                tokio::spawn(async move {
+                    let (read, write) = tokio::io::split(stream);
+                    let _ = harmonia_daemon::server::Builder::new()
+                        .set_store_dir(StoreDir::default())
+                        .serve_connection(read, write, handler)
+                        .await;
+                });
+            }
+        });
+        let store = LocalNixStore::connect_at(socket.to_str().unwrap(), 2).unwrap();
+        (dir, store, imported)
+    }
+
+    const INPUT_DRV: &str = "/nix/store/dddddddddddddddddddddddddddddddd-input.drv";
+    const SOURCE: &str = "/nix/store/ssssssssssssssssssssssssssssssss-source";
+
+    fn target_drv_text() -> String {
+        format!(
+            r#"Derive([("out","/nix/store/99999999999999999999999999999999-target","","")],[("{INPUT_DRV}",["out"])],["{SOURCE}"],"x86_64-linux","/bin/sh",[],[("name","target")])"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_written_derivation_is_text_addressed_with_its_inputs_as_references() {
+        let text = target_drv_text();
+        let expected = gradient_test_support::content_address_and_store_path::compute_derivation_store_path_and_text_content_address(
+            "target.drv",
+            text.as_bytes(),
+            &[INPUT_DRV.to_owned(), SOURCE.to_owned()],
+        );
+        let (_dir, store, imported) = store_recording_imports().await;
+
+        store
+            .write_derivation(&expected.store_path, text.as_bytes())
+            .await
+            .unwrap();
+
+        let imported = imported.lock();
+        let [info] = imported.as_slice() else {
+            panic!("one import, got {}", imported.len());
+        };
+        assert_eq!(
+            info.info.store_dir.display(&info.path).to_string(),
+            expected.store_path
+        );
+        assert_eq!(
+            info.info.ca.map(|ca| ca.to_string()),
+            Some(expected.content_address)
+        );
+        let references: Vec<String> = info
+            .info
+            .references
+            .iter()
+            .map(|r| info.info.store_dir.display(r).to_string())
+            .collect();
+        assert_eq!(references, vec![INPUT_DRV.to_owned(), SOURCE.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn a_derivation_whose_text_does_not_match_its_path_is_refused() {
+        let (_dir, store, imported) = store_recording_imports().await;
+        let wrong_path = "/nix/store/wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww-target.drv";
+
+        let written = store
+            .write_derivation(wrong_path, target_drv_text().as_bytes())
+            .await;
+
+        assert!(written.is_err());
+        assert!(imported.lock().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
