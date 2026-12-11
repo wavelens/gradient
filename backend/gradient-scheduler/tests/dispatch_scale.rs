@@ -184,6 +184,7 @@ fn create_job_tracker_with_pending_builds(
                     max_silent_secs: None,
                     build_cores: None,
                     input_realisations: Vec::new(),
+                    ..Default::default()
                 },
                 requirement: BuildRequirement {
                     architecture: architecture.into(),

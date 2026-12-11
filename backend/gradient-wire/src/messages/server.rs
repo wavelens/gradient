@@ -23,6 +23,10 @@ pub struct FailedPeer {
 
 #[derive(Proto, Debug, Clone, PartialEq)]
 #[proto(oldest = 66)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "AssignJob is a common server message. Boxing its job can only move the allocation."
+)]
 pub enum ServerMessage {
     AuthChallenge {
         peers: Vec<String>,

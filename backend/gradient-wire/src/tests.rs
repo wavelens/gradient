@@ -1597,3 +1597,31 @@ fn upload_outputs_round_trip_from_job_limits_since() {
     assert_eq!(results.variant_name(), "UploadPathResults");
     assert!(WireMessage::is_bulk(&upload));
 }
+
+#[test]
+fn build_spec_closure_fields_round_trip_at_job_limits_version_and_are_dropped_below() {
+    use crate::JOB_LIMITS_SINCE;
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::types::{BuildSpec, CachedPath, InlineDrvFile};
+
+    let spec = BuildSpec {
+        drv_path: "/nix/store/a.drv".into(),
+        drv_bytes: Some(b"Derive([])".to_vec()),
+        missing_input_paths: vec![CachedPath {
+            path: "/nix/store/b-in".into(),
+            ..Default::default()
+        }],
+        missing_drv_files: vec![InlineDrvFile {
+            path: "/nix/store/c.drv".into(),
+            drv_bytes: b"Derive([c])".to_vec(),
+        }],
+        ..Default::default()
+    };
+    let at = |version| from_bytes::<BuildSpec>(to_bytes(&spec, version).unwrap(), version).unwrap();
+
+    assert_eq!(at(JOB_LIMITS_SINCE), spec);
+    let old = at(JOB_LIMITS_SINCE - 1);
+    assert_eq!(old.drv_bytes, None);
+    assert!(old.missing_input_paths.is_empty());
+    assert!(old.missing_drv_files.is_empty());
+}

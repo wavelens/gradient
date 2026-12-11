@@ -201,6 +201,7 @@ mod tests {
                     max_silent_secs: None,
                     build_cores: None,
                     input_realisations: Vec::new(),
+                    ..Default::default()
                 },
                 requirement: gradient_wire::types::BuildRequirement {
                     architecture: "x86_64-linux".into(),

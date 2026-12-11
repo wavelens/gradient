@@ -761,6 +761,7 @@ impl BuildAssignMaps {
                     .get(&shared_build.derivation)
                     .cloned()
                     .unwrap_or_default(),
+                ..Default::default()
             },
             requirement,
         };

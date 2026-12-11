@@ -281,6 +281,7 @@ mod tests {
             max_silent_secs: None,
             build_cores: None,
             input_realisations: Vec::new(),
+            ..Default::default()
         }
     }
 

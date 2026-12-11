@@ -24,6 +24,10 @@ pub use crate::exec::*;
 pub use crate::port_ranges::*;
 
 #[derive(Proto, Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Build jobs are the common case. Boxing a `Job::Build` can only move the allocation."
+)]
 pub enum Job {
     Flake(Box<FlakeJob>),
     Build(BuildJob),
@@ -176,6 +180,18 @@ pub struct BuildSpec {
     pub max_silent_secs: Option<u64>,
     pub build_cores: Option<u32>,
     pub input_realisations: Vec<Realisation>,
+    #[proto(75, default)]
+    pub drv_bytes: Option<Vec<u8>>,
+    #[proto(75, default)]
+    pub missing_input_paths: Vec<CachedPath>,
+    #[proto(75, default)]
+    pub missing_drv_files: Vec<InlineDrvFile>,
+}
+
+#[derive(Proto, Debug, Clone, PartialEq, Default)]
+pub struct InlineDrvFile {
+    pub path: String,
+    pub drv_bytes: Vec<u8>,
 }
 
 #[derive(Proto, Debug, Clone, Copy, PartialEq, Eq)]

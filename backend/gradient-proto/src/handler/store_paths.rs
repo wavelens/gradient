@@ -682,6 +682,7 @@ mod tests {
                         output: "out".into(),
                         path: format!("/nix/store/{S}-dep"),
                     }],
+                    ..Default::default()
                 },
                 requirement: Default::default(),
             }),
