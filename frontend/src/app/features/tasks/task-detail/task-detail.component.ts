@@ -130,6 +130,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   private entryPointsAppending = false;
   // Pin the newest evaluation on first load. Live updates don't move the selection.
   selectedId = signal<string | null>(null);
+  private evaluationIdToSelect?: string;
   starting = signal(false);
   runDialogOpen = signal(false);
   runScopeChoice = signal<RunDialogStartChoice>('latest-commit');
@@ -339,6 +340,12 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       this.task.set(task);
       this.crumbs.rememberTask(this.projectName, this.taskName, task.display_name);
     }
+    const opened = this.evaluationIdToSelect;
+    if (opened && task.last_evaluations.some(e => e.id === opened)) {
+      this.evaluationIdToSelect = undefined;
+      this.selectEvaluation(opened);
+      return;
+    }
     const newest = task.last_evaluations[0]?.id;
     if (newest && !this.selectedId()) this.selectedId.set(newest);
     // The entry-point page walks the graph for stale histograms; on live pings
@@ -374,6 +381,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   }
 
   select(evaluation: EvaluationSummary): void {
+    this.evaluationIdToSelect = undefined;
     this.selectEvaluation(evaluation.id);
   }
 
@@ -503,7 +511,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
     this.tasksService.startEvaluation(this.projectName, this.taskName, request).pipe(
       filter(() => !this.destroyRef.destroyed),
       switchMap((evaluation) => {
-        this.selectEvaluation(evaluation.id);
+        this.evaluationIdToSelect = evaluation.id;
         return this.requestTaskDetailsIfNoNewerRequestApplied().pipe(catchError(() => of(null)));
       }),
       finalize(() => this.starting.set(false)),
@@ -558,7 +566,7 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
 
   private openNewEvaluation(id: string): void {
     if (this.destroyRef.destroyed) return;
-    this.selectEvaluation(id);
+    this.evaluationIdToSelect = id;
     this.loadTaskData(true);
   }
 
@@ -613,6 +621,8 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
       frames.subscribe(({ content }) => {
         const status = buildStatusNameFromStatusCode(content.status);
         if (!status || content.evaluation_id !== this.entryPointsEvalId) return;
+        const shown = this.evaluations().find(e => e.id === content.evaluation_id);
+        if (!shown || !isRunningEvaluationStatus(shown.status)) return;
         const rows = this.entryPoints();
         const index = rows.findIndex(row => row.build_id === content.build_id);
         if (index >= 0 && rows[index].build_status !== status) this.entryPoints.set(rows.map((row, i) => (i === index ? { ...row, build_status: status } : row)));

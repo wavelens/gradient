@@ -1020,6 +1020,58 @@ async fn r09_a_permanent_failure_fails_the_dependents_in_both_evaluations() {
 }
 
 #[tokio::test]
+async fn cached_entry_point_succeeds_when_build_time_dependency_fails() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e1)).await;
+    case.connect(W1, w_all()).await;
+    let (a, b) = (case.key(A).await, case.key(B).await);
+
+    let b1 = claim(&case, W1).await;
+    case.report_building(W1, &b).await;
+    case.check("step 1").await;
+
+    case.upstream_hits(&[(A_OUT, narinfo(&[(A_OUT, "a")]))])
+        .await;
+    assert!(
+        case.sb(A).await.cache_available,
+        "after 2: sb(A).cache_available"
+    );
+    case.check("step 2").await;
+
+    let exit = failure(BuildFailureKind::Permanent)
+        .error("exit 1")
+        .elapsed_ms(8);
+    case.fail(W1, &b, b1, exit).await;
+    assert_eq!(
+        (case.sb(B).await.status, case.sb(A).await.status),
+        (BuildStatus::FailedPermanent, BuildStatus::Queued),
+        "after 3: sb(B), sb(A)"
+    );
+    case.check("step 3").await;
+
+    case.admit_startable_moves().await;
+    let a1 = substitute(&case, W1, &a).await;
+    case.report_building(W1, &a).await;
+    case.report_build_output(W1, &a, vec![build_output(A, A_OUT)], true, None)
+        .await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.complete(W1, &a, a1, Vec::new(), 5).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Substituted,
+        "after 4: sb(A).status"
+    );
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Completed,
+        "after 4: evaluation(E1).status"
+    );
+    case.check("step 4").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn r10_a_timeout_failure_is_failed_timeout_and_fails_the_dependent() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(e1)).await;

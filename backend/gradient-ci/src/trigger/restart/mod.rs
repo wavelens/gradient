@@ -22,11 +22,15 @@ use sea_orm::{
 /// points and inherit the names from the previous evaluation. Those entry points are the start of
 /// graph repair. Retries of an evaluation that did not complete the walk start in Queued and
 /// evaluate again from the beginning. Partial entry points stay in the previous evaluation.
+/// Callers pick the ID of the new evaluation and hold that evaluation until graph repair for the
+/// retry is complete. Without that hold, inherited builds still need a requeue. The scheduler can
+/// then close the new evaluation as Failed.
 pub async fn trigger_evaluation_retry<C>(
     db: &C,
     task: &MTask,
     prev_eval: &MEvaluation,
     started_by: UserId,
+    new_eval_id: EvaluationId,
 ) -> Result<MEvaluation, TriggerError>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
@@ -52,7 +56,6 @@ where
         restart_initial_status(db, &entry_points_from_previous_evaluation).await?
     };
 
-    let new_eval_id = EvaluationId::now_v7();
     let aevaluation = MEvaluation {
         id: new_eval_id,
         task: Some(task.id),

@@ -587,6 +587,7 @@ describe('TaskDetailComponent evaluation menu', () => {
       const { fixture, tasksService } = setup(trigger, { primaryStatus: 'Completed' });
       const start = vi.spyOn(tasksService, 'startEvaluation').mockReturnValue(of({ id: 'e2', name: 'acme/demo', url: '' }));
       const comp = fixture.componentInstance;
+      vi.spyOn(tasksService, 'getTask').mockReturnValue(of({ ...taskFor(trigger), last_evaluations: [evalSummary('e2', 'Queued'), ...comp.evaluations()] }));
       comp.openRunDialogWithDefaultChoices();
       comp.walkAllInputsChecked.set(true);
       comp.startEvaluationOrRetryFailedBuildsFromRunDialog();
@@ -610,6 +611,7 @@ describe('TaskDetailComponent evaluation menu', () => {
       const start = vi.spyOn(tasksService, 'startEvaluation');
       const retry = vi.spyOn(evaluationsService, 'retryEvaluation').mockReturnValue(of('e3'));
       const comp = fixture.componentInstance;
+      vi.spyOn(tasksService, 'getTask').mockReturnValue(of({ ...taskFor(trigger), last_evaluations: [evalSummary('e3', 'Building'), ...comp.evaluations()] }));
       comp.openRunDialogWithDefaultChoices();
       comp.runScopeChoice.set('failed-builds');
       comp.startEvaluationOrRetryFailedBuildsFromRunDialog();
@@ -698,6 +700,24 @@ describe('TaskDetailComponent evaluation menu', () => {
       fixture.componentInstance.retryEvaluationItem()?.command?.();
       expect(notify.success).toHaveBeenCalledWith('Evaluation retried');
       expect(fixture.componentInstance.selected()?.id).toBe('e3');
+    });
+
+    it('waits for the retry to be listed before it loads packages', () => {
+      const { fixture, tasksService, evaluationsService } = setup(trigger, { primaryStatus: 'Failed', primary: failedBuilds });
+      const task = new Subject<ReturnType<typeof taskFor>>();
+      vi.spyOn(tasksService, 'getTask').mockReturnValue(task as never);
+      const entryPoints = vi.spyOn(tasksService, 'getEntryPoints').mockReturnValue(of({ entry_points: [], total: 0, failed_attributes: [] }));
+      vi.spyOn(evaluationsService, 'retryEvaluation').mockReturnValue(of('e3'));
+      vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const comp = fixture.componentInstance;
+
+      comp.retryEvaluationItem()?.command?.();
+      expect(comp.selected()?.id).toBe('e1');
+      expect(entryPoints).not.toHaveBeenCalled();
+
+      task.next({ ...taskFor(trigger), last_evaluations: [evalSummary('e3', 'Building'), ...comp.evaluations()] });
+      expect(comp.selected()?.id).toBe('e3');
+      expect(entryPoints.mock.calls.map((call) => call[2])).toEqual(['e3']);
     });
 
     it("Response to Run button after user departure doesn't navigate back to the task page.", () => {
@@ -1122,6 +1142,18 @@ describe('TaskDetailComponent - evaluation selection', () => {
 
     frames.next({ event: 'build.status_changed', at: '', content: { build_id: 'b-b', evaluation_id: 'e1', status: 3 } });
     expect(component.entryPoints().map(e => `${e.id}:${e.build_status}`)).toEqual(['a:Building', 'b:Completed']);
+  });
+
+  it('keeps the rows of a finished evaluation when a retry requeues their shared builds', () => {
+    const failed = { ...epSummary('a'), build_status: 'FailedPermanent' as const };
+    const { fixture, frames } = setup(
+      { managed: false, canEdit: true, canTrigger: true },
+      { primaryStatus: 'Failed', getEntryPoints: () => of({ entry_points: [failed], total: 1, failed_attributes: [] }) },
+    );
+
+    frames.next({ event: 'build.status_changed', at: '', content: { build_id: 'b-a', evaluation_id: 'e1', status: 1 } });
+
+    expect(fixture.componentInstance.entryPoints().map(e => `${e.id}:${e.build_status}`)).toEqual(['a:FailedPermanent']);
   });
 
   /// The row label has to be the field the server sorts by, or the list looks

@@ -98,15 +98,22 @@ pub async fn post_evaluation_retry(
     }
     .ok_or(EvaluationRefusal::WithoutTask)?;
 
-    let retried =
-        gradient_ci::trigger_evaluation_retry(&state.web_db, &task, &ctx.evaluation, user.id)
-            .await
-            .map_err(|e| match e {
-                gradient_ci::TriggerError::AlreadyInProgress => {
-                    WebError::from(EvaluationRefusal::TaskAlreadyEvaluating)
-                }
-                gradient_ci::TriggerError::Db(db_err) => WebError::from(db_err),
-            })?;
+    let retry_evaluation_id = EvaluationId::now_v7();
+    let _retry_evaluation_hold = state.db().hold_evaluation(retry_evaluation_id).await?;
+    let retried = gradient_ci::trigger_evaluation_retry(
+        &state.web_db,
+        &task,
+        &ctx.evaluation,
+        user.id,
+        retry_evaluation_id,
+    )
+    .await
+    .map_err(|e| match e {
+        gradient_ci::TriggerError::AlreadyInProgress => {
+            WebError::from(EvaluationRefusal::TaskAlreadyEvaluating)
+        }
+        gradient_ci::TriggerError::Db(db_err) => WebError::from(db_err),
+    })?;
     if retried.status == EvaluationStatus::Building {
         state
             .graph

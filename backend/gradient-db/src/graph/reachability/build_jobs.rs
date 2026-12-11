@@ -28,24 +28,26 @@ crate::sql_lazy! {
         tier = Bulk;
 }
 
-/// Shared builds with a user abort set the evaluation to Aborted, not Failed. Builds that depend on an aborted build get DependencyFailed status. DependencyFailed can count as a failure only when there are no aborts in that evaluation. The aborted companions of a completed cluster job count as neither.
+/// Only failed entry points can fail an evaluation. A failed build does not fail the evaluation when the parent can now come from the cache. That parent can leave the failed build unused and the entry point can stay green. A shared build with a user abort set can make the evaluation Aborted, not Failed. A build that depends on an aborted build gets DependencyFailed status. Entry points with DependencyFailed fail the evaluation if there are no aborted builds in the evaluation. They fail the evaluation if a build in the evaluation failed for real. Either condition is enough. Aborted companions of a completed cluster job match neither condition.
 static SELECT_SHARED_BUILD_FAILED_AND_ABORTED_FLAGS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH outcome AS (SELECT \
            COALESCE(bool_or(db.status IN ({failed})), false) AS failed, \
-           COALESCE(bool_or(db.status = {dependency_failed}), false) AS dependency_failed, \
+           COALESCE(bool_or(db.status IN ({terminal_failure}) AND EXISTS (SELECT 1 FROM entry_point ep \
+              WHERE ep.evaluation = bj.evaluation AND ep.derivation = bj.derivation)), false) \
+              AS entry_point_failed, \
            COALESCE(bool_or(db.status = {aborted} AND NOT EXISTS (SELECT 1 FROM cluster_member cm \
               JOIN cluster_job cj ON cj.id = cm.cluster_job \
               WHERE cm.derivation_build = db.id AND cj.status = {completed})), false) AS aborted \
          FROM build_job bj \
          JOIN derivation_build db ON db.id = bj.derivation_build \
          WHERE bj.evaluation = $1 AND db.status IN ({unfinished})) \
-         SELECT failed OR (dependency_failed AND NOT aborted) AS failed, aborted FROM outcome",
+         SELECT entry_point_failed AND (failed OR NOT aborted) AS failed, aborted FROM outcome",
         failed = crate::sql::status::build_in(&[
             BuildStatus::FailedPermanent,
             BuildStatus::FailedTimeout,
         ]),
-        dependency_failed = crate::sql::status::build(BuildStatus::DependencyFailed),
+        terminal_failure = crate::sql::status::build_in(&BuildStatus::TERMINAL_FAILURE),
         aborted = crate::sql::status::build(BuildStatus::Aborted),
         unfinished = crate::sql::status::build_in(&BuildStatus::REQUEUEABLE),
         completed = i16::from(gradient_entity::cluster_job::ClusterJobStatus::Completed),
@@ -228,6 +230,7 @@ mod tests {
         shape()
             .evaluation(evaluation)
             .derivation(A)
+            .entry_point("a")
             .job()
             .build_status(status)
     }
@@ -254,6 +257,19 @@ mod tests {
             read,
             [(false, true), (true, false), (true, false), (false, false)]
         );
+    }
+
+    #[tokio::test]
+    async fn non_entry_build_failure_does_not_mark_evaluation_failed() {
+        let e = EvaluationId::now_v7();
+        let shape_entry_passed_non_entry_failed = one_build(e, BuildStatus::Substituted)
+            .derivation(B)
+            .job()
+            .build_status(BuildStatus::FailedPermanent);
+
+        let flags = flags_of(e, shape_entry_passed_non_entry_failed).await;
+
+        assert_eq!((flags.failed, flags.aborted), (false, false));
     }
 
     #[tokio::test]
