@@ -13,6 +13,7 @@ use gradient_entity::ids::{CacheId, EvaluationId};
 use gradient_fixtures::shape::{Shape, build_assignment, shape};
 use gradient_wire::types::{BuildFailureKind, BuildMetrics};
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
+use serde_json::json;
 
 use super::{
     A, A_OUT, A2, A2_OUT, B, B_OUT, C, Case, D, I, I_OUT, NOTE_TRANSACTIONS, P, P_OUT, Q, Q_OUT, R,
@@ -20,7 +21,7 @@ use super::{
     with_output, with_references,
 };
 use crate::messages::BuildClaimResult::{BuildAborted, Claimed};
-use crate::messages::{FailedBuildDispatchReport, OrphanCause, Transition};
+use crate::messages::{BuildStart, FailedBuildDispatchReport, OrphanCause, Transition};
 use crate::transition::find_worker_project_and_credentials_for_dispatched_job;
 
 fn building(shape: Shape, path: &str) -> Shape {
@@ -414,6 +415,7 @@ async fn t15_requeue_thaws_permanently_failed_producer_and_evaluation_stays_buil
         &[store_path(B_OUT, "b")],
     )
     .await;
+    case.close_assignment(A).await;
 
     let b = case.sb(B).await;
     assert_eq!(
@@ -437,6 +439,9 @@ async fn t15_requeue_thaws_permanently_failed_producer_and_evaluation_stays_buil
     );
     case.zero_drift("step 1").await;
 
+    case.assigned(e1, B, false)
+        .await
+        .expect("a worker claims B");
     case.build_started(B).await;
     case.build_output(B, false).await;
     case.commit_nar(with_references(nar(B_OUT, "b"), &[(B_OUT, "b")]))
@@ -444,6 +449,9 @@ async fn t15_requeue_thaws_permanently_failed_producer_and_evaluation_stays_buil
     case.build_completed(B).await;
     case.advance_clock(A).await;
     case.requeue().await;
+    case.assigned(e1, A, false)
+        .await
+        .expect("a worker claims A");
     case.build_started(A).await;
     case.build_output(A, false).await;
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(B_OUT, "b")]))
@@ -1365,5 +1373,30 @@ async fn t21_build_job_abort_of_a_failed_evaluation_aborts_its_builds_and_keeps_
         "after 2: sb(B) stays queued for E2"
     );
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_building_update_writes_the_attempt_context_and_changes_no_status() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let dispatch = case.assigned(e1, B, false).await.unwrap();
+    let updated_at = case.sb(B).await.updated_at;
+
+    case.graph.queue_build_context(BuildStart {
+        dispatched_job: dispatch,
+        substitute: true,
+        build_context: json!({"k": 1}),
+    });
+    case.flush().await;
+
+    let attempt = case.latest_attempt(B).await;
+    assert_eq!(
+        (attempt.substitute, attempt.build_context),
+        (true, json!({"k": 1}))
+    );
+    assert_eq!(case.status(B).await, BuildStatus::Building);
+    assert_eq!(case.sb(B).await.updated_at, updated_at);
+    assert_eq!(case.attempts(B).await.len(), 1);
     case.finish().await;
 }

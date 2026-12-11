@@ -129,6 +129,9 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     assert_eq!(counters, [3, 3, 0, 1, 0], "after 4: counters(E1)");
     case.zero_drift("step 4").await;
 
+    case.assigned(e1, B, false)
+        .await
+        .expect("step 5: a worker claims B");
     case.build_started(B).await;
 
     case.zero_drift("step 5").await;
@@ -189,8 +192,12 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     );
     case.zero_drift("step 7").await;
 
+    case.assigned(e1, A, false)
+        .await
+        .expect("step 8: a worker claims A");
     case.build_started(A).await;
     case.build_failed(A, BuildFailureKind::Permanent, &[]).await;
+    case.close_assignment(A).await;
 
     assert_eq!(
         statuses(&case, &[A, X]).await,
@@ -232,6 +239,9 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     );
     case.zero_drift("step 9").await;
 
+    case.assigned(e2, A, false)
+        .await
+        .expect("a worker claims A");
     case.build_started(A).await;
     case.commit_nar(NarCommit {
         producer: caches_of_e2.clone(),
@@ -245,6 +255,9 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     assert_eq!(status, BuildStatus::Queued, "after 10: sb(X)");
     case.zero_drift("step 10").await;
 
+    case.assigned(e2, X, false)
+        .await
+        .expect("a worker claims X");
     case.build_started(X).await;
     case.commit_nar(NarCommit {
         producer: caches_of_e2.clone(),
@@ -252,6 +265,9 @@ async fn l01_full_life_of_a_small_project_a_second_evaluation_a_shared_failure_a
     })
     .await;
     case.build_completed(X).await;
+    case.assigned(e2, Y, false)
+        .await
+        .expect("a worker claims Y");
     case.build_started(Y).await;
     case.commit_nar(NarCommit {
         producer: caches_of_e2.clone(),
@@ -381,6 +397,9 @@ async fn l02_passthrough_life_hit_miss_miss_real_build_verdict_retire_rebuild_as
     );
     case.zero_drift("step 4").await;
 
+    case.assigned(e1, B, false)
+        .await
+        .expect("a worker claims B");
     case.build_started(B).await;
     case.commit_nar(with_references(nar(B_OUT, "b"), &[(B_OUT, "b")]))
         .await;
@@ -391,6 +410,9 @@ async fn l02_passthrough_life_hit_miss_miss_real_build_verdict_retire_rebuild_as
     assert_eq!(status, BuildStatus::Queued, "after 5: sb(A)");
     case.zero_drift("step 5").await;
 
+    case.assigned(e1, A, false)
+        .await
+        .expect("a worker claims A");
     case.build_started(A).await;
     let a_out_nar_commit_result = case
         .commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
@@ -534,6 +556,9 @@ async fn l03_skip_and_thaw_over_three_evaluations_and_a_gc() {
 
     case.commit_nar(with_references(nar(A2_OUT, "a2"), &[(A2_OUT, "a2")]))
         .await;
+    case.assigned(e2, A2, true)
+        .await
+        .expect("a worker claims A2 to substitute it");
     case.build_started(A2).await;
     case.build_completed(A2).await;
 

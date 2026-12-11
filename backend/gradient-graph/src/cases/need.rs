@@ -611,6 +611,9 @@ async fn d09_a_build_behind_a_passthrough_does_not_block_its_evaluation() {
     );
     case.zero_drift("step 1").await;
 
+    case.assigned(e1, A, true)
+        .await
+        .expect("a worker claims A to substitute it");
     case.build_started(A).await;
 
     case.zero_drift("step 2").await;

@@ -9,7 +9,7 @@ use gradient_db::lookup::by_id;
 use tracing::{info, warn};
 
 use gradient_entity::exec_job_attempt::AttemptEndReason;
-use gradient_graph::{ContinuationOutcome, FailedBuildDispatchReport, Transition};
+use gradient_graph::{BuildStart, ContinuationOutcome, FailedBuildDispatchReport, Transition};
 use gradient_types::*;
 use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
 
@@ -36,29 +36,11 @@ impl Scheduler {
             return;
         };
 
-        match self
-            .graph
-            .transition(Transition::BuildStarted {
-                shared_build: derivation_build,
-                dispatched_job,
-                substitute: build.substitute,
-                build_context: build.build_context(),
-            })
-            .await
-        {
-            // This is the backstop for the dispatch/abort race. A shared build dispatched just
-            // before its evaluation was aborted can still report started here. The worker is told
-            // to stop instead of building on.
-            Ok(report) if report.already_aborted => {
-                self.abort_job(worker_id, job_id, "evaluation aborted".to_owned())
-                    .await;
-                info!(%derivation_build, %worker_id, "aborting build that started after its evaluation was aborted");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                warn!(error = %e, %derivation_build, "Building update did not reach the graph writer")
-            }
-        }
+        self.graph.queue_build_context(BuildStart {
+            dispatched_job,
+            substitute: build.substitute,
+            build_context: build.build_context(),
+        });
     }
 
     async fn active_build_dispatch(

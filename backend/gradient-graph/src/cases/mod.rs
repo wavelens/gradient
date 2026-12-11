@@ -58,8 +58,8 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, Query
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::messages::{
-    BuildClaim, BuildClaimResult, DemoteReport, Demotion, EvaluationBatchDerivation, GcReport,
-    GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, RequeueScope,
+    BuildClaim, BuildClaimResult, BuildStart, DemoteReport, Demotion, EvaluationBatchDerivation,
+    GcReport, GcRequest, NarCommit, NarCommitContent, NarCommitted, OrphanCause, RequeueScope,
     StoredContentProducer, Transition, TransitionReport, UpstreamHit,
 };
 use crate::test_ctx::{
@@ -767,22 +767,27 @@ impl Case {
             .rows_affected
     }
 
-    pub async fn build_started(&self, path: &str) -> TransitionReport {
+    pub async fn build_started(&self, path: &str) {
         let shared_build = self.sb(path).await.id;
-        let claim = self
+        let (dispatched_job, substitute) = self
             .claims
             .lock()
             .expect("the claims")
-            .remove(&shared_build);
-        let unclaimed = (DispatchedJobId::now_v7(), false);
-        let (dispatched_job, substitute) = claim.unwrap_or(unclaimed);
-        self.transition(Transition::BuildStarted {
-            shared_build,
+            .remove(&shared_build)
+            .unwrap_or_else(|| panic!("{path} starts building only after a claim"));
+        self.graph.queue_build_context(BuildStart {
             dispatched_job,
             substitute,
             build_context: serde_json::json!({}),
-        })
-        .await
+        });
+        self.flush().await;
+    }
+
+    pub async fn flush(&self) {
+        self.graph
+            .upstream_hits(HashMap::new())
+            .await
+            .expect("the queued writes are flushed");
     }
 
     pub async fn build_output(&self, path: &str, substituted: bool) -> TransitionReport {

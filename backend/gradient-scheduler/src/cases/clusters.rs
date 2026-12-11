@@ -154,12 +154,12 @@ async fn k02_a_planning_pass_claims_the_attempt_and_both_member_rows() {
     );
     assert_eq!(
         case.attempt_outcomes(A).await,
-        vec![],
-        "after 3: att(A) == []"
+        vec![AttemptOutcome::Running],
+        "after 3: att(A) == [Running]"
     );
     assert_eq!(
         case.sb(A).await.status,
-        BuildStatus::Queued,
+        BuildStatus::Building,
         "after 3: sb(A).status"
     );
     assert_eq!(
@@ -323,8 +323,8 @@ async fn k04_a_member_reject_fails_the_prepare_and_leaves_the_budget() {
     );
     assert_eq!(
         case.attempt_outcomes(A).await,
-        vec![],
-        "after 2: att(A) == []"
+        vec![AttemptOutcome::Aborted],
+        "after 2: att(A) == [Aborted]"
     );
     assert!(
         aborts_cluster(&case.signals(W1), t1),

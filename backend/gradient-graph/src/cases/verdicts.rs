@@ -248,6 +248,9 @@ async fn v04_last_blocking_build_writes_verdict_and_abort_overrides_it() {
     case.override_job(e1, Z, |job| job.aborted = true).await;
 
     case.commit_nar(output_commit(A_OUT, "a")).await;
+    case.assigned(e1, A, true)
+        .await
+        .expect("a worker claims A to substitute it");
     case.build_started(A).await;
     case.build_completed(A).await;
 
@@ -300,6 +303,9 @@ async fn v05_a_queued_build_blocks_an_evaluation_that_does_not_want_it() {
     .await;
 
     case.commit_nar(output_commit(A_OUT, "a")).await;
+    case.assigned(e1, A, true)
+        .await
+        .expect("a worker claims A to substitute it");
     case.build_started(A).await;
     case.build_completed(A).await;
 
@@ -322,6 +328,9 @@ async fn v05_a_queued_build_blocks_an_evaluation_that_does_not_want_it() {
     );
     case.zero_drift("step 1").await;
 
+    case.assigned(e1, B, false)
+        .await
+        .expect("a worker claims B");
     case.build_started(B).await;
     case.commit_nar(output_commit(B_OUT, "b")).await;
     case.build_completed(B).await;

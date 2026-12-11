@@ -243,6 +243,13 @@ impl PendingBuildJob {
 }
 
 impl PendingJob {
+    pub fn build_context_or_null(&self) -> serde_json::Value {
+        match self {
+            PendingJob::Build(build) => build.build_context(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) => serde_json::Value::Null,
+        }
+    }
+
     pub fn allows_project_credentials_and_privileged_actions(&self) -> bool {
         match self {
             PendingJob::Eval(j) => j.allows_project_credentials_and_privileged_actions,

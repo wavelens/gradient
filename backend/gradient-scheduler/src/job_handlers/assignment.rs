@@ -20,7 +20,7 @@ use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
 use crate::actor::{SchedulerMsg, UnclaimedReason};
-use crate::jobs::{Assignment, AssignmentRecord, PendingJob};
+use crate::jobs::{Assignment, AssignmentRecord};
 
 impl Scheduler {
     pub async fn claim_assignments_for_worker(
@@ -396,10 +396,7 @@ fn claim_from_assignment(
             .derivation_build
             .expect("only build assignments are claimed in a batch"),
         output_names_to_substitute: rec.substitute.then(|| rec.output_names.clone()),
-        build_context: match &a.pending {
-            PendingJob::Build(build) => build.build_context(),
-            PendingJob::Eval(_) | PendingJob::Exec(_) => serde_json::Value::Null,
-        },
+        build_context: a.pending.build_context_or_null(),
     }
 }
 

@@ -229,7 +229,6 @@ async fn walked_exec(spec: ExecSpec) -> (Case, EvaluationId) {
 
 async fn exec_case(spec: ExecSpec) -> (Case, EvaluationId) {
     let (case, e1) = walked_exec(spec).await;
-    case.build_started(A).await;
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
         .await;
     case.build_completed(A).await;
@@ -984,7 +983,6 @@ async fn a_continue_file_adds_entry_points_once_and_keeps_the_evaluation_buildin
         "after 3: build b is still open"
     );
 
-    case.build_started(B).await;
     case.commit_nar(nar(B_OUT, "b")).await;
     case.build_completed(B).await;
     assert_eq!(
@@ -1517,7 +1515,6 @@ async fn a_run_before_the_build_queues_the_job_once_the_build_completes() {
         "after 1: the job waits for its build"
     );
 
-    case.build_started(A).await;
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
         .await;
     case.build_completed(A).await;
@@ -1587,7 +1584,6 @@ async fn manual_and_follower_case() -> (Case, EvaluationId) {
     .await;
     case.stream_completed(e1).await;
     for (path, out, name) in [(A, A_OUT, "a"), (B, B_OUT, "b")] {
-        case.build_started(path).await;
         case.commit_nar(with_references(nar(out, name), &[(out, name)]))
             .await;
         case.build_completed(path).await;

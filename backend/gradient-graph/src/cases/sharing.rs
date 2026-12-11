@@ -89,6 +89,9 @@ async fn x01_two_projects_share_the_rows_of_a_graph_and_finish_through_the_same_
     assert_eq!(attempts, 1, "after 2: a single attempt of B");
     case.zero_drift("step 2").await;
 
+    case.assigned(e1, A, false)
+        .await
+        .expect("a worker claims A");
     case.build_started(A).await;
     case.commit_nar(with_references(nar(A_OUT, "a"), &[(A_OUT, "a")]))
         .await;

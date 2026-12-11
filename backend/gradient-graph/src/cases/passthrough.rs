@@ -111,6 +111,9 @@ async fn u01_a_passthrough_completes_as_substituted_and_is_fetchable_after_its_r
     assert_eq!(bd, BuildStatus::Skipped, "after 3: sb(Bd).status");
     case.zero_drift("step 3").await;
 
+    case.assigned(e1, R, false)
+        .await
+        .expect("a worker claims R");
     case.build_started(R).await;
     case.commit_nar(with_references(nar(R_OUT, "r"), &[(R_OUT, "r")]))
         .await;
@@ -250,6 +253,9 @@ async fn u04_a_given_up_passthrough_stays_a_builder_and_queues_after_its_drv_com
     assert_eq!(a, BuildStatus::Created, "after 1: sb(A).status");
     case.zero_drift("step 1").await;
 
+    case.assigned(e1, B, false)
+        .await
+        .expect("a worker claims B");
     case.build_started(B).await;
     case.commit_nar(with_references(nar(B_OUT, "b"), &[(B_OUT, "b")]))
         .await;

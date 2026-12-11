@@ -72,7 +72,6 @@ async fn r02_completed_build_after_upload_of_content_addressed_output_with_path_
     let case = Case::start(shape().evaluation(e1)).await;
     case.walk(case.tasked(e1, vec![content_addressed(A)]).await)
         .await;
-    case.build_started(A).await;
 
     case.built_outputs(A, vec![realised(A_OUT, "a")], false)
         .await;

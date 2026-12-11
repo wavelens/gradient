@@ -326,6 +326,32 @@ impl Graph {
         .await
     }
 
+    pub async fn claim_cluster(&self, claim: ClusterClaim) -> anyhow::Result<bool> {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return Ok(true);
+        }
+        self.call(|reply| GraphMsg::ClaimClusterAttempt { claim, reply })
+            .await
+    }
+
+    pub fn queue_build_context(&self, start: BuildStart) {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return;
+        }
+        let sent = self
+            .writer
+            .borrow()
+            .as_ref()
+            .is_some_and(|writer| writer.send_message(GraphMsg::BuildStarted(start)).is_ok());
+        if !sent {
+            tracing::warn!(
+                "The graph writer isn't running. This Building update drops its build context."
+            );
+        }
+    }
+
     /// Page reads and signatures happen outside the graph writer. Only inserts of a non-empty page
     /// go out as exactly one writer message. Rounds stopped by the deadline always keep the cursor
     /// and always request one more signature sweep wake.

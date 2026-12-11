@@ -17,6 +17,7 @@ use gradient_db::graph::repair::{
     RepairReport, RepairScope, RepairStep, log_repair_progress, next_repair_step,
 };
 use gradient_db::scheduling::build_claim::claim_build_batch;
+use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
 use gradient_types::{DerivationId, EvaluationId};
@@ -28,9 +29,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 
 use crate::messages::{
-    BuildClaim, BuildClaimResult, CachedNarAddedToStore, DemoteReport, Demotion, GcReport,
-    GcRequest, NarCommit, NarCommitted, RecordBatch, RecordReport, RequeueScope, Transition,
-    TransitionReport, UpstreamHit,
+    BuildClaim, BuildClaimResult, BuildStart, CachedNarAddedToStore, ClusterClaim, DemoteReport,
+    Demotion, GcReport, GcRequest, NarCommit, NarCommitted, RecordBatch, RecordReport,
+    RequeueScope, Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
 use crate::{claims, demote, gc, nar, requeue, transition};
@@ -153,6 +154,11 @@ pub enum GraphMsg {
         claims: Vec<BuildClaim>,
         reply: Reply<Vec<BuildClaimResult>>,
     },
+    ClaimClusterAttempt {
+        claim: ClusterClaim,
+        reply: Reply<bool>,
+    },
+    BuildStarted(BuildStart),
     Flush,
     RunNextMaintenanceUnit,
 }
@@ -169,6 +175,7 @@ pub struct GraphState {
     queued_rows: usize,
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
+    build_starts: Vec<BuildStart>,
     flush_pending: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
@@ -222,6 +229,7 @@ impl Actor for GraphWriter {
             queued_rows: 0,
             queued_upstream_probe_answers: Vec::new(),
             nars: Vec::new(),
+            build_starts: Vec::new(),
             flush_pending: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
@@ -303,6 +311,10 @@ fn handle_graph_message(
                 st.nars.push((commit, reply));
                 queue_flush(&myself, st).await;
             }
+            GraphMsg::BuildStarted(start) => {
+                st.build_starts.push(start);
+                queue_flush(&myself, st).await;
+            }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
                 flush(&myself, st).await;
                 let added = &added;
@@ -344,6 +356,16 @@ fn handle_graph_message(
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_build_batch");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
                     Ok(claim_build_batch(&scoped, worker_id, connection, claims).await?)
+                })
+                .await;
+                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+                let _ = reply.send(result);
+            }
+            GraphMsg::ClaimClusterAttempt { claim, reply } => {
+                let claim = &claim;
+                let limits = GraphWriterTransactionLimits::for_message_kind("claim_cluster");
+                let result = transact(&st.ctx, limits, move |scoped| async move {
+                    Ok(claim_cluster(&scoped, claim).await?)
                 })
                 .await;
                 st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
@@ -583,9 +605,15 @@ async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
 
 #[tracing::instrument(level = "debug", skip_all, fields(batches = st.queued.len(), rows = st.queued_rows, nars = st.nars.len()))]
 async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.queued.is_empty() && st.queued_upstream_probe_answers.is_empty() && st.nars.is_empty() {
+    if st.queued.is_empty()
+        && st.queued_upstream_probe_answers.is_empty()
+        && st.nars.is_empty()
+        && st.build_starts.is_empty()
+    {
         return;
     }
+
+    flush_queued_build_contexts(st).await;
 
     let groups = merge_queued(std::mem::take(&mut st.queued));
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
@@ -599,6 +627,57 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
     if !commits.is_empty() {
         commit_queued_nar_uploads(myself, st, commits).await;
+    }
+}
+
+gradient_db::sql! {
+    FLUSH_QUEUED_BUILD_CONTEXTS = r#"
+UPDATE build_attempt a
+SET build_context = v.build_context, substitute = v.substitute
+FROM unnest($1::uuid[], $2::jsonb[], $3::bool[]) AS v(dispatched_job, build_context, substitute)
+WHERE a.dispatched_job = v.dispatched_job AND a.outcome = 0
+"#,
+        params = [NewUuids(64), Texts("{}", 64), Bools(false, 64)];
+}
+
+async fn flush_queued_build_contexts(st: &mut GraphState) {
+    let queued_build_starts = std::mem::take(&mut st.build_starts);
+    if queued_build_starts.is_empty() {
+        return;
+    }
+
+    let (dispatched_job_ids, (building_contexts, substitute_flags)): (
+        Vec<uuid::Uuid>,
+        (Vec<serde_json::Value>, Vec<bool>),
+    ) = queued_build_starts
+        .into_iter()
+        .map(|start| {
+            (
+                start.dispatched_job.into_inner(),
+                (start.build_context, start.substitute),
+            )
+        })
+        .unzip();
+    let build_attempt_update = &FLUSH_QUEUED_BUILD_CONTEXTS.bind([
+        dispatched_job_ids.into(),
+        building_contexts.into(),
+        substitute_flags.into(),
+    ]);
+    let limits = GraphWriterTransactionLimits::for_message_kind("build_context");
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        scoped
+            .worker_db
+            .execute_raw(build_attempt_update.clone())
+            .await?;
+        Ok(())
+    })
+    .await;
+    st.record(&result);
+    if let Err(e) = result {
+        warn!(
+            error = format!("{e:#}"),
+            "Failed to save the build context and substitute flag that workers sent with their Building updates. The build attempts keep the values from the claim."
+        );
     }
 }
 

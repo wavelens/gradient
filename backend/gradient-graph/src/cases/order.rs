@@ -20,7 +20,7 @@ use super::{
     A, A_OUT, B, B_OUT, Case, GraphRows, as_set, chain, chain_done, drv, nar, narinfo,
     walked_a_above_a_stub, with_attr, with_output, with_references,
 };
-use crate::messages::{Demotion, GcRequest, NarCommit};
+use crate::messages::{BuildStart, Demotion, GcRequest, NarCommit};
 
 type EndState = (Vec<derivation_build::Model>, [[i64; 5]; 2]);
 
@@ -227,11 +227,22 @@ async fn o03_a_replay_of_every_mutating_operation_changes_nothing_the_second_tim
     assert_eq!(twice, once, "1: every row and gv equal to after the first");
     case.zero_drift("pair 1").await;
 
-    case.build_started(A).await;
+    let dispatched_job = case
+        .assigned(e1, A, true)
+        .await
+        .expect("2: a worker claims A to substitute it");
+    let start = BuildStart {
+        dispatched_job,
+        substitute: true,
+        build_context: serde_json::json!({"k": 1}),
+    };
+    case.graph.queue_build_context(start.clone());
+    case.flush().await;
     let once = state(&case, e1).await;
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 1, 0, 0, 1], "2: counters(E1) the first time");
-    case.build_started(A).await;
+    case.graph.queue_build_context(start);
+    case.flush().await;
 
     let twice = state(&case, e1).await;
     assert_eq!(twice, once, "2: every row and gv equal to after the first");

@@ -11,7 +11,7 @@ mod recovery;
 
 pub use board::{ClusterJobView, cluster_job_view, clusters_of_assignments};
 pub use claim::{
-    ClusterClaim, claim_cluster, close_cluster_attempt, fail_prepare_attempt,
+    ClaimMember, ClusterClaim, claim_cluster, close_cluster_attempt, fail_prepare_attempt,
     resolve_cluster_attempt, start_cluster_attempt,
 };
 pub use membership::{MemberOf, abort_dead_queued_clusters, cluster_membership};

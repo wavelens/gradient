@@ -169,7 +169,7 @@ async fn start_claimed_builds(
         .collect())
 }
 
-async fn record_claims_that_started_building(
+pub(crate) async fn record_claims_that_started_building(
     ctx: &DbContext,
     worker_id: &str,
     started: &[&BuildClaim],
@@ -258,7 +258,7 @@ async fn insert_dispatched_jobs(
     .collect()
 }
 
-async fn mark_queued_builds_building(
+pub(crate) async fn mark_queued_builds_building(
     db: &impl ConnectionTrait,
     builds: &[DerivationBuildId],
     now: NaiveDateTime,

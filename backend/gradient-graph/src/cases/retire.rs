@@ -23,7 +23,6 @@ fn drv_file_hash(drv: &str) -> &str {
 }
 
 async fn rebuild(case: &Case, path: &str, commit: NarCommit) {
-    case.build_started(path).await;
     case.commit_nar(commit).await;
     case.build_completed(path).await;
 }

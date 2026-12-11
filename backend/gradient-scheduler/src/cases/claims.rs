@@ -9,9 +9,7 @@ use gradient_entity::build_attempt::AttemptOutcome;
 use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::dispatched_job::{DispatchedJobKind, DispatchedJobOutcome};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{
-    CacheId, CacheUpstreamId, DispatchedJobId, EvaluationId, WorkerConnectionId,
-};
+use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId, WorkerConnectionId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::shape;
 use gradient_graph::{BuildClaimResult, NarCommit, Transition};
@@ -1546,13 +1544,6 @@ async fn c23_a_chain_enqueues_the_next_build_once_the_first_completes() {
 
     case.commit_nar(output_nar(B, B_OUT)).await;
     let shared_build = case.sb(B).await.id;
-    case.transition(Transition::BuildStarted {
-        shared_build,
-        dispatched_job: DispatchedJobId::now_v7(),
-        substitute: false,
-        build_context: serde_json::json!({}),
-    })
-    .await;
     case.transition(Transition::BuildCompleted { shared_build })
         .await;
     let build_b = case.sb(B).await;

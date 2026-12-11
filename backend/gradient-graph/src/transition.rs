@@ -35,7 +35,7 @@ use sea_orm::{
 use tracing::{error, info, warn};
 
 use crate::messages::{
-    FailedBuildDispatchReport, OrphanCause, SubstituteLog, Transition, TransitionReport,
+    BuildStart, FailedBuildDispatchReport, OrphanCause, SubstituteLog, Transition, TransitionReport,
 };
 use crate::policy::{self, FailureOutcome, OrphanedBuild};
 use crate::{continuation, exec};
@@ -54,19 +54,6 @@ pub(crate) async fn apply(ctx: &DbContext, transition: Transition) -> Result<Tra
         } => {
             eval_failed(ctx, evaluation, &error, kind, &missing_paths).await?;
             Ok(TransitionReport::default())
-        }
-        Transition::BuildStarted {
-            shared_build,
-            dispatched_job,
-            substitute,
-            build_context,
-        } => {
-            let start = BuildStart {
-                dispatched_job,
-                substitute,
-                build_context,
-            };
-            build_started(ctx, shared_build, start).await
         }
         Transition::BuildOutput {
             shared_build,
@@ -1534,40 +1521,6 @@ async fn write_derivation_metric_history_row_for_build_attempt(
     if let Err(e) = metric.into_active_model().insert(&ctx.worker_db).await {
         warn!(%derivation_id, error = %e, "failed to record derivation_metric");
     }
-}
-
-struct BuildStart {
-    dispatched_job: DispatchedJobId,
-    substitute: bool,
-    build_context: serde_json::Value,
-}
-
-async fn build_started(
-    ctx: &DbContext,
-    derivation_build: DerivationBuildId,
-    start: BuildStart,
-) -> Result<TransitionReport> {
-    let Some(row) = EDerivationBuild::find_by_id(derivation_build)
-        .one(&ctx.worker_db)
-        .await?
-    else {
-        warn!(%derivation_build, "shared build not found for Building status update");
-        return Ok(TransitionReport::default());
-    };
-
-    match row.status {
-        BuildStatus::Aborted => {
-            return Ok(TransitionReport {
-                already_aborted: true,
-                ..Default::default()
-            });
-        }
-        BuildStatus::Queued => open_started_attempt(ctx, &row, start).await,
-        _ => {}
-    }
-
-    update_derivation_build_status(ctx, row, BuildStatus::Building).await?;
-    Ok(TransitionReport::default())
 }
 
 async fn open_started_attempt(ctx: &DbContext, shared_build: &MDerivationBuild, start: BuildStart) {

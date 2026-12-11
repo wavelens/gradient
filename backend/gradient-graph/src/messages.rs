@@ -11,6 +11,7 @@ use gradient_db::graph::consistency::{
 };
 use gradient_db::graph::repair::RepairScope;
 pub use gradient_db::scheduling::build_claim::{BuildClaim, BuildClaimResult};
+pub use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_db::status::BuildRefusal;
 use gradient_db::store_path_content_variant_trust::ProvenWorkerCredentialIds;
 use gradient_entity::exec_job_attempt::AttemptEndReason;
@@ -155,6 +156,13 @@ pub struct NarCommitted {
 }
 
 #[derive(Debug, Clone)]
+pub struct BuildStart {
+    pub dispatched_job: DispatchedJobId,
+    pub substitute: bool,
+    pub build_context: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct FailedBuildDispatchReport {
     pub dispatched_job: DispatchedJobId,
     pub substitute: bool,
@@ -172,12 +180,6 @@ pub enum Transition {
         error: String,
         kind: BuildFailureKind,
         missing_paths: Vec<String>,
-    },
-    BuildStarted {
-        shared_build: DerivationBuildId,
-        dispatched_job: DispatchedJobId,
-        substitute: bool,
-        build_context: serde_json::Value,
     },
     BuildOutput {
         shared_build: DerivationBuildId,

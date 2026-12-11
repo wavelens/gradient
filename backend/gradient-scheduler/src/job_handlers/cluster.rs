@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_db::exec_jobs::attempts;
-use gradient_db::scheduling::assignment_record::{ClaimGate, exec_job_of_key};
-use gradient_db::scheduling::cluster::ClusterClaim;
+use gradient_db::scheduling::assignment_record::{ClaimGate, exec_job_of_key, shared_build_of_key};
+use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_pool::session_port::SessionSignal;
 use gradient_types::ids::{ClusterAttemptId, ClusterJobId};
 use gradient_util::supervision::{Pass, PassError};
@@ -201,10 +201,11 @@ impl Scheduler {
                 .iter()
                 .map(|s| {
                     let connection = *connections.get(&s.worker)?;
-                    Some((
-                        assignment_row(&s.record, &s.worker, connection, now),
-                        ClaimGate::from(&s.record),
-                    ))
+                    Some(ClaimMember {
+                        dispatch_row: assignment_row(&s.record, &s.worker, connection, now),
+                        gate: ClaimGate::from(&s.record),
+                        build_context: s.job.build_context_or_null(),
+                    })
                 })
                 .collect::<Option<Vec<_>>>()
         };
@@ -223,7 +224,7 @@ impl Scheduler {
             members,
         };
 
-        match gradient_db::scheduling::cluster::claim_cluster(&self.db.worker_db, claim).await {
+        match self.graph.claim_cluster(claim).await {
             Ok(true) => self.prepare(attempt, seats).await,
             Ok(false) => self.hand_back(attempt).await,
             Err(e) => {
@@ -477,25 +478,43 @@ impl Scheduler {
         let Some(state) = self.cluster.book.take(attempt).await else {
             return;
         };
-        if let Err(e) = gradient_db::scheduling::cluster::fail_prepare_attempt(
+        let closed_attempt_here = match gradient_db::scheduling::cluster::fail_prepare_attempt(
             &self.db.worker_db,
             state.cluster,
             attempt,
         )
         .await
         {
-            // An open attempt is blocking every later claim of the cluster. Keeping it owned and
-            // overdue is letting the next pass retry the close.
-            warn!(error = %e, %attempt, "prepare-failed attempt left open; retrying");
-            let mut state = state;
-            state.started = false;
-            state.all_accepted = false;
-            self.cluster.book.open(attempt, state).await;
-            return;
-        }
+            Ok(closed) => closed,
+            Err(e) => {
+                // An open attempt is blocking every later claim of the cluster. Keeping it owned and
+                // overdue is letting the next pass retry the close.
+                warn!(error = %e, %attempt, "prepare-failed attempt left open; retrying");
+                let mut state = state;
+                state.started = false;
+                state.all_accepted = false;
+                self.cluster.book.open(attempt, state).await;
+                return;
+            }
+        };
 
         let job_ids: Vec<String> = state.members.iter().map(|m| m.job_id.clone()).collect();
         self.cluster.prepared.forget(&job_ids).await;
+        if closed_attempt_here {
+            let build_keys_to_requeue: Vec<String> = job_ids
+                .iter()
+                .filter(|key| shared_build_of_key(key).is_some())
+                .cloned()
+                .collect();
+            crate::build::requeue_closed_keys(
+                &self.db,
+                &self.graph,
+                &build_keys_to_requeue,
+                &Default::default(),
+                gradient_graph::OrphanCause::ClusterAttemptEnded,
+            )
+            .await;
+        }
         let mut signals = Vec::with_capacity(state.members.len());
         for m in &state.members {
             let abort = SessionSignal::AbortCluster {

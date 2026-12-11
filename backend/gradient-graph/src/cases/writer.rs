@@ -25,9 +25,7 @@ use gradient_entity::StorePathError;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::entry_point::{License, Licenses};
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::{
-    CacheId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId,
-};
+use gradient_entity::ids::{CacheId, DerivationBuildId, DerivationId, EvaluationId};
 use gradient_entity::{derivation, derivation_build};
 use gradient_fixtures::shape::shape;
 use gradient_fixtures::test_date;
@@ -445,7 +443,7 @@ async fn m06_a_deadlock_or_serialization_error_retries_the_transaction_a_unique_
 async fn m07_a_transaction_aborted_by_a_swallowed_error_is_rolled_back_not_committed() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain(e1)).await;
-    let shared_build = case.sb(B).await.id;
+    let shared_build = &case.sb(B).await;
 
     let swallowed = inject_error(
         &case,
@@ -453,13 +451,12 @@ async fn m07_a_transaction_aborted_by_a_swallowed_error_is_rolled_back_not_commi
         Injection::Swallowed,
         1..=GRAPH_TX_ATTEMPTS,
         |scoped| async move {
-            let started = Transition::BuildStarted {
-                shared_build,
-                dispatched_job: DispatchedJobId::now_v7(),
-                substitute: false,
-                build_context: serde_json::json!({}),
-            };
-            crate::transition::apply(&scoped, started).await
+            Ok(gradient_db::status::update_derivation_build_status(
+                &scoped,
+                shared_build.clone(),
+                BuildStatus::Building,
+            )
+            .await?)
         },
     )
     .await;

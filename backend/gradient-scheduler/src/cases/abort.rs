@@ -718,7 +718,7 @@ async fn a08_a_running_job_nobody_aborted_is_not_reaped_even_with_a_zero_grace()
 }
 
 #[tokio::test]
-async fn a09_a_building_report_for_an_aborted_build_is_answered_with_abort() {
+async fn a09_a_building_report_for_an_aborted_build_changes_nothing_and_sends_no_second_abort() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
     case.connect(W1, w_all()).await;
@@ -772,11 +772,7 @@ async fn a09_a_building_report_for_an_aborted_build_is_answered_with_abort() {
         vec![AttemptOutcome::Aborted],
         "after 3: att(A)"
     );
-    let signals = case.signals(W1);
-    assert!(
-        matches!(signals.as_slice(), [SessionSignal::Abort { job_id, .. }] if *job_id == a),
-        "after 3: signals(W1) == [Abort{{build:A}}], got {signals:?}"
-    );
+    assert_eq!(case.signals(W1), vec![], "after 3: signals(W1)");
     case.check("step 3").await;
 
     case.fail(W1, &a, a1, failure(BuildFailureKind::Aborted).elapsed_ms(1))

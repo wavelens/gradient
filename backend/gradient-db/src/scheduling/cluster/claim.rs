@@ -5,7 +5,11 @@
  */
 
 use super::recovery::{Requeue, finish_cluster_job, requeue_cluster_job};
+use crate::DbContext;
 use crate::scheduling::assignment_record::{ClaimGate, abandon_open, claim_statement};
+use crate::scheduling::build_claim::{
+    BuildClaim, mark_queued_builds_building, record_claims_that_started_building,
+};
 use chrono::NaiveDateTime;
 use gradient_entity::cluster_attempt::{
     ClusterAttemptOutcome, Column as CClusterAttempt, Entity as EClusterAttempt,
@@ -14,55 +18,113 @@ use gradient_entity::cluster_job::{
     ClusterJobStatus, Column as CClusterJob, Entity as EClusterJob,
 };
 use gradient_entity::dispatched_job::{Column as CDispatchedJob, Model as MDispatchedJob};
-use gradient_entity::ids::{ClusterAttemptId, ClusterJobId};
+use gradient_entity::ids::{ClusterAttemptId, ClusterJobId, DerivationBuildId, DerivationId};
 use sea_orm::sea_query::{Expr, InsertStatement, OnConflict, Query};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait, QueryFilter,
     TransactionTrait,
 };
+use std::collections::BTreeMap;
 
+#[derive(Debug, Clone)]
 pub struct ClusterClaim {
     pub cluster: ClusterJobId,
     pub attempt: ClusterAttemptId,
     pub now: NaiveDateTime,
-    pub members: Vec<(MDispatchedJob, ClaimGate)>,
+    pub members: Vec<ClaimMember>,
 }
 
-pub async fn claim_cluster<C>(db: &C, claim: ClusterClaim) -> Result<bool, DbErr>
-where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
-{
+#[derive(Debug, Clone)]
+pub struct ClaimMember {
+    pub dispatch_row: MDispatchedJob,
+    pub gate: ClaimGate,
+    pub build_context: serde_json::Value,
+}
+
+type ClaimedBuildWork = (Vec<BuildClaim>, Vec<(DerivationBuildId, DerivationId)>);
+
+pub async fn claim_cluster(ctx: &DbContext, claim: &ClusterClaim) -> Result<bool, DbErr> {
     if claim.members.is_empty() {
         return Ok(false);
     }
 
-    let txn = db.begin().await?;
-    let claimed = claim_all(&txn, claim).await?;
-    if claimed {
-        txn.commit().await?;
-    } else {
-        txn.rollback().await?;
-    }
+    let savepoint = ctx.worker_db.begin().await?;
+    let Some(started) = claim_cluster_attempt(&savepoint, claim).await? else {
+        savepoint.rollback().await?;
+        return Ok(false);
+    };
+    savepoint.commit().await?;
+    record_started_build_claims(ctx, started, claim.now).await?;
 
-    Ok(claimed)
+    Ok(true)
 }
 
-async fn claim_all(txn: &DatabaseTransaction, claim: ClusterClaim) -> Result<bool, DbErr> {
-    if !inserted(txn, open_attempt_statement(&claim)?).await? {
-        return Ok(false);
+async fn claim_cluster_attempt(
+    txn: &DatabaseTransaction,
+    claim: &ClusterClaim,
+) -> Result<Option<ClaimedBuildWork>, DbErr> {
+    if !inserted(txn, open_attempt_statement(claim)?).await? {
+        return Ok(None);
     }
 
-    for (row, gate) in claim.members {
-        let row = MDispatchedJob {
+    let mut builds = Vec::new();
+    for member in &claim.members {
+        let dispatch_row = MDispatchedJob {
             cluster_attempt: Some(claim.attempt),
-            ..row
+            ..member.dispatch_row.clone()
         };
-        if !inserted(txn, claim_statement(row, gate)?).await? {
-            return Ok(false);
+        if let ClaimGate::Build {
+            shared_build,
+            output_names_to_substitute,
+        } = &member.gate
+        {
+            builds.push(BuildClaim {
+                dispatch_row: dispatch_row.clone(),
+                derivation_build: *shared_build,
+                output_names_to_substitute: output_names_to_substitute.clone(),
+                build_context: member.build_context.clone(),
+            });
+        }
+        if !inserted(txn, claim_statement(dispatch_row, member.gate.clone())?).await? {
+            return Ok(None);
         }
     }
 
-    Ok(true)
+    let build_member_ids: Vec<DerivationBuildId> =
+        builds.iter().map(|build| build.derivation_build).collect();
+    let moved = mark_queued_builds_building(txn, &build_member_ids, claim.now).await?;
+    Ok((moved.len() == builds.len()).then_some((builds, moved)))
+}
+
+async fn record_started_build_claims(
+    ctx: &DbContext,
+    (builds, moved): ClaimedBuildWork,
+    now: NaiveDateTime,
+) -> Result<(), DbErr> {
+    let mut started_claims_by_worker: BTreeMap<&str, Vec<&BuildClaim>> = BTreeMap::new();
+    for build in &builds {
+        started_claims_by_worker
+            .entry(build.dispatch_row.worker_id.as_str())
+            .or_default()
+            .push(build);
+    }
+    for (worker_id, started) in started_claims_by_worker {
+        let worker_started_builds_in_building: Vec<(DerivationBuildId, DerivationId)> = moved
+            .iter()
+            .filter(|(build, _)| started.iter().any(|claim| claim.derivation_build == *build))
+            .copied()
+            .collect();
+        record_claims_that_started_building(
+            ctx,
+            worker_id,
+            &started,
+            &worker_started_builds_in_building,
+            now,
+        )
+        .await?;
+    }
+
+    Ok(())
 }
 
 async fn inserted(txn: &DatabaseTransaction, insert: InsertStatement) -> Result<bool, DbErr> {
@@ -259,19 +321,18 @@ async fn close_attempt<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ctx::{count, in_one_transaction};
     use gradient_entity::cluster_attempt;
     use gradient_entity::dispatched_job::{self, DispatchedJobOutcome};
     use gradient_entity::evaluation::EvaluationStatus;
-    use gradient_entity::ids::{DerivationBuildId, EvaluationId};
+    use gradient_entity::ids::EvaluationId;
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::{build_assignment, eval_assignment, shape};
+    use sea_orm::DatabaseConnection;
     use std::collections::HashMap;
 
-    async fn eval_member(
-        db: &TestDatabase,
-        evaluation: EvaluationId,
-    ) -> (MDispatchedJob, ClaimGate) {
-        let row = MDispatchedJob {
+    async fn eval_member(db: &TestDatabase, evaluation: EvaluationId) -> ClaimMember {
+        let dispatch_row = MDispatchedJob {
             worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
             ..eval_assignment(
                 evaluation,
@@ -281,15 +342,19 @@ mod tests {
             )
         };
 
-        (row, ClaimGate::Eval { evaluation })
+        ClaimMember {
+            dispatch_row,
+            gate: ClaimGate::Eval { evaluation },
+            build_context: serde_json::Value::Null,
+        }
     }
 
     async fn build_member(
         db: &TestDatabase,
         evaluation: EvaluationId,
         shared_build: DerivationBuildId,
-    ) -> (MDispatchedJob, ClaimGate) {
-        let row = MDispatchedJob {
+    ) -> ClaimMember {
+        let dispatch_row = MDispatchedJob {
             worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
             ..build_assignment(
                 evaluation,
@@ -299,21 +364,30 @@ mod tests {
                 gradient_types::now(),
             )
         };
-        let gate = ClaimGate::Build {
-            shared_build,
-            output_names_to_substitute: None,
-        };
-
-        (row, gate)
+        ClaimMember {
+            dispatch_row,
+            gate: ClaimGate::Build {
+                shared_build,
+                output_names_to_substitute: None,
+            },
+            build_context: serde_json::json!({"k": 1}),
+        }
     }
 
-    fn claim_of(cluster: ClusterJobId, members: Vec<(MDispatchedJob, ClaimGate)>) -> ClusterClaim {
+    fn claim_of(cluster: ClusterJobId, members: Vec<ClaimMember>) -> ClusterClaim {
         ClusterClaim {
             cluster,
             attempt: ClusterAttemptId::now_v7(),
             now: gradient_types::now(),
             members,
         }
+    }
+
+    async fn claimed(conn: &DatabaseConnection, claim: ClusterClaim) -> bool {
+        in_one_transaction(conn, async |ctx, _| {
+            claim_cluster(ctx, &claim).await.expect("claim")
+        })
+        .await
     }
 
     #[tokio::test]
@@ -357,23 +431,15 @@ mod tests {
         let opened = claim_of(open, members().await);
         let opened_attempt = opened.attempt;
 
-        let won = claim_cluster(&conn, opened).await.expect("claim");
-        let again = claim_cluster(&conn, claim_of(open, members().await))
-            .await
-            .expect("claim");
-        let on_running = claim_cluster(&conn, claim_of(running, members().await))
-            .await
-            .expect("claim");
-        let without_members = claim_cluster(&conn, claim_of(empty, Vec::new()))
-            .await
-            .expect("claim");
+        let won = claimed(&conn, opened).await;
+        let again = claimed(&conn, claim_of(open, members().await)).await;
+        let on_running = claimed(&conn, claim_of(running, members().await)).await;
+        let without_members = claimed(&conn, claim_of(empty, Vec::new())).await;
         let doomed = vec![
             eval_member(&db, fresh).await,
             eval_member(&db, finished).await,
         ];
-        let with_lost_member = claim_cluster(&conn, claim_of(lost, doomed))
-            .await
-            .expect("claim");
+        let with_lost_member = claimed(&conn, claim_of(lost, doomed)).await;
 
         let attempts: Vec<_> = db
             .rows::<EClusterAttempt>()
@@ -392,6 +458,87 @@ mod tests {
         assert!(!again && !on_running && !without_members && !with_lost_member);
         assert_eq!(attempts, [(opened_attempt, open)]);
         assert_eq!(claimed, [Some(opened_attempt), Some(opened_attempt)]);
+    }
+
+    #[tokio::test]
+    async fn a_claimed_cluster_build_is_building_with_a_running_attempt_and_an_aborted_one_claims_nothing()
+     {
+        const BUILD: &str = "/nix/store/0c7kxbq0fdq6pnxpzhg5yvbbrylx4v3f-a.drv";
+        const ABORTED: &str = "/nix/store/1b8m2nd4qkhgp6dzs7vwyxjr0a3fc9li-b.drv";
+        let (cluster, aborted_cluster) = (ClusterJobId::now_v7(), ClusterJobId::now_v7());
+        let (server, client) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+        let now = gradient_types::now();
+        let db = shape()
+            .evaluation(server)
+            .derivation(BUILD)
+            .build_status(gradient_entity::build::BuildStatus::Queued)
+            .derivation(ABORTED)
+            .build_status(gradient_entity::build::BuildStatus::Aborted)
+            .evaluation(client)
+            .cluster(cluster, true, 2, ClusterJobStatus::Queued, 0, now)
+            .cluster(aborted_cluster, true, 2, ClusterJobStatus::Queued, 0, now)
+            .into_database()
+            .await;
+        let conn = db.connection();
+        let build = db.shared_build(BUILD).await.id;
+        let aborted = db.shared_build(ABORTED).await.id;
+        let won = claim_of(
+            cluster,
+            vec![
+                build_member(&db, server, build).await,
+                eval_member(&db, client).await,
+            ],
+        );
+        let build_dispatch = won.members[0].dispatch_row.id;
+        let lost = claim_of(
+            aborted_cluster,
+            vec![build_member(&db, server, aborted).await],
+        );
+
+        let claimed_won = claimed(&conn, won).await;
+        let claimed_aborted = claimed(&conn, lost).await;
+
+        let running_attempts = count(
+            &conn,
+            &format!(
+                "SELECT count(*) FROM build_attempt a JOIN build_job j ON j.id = a.build_job \
+                 WHERE a.outcome = 0 AND a.dispatched_job = '{build_dispatch}' \
+                 AND a.build_context = '{{\"k\": 1}}' AND j.derivation_build = '{build}'"
+            ),
+        )
+        .await;
+        let statuses = (
+            db.find::<gradient_entity::derivation_build::Entity>(build)
+                .await
+                .expect("the build")
+                .status,
+            db.find::<gradient_entity::derivation_build::Entity>(aborted)
+                .await
+                .expect("the aborted build")
+                .status,
+        );
+        let building_phase_events = count(
+            &conn,
+            "SELECT count(*) FROM phase_event WHERE phase = 2 AND worker_id = 'worker'",
+        )
+        .await;
+        let open_rows = count(
+            &conn,
+            "SELECT count(*) FROM dispatched_job WHERE finished_at IS NULL",
+        )
+        .await;
+        db.finish().await;
+        assert!(claimed_won && !claimed_aborted);
+        assert_eq!(running_attempts, 1);
+        assert_eq!(
+            statuses,
+            (
+                gradient_entity::build::BuildStatus::Building,
+                gradient_entity::build::BuildStatus::Aborted
+            )
+        );
+        assert_eq!(building_phase_events, 1);
+        assert_eq!(open_rows, 2);
     }
 
     #[tokio::test]
