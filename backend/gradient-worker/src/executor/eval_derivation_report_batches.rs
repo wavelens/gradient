@@ -9,11 +9,11 @@ use std::mem;
 use std::time::Duration;
 
 use gradient_wire::codec;
-use gradient_wire::messages::{DiscoveredDerivation, PROTO_VERSIONS};
+use gradient_wire::messages::{DiscoveredDerivation, MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS};
 use tokio::time::Instant;
 
 pub(super) const EVAL_BATCH_SIZE: usize = 500;
-pub(super) const EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE: usize = 1024 * 1024;
+pub(super) const EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE: usize = MAX_PROTO_BATCH_BYTES;
 pub(super) const EVAL_RESULT_BATCH_MAX_AGE: Duration = Duration::from_secs(5);
 
 pub(super) fn discovered_derivation_encoded_size(derivation: &DiscoveredDerivation) -> usize {

@@ -2852,6 +2852,7 @@ mod tests {
 
         let reported_eval_result_batches = reported_eval_result_derivations_per_batch(&reporter);
         assert_eq!(reported_eval_result_batches.concat().len(), 401);
+        assert!(reported_eval_result_batches.len() > 1);
         for two_consecutive_reported_batches in reported_eval_result_batches.windows(2) {
             let reported_batch_encoded_byte_size_sum: usize = two_consecutive_reported_batches[0]
                 .iter()
@@ -2872,8 +2873,10 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_record_stays_in_own_batch() {
-        let known_derivation_paths_used_only_as_unwalked_dependencies: Vec<String> =
-            (1..=25_000).map(numbered_drv).collect();
+        let known_derivation_paths_used_only_as_unwalked_dependencies: Vec<String> = (1
+            ..=EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE / 40)
+            .map(numbered_drv)
+            .collect();
         let small_entry_derivation_path_before_oversized = numbered_drv(1_000_000);
         let entry_derivation_path_with_oversized_record = numbered_drv(2_000_000);
         let drvs = std::collections::HashMap::from([
