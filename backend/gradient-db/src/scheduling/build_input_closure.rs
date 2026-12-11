@@ -18,10 +18,12 @@ WITH RECURSIVE drv_closure(build, derivation, hash, name) AS (
     JOIN derivation d ON d.id = e.dependency
     WHERE e.derivation = ANY($1::uuid[]) AND e.kind IN (0, 2)
   UNION
-    SELECT c.build, d.id, d.hash, d.name || '.drv'
-    FROM drv_closure c
-    JOIN derivation_dependency e ON e.derivation = c.derivation AND e.kind IN (0, 2)
-    JOIN derivation d ON d.id = e.dependency
+    SELECT c.build, s.id, s.hash, s.name
+    FROM drv_closure c,
+    LATERAL (SELECT d.id, d.hash, d.name || '.drv' AS name
+             FROM derivation_dependency e
+             JOIN derivation d ON d.id = e.dependency
+             WHERE e.derivation = c.derivation AND e.kind IN (0, 2) OFFSET 0) s
 )
 SELECT build, derivation, hash, name FROM drv_closure LIMIT $2
 "#,
@@ -236,6 +238,69 @@ mod tests {
         let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
 
         assert_eq!(hashes_of(&rows, a_id), BTreeSet::from([hash('b')]));
+        db.finish().await;
+    }
+
+    fn plan_nodes(node: &serde_json::Value) -> Vec<&serde_json::Value> {
+        let mut nodes = vec![node];
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            nodes.extend(plan_nodes(child));
+        }
+        nodes
+    }
+
+    #[tokio::test]
+    async fn the_drv_closure_walk_looks_up_edges_per_derivation_without_statistics() {
+        let chain: Vec<String> = (0..1_500)
+            .map(|i| format!("/nix/store/{i:0>32}-pkg{i}.drv"))
+            .collect();
+        let mut fixture = shape();
+        for (at, path) in chain.iter().enumerate() {
+            fixture = fixture.derivation(path);
+            for back in 1..=3 {
+                if let Some(dependency) = at.checked_sub(back).map(|i| &chain[i]) {
+                    fixture = fixture.depends_on(dependency);
+                }
+            }
+        }
+        let db = fixture.into_database().await;
+        let root = db.id_of(chain.last().unwrap()).await.into_inner();
+        let txn = db.connection().begin().await.unwrap();
+        txn.execute_unprepared("SET LOCAL plan_cache_mode = force_generic_plan")
+            .await
+            .unwrap();
+
+        let plan: serde_json::Value = txn
+            .query_one_raw(DERIVATION_DEPENDENCY_CLOSURE_SQL.bind_built(
+                format!(
+                    "EXPLAIN (FORMAT JSON) {}",
+                    DERIVATION_DEPENDENCY_CLOSURE_SQL.text()
+                ),
+                [vec![root].into(), (MAX_ROWS_PER_BATCH / 2).into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "QUERY PLAN")
+            .unwrap();
+        txn.rollback().await.unwrap();
+
+        let nodes = plan_nodes(&plan[0]["Plan"]);
+        let recursive_union = nodes
+            .iter()
+            .find(|node| node["Node Type"] == "Recursive Union")
+            .unwrap_or_else(|| panic!("{plan}"));
+        let edge_reads: Vec<_> = plan_nodes(&recursive_union["Plans"][1])
+            .into_iter()
+            .filter(|node| node["Relation Name"] == "derivation_dependency")
+            .collect();
+        assert!(!edge_reads.is_empty(), "{plan}");
+        assert!(
+            edge_reads
+                .iter()
+                .all(|node| node["Node Type"] != "Seq Scan"),
+            "{plan}"
+        );
         db.finish().await;
     }
 
