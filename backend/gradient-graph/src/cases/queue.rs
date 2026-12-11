@@ -511,24 +511,25 @@ async fn a_claim_sent_during_the_stream_end_repair_runs_before_the_repair_finish
     .await;
     let claim_of_ready_build = case.make_build_claim(e2, Y, None).await;
 
-    case.transition(Transition::EvalStreamCompleted { evaluation: e1 })
+    let order = case
+        .record_writer_order(async {
+            let (_, claim_results) = tokio::join!(
+                case.transition(Transition::EvalStreamCompleted { evaluation: e1 }),
+                case.claim_builds(vec![claim_of_ready_build]),
+            );
+            assert_eq!(
+                claim_results,
+                [BuildClaimResult::Claimed],
+                "the queued build of E2 is claimed"
+            );
+        })
         .await;
-    let claim = async {
-        let results = case.claim_builds(vec![claim_of_ready_build]).await;
-        assert_eq!(
-            results,
-            [BuildClaimResult::Claimed],
-            "the queued build of E2 is claimed"
-        );
-    };
-    let order = case.record_writer_order(claim).await;
 
     assert!(
         position(&order, "claim_build_batch")
             < position_of_last(&order, "repair_build_graph_chunk"),
-        "the claim commits between the repair steps: {order:?}"
+        "the claim commits before the repair finishes: {order:?}"
     );
-    case.settled().await;
     assert_eq!(case.status(B).await, BuildStatus::Queued, "sb(B).status");
     assert_eq!(
         case.evaluation_status(e1).await,

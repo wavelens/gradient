@@ -4,10 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-//! Steps run in the transaction of the caller.
-//! Full repairs run all steps in one transaction of the graph writer.
-//! The graph writer can run each step in a separate transaction after the end of the evaluation stream.
-//! The first failure is the end of the pass.
+//! Each step can run inside the caller's transaction. Run all steps in one transaction, or run one step per transaction.
+//! End a pass at the first failure.
 
 use crate::DbContext;
 use crate::status::{TransitionChange, emit_transition_effects};
@@ -30,7 +28,7 @@ impl RepairScope {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RepairReport {
     pub thawed: u64,
     pub cached_repaired: usize,
@@ -75,7 +73,11 @@ pub async fn repair_build_graph(
     while let Some(current) = step {
         step = next_repair_step(ctx, scope, current, &mut report).await?;
     }
+    log_repair_progress(scope, &report);
+    Ok(report)
+}
 
+pub fn log_repair_progress(scope: RepairScope, report: &RepairReport) {
     if !report.is_noop() {
         debug!(
             ?scope,
@@ -87,8 +89,6 @@ pub async fn repair_build_graph(
             "graph repair made progress"
         );
     }
-
-    Ok(report)
 }
 
 pub async fn next_repair_step(

@@ -983,3 +983,53 @@ async fn v17_a_generated_flake_with_an_entry_point_completes() {
     case.zero_drift("step 2").await;
     case.finish().await;
 }
+
+#[tokio::test]
+async fn v18_a_build_completed_before_the_stream_end_repair_gets_no_verdict_before_the_requeue() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .derivation(F)
+            .walked()
+            .entry_point("pkg.f")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(F_OUT)
+            .build_status(BuildStatus::FailedPermanent)
+            .attempt(
+                AttemptOutcome::Failed,
+                Some(AttemptFailureReason::BuilderCrash),
+            ),
+    )
+    .await;
+    case.commit_nar(output_commit(A_OUT, "a")).await;
+
+    tokio::join!(
+        case.transition(Transition::EvalStreamCompleted { evaluation: e1 }),
+        case.build_completed(A),
+    );
+
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "after 1: evaluation(E1).status"
+    );
+    assert_eq!(
+        case.status(F).await,
+        BuildStatus::Queued,
+        "after 1: sb(F).status, requeued by the repair"
+    );
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}

@@ -47,7 +47,8 @@ use crate::messages::{GcRequest, NarCommit, RequeueScope, Transition};
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
     DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
-    GraphWriterTransactionLimits, postgres_sqlstate_from_error_chain,
+    GraphWriterTransactionLimits, MAX_REPAIR_STEP_RETRIES, REPAIR_STEP_FAIL_COUNT,
+    postgres_sqlstate_from_error_chain,
 };
 
 const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
@@ -1604,5 +1605,60 @@ async fn test_evaluation_batch_and_other_foreground_messages_queued_in_mailbox_a
             .all(|label| ["record", "hits"].contains(label)),
         "All foreground replies need to arrive before any maintenance reply. The actual order was {order:?}."
     );
+    case.finish().await;
+}
+
+async fn chain_with_created_dependency(evaluation: EvaluationId) -> Case {
+    let case = Case::start(chain(evaluation)).await;
+    case.override_sb(B, |build| {
+        build.status = BuildStatus::Created;
+        build.wanted = true;
+    })
+    .await;
+    case
+}
+
+#[tokio::test]
+async fn a_failed_stream_end_repair_step_is_queued_again_and_the_repair_finishes() {
+    let e1 = EvaluationId::now_v7();
+    let case = chain_with_created_dependency(e1).await;
+    REPAIR_STEP_FAIL_COUNT.set(1);
+
+    let order = case
+        .record_writer_order(case.transition(build_evaluation_stream_completed_transition(e1)))
+        .await;
+
+    assert!(
+        !order.contains(&"transition"),
+        "the retried step needs no fallback: {order:?}"
+    );
+    assert_eq!(case.status(B).await, BuildStatus::Queued, "sb(B).status");
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "evaluation(E1).status"
+    );
+    case.zero_drift("the retried repair").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_stream_end_repair_step_failing_past_its_retries_falls_back_to_one_repair_transaction() {
+    let e1 = EvaluationId::now_v7();
+    let case = chain_with_created_dependency(e1).await;
+    REPAIR_STEP_FAIL_COUNT.set(MAX_REPAIR_STEP_RETRIES + 1);
+
+    let order = case
+        .record_writer_order(case.transition(build_evaluation_stream_completed_transition(e1)))
+        .await;
+
+    assert_eq!(order, ["transition"], "only the fallback repair commits");
+    assert_eq!(case.status(B).await, BuildStatus::Queued, "sb(B).status");
+    assert_eq!(
+        case.evaluation_status(e1).await,
+        EvaluationStatus::Building,
+        "evaluation(E1).status"
+    );
+    case.zero_drift("the fallback repair").await;
     case.finish().await;
 }

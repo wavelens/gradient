@@ -371,6 +371,18 @@ async fn load_evaluation_build(
 
 #[tracing::instrument(level = "debug", skip_all, fields(eval_id = %evaluation_id))]
 async fn eval_stream_completed(ctx: &DbContext, evaluation_id: EvaluationId) -> Result<()> {
+    gradient_db::graph::repair::repair_build_graph(
+        ctx,
+        gradient_db::graph::repair::RepairScope::Eval(evaluation_id),
+    )
+    .await?;
+    settle_evaluation_after_repair(ctx, evaluation_id).await
+}
+
+pub(crate) async fn settle_evaluation_after_repair(
+    ctx: &DbContext,
+    evaluation_id: EvaluationId,
+) -> Result<()> {
     if let Some(eval) = EEvaluation::find_by_id(evaluation_id)
         .one(&ctx.worker_db)
         .await?
@@ -398,6 +410,7 @@ async fn eval_stream_completed(ctx: &DbContext, evaluation_id: EvaluationId) -> 
     }
 
     gradient_db::exec_jobs::create::for_evaluation(&ctx.worker_db, evaluation_id).await?;
+    gradient_db::status::check_evaluation_done(ctx, evaluation_id).await?;
     Ok(())
 }
 

@@ -679,17 +679,11 @@ impl Case {
     pub async fn stream_completed(&self, evaluation: EvaluationId) {
         self.transition(Transition::EvalStreamCompleted { evaluation })
             .await;
-        self.settled().await;
-    }
-
-    pub async fn settled(&self) {
-        self.graph.wait_for_maintenance().await;
     }
 
     pub async fn record_writer_order(&self, future: impl Future) -> Vec<&'static str> {
         COMMITTED_MESSAGE_KINDS.set(Some(Vec::new()));
         future.await;
-        self.settled().await;
         COMMITTED_MESSAGE_KINDS.take().unwrap_or_default()
     }
 
