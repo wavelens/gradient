@@ -152,6 +152,17 @@ pub struct CanceledJobs {
     pub removed_member_dispatches: Vec<(String, DispatchedJobId)>,
 }
 
+const WAITING_ASSIGNMENT_ABORT_REASON: &str =
+    "The server withdrew the job before its inputs finished uploading";
+const WAITING_JOB_WITHDRAWN_REASON: &str = "The input uploads finished. The worker no longer had capacity for that job, so the server withdrew the job and requeued the build.";
+const CLUSTER_JOB_WITHDRAWAL_REASON: &str =
+    "The server withdrew the build from this worker because the build was part of a cluster job.";
+pub(crate) const BUILD_ALREADY_TAKEN_REASON: &str =
+    "Another worker took the build before this worker started it.";
+pub(crate) const JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE: &str =
+    "The server failed to record this worker's job. The build is back in the queue.";
+pub(crate) const ABORTED_BUILD_REASON: &str = "Aborted before build start on this worker.";
+
 pub struct EnqueueManyEntry {
     pub key: String,
     pub job: PendingJob,
@@ -265,6 +276,7 @@ pub enum SchedulerMsg {
     },
     EnqueueMany {
         entries: Vec<EnqueueManyEntry>,
+        withdraw_job_ids: Vec<String>,
         reply: RpcReplyPort<()>,
     },
     ClusterSnapshot {
@@ -498,12 +510,9 @@ pub enum SchedulerMsg {
     CancelInputAssignments {
         input: DerivationId,
     },
-    ReleaseEarlyAssignedBuilds {
-        builds: Vec<(String, PendingJob)>,
-        reply: RpcReplyPort<Vec<(String, PendingJob)>>,
-    },
     AbortWaitingAssignment {
         job_id: String,
+        reason: &'static str,
     },
     ClearEarlyAssignment {
         worker: String,
@@ -661,7 +670,6 @@ impl SchedulerMsg {
             Self::BoardActiveJobs { .. } => "BoardActiveJobs",
             Self::AssignDuringUpload { .. } => "AssignDuringUpload",
             Self::CancelInputAssignments { .. } => "CancelInputAssignments",
-            Self::ReleaseEarlyAssignedBuilds { .. } => "ReleaseEarlyAssignedBuilds",
             Self::AbortWaitingAssignment { .. } => "AbortWaitingAssignment",
             Self::ClearEarlyAssignment { .. } => "ClearEarlyAssignment",
             #[cfg(test)]
@@ -1348,7 +1356,7 @@ impl SchedulerCore {
             .uncommitted_assignments
             .take_assignments_for_input(input)
         {
-            self.abort_uncommitted_assignment(&waiting);
+            self.abort_uncommitted_assignment(&waiting, WAITING_ASSIGNMENT_ABORT_REASON);
         }
     }
 
@@ -1358,32 +1366,55 @@ impl SchedulerCore {
     ) -> Vec<(String, String)> {
         job_ids
             .into_iter()
-            .filter_map(|job_id| self.abort_waiting_assignment(&job_id))
+            .filter_map(|job_id| {
+                self.abort_waiting_assignment(&job_id, WAITING_ASSIGNMENT_ABORT_REASON)
+            })
             .map(|waiting| (waiting.worker, waiting.job_id))
             .collect()
     }
 
-    fn release_early_assigned_builds(
-        &mut self,
-        builds: Vec<(String, PendingJob)>,
-    ) -> Vec<(String, PendingJob)> {
-        builds
-            .into_iter()
-            .filter_map(|(job_id, mut job)| {
-                let Some(waiting) = self
-                    .uncommitted_assignments
-                    .early_assignment_for_job(&job_id)
-                    .cloned()
-                else {
-                    return Some((job_id, job));
-                };
-                if self.commit_early_assignment(&waiting, &mut job) {
-                    return None;
+    fn enqueue_jobs(&mut self, entries: Vec<EnqueueManyEntry>, withdraw_job_ids: Vec<String>) {
+        for job_id in withdraw_job_ids {
+            self.abort_waiting_assignment(&job_id, CLUSTER_JOB_WITHDRAWAL_REASON);
+        }
+        for EnqueueManyEntry {
+            key,
+            job,
+            member_of,
+        } in entries
+        {
+            match member_of {
+                Some(of) => {
+                    self.abort_waiting_assignment(&key, CLUSTER_JOB_WITHDRAWAL_REASON);
+                    self.tracker.add_member(of, key, job);
                 }
-                self.abort_waiting_assignment(&job_id);
-                Some((job_id, job))
-            })
-            .collect()
+                None => {
+                    if let Some(job) = self.start_or_withdraw_waiting_job(&key, job) {
+                        self.tracker.add_pending(key, job);
+                    }
+                }
+            }
+        }
+        self.request_worker_fill();
+    }
+
+    fn start_or_withdraw_waiting_job(
+        &mut self,
+        job_id: &str,
+        mut job: PendingJob,
+    ) -> Option<PendingJob> {
+        let Some(waiting) = self
+            .uncommitted_assignments
+            .early_assignment_for_job(job_id)
+            .cloned()
+        else {
+            return Some(job);
+        };
+        if self.commit_early_assignment(&waiting, &mut job) {
+            return None;
+        }
+        self.abort_waiting_assignment(job_id, WAITING_JOB_WITHDRAWN_REASON);
+        Some(job)
     }
 
     fn commit_early_assignment(
@@ -1460,13 +1491,17 @@ impl SchedulerCore {
         }
     }
 
-    fn abort_waiting_assignment(&mut self, job_id: &str) -> Option<UncommittedJobAssignment> {
+    fn abort_waiting_assignment(
+        &mut self,
+        job_id: &str,
+        reason: &str,
+    ) -> Option<UncommittedJobAssignment> {
         let waiting = self.uncommitted_assignments.remove(job_id)?;
-        self.abort_uncommitted_assignment(&waiting);
+        self.abort_uncommitted_assignment(&waiting, reason);
         Some(waiting)
     }
 
-    fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment) {
+    fn abort_uncommitted_assignment(&mut self, waiting: &UncommittedJobAssignment, reason: &str) {
         self.release_early_assignment_worker_slot(waiting);
         // Cancel messages go on the assignment channel, not the session signal channel.
         // Workers never receive AbortJob before the matching AssignJob.
@@ -1474,8 +1509,7 @@ impl SchedulerCore {
             &waiting.worker,
             AssignmentMessage::CancelAssignmentAwaitingUpload {
                 job_id: waiting.job_id.clone(),
-                reason: "The server withdrew the job before its inputs finished uploading"
-                    .to_owned(),
+                reason: reason.to_owned(),
             },
         );
     }
@@ -2417,19 +2451,12 @@ impl CoreActor {
                 core.request_worker_fill();
                 let _ = reply.send(());
             }
-            SchedulerMsg::EnqueueMany { entries, reply } => {
-                for EnqueueManyEntry {
-                    key,
-                    job,
-                    member_of,
-                } in entries
-                {
-                    match member_of {
-                        Some(of) => core.tracker.add_member(of, key, job),
-                        None => core.tracker.add_pending(key, job),
-                    }
-                }
-                core.request_worker_fill();
+            SchedulerMsg::EnqueueMany {
+                entries,
+                withdraw_job_ids,
+                reply,
+            } => {
+                core.enqueue_jobs(entries, withdraw_job_ids);
                 let _ = reply.send(());
             }
             SchedulerMsg::ClusterSnapshot { reply } => {
@@ -2612,7 +2639,7 @@ impl CoreActor {
                     .early_assignment_for_job(&job_id)
                     .is_some_and(|waiting| waiting.worker == worker)
                 {
-                    core.abort_waiting_assignment(&job_id);
+                    core.abort_waiting_assignment(&job_id, WAITING_ASSIGNMENT_ABORT_REASON);
                     let _ = reply.send(true);
                 } else {
                     let sent = core.pool.send_abort(&worker, job_id.clone(), reason);
@@ -2867,11 +2894,8 @@ impl CoreActor {
             SchedulerMsg::CancelInputAssignments { input } => {
                 core.abort_waiting_assignments_for_input(input);
             }
-            SchedulerMsg::ReleaseEarlyAssignedBuilds { builds, reply } => {
-                let _ = reply.send(core.release_early_assigned_builds(builds));
-            }
-            SchedulerMsg::AbortWaitingAssignment { job_id } => {
-                core.abort_waiting_assignment(&job_id);
+            SchedulerMsg::AbortWaitingAssignment { job_id, reason } => {
+                core.abort_waiting_assignment(&job_id, reason);
             }
             SchedulerMsg::ClearEarlyAssignment {
                 worker,

@@ -211,7 +211,7 @@ impl SchedulerCase {
                 sent_ready_jobs: HashMap::new(),
                 withdrawn_waiting_job_ids: Vec::new(),
                 received_inputs_committed_messages: Vec::new(),
-                discard_next_message_variants: HashSet::new(),
+                should_drop_inputs_committed: false,
             }
         });
         std::sync::Arc::clone(&session.port)
@@ -453,9 +453,7 @@ impl SchedulerCase {
                 committed_input_paths,
             } = &assignment.assignment_kind
                 && let Some(session) = lock(&self.sessions).get_mut(worker)
-                && !session
-                    .discard_next_message_variants
-                    .remove("InputsCommitted")
+                && !std::mem::take(&mut session.should_drop_inputs_committed)
             {
                 session
                     .received_inputs_committed_messages

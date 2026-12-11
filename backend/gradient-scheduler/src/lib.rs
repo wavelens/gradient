@@ -405,10 +405,10 @@ impl Scheduler {
         unowned
     }
 
-    pub(crate) async fn abort_waiting_assignment(&self, job_id: &str) {
+    pub(crate) async fn abort_waiting_assignment(&self, job_id: &str, reason: &'static str) {
         let job_id = job_id.to_owned();
         let _ = self
-            .cast(SchedulerMsg::AbortWaitingAssignment { job_id })
+            .cast(SchedulerMsg::AbortWaitingAssignment { job_id, reason })
             .await;
     }
 

@@ -107,7 +107,7 @@ struct Session {
     sent_ready_jobs: HashMap<JobKind, u32>,
     withdrawn_waiting_job_ids: Vec<String>,
     received_inputs_committed_messages: Vec<InputsCommitted>,
-    discard_next_message_variants: HashSet<String>,
+    should_drop_inputs_committed: bool,
 }
 
 #[derive(Debug)]
@@ -389,12 +389,11 @@ impl SchedulerCase {
             .expect("the scheduler core reserves every core");
     }
 
-    pub fn drop_next_message(&self, worker: &str, variant_name: &str) {
-        if let Some(session) = lock(&self.sessions).get_mut(worker) {
-            session
-                .discard_next_message_variants
-                .insert(variant_name.to_owned());
-        }
+    pub fn drop_next_inputs_committed(&self, worker: &str) {
+        lock(&self.sessions)
+            .get_mut(worker)
+            .unwrap_or_else(|| panic!("{worker} has no session"))
+            .should_drop_inputs_committed = true;
     }
 
     fn workers_of_other_instances(&self) -> HashSet<String> {

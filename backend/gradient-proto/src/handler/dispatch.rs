@@ -12,7 +12,7 @@ use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage
 use gradient_wire::types::Job;
 use ractor::ActorRef;
 use tokio::sync::mpsc;
-use tracing::{Instrument as _, debug_span, warn};
+use tracing::{Instrument as _, debug_span, info, warn};
 
 use super::SessionHandles;
 use super::build_job_inputs::{BuildJobToFill, fill_build_jobs_from_closures};
@@ -49,8 +49,7 @@ pub(super) async fn claim_and_assign_jobs(
                     if !claim_and_send_assignments(&session, std::mem::take(&mut picked)).await {
                         return;
                     }
-                    if !abort_and_remove_job(&session.writer, &session.active, job_id, reason).await
-                    {
+                    if !abort_and_remove_job(&session, job_id, reason).await {
                         session.session_actor.stop(Some("write failed".into()));
                         return;
                     }
@@ -224,14 +223,10 @@ async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment
     send_server_msg(&session.writer, &committed).await.is_ok()
 }
 
-async fn abort_and_remove_job(
-    writer: &ProtoWriter,
-    active: &ActiveJobs,
-    job_id: String,
-    reason: String,
-) -> bool {
-    active.remove(&job_id);
-    send_server_msg(writer, &ServerMessage::AbortJob { job_id, reason })
+async fn abort_and_remove_job(session: &DispatchSession, job_id: String, reason: String) -> bool {
+    info!(peer_id = %session.peer_id, %job_id, %reason, "sending AbortJob to worker");
+    session.active.remove(&job_id);
+    send_server_msg(&session.writer, &ServerMessage::AbortJob { job_id, reason })
         .await
         .is_ok()
 }
@@ -258,14 +253,63 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
-    use gradient_types::ids::{DerivationBuildId, DispatchedJobId};
+    use bytes::Bytes;
+    use gradient_core::ServerState;
+    use gradient_entity::derivation_build::BuildStatus;
+    use gradient_entity::evaluation::EvaluationStatus;
+    use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
+    use gradient_fixtures::shape::shape;
+    use gradient_test_support::state::TestState;
+    use gradient_types::ids::{
+        CacheId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
+    };
+    use gradient_wire::types::{BuildJob, BuildSpec};
 
-    use super::super::inbound::fixture::{decode, pending_build};
+    use super::super::inbound::fixture::{decode, job_assignment, pending_build};
+    use super::super::session_actor::tests::DecliningSession;
     use super::*;
+
+    async fn make_dispatch_session(
+        state: &Arc<ServerState>,
+        active: ActiveJobs,
+    ) -> (DispatchSession, mpsc::Receiver<Bytes>) {
+        let (writer, sent) = ProtoWriter::spy(Duration::from_secs(5));
+        let (session_actor, _) = ractor::Actor::spawn(None, DecliningSession, ())
+            .await
+            .expect("session actor");
+        let session = DispatchSession {
+            scheduler: Arc::new(Scheduler::new(Arc::clone(state))),
+            writer,
+            handles: SessionHandles::from_state(state),
+            peer_id: "w1".into(),
+            active,
+            session_actor,
+        };
+        (session, sent)
+    }
+
+    fn early_assignment_job(
+        project: ProjectId,
+        derivation_build: DerivationBuildId,
+        committed_input_paths: Vec<String>,
+    ) -> Assignment {
+        let mut assignment = job_assignment(
+            "build:a",
+            Job::Build(BuildJob {
+                build: BuildSpec::default(),
+                requirement: Default::default(),
+            }),
+            pending_build(derivation_build),
+        );
+        assignment.project_id = project;
+        assignment.assignment_kind = DispatchAction::EarlyAssignmentInputsCommitted {
+            committed_input_paths,
+        };
+        assignment
+    }
 
     #[tokio::test]
     async fn a_withdrawn_waiting_job_leaves_the_session_and_reaches_the_worker_as_abort() {
-        let (writer, mut sent) = ProtoWriter::spy(Duration::from_secs(5));
         let active = ActiveJobs::from(HashMap::from([(
             "build:waiting".to_owned(),
             ActiveJob {
@@ -275,17 +319,88 @@ mod tests {
                 input_closure_set: Default::default(),
             },
         )]));
+        let (session, mut sent) = make_dispatch_session(&TestState::new().build(), active).await;
 
         let written =
-            abort_and_remove_job(&writer, &active, "build:waiting".into(), "withdrawn".into())
-                .await;
+            abort_and_remove_job(&session, "build:waiting".into(), "withdrawn".into()).await;
 
         assert!(written);
-        assert!(!active.contains("build:waiting"));
+        assert!(!session.active.contains("build:waiting"));
         let frame = sent.recv().await.expect("the AbortJob frame is written");
         assert!(matches!(
             decode(frame),
             ServerMessage::AbortJob { job_id, .. } if job_id == "build:waiting"
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_sends_the_cached_inputs_under_their_original_paths() {
+        let a_drv = format!("/nix/store/{}-a.drv", "1".repeat(32));
+        let b_drv = format!("/nix/store/{}-b.drv", "2".repeat(32));
+        let b_out = format!("/nix/store/{EXAMPLE_STORED_HASH}-b");
+        let uncached = format!("/nix/store/{}-missing", "3".repeat(32));
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building)
+            .into_cache(CacheId::now_v7())
+            .derivation(&a_drv)
+            .walked()
+            .probed()
+            .drv_cached()
+            .entry_point("packages.x86_64-linux.a")
+            .job()
+            .output(&"4".repeat(32))
+            .build_status(BuildStatus::Queued)
+            .depends_on(&b_drv)
+            .derivation(&b_drv)
+            .walked()
+            .probed()
+            .drv_cached()
+            .output(EXAMPLE_STORED_HASH)
+            .build_status(BuildStatus::Completed)
+            .cached_output(&b_drv)
+            .into_database()
+            .await;
+        let project = db.project_of(evaluation).await;
+        let a: DerivationId = db.id_of(&a_drv).await;
+        let derivation_build = db
+            .texts(&format!(
+                "SELECT id::text FROM derivation_build WHERE derivation = '{a}'"
+            ))
+            .await[0]
+            .parse()
+            .map(DerivationBuildId::new)
+            .unwrap();
+        let state = TestState::new()
+            .worker_db(db.connection())
+            .web_db(db.connection())
+            .cache_db(db.connection())
+            .store_path_mapping(Arc::new(RotatedHashMapping))
+            .build();
+        let (session, mut sent) = make_dispatch_session(&state, ActiveJobs::default()).await;
+
+        let committed = |paths: Vec<String>| {
+            send_inputs_committed(
+                &session,
+                early_assignment_job(project, derivation_build, paths),
+            )
+        };
+        assert!(committed(vec![b_out]).await);
+        assert!(committed(vec![uncached]).await);
+
+        let ServerMessage::InputsCommitted { job_id, paths } = decode(sent.recv().await.unwrap())
+        else {
+            panic!("a commit is sent as InputsCommitted")
+        };
+        assert_eq!(job_id, "build:a");
+        let paths: Vec<String> = paths.into_iter().map(|entry| entry.path).collect();
+        assert_eq!(paths, vec![format!("/nix/store/{EXAMPLE_ORIGINAL_HASH}-b")]);
+        let ServerMessage::InputsCommitted { paths, .. } = decode(sent.recv().await.unwrap())
+        else {
+            panic!("a commit is sent as InputsCommitted")
+        };
+        assert!(paths.is_empty());
+        db.finish().await;
     }
 }

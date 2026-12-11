@@ -70,8 +70,12 @@ impl Scheduler {
         routed: Vec<(Route, String, PendingJob)>,
     ) -> anyhow::Result<()> {
         let mut entries = Vec::new();
+        let mut withdraw_job_ids = Vec::new();
         let mut dead_jobs = Vec::new();
         for (route, key, job) in routed {
+            if matches!(route, Route::Held | Route::Dead) && matches!(job, PendingJob::Build(_)) {
+                withdraw_job_ids.push(key.clone());
+            }
             match route {
                 Route::Single => entries.push(EnqueueManyEntry {
                     key,
@@ -87,9 +91,13 @@ impl Scheduler {
                 Route::Dead => dead_jobs.push((key, job)),
             }
         }
-        if !entries.is_empty() {
-            self.call(|reply| SchedulerMsg::EnqueueMany { entries, reply })
-                .await?;
+        if !entries.is_empty() || !withdraw_job_ids.is_empty() {
+            self.call(|reply| SchedulerMsg::EnqueueMany {
+                entries,
+                withdraw_job_ids,
+                reply,
+            })
+            .await?;
         }
         let failure = crate::cluster::Failure {
             error: "its cluster job failed or was aborted".into(),

@@ -22,7 +22,10 @@ use gradient_types::*;
 use gradient_util::telemetry::{MinuteStats, metric};
 
 use crate::Scheduler;
-use crate::actor::{SchedulerMsg, UnclaimedReason};
+use crate::actor::{
+    ABORTED_BUILD_REASON, BUILD_ALREADY_TAKEN_REASON, JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE,
+    SchedulerMsg, UnclaimedReason,
+};
 use crate::jobs::{Assignment, AssignmentRecord, DispatchAction, PendingJob};
 use crate::pending_job_input_store_paths::stored_store_path_to_bloom_filter_probe_words;
 
@@ -155,12 +158,22 @@ impl Scheduler {
         kept: &mut [(usize, Assignment)],
         rows: Vec<ClosureQueryRow>,
     ) {
-        let project_ids_by_derivation = kept
+        let project_ids_by_derivation: HashMap<DerivationId, ProjectId> = kept
             .iter()
+            .filter(|(_, a)| {
+                !matches!(
+                    a.assignment_kind,
+                    DispatchAction::EarlyAssignmentInputsCommitted { .. }
+                )
+            })
             .filter_map(|(_, a)| match &a.pending {
                 PendingJob::Build(build) => Some((build.derivation, build.project_id)),
                 _ => None,
             })
+            .collect();
+        let rows = rows
+            .into_iter()
+            .filter(|row| project_ids_by_derivation.contains_key(&row.build))
             .collect();
         let missing = self
             .missing_input_closure_rows(worker_id, rows, &project_ids_by_derivation)
@@ -260,16 +273,26 @@ impl Scheduler {
                     .await;
             }
             Some(BuildClaimResult::BuildAborted) => {
-                self.abort_waiting_assignment(a.job_id()).await;
+                self.abort_waiting_assignment(a.job_id(), ABORTED_BUILD_REASON)
+                    .await;
             }
-            Some(BuildClaimResult::ClaimRejected) | None => {
-                self.abort_waiting_assignment(a.job_id()).await;
-                if let PendingJob::Build(build) = &a.pending {
-                    self.db.memory.startable_set.enter([build.derivation]);
-                }
+            Some(BuildClaimResult::ClaimRejected) => {
+                self.withdraw_waiting_assignment(&a, BUILD_ALREADY_TAKEN_REASON)
+                    .await;
+            }
+            None => {
+                self.withdraw_waiting_assignment(&a, JOB_WITHDRAWN_DATABASE_ERROR_MESSAGE)
+                    .await;
             }
         }
         None
+    }
+
+    async fn withdraw_waiting_assignment(&self, a: &Assignment, reason: &'static str) {
+        self.abort_waiting_assignment(a.job_id(), reason).await;
+        if let PendingJob::Build(build) = &a.pending {
+            self.db.memory.startable_set.enter([build.derivation]);
+        }
     }
 
     pub(crate) async fn claim_picked_builds(
