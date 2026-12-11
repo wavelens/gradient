@@ -2428,6 +2428,50 @@ mod tests {
     }
 
     #[test]
+    fn a_better_worker_with_cores_for_two_builds_holds_back_only_two_builds() {
+        let mut core = core_with_a_128_gb_worker();
+        core.update_capabilities("w1", sixteen_core_profile());
+        register_build_and_eval_worker(&mut core, "w2");
+        core.update_capabilities("w2", sixteen_core_profile());
+        set_all_job_limits(&mut core, "w2");
+        core.pool
+            .update_metrics("w2", 0.0, 118_000, None, None, None);
+        core.pool
+            .assign_job("w2", "build:running", JobKind::Build, 0, 10_000, None);
+        core.pool.enter_stage(
+            "w2",
+            "build:running",
+            gradient_wire::types::BuildStage::Build,
+        );
+        let hashes = crate::test_jobs::store_path_hashes(50);
+        core.pool.replace_worker_local_store_bloom_filter(
+            "w2",
+            WorkerStorePathBloomFilter::from_store_path_hash_parts(&hashes),
+        );
+        for _ in 0..5 {
+            pending_build(&mut core, 1_000, |job| {
+                job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = hashes
+                    .iter()
+                    .map(|hash| crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                        store_path_bloom_filter_probe_words:
+                            gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(hash),
+                        nar_size: 33_000_000,
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+            });
+        }
+
+        let taken_by_w1 = core
+            .assign_pending_jobs("w1", &fleet_averaging_three_cores())
+            .into_iter()
+            .filter(|a| matches!(a.pending, PendingJob::Build(_)))
+            .count();
+
+        assert_eq!(taken_by_w1, 3);
+    }
+
+    #[test]
     fn a_build_waits_for_an_idle_worker_whose_cores_are_full_until_its_next_build_ends() {
         let mut core = core_with_a_128_gb_worker();
         let caps = GradientCapabilities {
