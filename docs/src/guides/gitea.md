@@ -209,7 +209,7 @@ Approvals by comment name one commit by the full 40-character hash. A `/gradient
 Pull requests from the [AGit flow](https://docs.gitea.com/usage/issues-prs/agit/) (`git push origin HEAD:refs/for/main`) get evaluated too.
 
 - Read access is enough for such a push. These pull requests wait for approval the same way fork pull requests do, unless a repository writer pushed them.
-- Branch filters match the AGit topic on Forgejo and `refs/pull/<number>/head` on Gitea.
+- Branch filters match the target branch, as with other pull requests, e.g. `main` for `refs/for/main`.
 
 Only repository writers can send `/gradient` commands. Accepted commands receive a 👀 reaction, rejected ones a 😕.
 

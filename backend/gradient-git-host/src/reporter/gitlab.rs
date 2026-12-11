@@ -84,7 +84,8 @@ struct Member {
 #[derive(Deserialize)]
 struct MrResponse {
     sha: String,
-    source_branch: String,
+    #[serde(default)]
+    target_branch: Option<String>,
     #[serde(default)]
     source_project_id: Option<u64>,
     #[serde(default)]
@@ -101,7 +102,7 @@ impl From<MrResponse> for PullRequestSnapshot {
         };
         Self {
             head_sha: mr.sha,
-            head_branch: mr.source_branch,
+            base_branch: mr.target_branch,
             head_clone_url: None,
             is_fork,
             title: mr.title,
@@ -327,7 +328,7 @@ mod tests {
     ) -> Option<bool> {
         PullRequestSnapshot::from(MrResponse {
             sha: "a".into(),
-            source_branch: "patch-1".into(),
+            target_branch: Some("main".into()),
             source_project_id,
             target_project_id,
             title: None,

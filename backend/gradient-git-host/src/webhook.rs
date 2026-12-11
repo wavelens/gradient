@@ -218,14 +218,6 @@ impl GiteaPullRequest {
         self.flow == Some(FORGEJO_AGIT_FLOW) || unlabelled_pull_ref
     }
 
-    pub fn head_branch(&self) -> Option<String> {
-        self.head
-            .label
-            .clone()
-            .filter(|label| !label.is_empty())
-            .or_else(|| self.head.git_ref.clone())
-    }
-
     pub fn is_fork(&self, base_repo_full_name: Option<&str>) -> Option<bool> {
         if self.is_agit() {
             return None;
@@ -307,7 +299,6 @@ pub struct GitLabMergeRequestPayload {
 #[derive(Deserialize)]
 pub struct GitLabMRAttributes {
     pub action: String,
-    pub source_branch: String,
     #[serde(default)]
     pub target_branch: Option<String>,
     pub last_commit: GitLabCommit,
@@ -432,7 +423,6 @@ pub struct ParsedPullRequestEvent {
     pub commit_hash: Vec<u8>,
     pub repository_urls: Vec<String>,
     pub action: String,
-    pub branch: Option<String>,
     pub base_branch: Option<String>,
     pub pr_number: Option<u64>,
     pub pr_author: Option<String>,
@@ -716,7 +706,6 @@ impl ParsedPullRequestEvent {
             commit_hash,
             repository_urls,
             action: payload.action,
-            branch: Some(payload.pull_request.head.branch),
             base_branch: payload.pull_request.base.map(|base| base.branch),
             pr_number: payload.pull_request.number,
             pr_author,
@@ -770,7 +759,6 @@ impl ParsedPullRequestEvent {
             commit_hash,
             repository_urls,
             action: normalise_gitea_pr_action(payload.action),
-            branch: payload.pull_request.head_branch(),
             base_branch: payload.pull_request.base.and_then(|base| base.git_ref),
             pr_number: payload.pull_request.number,
             pr_author,
@@ -819,7 +807,6 @@ impl ParsedPullRequestEvent {
             commit_hash,
             repository_urls,
             action,
-            branch: Some(payload.object_attributes.source_branch),
             base_branch: payload.object_attributes.target_branch,
             pr_number: payload.object_attributes.iid,
             pr_author: None,
@@ -1105,7 +1092,6 @@ mod tests {
         );
         let ev = ParsedPullRequestEvent::from_github(body.as_bytes()).unwrap();
         assert_eq!(ev.action, "opened");
-        assert_eq!(ev.branch, Some("feature-x".to_string()));
         assert_eq!(ev.commit_hash, hex::decode(VALID_SHA).unwrap());
         assert_eq!(ev.repository_urls.len(), 2);
         assert_eq!(ev.title, Some("Add the widget".to_string()));
@@ -1145,10 +1131,7 @@ mod tests {
             Some("external-contrib")
         );
         assert_eq!(ev.is_fork, Some(true));
-        assert_eq!(
-            (ev.branch.as_deref(), ev.base_branch.as_deref()),
-            (Some("patch-1"), Some("main"))
-        );
+        assert_eq!(ev.base_branch.as_deref(), Some("main"));
     }
 
     #[test]
@@ -1389,28 +1372,7 @@ mod tests {
         );
         let ev = ParsedPullRequestEvent::from_gitea(body.as_bytes()).unwrap();
         assert_eq!(ev.action, "opened");
-        assert_eq!(ev.branch, Some("feature-y".to_string()));
         assert_eq!(ev.commit_hash, hex::decode(VALID_SHA).unwrap());
-    }
-
-    #[test]
-    fn parse_gitea_pr_falls_back_to_label_for_branch() {
-        let body = format!(
-            r#"{{
-                "action": "synchronize",
-                "pull_request": {{
-                    "head": {{
-                        "sha": "{VALID_SHA}",
-                        "label": "fallback-branch"
-                    }}
-                }},
-                "repository": {{
-                    "clone_url": "https://gitea.example.com/org/repo.git"
-                }}
-            }}"#
-        );
-        let ev = ParsedPullRequestEvent::from_gitea(body.as_bytes()).unwrap();
-        assert_eq!(ev.branch, Some("fallback-branch".to_string()));
     }
 
     fn gitea_same_repo_pr(forgejo_flow: Option<u8>, head_ref: &str, label: &str) -> Vec<u8> {
@@ -1452,7 +1414,6 @@ mod tests {
         let ev = ParsedPullRequestEvent::from_gitea(&body).unwrap();
         assert_eq!(ev.is_fork, None);
         assert_eq!(ev.head_repo_clone_url, None);
-        assert_eq!(ev.branch.as_deref(), Some("refs/pull/7/head"));
         assert_eq!(
             ev.repository_urls,
             [
@@ -1463,11 +1424,10 @@ mod tests {
     }
 
     #[test]
-    fn forgejo_agit_pr_is_untrusted_and_named_by_its_topic() {
+    fn forgejo_agit_pr_is_untrusted() {
         let body = gitea_same_repo_pr(Some(1), "refs/pull/7/head", "alice/topic");
         let ev = ParsedPullRequestEvent::from_gitea(&body).unwrap();
         assert_eq!(ev.is_fork, None);
-        assert_eq!(ev.branch.as_deref(), Some("alice/topic"));
     }
 
     #[test]
@@ -1475,7 +1435,7 @@ mod tests {
         let body = gitea_same_repo_pr(Some(0), "refs/pull/3/head", "feature");
         let ev = ParsedPullRequestEvent::from_gitea(&body).unwrap();
         assert_eq!(ev.is_fork, Some(false));
-        assert_eq!(ev.branch.as_deref(), Some("feature"));
+        assert_eq!(ev.base_branch.as_deref(), Some("main"));
     }
 
     #[test]
@@ -1495,7 +1455,6 @@ mod tests {
         );
         let ev = ParsedPullRequestEvent::from_gitlab(body.as_bytes()).unwrap();
         assert_eq!(ev.action, "opened");
-        assert_eq!(ev.branch, Some("feature-z".to_string()));
         assert_eq!(ev.commit_hash, hex::decode(VALID_SHA).unwrap());
     }
 
