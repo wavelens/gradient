@@ -915,11 +915,10 @@ async fn complete_reported_builds(
 }
 
 gradient_db::sql! {
-    COMMIT_QUEUED_JOB_COMPLETED_REPORTS_CLOSE_ROWS = r#"
+    COMMIT_QUEUED_JOB_COMPLETED_REPORTS_CLOSE_ROWS = concat!(r#"
 UPDATE dispatched_job dj SET finished_at = v.received_at, outcome = 0
 FROM unnest($1::uuid[], $2::timestamp[]) AS v(id, received_at)
-WHERE dj.id = v.id AND dj.finished_at IS NULL
-"#,
+WHERE dj.id = v.id AND dj.finished_at IS NULL AND "#, gradient_db::lock_dispatched_job_in_id_order!()),
         params = [NewUuids(64), Texts("2026-01-01 00:00:00", 64)];
 
     COMMIT_QUEUED_JOB_COMPLETED_REPORTS_STILL_BUILDING = r#"
@@ -1781,6 +1780,117 @@ mod tests {
     #[test]
     fn a_batch_that_deadlocked_fails_the_flush_so_it_is_retried() {
         assert!(escalate_retryable::<()>(Err(coded("40P01").context("seed"))).is_err());
+    }
+
+    async fn wait_until_sessions_wait_for_locks(
+        db: &gradient_fixtures::database::TestDatabase,
+        sessions: usize,
+    ) {
+        for _ in 0..200 {
+            let waiting = db
+                .texts(
+                    "SELECT count(*)::text FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .await;
+            if waiting[0].parse::<usize>().unwrap() >= sessions {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{sessions} sessions never waited for a row lock");
+    }
+
+    #[tokio::test]
+    async fn a_job_completed_close_and_a_timeline_close_over_the_same_rows_do_not_deadlock() {
+        use gradient_db::scheduling::job_timeline::{QueuedJobTimeline, write_finished_timelines};
+        use gradient_entity::build::BuildStatus;
+        use gradient_entity::build_attempt::AttemptOutcome;
+        use gradient_entity::dispatched_job::DispatchedJobOutcome;
+
+        let paths: Vec<String> = (0..3)
+            .map(|i| format!("/nix/store/{i:0>32}-deadlock-{i}.drv"))
+            .collect();
+        let mut fixture = gradient_fixtures::shape::shape().evaluation(EvaluationId::now_v7());
+        for path in &paths {
+            fixture = fixture
+                .derivation(path)
+                .build_status(BuildStatus::Building)
+                .attempt(AttemptOutcome::Running, None)
+                .open_assignment();
+        }
+        let db = fixture.into_database().await;
+        let mut ids = Vec::new();
+        for path in &paths {
+            ids.push(db.open_assignment(path).await.expect("an open row").id);
+        }
+        let (first, held, last) = (ids[0], ids[1], ids[2]);
+        let completed_at = chrono::NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let timeline_at = completed_at + chrono::Duration::seconds(1);
+        let conn = db.connection();
+        // Postgres can scan dispatched_job first with only 3 rows and lock rows in table order.
+        // The deadlock can stay hidden. Adding 2000 open rows can make Postgres join from the ID
+        // list as in production. Postgres can then lock rows in list order.
+        db.execute(&format!(
+            "INSERT INTO dispatched_job SELECT (json_populate_record(d, json_build_object(\
+             'id', uuidv7(), 'job_id', 'other-' || g))).* \
+             FROM dispatched_job d, generate_series(1, 2000) g WHERE d.id = '{first}'; \
+             ANALYZE dispatched_job"
+        ))
+        .await;
+
+        let blocker = conn.begin().await.unwrap();
+        blocker
+            .execute_unprepared(&format!(
+                "SELECT 1 FROM dispatched_job WHERE id = '{held}' FOR NO KEY UPDATE"
+            ))
+            .await
+            .unwrap();
+
+        let job_completed_close = async {
+            let txn = conn.begin().await?;
+            let closed = txn
+                .execute_raw(COMMIT_QUEUED_JOB_COMPLETED_REPORTS_CLOSE_ROWS.bind([
+                    vec![first.into_inner(), held.into_inner(), last.into_inner()].into(),
+                    vec![completed_at; 3].into(),
+                ]))
+                .await?
+                .rows_affected();
+            txn.commit().await?;
+            Ok::<_, sea_orm::DbErr>(closed)
+        };
+        let timeline = |id| QueuedJobTimeline {
+            dispatched_job: id,
+            outcome: DispatchedJobOutcome::Completed,
+            received_at: timeline_at,
+            worker_elapsed_ms: 1_000,
+            phases: Vec::new(),
+        };
+        let timelines = [timeline(last), timeline(held), timeline(first)];
+        let timeline_close = write_finished_timelines(&conn, &timelines);
+        let release_held_row = async {
+            wait_until_sessions_wait_for_locks(&db, 2).await;
+            blocker.commit().await.unwrap();
+        };
+
+        let (by_job_completed, by_timeline, ()) =
+            tokio::join!(job_completed_close, timeline_close, release_held_row);
+
+        let by_job_completed = by_job_completed.expect("the job-completed close commits");
+        let by_timeline = by_timeline.expect("the timeline close commits");
+        assert_eq!(by_job_completed + by_timeline.len() as u64, 3);
+        assert_eq!(
+            db.texts(&format!(
+                "SELECT count(*)::text FROM dispatched_job \
+                 WHERE id IN ('{first}', '{held}', '{last}') AND finished_at IS NULL"
+            ))
+            .await,
+            ["0"]
+        );
+        db.finish().await;
     }
 
     #[test]

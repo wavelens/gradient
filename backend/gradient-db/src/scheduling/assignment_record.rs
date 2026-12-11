@@ -24,7 +24,7 @@ use gradient_entity::worker_connection::{
 };
 use gradient_types::{CDerivationBuild, CDerivationOutput, CEvaluation, CExecJob};
 use sea_orm::sea_query::{
-    Expr, InsertStatement, LockType, OnConflict, Query, SelectStatement, Value,
+    Expr, InsertStatement, IntoCondition, LockType, OnConflict, Query, SelectStatement, Value,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
@@ -327,7 +327,7 @@ pub async fn abandon_open_assignment<C: ConnectionTrait>(
     db: &C,
     assignment_id: DispatchedJobId,
 ) -> Result<u64, DbErr> {
-    abandon_open(db, Some(CDispatchedJob::Id.eq(assignment_id))).await
+    abandon_open(db, CDispatchedJob::Id.eq(assignment_id)).await
 }
 
 pub async fn finish_dispatched_job<C: ConnectionTrait>(
@@ -520,19 +520,15 @@ pub async fn move_open_jobs_to_connection<C: ConnectionTrait>(
         r#"EXISTS (SELECT 1 FROM worker_connection sent JOIN worker_connection new ON new.server_instance = sent.server_instance WHERE sent.id = "dispatched_job"."worker_connection" AND new.id = $1)"#,
         [Value::from(connection.into_inner())],
     ));
-    let locked_in_id_order = Query::select()
-        .column(CDispatchedJob::Id)
-        .from(EDispatchedJob)
-        .and_where(id_is_any(listed))
-        .and_where(CDispatchedJob::WorkerId.eq(worker_id))
-        .and_where(not_cluster_or_same_instance)
-        .and_where(CDispatchedJob::FinishedAt.is_null())
-        .order_by(CDispatchedJob::Id, sea_orm::Order::Asc)
-        .lock(LockType::NoKeyUpdate)
-        .to_owned();
     let moved = EDispatchedJob::update_many()
         .col_expr(CDispatchedJob::WorkerConnection, Expr::value(connection))
-        .filter(CDispatchedJob::Id.in_subquery(locked_in_id_order))
+        .filter(
+            CDispatchedJob::Id.in_subquery(lock_open_jobs_in_id_order(
+                id_is_any(listed)
+                    .and(CDispatchedJob::WorkerId.eq(worker_id))
+                    .and(not_cluster_or_same_instance),
+            )),
+        )
         .filter(CDispatchedJob::FinishedAt.is_null())
         .exec_with_returning(db)
         .await?;
@@ -566,8 +562,26 @@ pub async fn find_worker_id_and_project_by_dispatched_job_id<C: ConnectionTrait>
         .await
 }
 
-fn abandon_open_update(scope: Option<Expr>) -> sea_orm::UpdateMany<EDispatchedJob> {
-    let mut update = EDispatchedJob::update_many()
+#[macro_export]
+macro_rules! lock_dispatched_job_in_id_order {
+    () => {
+        "dj.id IN (SELECT id FROM dispatched_job WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE)"
+    };
+}
+
+pub(crate) fn lock_open_jobs_in_id_order(scope: impl IntoCondition) -> SelectStatement {
+    Query::select()
+        .column(CDispatchedJob::Id)
+        .from(EDispatchedJob)
+        .cond_where(scope)
+        .and_where(CDispatchedJob::FinishedAt.is_null())
+        .order_by(CDispatchedJob::Id, sea_orm::Order::Asc)
+        .lock(LockType::NoKeyUpdate)
+        .to_owned()
+}
+
+fn abandon_open_update(scope: Expr) -> sea_orm::UpdateMany<EDispatchedJob> {
+    EDispatchedJob::update_many()
         .col_expr(
             CDispatchedJob::FinishedAt,
             Expr::value(gradient_types::now()),
@@ -575,18 +589,12 @@ fn abandon_open_update(scope: Option<Expr>) -> sea_orm::UpdateMany<EDispatchedJo
         .col_expr(
             CDispatchedJob::Outcome,
             Expr::value(i16::from(DispatchedJobOutcome::Abandoned)),
-        );
-    if let Some(scope) = scope {
-        update = update.filter(scope);
-    }
-
-    update.filter(CDispatchedJob::FinishedAt.is_null())
+        )
+        .filter(CDispatchedJob::Id.in_subquery(lock_open_jobs_in_id_order(scope)))
+        .filter(CDispatchedJob::FinishedAt.is_null())
 }
 
-pub(crate) async fn abandon_open<C: ConnectionTrait>(
-    db: &C,
-    scope: Option<Expr>,
-) -> Result<u64, DbErr> {
+pub(crate) async fn abandon_open<C: ConnectionTrait>(db: &C, scope: Expr) -> Result<u64, DbErr> {
     Ok(abandon_open_update(scope).exec(db).await?.rows_affected)
 }
 
@@ -594,9 +602,7 @@ pub(crate) async fn abandon_open_returning_keys<C: ConnectionTrait>(
     db: &C,
     scope: Expr,
 ) -> Result<Vec<String>, DbErr> {
-    let closed = abandon_open_update(Some(scope))
-        .exec_with_returning(db)
-        .await?;
+    let closed = abandon_open_update(scope).exec_with_returning(db).await?;
 
     Ok(closed.into_iter().filter_map(|row| row.job_id).collect())
 }
@@ -723,7 +729,7 @@ mod tests {
         let while_open = claimed(&db, evaluation, queued, None).await;
         abandon_open(
             &db.connection(),
-            Some(CDispatchedJob::JobId.eq(build_job_key(queued))),
+            CDispatchedJob::JobId.eq(build_job_key(queued)),
         )
         .await
         .expect("the assignment closes");

@@ -23,7 +23,7 @@ use sea_orm::{
     QuerySelect,
 };
 
-use crate::scheduling::assignment_record::job_is_live_sql;
+use crate::scheduling::assignment_record::{job_is_live_sql, lock_open_jobs_in_id_order};
 
 fn on_open_connection_of(server_instance: ServerInstanceId) -> Expr {
     Expr::cust_with_values(
@@ -42,10 +42,15 @@ async fn request_abort<C: ConnectionTrait>(
             CDispatchedJob::AbortRequestedAt,
             Expr::value(gradient_types::now()),
         )
+        .filter(
+            CDispatchedJob::Id.in_subquery(lock_open_jobs_in_id_order(
+                Condition::all()
+                    .add(scope)
+                    .add(Expr::cust(job_is_live_sql()))
+                    .add(on_open_connection_of(server_instance).not()),
+            )),
+        )
         .filter(CDispatchedJob::FinishedAt.is_null())
-        .filter(Expr::cust(job_is_live_sql()))
-        .filter(on_open_connection_of(server_instance).not())
-        .filter(scope)
         .exec(db)
         .await?
         .rows_affected)

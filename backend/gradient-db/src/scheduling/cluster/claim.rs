@@ -308,11 +308,7 @@ async fn close_attempt<C: ConnectionTrait>(
         .rows_affected
         == 1;
     if closed {
-        abandon_open(
-            db,
-            Some(Expr::col(CDispatchedJob::ClusterAttempt).eq(attempt)),
-        )
-        .await?;
+        abandon_open(db, Expr::col(CDispatchedJob::ClusterAttempt).eq(attempt)).await?;
     }
 
     Ok(closed)

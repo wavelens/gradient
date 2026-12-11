@@ -15,12 +15,11 @@ use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, Transact
 use uuid::Uuid;
 
 crate::sql! {
-    WRITE_FINISHED_TIMELINES_CLOSE_ROWS = r#"
+    WRITE_FINISHED_TIMELINES_CLOSE_ROWS = concat!(r#"
 UPDATE dispatched_job dj
 SET finished_at = v.received_at, outcome = v.outcome, worker_elapsed_ms = v.worker_elapsed_ms
 FROM unnest($1::uuid[], $2::timestamp[], $3::smallint[], $4::bigint[]) AS v(id, received_at, outcome, worker_elapsed_ms)
-WHERE dj.id = v.id AND dj.finished_at IS NULL
-"#,
+WHERE dj.id = v.id AND dj.finished_at IS NULL AND "#, crate::lock_dispatched_job_in_id_order!()),
         params = [NewUuids(256), Texts("2026-01-01 00:00:00", 256), Ints(0, 256), Ints(0, 256)];
 
     WRITE_FINISHED_TIMELINES_SET_ELAPSED = r#"
