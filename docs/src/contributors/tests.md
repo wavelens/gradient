@@ -25,6 +25,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 | SQL plan check | `backend/src/sql_gate/`, started by the e2e VM test | The plan of every registered statement at production scale |
 | Mock daemon | `backend/gradient-daemon/`, `nix/tests/store-spec/`, `nix/tests/gradient/scheduler/`, `nix/tests/gradient/cluster/` | Scheduler and workers against a scripted Nix store |
 | Eval benchmark | `nix/tests/bench/evalbench/`, on request | Evaluation speed per stage, with a capture bundle per round ([Eval Benchmark](eval-benchmark.md)) |
+| Scheduler speed check | `backend/src/scheduler_speed_test/`, `nix/tests/bench/scheduler_speed_check/` | Database transactions, SQL statements, graph writer messages and worker protocol frames per build for 20,000 simulated builds, checked against limits ([Scheduler Speed Check](#scheduler-speed-check)) |
 
 - Put tests for public entry points (an HTTP route, a CLI call) in a crate's `tests/` directory. Keep all other tests in a `#[cfg(test)]` module next to the code.
 - Build the inspector fixture at test time. Committed `.db` binaries drift from the schema.
@@ -34,7 +35,7 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 | Command | Checks |
 |---|---|
 | `nix flake check` | All checks listed below |
-| `nix build .#checks.x86_64-linux.unittest` | Backend tests (nextest, followed by doc tests) against a disposable Postgres 19 |
+| `nix build .#checks.x86_64-linux.unittest` | Backend tests (nextest, followed by doc tests and the [scheduler speed check](#scheduler-speed-check)) against a disposable Postgres 19 |
 | `nix build .#checks.x86_64-linux.cli-unittest` | CLI tests |
 | `nix build .#checks.x86_64-linux.gradient-<name>` | A single VM test |
 | `nix build .#checks.x86_64-linux.gradient-openapi-response-check` | Schemathesis run against the API, about 13 minutes at the server rate limit of 5 requests per second |
@@ -49,6 +50,29 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 - The `[profile.test]` profile compiles tests unoptimised and without the full DWARF of a released binary. Dependencies remain optimised through `[profile.dev.package."*"]`.
 - Each folder under `nix/tests/gradient/` becomes a check named `gradient-<folder>`, with no extra wiring required.
 - VM tests write NARs to local disk. S3 storage has no VM test.
+
+## Scheduler Speed Check
+
+The ignored tests in `scheduler_speed_test` follow the documentation tests under the `unittest` check. The main test can report a synthetic evaluation of 20,000 derivations to a real server. 16 simulated workers build those derivations. The script `write_report.py` can divide each count by the number of builds and compare the result with the limits in `baseline.json`. A count above a limit, or a wall time over 3x `reference_wall_ms`, can make the check fail.
+
+| Output file | Content |
+|---|---|
+| `summary.txt` | One line per count with its limit, and the verdict |
+| `summary.json` | Counts per build, wall time and failures |
+| `report/index.html` | Count table, phase timeline and the slowest statements |
+| `scheduler-speed.tar.gz` | All files above in one bundle |
+
+CI build pages use `nix-support/hydra-build-products` to show these files.
+
+Start a Postgres server with `shared_preload_libraries = 'pg_stat_statements'` for local runs. Run these commands from `backend/`.
+
+```sh
+psql -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'   # once, as a superuser
+SPEED_TEST_JSON_DIR=$PWD/speed cargo nextest run -p gradient-server --run-ignored only \
+  -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'
+python3 ../nix/tests/bench/scheduler_speed_check/write_report.py speed/measurements.json \
+  ../nix/tests/bench/scheduler_speed_check/baseline.json speed/out
+```
 
 ## Shape Tests
 
@@ -74,7 +98,7 @@ flowchart LR
 | Failure | Failing tests leave the database behind for inspection and print the name |
 | Readers | `rows::<E>()`, `find::<E>(id)`, `shared_build(path)`, `attempts(path)`, `output_of(path, name)` and more |
 
-The `unittest` check can bring up Postgres 19 through `postgresqlTestHook`, with `fsync = off` and 500 connections.
+The `unittest` check can bring up Postgres 19 through `postgresqlTestHook`, with `fsync = off`, 500 connections and the `pg_stat_statements` extension.
 
 ### Shape Builder
 

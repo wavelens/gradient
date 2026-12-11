@@ -20,6 +20,7 @@
 , postgresql_19
 , postgresqlTestHook
 , protobuf
+, python3
 , sqlite
 , stdenv
 , xz
@@ -175,11 +176,15 @@ craneLib.buildPackage (commonArgs // rec {
       cargoNextestExtraArgs = "--no-fail-fast --retries 2";
       doInstallCargoArtifacts = false;
 
-      nativeCheckInputs = [ cacert e2fsprogs git postgresql_19 postgresqlTestHook ];
+      nativeCheckInputs = [ cacert e2fsprogs git postgresql_19 postgresqlTestHook python3 ];
       postgresqlTestUserOptions = "LOGIN CREATEDB";
       postgresqlExtraSettings = ''
         fsync = off
         max_connections = 500
+        shared_preload_libraries = 'pg_stat_statements'
+      '';
+      postgresqlTestSetupPost = ''
+        psql -U postgres -c 'CREATE EXTENSION pg_stat_statements' -c "GRANT pg_read_all_stats TO $PGUSER"
       '';
       preCheck = ''
         ln -s ${testStore} ./test-store
@@ -187,6 +192,13 @@ craneLib.buildPackage (commonArgs // rec {
 
       postCheck = ''
         cargoWithProfile test --doc $cargoExtraArgs
+      '' + lib.optionalString (!workerOnly) ''
+        SPEED_TEST_JSON_DIR=$TMPDIR/scheduler-speed cargo nextest run --cargo-profile $CARGO_PROFILE \
+          ${commonArgs.cargoExtraArgs} --run-ignored only --retries 0 \
+          -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'
+        PYTHONPATH=${../tests/bench/evalbench}:${../tools/evalbench-inspector} \
+          python3 ${../tests/bench/scheduler_speed_check}/write_report.py \
+          $TMPDIR/scheduler-speed/measurements.json ${../tests/bench/scheduler_speed_check}/baseline.json $out
       '';
     });
   };
