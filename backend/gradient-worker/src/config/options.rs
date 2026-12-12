@@ -102,11 +102,12 @@ pub struct WorkerConfig {
     /// `null` keeps it running.
     pub max_lifetime: Option<u64>,
 
-    /// Run a configuration check from flags and environment variables, then exit. Exit zero for
-    /// a valid configuration. Otherwise print all errors and exit with a non-zero code. The
-    /// worker doesn't connect, open files, or touch the network. Builds use NixOS option
-    /// `validate` to run this check at build time. No environment variable by design, so this
-    /// check can't stop a running worker.
+    /// Run configuration checks from flags and environment variables, then exit. Exit with code 0
+    /// for a valid configuration. Print errors and exit with a non-zero code otherwise. Invalid
+    /// exec mounts, port ranges, devices, or sops values stop the check on the first error. The
+    /// worker doesn't connect, open files, or access the network. A build can run this check at
+    /// build time with NixOS option `validate`. Environment variables don't exist by design. This
+    /// check can never stop a running worker.
     #[flag_only]
     pub validate: bool,
 

@@ -5,7 +5,7 @@
  */
 
 { lib, bridge, bridgeAddress, dnsForwarderOn, allowedPrivateNetworks, guestConnectableHostTcpPorts, guestsHaveIpv6, blockedGlobalIPv6Networks }: let
-  blockedCidrs = [
+  blockedIpv4 = [
     "0.0.0.0/8"
     "10.0.0.0/8"
     "100.64.0.0/10"
@@ -67,7 +67,7 @@ in {
         oifname "${bridge}" drop
         ct direction reply ct state established accept
         ${lib.optionalString (allowV4Nets != [ ]) "ip daddr ${formatSet allowV4Nets} accept"}
-        ip daddr ${formatSet blockedCidrs} drop${ruleLines ipv6Rules}
+        ip daddr ${formatSet blockedIpv4} drop${ruleLines ipv6Rules}
       }
 
       chain guest-to-host-input {
@@ -86,7 +86,7 @@ in {
   # record. So a guest that stops during a reload cannot leave a set element without a record. The
   # script can skip records of tap devices that are gone. The next guest on that tap does write a new
   # record.
-  persistentReloadRules = { tapAddressDir, rulesetPath }: ''
+  reloadGuestNftablesScript = { tapAddressDir, rulesetPath }: ''
     set -euo pipefail
     mkdir -p -m 0700 "${tapAddressDir}"
     exec {lock_fd}<"${tapAddressDir}"

@@ -318,7 +318,9 @@ impl ExecArgs {
             return errors;
         }
         if self.image.is_none() {
-            errors.push("capabilities.exec needs exec.image, the guest image for exec jobs".to_owned());
+            errors.push(
+                "capabilities.exec needs exec.image, the guest image for exec jobs".to_owned(),
+            );
         }
         if let Err(error) = self.parse_guest_subnets() {
             errors.push(format!("{error:#}"));
@@ -552,16 +554,24 @@ mod tests {
     #[test]
     fn vm_mode_needs_an_image_and_a_valid_ipv4_subnet() {
         let errors = parse(&[]).unwrap().exec.configuration_errors();
-        assert!(errors.iter().any(|e| e.contains("exec.image")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("exec.image")),
+            "{errors:?}"
+        );
         assert!(
             errors.iter().any(|e| e.contains("exec.subnet.v4")),
             "{errors:?}"
         );
 
-        let errors = parse(&["--exec-image", "/image", "--exec-subnet-v4", "10.233.0.7/16"])
-            .unwrap()
-            .exec
-            .configuration_errors();
+        let errors = parse(&[
+            "--exec-image",
+            "/image",
+            "--exec-subnet-v4",
+            "10.233.0.7/16",
+        ])
+        .unwrap()
+        .exec
+        .configuration_errors();
         assert!(
             matches!(errors.as_slice(), [error] if error.contains("10.233.0.0/16")),
             "{errors:?}"
@@ -581,7 +591,8 @@ mod tests {
 
     #[test]
     fn mode_without_vm_ignores_image_and_subnets() {
-        let config = parse(&["--exec-run-without-vm", "--exec-subnet-v6", "fd00:ec2::/64"]).unwrap();
+        let config =
+            parse(&["--exec-run-without-vm", "--exec-subnet-v6", "fd00:ec2::/64"]).unwrap();
         assert_eq!(config.exec.configuration_errors(), Vec::<String>::new());
     }
 

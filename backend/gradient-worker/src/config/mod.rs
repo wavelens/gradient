@@ -139,14 +139,11 @@ impl WorkerConfig {
     }
 
     pub fn validation_errors(&self) -> Vec<String> {
-        let mut errors: Vec<String> = [
-            self.memory_guard().err(),
-            self.outbound_server_url().err(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|error| error.to_string())
-        .collect();
+        let mut errors: Vec<String> = [self.memory_guard().err(), self.outbound_server_url().err()]
+            .into_iter()
+            .flatten()
+            .map(|error| error.to_string())
+            .collect();
         if self.capabilities.exec {
             #[cfg(feature = "exec")]
             errors.extend(self.exec.configuration_errors());
