@@ -5,13 +5,14 @@
  */
 
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
 use crate::ipc::{
@@ -36,6 +37,8 @@ const EVAL_WORKER_OOM_SCORE_ADJ: &str = "600";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+const MAX_STDERR_LINES: usize = 20;
 
 const EXIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -146,6 +149,8 @@ pub struct EvalWorker {
     pid_guard: PidGuard,
     thunks: Arc<LiveThunks>,
     downloads: DownloadSlot,
+    last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stderr_forward_task: JoinHandle<()>,
 }
 
 pub(super) struct PidGuard {
@@ -240,7 +245,12 @@ impl EvalWorker {
         let stdout = BufReader::new(child.stdout.take().context("worker stdout missing")?);
         let stderr = child.stderr.take().context("worker stderr missing")?;
         let downloads = DownloadSlot::default();
-        forward_stderr(stderr, Arc::clone(&downloads));
+        let last_stderr_lines = Arc::default();
+        let stderr_forward_task = forward_stderr(
+            stderr,
+            Arc::clone(&downloads),
+            Arc::clone(&last_stderr_lines),
+        );
         Ok(Self {
             child,
             stdin,
@@ -250,6 +260,8 @@ impl EvalWorker {
             pid_guard: PidGuard { live: None, pid },
             thunks,
             downloads,
+            last_stderr_lines,
+            stderr_forward_task,
         })
     }
 
@@ -479,7 +491,35 @@ impl EvalWorker {
         .await
     }
 
-    pub async fn fetch(
+    pub async fn fetch_input_once(
+        mut self,
+        request: String,
+        git_subprocess_environment: Vec<(String, String)>,
+        allowed_fetch_uri_prefixes: Vec<String>,
+        sink: Arc<dyn DownloadSink>,
+    ) -> Result<String> {
+        let fetched = self
+            .fetch(
+                request,
+                git_subprocess_environment,
+                allowed_fetch_uri_prefixes,
+                sink,
+            )
+            .await;
+        let last_stderr_lines = Arc::clone(&self.last_stderr_lines);
+        self.shutdown().await;
+        fetched.map_err(|error| {
+            let printed = Vec::from(std::mem::take(&mut *lock(&last_stderr_lines))).join("\n");
+            match printed.is_empty() {
+                true => error,
+                false => error.context(format!(
+                    "The fetch subprocess printed these lines before it failed.\n{printed}"
+                )),
+            }
+        })
+    }
+
+    async fn fetch(
         &mut self,
         request: String,
         git_subprocess_environment: Vec<(String, String)>,
@@ -511,17 +551,31 @@ impl EvalWorker {
         trace!(pid, "sending Shutdown to eval worker");
         if let Err(e) = self.send(&EvalRequest::Shutdown).await {
             debug!(pid, error = %e, "failed to write Shutdown to eval worker");
-            return;
+            if let Err(e) = self.child.start_kill() {
+                trace!(pid, error = %e, "eval worker already gone");
+            }
+        } else {
+            drop(self.stdin);
+            trace!(pid, "Shutdown sent; waiting for eval worker to exit");
+            match tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await {
+                Ok(Ok(status)) => trace!(pid, ?status, "eval worker exited cleanly"),
+                Ok(Err(e)) => debug!(pid, error = %e, "waiting on eval worker exit failed"),
+                Err(_) => {
+                    warn!(
+                        pid,
+                        "eval worker did not exit within the shutdown grace period; killing it"
+                    );
+                    if let Err(e) = self.child.start_kill() {
+                        debug!(pid, error = %e, "failed to kill eval worker");
+                    }
+                }
+            }
         }
-        drop(self.stdin);
-        trace!(pid, "Shutdown sent; waiting for eval worker to exit");
-        match tokio::time::timeout(SHUTDOWN_GRACE, self.child.wait()).await {
-            Ok(Ok(status)) => trace!(pid, ?status, "eval worker exited cleanly"),
-            Ok(Err(e)) => debug!(pid, error = %e, "waiting on eval worker exit failed"),
-            Err(_) => warn!(
-                pid,
-                "eval worker did not exit within the shutdown grace period; will be killed"
-            ),
+        if tokio::time::timeout(SHUTDOWN_GRACE, self.stderr_forward_task)
+            .await
+            .is_err()
+        {
+            debug!(pid, "eval worker stderr stayed open after its exit");
         }
     }
 
@@ -545,14 +599,27 @@ fn exited_during(what: &str, status: std::io::Result<std::process::ExitStatus>) 
     )
 }
 
-fn forward_stderr(stderr: ChildStderr, downloads: DownloadSlot) {
+fn forward_stderr(
+    stderr: ChildStderr,
+    downloads: DownloadSlot,
+    last_stderr_lines: Arc<Mutex<VecDeque<String>>>,
+) -> JoinHandle<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "drains the child's stderr and ends at its EOF"
     )]
-    tokio::spawn(forward_nix_log(BufReader::new(stderr), downloads, |text| {
-        eprintln!("{text}")
-    }));
+    tokio::spawn(forward_nix_log(
+        BufReader::new(stderr),
+        downloads,
+        move |text| {
+            eprintln!("{text}");
+            let mut lines = lock(&last_stderr_lines);
+            if lines.len() == MAX_STDERR_LINES {
+                lines.pop_front();
+            }
+            lines.push_back(text.to_owned());
+        },
+    ))
 }
 
 impl std::fmt::Debug for EvalWorker {
@@ -719,6 +786,62 @@ mod tests {
             "{back:?}"
         );
         assert!(!worker.in_flight(), "the call ended in lockstep");
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_carries_what_git_printed_to_stderr() {
+        let request = EvalRequest::FetchInput {
+            request: r#"{"builtin":"fetchTree","args":{"type":"git","url":"https://x"}}"#.into(),
+            git_subprocess_environment: vec![],
+            allowed_fetch_uri_prefixes: vec![],
+        };
+        let request_len = framed(&encode_request(&request).unwrap()).len();
+        let failure = temp_file(
+            "fetch-failure",
+            &framed(
+                &encode_response(&EvalResponse::Err {
+                    message: "Failed to fetch git repository 'https://x'".into(),
+                })
+                .unwrap(),
+            ),
+        );
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "head -c {request_len} >/dev/null; cat '{}'; cat >/dev/null; echo \"fatal: could not read Username for 'https://x'\" >&2",
+            failure.display()
+        ));
+        let worker = EvalWorker::from_command(cmd, Arc::default()).expect("spawn sh");
+
+        let EvalRequest::FetchInput {
+            request,
+            git_subprocess_environment,
+            allowed_fetch_uri_prefixes,
+        } = request
+        else {
+            unreachable!()
+        };
+        let error = worker
+            .fetch_input_once(
+                request,
+                git_subprocess_environment,
+                allowed_fetch_uri_prefixes,
+                Arc::new(NoDownloads),
+            )
+            .await
+            .expect_err("the subprocess answered with an error");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("could not read Username"), "{message}");
+        assert!(
+            message.contains("Failed to fetch git repository"),
+            "{message}"
+        );
+    }
+
+    struct NoDownloads;
+
+    impl DownloadSink for NoDownloads {
+        fn transfer(&self, _id: u64, _done: u64, _expected: u64) {}
     }
 
     #[test]
