@@ -43,12 +43,12 @@ crate::sql_fn! {
         tier = Bulk;
 
     CACHES_WHOSE_PROJECT_SUBSCRIPTION_ASKS_FOR_SIGNATURES = || format!(
-        "SELECT subscription.cache FROM project_cache subscription \
-         WHERE subscription.project = $1 AND {signing} \
-         ORDER BY subscription.cache",
+        "SELECT subscription.project, subscription.cache FROM project_cache subscription \
+         WHERE subscription.project = ANY($1::uuid[]) AND {signing} \
+         ORDER BY subscription.project, subscription.cache",
         signing = signing_subscription("subscription"),
     ),
-        params = [ProjectId];
+        params = [ProjectIds(8)];
 
     PROJECT_CACHE_ROW_HAS_ACTIVE_READ_WRITE_SUBSCRIPTION_THAT_SIGNS_OUTPUTS_AND_CACHE_HAS_PRIVATE_SIGNING_KEY_SQL = || format!(
         "SELECT EXISTS (SELECT 1 FROM project_cache subscription WHERE {signing}) AS can_sign",
@@ -579,9 +579,10 @@ pub fn signature_row_content_has_producer_or_signature_that_cache_signing_needs_
     )
 }
 
+// A scalar subquery can maintain rank with one index probe per candidate. A bare `EXISTS` in the sort key can cause the query planner to hash the whole `store_path_content_producer` table once per statement.
 pub(crate) fn variant_rank(variant: &str, cache: &str) -> String {
     format!(
-        "{uploaded} DESC, {worker} DESC, {variant}.created_at, {variant}.id",
+        "(SELECT {uploaded}) DESC, (SELECT {worker}) DESC, {variant}.created_at, {variant}.id",
         uploaded = uploaded_into_cache(&format!("{variant}.id"), cache),
         worker = has_producer_kind(
             &format!("{variant}.id"),
@@ -1380,19 +1381,28 @@ pub async fn caches_allowed_to_sign_committed_store_path_content_variants<C: Con
         .collect())
 }
 
-pub async fn get_project_sign_output_cache_ids<C: ConnectionTrait>(
+pub async fn get_sign_output_cache_ids_for_projects<C: ConnectionTrait>(
     db: &C,
-    project: ProjectId,
-) -> Result<Vec<CacheId>, DbErr> {
-    let rows = db
-        .query_all_raw(
-            CACHES_WHOSE_PROJECT_SUBSCRIPTION_ASKS_FOR_SIGNATURES
-                .bind([Value::Uuid(Some(project.into_inner()))]),
-        )
-        .await?;
-    rows.iter()
-        .map(|row| Ok(CacheId::new(row.try_get::<uuid::Uuid>("", "cache")?)))
-        .collect()
+    projects: &[ProjectId],
+) -> Result<HashMap<ProjectId, Vec<CacheId>>, DbErr> {
+    let mut caches: HashMap<ProjectId, Vec<CacheId>> = HashMap::new();
+    if projects.is_empty() {
+        return Ok(caches);
+    }
+    let ids: Vec<uuid::Uuid> = projects
+        .iter()
+        .map(|project| project.into_inner())
+        .collect();
+    for row in db
+        .query_all_raw(CACHES_WHOSE_PROJECT_SUBSCRIPTION_ASKS_FOR_SIGNATURES.bind([ids.into()]))
+        .await?
+    {
+        caches
+            .entry(ProjectId::new(row.try_get("", "project")?))
+            .or_default()
+            .push(CacheId::new(row.try_get("", "cache")?));
+    }
+    Ok(caches)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -5621,5 +5631,68 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
             Vec::<std::path::PathBuf>::new(),
             "Only database triggers write the column for the request time. The write side of sign_outputs can let the trigger handle the write."
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Test to read the query plan of SQL built at runtime with planner settings local to the transaction."
+    )]
+    async fn ranking_signing_variants_never_hashes_every_content_producer() {
+        use sea_orm::TransactionTrait;
+        let db = TestDatabase::create().await;
+        let txn = db.connection().begin().await.unwrap();
+        txn.execute_unprepared(
+            "SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; \
+             SET LOCAL enable_bitmapscan = off",
+        )
+        .await
+        .unwrap();
+        let claims = build_sql_for_content_variants_needing_signature_from_store_hash_project_seeds(
+            &format!("SELECT 'hash'::text, '{}'::uuid", project_id()),
+        );
+        let plan: Vec<String> = txn
+            .query_all_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!("EXPLAIN {claims}"),
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get("", "QUERY PLAN").unwrap())
+            .collect();
+        txn.rollback().await.unwrap();
+        db.finish().await;
+
+        let plan = plan.join("\n");
+        assert!(
+            !tables_read_by_hashed_subplans(&plan, "Sort Key:")
+                .iter()
+                .any(|table| table == "store_path_content_producer"),
+            "{plan}"
+        );
+    }
+
+    fn tables_read_by_hashed_subplans(plan: &str, referencing_line: &str) -> Vec<String> {
+        let lines: Vec<&str> = plan.lines().collect();
+        lines
+            .iter()
+            .filter(|line| line.contains(referencing_line))
+            .flat_map(|line| line.split("(hashed SubPlan ").skip(1))
+            .filter_map(|rest| rest.split(')').next())
+            .filter_map(|name| {
+                let at = lines
+                    .iter()
+                    .position(|line| line.trim() == format!("SubPlan {name}"))?;
+                let scan = lines.get(at + 1)?;
+                Some(
+                    scan.split(" on ")
+                        .nth(1)?
+                        .split_whitespace()
+                        .next()?
+                        .to_owned(),
+                )
+            })
+            .collect()
     }
 }

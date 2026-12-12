@@ -106,7 +106,7 @@ crate::sql_lazy! {
         tier = Bulk;
 }
 
-pub(crate) fn hash_of_token(token: &str) -> Option<String> {
+pub fn hash_of_token(token: &str) -> Option<String> {
     let path = gradient_types::StorePath::parse_stored(token).ok()?;
     gradient_util::nix_hash::is_nix32_hash(path.hash()).then(|| path.hash().to_owned())
 }
@@ -188,7 +188,7 @@ pub async fn insert_runtime_dependencies<C: ConnectionTrait>(
     insert_referrer_and_producer_pairs(db, &pairs).await
 }
 
-async fn insert_referrer_and_producer_pairs<C: ConnectionTrait>(
+pub async fn insert_referrer_and_producer_pairs<C: ConnectionTrait>(
     db: &C,
     referrer_and_producer_pairs: &[(DerivationId, DerivationId)],
 ) -> Result<u64, DbErr> {

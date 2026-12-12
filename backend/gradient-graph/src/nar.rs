@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use gradient_db::store_path_content_variant_trust::{
     AllowedCache, CommittedContentVariantSigningCandidates,
     caches_allowed_to_sign_committed_store_path_content_variants,
-    get_build_output_cache_ids_by_project, get_project_sign_output_cache_ids,
+    get_build_output_cache_ids_by_project, get_sign_output_cache_ids_for_projects,
     lock_cache_deletion_counts_for_share_in_cache_id_order,
 };
 use gradient_db::{DbContext, WorkerDb};
@@ -22,10 +22,10 @@ use gradient_types::ids::{
 };
 use gradient_types::*;
 use gradient_util::nix_hash::is_nix32_hash;
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockType, OnConflict};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockType};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveEnum, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tracing::{debug, trace, warn};
@@ -61,7 +61,9 @@ pub(crate) async fn commit(
         &[c.computed_nar_size().unwrap_or(-1)],
     )
     .await?;
-    let upserted = upsert_cached_path(db, sp.hash(), sp.name(), c, existing_object_keys).await?;
+    let upserted = upsert_cached_paths(db, from_ref(c), from_ref(&sp), existing_object_keys)
+        .await?
+        .swap_remove(0);
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, from_ref(&upserted)).await?;
     let (created, was_backed) = (upserted.created, upserted.was_backed);
     let references = upserted.committed_store_path_references();
@@ -322,13 +324,32 @@ async fn upsert_cached_paths(
         existing.entry(row.hash.clone()).or_default().push(row);
     }
 
+    let projects: Vec<ProjectId> = commits
+        .iter()
+        .filter_map(|c| match &c.producer {
+            StoredContentProducer::ProjectUserContentUpload { project, .. } => Some(*project),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let sign_output_caches = get_sign_output_cache_ids_for_projects(db, &projects).await?;
+
     let mut upserted = Vec::with_capacity(commits.len());
+    let mut producers = Vec::new();
     for (c, sp) in commits.iter().zip(paths) {
         let variants = existing.remove(sp.hash()).unwrap_or_default();
-        upserted.push(
-            upsert_variant(db, sp.hash(), sp.name(), c, variants, existing_object_keys).await?,
-        );
+        let planned = plan_variant_write(sp.hash(), sp.name(), c, variants, existing_object_keys)?;
+        producers.extend(store_path_content_producer_rows_for_variant(
+            planned.row.id,
+            &c.producer,
+            &sign_output_caches,
+        ));
+        upserted.push(planned);
     }
+    mark_server_computed_store_paths(db, &upserted).await?;
+    insert_cached_paths(db, &upserted).await?;
+    insert_store_path_content_producers(db, &producers).await?;
 
     Ok(upserted)
 }
@@ -339,43 +360,69 @@ async fn commit_runtime_dependencies(
     references: &[Vec<String>],
     hashes: &[String],
 ) -> anyhow::Result<()> {
-    let referencing: Vec<(&Vec<String>, &String)> = references
+    let referenced_hashes = |tokens: &[String]| -> Vec<String> {
+        tokens
+            .iter()
+            .filter_map(|t| gradient_db::graph::runtime_dependencies::hash_of_token(t))
+            .collect()
+    };
+    let mut lookup: Vec<String> = references
         .iter()
         .zip(hashes)
-        .filter(|(references, _)| !references.is_empty())
+        .filter(|(tokens, _)| !tokens.is_empty())
+        .flat_map(|(tokens, hash)| referenced_hashes(tokens).into_iter().chain([hash.clone()]))
         .collect();
-    let candidates: Vec<String> = referencing.iter().map(|(_, h)| (*h).clone()).collect();
-    if candidates.is_empty()
-        || gradient_db::graph::reachability::producers_of_hashes(txn, &candidates)
-            .await?
-            .is_empty()
-    {
+    lookup.sort_unstable();
+    lookup.dedup();
+    if lookup.is_empty() {
         return Ok(());
     }
+    let derivations_by_output_hash =
+        gradient_db::graph::runtime_dependencies::derivations_for_output_hashes(txn, lookup)
+            .await?;
+    let producers_of = |hashes: &[String]| -> Vec<DerivationId> {
+        let mut producers: Vec<DerivationId> = hashes
+            .iter()
+            .filter_map(|hash| derivations_by_output_hash.get(hash))
+            .flatten()
+            .copied()
+            .collect();
+        producers.sort_unstable();
+        producers.dedup();
+        producers
+    };
 
-    for (references, hash) in referencing {
-        let producers =
-            gradient_db::graph::reachability::producers_of_hashes(txn, std::slice::from_ref(hash))
-                .await?;
-        if producers.is_empty() {
+    let mut runtime_dependency_edges = Vec::new();
+    let mut need_recount_derivations = Vec::new();
+    for (tokens, hash) in references.iter().zip(hashes) {
+        let referrers = producers_of(from_ref(hash));
+        let referenced = producers_of(&referenced_hashes(tokens));
+        if referrers.is_empty() || referenced.is_empty() {
             continue;
         }
-        let referenced =
-            gradient_db::graph::runtime_dependencies::producers_of_tokens(txn, references).await?;
-        if referenced.is_empty() {
-            continue;
-        }
-        gradient_db::graph::runtime_dependencies::insert_runtime_dependencies(
-            txn,
-            &producers,
-            &referenced,
-        )
-        .await?;
-        let settled =
-            gradient_db::graph::can_start::update_and_settle_need(txn, &producers).await?;
-        gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
-        ctx.request_signature_sweep_to_check_parent_build_derivations(producers);
+        runtime_dependency_edges.extend(referrers.iter().flat_map(|referrer| {
+            referenced
+                .iter()
+                .map(move |producer| (*referrer, *producer))
+        }));
+        need_recount_derivations.extend(referrers);
     }
+    if runtime_dependency_edges.is_empty() {
+        return Ok(());
+    }
+    need_recount_derivations.sort_unstable();
+    need_recount_derivations.dedup();
+
+    gradient_db::graph::runtime_dependencies::insert_referrer_and_producer_pairs(
+        txn,
+        &runtime_dependency_edges,
+    )
+    .await?;
+    let settled =
+        gradient_db::graph::can_start::update_and_settle_need(txn, &need_recount_derivations)
+            .await?;
+    gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
+    ctx.request_signature_sweep_to_check_parent_build_derivations(need_recount_derivations);
 
     Ok(())
 }
@@ -529,6 +576,7 @@ pub(crate) async fn delete_staged_nar_file(ctx: &DbContext, staged_key: &str) {
 struct Upserted {
     created: bool,
     was_backed: bool,
+    set_server_computed: bool,
     row: MCachedPath,
 }
 
@@ -544,26 +592,7 @@ impl Upserted {
     }
 }
 
-async fn upsert_cached_path(
-    db: &WorkerDb,
-    hash: &str,
-    package: &str,
-    c: &NarCommit,
-    existing_object_keys: &HashSet<String>,
-) -> anyhow::Result<Upserted> {
-    let variants = ECachedPath::find()
-        .filter(CCachedPath::Hash.eq(hash))
-        .order_by_asc(CCachedPath::CreatedAt)
-        .order_by_asc(CCachedPath::Id)
-        .lock(LockType::NoKeyUpdate)
-        .all(db)
-        .await?;
-
-    upsert_variant(db, hash, package, c, variants, existing_object_keys).await
-}
-
-async fn upsert_variant(
-    db: &WorkerDb,
+fn plan_variant_write(
     hash: &str,
     package: &str,
     c: &NarCommit,
@@ -582,7 +611,13 @@ async fn upsert_variant(
 
     let was_backed = !variants.is_empty();
     let references_text = join_sorted_deduplicated_references_with_spaces(&c.references);
-    let upserted = match &c.content {
+    let kept = |row| Upserted {
+        created: false,
+        was_backed,
+        set_server_computed: false,
+        row,
+    };
+    match &c.content {
         NarCommitContent::ExistingServerVerifiedCachedPathId(id) => {
             let row = variants
                 .into_iter()
@@ -594,11 +629,7 @@ async fn upsert_variant(
                 "Rejected commit. Its references or content address differ from the stored variant. ({})",
                 c.store_path
             );
-            Upserted {
-                created: false,
-                was_backed,
-                row,
-            }
+            Ok(kept(row))
         }
         NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) => {
             let key = facts.object_storage_key_for_store_path_hash_and_compressed_file_sha256(hash);
@@ -615,52 +646,162 @@ async fn upsert_variant(
                 c.store_path
             );
             // The identity of a variant is always the uncompressed NAR, not the compressed file. Stored variants hold their own object, key and file hash for all later producers. Deletion of the object that such a commit placed is the writer's task.
-            match matching {
+            Ok(match matching {
                 Some(row)
                     if facts.server_computed_store_path() && !row.server_computed_store_path =>
                 {
-                    let mut verified = row.into_active_model();
-                    verified.server_computed_store_path = Set(true);
                     Upserted {
-                        created: false,
-                        was_backed,
-                        row: verified.update(db).await?,
+                        set_server_computed: true,
+                        ..kept(MCachedPath {
+                            server_computed_store_path: true,
+                            ..row
+                        })
                     }
                 }
-                Some(row) => Upserted {
-                    created: false,
-                    was_backed,
-                    row,
-                },
+                Some(row) => kept(row),
                 None => Upserted {
                     created: true,
-                    was_backed,
-                    row: new_row(hash, package, key, facts, &references_text, c)
-                        .into_active_model()
-                        .insert(db)
-                        .await?,
+                    ..kept(new_row(hash, package, key, facts, &references_text, c))
                 },
-            }
+            })
         }
-    };
-
-    let producers =
-        store_path_content_producer_rows_for_variant(db, upserted.row.id, &c.producer).await?;
-    if !producers.is_empty() {
-        store_path_content_producer::Entity::insert_many(producers)
-            .on_conflict(OnConflict::new().do_nothing().to_owned())
-            .exec_without_returning(db)
-            .await?;
     }
-
-    Ok(upserted)
 }
 
-async fn store_path_content_producer_rows_for_variant(
+gradient_db::sql! {
+    SET_SERVER_COMPUTED_STORE_PATH =
+        "UPDATE cached_path SET server_computed_store_path = true WHERE id = ANY($1::uuid[])",
+        params = [CachedPathIds(64)],
+        tier = Bulk;
+
+    INSERT_CACHED_PATHS_FROM_JSON = r#"
+INSERT INTO cached_path
+    (id, hash, nar_object_storage_key, package, file_hash, file_size, nar_size, nar_hash, ca,
+     "references", deriver, debug_info_indexed, server_computed_hashes_and_sizes,
+     server_computed_store_path, created_at)
+SELECT r.id, r.hash, r.nar_object_storage_key, r.package, r.file_hash, r.file_size, r.nar_size,
+       r.nar_hash, r.ca, r."references", r.deriver, r.debug_info_indexed,
+       r.server_computed_hashes_and_sizes, r.server_computed_store_path, r.created_at
+FROM jsonb_to_recordset($1::jsonb) AS r(
+    id uuid, hash text, nar_object_storage_key text, package text, file_hash text, file_size bigint,
+    nar_size bigint, nar_hash text, ca text, "references" text, deriver text,
+    debug_info_indexed boolean, server_computed_hashes_and_sizes boolean,
+    server_computed_store_path boolean, created_at timestamp)
+"#,
+        params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "hash": "00000000000000000000000000000000", "nar_object_storage_key": "k", "package": "p", "file_hash": "sha256:f", "file_size": 1, "nar_size": 1, "nar_hash": "sha256:n", "references": "", "debug_info_indexed": false, "server_computed_hashes_and_sizes": true, "server_computed_store_path": false, "created_at": "2026-01-01T00:00:00"}]"#)],
+        tier = Bulk;
+
+    INSERT_STORE_PATH_CONTENT_PRODUCERS = r#"
+INSERT INTO store_path_content_producer
+    (id, cached_path, kind, worker_registration, team_worker, dispatched_job, cache,
+     uploaded_by_user, uploaded_by_api_key, upload_channel, uploading_member_project_id, created_at)
+SELECT r.id, r.cached_path, r.kind, r.worker_registration, r.team_worker, r.dispatched_job, r.cache,
+       r.uploaded_by_user, r.uploaded_by_api_key, r.upload_channel, r.uploading_member_project_id,
+       r.created_at
+FROM jsonb_to_recordset($1::jsonb) AS r(
+    id uuid, cached_path uuid, kind integer, worker_registration uuid, team_worker uuid,
+    dispatched_job uuid, cache uuid, uploaded_by_user uuid, uploaded_by_api_key uuid,
+    upload_channel integer, uploading_member_project_id uuid, created_at timestamp)
+ON CONFLICT DO NOTHING
+"#,
+        params = [Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "cached_path": "00000000-0000-7000-8000-000000000002", "kind": 3, "created_at": "2026-01-01T00:00:00"}]"#)],
+        tier = Bulk;
+}
+
+async fn mark_server_computed_store_paths(
     db: &WorkerDb,
+    upserted: &[Upserted],
+) -> anyhow::Result<()> {
+    let ids: Vec<uuid::Uuid> = upserted
+        .iter()
+        .filter(|u| u.set_server_computed)
+        .map(|u| u.row.id.into_inner())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    db.execute_raw(SET_SERVER_COMPUTED_STORE_PATH.bind([ids.into()]))
+        .await?;
+
+    Ok(())
+}
+
+async fn insert_cached_paths(db: &WorkerDb, upserted: &[Upserted]) -> anyhow::Result<()> {
+    let rows: Vec<serde_json::Value> = upserted
+        .iter()
+        .filter(|u| u.created)
+        .map(|u| {
+            let row = &u.row;
+            serde_json::json!({
+                "id": row.id.into_inner(),
+                "hash": row.hash,
+                "nar_object_storage_key": row.nar_object_storage_key,
+                "package": row.package,
+                "file_hash": row.file_hash,
+                "file_size": row.file_size,
+                "nar_size": row.nar_size,
+                "nar_hash": row.nar_hash,
+                "ca": row.ca,
+                "references": row.references,
+                "deriver": row.deriver,
+                "debug_info_indexed": row.debug_info_indexed,
+                "server_computed_hashes_and_sizes": row.server_computed_hashes_and_sizes,
+                "server_computed_store_path": row.server_computed_store_path,
+                "created_at": row.created_at,
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    db.execute_raw(
+        INSERT_CACHED_PATHS_FROM_JSON.bind([serde_json::Value::Array(rows).to_string().into()]),
+    )
+    .await?;
+
+    Ok(())
+}
+
+async fn insert_store_path_content_producers(
+    db: &WorkerDb,
+    producers: &[store_path_content_producer::Model],
+) -> anyhow::Result<()> {
+    if producers.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<serde_json::Value> = producers
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id.into_inner(),
+                "cached_path": p.cached_path.into_inner(),
+                "kind": p.kind.to_value(),
+                "worker_registration": p.worker_registration.map(|id| id.into_inner()),
+                "team_worker": p.team_worker.map(|id| id.into_inner()),
+                "dispatched_job": p.dispatched_job.map(|id| id.into_inner()),
+                "cache": p.cache.map(|id| id.into_inner()),
+                "uploaded_by_user": p.uploaded_by_user.map(|id| id.into_inner()),
+                "uploaded_by_api_key": p.uploaded_by_api_key.map(|id| id.into_inner()),
+                "upload_channel": p.upload_channel.map(|channel| channel.to_value()),
+                "uploading_member_project_id": p.uploading_member_project_id.map(|id| id.into_inner()),
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+    db.execute_raw(
+        INSERT_STORE_PATH_CONTENT_PRODUCERS
+            .bind([serde_json::Value::Array(rows).to_string().into()]),
+    )
+    .await?;
+
+    Ok(())
+}
+
+fn store_path_content_producer_rows_for_variant(
     cached_path: CachedPathId,
     producer: &StoredContentProducer,
-) -> anyhow::Result<Vec<store_path_content_producer::ActiveModel>> {
+    sign_output_caches: &HashMap<ProjectId, Vec<CacheId>>,
+) -> Vec<store_path_content_producer::Model> {
     let row = |kind| store_path_content_producer::Model {
         id: StorePathContentProducerId::now_v7(),
         cached_path,
@@ -685,7 +826,7 @@ async fn store_path_content_producer_rows_for_variant(
             .collect()
     };
 
-    let rows: Vec<store_path_content_producer::Model> = match producer {
+    match producer {
         StoredContentProducer::Worker {
             credentials,
             dispatched_job,
@@ -724,7 +865,9 @@ async fn store_path_content_producer_rows_for_variant(
             channel,
         } => {
             let mut rows = build_upload_rows_for_cache_ids(
-                &get_project_sign_output_cache_ids(db, *project).await?,
+                sign_output_caches
+                    .get(project)
+                    .map_or(&[][..], Vec::as_slice),
                 Some(*user),
                 None,
                 *channel,
@@ -737,12 +880,7 @@ async fn store_path_content_producer_rows_for_variant(
             });
             rows
         }
-    };
-
-    Ok(rows
-        .into_iter()
-        .map(IntoActiveModel::into_active_model)
-        .collect())
+    }
 }
 
 fn new_row(

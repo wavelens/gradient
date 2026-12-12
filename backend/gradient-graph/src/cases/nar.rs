@@ -1470,3 +1470,164 @@ async fn the_substitute_log_of_a_completed_build_goes_only_to_the_commit_that_co
     assert_eq!(completed, vec![case.sb(B).await.id], "last output reply");
     case.finish().await;
 }
+
+fn test_output_hash(at: usize) -> String {
+    format!("p{at:0>31}")
+}
+
+fn shape_with_stored_dependency_and_builders(
+    evaluation: EvaluationId,
+    cache: gradient_entity::ids::CacheId,
+    builders: usize,
+) -> Shape {
+    let stored_dependency = shape()
+        .evaluation(evaluation)
+        .into_cache(cache)
+        .keyed(Case::key())
+        .derivation(B)
+        .walked()
+        .entry_point("pkg.b")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(B_OUT)
+        .build_status(Completed)
+        .cached_output(B);
+    (0..builders).fold(stored_dependency, |shape, at| {
+        shape
+            .derivation(&format!("q{at:0>31}-p{at}.drv"))
+            .walked()
+            .entry_point(&format!("pkg.p{at}"))
+            .job()
+            .probed()
+            .drv_cached()
+            .output(&test_output_hash(at))
+            .build_status(Building)
+            .attempt(AttemptOutcome::Running, None)
+    })
+}
+
+async fn create_build_output_commits(
+    case: &Case,
+    evaluation: EvaluationId,
+    builders: usize,
+) -> Vec<NarCommit> {
+    let producer = case
+        .make_worker_producer_for_evaluation_project(evaluation)
+        .await;
+    let mut commits = Vec::with_capacity(builders);
+    for at in 0..builders {
+        let commit = NarCommit {
+            producer: producer.clone(),
+            ..commit_of(&test_output_hash(at), &format!("p{at}"), &[(B_OUT, "b")])
+        };
+        crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+        commits.push(commit);
+    }
+    commits
+}
+
+async fn count_batch_commit_statements(case: &Case, commits: &[NarCommit]) -> usize {
+    let statements = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut counted = case.db.connection();
+    let counter = std::sync::Arc::clone(&statements);
+    counted.set_metric_callback(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    let ctx = gradient_db::DbContext {
+        worker_db: gradient_db::WorkerDb::new(counted),
+        ..case.ctx.clone()
+    };
+    let keys = &crate::nar::find_object_keys_in_storage_at_batch_start(&ctx, commits).await;
+    let before = statements.load(std::sync::atomic::Ordering::Relaxed);
+    crate::writer::transact(
+        &ctx,
+        crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move { crate::nar::commit_batch(&scoped, commits, keys).await },
+    )
+    .await
+    .expect("the NAR batch is committed");
+    statements.load(std::sync::atomic::Ordering::Relaxed) - before
+}
+
+async fn read_commit_cache_rows(case: &Case) -> Vec<String> {
+    let mut rows = case
+        .db
+        .texts(
+            "SELECT 'cached_path ' || (to_jsonb(cp) - 'id' - 'created_at')::text \
+             FROM cached_path cp ORDER BY cp.hash",
+        )
+        .await;
+    rows.extend(
+        case.db
+            .texts(
+                "SELECT 'producer ' || cp.hash || ' ' || (p.worker_registration IS NOT NULL) || ' ' \
+                 || (to_jsonb(p) - 'id' - 'created_at' - 'cached_path' - 'worker_registration')::text \
+                 FROM store_path_content_producer p \
+                 JOIN cached_path cp ON cp.id = p.cached_path \
+                 ORDER BY 1",
+            )
+            .await,
+    );
+    rows.extend(
+        case.db
+            .texts(
+                "SELECT 'signature ' || cp.hash || ' ' || (s.signature IS NOT NULL) || ' ' \
+                 || (to_jsonb(s) - 'id' - 'created_at' - 'cached_path' - 'signature')::text \
+                 FROM cached_path_signature s JOIN cached_path cp ON cp.id = s.cached_path \
+                 ORDER BY 1",
+            )
+            .await,
+    );
+    rows
+}
+
+#[tokio::test]
+async fn m_sixty_four_nar_commits_run_as_many_statements_as_two() {
+    let cache = gradient_entity::ids::CacheId::now_v7();
+    let mut statements = Vec::new();
+    let mut batch_rows = Vec::new();
+    for builders in [2, 64] {
+        let evaluation = EvaluationId::now_v7();
+        let case = Case::start(shape_with_stored_dependency_and_builders(
+            evaluation, cache, builders,
+        ))
+        .await;
+        let commits = create_build_output_commits(&case, evaluation, builders).await;
+        statements.push(count_batch_commit_statements(&case, &commits).await);
+        batch_rows = read_commit_cache_rows(&case).await;
+        case.zero_drift("the batch commit").await;
+        case.finish().await;
+    }
+
+    let evaluation = EvaluationId::now_v7();
+    let single = Case::start(shape_with_stored_dependency_and_builders(
+        evaluation, cache, 64,
+    ))
+    .await;
+    for commit in create_build_output_commits(&single, evaluation, 64).await {
+        let commit = &commit;
+        single
+            .run_in_transaction_with_limits(
+                crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+                move |scoped| async move {
+                    commit_through(CommitFunction::Single, &scoped, commit).await
+                },
+            )
+            .await
+            .expect("the single NAR is committed");
+    }
+    let single_rows = read_commit_cache_rows(&single).await;
+    single.zero_drift("the single commits").await;
+    single.finish().await;
+
+    assert_eq!(batch_rows.len(), single_rows.len(), "row count");
+    assert_eq!(
+        batch_rows, single_rows,
+        "rows of one batch and of single commits"
+    );
+    assert_eq!(
+        statements[0], statements[1],
+        "statements of a batch of 2 and of 64 NAR commits"
+    );
+}

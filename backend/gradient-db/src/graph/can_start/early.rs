@@ -24,9 +24,11 @@ pub struct ParentWithPendingInput {
     pub pending_input: DerivationId,
 }
 
+// The CTE fence can keep ORDER BY and LIMIT outside the join order. The query planner can scan the whole table in index order to return the first rows fast when the fence is absent.
 crate::sql_fn! {
     STARTABLE_PARENT_BUILDS_QUERY = || format!(
-        "SELECT p.derivation, p.id AS derivation_build, e.dependency AS pending_input \
+        "WITH startable_parent_builds AS MATERIALIZED (\
+         SELECT p.derivation, p.id AS derivation_build, e.dependency AS pending_input \
          FROM derivation_dependency e \
          JOIN derivation_build dep ON dep.derivation = e.dependency \
          JOIN derivation_build p ON p.derivation = e.derivation \
@@ -38,8 +40,9 @@ crate::sql_fn! {
            AND {walked} \
            AND EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = p.derivation AND NOT bj.aborted) \
            AND {drv_present} \
-           AND {inputs_cached} \
-         ORDER BY p.derivation \
+           AND {inputs_cached}) \
+         SELECT derivation, derivation_build, pending_input FROM startable_parent_builds \
+         ORDER BY derivation \
          LIMIT $2",
         unneeded_output = builds_with_unneeded_output_predicate("e", "dep"),
         created = crate::sql::status::build(BuildStatus::Created),
@@ -208,22 +211,21 @@ mod tests {
         db.finish().await;
     }
 
-    #[tokio::test]
-    async fn reported_inputs_are_read_through_the_reverse_edge_index() {
-        let db = one_reported_input_and_one_fetchable().await;
-        let b = db.id_of(&path('b', "b")).await.into_inner();
+    async fn explain_startable_parent_builds_for_derivation(
+        db: &TestDatabase,
+        reported: &str,
+        settings: &str,
+    ) -> serde_json::Value {
+        let reported = db.id_of(reported).await.into_inner();
         let txn = db.connection().begin().await.unwrap();
-        txn.execute_unprepared("SET LOCAL enable_seqscan = off")
-            .await
-            .unwrap();
-
+        txn.execute_unprepared(settings).await.unwrap();
         let plan: serde_json::Value = txn
             .query_one_raw(STARTABLE_PARENT_BUILDS_QUERY.bind_built(
                 format!(
                     "EXPLAIN (FORMAT JSON) {}",
                     STARTABLE_PARENT_BUILDS_QUERY.text()
                 ),
-                [vec![b].into(), MAX_PARENT_BUILDS_PER_BATCH.into()],
+                [vec![reported].into(), MAX_PARENT_BUILDS_PER_BATCH.into()],
             ))
             .await
             .unwrap()
@@ -231,6 +233,18 @@ mod tests {
             .try_get("", "QUERY PLAN")
             .unwrap();
         txn.rollback().await.unwrap();
+        plan
+    }
+
+    #[tokio::test]
+    async fn reported_inputs_are_read_through_the_reverse_edge_index() {
+        let db = one_reported_input_and_one_fetchable().await;
+        let plan = explain_startable_parent_builds_for_derivation(
+            &db,
+            &path('b', "b"),
+            "SET LOCAL enable_seqscan = off",
+        )
+        .await;
 
         assert!(
             plan_nodes(&plan[0]["Plan"])
@@ -238,6 +252,29 @@ mod tests {
                 .any(|node| node["Index Name"] == "idx-derivation_dependency-reverse-pair"),
             "{plan}"
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_limit_of_startable_parents_cannot_choose_the_join_order() {
+        let db = one_reported_input_and_one_fetchable().await;
+        let plan = explain_startable_parent_builds_for_derivation(
+            &db,
+            &path('b', "b"),
+            "SET LOCAL plan_cache_mode = force_generic_plan",
+        )
+        .await;
+
+        let mut below_limit = &plan[0]["Plan"];
+        while matches!(below_limit["Node Type"].as_str(), Some("Limit" | "Sort")) {
+            below_limit = below_limit["Plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|child| child["Parent Relationship"] == "Outer")
+                .expect("a limit or sort node reads an outer input");
+        }
+        assert_eq!(below_limit["Node Type"], "CTE Scan", "{plan}");
         db.finish().await;
     }
 
