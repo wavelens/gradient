@@ -229,8 +229,11 @@ async fn dependent_of_completing_dependency(pause_record: bool) {
         let release = pause_before_commit("build_output");
         let output = ask(&case, |reply| GraphMsg::BuildOutput(of_d, reply));
         until_paused().await;
-        let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+        assert!(
+            still_open(&mut recorded).await,
+            "the batch waits for the key of D"
+        );
         release.notify_one();
         answer(output, "the output of D").await;
         answer(recorded, "the batch").await;
@@ -288,8 +291,11 @@ async fn w_an_evaluation_abort_behind_a_batch_aborts_the_builds_of_that_batch() 
             until_paused().await;
             case.set_evaluation_status(e1, EvaluationStatus::Aborted)
                 .await;
-            let aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
+            assert!(
+                still_open(&mut aborted).await,
+                "the abort waits for the open record group"
+            );
             release.notify_one();
             answer(recorded, "the batch").await;
             answer(aborted, "the abort").await;
@@ -304,6 +310,52 @@ async fn w_an_evaluation_abort_behind_a_batch_aborts_the_builds_of_that_batch() 
             "sb({path}) is {status:?}"
         );
     }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_an_evaluation_abort_skips_the_queued_batches_of_its_evaluation_and_runs_after_the_open_group()
+ {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = Case::start(shape().evaluation(e1).evaluation(e2)).await;
+    let open = case.tasked(e1, walked_derivations(20)).await;
+    let queued_of_e1 = [
+        case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await,
+        case.tasked(e1, vec![entry_point(B, B_OUT, "pkg.b")]).await,
+    ];
+    let of_e2 = case.tasked(e2, vec![entry_point(X, X_OUT, "pkg.x")]).await;
+    let release = pause_before_commit("record");
+
+    let kinds = case
+        .record_writer_order(async {
+            let recorded = ask(&case, |reply| GraphMsg::Record(open, reply));
+            until_paused().await;
+            let skipped: Vec<_> = queued_of_e1
+                .into_iter()
+                .map(|batch| ask(&case, |reply| GraphMsg::Record(batch, reply)))
+                .collect();
+            let recorded_e2 = ask(&case, |reply| GraphMsg::Record(of_e2, reply));
+            case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+                .await;
+            let mut aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
+            assert!(
+                still_open(&mut aborted).await,
+                "the abort waits for the open record group"
+            );
+            release.notify_one();
+            let report: RecordReport = answer(recorded, "the open batch").await;
+            assert!(!report.skipped, "{report:?}");
+            for replied in skipped {
+                let report: RecordReport = answer(replied, "a queued batch").await;
+                assert!(report.skipped, "{report:?}");
+            }
+            answer(aborted, "the abort").await;
+            let report: RecordReport = answer(recorded_e2, "the batch of e2").await;
+            assert!(!report.skipped, "{report:?}");
+        })
+        .await;
+
+    assert_eq!(kinds, ["record", "transition", "record"]);
     case.finish().await;
 }
 

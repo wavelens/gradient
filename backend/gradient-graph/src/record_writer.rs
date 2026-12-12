@@ -14,7 +14,7 @@ use anyhow::anyhow;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_db::DbContext;
-use gradient_types::DerivationId;
+use gradient_types::{DerivationId, EvaluationId};
 use gradient_util::supervision::SupervisorHealth;
 use gradient_util::sync::Mutex;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
@@ -198,7 +198,7 @@ fn handle_record_writer_message(
 ) -> BoxFuture<'_, Result<(), ActorProcessingErr>> {
     async move {
         match msg {
-            RecordWriterMsg::Enqueue(job) => st.queue.push_back(*job),
+            RecordWriterMsg::Enqueue(job) => enqueue_job(st, *job),
             RecordWriterMsg::UpstreamProbeAnswers(derivations, reply) => {
                 st.upstream_probe_answers.push((derivations, reply));
             }
@@ -223,6 +223,64 @@ fn handle_record_writer_message(
         Ok(())
     }
     .boxed()
+}
+
+fn enqueue_job(st: &mut RecordWriterState, job: RecordWriteJob) {
+    let Some(evaluation) = evaluation_id_for_stopping_transition(&job) else {
+        st.queue.push_back(job);
+        return;
+    };
+    skip_queued_batches(st, evaluation);
+    let stopping_prefix_len = st
+        .queue
+        .iter()
+        .take_while(|queued| evaluation_id_for_stopping_transition(queued).is_some())
+        .count();
+    st.queue.insert(stopping_prefix_len, job);
+}
+
+fn evaluation_id_for_stopping_transition(job: &RecordWriteJob) -> Option<EvaluationId> {
+    match job {
+        RecordWriteJob::EvaluationTransition(
+            Transition::EvalFailed { evaluation, .. }
+            | Transition::AbortEvaluationSharedBuilds { evaluation, .. }
+            | Transition::AbortEvaluationBuildJobs { evaluation },
+            _,
+        ) => Some(*evaluation),
+        _ => None,
+    }
+}
+
+fn skip_queued_batches(st: &mut RecordWriterState, evaluation: EvaluationId) {
+    let remaining_batch_queue_index = st.committed_parts_report.as_ref().and_then(|_| {
+        st.queue
+            .iter()
+            .position(|queued| matches!(queued, RecordWriteJob::EvaluationBatch(..)))
+    });
+    let mut index = 0;
+    while let Some(queued) = st.queue.get(index) {
+        if !matches!(queued, RecordWriteJob::EvaluationBatch(batch, _) if batch.evaluation == evaluation)
+        {
+            index += 1;
+            continue;
+        }
+        let committed_parts_report = if remaining_batch_queue_index == Some(index) {
+            st.committed_parts_report.take()
+        } else {
+            None
+        };
+        let Some(RecordWriteJob::EvaluationBatch(batch, reply)) = st.queue.remove(index) else {
+            continue;
+        };
+        st.mark_unit_finished(&derivation_store_hashes(&batch.derivations), 1);
+        let skipped = RecordReport {
+            evaluation,
+            task: batch.task,
+            skipped: true,
+            ..Default::default()
+        };
+        let _ = reply.send(Ok(merge_record_reports(committed_parts_report, skipped)));
+    }
 }
 
 fn send_skipped_builds_to_graph_writer(st: &RecordWriterState) -> Result<(), ActorProcessingErr> {
