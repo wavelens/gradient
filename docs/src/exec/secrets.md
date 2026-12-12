@@ -86,7 +86,7 @@ sops encrypt --in-place secrets/train.yaml
 - Values shorter than 8 bytes stay unmasked. Binary outputs and port forwards stay unmasked too.
 
 !!! warning "Swap on the Worker Host"
-    Guest memory holds the secrets of a job. The host can move guest memory to swap. Set [`worker.exec.noSwap`](../reference/configuration.md#workerexec) to keep guests in RAM, or give the host encrypted swap.
+    Job secrets live in guest memory. Worker hosts keep guest memory in RAM unless [`worker.exec.useSwap`](../reference/configuration.md#workerexec) is on. Give the host encrypted swap before turning that option on.
 
 ## Verify Deployment
 

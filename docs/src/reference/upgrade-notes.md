@@ -21,6 +21,7 @@ The sections for each release cover only the work that admins do after an upgrad
 - NixOS and nix-darwin builds now check worker settings with `gradient-worker --validate`. Invalid settings fail the system build. Use the `services.gradient.worker.validate` option to turn off this check.
 - `exec.subnet.v4` and `exec.subnet.v6` need zero in every host bit. The worker can no longer accept `10.233.0.7/16`. Write `10.233.0.0/16` instead.
 - End `exec.subnet.v6` with `0` or `::`. An example is `fd00:ec2:6::/64`.
+- This release replaced `exec.noSwap` with `exec.useSwap`, off by default. Guests and the worker service no longer use swap. The kernel can kill guests and evaluations under memory pressure instead. Remove `exec.noSwap` from the configuration. Set `exec.useSwap = true` for the old behaviour.
 
 ### PostgreSQL 19
 

@@ -57,6 +57,8 @@ in {
     users.users.gradient-worker.extraGroups = [ "kvm" ];
 
     systemd = {
+      slices.gradient-guests.sliceConfig.MemorySwapMax = lib.mkIf (!exec.useSwap) 0;
+
       tmpfiles.rules = map (mount: "d ${mount.path} 0770 gradient-worker gradient-worker -")
         (lib.filter (mount: mount.perJob) exec.mounts);
 
