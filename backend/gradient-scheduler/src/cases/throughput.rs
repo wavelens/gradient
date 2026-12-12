@@ -1256,12 +1256,17 @@ async fn five_thousand_startable_builds_are_enqueued_in_chunks_each_after_its_re
         before + 3
     );
     assert!(position(&events, &kick) < position_of_last_enqueue_many(&events));
-    assert_eq!(
-        case.count(
-            r#"SELECT count(*) FROM derivation_build WHERE status = 1 AND ready_at IS NULL"#
-        )
-        .await,
-        0
-    );
+    let all_stamped = async {
+        while case
+            .count(r#"SELECT count(*) FROM derivation_build WHERE status = 1 AND ready_at IS NULL"#)
+            .await
+            > 0
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), all_stamped)
+        .await
+        .expect("the graph writer stamps every queued build");
     case.finish().await;
 }

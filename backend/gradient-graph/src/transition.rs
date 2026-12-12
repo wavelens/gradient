@@ -1467,7 +1467,7 @@ gradient_db::sql! {
         params = [DerivationIds(64), Ints(1200, 64)];
 }
 
-async fn ready(
+pub(crate) async fn ready(
     ctx: &DbContext,
     shared_builds: &[DerivationBuildId],
     closure_sizes: &[(DerivationId, i64)],

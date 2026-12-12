@@ -18,7 +18,6 @@ use gradient_db::scheduling::dependency_graph_load::{
 };
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
-use gradient_graph::{Graph, Transition};
 use gradient_types::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -1082,9 +1081,7 @@ async fn admit_startable_derivations(
     let derivations: Vec<DerivationId> = entered.iter().copied().collect();
     let started = Instant::now();
     scheduler
-        .prune_pending_builds(move |b| {
-            left.contains(&b.derivation) || entered.contains(&b.derivation)
-        })
+        .remove_pending_builds_for_derivations(left.into_iter().chain(entered).collect())
         .await;
     record_pass_duration(scheduler.minute_stats, "kick.prune", started);
     let started = Instant::now();
@@ -1216,10 +1213,7 @@ async fn enqueue_build_slice(
         .filter_map(|b| Some((b.derivation, *maps.computed_sizes.get(&b.derivation)?)))
         .collect();
 
-    let ready_builds = ready.len();
-    if let Err(error) = stamp_ready(&scheduler.graph, ready, closure_sizes).await {
-        warn!(%error, builds = ready_builds, "The scheduler cannot stamp the builds as ready. The builds still go into the queue.");
-    }
+    scheduler.graph.queue_ready_stamp(ready, closure_sizes);
     let enqueued = routed.len();
     match scheduler.enqueue_many_routed(routed).await {
         Ok(()) => enqueued,
@@ -1488,20 +1482,6 @@ pub(crate) async fn pending_build_jobs(
             },
         )
         .collect())
-}
-
-async fn stamp_ready(
-    graph: &Graph,
-    shared_builds: Vec<DerivationBuildId>,
-    closure_sizes: Vec<(DerivationId, i64)>,
-) -> anyhow::Result<()> {
-    graph
-        .transition(Transition::Ready {
-            shared_builds,
-            closure_sizes,
-        })
-        .await
-        .map(|_| ())
 }
 
 fn nonzero(v: u64) -> Option<u64> {

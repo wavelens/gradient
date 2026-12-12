@@ -184,6 +184,15 @@ impl ClusterBook {
         true
     }
 
+    pub fn forget_waiting_job(&mut self, key: &str) -> bool {
+        let waiting = self
+            .by_key
+            .get(key)
+            .and_then(|id| self.waiting.get(id))
+            .is_some_and(|c| c.members.iter().any(|m| m.key == key && m.job.is_some()));
+        waiting && self.forget(key)
+    }
+
     pub fn jobs_mut(&mut self) -> impl Iterator<Item = &mut PendingJob> {
         self.waiting
             .values_mut()

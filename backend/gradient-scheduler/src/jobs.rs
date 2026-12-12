@@ -1239,6 +1239,7 @@ pub struct TrackedKeys {
 #[derive(Debug, Default)]
 pub struct JobTracker {
     pending: PendingJobs,
+    pending_build_job_by_derivation: HashMap<DerivationId, String>,
     active: HashMap<String, ActiveJob>,
     decisions: VecDeque<RecordedDecision>,
     clusters: ClusterBook,
@@ -1340,11 +1341,19 @@ impl JobTracker {
                 &job,
                 &self.connected_non_draining_workers_with_project_access_and_capabilities,
             );
+        if let PendingJob::Build(build) = &job {
+            self.pending_build_job_by_derivation
+                .insert(build.derivation, job_id.clone());
+        }
         self.pending.insert(job_id, job);
     }
 
     fn remove_pending_job(&mut self, job_id: &str) -> Option<PendingJob> {
         let job = self.pending.remove(job_id)?;
+        if let PendingJob::Build(build) = &job {
+            self.pending_build_job_by_derivation
+                .remove(&build.derivation);
+        }
         self.worker_eligible_job_counts
             .decrement_queued_jobs_for_eligible_workers(
                 &job,
@@ -2396,6 +2405,10 @@ impl JobTracker {
         if self.active.contains_key(&key) {
             return;
         }
+        if let PendingJob::Build(build) = &job {
+            self.pending_build_job_by_derivation
+                .insert(build.derivation, key.clone());
+        }
         self.clusters.add(of, key, job);
     }
 
@@ -2965,6 +2978,23 @@ impl JobTracker {
         }
 
         pruned.len() + members.len()
+    }
+
+    pub fn remove_pending_builds_for_derivations(
+        &mut self,
+        derivations: &HashSet<DerivationId>,
+    ) -> usize {
+        let keys: Vec<String> = derivations
+            .iter()
+            .filter_map(|derivation| self.pending_build_job_by_derivation.remove(derivation))
+            .collect();
+        keys.iter()
+            .filter(|key| {
+                let pending = self.remove_pending_job(key).is_some();
+                let member = self.clusters.forget_waiting_job(key);
+                pending || member
+            })
+            .count()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -5507,6 +5537,54 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn removing_pending_builds_of_two_derivations_among_fifty_thousand_visits_no_other_job() {
+        let peer = ProjectId::now_v7();
+        let mut tracker = JobTracker::new();
+        let mut derivations = Vec::new();
+        for _ in 0..50_000 {
+            let job = build_job(peer, vec![]);
+            let PendingJob::Build(build) = &job else {
+                unreachable!("build_job makes a build job");
+            };
+            derivations.push(build.derivation);
+            tracker.add_pending(build_job_key(build.derivation_build), job);
+        }
+        let removed: HashSet<DerivationId> = derivations[..2].iter().copied().collect();
+
+        let started = Instant::now();
+        let count = tracker.remove_pending_builds_for_derivations(&removed);
+        let elapsed = started.elapsed();
+
+        assert_eq!(count, 2);
+        assert!(elapsed < Duration::from_millis(1), "took {elapsed:?}");
+        assert_eq!(tracker.pending_build_job_by_derivation.len(), 49_998);
+        assert_eq!(tracker.pending_count(), 49_998);
+    }
+
+    #[test]
+    fn removing_the_pending_builds_of_a_derivation_forgets_its_waiting_cluster_member() {
+        let peer = ProjectId::now_v7();
+        let cluster = ClusterJobId::now_v7();
+        let mut tracker = JobTracker::new();
+        let member_job = build_job(peer, vec![]);
+        let PendingJob::Build(build) = &member_job else {
+            unreachable!("build_job makes a build job");
+        };
+        let derivation = build.derivation;
+        tracker.add_member(member(cluster, 2), "build:a".into(), member_job);
+        tracker.add_member(member(cluster, 2), "eval:b".into(), eval_job(peer));
+        assert_eq!(tracker.ready_clusters().count(), 1);
+
+        let removed = tracker.remove_pending_builds_for_derivations(&HashSet::from([derivation]));
+
+        assert_eq!(removed, 1);
+        assert_eq!(tracker.ready_clusters().count(), 0);
+        assert!(!tracker.contains_job("build:a"));
+        assert!(tracker.contains_job("eval:b"));
+        assert!(tracker.pending_build_job_by_derivation.is_empty());
     }
 
     #[test]

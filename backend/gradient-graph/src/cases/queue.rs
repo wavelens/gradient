@@ -453,6 +453,67 @@ async fn q09_ready_stamps_the_builds_and_their_closure_sizes_and_moves_no_status
 }
 
 #[tokio::test]
+async fn q_a_queued_ready_stamp_is_written_before_a_claim_queued_after_it() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let stamped = case.sb_ids(&[B]).await;
+    let claim = case.make_build_claim(e1, B, None).await;
+    let connection = case.db.ensure_open_worker_connection_id("worker").await;
+
+    let kinds = case
+        .record_writer_order(async {
+            case.graph
+                .queue_ready_stamp(stamped, vec![(case.db.id_of(B).await, 7)]);
+            let claimed = case
+                .graph
+                .claim_build_batch("worker", connection, vec![claim])
+                .await
+                .expect("the claim batch is written");
+            assert_eq!(claimed.results, [BuildClaimResult::Claimed]);
+        })
+        .await;
+
+    assert_eq!(kinds, ["ready_stamp_write", "claim_build_batch"]);
+    let b = case.sb(B).await;
+    let (ready_at, dispatched_at) = (
+        b.ready_at.expect("sb(B).ready_at set"),
+        b.dispatched_at.expect("sb(B).dispatched_at set"),
+    );
+    assert!(ready_at <= dispatched_at, "{ready_at} <= {dispatched_at}");
+    assert_eq!(case.derivation(B).await.closure_size, Some(7));
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q_a_thousand_ready_stamps_commit_in_one_transaction() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let shared_builds = case.sb_ids(&[A, B]).await;
+
+    let kinds = case
+        .record_writer_order(async {
+            for stamp in 0..1_000 {
+                case.graph
+                    .queue_ready_stamp(vec![shared_builds[stamp % 2]], vec![]);
+            }
+            let stamped = async {
+                while case.sb(B).await.ready_at.is_none() {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), stamped)
+                .await
+                .expect("the queued stamps are written");
+        })
+        .await;
+
+    assert_eq!(kinds, ["ready_stamp_write"]);
+    assert!(case.sb(A).await.ready_at.is_some(), "sb(A).ready_at set");
+    case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q10_an_assignment_is_refused_on_a_build_that_left_the_queue() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(chain(e1)).await;

@@ -451,6 +451,10 @@ pub enum SchedulerMsg {
         stale: Box<dyn Fn(&PendingBuildJob) -> bool + Send>,
         reply: RpcReplyPort<usize>,
     },
+    RemovePendingBuildsForDerivations {
+        derivations: HashSet<DerivationId>,
+        reply: RpcReplyPort<usize>,
+    },
     RerankPendingBuilds {
         update: Box<dyn Fn(&mut PendingBuildJob) + Send>,
         reply: RpcReplyPort<()>,
@@ -657,6 +661,7 @@ impl SchedulerMsg {
             Self::PendingJob { .. } => "PendingJob",
             Self::Untracked { .. } => "Untracked",
             Self::PrunePendingBuilds { .. } => "PrunePendingBuilds",
+            Self::RemovePendingBuildsForDerivations { .. } => "RemovePendingBuildsForDerivations",
             Self::RerankPendingBuilds { .. } => "RerankPendingBuilds",
             Self::PendingSharedBuilds { .. } => "PendingSharedBuilds",
             Self::EstimatesToRefresh { .. } => "EstimatesToRefresh",
@@ -2836,6 +2841,12 @@ impl CoreActor {
             }
             SchedulerMsg::PrunePendingBuilds { stale, reply } => {
                 let _ = reply.send(core.tracker.prune_pending_builds(stale));
+            }
+            SchedulerMsg::RemovePendingBuildsForDerivations { derivations, reply } => {
+                let _ = reply.send(
+                    core.tracker
+                        .remove_pending_builds_for_derivations(&derivations),
+                );
             }
             SchedulerMsg::RerankPendingBuilds { update, reply } => {
                 core.tracker.rerank_pending_builds(update);

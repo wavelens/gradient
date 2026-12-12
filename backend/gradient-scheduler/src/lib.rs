@@ -435,6 +435,15 @@ impl Scheduler {
             .unwrap_or_default()
     }
 
+    pub(crate) async fn remove_pending_builds_for_derivations(
+        &self,
+        derivations: std::collections::HashSet<DerivationId>,
+    ) -> usize {
+        self.call(|reply| SchedulerMsg::RemovePendingBuildsForDerivations { derivations, reply })
+            .await
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn rerank_pending_builds(
         &self,
         update: impl Fn(&mut jobs::PendingBuildJob) + Send + 'static,

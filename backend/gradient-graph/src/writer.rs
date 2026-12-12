@@ -167,6 +167,10 @@ pub enum GraphMsg {
         reply: Reply<bool>,
     },
     BuildStarted(BuildStart),
+    MarkReadyBuilds {
+        shared_builds: Vec<DerivationBuildId>,
+        closure_sizes: Vec<(DerivationId, i64)>,
+    },
     BuildOutput(QueuedBuildOutput, Reply<BuildOutputReportReply>),
     BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
     Flush,
@@ -188,6 +192,7 @@ impl GraphMsg {
             Self::ClaimBuildBatch { .. } => "claim_build_batch",
             Self::ClaimClusterAttempt { .. } => "claim_cluster",
             Self::BuildStarted(..) => "build_started",
+            Self::MarkReadyBuilds { .. } => "mark_ready_builds",
             Self::BuildOutput(..) => "build_output",
             Self::BuildCompleted(..) => "build_completed",
             Self::Flush => "flush",
@@ -209,6 +214,8 @@ pub struct GraphState {
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
+    queued_shared_build_ids: Vec<DerivationBuildId>,
+    queued_derivation_closure_sizes: Vec<(DerivationId, i64)>,
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
@@ -265,6 +272,8 @@ impl Actor for GraphWriter {
             queued_upstream_probe_answers: Vec::new(),
             nars: Vec::new(),
             build_starts: Vec::new(),
+            queued_shared_build_ids: Vec::new(),
+            queued_derivation_closure_sizes: Vec::new(),
             build_outputs: Vec::new(),
             build_completions: Vec::new(),
             flush_pending: false,
@@ -357,6 +366,14 @@ fn handle_graph_message(
                 st.build_starts.push(start);
                 queue_flush(&myself, st).await;
             }
+            GraphMsg::MarkReadyBuilds {
+                shared_builds,
+                closure_sizes,
+            } => {
+                st.queued_shared_build_ids.extend(shared_builds);
+                st.queued_derivation_closure_sizes.extend(closure_sizes);
+                queue_flush(&myself, st).await;
+            }
             GraphMsg::BuildOutput(report, reply) => {
                 st.build_outputs.push((report, reply));
                 queue_flush(&myself, st).await;
@@ -402,6 +419,7 @@ fn handle_graph_message(
                 claims,
                 reply,
             } => {
+                commit_queued_ready_stamps_and_closure_sizes(st).await;
                 let (worker_id, claims) = (worker_id.as_str(), claims.as_slice());
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_build_batch");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -412,6 +430,7 @@ fn handle_graph_message(
                 let _ = reply.send(result);
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
+                commit_queued_ready_stamps_and_closure_sizes(st).await;
                 let claim = &claim;
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_cluster");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -665,10 +684,13 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
         && st.build_starts.is_empty()
         && st.build_outputs.is_empty()
         && st.build_completions.is_empty()
+        && st.queued_shared_build_ids.is_empty()
+        && st.queued_derivation_closure_sizes.is_empty()
     {
         return;
     }
 
+    commit_queued_ready_stamps_and_closure_sizes(st).await;
     flush_queued_build_contexts(st).await;
 
     let groups = merge_queued(std::mem::take(&mut st.queued));
@@ -702,6 +724,29 @@ FROM unnest($1::uuid[], $2::jsonb[], $3::bool[]) AS v(dispatched_job, build_cont
 WHERE a.dispatched_job = v.dispatched_job AND a.outcome = 0
 "#,
         params = [NewUuids(64), Texts("{}", 64), Bools(false, 64)];
+}
+
+async fn commit_queued_ready_stamps_and_closure_sizes(st: &mut GraphState) {
+    let shared_builds = std::mem::take(&mut st.queued_shared_build_ids);
+    let closure_sizes = std::mem::take(&mut st.queued_derivation_closure_sizes);
+    if shared_builds.is_empty() && closure_sizes.is_empty() {
+        return;
+    }
+
+    let (shared_builds, closure_sizes) = (&shared_builds, &closure_sizes);
+    let limits = GraphWriterTransactionLimits::for_message_kind("ready_stamp_write");
+    let result = transact(&st.ctx, limits, move |scoped| async move {
+        transition::ready(&scoped, shared_builds, closure_sizes).await
+    })
+    .await;
+    st.record(&result);
+    if let Err(e) = result {
+        warn!(
+            error = format!("{e:#}"),
+            builds = shared_builds.len(),
+            "The graph writer cannot save the ready time of the admitted builds. The builds stay in the scheduler queue."
+        );
+    }
 }
 
 async fn flush_queued_build_contexts(st: &mut GraphState) {

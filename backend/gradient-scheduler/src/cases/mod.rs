@@ -46,7 +46,7 @@ use gradient_entity::ids::DispatchedJobId;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::Shape;
 use gradient_graph::writer::GraphMsg;
-use gradient_graph::{Graph, Transition, testing};
+use gradient_graph::{Graph, testing};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::{EveryJobAllowed, ProjectAccess, WorkerJobPolicy};
 use gradient_test_support::state::TestState;
@@ -586,7 +586,7 @@ impl SchedulerCase {
         .expect("the recording forwarder in front of the scheduler core starts");
         let (writer_forwarder, _) = Actor::spawn(
             None,
-            ReadyTransitionRecorder,
+            ReadyStampRecordingForwarder,
             (writer.clone(), Arc::clone(&log)),
         )
         .await
@@ -699,9 +699,9 @@ impl Actor for RecordingForwarder {
     }
 }
 
-struct ReadyTransitionRecorder;
+struct ReadyStampRecordingForwarder;
 
-impl Actor for ReadyTransitionRecorder {
+impl Actor for ReadyStampRecordingForwarder {
     type Msg = GraphMsg;
     type State = (ActorRef<GraphMsg>, RecordedLog);
     type Arguments = (ActorRef<GraphMsg>, RecordedLog);
@@ -720,7 +720,7 @@ impl Actor for ReadyTransitionRecorder {
         msg: GraphMsg,
         (writer, log): &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        if let GraphMsg::Transition(Transition::Ready { shared_builds, .. }, _) = &msg {
+        if let GraphMsg::MarkReadyBuilds { shared_builds, .. } = &msg {
             lock(log).push(Recorded::Ready(shared_builds.len()));
         }
         writer

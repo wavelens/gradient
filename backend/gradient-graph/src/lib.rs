@@ -37,9 +37,9 @@ use gradient_db::DbContext;
 use gradient_db::graph::consistency::{
     ConsistencyCheckRepairScopeChunkProgress, ConsistencyReport, run_consistency_check_steps,
 };
-use gradient_types::DerivationId;
 use gradient_types::events::{Event, EventBus, graph};
 use gradient_types::ids::WorkerConnectionId;
+use gradient_types::{DerivationBuildId, DerivationId};
 use gradient_util::supervision::{ChildCtx, ChildSpec, SupervisorHealth};
 use gradient_util::sync::Mutex;
 use ractor::rpc::CallResult;
@@ -352,6 +352,31 @@ impl Graph {
         if !sent {
             tracing::warn!(
                 "The graph writer isn't running. This Building update drops its build context."
+            );
+        }
+    }
+
+    pub fn queue_ready_stamp(
+        &self,
+        shared_builds: Vec<DerivationBuildId>,
+        closure_sizes: Vec<(DerivationId, i64)>,
+    ) {
+        #[cfg(feature = "stub")]
+        if self.stub {
+            return;
+        }
+        let msg = GraphMsg::MarkReadyBuilds {
+            shared_builds,
+            closure_sizes,
+        };
+        let sent = self
+            .writer
+            .borrow()
+            .as_ref()
+            .is_some_and(|writer| writer.send_message(msg).is_ok());
+        if !sent {
+            tracing::warn!(
+                "The graph writer isn't running. The builds go into the queue without a ready time."
             );
         }
     }
