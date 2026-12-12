@@ -1946,7 +1946,7 @@ async fn m_claims_queued_in_one_mailbox_turn_commit_in_one_transaction_before_th
 }
 
 #[tokio::test]
-async fn m_a_failing_claim_batch_does_not_undo_the_output_reports_of_the_same_flush() {
+async fn failing_claim_batch_keeps_output_reports() {
     let e1 = EvaluationId::now_v7();
     let building = building_with_open_dispatch(
         shape()

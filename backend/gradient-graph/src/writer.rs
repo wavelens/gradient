@@ -70,7 +70,7 @@ const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const RECORD_ROW_BUDGET: usize = 5000;
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
-pub const FLUSH_CLAIMS_TRANSACTION_KIND: &str = "first_flush";
+pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
@@ -727,20 +727,20 @@ struct QueuedClaim {
     claims: Vec<BuildClaim>,
 }
 
-struct FirstFlushBuildWork {
+struct TransactionBuildWork {
     build_starts: Vec<BuildStart>,
     shared_build_ids: Vec<DerivationBuildId>,
     derivation_closure_sizes: Vec<(DerivationId, i64)>,
     claims: Vec<QueuedClaim>,
 }
 
-struct FirstFlushStepResults {
+struct TransactionStepResults {
     build_contexts: anyhow::Result<()>,
     ready_stamps: anyhow::Result<()>,
     claims: Vec<anyhow::Result<BatchClaimResult>>,
 }
 
-impl FirstFlushBuildWork {
+impl TransactionBuildWork {
     fn take_build_work(st: &mut GraphState) -> (Self, Vec<Reply<BatchClaimResult>>) {
         let (claims, claim_replies) = std::mem::take(&mut st.queued_claims).into_iter().unzip();
         let work = Self {
@@ -771,7 +771,7 @@ impl FirstFlushBuildWork {
         &self,
         scoped: &DbContext,
         flush_steps_time_ns: &AtomicU64,
-    ) -> anyhow::Result<FirstFlushStepResults> {
+    ) -> anyhow::Result<TransactionStepResults> {
         let build_contexts = run_flush_step_in_savepoint(
             scoped,
             "build_context",
@@ -805,7 +805,7 @@ impl FirstFlushBuildWork {
         .await?
         .unwrap_or_else(|e| self.claims.iter().map(|_| Err(anyhow!("{e:#}"))).collect());
 
-        Ok(FirstFlushStepResults {
+        Ok(TransactionStepResults {
             build_contexts,
             ready_stamps,
             claims,
@@ -814,19 +814,9 @@ impl FirstFlushBuildWork {
 }
 
 async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphState) {
-    let (work, claim_replies) = FirstFlushBuildWork::take_build_work(st);
+    let (work, claim_replies) = TransactionBuildWork::take_build_work(st);
     let step_has_work = work.flush_step_queue_flags();
-    let flush_steps_time_ns = &AtomicU64::new(0);
-    let work_ref = &work;
-    let Some(outcome) = run_flush_with_savepoints(
-        st,
-        FLUSH_CLAIMS_TRANSACTION_KIND,
-        &step_has_work,
-        flush_steps_time_ns,
-        move |scoped| async move { work_ref.run_flush_steps(&scoped, flush_steps_time_ns).await },
-    )
-    .await
-    else {
+    let Some(outcome) = run_flush_with_savepoints(st, &work, &step_has_work).await else {
         return;
     };
     let results = match outcome {
@@ -854,28 +844,26 @@ async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphStat
     }
 }
 
-async fn run_flush_with_savepoints<T, F, Fut>(
+async fn run_flush_with_savepoints(
     st: &GraphState,
-    transaction_kind: &'static str,
+    work: &TransactionBuildWork,
     step_has_work: &[(&'static str, bool)],
-    flush_steps_time_ns: &AtomicU64,
-    work: F,
-) -> Option<anyhow::Result<T>>
-where
-    F: Fn(DbContext) -> Fut,
-    Fut: Future<Output = anyhow::Result<T>>,
-{
+) -> Option<anyhow::Result<TransactionStepResults>> {
     if step_has_work.iter().all(|(_, has_work)| !has_work) {
         return None;
     }
 
     let started = Instant::now();
-    let limits = GraphWriterTransactionLimits::for_message_kind(transaction_kind);
-    let outcome = transact(&st.ctx, limits, work).await;
+    let limits = GraphWriterTransactionLimits::for_message_kind(CLAIM_TRANSACTION_KIND);
+    let flush_steps_time_ns = &AtomicU64::new(0);
+    let outcome = transact(&st.ctx, limits, |scoped| async move {
+        work.run_flush_steps(&scoped, flush_steps_time_ns).await
+    })
+    .await;
     let steps_time = Duration::from_nanos(flush_steps_time_ns.load(Ordering::Relaxed));
     STATS.record(
         metric::GRAPH_TRANSACTION_MS,
-        transaction_kind,
+        CLAIM_TRANSACTION_KIND,
         started.elapsed().saturating_sub(steps_time).as_secs_f64() * 1000.0,
     );
     st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
@@ -1647,7 +1635,7 @@ where
     let started = Instant::now();
     let outcome = write_graph_in_transaction_once(ctx, limits, work).await;
     STATS.record(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
-    let is_flush = limits.message_kind == FLUSH_CLAIMS_TRANSACTION_KIND;
+    let is_flush = limits.message_kind == CLAIM_TRANSACTION_KIND;
     if !is_flush {
         STATS.record(
             metric::GRAPH_TRANSACTION_MS,
