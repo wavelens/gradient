@@ -5,7 +5,7 @@
  */
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
-use super::evaluation::TransactionCountingConnection;
+use super::evaluation::{ANALYZE_SQL, EVALUATION_STATUS_SQL, TransactionCountingConnection};
 use super::server::SpeedTestServer;
 use super::workers::SimulatedBuildWorkers;
 use super::workload::{
@@ -96,7 +96,7 @@ pub(crate) struct StatementSnapshot {
     statement_entry_evictions: i64,
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Serialize, Default, Clone)]
 pub(crate) struct StatementCallTime {
     pub query: String,
     pub calls: i64,
@@ -217,6 +217,7 @@ pub(crate) struct SpeedTestMeasurements {
     pub builds: usize,
     pub workers: usize,
     pub slots_per_worker: u32,
+    pub cargo_profile: String,
     pub wall_ms: u128,
     pub simulated_build_duration_ms: u128,
     pub analyze_ms: u128,
@@ -226,6 +227,7 @@ pub(crate) struct SpeedTestMeasurements {
     pub steady_builds_per_second: f64,
     pub counts: RunCounts,
     pub top_statements: StatementTopTenLists,
+    pub all_statements: Vec<StatementCallTime>,
     pub phase_measurements: PhaseTimings,
     pub latency_percentiles: StageLatencyPercentiles,
     pub transaction_measurements: RecordTransactionMeasurements,
@@ -271,12 +273,12 @@ pub(crate) async fn read_statement_snapshot(
     snapshot_through(&stats, server.db.name()).await
 }
 
-pub(crate) async fn top_statements(
+pub(crate) async fn measure_statement_diffs(
     server: &SpeedTestServer,
     since: &StatementSnapshot,
-) -> anyhow::Result<StatementTopTenLists> {
+) -> anyhow::Result<Vec<StatementCallTime>> {
     let now = read_statement_snapshot(server).await?;
-    diff_top_statements(since, &now)
+    diff_statement_snapshots(since, &now)
 }
 
 async fn read_counters_through(
@@ -336,10 +338,10 @@ async fn snapshot_through(
     Ok(snapshot)
 }
 
-fn diff_top_statements(
+fn diff_statement_snapshots(
     since: &StatementSnapshot,
     now: &StatementSnapshot,
-) -> anyhow::Result<StatementTopTenLists> {
+) -> anyhow::Result<Vec<StatementCallTime>> {
     anyhow::ensure!(
         now.statement_entry_evictions == since.statement_entry_evictions,
         "pg_stat_statements evicted statement entries during the measurement, so the statement counts are too low. Raise pg_stat_statements.max."
@@ -347,6 +349,7 @@ fn diff_top_statements(
     let mut changed: Vec<StatementCallTime> = now
         .statement_totals_by_query
         .iter()
+        .filter(|(query, _)| !is_status_or_analyze_query(query))
         .filter_map(|(query, total)| {
             let before = since
                 .statement_totals_by_query
@@ -354,7 +357,7 @@ fn diff_top_statements(
                 .copied()
                 .unwrap_or_default();
             (total.calls > before.calls).then(|| StatementCallTime {
-                query: query.chars().take(SHOWN_QUERY_CHARACTERS).collect(),
+                query: query.clone(),
                 calls: total.calls - before.calls,
                 total_ms: total.total_ms - before.total_ms,
                 row_count: total.row_count - before.row_count,
@@ -363,12 +366,25 @@ fn diff_top_statements(
         })
         .collect();
     changed.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
-    let by_total_time = take_top(&changed);
-    changed.sort_by_key(|statement| std::cmp::Reverse(statement.calls));
-    Ok(StatementTopTenLists {
-        by_total_time,
-        by_calls: take_top(&changed),
-    })
+    Ok(changed)
+}
+
+fn is_status_or_analyze_query(query: &str) -> bool {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    [ANALYZE_SQL.text(), EVALUATION_STATUS_SQL.text()]
+        .iter()
+        .any(|harness| words(harness) == words(query))
+}
+
+pub(crate) fn top_statements_by_time_and_calls(
+    diffs_by_total_time: &[StatementCallTime],
+) -> StatementTopTenLists {
+    let mut by_calls = diffs_by_total_time.to_vec();
+    by_calls.sort_by_key(|statement| std::cmp::Reverse(statement.calls));
+    StatementTopTenLists {
+        by_total_time: take_top(diffs_by_total_time),
+        by_calls: take_top(&by_calls),
+    }
 }
 
 fn take_top(sorted: &[StatementCallTime]) -> Vec<StatementCallTime> {
@@ -376,10 +392,27 @@ fn take_top(sorted: &[StatementCallTime]) -> Vec<StatementCallTime> {
         .iter()
         .take(TOP_STATEMENT_LIMIT)
         .map(|statement| StatementCallTime {
-            query: statement.query.clone(),
+            query: statement
+                .query
+                .chars()
+                .take(SHOWN_QUERY_CHARACTERS)
+                .collect(),
             ..*statement
         })
         .collect()
+}
+
+pub(crate) fn test_binary_profile(executable: &Path) -> String {
+    let directory = executable
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match directory.as_str() {
+        "debug" => "test".to_owned(),
+        _ => directory,
+    }
 }
 
 pub(crate) fn sum_metrics_by_label_per_minute() -> MetricTotals {
@@ -740,10 +773,71 @@ mod tests {
             statement_entry_evictions: 1,
             ..StatementSnapshot::default()
         };
-        let error = diff_top_statements(&since, &now).unwrap_err();
+        let error = diff_statement_snapshots(&since, &now).unwrap_err();
         assert!(
             format!("{error:#}").contains("pg_stat_statements.max"),
             "{error:#}"
+        );
+    }
+
+    #[test]
+    fn statement_diffs_keep_every_server_statement_and_drop_the_harness() {
+        let long_query = format!("SELECT {}", "x, ".repeat(100));
+        let totals = |calls| StatementTotals {
+            calls,
+            total_ms: calls as f64,
+            row_count: calls,
+            shared_buffer_hits: 10 * calls,
+        };
+        let mut server_queries: Vec<String> = (0..50).map(|n| format!("SELECT {n}")).collect();
+        server_queries.push(long_query.clone());
+        let harness_queries = [
+            ANALYZE_SQL.text().into_owned(),
+            EVALUATION_STATUS_SQL.text().into_owned(),
+        ];
+        let since = StatementSnapshot {
+            statement_totals_by_query: BTreeMap::from([("SELECT 0".to_owned(), totals(1))]),
+            ..StatementSnapshot::default()
+        };
+        let now = StatementSnapshot {
+            statement_totals_by_query: server_queries
+                .iter()
+                .chain(&harness_queries)
+                .map(|query| (query.clone(), totals(3)))
+                .collect(),
+            ..StatementSnapshot::default()
+        };
+        let diffs = diff_statement_snapshots(&since, &now).unwrap();
+        let queries: BTreeSet<&str> = diffs.iter().map(|diff| diff.query.as_str()).collect();
+        assert_eq!(
+            queries,
+            server_queries
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+        );
+        let first = diffs.iter().find(|diff| diff.query == "SELECT 0").unwrap();
+        assert_eq!((first.calls, first.shared_buffer_hits), (2, 20));
+        let lists = top_statements_by_time_and_calls(&diffs);
+        assert_eq!(lists.by_total_time.len(), 40);
+        assert!(
+            lists
+                .by_total_time
+                .iter()
+                .all(|top| top.query.chars().count() <= 200)
+        );
+    }
+
+    #[test]
+    fn the_profile_is_the_target_directory_of_the_test_binary() {
+        let profile = |path: &str| test_binary_profile(std::path::Path::new(path));
+        assert_eq!(
+            profile("/src/target/debug/deps/gradient_server-1f2e"),
+            "test"
+        );
+        assert_eq!(
+            profile("/src/target/speed-run-test/deps/gradient_server-1f2e"),
+            "speed-run-test"
         );
     }
 
@@ -757,6 +851,7 @@ mod tests {
                 "builds",
                 "workers",
                 "slots_per_worker",
+                "cargo_profile",
                 "wall_ms",
                 "simulated_build_duration_ms",
                 "analyze_ms",
@@ -766,6 +861,7 @@ mod tests {
                 "steady_builds_per_second",
                 "counts",
                 "top_statements",
+                "all_statements",
                 "phase_measurements",
                 "latency_percentiles",
                 "transaction_measurements",

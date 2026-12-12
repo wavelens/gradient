@@ -25,10 +25,11 @@ mod tests {
         DatabaseCounters, PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements,
         RunCounts, SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
         capture_phase_boundary, chain_completion_gaps, connect_to_stats_database,
-        max_concurrent_builds, p50_p95_max, phase_timings_from_boundaries, read_counters_now,
-        read_database_counters, read_statement_snapshot, run_future_watch_phases,
-        server_latency_percentiles, snapshot_deltas_by_label, steady_build_rate,
-        sum_metrics_by_label_per_minute, sum_sample_count, top_statements, write_measurements_json,
+        max_concurrent_builds, measure_statement_diffs, p50_p95_max, phase_timings_from_boundaries,
+        read_counters_now, read_database_counters, read_statement_snapshot,
+        run_future_watch_phases, server_latency_percentiles, snapshot_deltas_by_label,
+        steady_build_rate, sum_metrics_by_label_per_minute, sum_sample_count, test_binary_profile,
+        top_statements_by_time_and_calls, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
     use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
@@ -263,7 +264,9 @@ mod tests {
             metric_totals: metrics_at_evaluation_end,
             database_counters: counters_after,
         };
-        let top_statements = top_statements(server, &statements_before).await.unwrap();
+        let all_statements = measure_statement_diffs(server, &statements_before)
+            .await
+            .unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_MS);
         let builds = count_completed_derivation_builds(server, eval.evaluation)
@@ -320,6 +323,7 @@ mod tests {
             builds: usize::try_from(builds).unwrap(),
             workers: SIMULATED_WORKER_COUNT,
             slots_per_worker,
+            cargo_profile: test_binary_profile(&std::env::current_exe().unwrap()),
             wall_ms: since_claim(finished_at),
             simulated_build_duration_ms: BUILD_DURATION.as_millis(),
             analyze_ms,
@@ -341,7 +345,8 @@ mod tests {
                 frames_to_server: frames.to_server + eval.frames.to_server,
                 frames_from_server: frames.from_server + eval.frames.from_server,
             },
-            top_statements,
+            top_statements: top_statements_by_time_and_calls(&all_statements),
+            all_statements,
             phase_measurements,
             latency_percentiles: StageLatencyPercentiles {
                 chain_build_interval_ms: p50_p95_max(&gaps_ms(last_completion)),

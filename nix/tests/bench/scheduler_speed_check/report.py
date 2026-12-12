@@ -86,7 +86,7 @@ def phase_ms_per_completed_build(phase):
 
 def speed_run_table_lines(measurements):
     lines = [f"{'phase':<8} {'wall ms':>8} {'builds':>7} {'builds/s':>8} {'writer':>9} {'admission':>9} "
-             f"{'actor':>9} {'dispatch':>9} {'sql':>9}  (ms per build)"]
+             f"{'actor':>9} {'dispatch':>9} {'sql':>9}  (ms per completed build, admission ms per admitted build)"]
     for name, phase in measurements["phase_measurements"].items():
         per_build = phase_ms_per_completed_build(phase).values()
         cells = " ".join(f"{'-':>9}" if value is None else f"{value:>9.2f}" for value in per_build)

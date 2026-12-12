@@ -91,8 +91,15 @@ python3 ../nix/tests/bench/scheduler_speed_check/write_report.py target/schedule
 
 Run `compare_speed_runs.py` to compare a 2,000-derivation run against a 20,000-derivation run with the scaling limits in `scheduler_scaling_limits.json`.
 
-- **Output:** one line per limit, format `<target> <PASS|FAIL> <value> <limit> <label>`. Exit code 1 on any FAIL.
-- **Coverage:** the metrics `a` through `f` are total wall time and the number of builds per second in the wide phase. They also cover the graph writer, admission pass, scheduler actor and milliseconds per build in a dispatch session. The rest: the increase in Postgres buffer hits for each statement call, the duration of the timer pass, evaluation records and chain efficiency.
+- **Output:** one line per limit, in the format `<target> <PASS|FAIL> <value> <limit> <label>`. FAILs set exit code 1. A run outside the test profile can print line `a SKIP (profile <name>)`, because target `a` can apply only to the CI run.
+- **Targets:**
+  - `a`: total elapsed time of the CI run
+  - `b1`, `b2`: build count per second in the wide phase and milliseconds per build for the graph writer, admission pass and scheduler actor
+  - `c1` to `c3`: increase in these values from 2,000 to 20,000 derivations and time for a dispatch session per build
+  - `c4`: increase in buffer hits in Postgres per call for a statement at 1% or more of statement time. Statements that exist only in the 20,000 run fail above 1,000 hits per call.
+  - `d1`: duration of the timer pass
+  - `e1`, `e2`: recording of evaluation results
+  - `f`: chain efficiency
 - **Ratio Limit:** the value for the 20,000 run divided by the value for the 2,000 run. Ratios closer to 1 point to a flat cost per build across evaluation sizes.
 - **Cargo Profile `speed-run-test`:** a test profile with `opt-level = 2`. Local size comparison: an extra `--cargo-profile speed-run-test`. CI check with the test profile. SQL time: the same in both profiles. CPU time in Rust: different.
 

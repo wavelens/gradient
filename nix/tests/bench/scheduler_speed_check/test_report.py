@@ -36,6 +36,7 @@ def phase(completed, builds_per_second=120.0, writer_ms_per_build=8.0):
 def measurements(wall_ms=1000, builds=20_000):
     statement = {"query": "SELECT 1", "calls": 5, "total_ms": 1.5, "row_count": 5, "shared_buffer_hits": 50}
     return {"derivations": builds, "builds": builds, "workers": 16, "slots_per_worker": 128,
+            "cargo_profile": "test",
             "wall_ms": wall_ms,
             "simulated_build_duration_ms": 100,
             "analyze_ms": 30,
@@ -48,6 +49,7 @@ def measurements(wall_ms=1000, builds=20_000):
             "steady_builds_per_second": 12.5,
             "counts": COUNTS,
             "top_statements": {"by_total_time": [statement], "by_calls": [dict(statement, query="SELECT 2")]},
+            "all_statements": [statement, dict(statement, query="SELECT 2")],
             "phase_measurements": {"startup": phase(0, builds_per_second=0.0), "chain": phase(2),
                                    "wide": phase(builds - 2)},
             "latency_percentiles": {"chain_build_interval_ms": {"median": 110.0, "percentile_95": 150.0,
@@ -67,10 +69,10 @@ def passing_run(builds):
     return run
 
 
-def with_statement(run, query, calls, shared_buffer_hits):
-    statement = {"query": query, "calls": calls, "total_ms": 1.0, "row_count": calls,
+def with_statement(run, query, calls, shared_buffer_hits, total_ms=100.0):
+    statement = {"query": query, "calls": calls, "total_ms": total_ms, "row_count": calls,
                  "shared_buffer_hits": shared_buffer_hits}
-    run["top_statements"]["by_total_time"].append(statement)
+    run["all_statements"].append(statement)
     return run
 
 
@@ -181,6 +183,7 @@ class ReportTest(unittest.TestCase):
         summary = format_speed_summary(measurements(), baseline(), [])
         self.assertRegex(summary, r"wide +1000 +19998 +120\.0 +8\.00 +2\.00 +2\.00 +20\.00 +5\.00")
         self.assertRegex(summary, r"startup +1000 +0 +0\.0 +- +- +- +- +-")
+        self.assertIn("admission ms per admitted build", summary)
 
 
 class CompareSpeedRunsTest(unittest.TestCase):
@@ -224,6 +227,50 @@ class CompareSpeedRunsTest(unittest.TestCase):
         large["phase_measurements"]["chain"]["pass_ms_by_part"]["timer"]["percentile_95"] = 120.0
         _, lines = compare(passing_run(2_000), large)
         self.assertTrue(any(line.startswith("d1 PASS 120.0 250 timer pass p95") for line in lines), lines)
+
+    def test_compare_fails_a_timer_pass_p95_that_more_than_doubles(self):
+        large = passing_run(20_000)
+        large["phase_measurements"]["wide"]["pass_ms_by_part"]["timer"] = metric(240.0)
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(line.startswith("d1 PASS 240.0 250") for line in lines), lines)
+        self.assertTrue(any(line.startswith("d1 FAIL 2.40 2 timer pass p95 ratio") for line in lines), lines)
+
+    def test_compare_skips_the_ci_wall_target_outside_the_test_profile(self):
+        small, large = passing_run(2_000), passing_run(20_000)
+        for run in (small, large):
+            run["cargo_profile"] = "speed-run-test"
+        large["wall_ms"] = 10**9
+        code, lines = compare(small, large)
+        self.assertEqual(code, 0, lines)
+        self.assertIn("a SKIP (profile speed-run-test)", lines)
+
+    def test_compare_fails_a_wide_phase_without_builds(self):
+        large = passing_run(20_000)
+        large["phase_measurements"]["wide"].update(completed_builds=0, queued_builds=0)
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 1)
+        for prefix in ["b2 FAIL none 10 ", "b2 FAIL none 5 admission", "c1 FAIL none 1.25", "c3 FAIL none 60"]:
+            self.assertTrue(any(line.startswith(prefix) for line in lines), (prefix, lines))
+
+    def test_compare_ignores_a_statement_under_one_percent_of_statement_time(self):
+        small = with_statement(passing_run(2_000), "q", calls=10, shared_buffer_hits=1000, total_ms=0.01)
+        large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=10000, total_ms=0.01)
+        code, lines = compare(small, large)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(any(line.endswith(" q") for line in lines), lines)
+
+    def test_compare_fails_a_new_statement_with_many_buffer_hits_per_call(self):
+        large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=20_000)
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 1)
+        self.assertIn("c4 FAIL new 3 q", lines)
+
+    def test_compare_skips_a_new_statement_with_few_buffer_hits_per_call(self):
+        large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=5_000)
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(any(line.endswith(" q") for line in lines), lines)
 
 
 if __name__ == "__main__":

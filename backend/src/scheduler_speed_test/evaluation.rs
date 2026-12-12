@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use gradient_entity::build::BuildStatus;
-use gradient_entity::evaluation::{self, EvaluationStatus};
+use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::{build_job, derivation_build};
 use gradient_scheduler::jobs::eval_job_key;
 use gradient_types::ids::{DerivationBuildId, EvaluationId};
@@ -32,8 +32,13 @@ use super::workload::SyntheticGraph;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 gradient_db::sql! {
-    ANALYZE_SQL = "DO $$ BEGIN ANALYZE; END $$",
+    pub(crate) ANALYZE_SQL = "DO $$ BEGIN ANALYZE; END $$",
         params = [];
+}
+
+gradient_db::sql! {
+    pub(crate) EVALUATION_STATUS_SQL = "SELECT status FROM evaluation WHERE id = $1",
+        params = [EvaluationId];
 }
 
 pub(crate) struct ReportedEvaluation {
@@ -58,8 +63,8 @@ impl TransactionCountingConnection {
             .await?;
         let connection = SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
         // Prepared status queries add one transaction commit each. Warm up that statement here before measurement, on the single connection that all later reads reuse.
-        evaluation::Entity::find_by_id(EvaluationId::now_v7())
-            .one(&connection)
+        connection
+            .query_one_raw(EVALUATION_STATUS_SQL.bind([EvaluationId::now_v7().into_inner().into()]))
             .await?;
         Ok(Self {
             connection,
@@ -70,11 +75,10 @@ impl TransactionCountingConnection {
     pub async fn read(&self, evaluation: EvaluationId) -> anyhow::Result<EvaluationStatus> {
         self.harness_transaction_count
             .fetch_add(1, Ordering::Relaxed);
-        Ok(evaluation::Entity::find_by_id(evaluation)
-            .one(&self.connection)
-            .await?
-            .with_context(|| format!("no evaluation {evaluation}"))?
-            .status)
+        EVALUATION_STATUS_SQL
+            .scalar(&self.connection, [evaluation.into_inner().into()], "status")
+            .await
+            .with_context(|| format!("no evaluation {evaluation}"))
     }
 
     pub async fn analyze_all_tables(&self) -> anyhow::Result<()> {

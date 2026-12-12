@@ -9,48 +9,70 @@ import sys
 import report
 
 MAX_SQL_PREVIEW_CHARS = 80
+MAX_BUFFER_HITS_PER_CALL = 1_000
+MIN_SQL_STATEMENT_TIME_SHARE_FOR_BUFFER_GROWTH = 0.01
 
 
 def make_exit_target_check(target_id, value, limits, key, label, digits=2):
     limit = limits[key]
-    passed = value >= limit if key.endswith("_min") else value <= limit
-    return passed, f"{target_id} {'PASS' if passed else 'FAIL'} {value:.{digits}f} {limit:g} {label}"
+    if value is None or isinstance(value, str):
+        return "FAIL", f"{target_id} FAIL {value or 'none'} {limit:g} {label}"
+    status = "PASS" if (value >= limit if key.endswith("_min") else value <= limit) else "FAIL"
+    return status, f"{target_id} {status} {value:.{digits}f} {limit:g} {label}"
+
+
+def check_ci_wall_time_target(run, limits):
+    if run["cargo_profile"] != "test":
+        return "SKIP", f"a SKIP (profile {run['cargo_profile']})"
+    return make_exit_target_check("a", run["wall_ms"], limits, "committed_run_wall_ms_max", "total wall ms", 0)
 
 
 def large_to_small_ratio(small, large):
+    if small is None or large is None:
+        return None
     if small:
         return large / small
     return 1.0 if not large else float("inf")
 
 
-def merge_top_statements(run):
-    top = run["top_statements"]
-    return {statement["query"]: statement for statement in top["by_total_time"] + top["by_calls"]}
+def large_run_statements_with_min_time_share(run):
+    statements = run["all_statements"]
+    total_ms = sum(statement["total_ms"] for statement in statements)
+    return [statement for statement in statements
+            if statement["total_ms"] >= total_ms * MIN_SQL_STATEMENT_TIME_SHARE_FOR_BUFFER_GROWTH]
 
 
 def shared_buffer_hits_per_call_growth(small, large):
-    small_statements = merge_top_statements(small)
+    small_statements = {statement["query"]: statement for statement in small["all_statements"] if statement["calls"]}
     growth = {}
-    for query, after in merge_top_statements(large).items():
-        before = small_statements.get(query)
-        if before and before["calls"] and after["calls"]:
-            growth[query] = large_to_small_ratio(before["shared_buffer_hits"] / before["calls"],
-                                                 after["shared_buffer_hits"] / after["calls"])
+    for statement in large_run_statements_with_min_time_share(large):
+        hits_per_call = statement["shared_buffer_hits"] / statement["calls"]
+        before = small_statements.get(statement["query"])
+        if before:
+            growth[statement["query"]] = large_to_small_ratio(before["shared_buffer_hits"] / before["calls"],
+                                                              hits_per_call)
+        elif hits_per_call > MAX_BUFFER_HITS_PER_CALL:
+            growth[statement["query"]] = "new"
     return growth
 
 
 def check_statement_buffer_growth(small, large, limits):
-    growth = sorted(shared_buffer_hits_per_call_growth(small, large).items(), key=lambda item: item[1],
+    growth = sorted(shared_buffer_hits_per_call_growth(small, large).items(),
+                    key=lambda item: float("inf") if isinstance(item[1], str) else item[1],
                     reverse=True) or [("no statement in both runs", 1.0)]
     checks = [make_exit_target_check("c4", value, limits, "shared_buffer_hits_per_call_max",
                                      " ".join(query.split())[:MAX_SQL_PREVIEW_CHARS])
               for query, value in growth]
-    return [check for check in checks if not check[0]] or checks[:1]
+    return [check for check in checks if check[0] == "FAIL"] or checks[:1]
 
 
 def all_timer_pass_entries(run):
     return [phase["pass_ms_by_part"]["timer"] for phase in run["phase_measurements"].values()
             if "timer" in phase["pass_ms_by_part"]] or [{"max_value": 0.0}]
+
+
+def timer_pass_p95_ms(run):
+    return max(timer.get("percentile_95", timer["max_value"]) for timer in all_timer_pass_entries(run))
 
 
 def chain_efficiency(run):
@@ -70,9 +92,8 @@ def get_exit_target_checks(small, large, limits):
     large_wide_ms = report.phase_ms_per_completed_build(large["phase_measurements"]["wide"])
     wide_phase_build_ms_ratios = {key: large_to_small_ratio(small_wide_ms_per_build[key], value)
                                   for key, value in large_wide_ms.items()}
-    large_run_timer_metrics = all_timer_pass_entries(large)
     return [
-        make_exit_target_check("a", large["wall_ms"], limits, "committed_run_wall_ms_max", "total wall ms", 0),
+        check_ci_wall_time_target(large, limits),
         make_exit_target_check("b1", large["phase_measurements"]["wide"]["builds_per_second"], limits,
                                "wide_builds_per_second_min", "wide phase builds/s", 1),
         make_exit_target_check("b2", large_wide_ms["graph_writer_transaction_ms_per_completed_build"], limits,
@@ -96,11 +117,12 @@ def get_exit_target_checks(small, large, limits):
         make_exit_target_check("c3", wide_phase_build_ms_ratios["dispatch_session_ms"], limits,
                                "dispatch_session_ratio_max", "dispatch session ms per build ratio"),
         *check_statement_buffer_growth(small, large, limits),
-        make_exit_target_check("d1", max(timer.get("percentile_95", timer["max_value"])
-                                         for timer in large_run_timer_metrics),
-                               limits, "timer_pass_p95_ms_max", "timer pass p95 ms", 1),
-        make_exit_target_check("d1", max(timer["max_value"] for timer in large_run_timer_metrics), limits,
+        make_exit_target_check("d1", timer_pass_p95_ms(large), limits, "timer_pass_p95_ms_max",
+                               "timer pass p95 ms", 1),
+        make_exit_target_check("d1", max(timer["max_value"] for timer in all_timer_pass_entries(large)), limits,
                                "slowest_timer_pass_ms_max", "slowest timer pass ms", 1),
+        make_exit_target_check("d1", large_to_small_ratio(timer_pass_p95_ms(small), timer_pass_p95_ms(large)),
+                               limits, "timer_pass_p95_ms_ratio_max", "timer pass p95 ratio"),
         make_exit_target_check("e1", writer_ms_per_derivation(large), limits, "record_ms_per_derivation_max",
                                "record ms per derivation"),
         make_exit_target_check("e1", large_to_small_ratio(writer_ms_per_derivation(small),
@@ -127,7 +149,7 @@ def main(argv):
     checks = get_exit_target_checks(small, large, limits)
     for _, line in checks:
         print(line)
-    return 0 if all(passed for passed, _ in checks) else 1
+    return 1 if any(status == "FAIL" for status, _ in checks) else 0
 
 
 if __name__ == "__main__":
