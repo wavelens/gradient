@@ -67,7 +67,9 @@ pub const GRAPH_WRITER_SIGNED_DEPENDENCY_OUTPUT_ROW_INSERT_TRANSACTION_LIMITS:
     max_transaction_attempts: 1,
 };
 const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
-pub const RECORD_ROW_BUDGET: usize = 5000;
+pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_millis(200);
+pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
+pub const INITIAL_ROW_BUDGET: usize = 500;
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
@@ -84,6 +86,8 @@ thread_local! {
     pub(crate) static COMMITTED_MESSAGE_KINDS: std::cell::RefCell<Option<Vec<&'static str>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static REPAIR_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static RECORD_ROW_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -214,8 +218,8 @@ pub struct GraphArgs {
 pub struct GraphState {
     ctx: DbContext,
     health: Option<Arc<SupervisorHealth>>,
-    queued: Vec<(RecordBatch, Reply<RecordReport>)>,
-    queued_rows: usize,
+    pending_batches: VecDeque<QueuedBatch>,
+    record_row_budget: usize,
     queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
@@ -281,8 +285,8 @@ impl Actor for GraphWriter {
         Ok(GraphState {
             ctx,
             health: args.health,
-            queued: Vec::new(),
-            queued_rows: 0,
+            pending_batches: VecDeque::new(),
+            record_row_budget: INITIAL_ROW_BUDGET,
             queued_upstream_probe_answers: Vec::new(),
             nars: Vec::new(),
             build_starts: Vec::new(),
@@ -350,8 +354,11 @@ fn handle_graph_message(
                 queue_maintenance_work(&myself, st, QueuedMaintenanceWork::Gc(request, reply))
             }
             GraphMsg::Record(batch, reply) => {
-                st.queued_rows += batch.derivations.len();
-                st.queued.push((batch, reply));
+                st.pending_batches.push_back(QueuedBatch {
+                    batch,
+                    reply,
+                    committed_parts_report: None,
+                });
                 queue_flush(&myself, st).await;
             }
             GraphMsg::Flush => {
@@ -682,13 +689,18 @@ fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyh
 }
 
 async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.queued_rows >= RECORD_ROW_BUDGET
-        || st.nars.len() >= NAR_COMMIT_BUDGET
+    if st.nars.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
         || st.build_completions.len() >= NAR_COMMIT_BUDGET
     {
         flush(myself, st).await;
-    } else if !st.flush_pending {
+    } else {
+        send_flush_unless_pending(myself, st);
+    }
+}
+
+fn send_flush_unless_pending(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    if !st.flush_pending {
         st.flush_pending = true;
         let _ = myself.send_message(GraphMsg::Flush);
     }
@@ -703,18 +715,14 @@ async fn queue_claims(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(batches = st.queued.len(), rows = st.queued_rows, nars = st.nars.len(), claims = st.queued_claims.len()))]
+#[tracing::instrument(level = "debug", skip_all, fields(batches = st.pending_batches.len(), row_budget = st.record_row_budget, nars = st.nars.len(), claims = st.queued_claims.len()))]
 async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     write_queued_build_work_in_one_transaction_and_reply(st).await;
-    let groups = merge_queued(std::mem::take(&mut st.queued));
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
     let build_output_reports = std::mem::take(&mut st.build_outputs);
     let commits = std::mem::take(&mut st.nars);
     let job_completed_reports = std::mem::take(&mut st.build_completions);
-    st.queued_rows = 0;
-    for (group, replies) in groups {
-        write_record_batch_group_in_own_transaction(myself, st, group, replies).await;
-    }
+    write_record_group(myself, st).await;
     if !probe_answers.is_empty() {
         write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
     }
@@ -727,6 +735,54 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if !job_completed_reports.is_empty() {
         commit_queued_job_completed_reports(st, job_completed_reports).await;
     }
+}
+
+struct QueuedBatch {
+    batch: RecordBatch,
+    reply: Reply<RecordReport>,
+    committed_parts_report: Option<RecordReport>,
+}
+
+struct RecordGroup {
+    batch: RecordBatch,
+    replies: Vec<(Reply<RecordReport>, Option<RecordReport>)>,
+    first_batch_split: bool,
+}
+
+async fn write_record_group(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    let budget = next_group_row_budget(st);
+    let Some(group) = take_record_group_within_budget(&mut st.pending_batches, budget) else {
+        return;
+    };
+    let rows = group.batch.derivations.len();
+    let started = Instant::now();
+    write_record_batch_group_in_own_transaction(myself, st, group).await;
+    st.record_row_budget = next_row_budget(st.record_row_budget, rows, started.elapsed());
+    if !st.pending_batches.is_empty() {
+        send_flush_unless_pending(myself, st);
+    }
+}
+
+fn next_group_row_budget(st: &GraphState) -> usize {
+    #[cfg(test)]
+    if let Some(fixed) = RECORD_ROW_BUDGET_OVERRIDE.get() {
+        return fixed;
+    }
+    st.record_row_budget
+}
+
+fn next_row_budget(current: usize, rows: usize, elapsed: Duration) -> usize {
+    let next = if elapsed > RECORD_TRANSACTION_TIME_TARGET * 2 {
+        current / 2
+    } else if rows >= current && elapsed < RECORD_TRANSACTION_TIME_TARGET / 2 {
+        current + current / 4
+    } else {
+        current
+    };
+    next.clamp(
+        *RECORD_ROW_COUNT_RANGE.start(),
+        *RECORD_ROW_COUNT_RANGE.end(),
+    )
 }
 
 struct QueuedClaim {
@@ -1021,10 +1077,14 @@ async fn flush_queued_build_contexts(
 
 async fn write_record_batch_group_in_own_transaction(
     myself: &ActorRef<GraphMsg>,
-    st: &GraphState,
-    mut group: RecordBatch,
-    replies: Vec<Reply<RecordReport>>,
+    st: &mut GraphState,
+    record_group: RecordGroup,
 ) {
+    let RecordGroup {
+        batch: mut group,
+        replies,
+        first_batch_split,
+    } = record_group;
     group
         .inline_drv_nar_commits
         .sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
@@ -1048,8 +1108,17 @@ async fn write_record_batch_group_in_own_transaction(
                 nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, commit, done).await;
             }
             record::after_commit(&st.ctx, myself, &group, &report).await;
-            for reply in replies {
-                let _ = reply.send(Ok(report.clone()));
+            if first_batch_split && let Some(rest) = st.pending_batches.front_mut() {
+                rest.committed_parts_report = Some(merge_record_reports(
+                    rest.committed_parts_report.take(),
+                    report.clone(),
+                ));
+            }
+            for (reply, committed_parts_report) in replies {
+                let _ = reply.send(Ok(merge_record_reports(
+                    committed_parts_report,
+                    report.clone(),
+                )));
             }
         }
         Err(e) => {
@@ -1060,6 +1129,11 @@ async fn write_record_batch_group_in_own_transaction(
                 &derivation_save_failure_user_message(&e),
             )
             .await;
+            let mut replies: Vec<Reply<RecordReport>> =
+                replies.into_iter().map(|(reply, _)| reply).collect();
+            if first_batch_split && let Some(rest) = st.pending_batches.pop_front() {
+                replies.push(rest.reply);
+            }
             let mut replies = replies.into_iter();
             let first = replies.next();
             for reply in replies {
@@ -1322,10 +1396,7 @@ async fn commit_queued_nar_uploads(
             }
             if !deferred.is_empty() {
                 st.nars.splice(0..0, deferred);
-                if !st.flush_pending {
-                    st.flush_pending = true;
-                    let _ = myself.send_message(GraphMsg::Flush);
-                }
+                send_flush_unless_pending(myself, st);
             }
         }
         Err(e) => send_error_to_replies(commit_replies, &e),
@@ -1347,36 +1418,106 @@ pub fn derivation_save_failure_user_message(err: &anyhow::Error) -> String {
     )
 }
 
-fn merge_queued(
-    queued: Vec<(RecordBatch, Reply<RecordReport>)>,
-) -> Vec<(RecordBatch, Vec<Reply<RecordReport>>)> {
-    let mut groups: Vec<(RecordBatch, Vec<Reply<RecordReport>>)> = Vec::new();
-    for (batch, reply) in queued {
-        let joinable = groups
-            .iter_mut()
-            .rev()
-            .find(|(group, _)| {
-                (group.evaluation, group.task, group.continuation)
-                    == (batch.evaluation, batch.task, batch.continuation)
-            })
-            .filter(|(group, _)| {
-                group.derivations.len() + batch.derivations.len() <= RECORD_ROW_BUDGET
-            });
-        match joinable {
-            Some((group, replies)) => {
-                group.derivations.extend(batch.derivations);
-                group.warnings.extend(batch.warnings);
-                group.errors.extend(batch.errors);
-                group
-                    .inline_drv_nar_commits
-                    .extend(batch.inline_drv_nar_commits);
-                replies.push(reply);
-            }
-            None => groups.push((batch, vec![reply])),
+fn take_record_group_within_budget(
+    queue: &mut VecDeque<QueuedBatch>,
+    budget: usize,
+) -> Option<RecordGroup> {
+    let first = queue.front_mut()?;
+    if first.batch.derivations.len() > budget {
+        return Some(RecordGroup {
+            batch: take_first_derivations(&mut first.batch, budget),
+            replies: Vec::new(),
+            first_batch_split: true,
+        });
+    }
+    let first = queue.pop_front()?;
+    let mut group = RecordGroup {
+        batch: first.batch,
+        replies: vec![(first.reply, first.committed_parts_report)],
+        first_batch_split: false,
+    };
+    let mut index = 0;
+    while let Some(queued) = queue.get(index) {
+        if (
+            queued.batch.evaluation,
+            queued.batch.task,
+            queued.batch.continuation,
+        ) != (
+            group.batch.evaluation,
+            group.batch.task,
+            group.batch.continuation,
+        ) {
+            index += 1;
+            continue;
         }
+        if group.batch.derivations.len() + queued.batch.derivations.len() > budget {
+            break;
+        }
+        let Some(joined) = queue.remove(index) else {
+            break;
+        };
+        group.batch.derivations.extend(joined.batch.derivations);
+        group.batch.warnings.extend(joined.batch.warnings);
+        group.batch.errors.extend(joined.batch.errors);
+        group
+            .batch
+            .inline_drv_nar_commits
+            .extend(joined.batch.inline_drv_nar_commits);
+        group
+            .replies
+            .push((joined.reply, joined.committed_parts_report));
     }
 
-    groups
+    Some(group)
+}
+
+fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
+    let rest = batch.derivations.split_off(rows);
+    let derivations = std::mem::replace(&mut batch.derivations, rest);
+    let store_path_hash = |path: &str| {
+        StorePath::parse_stored(path)
+            .ok()
+            .map(|path| path.hash().to_owned())
+    };
+    let taken_hashes: HashSet<String> = derivations
+        .iter()
+        .filter_map(|derivation| {
+            store_path_hash(
+                derivation
+                    .store_path_verified_derivation_record
+                    .derivation_file_store_path(),
+            )
+        })
+        .collect();
+    let (inline_drv_nar_commits, rest_commits) = std::mem::take(&mut batch.inline_drv_nar_commits)
+        .into_iter()
+        .partition(|commit| {
+            store_path_hash(&commit.store_path).is_some_and(|hash| taken_hashes.contains(&hash))
+        });
+    batch.inline_drv_nar_commits = rest_commits;
+    RecordBatch {
+        evaluation: batch.evaluation,
+        task: batch.task,
+        derivations,
+        warnings: Vec::new(),
+        errors: Vec::new(),
+        continuation: batch.continuation,
+        inline_drv_nar_commits,
+    }
+}
+
+fn merge_record_reports(earlier: Option<RecordReport>, later: RecordReport) -> RecordReport {
+    let Some(earlier) = earlier else {
+        return later;
+    };
+    RecordReport {
+        skipped: earlier.skipped || later.skipped,
+        walked: earlier.walked + later.walked,
+        entry_points: [earlier.entry_points, later.entry_points].concat(),
+        exec_entry_points: earlier.exec_entry_points + later.exec_entry_points,
+        to_probe: [earlier.to_probe, later.to_probe].concat(),
+        ..later
+    }
 }
 
 fn escalate_retryable<T>(outcome: anyhow::Result<T>) -> anyhow::Result<anyhow::Result<T>> {
@@ -1852,11 +1993,16 @@ mod tests {
         }
     }
 
-    fn queued(batches: Vec<RecordBatch>) -> Vec<(RecordBatch, Reply<RecordReport>)> {
-        batches
+    fn record_groups(batches: Vec<RecordBatch>, budget: usize) -> Vec<RecordGroup> {
+        let mut queue: VecDeque<QueuedBatch> = batches
             .into_iter()
-            .map(|batch| (batch, tokio::sync::oneshot::channel().0.into()))
-            .collect()
+            .map(|batch| QueuedBatch {
+                batch,
+                reply: tokio::sync::oneshot::channel().0.into(),
+                committed_parts_report: None,
+            })
+            .collect();
+        std::iter::from_fn(|| take_record_group_within_budget(&mut queue, budget)).collect()
     }
 
     fn paths(batch: &RecordBatch) -> Vec<&str> {
@@ -1877,23 +2023,26 @@ mod tests {
             gradient_types::EvaluationId::now_v7(),
         );
 
-        let groups = merge_queued(queued(vec![
-            batch(e1, None, None, &["a"]),
-            batch(e2, None, None, &["c"]),
-            batch(e1, None, None, &["b"]),
-        ]));
+        let groups = record_groups(
+            vec![
+                batch(e1, None, None, &["a"]),
+                batch(e2, None, None, &["c"]),
+                batch(e1, None, None, &["b"]),
+            ],
+            INITIAL_ROW_BUDGET,
+        );
 
         assert_eq!(groups.len(), 2);
-        let (first, first_replies) = &groups[0];
-        assert_eq!(first.evaluation, e1);
-        assert_eq!(paths(first), vec!["a", "b"]);
-        assert_eq!(first.warnings, vec!["warning a", "warning b"]);
-        assert_eq!(first.errors, vec!["error a", "error b"]);
-        assert_eq!(first_replies.len(), 2);
-        let (second, second_replies) = &groups[1];
-        assert_eq!(second.evaluation, e2);
-        assert_eq!(paths(second), vec!["c"]);
-        assert_eq!(second_replies.len(), 1);
+        let first = &groups[0];
+        assert_eq!(first.batch.evaluation, e1);
+        assert_eq!(paths(&first.batch), vec!["a", "b"]);
+        assert_eq!(first.batch.warnings, vec!["warning a", "warning b"]);
+        assert_eq!(first.batch.errors, vec!["error a", "error b"]);
+        assert_eq!(first.replies.len(), 2);
+        let second = &groups[1];
+        assert_eq!(second.batch.evaluation, e2);
+        assert_eq!(paths(&second.batch), vec!["c"]);
+        assert_eq!(second.replies.len(), 1);
     }
 
     #[test]
@@ -1902,16 +2051,26 @@ mod tests {
         let task = Some(gradient_types::TaskId::now_v7());
         let continuation = Some(gradient_types::ExecJobId::now_v7());
 
-        let groups = merge_queued(queued(vec![
-            batch(evaluation, task, None, &["a"]),
-            batch(evaluation, None, None, &["b"]),
-            batch(evaluation, None, continuation, &["c"]),
-            batch(evaluation, task, None, &["d"]),
-        ]));
+        let groups = record_groups(
+            vec![
+                batch(evaluation, task, None, &["a"]),
+                batch(evaluation, None, None, &["b"]),
+                batch(evaluation, None, continuation, &["c"]),
+                batch(evaluation, task, None, &["d"]),
+            ],
+            INITIAL_ROW_BUDGET,
+        );
 
         let keys: Vec<_> = groups
             .iter()
-            .map(|(group, replies)| (group.task, group.continuation, paths(group), replies.len()))
+            .map(|group| {
+                (
+                    group.batch.task,
+                    group.batch.continuation,
+                    paths(&group.batch),
+                    group.replies.len(),
+                )
+            })
             .collect();
         assert_eq!(
             keys,
@@ -1924,20 +2083,122 @@ mod tests {
     }
 
     #[test]
-    fn a_group_stops_at_the_row_budget() {
+    fn a_later_batch_of_the_same_evaluation_waits_behind_one_that_does_not_fit() {
         let evaluation = gradient_types::EvaluationId::now_v7();
-        let full: Vec<String> = (0..RECORD_ROW_BUDGET).map(|i| format!("p{i}")).collect();
-        let full: Vec<&str> = full.iter().map(String::as_str).collect();
 
-        let groups = merge_queued(queued(vec![
-            batch(evaluation, None, None, &full),
-            batch(evaluation, None, None, &full),
-        ]));
+        let groups = record_groups(
+            vec![
+                batch(evaluation, None, None, &["a", "b"]),
+                batch(evaluation, None, None, &["c", "d"]),
+                batch(evaluation, None, None, &["e"]),
+            ],
+            3,
+        );
 
-        assert_eq!(groups.len(), 2);
-        assert!(groups.iter().all(|(group, replies)| {
-            group.derivations.len() == RECORD_ROW_BUDGET && replies.len() == 1
-        }));
+        let grouped: Vec<_> = groups.iter().map(|group| paths(&group.batch)).collect();
+        assert_eq!(grouped, vec![vec!["a", "b"], vec!["c", "d", "e"]]);
+    }
+
+    #[test]
+    fn a_batch_over_the_budget_is_split_and_replied_to_with_its_last_part() {
+        let evaluation = gradient_types::EvaluationId::now_v7();
+        let drv_paths: Vec<String> = (0..5)
+            .map(|i| crate::cases::store_path(&format!("{i:032}"), &format!("p{i}.drv")))
+            .collect();
+        let drv_paths: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
+        let mut oversized = batch(evaluation, None, None, &drv_paths);
+        oversized.inline_drv_nar_commits = (0..5)
+            .rev()
+            .map(|i| crate::cases::nar(&format!("{i:032}"), &format!("p{i}.drv")))
+            .collect();
+
+        let groups = record_groups(vec![oversized], 2);
+
+        let parts: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                let mut committed: Vec<&str> = group
+                    .batch
+                    .inline_drv_nar_commits
+                    .iter()
+                    .map(|commit| commit.store_path.as_str())
+                    .collect();
+                committed.sort_unstable();
+                (
+                    paths(&group.batch),
+                    committed,
+                    group.batch.warnings.len(),
+                    group.replies.len(),
+                    group.first_batch_split,
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                (drv_paths[..2].to_vec(), drv_paths[..2].to_vec(), 0, 0, true),
+                (
+                    drv_paths[2..4].to_vec(),
+                    drv_paths[2..4].to_vec(),
+                    0,
+                    0,
+                    true
+                ),
+                (
+                    drv_paths[4..].to_vec(),
+                    drv_paths[4..].to_vec(),
+                    5,
+                    1,
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reply_of_a_split_batch_sums_the_reports_of_its_parts() {
+        let evaluation = gradient_types::EvaluationId::now_v7();
+        let part = |walked, entry_point: DerivationId| RecordReport {
+            evaluation,
+            walked,
+            entry_points: vec![entry_point],
+            exec_entry_points: 1,
+            ..Default::default()
+        };
+        let (first, second) = (DerivationId::now_v7(), DerivationId::now_v7());
+
+        let merged = merge_record_reports(Some(part(3, first)), part(4, second));
+
+        assert_eq!(
+            merged,
+            RecordReport {
+                evaluation,
+                walked: 7,
+                entry_points: vec![first, second],
+                exec_entry_points: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn next_record_row_budget_follows_the_record_transaction_time() {
+        let ms = Duration::from_millis;
+        let cases = [
+            ((500, 500, ms(50)), 625),
+            ((500, 500, ms(450)), 250),
+            ((500, 120, ms(50)), 500),
+            ((100, 100, Duration::from_secs(2)), 100),
+            ((5000, 5000, ms(10)), 5000),
+        ];
+
+        for ((current, rows, elapsed), expected) in cases {
+            assert_eq!(
+                next_row_budget(current, rows, elapsed),
+                expected,
+                "budget {current}, rows {rows}, {elapsed:?}"
+            );
+        }
     }
 
     #[test]

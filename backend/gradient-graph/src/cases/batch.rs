@@ -1240,6 +1240,47 @@ async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second
     case.finish().await;
 }
 
+const RECORDED_ROWS_BY_DERIVATION_HASH_SQL: [&str; 4] = [
+    "SELECT concat_ws(' ', hash, name, walked, unwalked_inputs, closure_size) FROM derivation ORDER BY 1",
+    "SELECT concat_ws(' ', d.hash, p.hash, e.kind, e.dependency_outputs::text) FROM derivation_dependency e \
+     JOIN derivation d ON d.id = e.derivation JOIN derivation p ON p.id = e.dependency ORDER BY 1",
+    "SELECT concat_ws(' ', d.hash, b.status, b.wanted, b.blocking_deps) FROM derivation_build b \
+     JOIN derivation d ON d.id = b.derivation ORDER BY 1",
+    "SELECT concat_ws(' ', d.hash, j.aborted, j.status_at_evaluation_end) FROM build_job j \
+     JOIN derivation d ON d.id = j.derivation ORDER BY 1",
+];
+
+async fn record_one_thousand_derivations_in_groups_of(budget: usize) -> (Vec<Vec<String>>, usize) {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let mut parents_first: Vec<DiscoveredDerivation> =
+        numbered_derivations(0..1000).into_iter().rev().collect();
+    parents_first[0] = with_attr(parents_first[0].clone(), "pkg.root");
+    let batch = case.tasked(e1, parents_first).await;
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(Some(budget));
+    let kinds = case.record_writer_order(case.walk(batch)).await;
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(None);
+
+    let mut rows = Vec::new();
+    for sql in RECORDED_ROWS_BY_DERIVATION_HASH_SQL {
+        rows.push(case.db.texts(sql).await);
+    }
+    case.zero_drift("after the record").await;
+    case.finish().await;
+    let records = kinds.iter().filter(|kind| **kind == "record").count();
+    (rows, records)
+}
+
+#[tokio::test]
+async fn b_an_evaluation_recorded_in_groups_of_one_hundred_equals_one_group() {
+    let (in_groups, groups) = record_one_thousand_derivations_in_groups_of(100).await;
+    let (at_once, single) = record_one_thousand_derivations_in_groups_of(5000).await;
+
+    assert_eq!((groups, single), (10, 1), "record transactions");
+    assert!(in_groups.iter().all(|table| !table.is_empty()));
+    assert_eq!(in_groups, at_once);
+}
+
 fn closure_ids(case: &Case, root: DerivationId) -> Option<BTreeSet<DerivationId>> {
     Some(
         case.ctx

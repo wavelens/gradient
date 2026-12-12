@@ -51,8 +51,8 @@ use crate::messages::{
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
     DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
-    GraphWriterTransactionLimits, MAX_REPAIR_STEP_RETRIES, REPAIR_STEP_FAIL_COUNT,
-    postgres_sqlstate_from_error_chain,
+    GraphWriterTransactionLimits, MAX_REPAIR_STEP_RETRIES, RECORD_ROW_BUDGET_OVERRIDE,
+    REPAIR_STEP_FAIL_COUNT, postgres_sqlstate_from_error_chain,
 };
 
 const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
@@ -2041,5 +2041,65 @@ async fn every_received_graph_message_is_counted_once() {
     }
 
     assert_eq!(received_claim_cluster_messages() - before, 3);
+    case.finish().await;
+}
+
+fn one_hundred_walked_derivations(group: usize) -> Vec<DiscoveredDerivation> {
+    (group * 100..(group + 1) * 100)
+        .map(|i| with_output(drv(&format!("{i:032}-g{i}.drv"), &[]), &format!("w{i:031}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_first() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        chain(e1)
+            .derivation(B)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .open_assignment(),
+    )
+    .await;
+    let mut batches = Vec::new();
+    for group in 0..4 {
+        batches.push(case.tasked(e1, one_hundred_walked_derivations(group)).await);
+    }
+    let report = QueuedBuildOutput {
+        shared_build: case.sb(B).await.id,
+        dispatched_job: case.open_assignment(B).await.expect("a dispatch").id,
+        outputs: vec![reported_output(B_OUT, "b")],
+        metrics: None,
+        substituted: false,
+    };
+    RECORD_ROW_BUDGET_OVERRIDE.set(Some(100));
+
+    let kinds = case
+        .record_writer_order(async {
+            let mut recorded = Vec::new();
+            for batch in batches {
+                let (reply, replied) = tokio::sync::oneshot::channel();
+                case.writer
+                    .send_message(GraphMsg::Record(batch, reply.into()))
+                    .expect("the graph writer takes the batch");
+                recorded.push(replied);
+            }
+            let (reply, reported) = tokio::sync::oneshot::channel();
+            case.writer
+                .send_message(GraphMsg::BuildOutput(report, reply.into()))
+                .expect("the graph writer takes the build output");
+            for replied in recorded {
+                replied.await.unwrap().expect("the batch is written");
+            }
+            reported
+                .await
+                .unwrap()
+                .expect("the build output is written");
+        })
+        .await;
+
+    RECORD_ROW_BUDGET_OVERRIDE.set(None);
+    assert_eq!(kinds[..2], ["record", "build_output"], "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|kind| **kind == "record").count(), 4);
     case.finish().await;
 }

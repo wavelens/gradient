@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
-use gradient_graph::writer::RECORD_ROW_BUDGET;
+use gradient_graph::writer::RECORD_ROW_COUNT_RANGE;
 use gradient_scheduler::{DispatchedJobCompletion, ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
@@ -136,7 +136,7 @@ impl JobEvent {
                         errors: more_errors,
                     },
             } if other_job_id == *job_id
-                && derivations.len() + more_derivations.len() <= RECORD_ROW_BUDGET =>
+                && derivations.len() + more_derivations.len() <= *RECORD_ROW_COUNT_RANGE.end() =>
             {
                 derivations.extend(more_derivations);
                 warnings.extend(more_warnings);
@@ -745,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_merged_batch_stays_within_the_graph_row_budget() {
-        let half = RECORD_ROW_BUDGET / 2 + 1;
+        let half = RECORD_ROW_COUNT_RANGE.end() / 2 + 1;
         let order = drained(vec![eval_result("j", half), eval_result("j", half)]).await;
 
         assert_eq!(order, [format!("j:{half}"), format!("j:{half}")]);
