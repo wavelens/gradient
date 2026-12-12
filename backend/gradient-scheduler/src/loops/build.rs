@@ -13,6 +13,7 @@ use std::time::Instant;
 use crate::assign_mode::decide_build_spec_kind;
 use crate::count::clamp_to_u32;
 use gradient_db::WorkerDb;
+use gradient_db::scheduling::dependency_graph_load::unfinished_evaluation_ids;
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
@@ -75,8 +76,11 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if let Err(e) = admit_startable_moves(scheduler).await {
         error!(error = %e, "startable-set admission error");
     }
-    if resync && let Err(e) = resync_startable_set(scheduler).await {
-        error!(error = %e, "startable-set resync error");
+    if resync {
+        if let Err(e) = resync_startable_set(scheduler).await {
+            error!(error = %e, "startable-set resync error");
+        }
+        clean_up_finished_evaluations(scheduler);
     }
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
@@ -97,6 +101,24 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     }
 
     let _ = scheduler.cast(SchedulerMsg::ReOffer).await;
+}
+
+fn clean_up_finished_evaluations(scheduler: &Scheduler) {
+    let (db, graph) = (
+        scheduler.db.worker_db.clone(),
+        scheduler.db.memory.derivation_dependencies.clone(),
+    );
+    scheduler.db.shutdown.spawn(async move {
+        match unfinished_evaluation_ids(&db).await {
+            Ok(in_flight) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    graph.remove_inactive_evaluations_and_unreachable_derivations(&in_flight);
+                })
+                .await;
+            }
+            Err(e) => warn!(error = %e, "Listing the running evaluations failed. The in-memory dependency graph keeps finished evaluations until the next resync."),
+        }
+    });
 }
 
 async fn refresh_critical_paths_after_admission(scheduler: &Scheduler, resync: bool) {

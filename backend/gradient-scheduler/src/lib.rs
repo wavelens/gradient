@@ -56,6 +56,7 @@ use std::sync::Arc;
 use gradient_core::ServerState;
 use gradient_core::upstream::UpstreamQueryLimits;
 use gradient_db::DbContext;
+use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
 use gradient_entity::ids::{EvaluationId, ProjectId, WorkerConnectionId};
 use gradient_graph::Graph;
 use gradient_pool::guest_channels::GuestChannels;
@@ -299,6 +300,15 @@ impl Scheduler {
             self.db.memory.startable_set.clone(),
             self.db.shutdown.clone(),
         ));
+        let (db, graph) = (
+            self.db.worker_db.clone(),
+            self.db.memory.derivation_dependencies.clone(),
+        );
+        self.db.shutdown.spawn(async move {
+            if let Err(e) = load_in_flight_evaluations(&db, &graph).await {
+                tracing::warn!(error = %e, "Loading the running evaluations into the in-memory dependency graph failed. Those builds use the database walk until the next record batches from all evaluations fill the graph.");
+            }
+        });
         loops::start_assign_loops(Arc::clone(self));
     }
 

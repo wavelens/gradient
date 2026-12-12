@@ -133,6 +133,17 @@ impl DependencyGraph {
         graph.free_unreachable_slots();
     }
 
+    pub fn derivations_to_load(
+        &self,
+        derivations: impl IntoIterator<Item = DerivationId>,
+    ) -> Vec<DerivationId> {
+        let graph = self.read_guard();
+        derivations
+            .into_iter()
+            .filter(|&derivation| graph.drv_node_if_reported(derivation).is_none())
+            .collect()
+    }
+
     pub fn evaluation_ids(&self) -> HashSet<EvaluationId> {
         self.read_guard()
             .members_by_evaluation
@@ -175,6 +186,21 @@ impl DependencyGraph {
         changes
             .into_iter()
             .for_each(|change| graph.apply_change(change));
+    }
+
+    pub fn buffered_change_count(&self) -> usize {
+        self.staged_changes.as_ref().map_or(0, |staged| {
+            staged.lock().unwrap_or_else(PoisonError::into_inner).len()
+        })
+    }
+
+    pub fn truncate_staged_changes(&self, count: usize) {
+        if let Some(staged) = &self.staged_changes {
+            staged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .truncate(count);
+        }
     }
 
     fn apply_or_buffer_change(&self, change: PendingGraphChange) {

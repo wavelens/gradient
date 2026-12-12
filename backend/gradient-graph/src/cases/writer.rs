@@ -69,14 +69,14 @@ const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
 ";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Injection {
+pub(super) enum Injection {
     Returned,
     Swallowed,
 }
 
-struct Injected<T> {
-    result: anyhow::Result<T>,
-    attempts: u32,
+pub(super) struct Injected<T> {
+    pub(super) result: anyhow::Result<T>,
+    pub(super) attempts: u32,
 }
 
 async fn poll_once_and_check_still_pending<T>(
@@ -85,7 +85,7 @@ async fn poll_once_and_check_still_pending<T>(
     poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
 }
 
-async fn inject_error<T, F, Fut>(
+pub(super) async fn inject_error<T, F, Fut>(
     case: &Case,
     sqlstate: &str,
     injection: Injection,

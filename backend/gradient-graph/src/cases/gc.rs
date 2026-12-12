@@ -14,6 +14,7 @@ use gradient_db::cached_paths::{
 use gradient_db::caches::capacity::sum_file_sizes_for_cache;
 use gradient_db::maintenance::gc::scan_deletable_path_hashes;
 use gradient_db::scheduling::build_attempt::latest_attempt_evaluation;
+use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{self, AttemptOutcome};
 use gradient_entity::cache;
@@ -988,5 +989,51 @@ async fn c15_gc_orphan_object_probe_keeps_driver_and_input_source_keys_for_share
     let mut expected = vec![key(B_OUT), unknown];
     expected.sort();
     assert_eq!(orphans, expected);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn gc_removes_deleted_derivations_from_memory() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(BuildStatus::Queued)
+            .derivation(O)
+            .walked()
+            .build_status(BuildStatus::Skipped)
+            .created_at(older_than_the_scan()),
+    )
+    .await;
+    let (a, o) = (case.db.id_of(A).await, case.db.id_of(O).await);
+    let graph = &case.ctx.memory.derivation_dependencies;
+    let in_memory = |id, hash: &str, name: &str| EvaluationDerivation {
+        id,
+        hash: hash.to_owned(),
+        name: name.to_owned(),
+        drv_file_reported: true,
+        build_dependency_ids: Vec::new(),
+    };
+    graph.add_derivations(
+        None,
+        &[
+            in_memory(a, drv_hash(A), "a"),
+            in_memory(o, drv_hash(O), "o"),
+        ],
+    );
+
+    let report = gc_derivations(&case, &[A, O]).await;
+
+    assert_eq!(report.deleted_derivations, vec![o]);
+    assert_eq!(graph.closure_member_ids(o), None, "O left memory");
+    assert_eq!(graph.closure_member_ids(a), Some(vec![a]), "A stays");
+    assert_eq!(graph.len(), 1);
     case.finish().await;
 }

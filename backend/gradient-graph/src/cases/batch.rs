@@ -6,21 +6,25 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use gradient_db::scheduling::build_input_closure::load_input_closure_paths;
+use gradient_db::scheduling::dependency_graph_load::load_evaluation_derivations;
 use gradient_entity::build::BuildStatus::{self, Completed, Created, Queued, Skipped, Substituted};
 use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::ids::EvaluationId;
+use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_entity::{derivation_feature, derivation_input_source, derivation_output, feature};
 use gradient_fixtures::shape::shape;
 use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
+use super::writer::{Injection, inject_error};
 use super::{
     A, A_OUT, A_OUT2, B, B_OUT, C, C_OUT, Case, D, F_OUT, F1, F2, X, X_OUT, Y, Y_OUT, Z, Z_OUT,
     as_set, batch, chain, chain_done, drv, drv_nar, store_path, with_attr, with_ifd, with_limits,
     with_output,
 };
 use crate::test_ctx::{Batch, BatchReport};
+use crate::writer::{DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, in_savepoint};
 
 #[derive(Debug, Default, PartialEq)]
 struct SharedBuild {
@@ -1231,6 +1235,135 @@ async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second
     assert!(
         !plan.contains("Seq Scan on derivation_dependency"),
         "{plan}"
+    );
+    case.finish().await;
+}
+
+fn closure_ids(case: &Case, root: DerivationId) -> Option<BTreeSet<DerivationId>> {
+    Some(
+        case.ctx
+            .memory
+            .derivation_dependencies
+            .reachable_build_derivations(root)?
+            .into_iter()
+            .map(|derivation| derivation.id)
+            .collect(),
+    )
+}
+
+fn a_above_b_above_c() -> Vec<DiscoveredDerivation> {
+    vec![
+        walked(A, A_OUT, &[B]),
+        walked(B, B_OUT, &[C]),
+        walked(C, C_OUT, &[]),
+    ]
+}
+
+#[tokio::test]
+async fn b_a_recorded_batch_is_in_memory_after_commit() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+
+    walk(&case, e1, a_above_b_above_c()).await;
+
+    let root = case.db.id_of(A).await;
+    let in_memory: BTreeSet<String> = case
+        .ctx
+        .memory
+        .derivation_dependencies
+        .reachable_build_derivations(root)
+        .expect("the closure of A is in memory")
+        .into_iter()
+        .map(|derivation| derivation.hash)
+        .collect();
+    let walked_in_sql: BTreeSet<String> = load_input_closure_paths(&case.db.connection(), &[root])
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.derivation.is_some())
+        .map(|row| row.hash)
+        .collect();
+    assert_eq!(in_memory.len(), 2, "B and C");
+    assert_eq!(in_memory, walked_in_sql);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_recorded_edge_that_was_runtime_only_joins_the_closure() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(Queued)
+            .runtime_depends_on(B)
+            .derivation(B)
+            .walked()
+            .job(),
+    )
+    .await;
+    let graph = &case.ctx.memory.derivation_dependencies;
+    load_evaluation_derivations(&case.db.connection(), graph, e1)
+        .await
+        .unwrap();
+    let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
+    assert_eq!(closure_ids(&case, a), Some(BTreeSet::new()), "before");
+
+    walk(&case, e1, vec![walked(A, A_OUT, &[B])]).await;
+
+    assert_eq!(closure_ids(&case, a), Some(BTreeSet::from([b])), "after");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_rolled_back_record_feeds_nothing_and_its_retry_feeds_once() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let graph = &case.ctx.memory.derivation_dependencies;
+    let batch = &case.tasked(e1, a_above_b_above_c()).await;
+
+    case.run_in_transaction_with_limits(
+        DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move {
+            let rolled_back = in_savepoint(&scoped, |inner| async move {
+                Case::walk_in(&inner, batch).await?;
+                Err::<(), _>(anyhow::anyhow!("the savepoint rolls back"))
+            })
+            .await;
+            assert!(rolled_back.is_err());
+            Ok(())
+        },
+    )
+    .await
+    .expect("the transaction around the rolled back savepoint commits");
+    assert_eq!(graph.len(), 0, "after the rolled back savepoint");
+
+    let lengths_at_attempt_start = &std::sync::Mutex::new(Vec::new());
+    let retried = inject_error(
+        &case,
+        "40P01",
+        Injection::Returned,
+        1..=1,
+        |scoped| async move {
+            lengths_at_attempt_start.lock().unwrap().push(graph.len());
+            Case::walk_in(&scoped, batch).await
+        },
+    )
+    .await;
+
+    retried.result.expect("the retry commits");
+    assert_eq!(retried.attempts, 2);
+    assert_eq!(*lengths_at_attempt_start.lock().unwrap(), [0, 0]);
+    assert_eq!(graph.len(), 3, "A, B and C after the retry");
+    assert_eq!(
+        graph.evaluation_ids(),
+        std::collections::HashSet::from([e1])
     );
     case.finish().await;
 }

@@ -8,6 +8,7 @@ use gradient_types::events::evaluation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
+use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_db::{
     DbContext, MissingRow, WorkerDb,
     status::{EvaluationFailure, insert_worker_message, update_evaluation_status_with_error},
@@ -696,6 +697,35 @@ impl BatchWriter<'_> {
         grown.dedup();
 
         Ok(grown)
+    }
+
+    fn add_to_dependency_graph(
+        &self,
+        derivations: &[DiscoveredDerivation],
+        ids: &HashMap<String, DerivationId>,
+    ) {
+        let recorded: Vec<EvaluationDerivation> = derivations
+            .iter()
+            .filter_map(|d| {
+                let id = *ids.get(&d.drv_path)?;
+                let (hash, name) = drv_hash_name(&d.drv_path)?;
+                Some(EvaluationDerivation {
+                    id,
+                    hash,
+                    name,
+                    drv_file_reported: true,
+                    build_dependency_ids: d
+                        .dependencies
+                        .iter()
+                        .filter_map(|dependency| ids.get(dependency).copied())
+                        .collect(),
+                })
+            })
+            .collect();
+        self.ctx
+            .memory
+            .derivation_dependencies
+            .add_derivations(Some(self.evaluation_id), &recorded);
     }
 
     #[tracing::instrument(level = "debug", skip_all)]
@@ -1446,6 +1476,7 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
         let resolved = writer.resolve_ids(&derivations).await?;
         let ids = &resolved.by_path;
         let grew = writer.insert_records(&derivations, ids).await?;
+        writer.add_to_dependency_graph(&derivations, ids);
         writer
             .record_walk_completeness(&resolved, &newly_walked, &grew)
             .await?;

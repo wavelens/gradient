@@ -1314,11 +1314,13 @@ async fn commit_one(
     .await
 }
 
-async fn in_savepoint<T, F, Fut>(scoped: &DbContext, work: F) -> anyhow::Result<T>
+pub(crate) async fn in_savepoint<T, F, Fut>(scoped: &DbContext, work: F) -> anyhow::Result<T>
 where
     F: FnOnce(DbContext) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
+    let graph = &scoped.memory.derivation_dependencies;
+    let graph_changes_before_savepoint = graph.buffered_change_count();
     let savepoint = Arc::new(scoped.worker_db.begin().await.context("savepoint")?);
     let outcome = work(scoped.in_transaction(Arc::clone(&savepoint))).await;
     let savepoint =
@@ -1330,6 +1332,7 @@ where
         }
         Err(e) => {
             let _ = savepoint.rollback().await;
+            graph.truncate_staged_changes(graph_changes_before_savepoint);
             Err(e)
         }
     }

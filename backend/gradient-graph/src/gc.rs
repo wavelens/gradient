@@ -271,13 +271,17 @@ async fn delete_derivations(ctx: &DbContext, candidates: &[DerivationId]) -> Res
 
     info!(deleted = deleted.len(), "Orphan derivation GC done");
 
+    let deleted_derivations: Vec<DerivationId> = deleted.iter().copied().collect();
+    ctx.memory
+        .derivation_dependencies
+        .remove_deleted_derivations(&deleted_derivations);
     Ok(GcReport {
         attempt_logs: attempts
             .into_iter()
             .filter(|(derivation, _)| deleted.contains(derivation))
             .map(|(_, attempt)| BuildAttemptId::new(attempt))
             .collect(),
-        deleted_derivations: deleted.into_iter().collect(),
+        deleted_derivations,
         ..Default::default()
     })
 }
