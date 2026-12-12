@@ -12,12 +12,8 @@ use std::time::{Duration, Instant};
 use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use gradient_pool::score::rules::worker_can_take_chain_step_past_limit;
-use gradient_pool::score::weights::{
-    MAX_BUSY_WORKER_WAIT_SECONDS, SMALL_TRANSFER_BYTES, is_large_transfer,
-};
-use gradient_pool::score::{
-    ExpectedUpload, InstanceContext, ScoringPolicy, StorageBacklog, WorkerContext,
-};
+use gradient_pool::score::weights::{MAX_BUSY_WORKER_WAIT_SECONDS, is_large_transfer};
+use gradient_pool::score::{InstanceContext, ScoringPolicy, WorkerContext};
 use gradient_types::ids::{
     ClusterAttemptId, DerivationBuildId, DerivationId, DispatchedJobId, EvaluationId, ProjectId,
 };
@@ -33,6 +29,7 @@ use crate::jobs::{
     PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
     WorkerJobScore, visible_to, worker_capability_flags_allow_job,
 };
+use crate::storage_backlog::{BuildTransfer, RunningTransferCounts, StorageBacklogInputs};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_pool::WorkerSlotFreeSoon;
@@ -594,6 +591,7 @@ pub enum SchedulerMsg {
         limit: u32,
     },
     AssignPendingWork,
+    AssignPendingJobs,
 }
 
 impl SchedulerMsg {
@@ -705,6 +703,7 @@ impl SchedulerMsg {
             Self::UpdateInstanceContext(..) => "UpdateInstanceContext",
             Self::UpdateJobLimit { .. } => "UpdateJobLimit",
             Self::AssignPendingWork => "AssignPendingWork",
+            Self::AssignPendingJobs => "AssignPendingJobs",
         }
     }
 }
@@ -721,7 +720,9 @@ pub struct SchedulerCore {
     policy: Arc<dyn ScoringPolicy>,
     reservation: Option<crate::cluster::Reservation>,
     latest_instance_snapshot: Arc<InstanceContext>,
-    signal_idle_workers_after_message: bool,
+    fill_pending: bool,
+    self_actor_ref: Option<ActorRef<SchedulerMsg>>,
+    transfers: RunningTransferCounts,
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<AssignmentMessage>>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
@@ -730,11 +731,16 @@ pub struct SchedulerCore {
 
 impl SchedulerCore {
     fn request_worker_fill(&mut self) {
-        self.signal_idle_workers_after_message = true;
+        if std::mem::replace(&mut self.fill_pending, true) {
+            return;
+        }
+        if let Some(actor) = &self.self_actor_ref {
+            let _ = actor.cast(SchedulerMsg::AssignPendingJobs);
+        }
     }
 
     fn fill_requested_workers(&mut self) -> bool {
-        if !std::mem::take(&mut self.signal_idle_workers_after_message) {
+        if !std::mem::take(&mut self.fill_pending) {
             return false;
         }
         let mut non_draining_workers: Vec<String> = self
@@ -848,12 +854,21 @@ impl SchedulerCore {
     }
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
-        self.pool.enter_stage(worker, job_id, stage);
+        if self.pool.enter_stage(worker, job_id, stage) {
+            let large = self.job_transfer_is_large(job_id, stage);
+            self.transfers
+                .set_job_stage_count(worker, job_id, stage, large);
+        }
         self.request_worker_fill();
     }
 
     fn release_job(&mut self, worker: &str, job_id: &str) -> bool {
         self.request_worker_fill();
+        self.release_job_without_fill(worker, job_id)
+    }
+
+    fn release_job_without_fill(&mut self, worker: &str, job_id: &str) -> bool {
+        self.transfers.remove_job(worker, job_id);
         self.pool.release_job(worker, job_id)
     }
 
@@ -981,7 +996,8 @@ impl SchedulerCore {
 
     fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
         let policy = Arc::clone(&self.policy);
-        let mut instance = Arc::new(self.with_live_transfers(instance));
+        let mut storage_backlog = self.build_storage_backlog(instance);
+        let mut instance = Arc::new(self.with_live_transfers(instance, storage_backlog.as_ref()));
         self.latest_instance_snapshot = Arc::clone(&instance);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -1037,8 +1053,14 @@ impl SchedulerCore {
                     break;
                 };
                 self.reserve_assignment_on_worker(worker, &assignment, &instance);
+                if let (Some(inputs), Some(transfer)) = (
+                    storage_backlog.as_mut(),
+                    self.active_build_transfer(assignment.job_id(), None),
+                ) {
+                    inputs.add_build_transfer(&transfer);
+                }
                 picked.push(assignment);
-                instance = Arc::new(self.with_live_transfers(&instance));
+                instance = Arc::new(self.with_live_transfers(&instance, storage_backlog.as_ref()));
             }
             let winners: Vec<&Assignment> = picked[first_pick_of_kind..].iter().collect();
             self.tracker.record_fill_pass_candidates(
@@ -1143,6 +1165,7 @@ impl SchedulerCore {
         outputs_present: bool,
         expected_end: Option<Instant>,
     ) {
+        self.transfers.remove_job(worker, job_id);
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
         if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build(outputs_present) {
@@ -1188,7 +1211,9 @@ impl SchedulerCore {
     }
 
     fn set_instance_snapshot_recompute_cpu(&mut self, instance: &InstanceContext) {
-        self.latest_instance_snapshot = Arc::new(self.with_live_transfers(instance));
+        self.latest_instance_snapshot = Arc::new(
+            self.with_live_transfers(instance, self.build_storage_backlog(instance).as_ref()),
+        );
         self.recompute_running_build_cpu(|_| true);
     }
 
@@ -1270,6 +1295,7 @@ impl SchedulerCore {
                     uncommitted_input_paths: uncommitted_input_paths.to_vec(),
                 },
             };
+            self.transfers.remove_job(&worker, &job_id);
             self.pool.assign_slot_only_job(&worker, &job_id);
             self.uncommitted_assignments.insert(
                 job_id,
@@ -1656,6 +1682,7 @@ impl SchedulerCore {
         for input in disconnected_worker_build_ids {
             self.abort_waiting_assignments_for_input(input);
         }
+        self.transfers.remove_worker_transfers(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
@@ -1724,84 +1751,61 @@ impl SchedulerCore {
         }
     }
 
-    fn with_live_transfers(&self, instance: &InstanceContext) -> InstanceContext {
+    fn with_live_transfers(
+        &self,
+        instance: &InstanceContext,
+        storage_backlog: Option<&StorageBacklogInputs>,
+    ) -> InstanceContext {
         InstanceContext {
-            downloads_in_flight: self.pool.fleet_jobs_in(BuildStage::Prefetch),
-            large_downloads_in_flight: self.large_transfers_in(BuildStage::Prefetch, |job_id| {
-                self.tracker.active_job_missing_nar_size(job_id)
-            }),
-            uploads_in_flight: self.pool.fleet_jobs_in(BuildStage::Upload),
-            large_uploads_in_flight: self.large_transfers_in(BuildStage::Upload, |job_id| {
-                self.tracker
-                    .active_build_job(job_id)
-                    .and_then(|job| job.estimate.output_nar_bytes)
-            }),
-            storage_backlog: self.storage_backlog(instance),
+            downloads_in_flight: self.transfers.downloads,
+            large_downloads_in_flight: self.transfers.large_downloads,
+            uploads_in_flight: self.transfers.uploads,
+            large_uploads_in_flight: self.transfers.large_uploads,
+            storage_backlog: storage_backlog
+                .map(|inputs| inputs.storage_backlog(instance))
+                .unwrap_or_default(),
             ..instance.clone()
         }
     }
 
-    fn storage_backlog(&self, instance: &InstanceContext) -> StorageBacklog {
+    fn build_storage_backlog(&self, instance: &InstanceContext) -> Option<StorageBacklogInputs> {
         if instance.storage_backlog_limit_secs == 0 {
-            return StorageBacklog::default();
+            return None;
         }
-        let now = Instant::now();
-        let limit = Duration::from_secs(instance.storage_backlog_limit_secs);
-        let starts_in_secs = |at: Instant| match at.checked_duration_since(now) {
-            Some(ahead) => Some(ahead.as_secs_f64()),
-            None => (now.duration_since(at) <= limit).then_some(0.0),
-        };
-        let large_bytes = |bytes: Option<u64>| bytes.filter(|b| *b > SMALL_TRANSFER_BYTES);
-        let mut download_bytes = 0_u64;
-        let mut expected_uploads = Vec::new();
-        for (job_id, stage) in self.pool.fleet_job_stages() {
-            let Some(job) = self.tracker.active_build_job(job_id) else {
-                continue;
-            };
-            let downloading = matches!(stage, None | Some(BuildStage::Prefetch));
-            if downloading && !job.substitute {
-                download_bytes = download_bytes.saturating_add(
-                    large_bytes(self.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0),
-                );
-            }
-            let starts_in = if stage == Some(BuildStage::Upload) {
-                Some(0.0)
-            } else {
-                self.tracker
-                    .active_job_upload_expected_at(job_id)
-                    .and_then(starts_in_secs)
-            };
-            if let (Some(starts_in_secs), Some(nar_bytes)) =
-                (starts_in, large_bytes(job.estimate.output_nar_bytes))
-            {
-                expected_uploads.push(ExpectedUpload {
-                    starts_in_secs,
-                    nar_bytes,
-                });
-            }
-        }
-        expected_uploads.sort_by(|a, b| a.starts_in_secs.total_cmp(&b.starts_in_secs));
-        let mut backlog = StorageBacklog {
-            download_secs: instance.download_storage_secs(download_bytes),
-            expected_uploads,
-            ..StorageBacklog::default()
-        };
-        backlog.upload_secs = instance
-            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, limit.as_secs_f64()));
-        backlog
+        Some(StorageBacklogInputs::new(
+            Instant::now(),
+            Duration::from_secs(instance.storage_backlog_limit_secs),
+            self.pool
+                .fleet_job_stages()
+                .filter_map(|(job_id, stage)| self.active_build_transfer(job_id, stage)),
+        ))
     }
 
-    fn large_transfers_in(
+    fn active_build_transfer(
         &self,
-        stage: BuildStage,
-        nar_bytes: impl Fn(&str) -> Option<u64>,
-    ) -> u32 {
-        self.pool
-            .fleet_job_ids_in(stage)
-            .filter(|job_id| is_large_transfer(nar_bytes(job_id)))
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
+        job_id: &str,
+        stage: Option<BuildStage>,
+    ) -> Option<BuildTransfer> {
+        let job = self.tracker.active_build_job(job_id)?;
+        Some(BuildTransfer {
+            stage,
+            substitute: job.substitute,
+            missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
+            output_nar_bytes: job.estimate.output_nar_bytes,
+            upload_expected_at: self.tracker.active_job_upload_expected_at(job_id),
+        })
+    }
+
+    fn job_transfer_is_large(&self, job_id: &str, stage: BuildStage) -> bool {
+        let nar_bytes = match stage {
+            BuildStage::Prefetch => self.tracker.active_job_missing_nar_size(job_id),
+            BuildStage::Upload => self
+                .tracker
+                .active_build_job(job_id)
+                .and_then(|job| job.estimate.output_nar_bytes),
+            BuildStage::Build => return false,
+        };
+        is_large_transfer(nar_bytes)
     }
 
     fn warm_exec_peers(&self, worker: &str, kind: &JobKind) -> Vec<crate::jobs::ExecPeer> {
@@ -1985,7 +1989,9 @@ impl SchedulerCore {
             .collect();
 
         let policy = Arc::clone(&self.policy);
-        let instance = Arc::new(self.with_live_transfers(instance));
+        let instance = Arc::new(
+            self.with_live_transfers(instance, self.build_storage_backlog(instance).as_ref()),
+        );
         self.latest_instance_snapshot = Arc::clone(&instance);
         self.tracker.replace_connected_workers(
             self.collect_connected_non_draining_worker_access_and_capabilities(),
@@ -2191,7 +2197,9 @@ impl Actor for CoreActor {
             policy: args.policy,
             reservation: None,
             latest_instance_snapshot: Arc::default(),
-            signal_idle_workers_after_message: false,
+            fill_pending: false,
+            self_actor_ref: Some(myself.clone()),
+            transfers: RunningTransferCounts::default(),
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
@@ -2213,10 +2221,7 @@ impl Actor for CoreActor {
                 SchedulerMsg::AssignPendingWork
             });
         }
-        if matches!(result, Ok(true)) {
-            let _ = myself.cast(SchedulerMsg::ReOffer);
-        }
-        result.map(|_| ())
+        result
     }
 }
 
@@ -2224,7 +2229,7 @@ async fn handle_message(
     core: &mut SchedulerCore,
     msg: SchedulerMsg,
     stats: &MinuteStats,
-) -> Result<bool, ActorProcessingErr> {
+) -> Result<(), ActorProcessingErr> {
     let kind = msg.variant_name();
     let started = Instant::now();
     let result = CoreActor::apply_message(core, msg).await;
@@ -2240,17 +2245,18 @@ impl CoreActor {
     async fn apply_message(
         core: &mut SchedulerCore,
         msg: SchedulerMsg,
-    ) -> Result<bool, ActorProcessingErr> {
+    ) -> Result<(), ActorProcessingErr> {
         match msg {
             SchedulerMsg::Register(reg, reply) => {
                 if reg.is_new_worker_connection && core.pool.is_connected(&reg.worker) {
                     warn!(worker = %reg.worker, "Rejected second connection for an already registered worker");
                     let _ = reply.send(None);
-                    return Ok(false);
+                    return Ok(());
                 }
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
                 core.request_worker_fill();
+                core.transfers.remove_worker_transfers(&reg.worker);
                 let last_seen = core.pool.register(
                     reg.worker.clone(),
                     reg.capabilities,
@@ -2588,7 +2594,7 @@ impl CoreActor {
             } => {
                 let exec_attempt = core.tracker.active_exec_attempt(&worker, &job_id);
                 core.discard_waiting_assignment(&worker, &job_id);
-                core.pool.release_job(&worker, &job_id);
+                core.release_job_without_fill(&worker, &job_id);
                 if core.tracker.is_active_job_on_worker(&worker, &job_id) {
                     match reason {
                         UnclaimedReason::ClaimLost => {
@@ -3006,6 +3012,11 @@ impl CoreActor {
                 let _ = reply.send(());
             }
             SchedulerMsg::ReOffer | SchedulerMsg::AssignPendingWork => core.request_worker_fill(),
+            SchedulerMsg::AssignPendingJobs => {
+                if core.fill_requested_workers() {
+                    core.request_worker_fill();
+                }
+            }
             SchedulerMsg::UpdateInstanceContext(instance) => {
                 core.set_instance_snapshot_recompute_cpu(&instance);
             }
@@ -3018,7 +3029,7 @@ impl CoreActor {
                 core.request_worker_fill();
             }
         }
-        Ok(core.fill_requested_workers())
+        Ok(())
     }
 }
 
@@ -3711,7 +3722,9 @@ mod tests {
             policy: gradient_pool::score::policy_for(gradient_types::ScoringPolicy::ResourceAware),
             reservation: None,
             latest_instance_snapshot: Arc::default(),
-            signal_idle_workers_after_message: false,
+            fill_pending: false,
+            self_actor_ref: None,
+            transfers: RunningTransferCounts::default(),
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
@@ -3868,9 +3881,9 @@ mod tests {
         let job_id = pending_build(&mut core, 1_000, |_| {});
         assert_eq!(assigned_build(&mut core, "w1"), Some(job_id.clone()));
 
-        core.signal_idle_workers_after_message = false;
+        core.fill_pending = false;
         core.enter_stage("w1", &job_id, BuildStage::Upload);
-        assert!(core.signal_idle_workers_after_message);
+        assert!(core.fill_pending);
     }
 
     fn assignment_channel(
@@ -4099,6 +4112,7 @@ mod tests {
         };
         pending_heavy_build(&mut core, 1_000);
         handle_message(&mut core, lowered, &stats).await.unwrap();
+        core.fill_requested_workers();
 
         assert!(received(&mut assignments).is_empty());
     }
@@ -4143,7 +4157,7 @@ mod tests {
 
         assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 1);
         assert!(core.tracker.is_active_job_on_worker("w1", &first_job));
-        assert!(core.signal_idle_workers_after_message);
+        assert!(core.fill_pending);
 
         core.fill_requested_workers();
         let second = received(&mut assignments);
@@ -4204,7 +4218,7 @@ mod tests {
         core.worker_finished_job("w1", first.job_id(), DispatchedJobId::now_v7(), true);
 
         assert_eq!(core.pool.remaining_capacity("w1", &JobKind::Build), 0);
-        assert!(!core.signal_idle_workers_after_message);
+        assert!(!core.fill_pending);
     }
 
     #[tokio::test]
@@ -4557,6 +4571,231 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_of(&stats, metric::SCHEDULER_MESSAGE_MS, "ReOffer"), 1);
+    }
+
+    #[tokio::test]
+    async fn three_messages_that_request_a_fill_run_one_fill() {
+        let stats: &'static MinuteStats = Box::leak(Box::default());
+        let (core, _) = Actor::spawn(
+            None,
+            CoreActor,
+            CoreArgs {
+                policy: gradient_pool::score::policy_for(
+                    gradient_types::ScoringPolicy::ResourceAware,
+                ),
+                job_policy: Arc::new(gradient_pool::EveryJobAllowed),
+                minute_stats: stats,
+            },
+        )
+        .await
+        .unwrap();
+        let (assignment_sender, mut assignments) = tokio::sync::mpsc::unbounded_channel();
+        let registered = ractor::call!(core, |reply| SchedulerMsg::Register(
+            Registration {
+                worker: "w1".into(),
+                capabilities: GradientCapabilities {
+                    build: true,
+                    ..GradientCapabilities::default()
+                },
+                project_access: ProjectAccess::AllProjects,
+                session: port().0,
+                active: Vec::new(),
+                reclaims_jobs: false,
+                protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                held_jobs_wait_deadline: Instant::now(),
+                is_new_worker_connection: true,
+                assignment_sender,
+            },
+            reply
+        ))
+        .unwrap();
+        assert!(registered.is_some());
+        ractor::call!(core, |reply| SchedulerMsg::UpdateCapabilities {
+            worker: "w1".into(),
+            caps: gradient_pool::WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 32,
+                ram_total_mb: 128_000,
+                ..Default::default()
+            },
+            reply,
+        })
+        .unwrap();
+        ractor::call!(core, |reply| SchedulerMsg::UpdateMetrics {
+            worker: "w1".into(),
+            metrics: WorkerMetrics {
+                cpu_usage_pct: 0.0,
+                ram_free_mb: 118_000,
+                disk_speed_mbps: None,
+                upload_speed_mbps: None,
+                download_speed_mbps: None,
+                build_peak_ram_mb: None,
+                exits_at: None,
+                exec: None,
+            },
+            reply,
+        })
+        .unwrap();
+        core.cast(SchedulerMsg::UpdateJobLimit {
+            worker: "w1".into(),
+            kind: JobKind::Build,
+            limit: 128,
+        })
+        .unwrap();
+        ractor::call!(core, |reply| SchedulerMsg::BumpRescore { reply }).unwrap();
+        let fills_before = count_of(stats, metric::SCHEDULER_MESSAGE_MS, "AssignPendingJobs");
+
+        let mut replies = Vec::new();
+        let mut job_ids = Vec::new();
+        for _ in 0..3 {
+            let build = build_job(
+                EvaluationId::now_v7(),
+                ProjectId::now_v7(),
+                DerivationBuildId::now_v7(),
+            );
+            let key = crate::jobs::build_job_key(build.derivation_build);
+            job_ids.push(key.clone());
+            let (reply, replied) = ractor::concurrency::oneshot();
+            replies.push(replied);
+            core.cast(SchedulerMsg::EnqueueMany {
+                entries: vec![EnqueueManyEntry {
+                    key,
+                    job: PendingJob::Build(build),
+                    member_of: None,
+                }],
+                withdraw_job_ids: Vec::new(),
+                reply: reply.into(),
+            })
+            .unwrap();
+        }
+        for replied in replies {
+            replied.await.unwrap();
+        }
+        ractor::call!(core, |reply| SchedulerMsg::BumpRescore { reply }).unwrap();
+
+        assert_eq!(
+            count_of(stats, metric::SCHEDULER_MESSAGE_MS, "AssignPendingJobs") - fills_before,
+            1
+        );
+        let mut assigned = received(&mut assignments);
+        assigned.sort();
+        job_ids.sort();
+        assert_eq!(assigned, job_ids);
+        core.stop(None);
+    }
+
+    #[derive(Debug, Clone)]
+    enum TransferStep {
+        Occupy(usize, usize),
+        EnterStage(usize, usize, BuildStage),
+        Release(usize, usize),
+    }
+
+    fn count_inflight_transfers_by_scan(core: &SchedulerCore) -> [u32; 4] {
+        let large_in = |stage, nar_bytes: &dyn Fn(&str) -> Option<u64>| {
+            u32::try_from(
+                core.pool
+                    .fleet_job_ids_in(stage)
+                    .filter(|job_id| is_large_transfer(nar_bytes(job_id)))
+                    .count(),
+            )
+            .unwrap()
+        };
+        [
+            core.pool.fleet_jobs_in(BuildStage::Prefetch),
+            large_in(BuildStage::Prefetch, &|job_id| {
+                core.tracker.active_job_missing_nar_size(job_id)
+            }),
+            core.pool.fleet_jobs_in(BuildStage::Upload),
+            large_in(BuildStage::Upload, &|job_id| {
+                core.tracker
+                    .active_build_job(job_id)
+                    .and_then(|job| job.estimate.output_nar_bytes)
+            }),
+        ]
+    }
+
+    #[test]
+    fn live_transfer_totals_equal_a_full_recount_after_every_step() {
+        use proptest::prelude::*;
+        let job = 0..6_usize;
+        let worker = 0..4_usize;
+        let step = prop_oneof![
+            (worker.clone(), job.clone()).prop_map(|(w, j)| TransferStep::Occupy(w, j)),
+            (
+                worker.clone(),
+                job.clone(),
+                prop_oneof![
+                    Just(BuildStage::Prefetch),
+                    Just(BuildStage::Build),
+                    Just(BuildStage::Upload)
+                ]
+            )
+                .prop_map(|(w, j, stage)| TransferStep::EnterStage(w, j, stage)),
+            (worker, job).prop_map(|(w, j)| TransferStep::Release(w, j)),
+        ];
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig::with_cases(100));
+        runner
+            .run(&proptest::collection::vec(step, 1..40), |steps| {
+                let workers = ["w1", "w2", "w3", "w4"];
+                let mut core = core_with_a_128_gb_worker();
+                for worker in &workers[1..] {
+                    core.pool.register(
+                        (*worker).into(),
+                        GradientCapabilities {
+                            build: true,
+                            ..GradientCapabilities::default()
+                        },
+                        ProjectAccess::AllProjects,
+                        port().0,
+                    );
+                }
+                let _assignments = assignment_channel(&mut core, "w1");
+                let job_ids: Vec<String> = (0..6_u64)
+                    .map(|index| {
+                        pending_build(&mut core, 1_000, |job| {
+                            let nar_size = if index % 2 == 0 { 100 } else { 5 << 20 };
+                            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = [
+                                crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                                    store_path_bloom_filter_probe_words: None,
+                                    nar_size,
+                                },
+                            ]
+                            .into();
+                            job.estimate.output_nar_bytes = [None, Some(100), Some(5 << 20)]
+                                [usize::try_from(index % 3).unwrap()];
+                        })
+                    })
+                    .collect();
+                fill(&mut core);
+                for step in steps {
+                    match step {
+                        TransferStep::Occupy(w, j) => {
+                            let job = core.tracker.active_job(&job_ids[j]).cloned().unwrap();
+                            let ram_need = job.ram_need_with(None, false);
+                            core.occupy(workers[w], &job_ids[j], &job, ram_need, false, None);
+                        }
+                        TransferStep::EnterStage(w, j, stage) => {
+                            core.enter_stage(workers[w], &job_ids[j], stage);
+                        }
+                        TransferStep::Release(w, j) => {
+                            core.release_job(workers[w], &job_ids[j]);
+                        }
+                    }
+                    let counted = &core.transfers;
+                    prop_assert_eq!(
+                        [
+                            counted.downloads,
+                            counted.large_downloads,
+                            counted.uploads,
+                            counted.large_uploads
+                        ],
+                        count_inflight_transfers_by_scan(&core)
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn worker_with_signals(

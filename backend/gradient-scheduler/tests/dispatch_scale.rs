@@ -714,3 +714,43 @@ fn dispatch_pass_cost_by_pending_build_count_and_worker_count() {
         }
     }
 }
+
+#[test]
+fn a_fill_pass_costs_the_same_with_five_thousand_and_fifty_thousand_pending_builds() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let scenario = DispatchPassScenario {
+        name: "resource-aware",
+        scoring_policy: gradient_types::ScoringPolicy::ResourceAware,
+        job_architectures: &["x86_64-linux"],
+        workers_send_bloom_filters: true,
+    };
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let templates = build_worker_store_path_bloom_filters(&pool);
+    let fastest_fill_pass = |pending_build_count| {
+        (0..3)
+            .map(|_| {
+                let pass = measure_one_request_per_worker(
+                    &scenario,
+                    pending_build_count,
+                    16,
+                    &pool,
+                    &templates,
+                );
+                assert_eq!(pass.assigned_job_ids.len(), 16);
+                pass.elapsed
+            })
+            .min()
+            .unwrap()
+    };
+
+    let small = fastest_fill_pass(5_000);
+    let large = fastest_fill_pass(50_000);
+
+    assert!(
+        large.as_secs_f64() <= 3.0 * small.as_secs_f64(),
+        "{}: a fill pass took {small:?} at 5,000 and {large:?} at 50,000 pending builds",
+        scenario.name
+    );
+}

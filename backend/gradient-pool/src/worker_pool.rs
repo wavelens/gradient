@@ -708,14 +708,12 @@ impl WorkerPool {
         }
     }
 
-    pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) {
-        if let Some(job) = self
-            .workers
+    pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) -> bool {
+        self.workers
             .get_mut(worker_id)
             .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-        {
-            job.stage = Some(stage);
-        }
+            .map(|job| job.stage = Some(stage))
+            .is_some()
     }
 
     pub fn fleet_jobs_in(&self, stage: BuildStage) -> u32 {

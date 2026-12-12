@@ -42,6 +42,7 @@ mod job_handlers;
 mod nix_channel_polling_trigger_firing;
 mod realisations;
 mod scoring;
+mod storage_backlog;
 mod supersede;
 pub mod trigger_firing;
 mod unbuildable;
