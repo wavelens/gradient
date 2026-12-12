@@ -387,6 +387,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 | `worker.releaseGuestTaps` | null or string | `null` | `GRADIENT_WORKER_RELEASE_GUEST_TAPS` | Release the tap for the guest with this id after exit of the root supervisor and after a force-kill (internal - do not set manually). |
 | `worker.serverUrl` | null or string | `null` | `GRADIENT_WORKER_SERVER_URL` | WebSocket URL of the Gradient server's `/proto` endpoint. `null` skips the outbound connection, leaving only incoming server connections through `worker.discoverable`. |
 | `worker.useTls` | bool | `true` | - | Whether to enable TLS. |
+| `worker.validate` | bool | `true` | - | Whether to check the worker configuration with `gradient-worker --validate` at build time. Invalid configurations then fail the system build with the worker's error messages instead of failing at worker startup. |
 | `worker.zone` | null or string | `null` | `GRADIENT_WORKER_ZONE` | Locality label advertised to the scheduler. A cluster job asking for one zone places every member on workers with the same label. `null` places the worker among the unlabelled workers. |
 
 ## `worker.build`

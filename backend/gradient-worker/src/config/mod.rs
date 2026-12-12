@@ -138,6 +138,24 @@ impl WorkerConfig {
         Ok(self.server_url.clone())
     }
 
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors: Vec<String> = [
+            self.memory_guard().err(),
+            self.outbound_server_url().err(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|error| error.to_string())
+        .collect();
+        if self.capabilities.exec {
+            #[cfg(feature = "exec")]
+            errors.extend(self.exec.configuration_errors());
+            #[cfg(not(feature = "exec"))]
+            errors.push("Builds of this worker leave out the exec feature, so the worker can't run exec jobs. Disable `capabilities.exec`, or use a worker that was built with the exec feature (Linux only).".to_owned());
+        }
+        errors
+    }
+
     pub fn build_cores(&self) -> Option<NonZeroU32> {
         self.build.max_cores
     }
@@ -223,7 +241,7 @@ mod tests {
             .get_arguments()
             .filter_map(|arg| {
                 let long = arg.get_long()?;
-                if matches!(long, "help" | "version") {
+                if matches!(long, "help" | "version" | "validate") {
                     return None;
                 }
 
@@ -354,6 +372,25 @@ mod tests {
             config.outbound_server_url().expect("both directions"),
             Some("ws://server/proto".to_owned())
         );
+    }
+
+    #[test]
+    fn validation_reports_every_error_at_once() {
+        let mut config = WorkerConfig::default();
+        config.system.min_free_ram_mb = 512;
+        config.eval.max_memory = std::num::NonZeroU64::new(1024);
+        config.capabilities.exec = true;
+
+        let errors = config.validation_errors();
+        for expected in ["maxMemory", "serverUrl", "exec"] {
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{expected}: {errors:?}"
+            );
+        }
+
+        let valid = parse(&["--server-url", "ws://server/proto"]).expect("valid flags");
+        assert_eq!(valid.validation_errors(), Vec::<String>::new());
     }
 
     #[test]

@@ -102,6 +102,14 @@ pub struct WorkerConfig {
     /// `null` keeps it running.
     pub max_lifetime: Option<u64>,
 
+    /// Run a configuration check from flags and environment variables, then exit. Exit zero for
+    /// a valid configuration. Otherwise print all errors and exit with a non-zero code. The
+    /// worker doesn't connect, open files, or touch the network. Builds use NixOS option
+    /// `validate` to run this check at build time. No environment variable by design, so this
+    /// check can't stop a running worker.
+    #[flag_only]
+    pub validate: bool,
+
     /// Re-exec as a Nix evaluator subprocess (internal - do not set manually).
     #[arg(hide = true)]
     pub eval_subprocess: bool,
@@ -158,6 +166,7 @@ impl Default for WorkerConfig {
             accepted_server_tokens_file: None,
             idle_timeout: None,
             max_lifetime: None,
+            validate: false,
             eval_subprocess: false,
             eval_driver: None,
             #[cfg(feature = "exec")]

@@ -59,6 +59,7 @@ services.gradient.worker = {
 ## 2. Connect the Network
 
 - Workers with exec jobs need ``exec.subnet.v4``, an IPv4 subnet for bridge ``exec.bridge``. Choose a subnet that no other network on the host can use. Networked jobs join the bridge with addresses from ``exec.subnet.v4``. NAT rules on the host connect the bridge to the outside.
+- Write `exec.subnet.v4` and `exec.subnet.v6` as network addresses with all host bits set to zero. Use `10.233.0.0/16` as an example. An IPv6 subnet must end with `0` or `::`. The module can derive the bridge address, the first host address, through text replacement. The worker can report other values at build time.
 - Worker modules set the guest bridge MAC address to `06:47:52:00:00:01`. That MAC address prevents the kernel from flushing the neighbour entries of running guests when guests join or leave the bridge. Administrators who need another value can set one through `networking.interfaces.<bridge>.macAddress`.
 - Guests resolve names through a DNS forwarder on the bridge. Addresses in `exec.nameservers` replace the forwarder.
 

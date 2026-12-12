@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use anyhow::Context;
 use clap::Args;
 use gradient_derive::config_group;
 use gradient_vm::{
@@ -14,7 +15,7 @@ use gradient_vm::{
     check_mount_list,
 };
 use gradient_wire::types::{ExecAllow, ExecDefaults, GuestSize, PortRanges};
-use ipnet::Ipv6Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use serde::de::DeserializeOwned;
 
 use super::WorkerConfig;
@@ -297,6 +298,34 @@ impl ExecArgs {
         gradient_vm::parse_guest_subnet_v6(subnet_v6, guest_bridge_ipv4_subnet).map(Some)
     }
 
+    pub fn parse_guest_subnets(&self) -> anyhow::Result<(Ipv4Net, Option<Ipv6Net>)> {
+        let Some(subnet_v4) = self.subnet_v4.as_deref() else {
+            anyhow::bail!(
+                "`capabilities.exec` can start only with `exec.subnet.v4`, the IPv4 subnet of the guest bridge."
+            );
+        };
+        let guest_bridge_ipv4_subnet =
+            gradient_vm::parse_guest_subnet(subnet_v4).context("exec.subnet.v4")?;
+        Ok((guest_bridge_ipv4_subnet, self.parse_exec_subnet_v6()?))
+    }
+
+    pub fn configuration_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !self.sops_files.is_empty() && self.sops_key_file.is_none() {
+            errors.push("exec.sops.files set without exec.sops.keyFile".to_owned());
+        }
+        if self.run_without_vm {
+            return errors;
+        }
+        if self.image.is_none() {
+            errors.push("capabilities.exec needs exec.image, the guest image for exec jobs".to_owned());
+        }
+        if let Err(error) = self.parse_guest_subnets() {
+            errors.push(format!("{error:#}"));
+        }
+        errors
+    }
+
     pub fn supervisor_config(&self) -> anyhow::Result<SupervisorConfig> {
         let guest_bridge_ipv4_subnet = self
             .subnet_v4
@@ -518,6 +547,57 @@ mod tests {
         let config = parse(&["--exec-subnet-v6", "fd00:ec2::/64"]).unwrap();
         assert!(config.exec.supervisor_config().is_err());
         assert!(config.exec.parse_exec_subnet_v6().is_err());
+    }
+
+    #[test]
+    fn vm_mode_needs_an_image_and_a_valid_ipv4_subnet() {
+        let errors = parse(&[]).unwrap().exec.configuration_errors();
+        assert!(errors.iter().any(|e| e.contains("exec.image")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("exec.subnet.v4")),
+            "{errors:?}"
+        );
+
+        let errors = parse(&["--exec-image", "/image", "--exec-subnet-v4", "10.233.0.7/16"])
+            .unwrap()
+            .exec
+            .configuration_errors();
+        assert!(
+            matches!(errors.as_slice(), [error] if error.contains("10.233.0.0/16")),
+            "{errors:?}"
+        );
+
+        let valid = parse(&[
+            "--exec-image",
+            "/image",
+            "--exec-subnet-v4",
+            "10.233.0.0/16",
+            "--exec-subnet-v6",
+            "fd00:ec2::/64",
+        ])
+        .unwrap();
+        assert_eq!(valid.exec.configuration_errors(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mode_without_vm_ignores_image_and_subnets() {
+        let config = parse(&["--exec-run-without-vm", "--exec-subnet-v6", "fd00:ec2::/64"]).unwrap();
+        assert_eq!(config.exec.configuration_errors(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sops_files_need_a_key_file() {
+        let config = parse(&[
+            "--exec-run-without-vm",
+            "--exec-sops-files",
+            r#"[{"path":"/a.yaml","projects":"all"}]"#,
+        ])
+        .unwrap();
+        let errors = config.exec.configuration_errors();
+        assert!(
+            matches!(errors.as_slice(), [error] if error.contains("exec.sops.keyFile")),
+            "{errors:?}"
+        );
     }
 
     #[test]

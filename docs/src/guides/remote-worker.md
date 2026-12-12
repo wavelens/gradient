@@ -101,6 +101,8 @@ Paste the NixOS configuration from step 1. The configuration looks like this.
 
     1.  Give the `_gradient-worker` user read access to the file. The `owner = "_gradient-worker"` setting in sops-nix or agenix can assign the owner. The worker can open the file directly. No systemd credentials exist on macOS.
 
+System builds check worker configuration with `gradient-worker --validate`. Invalid settings make the build fail with an error message from the worker, not at worker startup. Set `services.gradient.worker.validate = false` to skip the check.
+
 ## Verify Deployment
 
 - Check **Settings -> Workers**. The worker appears as connected, together with the detected systems and features.
