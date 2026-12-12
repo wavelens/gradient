@@ -190,6 +190,7 @@ pub enum GraphMsg {
     Flush,
     CommitBuildClaims,
     RunNextMaintenanceUnit,
+    RecordWriterIdle,
     RecheckWantedFromSkipped(Vec<DerivationId>),
 }
 
@@ -214,6 +215,7 @@ impl GraphMsg {
             Self::Flush => "flush",
             Self::CommitBuildClaims => "commit_build_claims",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
+            Self::RecordWriterIdle => "record_writer_idle",
             Self::RecheckWantedFromSkipped(..) => "recheck_wanted_from_skipped",
         }
     }
@@ -377,6 +379,7 @@ fn handle_graph_message(
                 run_next_maintenance_work(st).await;
                 send_run_next_maintenance_unit_if_not_queued(&myself, st);
             }
+            GraphMsg::RecordWriterIdle => send_run_next_maintenance_unit_if_not_queued(&myself, st),
             GraphMsg::Transition(
                 t @ (Transition::RunConsistencyCheckStep { .. }
                 | Transition::DemoteCompletedBuildsMissingNeededStoredOutputCopies),

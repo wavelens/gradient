@@ -217,8 +217,7 @@ fn handle_record_writer_message(
                 st.write_next_queued = true;
             }
         } else {
-            st.graph_writer
-                .send_message(GraphMsg::RunNextMaintenanceUnit)?;
+            st.graph_writer.send_message(GraphMsg::RecordWriterIdle)?;
         }
         Ok(())
     }
