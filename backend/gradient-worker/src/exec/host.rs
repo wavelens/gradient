@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gradient_vm::{
-    DeviceInventory, GuestAddresses, GuestBudget, GuestPool, GuestUnits, SysfsProbe,
-    plan_reattach, read_states,
+    DeviceInventory, GuestAddresses, GuestBudget, GuestPool, GuestUnits, SysfsProbe, plan_reattach,
+    read_states,
 };
 use gradient_wire::types::ExecInventory;
 use tokio_util::sync::CancellationToken;

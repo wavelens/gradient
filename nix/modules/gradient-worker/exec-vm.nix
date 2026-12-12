@@ -51,7 +51,7 @@ in {
       nftablesFirewall = config.networking.nftables.enable;
       loadGuestFilters = pkgs.writeShellScript "gradient-guest-nftables-load" ''
         export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.iproute2 pkgs.util-linux ]}
-        ${guestFilter.persistentReloadRules {
+        ${guestFilter.reloadGuestNftablesScript {
           tapAddressDir = "/run/gradient-guest-tap-addresses";
           rulesetPath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilter.nftRuleset;
         }}

@@ -158,7 +158,7 @@
     "flag": "validate",
     "env": null,
     "type": "bool",
-    "description": "Run a configuration check from flags and environment variables, then exit. Exit zero for\na valid configuration. Otherwise print all errors and exit with a non-zero code. The\nworker doesn't connect, open files, or touch the network. Builds use NixOS option\n`validate` to run this check at build time. No environment variable by design, so this\ncheck can't stop a running worker.",
+    "description": "Run configuration checks from flags and environment variables, then exit. Exit with code 0\nfor a valid configuration. Print errors and exit with a non-zero code otherwise. Invalid\nexec mounts, port ranges, devices, or sops values stop the check on the first error. The\nworker doesn't connect, open files, or access the network. A build can run this check at\nbuild time with NixOS option `validate`. Environment variables don't exist by design. This\ncheck can never stop a running worker.",
     "default": null,
     "values": [
       "true",

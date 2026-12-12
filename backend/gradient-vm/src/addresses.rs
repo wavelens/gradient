@@ -38,10 +38,17 @@ pub fn parse_guest_subnet_v6(subnet: &str, guest_bridge_ipv4_subnet: Ipv4Net) ->
         let network = network.trunc();
         bail!("Host bits in subnet {subnet} are non-zero. Write the network address {network}.");
     }
-    let address = subnet.split_once('/').map_or(subnet, |(address, _)| address);
-    if !(address.ends_with('0') || address.ends_with("::")) {
+    let address = subnet
+        .split_once('/')
+        .map_or(subnet, |(address, _)| address);
+    let first_host_address_text = match address.strip_suffix("::") {
+        Some(_) => format!("{address}1"),
+        None => format!("{}1", address.strip_suffix('0').unwrap_or(address)),
+    };
+    let first_host = Ipv6Addr::from(u128::from(network.network()) + 1);
+    if first_host_address_text.parse::<Ipv6Addr>().ok() != Some(first_host) {
         bail!(
-            "Use an address in subnet {subnet} with `0` or `::` at the end. Prefix lengths up to 124 follow this rule. The NixOS module can derive the bridge address by replacing the last `0` with `1` or adding `1` after `::`."
+            "The subnet {subnet} doesn't work as a bridge address. The NixOS module can derive {first_host_address_text} from it, but the first host address is {first_host}. Use an address with a trailing `0` or `::`."
         );
     }
     Ok(network)
@@ -428,6 +435,27 @@ mod tests {
             .unwrap(),
             "fd00:ec2::/120".parse::<Ipv6Net>().unwrap()
         );
+    }
+
+    #[test]
+    fn ipv6_guest_subnet_is_refused_when_the_nixos_bridge_address_text_is_not_the_first_host() {
+        let guest_bridge_ipv4_subnet = parse_guest_subnet("10.233.0.4/30").unwrap();
+        for refused in ["fd00:1:2:3:4:5:6::/126", "fd00:ec2::4/126"] {
+            assert!(
+                parse_guest_subnet_v6(refused, guest_bridge_ipv4_subnet).is_err(),
+                "{refused}"
+            );
+        }
+        for accepted in [
+            "fd00:ec2:0:0:0:0:0:10/124",
+            "fd00:ec2::/126",
+            "fd00:ec2::a0/124",
+        ] {
+            assert!(
+                parse_guest_subnet_v6(accepted, guest_bridge_ipv4_subnet).is_ok(),
+                "{accepted}"
+            );
+        }
     }
 
     #[test]
