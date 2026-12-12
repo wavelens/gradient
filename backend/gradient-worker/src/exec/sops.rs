@@ -34,9 +34,6 @@ impl WorkerSecrets {
         key_file: Option<&Path>,
     ) -> Result<Arc<WorkerSecrets>> {
         let key = key_file.map(read_key).transpose()?;
-        if !files.is_empty() && key.is_none() {
-            bail!("exec.sops.files set without exec.sops.keyFile");
-        }
         let values = match &key {
             Some(key) => load(files, key)?,
             None => BTreeMap::new(),

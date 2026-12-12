@@ -16,6 +16,12 @@ The sections for each release cover only the work that admins do after an upgrad
 - New servers wait at startup as long as workers of the previous release still send metric samples. The wait can last up to 4 times `metrics.workerSampleIntervalSecs`, 60 seconds by default. New samples during that time can cause startup to fail with an error.
 - Draining can affect every server instance on the database. The database can keep the flag across restarts. Draining can remain on until superusers choose **Disable Draining**.
 
+### Worker Settings Check
+
+- NixOS and nix-darwin builds now check worker settings with `gradient-worker --validate`. Invalid settings fail the system build. Use the `services.gradient.worker.validate` option to turn off this check.
+- `exec.subnet.v4` and `exec.subnet.v6` need zero in every host bit. The worker can no longer accept `10.233.0.7/16`. Write `10.233.0.0/16` instead.
+- End `exec.subnet.v6` with `0` or `::`. An example is `fd00:ec2:6::/64`.
+
 ### PostgreSQL 19
 
 - PostgreSQL 19 or later is the minimum for Gradient. The server cannot start on PostgreSQL 18.

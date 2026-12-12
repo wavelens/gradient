@@ -154,6 +154,19 @@
   },
   {
     "group": "",
+    "field": "validate",
+    "flag": "validate",
+    "env": null,
+    "type": "bool",
+    "description": "Run a configuration check from flags and environment variables, then exit. Exit zero for\na valid configuration. Otherwise print all errors and exit with a non-zero code. The\nworker doesn't connect, open files, or touch the network. Builds use NixOS option\n`validate` to run this check at build time. No environment variable by design, so this\ncheck can't stop a running worker.",
+    "default": null,
+    "values": [
+      "true",
+      "false"
+    ]
+  },
+  {
+    "group": "",
     "field": "eval_subprocess",
     "flag": "eval-subprocess",
     "env": "GRADIENT_WORKER_EVAL_SUBPROCESS",

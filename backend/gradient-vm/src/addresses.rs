@@ -21,7 +21,11 @@ pub fn parse_guest_subnet(subnet: &str) -> Result<Ipv4Net> {
     if !(8..=30).contains(&network.prefix_len()) {
         bail!("subnet {subnet} needs a prefix length between 8 and 30");
     }
-    Ok(network.trunc())
+    if network != network.trunc() {
+        let network = network.trunc();
+        bail!("Host bits in subnet {subnet} are non-zero. Write the network address {network}.");
+    }
+    Ok(network)
 }
 
 pub fn parse_guest_subnet_v6(subnet: &str, guest_bridge_ipv4_subnet: Ipv4Net) -> Result<Ipv6Net> {
@@ -33,6 +37,12 @@ pub fn parse_guest_subnet_v6(subnet: &str, guest_bridge_ipv4_subnet: Ipv4Net) ->
     if network != network.trunc() {
         let network = network.trunc();
         bail!("Host bits in subnet {subnet} are non-zero. Write the network address {network}.");
+    }
+    let address = subnet.split_once('/').map_or(subnet, |(address, _)| address);
+    if !(address.ends_with('0') || address.ends_with("::")) {
+        bail!(
+            "Use an address in subnet {subnet} with `0` or `::` at the end. Prefix lengths up to 124 follow this rule. The NixOS module can derive the bridge address by replacing the last `0` with `1` or adding `1` after `::`."
+        );
     }
     Ok(network)
 }
@@ -418,6 +428,35 @@ mod tests {
             .unwrap(),
             "fd00:ec2::/120".parse::<Ipv6Net>().unwrap()
         );
+    }
+
+    #[test]
+    fn ipv4_guest_subnet_with_set_host_bits_is_refused_with_the_network_address() {
+        let error = parse_guest_subnet("10.233.0.7/16").unwrap_err().to_string();
+        assert!(error.contains("10.233.0.0/16"), "{error}");
+        assert_eq!(
+            parse_guest_subnet("10.233.0.4/30").unwrap(),
+            "10.233.0.4/30".parse::<Ipv4Net>().unwrap()
+        );
+    }
+
+    #[test]
+    fn ipv6_guest_subnet_must_be_written_so_the_bridge_address_replaces_a_trailing_zero() {
+        let guest_bridge_ipv4_subnet = parse_guest_subnet("10.233.0.0/30").unwrap();
+        for accepted in [
+            "fd00:ec2::/126",
+            "fd00:ec2::10/126",
+            "fd00:ec2:0:0:0:0:0:0/64",
+        ] {
+            assert!(
+                parse_guest_subnet_v6(accepted, guest_bridge_ipv4_subnet).is_ok(),
+                "{accepted}"
+            );
+        }
+        let error = parse_guest_subnet_v6("fd00:ec2::4/126", guest_bridge_ipv4_subnet)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fd00:ec2::4/126"), "{error}");
     }
 
     #[test]

@@ -49,6 +49,9 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 fn main() -> Result<()> {
     let config = WorkerConfig::parse();
+    if config.validate {
+        validate_config_and_exit(&collect_worker_config_errors(&config));
+    }
 
     // Logs are going to stderr because eval-worker subprocesses are using stdout for rkyv frames. A
     // tracing line on stdout would corrupt the frame stream.
@@ -74,14 +77,6 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "exec")]
     {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "GRADIENT_WORKER_EXEC_SUBNET is a removed Gradient option. Workers read the variable only to refuse to start when the option is still set."
-        )]
-        let removed_exec_subnet_env_var_value =
-            std::env::var_os(config::REMOVED_GRADIENT_WORKER_EXEC_SUBNET_ENV_VAR_NAME);
-        config::fail_on_removed_exec_subnet_env_var(removed_exec_subnet_env_var_value.as_deref())?;
-
         if let Some(guest_id) = &config.release_guest_taps {
             return gradient_vm::release_guest_taps_and_sync_ipv6_neighbours_after_supervisor_stop(
                 &guest_id.parse().map_err(anyhow::Error::msg)?,
@@ -112,7 +107,8 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    config.memory_guard()?;
+    let errors = collect_worker_config_errors(&config);
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("\n"));
     gradient_util::http_validation::read_network_interface_addresses_and_log_error_on_failure();
     let server_url = config.outbound_server_url()?;
     exit_clock::clock();
@@ -147,12 +143,6 @@ fn main() -> Result<()> {
         if let Some(exec) = &exec {
             install_reload_handler(Arc::clone(&exec.secrets));
         }
-        #[cfg(not(feature = "exec"))]
-        anyhow::ensure!(
-            !config.capabilities.exec,
-            "Builds of this worker leave out the exec feature, so the worker can't run exec jobs. Disable `capabilities.exec`, or use a worker that was built with the exec feature (Linux only)."
-        );
-
         #[cfg(feature = "exec")]
         let kept_logs: Vec<String> = resumed.iter().map(|job| job.stored.job_id.clone()).collect();
         #[cfg(not(feature = "exec"))]
@@ -245,6 +235,40 @@ fn main() -> Result<()> {
         }
         served
     })
+}
+
+fn collect_worker_config_errors(config: &WorkerConfig) -> Vec<String> {
+    let mut errors = Vec::new();
+    #[cfg(feature = "exec")]
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "GRADIENT_WORKER_EXEC_SUBNET is a removed Gradient option. Workers read the variable only to refuse to start when the option is still set."
+        )]
+        let removed_exec_subnet_env_var_value =
+            std::env::var_os(config::REMOVED_GRADIENT_WORKER_EXEC_SUBNET_ENV_VAR_NAME);
+        errors.extend(
+            config::fail_on_removed_exec_subnet_env_var(
+                removed_exec_subnet_env_var_value.as_deref(),
+            )
+            .err()
+            .map(|error| error.to_string()),
+        );
+    }
+    errors.extend(config.validation_errors());
+    errors
+}
+
+fn validate_config_and_exit(errors: &[String]) -> ! {
+    if errors.is_empty() {
+        println!("The worker configuration is valid.");
+        std::process::exit(0);
+    }
+    eprintln!("Invalid worker configuration.");
+    for error in errors {
+        eprintln!("  - {error}");
+    }
+    std::process::exit(1);
 }
 
 #[cfg(feature = "exec")]

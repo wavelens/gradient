@@ -9,6 +9,11 @@
   user = config.users.users._gradient-worker;
   group = config.users.groups._gradient-worker;
   sharedWorkerOptionsModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
+  workerEnvironment = lib.filterAttrs (_: value: value != null) (lib.optionalAttrs (cfg.peersFile != null) {
+    GRADIENT_WORKER_PEERS_FILE = toString cfg.peersFile;
+  } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
+    GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = toString cfg.acceptedServerTokensFile;
+  } // sharedWorkerOptionsModule.environment);
   gradientWorkerLogFilePath = "/var/log/gradient-worker.log";
   makeGradientWorkerOwnedDirectoryCommand = mode: directory: "install -d -m ${mode} -o ${toString user.uid} -g ${toString group.gid} ${lib.escapeShellArg directory}";
 in {
@@ -50,14 +55,10 @@ in {
 
     launchd.daemons.gradient-worker = {
       path = [ cfg.packages.git cfg.packages.ssh ];
-      environment = lib.filterAttrs (_: value: value != null) (lib.optionalAttrs (cfg.peersFile != null) {
-        GRADIENT_WORKER_PEERS_FILE = toString cfg.peersFile;
-      } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
-        GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = toString cfg.acceptedServerTokensFile;
-      } // sharedWorkerOptionsModule.environment);
+      environment = workerEnvironment;
 
       serviceConfig = {
-        ProgramArguments = [ (lib.getExe' cfg.packages.gradient "gradient-worker") ];
+        ProgramArguments = [ (sharedWorkerOptionsModule.workerExecutablePath workerEnvironment) ];
         UserName = user.name;
         GroupName = group.name;
         WorkingDirectory = cfg.baseDir;

@@ -7,10 +7,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use gradient_vm::{
     DeviceInventory, GuestAddresses, GuestBudget, GuestPool, GuestUnits, SysfsProbe,
-    parse_guest_subnet, plan_reattach, read_states,
+    plan_reattach, read_states,
 };
 use gradient_wire::types::ExecInventory;
 use tokio_util::sync::CancellationToken;
@@ -163,16 +163,8 @@ impl ExecHost {
 
 impl VmHostResources {
     async fn new(config: &WorkerConfig) -> Result<Self> {
-        if config.exec.image.is_none() {
-            bail!("capabilities.exec needs exec.image, the guest image exec jobs boot");
-        }
-        let Some(subnet) = &config.exec.subnet_v4 else {
-            bail!(
-                "`capabilities.exec` can start only with `exec.subnet.v4`, the IPv4 subnet of the guest bridge."
-            );
-        };
-        let guest_bridge_ipv4_subnet = parse_guest_subnet(subnet).context("exec.subnet.v4")?;
-        let guest_bridge_ipv6_subnet = config.exec.parse_exec_subnet_v6()?;
+        let (guest_bridge_ipv4_subnet, guest_bridge_ipv6_subnet) =
+            config.exec.parse_guest_subnets()?;
         let vm = config.exec.vm_config(config.guests_dir());
         let units = GuestUnits::connect().await?;
         let devices = DeviceInventory::from_config(&vm.devices, &SysfsProbe);

@@ -40,6 +40,7 @@
       ++ workerOptionPathsOnlyLinuxModuleDeclares;
 
     writtenByHand = workerOptionPathsOnlyLinuxModuleDeclares ++ [
+      [ "validate" ]
       [ "exec" "sops" "files" ]
       [ "peers" ]
       [ "sshBin" ]
@@ -58,11 +59,33 @@
 
   logLevelType = lib.types.enum [ "trace" "debug" "info" "warn" "error" ];
   environmentValue = value: if lib.isBool value then lib.boolToString value else lib.mapNullable toString value;
+
+  workerExecutable = lib.getExe' cfg.packages.gradient "gradient-worker";
+
+  validatedWorkerEnvironment = environment: pkgs.runCommand "gradient-worker-config-validated" {
+    # This check never opens the paths in these values, so the check doesn't wait for those builds.
+    env = lib.mapAttrs (_: value: builtins.unsafeDiscardStringContext (toString value))
+      (lib.filterAttrs (_: value: value != null) environment);
+  } ''
+    ${workerExecutable} --validate
+    mkdir -p $out/bin
+    ln -s ${workerExecutable} $out/bin/gradient-worker
+  '';
 in {
   inherit workerResourceProjectsOption;
 
   options = lib.recursiveUpdateUntil (path: _: _: path == [ "exec" "subnet" ]) workerOptions.options {
     enable = lib.mkEnableOption "the Gradient worker";
+
+    validate = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Whether to check the worker configuration with {command}`gradient-worker --validate` at
+        build time. Invalid configurations then fail the system build with the worker's error
+        messages instead of failing at worker startup.
+      '';
+    };
 
     exec = {
       subnet = lib.mkOption {
@@ -242,4 +265,9 @@ in {
   } // lib.optionalAttrs (cfg.capabilities.exec && cfg.exec.sops.files != [ ]) {
     GRADIENT_WORKER_EXEC_SOPS_FILES = builtins.toJSON cfg.exec.sops.files;
   } // workerOptions.environment cfg // lib.mapAttrs (_: environmentValue) cfg.environmentVariables;
+
+  inherit validatedWorkerEnvironment;
+
+  workerExecutablePath = environment:
+    if cfg.validate then "${validatedWorkerEnvironment environment}/bin/gradient-worker" else workerExecutable;
 }
