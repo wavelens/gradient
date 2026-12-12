@@ -5,7 +5,7 @@
  */
 
 { lib, bridge, bridgeAddress, dnsForwarderOn, allowedPrivateNetworks, guestConnectableHostTcpPorts, guestsHaveIpv6, blockedGlobalIPv6Networks }: let
-  blockedIpv4Cidrs = [
+  blockedCidrs = [
     "0.0.0.0/8"
     "10.0.0.0/8"
     "100.64.0.0/10"
@@ -16,33 +16,33 @@
     "224.0.0.0/4"
     "240.0.0.0/4"
   ];
-  guestBlockedIpv6Cidrs = [
+  blockedIpv6 = [
     "2001::/23"
     "2001:db8::/32"
     "2002::/16"
     "3fff::/20"
   ];
-  allowedPrivateIpv4Networks = lib.filter (network: !lib.hasInfix ":" network) allowedPrivateNetworks;
-  allowedPrivateNetworksIpv6 = lib.filter (lib.hasInfix ":") allowedPrivateNetworks;
-  renderAnonymousSetText = elements: "{ ${lib.concatStringsSep ", " elements} }";
-  renderExtraRuleLines = lib.concatMapStrings (line: "\n    ${line}");
-  ipv6GuestTapSpoofRules = lib.optionals guestsHaveIpv6 [
+  allowV4Nets = lib.filter (network: !lib.hasInfix ":" network) allowedPrivateNetworks;
+  allowV6Nets = lib.filter (lib.hasInfix ":") allowedPrivateNetworks;
+  formatSet = elements: "{ ${lib.concatStringsSep ", " elements} }";
+  ruleLines = lib.concatMapStrings (line: "\n    ${line}");
+  ipv6AntiSpoof = lib.optionals guestsHaveIpv6 [
     "ether type ip6 icmpv6 type { nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect, mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } drop"
     "ether type ip6 udp sport 547 drop"
     "ether type ip6 iifname . ether saddr . ip6 saddr @guest-tap-ipv6-addresses accept"
   ];
-  ipv6ForwardChainRules =
+  ipv6Rules =
     if guestsHaveIpv6 then
-      lib.optional (blockedGlobalIPv6Networks != [ ]) "ip6 daddr ${renderAnonymousSetText blockedGlobalIPv6Networks} drop"
-      ++ lib.optional (allowedPrivateNetworksIpv6 != [ ]) "ip6 daddr ${renderAnonymousSetText allowedPrivateNetworksIpv6} accept"
+      lib.optional (blockedGlobalIPv6Networks != [ ]) "ip6 daddr ${formatSet blockedGlobalIPv6Networks} drop"
+      ++ lib.optional (allowV6Nets != [ ]) "ip6 daddr ${formatSet allowV6Nets} accept"
       ++ [
         "ip6 daddr != 2000::/3 drop"
-        "ip6 daddr ${renderAnonymousSetText guestBlockedIpv6Cidrs} drop"
+        "ip6 daddr ${formatSet blockedIpv6} drop"
       ]
     else [ "meta nfproto ipv6 drop" ];
 in {
   # The first part can create the bridge table, its set and chain when absent. This step can also empty the chain. Set elements survive a reload, so already running guests keep network. The inet table can hold no state. A reload can replace the inet table as a whole.
-  nftablesRuleset = ''
+  nftRuleset = ''
     table bridge gradient-guests {
       set guest-tap-addresses { type ifname . ether_addr . ipv4_addr; }${lib.optionalString guestsHaveIpv6 "\n  set guest-tap-ipv6-addresses { type ifname . ether_addr . ipv6_addr; }"}
       chain drop-guest-tap-source-mismatch { type filter hook prerouting priority filter; policy accept; }
@@ -53,7 +53,7 @@ in {
         type filter hook prerouting priority filter; policy accept;
         iifname != "gr-tap-*" accept
         ether type ip iifname . ether saddr . ip saddr @guest-tap-addresses accept
-        ether type arp iifname . ether saddr . arp saddr ip @guest-tap-addresses iifname . arp saddr ether . arp saddr ip @guest-tap-addresses accept${renderExtraRuleLines ipv6GuestTapSpoofRules}
+        ether type arp iifname . ether saddr . arp saddr ip @guest-tap-addresses iifname . arp saddr ether . arp saddr ip @guest-tap-addresses accept${ruleLines ipv6AntiSpoof}
         drop
       }
     }
@@ -66,16 +66,16 @@ in {
         iifname != "${bridge}" accept
         oifname "${bridge}" drop
         ct direction reply ct state established accept
-        ${lib.optionalString (allowedPrivateIpv4Networks != [ ]) "ip daddr ${renderAnonymousSetText allowedPrivateIpv4Networks} accept"}
-        ip daddr ${renderAnonymousSetText blockedIpv4Cidrs} drop${renderExtraRuleLines ipv6ForwardChainRules}
+        ${lib.optionalString (allowV4Nets != [ ]) "ip daddr ${formatSet allowV4Nets} accept"}
+        ip daddr ${formatSet blockedCidrs} drop${ruleLines ipv6Rules}
       }
 
       chain guest-to-host-input {
         type filter hook input priority filter; policy accept;
         iifname != "${bridge}" accept
-        ct direction reply ct state established,related accept${renderExtraRuleLines (lib.optional guestsHaveIpv6 "icmpv6 type nd-neighbor-solicit accept")}
+        ct direction reply ct state established,related accept${ruleLines (lib.optional guestsHaveIpv6 "icmpv6 type nd-neighbor-solicit accept")}
         ${lib.optionalString dnsForwarderOn "ip daddr ${bridgeAddress} meta l4proto { tcp, udp } th dport 53 accept"}
-        ${lib.optionalString (guestConnectableHostTcpPorts != [ ]) "tcp dport ${renderAnonymousSetText (map toString guestConnectableHostTcpPorts)} accept"}
+        ${lib.optionalString (guestConnectableHostTcpPorts != [ ]) "tcp dport ${formatSet (map toString guestConnectableHostTcpPorts)} accept"}
         drop
       }
     }
@@ -89,8 +89,8 @@ in {
   persistentReloadRules = { tapAddressDir, rulesetPath }: ''
     set -euo pipefail
     mkdir -p -m 0700 "${tapAddressDir}"
-    exec {record_dir_lock_fd}<"${tapAddressDir}"
-    flock --exclusive "$record_dir_lock_fd"
+    exec {lock_fd}<"${tapAddressDir}"
+    flock --exclusive "$lock_fd"
     nft -f "${rulesetPath}"
     for record in "${tapAddressDir}"/gr-tap-*; do
       name=''${record##*/}
