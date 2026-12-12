@@ -34,6 +34,27 @@ struct AssignedJobTransfer {
 
 type ExpectedUploadKey = (Option<Instant>, String, String);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransferLoadSnapshot {
+    downloads: u32,
+    large_downloads: u32,
+    uploads: u32,
+    large_uploads: u32,
+    download_bytes: u64,
+    expected_uploads: usize,
+}
+
+impl TransferLoadSnapshot {
+    pub(crate) fn any_value_decreased(self, after: Self) -> bool {
+        after.downloads < self.downloads
+            || after.large_downloads < self.large_downloads
+            || after.uploads < self.uploads
+            || after.large_uploads < self.large_uploads
+            || after.download_bytes < self.download_bytes
+            || after.expected_uploads < self.expected_uploads
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct AssignedJobTransfers {
     by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
@@ -46,6 +67,17 @@ pub(crate) struct AssignedJobTransfers {
 }
 
 impl AssignedJobTransfers {
+    pub(crate) fn transfer_load(&self) -> TransferLoadSnapshot {
+        TransferLoadSnapshot {
+            downloads: self.downloads,
+            large_downloads: self.large_downloads,
+            uploads: self.uploads,
+            large_uploads: self.large_uploads,
+            download_bytes: self.download_bytes,
+            expected_uploads: self.expected_uploads.len(),
+        }
+    }
+
     pub(crate) fn set_job_transfer_data(
         &mut self,
         worker: &str,

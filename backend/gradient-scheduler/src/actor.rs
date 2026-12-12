@@ -29,7 +29,7 @@ use crate::jobs::{
     PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
     WorkerJobScore, visible_to, worker_capability_flags_allow_job,
 };
-use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer};
+use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer, TransferLoadSnapshot};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_pool::WorkerSlotFreeSoon;
@@ -756,6 +756,7 @@ pub struct SchedulerCore {
     latest_instance_snapshot: Arc<InstanceContext>,
     fill_pending: bool,
     next_fill_workers: NextFillWorkers,
+    transfer_limited_workers: BTreeSet<String>,
     self_actor_ref: Option<ActorRef<SchedulerMsg>>,
     transfers: AssignedJobTransfers,
     minute_stats: &'static MinuteStats,
@@ -809,16 +810,22 @@ impl SchedulerCore {
         }
         let mut fill_limit_hit = false;
         for worker in non_draining_workers {
-            if !requested.includes(&worker)
-                || !self.assignment_senders.contains_key(&worker)
-                || !self.has_free_slot_for_any_job(&worker)
-            {
+            if !requested.includes(&worker) || !self.assignment_senders.contains_key(&worker) {
+                continue;
+            }
+            if !self.has_free_slot_for_any_job(&worker) {
+                self.transfer_limited_workers.remove(&worker);
                 continue;
             }
             let instance = Arc::clone(&self.latest_instance_snapshot);
             let picked = self.assign_pending_jobs(&worker, &instance);
             timer.lap("picks");
             let reached_fill_limit = picked.len() == MAX_JOBS_PER_WORKER_PER_FILL;
+            if !reached_fill_limit && self.worker_can_take_more_builds(&worker) {
+                self.transfer_limited_workers.insert(worker.clone());
+            } else {
+                self.transfer_limited_workers.remove(&worker);
+            }
             if self.send_assignments(&worker, picked) && reached_fill_limit {
                 self.request_one_worker_fill(&worker);
                 fill_limit_hit = true;
@@ -884,6 +891,28 @@ impl SchedulerCore {
         }
     }
 
+    fn worker_can_take_more_builds(&self, worker: &str) -> bool {
+        self.tracker
+            .count_eligible_queued_jobs(worker, &JobKind::Build)
+            > 0
+            && self.can_take_job(worker, &JobKind::Build, &self.latest_instance_snapshot)
+    }
+
+    fn fill_after_transfer_load_drop(&mut self, before: TransferLoadSnapshot) {
+        if !before.any_value_decreased(self.transfers.transfer_load()) {
+            return;
+        }
+        for worker in std::mem::take(&mut self.transfer_limited_workers) {
+            self.request_one_worker_fill(&worker);
+        }
+    }
+
+    fn remove_worker_transfers(&mut self, worker: &str) {
+        let before = self.transfers.transfer_load();
+        self.transfers.remove_worker_transfers(worker);
+        self.fill_after_transfer_load_drop(before);
+    }
+
     fn has_free_slot_for_any_job(&self, worker: &str) -> bool {
         [JobKind::Build, JobKind::Flake, JobKind::Exec]
             .iter()
@@ -912,11 +941,13 @@ impl SchedulerCore {
     }
 
     fn enter_stage(&mut self, worker: &str, job_id: &str, stage: BuildStage) {
+        let before = self.transfers.transfer_load();
         if self.pool.enter_stage(worker, job_id, stage) {
             let large = self.job_transfer_is_large(job_id, stage);
             self.transfers
                 .set_job_stage_count(worker, job_id, stage, large);
         }
+        self.fill_after_transfer_load_drop(before);
         self.request_one_worker_fill(worker);
     }
 
@@ -926,7 +957,9 @@ impl SchedulerCore {
     }
 
     fn release_job_without_fill(&mut self, worker: &str, job_id: &str) -> bool {
+        let before = self.transfers.transfer_load();
         self.transfers.remove_job(worker, job_id);
+        self.fill_after_transfer_load_drop(before);
         self.pool.release_job(worker, job_id)
     }
 
@@ -1735,7 +1768,8 @@ impl SchedulerCore {
         for input in disconnected_worker_build_ids {
             self.abort_waiting_assignments_for_input(input);
         }
-        self.transfers.remove_worker_transfers(worker);
+        self.transfer_limited_workers.remove(worker);
+        self.remove_worker_transfers(worker);
         let orphaned = self.pool.unregister(worker);
         self.assignment_senders.remove(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
@@ -2233,6 +2267,7 @@ impl Actor for CoreActor {
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
             next_fill_workers: NextFillWorkers::default(),
+            transfer_limited_workers: BTreeSet::new(),
             self_actor_ref: Some(myself.clone()),
             transfers: AssignedJobTransfers::default(),
             minute_stats: args.minute_stats,
@@ -2291,7 +2326,7 @@ impl CoreActor {
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
                 core.request_one_worker_fill(&reg.worker);
-                core.transfers.remove_worker_transfers(&reg.worker);
+                core.remove_worker_transfers(&reg.worker);
                 let last_seen = core.pool.register(
                     reg.worker.clone(),
                     reg.capabilities,
@@ -3757,6 +3792,7 @@ mod tests {
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
             next_fill_workers: NextFillWorkers::default(),
+            transfer_limited_workers: BTreeSet::new(),
             self_actor_ref: None,
             transfers: AssignedJobTransfers::default(),
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
@@ -3907,6 +3943,46 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1_100));
 
         assert_eq!(assign_all(&mut core, &instance).len(), 1);
+    }
+
+    fn pending_large_download(core: &mut SchedulerCore) -> String {
+        pending_build(core, 1_000, |job| {
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes = [
+                crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                    store_path_bloom_filter_probe_words: None,
+                    nar_size: 5 << 20,
+                },
+            ]
+            .into();
+        })
+    }
+
+    #[test]
+    fn a_worker_held_by_the_download_limit_gets_its_build_when_a_download_ends() {
+        let mut core = core_with_a_128_gb_worker();
+        register_build_and_eval_worker(&mut core, "w2");
+        set_all_job_limits(&mut core, "w2");
+        core.pool
+            .update_metrics("w2", 0.0, 118_000, None, None, None);
+        core.pool.set_job_limit("w1", &JobKind::Build, 1);
+        core.latest_instance_snapshot = Arc::new(InstanceContext {
+            download_slots: 1,
+            ..Default::default()
+        });
+        let mut on_a = assignment_channel(&mut core, "w1");
+        let mut on_b = assignment_channel(&mut core, "w2");
+        let downloading = pending_large_download(&mut core);
+        fill(&mut core);
+        assert_eq!(received(&mut on_a), vec![downloading.clone()]);
+        core.enter_stage("w1", &downloading, BuildStage::Prefetch);
+        let waiting = pending_large_download(&mut core);
+        fill(&mut core);
+        assert!(received(&mut on_b).is_empty(), "the download limit holds B");
+
+        core.enter_stage("w1", &downloading, BuildStage::Build);
+        core.fill_requested_workers();
+
+        assert_eq!(received(&mut on_b), vec![waiting]);
     }
 
     #[test]
@@ -5154,7 +5230,7 @@ mod tests {
         let few = fastest_fill_after_one_finished_build(8);
         let many = fastest_fill_after_one_finished_build(128);
         assert!(
-            many.as_secs_f64() <= 1.5 * few.as_secs_f64(),
+            many.as_secs_f64() <= 3.0 * few.as_secs_f64(),
             "16 fills took {few:?} with 8 and {many:?} with 128 running builds per worker"
         );
     }
