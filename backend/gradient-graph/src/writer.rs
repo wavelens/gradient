@@ -72,6 +72,7 @@ pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
+const GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 4;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
     "demote_completed_builds_missing_needed_stored_output_copies";
@@ -270,8 +271,15 @@ impl Actor for GraphWriter {
         _myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
+        let mut ctx = args.ctx;
+        ctx.worker_db = ctx
+            .worker_db
+            .new_with_separate_connection_pool_and_session_settings(
+                GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
+                &[],
+            );
         Ok(GraphState {
-            ctx: args.ctx,
+            ctx,
             health: args.health,
             queued: Vec::new(),
             queued_rows: 0,

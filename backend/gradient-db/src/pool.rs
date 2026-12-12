@@ -14,6 +14,8 @@ use sea_orm::{
     TransactionError, TransactionOptions, TransactionTrait,
 };
 
+const SEPARATE_DATABASE_POOL_STATEMENT_CACHE_CAPACITY: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct WebDb(Arc<DatabaseConnection>);
 
@@ -71,6 +73,7 @@ impl WorkerDb {
         let shared = self.pool().get_postgres_connection_pool();
         let connect_options = (*shared.connect_options())
             .clone()
+            .statement_cache_capacity(SEPARATE_DATABASE_POOL_STATEMENT_CACHE_CAPACITY)
             .options(settings.iter().copied());
         let pool = shared
             .options()
@@ -358,6 +361,39 @@ mod tests {
         TEST_TRANSACTIONAL_UPDATE = "UPDATE derivation_build SET status = 1",
             params = [],
             status_write = crate::sql::StatusWrite::build(gradient_entity::build::BuildStatus::QUEUE);
+
+        TEST_NUMBERED_SELECT = "SELECT $1::int AS number",
+            params = [Int(1)];
+
+        TEST_PREPARED_STATEMENT_COUNT = "SELECT count(*) AS prepared FROM pg_prepared_statements",
+            params = [];
+    }
+
+    #[tokio::test]
+    async fn a_separate_pool_keeps_more_statements_prepared_than_the_sqlx_default_of_one_hundred() {
+        let db = gradient_fixtures::database::TestDatabase::create().await;
+        let separate = WorkerDb::new(db.connection())
+            .new_with_separate_connection_pool_and_session_settings(1, &[]);
+
+        for number in 0..150 {
+            separate
+                .query_one_raw(
+                    TEST_NUMBERED_SELECT
+                        .bind_built(format!("SELECT {number} + $1::int AS number"), [1.into()]),
+                )
+                .await
+                .unwrap();
+        }
+
+        let prepared: i64 = separate
+            .query_one_raw(TEST_PREPARED_STATEMENT_COUNT.stmt())
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "prepared")
+            .unwrap();
+        assert!(prepared > 150, "{prepared} statements stay prepared");
+        db.finish().await;
     }
 
     #[tokio::test]
