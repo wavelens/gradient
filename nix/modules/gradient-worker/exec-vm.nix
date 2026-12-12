@@ -15,29 +15,12 @@
     prefixLength = lib.toInt (lib.last parts);
   };
   subnetV4 = splitAddressPrefix exec.subnet.v4;
-  subnetV4Octets = lib.splitString "." subnetV4.address;
-  bridgeIPv4 = lib.concatStringsSep "." (lib.init subnetV4Octets ++ [ (toString (lib.toInt (lib.last subnetV4Octets) + 1)) ]);
-  subnetV6 = splitAddressPrefix exec.subnet.v6;
-  bridgeIpv6 = if lib.hasSuffix "::" subnetV6.address then subnetV6.address + "1" else lib.removeSuffix "0" subnetV6.address + "1";
+  bridgeIPv4 = let
+    octets = lib.splitString "." subnetV4.address;
+  in lib.concatStringsSep "." (lib.init octets ++ [ (toString (lib.toInt (lib.last octets) + 1)) ]);
 
   guestDnsForwarder = exec.allow.network && exec.nameservers == [ ];
   hasDevice = source: lib.any (device: device.${source} != null && device.${source} != [ ]) exec.devices;
-  guestFilter = import ./exec-guest-network-filter.nix {
-    inherit lib;
-    inherit (exec) bridge;
-    inherit (exec.allow) allowedPrivateNetworks blockedGlobalIPv6Networks guestConnectableHostTcpPorts;
-    bridgeAddress = bridgeIPv4;
-    dnsForwarderOn = guestDnsForwarder;
-    guestsHaveIpv6 = exec.subnet.v6 != null;
-  };
-  nftablesFirewall = config.networking.nftables.enable;
-  loadGuestFilters = pkgs.writeShellScript "gradient-guest-nftables-load" ''
-    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.iproute2 pkgs.util-linux ]}
-    ${guestFilter.persistentReloadRules {
-      tapAddressDir = "/run/gradient-guest-tap-addresses";
-      rulesetPath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilter.nftablesRuleset;
-    }}
-  '';
 in {
   config = lib.mkIf (cfg.enable && cfg.capabilities.exec && !exec.runWithoutVm && exec.subnet.v4 != null) {
     security.polkit = {
@@ -56,7 +39,24 @@ in {
 
     users.users.gradient-worker.extraGroups = [ "kvm" ];
 
-    systemd = {
+    systemd = let
+      guestFilter = import ./exec-guest-network-filter.nix {
+        inherit lib;
+        inherit (exec) bridge;
+        inherit (exec.allow) allowedPrivateNetworks blockedGlobalIPv6Networks guestConnectableHostTcpPorts;
+        bridgeAddress = bridgeIPv4;
+        dnsForwarderOn = guestDnsForwarder;
+        guestsHaveIpv6 = exec.subnet.v6 != null;
+      };
+      nftablesFirewall = config.networking.nftables.enable;
+      loadGuestFilters = pkgs.writeShellScript "gradient-guest-nftables-load" ''
+        export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.iproute2 pkgs.util-linux ]}
+        ${guestFilter.persistentReloadRules {
+          tapAddressDir = "/run/gradient-guest-tap-addresses";
+          rulesetPath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilter.nftablesRuleset;
+        }}
+      '';
+    in {
       slices.gradient-guests.sliceConfig.MemorySwapMax = lib.mkIf (!exec.useSwap) 0;
 
       tmpfiles.rules = map (mount: "d ${mount.path} 0770 gradient-worker gradient-worker -")
@@ -244,10 +244,12 @@ in {
           address = bridgeIPv4;
           inherit (subnetV4) prefixLength;
         }];
-        ipv6.addresses = lib.optional (exec.subnet.v6 != null) {
-          address = bridgeIpv6;
+        ipv6.addresses = lib.optional (exec.subnet.v6 != null) (let
+          subnetV6 = splitAddressPrefix exec.subnet.v6;
+        in {
+          address = if lib.hasSuffix "::" subnetV6.address then subnetV6.address + "1" else lib.removeSuffix "0" subnetV6.address + "1";
           inherit (subnetV6) prefixLength;
-        };
+        });
       };
       nat = lib.mkIf exec.allow.network {
         enable = true;

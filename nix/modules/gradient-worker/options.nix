@@ -7,7 +7,6 @@
 { lib, pkgs, config, ... }: let
   cfg = config.services.gradient.worker;
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
-  ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
 in {
   options.services.gradient.worker = {
     packages = {
@@ -170,7 +169,9 @@ in {
         description = "Host directories that exec jobs can ask for.";
       };
 
-      allow = {
+      allow = let
+        ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
+      in {
         ports = lib.mkOption {
           type = lib.types.nullOr (lib.types.listOf (lib.types.oneOf [
             (lib.types.strMatching "[0-9]{1,5}(-[0-9]{1,5})?")

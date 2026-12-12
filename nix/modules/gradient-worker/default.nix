@@ -9,26 +9,6 @@
   inherit (cfg) exec;
 
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
-
-  formatPortEntry = entry:
-    if lib.isList entry then lib.concatMapStringsSep "-" toString entry else toString entry;
-
-  workerEnvironment = lib.optionalAttrs (cfg.peersFile != null) {
-    GRADIENT_WORKER_PEERS_FILE = "%d/gradient_worker_peers";
-  } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
-    GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = "%d/gradient_worker_accepted_server_tokens";
-  } // lib.optionalAttrs (cfg.capabilities.exec && !exec.runWithoutVm) {
-    GRADIENT_WORKER_EXEC_IMAGE = "${exec.image}";
-    GRADIENT_WORKER_EXEC_DEVICES = builtins.toJSON exec.devices;
-    GRADIENT_WORKER_EXEC_MOUNTS = builtins.toJSON exec.mounts;
-    GRADIENT_WORKER_EXEC_VIRTIOFSD_BIN = lib.getExe cfg.packages.virtiofsd;
-  } // lib.optionalAttrs (cfg.capabilities.exec && exec.sops.keyFile != null) {
-    GRADIENT_WORKER_EXEC_SOPS_KEY_FILE = "%d/gradient_worker_exec_sops_key";
-  } // lib.optionalAttrs (cfg.capabilities.exec && exec.allow.ports != null) {
-    GRADIENT_WORKER_EXEC_ALLOW_PORTS = lib.concatMapStringsSep "," formatPortEntry exec.allow.ports;
-  } // lib.optionalAttrs (cfg.build.cgroup != null) {
-    GRADIENT_WORKER_BUILD_CGROUP = cfg.build.cgroup;
-  } // sharedWorkerModule.environment;
 in {
   disabledModules = [ "services/continuous-integration/gradient/worker.nix" ];
 
@@ -78,7 +58,27 @@ in {
           );
         };
 
-        gradient-worker = {
+        gradient-worker = let
+          formatPortEntry = entry:
+            if lib.isList entry then lib.concatMapStringsSep "-" toString entry else toString entry;
+
+          workerEnvironment = lib.optionalAttrs (cfg.peersFile != null) {
+            GRADIENT_WORKER_PEERS_FILE = "%d/gradient_worker_peers";
+          } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
+            GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = "%d/gradient_worker_accepted_server_tokens";
+          } // lib.optionalAttrs (cfg.capabilities.exec && !exec.runWithoutVm) {
+            GRADIENT_WORKER_EXEC_IMAGE = "${exec.image}";
+            GRADIENT_WORKER_EXEC_DEVICES = builtins.toJSON exec.devices;
+            GRADIENT_WORKER_EXEC_MOUNTS = builtins.toJSON exec.mounts;
+            GRADIENT_WORKER_EXEC_VIRTIOFSD_BIN = lib.getExe cfg.packages.virtiofsd;
+          } // lib.optionalAttrs (cfg.capabilities.exec && exec.sops.keyFile != null) {
+            GRADIENT_WORKER_EXEC_SOPS_KEY_FILE = "%d/gradient_worker_exec_sops_key";
+          } // lib.optionalAttrs (cfg.capabilities.exec && exec.allow.ports != null) {
+            GRADIENT_WORKER_EXEC_ALLOW_PORTS = lib.concatMapStringsSep "," formatPortEntry exec.allow.ports;
+          } // lib.optionalAttrs (cfg.build.cgroup != null) {
+            GRADIENT_WORKER_BUILD_CGROUP = cfg.build.cgroup;
+          } // sharedWorkerModule.environment;
+        in {
           wantedBy = [ "multi-user.target" ];
           after = [ "network.target" "nix-daemon.socket" "nix-daemon.service" ];
           path = [

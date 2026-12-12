@@ -14,9 +14,9 @@
     [ "build" "cgroup" ]
   ];
 
-  projectUuidOptionType = lib.types.strMatching "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-
-  workerResourceProjectsOption = lib.mkOption {
+  workerResourceProjectsOption = let
+    projectUuidOptionType = lib.types.strMatching "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  in lib.mkOption {
     type = lib.types.either (lib.types.enum [ "all" ]) (lib.types.listOf projectUuidOptionType);
     example = "all";
     description = "Projects with jobs that can use this entry: `\"all\"`, or a list of project UUIDs. This entry is not present for jobs in projects outside the list.";
@@ -56,9 +56,6 @@
       [ "log" "level" "proto" ]
     ];
   };
-
-  logLevelType = lib.types.enum [ "trace" "debug" "info" "warn" "error" ];
-  environmentValue = value: if lib.isBool value then lib.boolToString value else lib.mapNullable toString value;
 
   workerExecutable = lib.getExe' cfg.packages.gradient "gradient-worker";
 
@@ -201,7 +198,9 @@ in {
       '';
     };
 
-    log.level = lib.mkOption {
+    log.level = let
+      logLevelType = lib.types.enum [ "trace" "debug" "info" "warn" "error" ];
+    in lib.mkOption {
       type = lib.types.submodule {
         options = {
           default = lib.mkOption {
@@ -258,7 +257,9 @@ in {
     }
   ];
 
-  environment = {
+  environment = let
+    environmentValue = value: if lib.isBool value then lib.boolToString value else lib.mapNullable toString value;
+  in {
     NIX_REMOTE = "daemon";
     XDG_CACHE_HOME = "${cfg.baseDir}/www/.cache";
     GRADIENT_WORKER_SSH_BIN = lib.getExe' cfg.packages.ssh "ssh";
