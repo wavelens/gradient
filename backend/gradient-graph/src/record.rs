@@ -100,6 +100,7 @@ INSERT INTO derivation_build
     (id, derivation, status, cache_available, unneeded_outputs, probed, probed_at, substituted, fetchable, blocking_deps, missing_runtime_deps, wanted, prioritized, attempt, created_at, updated_at, queued_at, ready_at, dispatched_at)
 SELECT b.id, b.derivation, b.status, false, '{}', false, NULL, b.substituted, false, 0, 0, false, false, 0, $5, $5, NULL, NULL, NULL
 FROM unnest($1::uuid[], $2::uuid[], $3::int[], $4::bool[]) AS b(id, derivation, status, substituted)
+WHERE NOT EXISTS (SELECT 1 FROM derivation_build existing WHERE existing.derivation = b.derivation)
 ON CONFLICT (derivation) DO NOTHING
 "#,
         params = [NewUuids(64), DerivationIds(64), Ints(0, 64), Bools(false, 64), Now];
