@@ -13,7 +13,9 @@ use std::time::Instant;
 use crate::assign_mode::decide_build_spec_kind;
 use crate::count::clamp_to_u32;
 use gradient_db::WorkerDb;
-use gradient_db::scheduling::dependency_graph_load::unfinished_evaluation_ids;
+use gradient_db::scheduling::dependency_graph_load::{
+    load_finished_or_deleted_evaluation_ids, load_in_flight_evaluations,
+};
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
@@ -48,7 +50,10 @@ use gradient_wire::types::{
     RequiredPath,
 };
 
-use super::{ASSIGN_BUDGET, ASSIGN_TICK, STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC};
+use super::{
+    ASSIGN_BUDGET, ASSIGN_TICK, MIN_DEPENDENCY_GRAPH_MAINTENANCE_INTERVAL,
+    STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC,
+};
 
 fn record_pass_duration(stats: &MinuteStats, part: &str, started: Instant) {
     stats.record(
@@ -76,12 +81,10 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if let Err(e) = admit_startable_moves(scheduler).await {
         error!(error = %e, "startable-set admission error");
     }
-    if resync {
-        if let Err(e) = resync_startable_set(scheduler).await {
-            error!(error = %e, "startable-set resync error");
-        }
-        clean_up_finished_evaluations(scheduler);
+    if resync && let Err(e) = resync_startable_set(scheduler).await {
+        error!(error = %e, "startable-set resync error");
     }
+    refresh_evaluation_graph(scheduler);
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
@@ -103,20 +106,42 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     let _ = scheduler.cast(SchedulerMsg::ReOffer).await;
 }
 
-fn clean_up_finished_evaluations(scheduler: &Scheduler) {
+#[derive(Default)]
+pub(crate) struct GraphRefreshState {
+    last_maintenance_started_at: Option<Instant>,
+    evaluations_loaded: bool,
+}
+
+fn refresh_evaluation_graph(scheduler: &Scheduler) {
+    let Ok(mut state) = Arc::clone(&scheduler.maintenance_state).try_lock_owned() else {
+        return;
+    };
+    if state
+        .last_maintenance_started_at
+        .is_some_and(|at| at.elapsed() < MIN_DEPENDENCY_GRAPH_MAINTENANCE_INTERVAL)
+    {
+        return;
+    }
+    state.last_maintenance_started_at = Some(Instant::now());
     let (db, graph) = (
         scheduler.db.worker_db.clone(),
         scheduler.db.memory.derivation_dependencies.clone(),
     );
     scheduler.db.shutdown.spawn(async move {
-        match unfinished_evaluation_ids(&db).await {
-            Ok(in_flight) => {
+        if !state.evaluations_loaded {
+            match load_in_flight_evaluations(&db, &graph).await {
+                Ok(()) => state.evaluations_loaded = true,
+                Err(e) => warn!(error = %e, "Failed to load running evaluations into the in-memory dependency graph. The next maintenance run is due in 60 seconds and can retry then. Builds for these evaluations use the database walk in the meantime."),
+            }
+        }
+        match load_finished_or_deleted_evaluation_ids(&db, &graph).await {
+            Ok(finished) => {
                 let _ = tokio::task::spawn_blocking(move || {
-                    graph.remove_inactive_evaluations_and_unreachable_derivations(&in_flight);
+                    graph.remove_evaluations_and_unreachable_derivations(&finished);
                 })
                 .await;
             }
-            Err(e) => warn!(error = %e, "Listing the running evaluations failed. The in-memory dependency graph keeps finished evaluations until the next resync."),
+            Err(e) => warn!(error = %e, "Failed to find finished evaluations. Finished evaluations remain in the in-memory dependency graph until the next maintenance run 60 seconds later."),
         }
     });
 }

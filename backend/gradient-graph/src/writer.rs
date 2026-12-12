@@ -1320,7 +1320,7 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let graph = &scoped.memory.derivation_dependencies;
-    let graph_changes_before_savepoint = graph.buffered_change_count();
+    let graph_changes_before_savepoint = graph.staged_change_count();
     let savepoint = Arc::new(scoped.worker_db.begin().await.context("savepoint")?);
     let outcome = work(scoped.in_transaction(Arc::clone(&savepoint))).await;
     let savepoint =

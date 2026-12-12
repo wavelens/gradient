@@ -41,7 +41,9 @@ pub(crate) use background::{
     orphaned_dispatch_pass, worker_liveness_pass, worker_sample_pass,
 };
 pub(crate) use build::pending_build_jobs;
-pub(crate) use build::{BuildKick, apply_remote_build_events, update_pending_ranks};
+pub(crate) use build::{
+    BuildKick, GraphRefreshState, apply_remote_build_events, update_pending_ranks,
+};
 #[cfg(test)]
 pub(crate) use build::{
     admit_startable_moves, admit_untracked_startable_builds, build_kick_pass, build_timer_pass,
@@ -58,6 +60,7 @@ pub(crate) use exec::{ProgramClosures, caps_of, pending_exec_job, serves_project
 pub(crate) const ASSIGN_TICK_SECS: u64 = 5;
 pub(super) const ASSIGN_TICK: Duration = Duration::from_secs(ASSIGN_TICK_SECS);
 pub(super) const STARTABLE_RESYNC: Duration = Duration::from_secs(60);
+pub(super) const MIN_DEPENDENCY_GRAPH_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const ASSIGN_BUDGET: Duration = Duration::from_secs(120);
 pub(crate) const WAITING_REFRESH_TIME_BUDGET: Duration = Duration::from_secs(30);
 pub const STARTABLE_ENQUEUE_BUDGET: usize = 2_000;

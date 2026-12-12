@@ -1344,22 +1344,43 @@ async fn a_rolled_back_record_feeds_nothing_and_its_retry_feeds_once() {
     .expect("the transaction around the rolled back savepoint commits");
     assert_eq!(graph.len(), 0, "after the rolled back savepoint");
 
-    let lengths_at_attempt_start = &std::sync::Mutex::new(Vec::new());
+    let attempt_graph_and_staged_counts = &std::sync::Mutex::new(Vec::new());
     let retried = inject_error(
         &case,
         "40P01",
         Injection::Returned,
         1..=1,
         |scoped| async move {
-            lengths_at_attempt_start.lock().unwrap().push(graph.len());
-            Case::walk_in(&scoped, batch).await
+            let staged_dependencies = &scoped.memory.derivation_dependencies;
+            let published_len_and_staged_count =
+                (graph.len(), staged_dependencies.staged_change_count());
+            let walk_result = Case::walk_in(&scoped, batch).await;
+            attempt_graph_and_staged_counts.lock().unwrap().push((
+                published_len_and_staged_count.0,
+                published_len_and_staged_count.1,
+                staged_dependencies.staged_change_count(),
+            ));
+            walk_result
         },
     )
     .await;
 
     retried.result.expect("the retry commits");
     assert_eq!(retried.attempts, 2);
-    assert_eq!(*lengths_at_attempt_start.lock().unwrap(), [0, 0]);
+    let attempt_counts = attempt_graph_and_staged_counts.lock().unwrap().clone();
+    let first_attempt_staged_count = attempt_counts[0].2;
+    assert!(
+        first_attempt_staged_count > 0,
+        "the first attempt stages the batch"
+    );
+    assert_eq!(
+        attempt_counts,
+        [
+            (0, 0, first_attempt_staged_count),
+            (0, 0, first_attempt_staged_count)
+        ],
+        "the retry starts from an empty published graph and an empty staged buffer"
+    );
     assert_eq!(graph.len(), 3, "A, B and C after the retry");
     assert_eq!(
         graph.evaluation_ids(),

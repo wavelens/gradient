@@ -46,10 +46,21 @@ fn non_terminal_evaluation_ids_sql() -> String {
     )
 }
 
+fn unfinished_evaluation_ids_sql() -> String {
+    format!(
+        "SELECT id FROM evaluation WHERE id = ANY($1::uuid[]) AND status NOT IN ({})",
+        crate::sql::status::eval_in(&EvaluationStatus::TERMINAL)
+    )
+}
+
 crate::sql_fn! {
     NON_TERMINAL_EVALUATION_IDS_QUERY = non_terminal_evaluation_ids_sql,
         params = [],
         tier = Sweep;
+
+    UNFINISHED_EVALUATION_IDS_QUERY = unfinished_evaluation_ids_sql,
+        params = [EvaluationIds(64)],
+        tier = Bulk;
 }
 
 pub async fn load_in_flight_evaluations(
@@ -62,7 +73,7 @@ pub async fn load_in_flight_evaluations(
     Ok(())
 }
 
-pub async fn unfinished_evaluation_ids(
+async fn unfinished_evaluation_ids(
     db: &impl ConnectionTrait,
 ) -> Result<HashSet<EvaluationId>, DbErr> {
     db.query_all_raw(NON_TERMINAL_EVALUATION_IDS_QUERY.bind([]))
@@ -70,6 +81,26 @@ pub async fn unfinished_evaluation_ids(
         .iter()
         .map(|row| Ok(EvaluationId::new(row.try_get("", "id")?)))
         .collect()
+}
+
+pub async fn load_finished_or_deleted_evaluation_ids(
+    db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
+) -> Result<HashSet<EvaluationId>, DbErr> {
+    let mut held_evaluation_ids = graph.evaluation_ids();
+    let ids: Vec<Uuid> = held_evaluation_ids
+        .iter()
+        .map(|id| id.into_inner())
+        .collect();
+    for chunk in ids.chunks(IN_CHUNK_SIZE) {
+        for row in db
+            .query_all_raw(UNFINISHED_EVALUATION_IDS_QUERY.bind([chunk.to_vec().into()]))
+            .await?
+        {
+            held_evaluation_ids.remove(&EvaluationId::new(row.try_get("", "id")?));
+        }
+    }
+    Ok(held_evaluation_ids)
 }
 
 pub async fn load_evaluation_derivations(
@@ -313,6 +344,43 @@ mod tests {
 
         assert_eq!(graph.evaluation_ids(), HashSet::from([running]));
         assert_eq!(graph.len(), 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_finished_or_deleted_evaluations_it_asked_about() {
+        let [running, finished, deleted, started_after_the_query] =
+            [(); 4].map(|()| EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(running)
+            .evaluation(finished)
+            .evaluation_status(EvaluationStatus::Completed)
+            .into_database()
+            .await;
+        let graph = DependencyGraph::default();
+        let member = |n: u128| EvaluationDerivation {
+            id: DerivationId::new(Uuid::from_u128(n)),
+            hash: format!("{n:032}"),
+            name: format!("d{n}"),
+            drv_file_reported: true,
+            build_dependency_ids: Vec::new(),
+        };
+        for (n, evaluation) in (1..).zip([running, finished, deleted]) {
+            graph.add_derivations(Some(evaluation), &[member(n)]);
+        }
+
+        let finished_or_deleted = load_finished_or_deleted_evaluation_ids(&db.connection(), &graph)
+            .await
+            .unwrap();
+        graph.add_derivations(Some(started_after_the_query), &[member(4)]);
+        graph.remove_evaluations_and_unreachable_derivations(&finished_or_deleted);
+
+        assert_eq!(finished_or_deleted, HashSet::from([finished, deleted]));
+        assert_eq!(
+            graph.evaluation_ids(),
+            HashSet::from([running, started_after_the_query])
+        );
+        assert_eq!(graph.len(), 2);
         db.finish().await;
     }
 

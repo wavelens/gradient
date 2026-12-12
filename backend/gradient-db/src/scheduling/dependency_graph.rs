@@ -122,14 +122,11 @@ impl DependencyGraph {
             .final_output_size_bytes
     }
 
-    pub fn remove_inactive_evaluations_and_unreachable_derivations(
-        &self,
-        in_flight: &HashSet<EvaluationId>,
-    ) {
+    pub fn remove_evaluations_and_unreachable_derivations(&self, finished: &HashSet<EvaluationId>) {
         let mut graph = self.write_guard();
         graph
             .members_by_evaluation
-            .retain(|evaluation, _| in_flight.contains(evaluation));
+            .retain(|evaluation, _| !finished.contains(evaluation));
         graph.free_unreachable_slots();
     }
 
@@ -188,7 +185,7 @@ impl DependencyGraph {
             .for_each(|change| graph.apply_change(change));
     }
 
-    pub fn buffered_change_count(&self) -> usize {
+    pub fn staged_change_count(&self) -> usize {
         self.staged_changes.as_ref().map_or(0, |staged| {
             staged.lock().unwrap_or_else(PoisonError::into_inner).len()
         })
@@ -653,9 +650,7 @@ mod tests {
         graph.add_derivations(Some(evaluation(1)), &[reported(x, &[s]), reported(s, &[])]);
         graph.add_derivations(Some(evaluation(2)), &[reported(y, &[s]), reported(s, &[])]);
 
-        graph.remove_inactive_evaluations_and_unreachable_derivations(&HashSet::from([
-            evaluation(2),
-        ]));
+        graph.remove_evaluations_and_unreachable_derivations(&HashSet::from([evaluation(1)]));
 
         assert_eq!(graph.evaluation_ids(), HashSet::from([evaluation(2)]));
         assert_eq!(graph.len(), 2);
@@ -670,9 +665,7 @@ mod tests {
         graph.remove_deleted_derivations(&[id(2)]);
         assert_eq!(closure_ids(&graph, 1), None);
 
-        graph.remove_inactive_evaluations_and_unreachable_derivations(&HashSet::from([
-            evaluation(1),
-        ]));
+        graph.remove_evaluations_and_unreachable_derivations(&HashSet::new());
         graph.add_derivations(None, &[reported(3, &[])]);
 
         assert_eq!(closure_ids(&graph, 1), None);
