@@ -16,7 +16,7 @@ use crate::status::TransitionChange;
 
 type Waker = Box<dyn Fn() + Send + Sync>;
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StartableMoves {
     pub entered: HashSet<DerivationId>,
     pub left: HashSet<DerivationId>,
@@ -110,6 +110,19 @@ impl StartableSet {
         Self {
             staged: None,
             ..self.clone()
+        }
+    }
+
+    pub fn staged_moves(&self) -> StartableMoves {
+        self.staged
+            .as_ref()
+            .map(|staged| lock(staged).clone())
+            .unwrap_or_default()
+    }
+
+    pub fn restore_staged_moves(&self, moves: StartableMoves) {
+        if let Some(staged) = &self.staged {
+            *lock(staged) = moves;
         }
     }
 

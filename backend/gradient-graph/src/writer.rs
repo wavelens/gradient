@@ -70,7 +70,8 @@ const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const RECORD_ROW_BUDGET: usize = 5000;
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
-pub const FLUSH_TRANSACTION_KIND: &str = "build_flush";
+pub const FLUSH_CLAIMS_TRANSACTION_KIND: &str = "first_flush";
+pub const LAST_TRANSACTION_LABEL: &str = "last_flush";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
@@ -432,7 +433,7 @@ fn handle_graph_message(
                 queue_flush(&myself, st).await;
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
-                write_queued_build_work(&myself, st).await;
+                flush(&myself, st).await;
                 let claim = &claim;
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_cluster");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -681,6 +682,7 @@ async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
 
 #[tracing::instrument(level = "debug", skip_all, fields(batches = st.queued.len(), rows = st.queued_rows, nars = st.nars.len(), claims = st.queued_claims.len()))]
 async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    write_queued_build_work_in_one_transaction_and_reply(st).await;
     let groups = merge_queued(std::mem::take(&mut st.queued));
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
     st.queued_rows = 0;
@@ -690,7 +692,7 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if !probe_answers.is_empty() {
         write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
     }
-    write_queued_build_work(myself, st).await;
+    write_queued_build_events(myself, st).await;
 }
 
 struct QueuedClaim {
@@ -699,18 +701,26 @@ struct QueuedClaim {
     claims: Vec<BuildClaim>,
 }
 
-struct FlushBuildWork {
+struct FirstFlushBuildWork {
     build_starts: Vec<BuildStart>,
     shared_build_ids: Vec<DerivationBuildId>,
     derivation_closure_sizes: Vec<(DerivationId, i64)>,
     claims: Vec<QueuedClaim>,
+}
+
+struct FirstFlushStepResults {
+    build_contexts: anyhow::Result<()>,
+    ready_stamps: anyhow::Result<()>,
+    claims: Vec<anyhow::Result<BatchClaimResult>>,
+}
+
+struct FlushTransaction {
     build_outputs: Vec<QueuedBuildOutput>,
     nars: Vec<NarCommit>,
     build_completions: Vec<BuildCompleted>,
 }
 
-struct FlushReplyChannels {
-    claims: Vec<Reply<BatchClaimResult>>,
+struct LastFlushReplyChannels {
     build_outputs: Vec<Reply<BuildOutputReportReply>>,
     nars: Vec<Reply<NarCommitted>>,
     build_completions: Vec<Reply<Option<SubstituteLog>>>,
@@ -718,18 +728,87 @@ struct FlushReplyChannels {
 
 type CommitOutcomesWithLogs = (Vec<anyhow::Result<NarCommitted>>, Vec<Vec<SubstituteLog>>);
 
-struct FlushStepResults {
-    build_contexts: anyhow::Result<()>,
-    ready_stamps: anyhow::Result<()>,
-    claims: Vec<anyhow::Result<BatchClaimResult>>,
+struct LastFlushStepResults {
     build_outputs: anyhow::Result<Vec<BuildOutputReportReply>>,
     nars: anyhow::Result<CommitOutcomesWithLogs>,
     build_completions: anyhow::Result<Vec<SubstituteLog>>,
 }
 
-impl FlushBuildWork {
-    fn take_build_work(st: &mut GraphState) -> (Self, FlushReplyChannels) {
+impl FirstFlushBuildWork {
+    fn take_build_work(st: &mut GraphState) -> (Self, Vec<Reply<BatchClaimResult>>) {
         let (claims, claim_replies) = std::mem::take(&mut st.queued_claims).into_iter().unzip();
+        let work = Self {
+            build_starts: std::mem::take(&mut st.build_starts),
+            shared_build_ids: std::mem::take(&mut st.queued_shared_build_ids),
+            derivation_closure_sizes: std::mem::take(&mut st.queued_derivation_closure_sizes),
+            claims,
+        };
+        (work, claim_replies)
+    }
+
+    fn has_ready_stamps_or_closure_sizes(&self) -> bool {
+        !self.shared_build_ids.is_empty() || !self.derivation_closure_sizes.is_empty()
+    }
+
+    fn flush_step_queue_flags(&self) -> [(&'static str, bool); 3] {
+        [
+            ("build_context", !self.build_starts.is_empty()),
+            (
+                "ready_stamp_write",
+                self.has_ready_stamps_or_closure_sizes(),
+            ),
+            ("claim_build_batch", !self.claims.is_empty()),
+        ]
+    }
+
+    async fn run_flush_steps(
+        &self,
+        scoped: &DbContext,
+        flush_steps_time_ns: &AtomicU64,
+    ) -> anyhow::Result<FirstFlushStepResults> {
+        let build_contexts = run_flush_step_in_savepoint(
+            scoped,
+            "build_context",
+            flush_steps_time_ns,
+            !self.build_starts.is_empty(),
+            |inner| async move { flush_queued_build_contexts(&inner, &self.build_starts).await },
+        )
+        .await?;
+        let ready_stamps = run_flush_step_in_savepoint(
+            scoped,
+            "ready_stamp_write",
+            flush_steps_time_ns,
+            self.has_ready_stamps_or_closure_sizes(),
+            |inner| async move {
+                transition::ready(
+                    &inner,
+                    &self.shared_build_ids,
+                    &self.derivation_closure_sizes,
+                )
+                .await
+            },
+        )
+        .await?;
+        let claims = run_flush_step_in_savepoint(
+            scoped,
+            "claim_build_batch",
+            flush_steps_time_ns,
+            !self.claims.is_empty(),
+            |inner| async move { claim_worker_build_batches(&inner, &self.claims).await },
+        )
+        .await?
+        .unwrap_or_else(|e| self.claims.iter().map(|_| Err(anyhow!("{e:#}"))).collect());
+
+        Ok(FirstFlushStepResults {
+            build_contexts,
+            ready_stamps,
+            claims,
+        })
+    }
+}
+
+impl FlushTransaction {
+    fn take_build_work(st: &mut GraphState) -> (Self, LastFlushReplyChannels) {
         let (build_outputs, build_output_replies) =
             std::mem::take(&mut st.build_outputs).into_iter().unzip();
         let (nars, nar_replies) = std::mem::take(&mut st.nars).into_iter().unzip();
@@ -738,16 +817,11 @@ impl FlushBuildWork {
                 .into_iter()
                 .unzip();
         let work = Self {
-            build_starts: std::mem::take(&mut st.build_starts),
-            shared_build_ids: std::mem::take(&mut st.queued_shared_build_ids),
-            derivation_closure_sizes: std::mem::take(&mut st.queued_derivation_closure_sizes),
-            claims,
             build_outputs,
             nars,
             build_completions,
         };
-        let replies = FlushReplyChannels {
-            claims: claim_replies,
+        let replies = LastFlushReplyChannels {
             build_outputs: build_output_replies,
             nars: nar_replies,
             build_completions: build_completion_replies,
@@ -755,50 +829,154 @@ impl FlushBuildWork {
         (work, replies)
     }
 
-    fn has_ready_stamps_or_closure_sizes(&self) -> bool {
-        !self.shared_build_ids.is_empty() || !self.derivation_closure_sizes.is_empty()
-    }
-
-    fn flush_step_queue_flags(&self) -> [(&'static str, bool); 6] {
+    fn flush_step_queue_flags(&self) -> [(&'static str, bool); 3] {
         [
-            ("build_context", !self.build_starts.is_empty()),
-            (
-                "ready_stamp_write",
-                self.has_ready_stamps_or_closure_sizes(),
-            ),
-            ("claim_build_batch", !self.claims.is_empty()),
             ("build_output", !self.build_outputs.is_empty()),
             ("commit_nar", !self.nars.is_empty()),
             ("build_completed", !self.build_completions.is_empty()),
         ]
     }
+
+    async fn run_flush_steps(
+        &self,
+        scoped: &DbContext,
+        existing_object_keys: &HashSet<String>,
+        flush_steps_time_ns: &AtomicU64,
+    ) -> anyhow::Result<LastFlushStepResults> {
+        let build_outputs = run_flush_step_in_savepoint(
+            scoped,
+            "build_output",
+            flush_steps_time_ns,
+            !self.build_outputs.is_empty(),
+            |inner| async move {
+                write_queued_build_reports_and_check_completion(&inner, &self.build_outputs).await
+            },
+        )
+        .await?;
+        let nars = run_flush_step_in_savepoint(
+            scoped,
+            "commit_nar",
+            flush_steps_time_ns,
+            !self.nars.is_empty(),
+            |inner| async move {
+                let committed = commit_nars(&inner, &self.nars, existing_object_keys).await?;
+                let substitute_logs = claim_landed_paths(&inner, &self.nars, &committed).await?;
+                Ok((committed, substitute_logs))
+            },
+        )
+        .await?;
+        let build_completions =
+            run_flush_step_in_savepoint(
+                scoped,
+                "build_completed",
+                flush_steps_time_ns,
+                !self.build_completions.is_empty(),
+                |inner| async move {
+                    commit_job_completed_reports(&inner, &self.build_completions).await
+                },
+            )
+            .await?;
+
+        Ok(LastFlushStepResults {
+            build_outputs,
+            nars,
+            build_completions,
+        })
+    }
 }
 
-async fn write_queued_build_work(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    let (work, replies) = FlushBuildWork::take_build_work(st);
-    if !work
-        .flush_step_queue_flags()
-        .iter()
-        .any(|(_, has_work)| *has_work)
-    {
+async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphState) {
+    let (work, claim_replies) = FirstFlushBuildWork::take_build_work(st);
+    let step_has_work = work.flush_step_queue_flags();
+    let flush_steps_time_ns = &AtomicU64::new(0);
+    let work_ref = &work;
+    let Some(outcome) = run_flush_with_savepoints(
+        st,
+        FLUSH_CLAIMS_TRANSACTION_KIND,
+        &step_has_work,
+        flush_steps_time_ns,
+        move |scoped| async move { work_ref.run_flush_steps(&scoped, flush_steps_time_ns).await },
+    )
+    .await
+    else {
         return;
-    }
+    };
+    let results = match outcome {
+        Ok(results) => results,
+        Err(e) => {
+            if !work.build_starts.is_empty() {
+                warn_build_context_save_failure(&e);
+            }
+            if work.has_ready_stamps_or_closure_sizes() {
+                warn_ready_times_not_saved(&e, work.shared_build_ids.len());
+            }
+            send_error_to_replies(claim_replies, &e);
+            return;
+        }
+    };
 
+    for (reply, result) in claim_replies.into_iter().zip(results.claims) {
+        let _ = reply.send(result);
+    }
+    if let Err(e) = &results.build_contexts {
+        warn_build_context_save_failure(e);
+    }
+    if let Err(e) = &results.ready_stamps {
+        warn_ready_times_not_saved(e, work.shared_build_ids.len());
+    }
+}
+
+async fn write_queued_build_events(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    let (work, replies) = FlushTransaction::take_build_work(st);
+    let step_has_work = work.flush_step_queue_flags();
     // Demotion and garbage collection remove objects only inside this writer and so do the orphan pass of shard repair and deletion of unused uploads. So objects found here remain when commits write their keys into rows.
     let existing_object_keys =
         &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &work.nars).await;
     let flush_steps_time_ns = &AtomicU64::new(0);
     let work_ref = &work;
+    let Some(outcome) = run_flush_with_savepoints(
+        st,
+        LAST_TRANSACTION_LABEL,
+        &step_has_work,
+        flush_steps_time_ns,
+        move |scoped| async move {
+            work_ref
+                .run_flush_steps(&scoped, existing_object_keys, flush_steps_time_ns)
+                .await
+        },
+    )
+    .await
+    else {
+        return;
+    };
+    match outcome {
+        Ok(results) => replies.send_flush_results(myself, st, work, results).await,
+        Err(e) => replies.send_transaction_error(&e),
+    }
+}
+
+async fn run_flush_with_savepoints<T, F, Fut>(
+    st: &GraphState,
+    transaction_kind: &'static str,
+    step_has_work: &[(&'static str, bool)],
+    flush_steps_time_ns: &AtomicU64,
+    work: F,
+) -> Option<anyhow::Result<T>>
+where
+    F: Fn(DbContext) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    if step_has_work.iter().all(|(_, has_work)| !has_work) {
+        return None;
+    }
+
     let started = Instant::now();
-    let limits = GraphWriterTransactionLimits::for_message_kind(FLUSH_TRANSACTION_KIND);
-    let outcome = transact(&st.ctx, limits, move |scoped| async move {
-        run_flush_steps(&scoped, work_ref, existing_object_keys, flush_steps_time_ns).await
-    })
-    .await;
+    let limits = GraphWriterTransactionLimits::for_message_kind(transaction_kind);
+    let outcome = transact(&st.ctx, limits, work).await;
     let steps_time = Duration::from_nanos(flush_steps_time_ns.load(Ordering::Relaxed));
     STATS.record(
         metric::GRAPH_TRANSACTION_MS,
-        FLUSH_TRANSACTION_KIND,
+        transaction_kind,
         started.elapsed().saturating_sub(steps_time).as_secs_f64() * 1000.0,
     );
     st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
@@ -806,95 +984,16 @@ async fn write_queued_build_work(myself: &ActorRef<GraphMsg>, st: &mut GraphStat
     if outcome.is_ok() {
         COMMITTED_MESSAGE_KINDS.with_borrow_mut(|kinds| {
             if let Some(kinds) = kinds {
-                let steps = work.flush_step_queue_flags().into_iter();
                 kinds.extend(
-                    steps
+                    step_has_work
+                        .iter()
                         .filter(|(_, has_work)| *has_work)
-                        .map(|(kind, _)| kind),
+                        .map(|(kind, _)| *kind),
                 );
             }
         });
     }
-    replies.complete_flush(myself, st, work, outcome).await;
-}
-
-async fn run_flush_steps(
-    scoped: &DbContext,
-    work: &FlushBuildWork,
-    existing_object_keys: &HashSet<String>,
-    flush_steps_time_ns: &AtomicU64,
-) -> anyhow::Result<FlushStepResults> {
-    let build_contexts = run_flush_step_in_savepoint(
-        scoped,
-        "build_context",
-        flush_steps_time_ns,
-        !work.build_starts.is_empty(),
-        |inner| async move { flush_queued_build_contexts(&inner, &work.build_starts).await },
-    )
-    .await?;
-    let ready_stamps = run_flush_step_in_savepoint(
-        scoped,
-        "ready_stamp_write",
-        flush_steps_time_ns,
-        work.has_ready_stamps_or_closure_sizes(),
-        |inner| async move {
-            transition::ready(
-                &inner,
-                &work.shared_build_ids,
-                &work.derivation_closure_sizes,
-            )
-            .await
-        },
-    )
-    .await?;
-    let claims = run_flush_step_in_savepoint(
-        scoped,
-        "claim_build_batch",
-        flush_steps_time_ns,
-        !work.claims.is_empty(),
-        |inner| async move { claim_worker_build_batches(&inner, &work.claims).await },
-    )
-    .await?
-    .unwrap_or_else(|e| work.claims.iter().map(|_| Err(anyhow!("{e:#}"))).collect());
-    let build_outputs = run_flush_step_in_savepoint(
-        scoped,
-        "build_output",
-        flush_steps_time_ns,
-        !work.build_outputs.is_empty(),
-        |inner| async move {
-            write_queued_build_reports_and_check_completion(&inner, &work.build_outputs).await
-        },
-    )
-    .await?;
-    let nars = run_flush_step_in_savepoint(
-        scoped,
-        "commit_nar",
-        flush_steps_time_ns,
-        !work.nars.is_empty(),
-        |inner| async move {
-            let committed = commit_nars(&inner, &work.nars, existing_object_keys).await?;
-            let substitute_logs = claim_landed_paths(&inner, &work.nars, &committed).await?;
-            Ok((committed, substitute_logs))
-        },
-    )
-    .await?;
-    let build_completions = run_flush_step_in_savepoint(
-        scoped,
-        "build_completed",
-        flush_steps_time_ns,
-        !work.build_completions.is_empty(),
-        |inner| async move { commit_job_completed_reports(&inner, &work.build_completions).await },
-    )
-    .await?;
-
-    Ok(FlushStepResults {
-        build_contexts,
-        ready_stamps,
-        claims,
-        build_outputs,
-        nars,
-        build_completions,
-    })
+    Some(outcome)
 }
 
 async fn run_flush_step_in_savepoint<T, F, Fut>(
@@ -967,37 +1066,14 @@ async fn claim_worker_build_batches(
     Ok(results)
 }
 
-impl FlushReplyChannels {
-    async fn complete_flush(
+impl LastFlushReplyChannels {
+    async fn send_flush_results(
         self,
         myself: &ActorRef<GraphMsg>,
         st: &mut GraphState,
-        work: FlushBuildWork,
-        outcome: anyhow::Result<FlushStepResults>,
+        work: FlushTransaction,
+        results: LastFlushStepResults,
     ) {
-        let results = match outcome {
-            Ok(results) => results,
-            Err(e) => {
-                if !work.build_starts.is_empty() {
-                    warn_build_context_save_failure(&e);
-                }
-                if work.has_ready_stamps_or_closure_sizes() {
-                    warn_ready_times_not_saved(&e, work.shared_build_ids.len());
-                }
-                self.send_transaction_error(&e);
-                return;
-            }
-        };
-
-        if let Err(e) = &results.build_contexts {
-            warn_build_context_save_failure(e);
-        }
-        if let Err(e) = &results.ready_stamps {
-            warn_ready_times_not_saved(e, work.shared_build_ids.len());
-        }
-        for (reply, result) in self.claims.into_iter().zip(results.claims) {
-            let _ = reply.send(result);
-        }
         send_results_to_replies(self.build_outputs, results.build_outputs);
         complete_commit_batch(myself, st, work.nars, self.nars, results.nars).await;
         match results.build_completions {
@@ -1016,7 +1092,6 @@ impl FlushReplyChannels {
     }
 
     fn send_transaction_error(self, e: &anyhow::Error) {
-        send_error_to_replies(self.claims, e);
         send_error_to_replies(self.build_outputs, e);
         send_error_to_replies(self.nars, e);
         send_error_to_replies(self.build_completions, e);
@@ -1580,8 +1655,7 @@ where
     F: FnOnce(DbContext) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let graph = &scoped.memory.derivation_dependencies;
-    let graph_changes_before_savepoint = graph.staged_change_count();
+    let memory_before_savepoint = scoped.memory.staged_memory_copy();
     let savepoint = Arc::new(scoped.worker_db.begin().await.context("savepoint")?);
     let outcome = work(scoped.in_transaction(Arc::clone(&savepoint))).await;
     let savepoint =
@@ -1593,7 +1667,7 @@ where
         }
         Err(e) => {
             let _ = savepoint.rollback().await;
-            graph.truncate_staged_changes(graph_changes_before_savepoint);
+            scoped.memory.restore_staged_memory(memory_before_savepoint);
             Err(e)
         }
     }
@@ -1666,7 +1740,8 @@ where
     let started = Instant::now();
     let outcome = write_graph_in_transaction_once(ctx, limits, work).await;
     STATS.record(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
-    let is_flush = limits.message_kind == FLUSH_TRANSACTION_KIND;
+    let is_flush =
+        [FLUSH_CLAIMS_TRANSACTION_KIND, LAST_TRANSACTION_LABEL].contains(&limits.message_kind);
     if !is_flush {
         STATS.record(
             metric::GRAPH_TRANSACTION_MS,

@@ -1327,6 +1327,46 @@ async fn a_recorded_edge_that_was_runtime_only_joins_the_closure() {
 }
 
 #[tokio::test]
+async fn a_rolled_back_savepoint_publishes_none_of_its_startable_moves_or_probe_requests() {
+    let case = Case::start(shape().evaluation(EvaluationId::now_v7())).await;
+    case.ctx.memory.startable_set.take();
+    case.probe_requests();
+    let (kept, rolled_back) = (DerivationId::now_v7(), DerivationId::now_v7());
+
+    case.run_in_transaction_with_limits(
+        DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move {
+            scoped.memory.startable_set.enter([kept]);
+            scoped.memory.probe_requests.send(vec![kept]);
+            let outcome = in_savepoint(&scoped, |inner| async move {
+                inner.memory.startable_set.enter([rolled_back]);
+                inner
+                    .memory
+                    .startable_set
+                    .record(&[gradient_db::status::TransitionChange {
+                        derivation: kept,
+                        from: Queued,
+                        to: BuildStatus::Building,
+                    }]);
+                inner.memory.probe_requests.send(vec![rolled_back]);
+                Err::<(), _>(anyhow::anyhow!("the savepoint rolls back"))
+            })
+            .await;
+            assert!(outcome.is_err());
+            Ok(())
+        },
+    )
+    .await
+    .expect("the transaction around the rolled back savepoint commits");
+
+    let moves = case.ctx.memory.startable_set.take();
+    assert_eq!(moves.entered, std::collections::HashSet::from([kept]));
+    assert!(moves.left.is_empty(), "{moves:?}");
+    assert_eq!(case.probe_requests(), BTreeSet::from([kept]));
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_rolled_back_record_feeds_nothing_and_its_retry_feeds_once() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

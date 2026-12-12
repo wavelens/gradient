@@ -322,6 +322,42 @@ async fn m03_a_malformed_nar_among_queued_commits_fails_alone_and_the_good_paths
 }
 
 #[tokio::test]
+async fn m04_a_cluster_claim_behind_a_batch_and_a_commit_flushes_the_batch_before_the_commit() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let commit = NarCommit {
+        producer: case.make_worker_producer_for_evaluation_project(e1).await,
+        ..with_references(nar(A_OUT, "a"), &[(A_OUT, "a")])
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    let claim = crate::messages::ClusterClaim {
+        cluster: gradient_entity::ids::ClusterJobId::now_v7(),
+        attempt: gradient_entity::ids::ClusterAttemptId::now_v7(),
+        now: gradient_types::now(),
+        members: Vec::new(),
+    };
+
+    let order = case
+        .record_writer_order(async {
+            let ((walked, committed), claimed) = together(
+                together(case.walk_result(walk), case.graph.commit_nar(commit)),
+                case.graph.claim_cluster(claim),
+            )
+            .await;
+            walked.expect("the batch is written");
+            committed.expect("the NAR is committed");
+            claimed.expect("the cluster claim is written");
+        })
+        .await;
+
+    assert_eq!(order, ["record", "commit_nar", "claim_cluster"]);
+    assert!(case.output_stored(A, "out").await, "cached_path(A) stored");
+    case.zero_drift("after the cluster claim").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn m04_a_batch_and_a_commit_queued_together_see_each_other_after_the_flush() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
@@ -1976,7 +2012,12 @@ async fn m_a_failing_claim_batch_does_not_undo_the_output_reports_of_the_same_fl
         B_OUT,
     )
     .cached_output(B);
-    let case = Case::start(queued_build(queued_build(building, C, C_OUT), D, D_OUT)).await;
+    let case = Case::start(queued_build(
+        queued_build(queued_build(building, C, C_OUT), D, D_OUT),
+        Z,
+        Z_OUT,
+    ))
+    .await;
     let open_of_b = case.open_assignment(B).await.expect("a dispatch");
     let report = QueuedBuildOutput {
         shared_build: case.sb(B).await.id,
@@ -1985,27 +2026,43 @@ async fn m_a_failing_claim_batch_does_not_undo_the_output_reports_of_the_same_fl
         metrics: None,
         substituted: false,
     };
-    let good = case.make_build_claim(e1, C, None).await;
+    let first_good = case.make_build_claim(e1, C, None).await;
     let mut failing = case.make_build_claim(e1, D, None).await;
     failing.dispatch_row.id = open_of_b.id;
-    let (w1, w2) = (
+    let second_good = case.make_build_claim(e1, Z, None).await;
+    let (w1, w2, w3) = (
         case.db.ensure_open_worker_connection_id("w1").await,
         case.db.ensure_open_worker_connection_id("w2").await,
+        case.db.ensure_open_worker_connection_id("w3").await,
     );
+    case.sql(NOTE_TRANSACTIONS).await;
 
-    let (good, failing, reported) = tokio::join!(
-        case.graph.claim_build_batch("w1", w1, vec![good]),
+    let (first_good, failing, second_good, reported) = tokio::join!(
+        case.graph.claim_build_batch("w1", w1, vec![first_good]),
         case.graph.claim_build_batch("w2", w2, vec![failing]),
+        case.graph.claim_build_batch("w3", w3, vec![second_good]),
         case.graph.queue_build_output(report),
     );
 
-    let good = good.expect("the claims of w1 are written").results;
-    assert_eq!(good, [BuildClaimResult::Claimed], "claims of w1");
-    assert!(failing.is_err(), "w2 gets the error: {failing:?}");
+    for (worker, result) in [("w1", first_good), ("w3", second_good)] {
+        let results = result.expect("the claims are written").results;
+        assert_eq!(results, [BuildClaimResult::Claimed], "claims of {worker}");
+    }
+    assert!(failing.is_err(), "w2 alone gets the error: {failing:?}");
     reported.expect("the build output report is written");
+    let claim_transactions: BTreeSet<String> = transactions_writing(&case, "dispatched_job")
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(
+        claim_transactions.len(),
+        1,
+        "the claims of w1 and w3 commit in one transaction"
+    );
     assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
     assert_eq!(case.status(C).await, BuildStatus::Building, "sb(C)");
     assert_eq!(case.status(D).await, BuildStatus::Queued, "sb(D)");
+    assert_eq!(case.status(Z).await, BuildStatus::Building, "sb(Z)");
     case.finish().await;
 }
 

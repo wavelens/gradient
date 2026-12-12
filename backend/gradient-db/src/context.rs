@@ -71,6 +71,16 @@ impl ProbeRequests {
         }
     }
 
+    pub fn staged_derivation_count(&self) -> usize {
+        self.staged.as_ref().map_or(0, |staged| lock(staged).len())
+    }
+
+    pub fn truncate_staged_derivations(&self, count: usize) {
+        if let Some(staged) = &self.staged {
+            lock(staged).truncate(count);
+        }
+    }
+
     pub fn publish(&self) {
         if let Some(staged) = &self.staged {
             let derivations = std::mem::take(&mut *lock(staged));
@@ -151,6 +161,19 @@ impl DependencyOutputPublishRequests {
         Self {
             staged: None,
             ..self.clone()
+        }
+    }
+
+    pub fn clone_staged_signing_request(&self) -> DependencyOutputSigningRequest {
+        self.staged
+            .as_ref()
+            .map(|staged| lock(staged).clone())
+            .unwrap_or_default()
+    }
+
+    pub fn restore_signing_request(&self, request: DependencyOutputSigningRequest) {
+        if let Some(staged) = &self.staged {
+            *lock(staged) = request;
         }
     }
 
@@ -346,6 +369,36 @@ impl DbMemory {
             ..self.clone()
         }
     }
+
+    pub fn staged_memory_copy(&self) -> SavepointStagedMemory {
+        SavepointStagedMemory {
+            staged_startable_moves: self.startable_set.staged_moves(),
+            probe_derivation_count: self.probe_requests.staged_derivation_count(),
+            dependency_change_count: self.derivation_dependencies.staged_change_count(),
+            dependency_output_signing_request: self
+                .dependency_output_publish_requests
+                .clone_staged_signing_request(),
+        }
+    }
+
+    pub fn restore_staged_memory(&self, copy: SavepointStagedMemory) {
+        self.startable_set
+            .restore_staged_moves(copy.staged_startable_moves);
+        self.probe_requests
+            .truncate_staged_derivations(copy.probe_derivation_count);
+        self.derivation_dependencies
+            .truncate_staged_changes(copy.dependency_change_count);
+        self.dependency_output_publish_requests
+            .restore_signing_request(copy.dependency_output_signing_request);
+    }
+}
+
+#[derive(Debug)]
+pub struct SavepointStagedMemory {
+    staged_startable_moves: crate::scheduling::startable_set::StartableMoves,
+    probe_derivation_count: usize,
+    dependency_change_count: usize,
+    dependency_output_signing_request: DependencyOutputSigningRequest,
 }
 
 #[derive(Clone, Debug)]
