@@ -132,15 +132,15 @@ async fn output_sizes_by_drv_from_best_ranked_copy_in_any_cache<C: ConnectionTra
     drv_ids: &[DerivationId],
 ) -> Result<HashMap<DerivationId, i64>, DbErr> {
     let outputs = load_derivation_outputs_for_derivation_ids_in_chunks(db, drv_ids).await?;
-    let complete_derivation_sizes = sum_complete_nar_sizes(&outputs);
-    if !complete_derivation_sizes.is_empty() {
-        graph.store_output_sizes(&complete_derivation_sizes);
-    }
     let copies = get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash(
         db,
         &distinct_output_hashes_without_nar_size(&outputs),
     )
     .await?;
+    let complete_derivation_sizes = sum_complete_nar_sizes(&outputs, &copies);
+    if !complete_derivation_sizes.is_empty() {
+        graph.store_output_sizes(&complete_derivation_sizes);
+    }
 
     Ok(
         sum_output_sizes_per_derivation_from_output_rows_and_copy_size_by_store_path_hash(
@@ -149,11 +149,17 @@ async fn output_sizes_by_drv_from_best_ranked_copy_in_any_cache<C: ConnectionTra
     )
 }
 
-fn sum_complete_nar_sizes(outputs: &[MDerivationOutput]) -> Vec<(DerivationId, i64)> {
+fn sum_complete_nar_sizes(
+    outputs: &[MDerivationOutput],
+    copies: &HashMap<String, MCachedPath>,
+) -> Vec<(DerivationId, i64)> {
     let mut sizes: HashMap<DerivationId, Option<i64>> = HashMap::new();
     for output in outputs {
+        let copy_size = || Some(copies.get(output.hash.as_ref()?)?.nar_size);
         let size = sizes.entry(output.derivation).or_insert(Some(0));
-        *size = size.zip(output.nar_size).map(|(sum, bytes)| sum + bytes);
+        *size = size
+            .zip(output.nar_size.or_else(copy_size))
+            .map(|(sum, bytes)| sum + bytes);
     }
     sizes
         .into_iter()
@@ -587,10 +593,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_output_without_a_stored_size_is_not_cached() {
+    fn size_fixture(copies: Vec<MCachedPath>) -> SizeFixture {
         let [root, dependency] = std::array::from_fn(|_| DerivationId::now_v7());
-        let fixture = SizeFixture {
+        SizeFixture {
             roots: vec![root],
             edges: vec![(root, dependency)],
             outputs: vec![
@@ -598,27 +603,48 @@ mod tests {
                 derivation_output(dependency, "dev", Some(5)),
                 derivation_output(dependency, "out", None),
             ],
-            copies: vec![MCachedPath {
-                hash: "out".into(),
-                nar_size: 40,
-                ..Default::default()
-            }],
-        };
-        let graph = graph_of(&fixture);
-        let db = mock_with_outputs(mock_db(), &fixture.outputs, &fixture.copies).into_connection();
+            copies,
+        }
+    }
 
-        let sizes = transitive_closure_sizes(&db, &graph, &[root])
+    async fn compute_sizes_and_cached_outputs(
+        fixture: &SizeFixture,
+    ) -> (HashMap<DerivationId, i64>, Vec<Option<i64>>) {
+        let graph = graph_of(fixture);
+        let db = mock_with_outputs(mock_db(), &fixture.outputs, &fixture.copies)
+            .append_query_results([Vec::<MCachedPath>::new()])
+            .into_connection();
+        let sizes = transitive_closure_sizes(&db, &graph, &fixture.roots)
             .await
             .unwrap();
+        let cached = [fixture.roots[0], fixture.edges[0].1]
+            .map(|derivation| graph.cached_output_bytes(derivation))
+            .to_vec();
+        (sizes, cached)
+    }
 
-        assert_eq!(sizes, HashMap::from([(root, 46)]));
-        assert_eq!(
-            (
-                graph.cached_output_bytes(root),
-                graph.cached_output_bytes(dependency)
-            ),
-            (Some(1), None)
-        );
+    #[tokio::test]
+    async fn an_output_size_from_a_stored_copy_is_cached() {
+        let fixture = size_fixture(vec![MCachedPath {
+            hash: "out".into(),
+            nar_size: 40,
+            ..Default::default()
+        }]);
+
+        let (sizes, cached) = compute_sizes_and_cached_outputs(&fixture).await;
+
+        assert_eq!(sizes, HashMap::from([(fixture.roots[0], 46)]));
+        assert_eq!(cached, vec![Some(1), Some(45)]);
+    }
+
+    #[tokio::test]
+    async fn an_output_without_any_size_is_not_cached() {
+        let fixture = size_fixture(Vec::new());
+
+        let (sizes, cached) = compute_sizes_and_cached_outputs(&fixture).await;
+
+        assert_eq!(sizes, HashMap::from([(fixture.roots[0], 6)]));
+        assert_eq!(cached, vec![Some(1), None]);
     }
 
     #[tokio::test]

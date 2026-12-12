@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
@@ -195,6 +196,33 @@ async fn u02_two_substitute_misses_in_the_same_evaluation_give_the_passthrough_u
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 2, 0, 1, 0], "after 2: counters(E1)");
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn exhausted_substitute_misses_drop_the_cached_output_size() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(pass(e1).evaluation_status(EvaluationStatus::Building)).await;
+    let a = case.db.id_of(A).await;
+    let graph = &case.ctx.memory.derivation_dependencies;
+    graph.add_derivations(
+        None,
+        &[EvaluationDerivation {
+            id: a,
+            hash: a.to_string(),
+            name: "a".into(),
+            drv_file_reported: true,
+            build_dependency_ids: Vec::new(),
+        }],
+    );
+    graph.store_output_sizes(&[(a, 5)]);
+
+    substitute_miss(&case, e1).await;
+    assert_eq!(graph.cached_output_bytes(a), Some(5), "after 1");
+    substitute_miss(&case, e1).await;
+
+    assert_eq!(case.output_of(A, "out").await.nar_size, None, "after 2");
+    assert_eq!(graph.cached_output_bytes(a), None, "after 2");
     case.finish().await;
 }
 

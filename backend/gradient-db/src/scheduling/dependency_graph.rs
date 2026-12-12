@@ -69,6 +69,10 @@ impl DependencyGraph {
         self.apply_or_buffer_change(PendingGraphChange::StoreOutputSizes(sizes.to_vec()));
     }
 
+    pub fn clear_output_sizes(&self, derivations: &[DerivationId]) {
+        self.apply_or_buffer_change(PendingGraphChange::ClearOutputSizes(derivations.to_vec()));
+    }
+
     pub fn reachable_build_derivations(
         &self,
         build: DerivationId,
@@ -227,6 +231,7 @@ enum PendingGraphChange {
     AddDerivations(Option<EvaluationId>, Vec<DerivationToInsert>),
     DerivationsRemoved(Vec<DerivationId>),
     StoreOutputSizes(Vec<(DerivationId, i64)>),
+    ClearOutputSizes(Vec<DerivationId>),
 }
 
 struct DerivationToInsert {
@@ -330,13 +335,22 @@ impl GraphSlots {
             }
             PendingGraphChange::StoreOutputSizes(sizes) => {
                 for (derivation, bytes) in sizes {
-                    if let Some(&slot) = self.slot_by_derivation.get(&derivation)
-                        && let Some(node) = &mut self.derivation_slots[slot as usize]
-                    {
-                        node.final_output_size_bytes = Some(bytes);
-                    }
+                    self.set_final_output_size(derivation, Some(bytes));
                 }
             }
+            PendingGraphChange::ClearOutputSizes(derivations) => {
+                for derivation in derivations {
+                    self.set_final_output_size(derivation, None);
+                }
+            }
+        }
+    }
+
+    fn set_final_output_size(&mut self, derivation: DerivationId, bytes: Option<i64>) {
+        if let Some(&slot) = self.slot_by_derivation.get(&derivation)
+            && let Some(node) = &mut self.derivation_slots[slot as usize]
+        {
+            node.final_output_size_bytes = bytes;
         }
     }
 

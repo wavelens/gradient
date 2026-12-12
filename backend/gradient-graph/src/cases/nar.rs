@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use gradient_db::graph::closure::transitive_closure_sizes;
+use gradient_db::scheduling::dependency_graph::{DependencyGraph, EvaluationDerivation};
 use gradient_entity::build::BuildStatus::{Building, Completed, Created, Queued, Skipped};
 use gradient_entity::build_attempt::AttemptOutcome;
 use gradient_entity::cached_path;
@@ -166,6 +168,37 @@ async fn n01_committing_the_output_of_a_completed_leaf_makes_it_fetchable_and_qu
     let counters = case.counters(e1).await;
     assert_eq!(counters, [2, 1, 0, 1, 0], "after 1: counters(E1)");
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_nar_commit_stores_its_size_and_the_next_admission_caches_it() {
+    let e1 = EvaluationId::now_v7();
+    let seed = chain(e1).derivation(B).build_status(Completed);
+    let case = Case::start_with_unstored_outputs(seed, 1).await;
+    let (a, b) = (case.db.id_of(A).await, case.db.id_of(B).await);
+    let graph = DependencyGraph::default();
+    let in_memory = |id, build_dependency_ids| EvaluationDerivation {
+        id,
+        hash: id.to_string(),
+        name: "d".into(),
+        drv_file_reported: true,
+        build_dependency_ids,
+    };
+    graph.add_derivations(None, &[in_memory(a, vec![b]), in_memory(b, Vec::new())]);
+    let nar_size = gradient_storage::compress_nar_bytes_and_verify_stream(b"fh").nar_size() as i64;
+
+    case.commit_nar(with_verified_content_from_nar_bytes(
+        commit_of(B_OUT, "b", &[]),
+        b"fh",
+    ))
+    .await;
+    transitive_closure_sizes(&case.db.connection(), &graph, &[a])
+        .await
+        .unwrap();
+
+    assert_eq!(case.output_of(B, "out").await.nar_size, Some(nar_size));
+    assert_eq!(graph.cached_output_bytes(b), Some(nar_size));
     case.finish().await;
 }
 

@@ -55,9 +55,12 @@ pub(crate) async fn commit(
         "NarCommit must run inside a transaction: the complete-closure endpoint it decides from and the shared build locks it takes are only held under one",
     )?;
 
-    let producers =
-        gradient_db::graph::reachability::lock_producers_of_hashes(txn, &[sp.hash().to_owned()])
-            .await?;
+    let producers = gradient_db::graph::reachability::lock_producers_and_record_nar_sizes(
+        txn,
+        &[sp.hash().to_owned()],
+        &[c.computed_nar_size().unwrap_or(-1)],
+    )
+    .await?;
     let upserted = upsert_cached_path(db, sp.hash(), sp.name(), c, existing_object_keys).await?;
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, from_ref(&upserted)).await?;
     let (created, was_backed) = (upserted.created, upserted.was_backed);
@@ -158,8 +161,14 @@ pub(crate) async fn commit_batch(
         anyhow::bail!("a NAR batch commits each path once");
     }
 
-    let recounted =
-        gradient_db::graph::reachability::lock_producers_of_hashes(txn, &hashes).await?;
+    let nar_sizes: Vec<i64> = commits
+        .iter()
+        .map(|c| c.computed_nar_size().unwrap_or(-1))
+        .collect();
+    let recounted = gradient_db::graph::reachability::lock_producers_and_record_nar_sizes(
+        txn, &hashes, &nar_sizes,
+    )
+    .await?;
     let upserted = upsert_cached_paths(db, commits, &paths, existing_object_keys).await?;
     queue_cached_paths_for_store_import(db, ctx.config.nar_store_kind, &upserted).await?;
     let references: Vec<Vec<String>> = upserted

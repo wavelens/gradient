@@ -138,6 +138,15 @@ pub struct NarCommit {
 }
 
 impl NarCommit {
+    pub fn computed_nar_size(&self) -> Option<i64> {
+        match &self.content {
+            NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts) => {
+                i64::try_from(facts.nar_size()).ok()
+            }
+            NarCommitContent::ExistingServerVerifiedCachedPathId(_) => None,
+        }
+    }
+
     pub fn content_address(&self) -> Option<&str> {
         self.ca.as_deref().filter(|ca| !ca.is_empty())
     }

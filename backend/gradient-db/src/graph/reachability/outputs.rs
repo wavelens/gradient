@@ -48,7 +48,7 @@ pub async fn producers_of_hashes<C: ConnectionTrait>(
     db: &C,
     hashes: &[String],
 ) -> Result<Vec<DerivationId>, DbErr> {
-    query_distinct_producer_derivation_ids_for_hashes(db, &PRODUCERS_OF_HASHES, hashes).await
+    query_distinct_producer_derivation_ids_for_hashes(db, &PRODUCERS_OF_HASHES, hashes, []).await
 }
 
 pub async fn producers_of_hashes_with_output_not_in_shared_build_unneeded_outputs<
@@ -61,6 +61,7 @@ pub async fn producers_of_hashes_with_output_not_in_shared_build_unneeded_output
         db,
         &PRODUCERS_OF_HASHES_WITHOUT_UNNEEDED_OUTPUTS,
         hashes,
+        [],
     )
     .await
 }
@@ -82,20 +83,54 @@ pub async fn lock_producers_of_hashes<C: ConnectionTrait>(
     db: &C,
     hashes: &[String],
 ) -> Result<Vec<DerivationId>, DbErr> {
-    query_distinct_producer_derivation_ids_for_hashes(db, &LOCK_PRODUCERS_OF_HASHES, hashes).await
+    query_distinct_producer_derivation_ids_for_hashes(db, &LOCK_PRODUCERS_OF_HASHES, hashes, [])
+        .await
+}
+
+fn lock_producers_and_fill_nar_size_sql() -> String {
+    let (with, filter) = crate::graph::shared_build_guard::producer_filter("$1");
+    format!(
+        "WITH {with}, filled AS (UPDATE derivation_output o SET nar_size = v.nar_size \
+         FROM unnest($1::text[], $2::bigint[]) AS v(hash, nar_size) \
+         WHERE o.hash = v.hash AND o.nar_size IS NULL AND v.nar_size >= 0 AND {filter}) \
+         SELECT DISTINCT o.derivation FROM derivation_output o \
+         WHERE o.hash = ANY($1) AND {filter}"
+    )
+}
+
+crate::sql_fn! {
+    LOCK_PRODUCERS_OF_HASHES_AND_SET_NAR_SIZES = lock_producers_and_fill_nar_size_sql,
+        params = [CachedPathHashes(64), Ints(-1, 64)];
+}
+
+pub async fn lock_producers_and_record_nar_sizes<C: ConnectionTrait>(
+    db: &C,
+    hashes: &[String],
+    nar_sizes: &[i64],
+) -> Result<Vec<DerivationId>, DbErr> {
+    query_distinct_producer_derivation_ids_for_hashes(
+        db,
+        &LOCK_PRODUCERS_OF_HASHES_AND_SET_NAR_SIZES,
+        hashes,
+        [nar_sizes.to_vec().into()],
+    )
+    .await
 }
 
 async fn query_distinct_producer_derivation_ids_for_hashes<C: ConnectionTrait>(
     db: &C,
     query: &crate::sql::Query,
     hashes: &[String],
+    extra_query_values: impl IntoIterator<Item = Value>,
 ) -> Result<Vec<DerivationId>, DbErr> {
     if hashes.is_empty() {
         return Ok(Vec::new());
     }
 
     let rows = db
-        .query_all_raw(query.bind([hashes.to_vec().into()]))
+        .query_all_raw(
+            query.bind(std::iter::once(hashes.to_vec().into()).chain(extra_query_values)),
+        )
         .await?;
 
     Ok(rows

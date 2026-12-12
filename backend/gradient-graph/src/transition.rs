@@ -1110,6 +1110,9 @@ async fn exhaust_substitution(
     )
     .await
     .context("clear the outputs' upstream record")?;
+    ctx.memory
+        .derivation_dependencies
+        .clear_output_sizes(&[shared_build.derivation]);
 
     let mut changes = vec![gradient_db::status::TransitionChange {
         derivation: shared_build.derivation,
