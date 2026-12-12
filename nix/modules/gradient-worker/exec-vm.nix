@@ -53,7 +53,7 @@ in {
         export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.iproute2 pkgs.util-linux ]}
         ${guestFilter.persistentReloadRules {
           tapAddressDir = "/run/gradient-guest-tap-addresses";
-          rulesetPath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilter.nftablesRuleset;
+          rulesetPath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilter.nftRuleset;
         }}
       '';
     in {
