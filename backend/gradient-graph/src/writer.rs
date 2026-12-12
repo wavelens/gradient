@@ -78,6 +78,7 @@ pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
+pub(crate) const MAX_SKIPPED_BUILDS_PER_RECHECK: usize = 500;
 const GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 4;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
@@ -296,9 +297,11 @@ impl Actor for GraphWriter {
                 GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
                 &[],
             );
-        ctx.memory.skipped_builds = Default::default();
+        let (graph_writer_skips, record_writer_skips) =
+            gradient_db::context::TransactionSkippedBuilds::new_skipped_build_pair();
+        ctx.memory.skipped_builds = graph_writer_skips;
         let mut record_writer_ctx = ctx.clone();
-        record_writer_ctx.memory.skipped_builds = Default::default();
+        record_writer_ctx.memory.skipped_builds = record_writer_skips;
         let pending_work = PendingWork::default();
         let (evaluation_record_writer, _) = Actor::spawn_linked(
             None,
@@ -502,7 +505,13 @@ fn handle_graph_message(
                 let _ = reply.send(result);
             }
             GraphMsg::RecheckWantedFromSkipped(derivations) => {
-                recheck_skipped_builds(&st.ctx, st.health.as_deref(), &derivations).await;
+                let skipped_builds_after_limit =
+                    recheck_skipped_builds(&st.ctx, st.health.as_deref(), derivations).await;
+                if !skipped_builds_after_limit.is_empty() {
+                    myself.send_message(GraphMsg::RecheckWantedFromSkipped(
+                        skipped_builds_after_limit,
+                    ))?;
+                }
             }
         }
         queue_skipped_builds_for_recheck(st)?;
@@ -770,18 +779,26 @@ fn queue_skipped_builds_for_recheck(st: &GraphState) -> Result<(), ActorProcessi
 pub(crate) async fn recheck_skipped_builds(
     ctx: &DbContext,
     health: Option<&SupervisorHealth>,
-    skipped: &[DerivationId],
-) {
+    mut skipped: Vec<DerivationId>,
+) -> Vec<DerivationId> {
+    let skipped_builds_after_limit =
+        skipped.split_off(skipped.len().min(MAX_SKIPPED_BUILDS_PER_RECHECK));
+    let mut db_without_skipped_builds = ctx.clone();
+    db_without_skipped_builds.memory.skipped_builds =
+        ctx.memory.skipped_builds.copy_with_empty_skips();
     let limits = GraphWriterTransactionLimits::for_message_kind("need_recheck");
-    let result = transact(ctx, limits, move |scoped| async move {
-        for chunk in skipped.chunks(gradient_db::IN_CHUNK_SIZE) {
+    let skipped = &skipped;
+    let result = transact(
+        &db_without_skipped_builds,
+        limits,
+        move |scoped| async move {
             let settled =
-                gradient_db::graph::can_start::update_and_settle_need(&scoped.worker_db, chunk)
+                gradient_db::graph::can_start::update_and_settle_need(&scoped.worker_db, skipped)
                     .await?;
             gradient_db::status::emit_transition_effects(&scoped, &settled.changes).await?;
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
     .await;
     record_graph_health(health, &result);
     if let Err(e) = result {
@@ -791,7 +808,7 @@ pub(crate) async fn recheck_skipped_builds(
             "The transaction failed to recheck whether the scheduler can use a skipped build again. A skipped build for a new parent can stay skipped until the next consistency check."
         );
     }
-    ctx.memory.skipped_builds.take_committed();
+    skipped_builds_after_limit
 }
 
 pub(crate) async fn record_cached_nar_added(
@@ -1752,6 +1769,7 @@ where
     Fut: Future<Output = anyhow::Result<T>>,
 {
     let budget = limits.transaction_wall_clock_time_limit;
+    let transaction_guard = ctx.memory.skipped_builds.start_transaction();
     let tx = Arc::new(ctx.worker_db.begin().await.context("begin")?);
     tx.execute_unprepared(
         &build_graph_writer_transaction_settings_sql(limits),
@@ -1805,7 +1823,7 @@ where
             derivation_dependencies.publish();
             probe_requests.publish();
             dependency_output_signing_requests.publish(&ctx.wake.run_signature_sweep_now);
-            skipped_builds.publish();
+            skipped_builds.publish(&transaction_guard);
             Ok(value)
         }
         Ok(Err(e)) => {

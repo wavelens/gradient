@@ -302,8 +302,16 @@ async fn write_next_queue_item(st: &mut RecordWriterState) {
             st.mark_unit_finished(&hashes, 1);
         }
         RecordWriteJob::RecheckWantedFromSkipped(skipped) => {
-            recheck_skipped_builds(&st.ctx, st.health.as_deref(), &skipped).await;
-            st.mark_unit_finished(&hashes, 1);
+            let skipped_builds_after_limit =
+                recheck_skipped_builds(&st.ctx, st.health.as_deref(), skipped).await;
+            if skipped_builds_after_limit.is_empty() {
+                st.mark_unit_finished(&hashes, 1);
+            } else {
+                st.queue
+                    .push_front(RecordWriteJob::RecheckWantedFromSkipped(
+                        skipped_builds_after_limit,
+                    ));
+            }
         }
     }
 }

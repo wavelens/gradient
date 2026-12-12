@@ -8,6 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Notify, mpsc};
 
@@ -104,13 +105,88 @@ impl ProbeRequests {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct WriterTransactionCount {
+    active_transaction_count: AtomicUsize,
+    finished_transaction_count: AtomicU64,
+}
+
+pub struct WriterTransactionGuard {
+    writer_transaction_counts: Arc<WriterTransactionCount>,
+    other_writer_counts_at_start: Option<(Arc<WriterTransactionCount>, u64)>,
+}
+
+impl WriterTransactionGuard {
+    fn other_writer_overlapped(&self) -> bool {
+        self.other_writer_counts_at_start
+            .as_ref()
+            .is_some_and(|(other, finished_at_start)| {
+                other.active_transaction_count.load(Ordering::SeqCst) > 0
+                    || other.finished_transaction_count.load(Ordering::SeqCst) != *finished_at_start
+            })
+    }
+}
+
+impl Drop for WriterTransactionGuard {
+    fn drop(&mut self) {
+        let counts = &self.writer_transaction_counts;
+        counts
+            .finished_transaction_count
+            .fetch_add(1, Ordering::SeqCst);
+        counts
+            .active_transaction_count
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TransactionSkippedBuilds {
     staged: Option<Arc<Mutex<Vec<DerivationId>>>>,
     committed: Arc<Mutex<Vec<DerivationId>>>,
+    writer_transaction_counts: Arc<WriterTransactionCount>,
+    other_writer_transactions: Option<Arc<WriterTransactionCount>>,
 }
 
 impl TransactionSkippedBuilds {
+    pub fn new_skipped_build_pair() -> (Self, Self) {
+        let (first, second) = (
+            Arc::<WriterTransactionCount>::default(),
+            Arc::<WriterTransactionCount>::default(),
+        );
+        (
+            Self {
+                writer_transaction_counts: Arc::clone(&first),
+                other_writer_transactions: Some(Arc::clone(&second)),
+                ..Self::default()
+            },
+            Self {
+                writer_transaction_counts: second,
+                other_writer_transactions: Some(first),
+                ..Self::default()
+            },
+        )
+    }
+
+    pub fn copy_with_empty_skips(&self) -> Self {
+        Self {
+            committed: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    pub fn start_transaction(&self) -> WriterTransactionGuard {
+        self.writer_transaction_counts
+            .active_transaction_count
+            .fetch_add(1, Ordering::SeqCst);
+        WriterTransactionGuard {
+            writer_transaction_counts: Arc::clone(&self.writer_transaction_counts),
+            other_writer_counts_at_start: self.other_writer_transactions.as_ref().map(|other| {
+                let finished = other.finished_transaction_count.load(Ordering::SeqCst);
+                (Arc::clone(other), finished)
+            }),
+        }
+    }
+
     pub fn add(&self, derivations: impl IntoIterator<Item = DerivationId>) {
         if let Some(staged) = &self.staged {
             lock(staged).extend(derivations);
@@ -141,10 +217,12 @@ impl TransactionSkippedBuilds {
         }
     }
 
-    pub fn publish(&self) {
+    pub fn publish(&self, transaction: &WriterTransactionGuard) {
         if let Some(staged) = &self.staged {
             let skipped = std::mem::take(&mut *lock(staged));
-            lock(&self.committed).extend(skipped);
+            if transaction.other_writer_overlapped() {
+                lock(&self.committed).extend(skipped);
+            }
         }
     }
 
@@ -659,6 +737,47 @@ impl DbContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn publish_skipped_build(
+        writer: &TransactionSkippedBuilds,
+        transaction: &WriterTransactionGuard,
+    ) {
+        let staged = writer.staged();
+        staged.add([DerivationId::now_v7()]);
+        staged.publish(transaction);
+    }
+
+    #[test]
+    fn a_skip_is_handed_over_only_when_a_transaction_of_the_other_writer_overlapped() {
+        let (graph, record) = TransactionSkippedBuilds::new_skipped_build_pair();
+
+        let alone = graph.start_transaction();
+        publish_skipped_build(&graph, &alone);
+        drop(alone);
+        let earlier = record.start_transaction();
+        drop(earlier);
+        let after_other_finished = graph.start_transaction();
+        publish_skipped_build(&graph, &after_other_finished);
+        drop(after_other_finished);
+        assert!(graph.take_committed().is_empty());
+
+        let other_open = record.start_transaction();
+        let while_other_open = graph.start_transaction();
+        publish_skipped_build(&graph, &while_other_open);
+        drop(while_other_open);
+        assert_eq!(graph.take_committed().len(), 1);
+
+        let other_finishes_during = graph.start_transaction();
+        drop(other_open);
+        publish_skipped_build(&graph, &other_finishes_during);
+        drop(other_finishes_during);
+        assert_eq!(graph.take_committed().len(), 1);
+
+        let unpaired = TransactionSkippedBuilds::default();
+        let transaction = unpaired.start_transaction();
+        publish_skipped_build(&unpaired, &transaction);
+        assert!(unpaired.take_committed().is_empty());
+    }
 
     #[tokio::test]
     async fn an_evaluation_stays_held_for_other_instances_until_its_last_hold_drops() {

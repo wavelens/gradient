@@ -29,7 +29,8 @@ use crate::messages::{
 };
 use crate::test_ctx::Batch;
 use crate::writer::{
-    CLAIM_TRANSACTION_KIND, GraphMsg, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
+    CLAIM_TRANSACTION_KIND, GraphMsg, MAX_SKIPPED_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE,
+    WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(2);
@@ -303,6 +304,31 @@ async fn w_an_evaluation_abort_behind_a_batch_aborts_the_builds_of_that_batch() 
             "sb({path}) is {status:?}"
         );
     }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_recheck_keeps_the_skips_that_earlier_transactions_committed() {
+    let case = Case::start(shape()).await;
+    let (graph_writer, record_writer) =
+        gradient_db::context::TransactionSkippedBuilds::new_skipped_build_pair();
+    let mut ctx = case.ctx.clone();
+    ctx.memory.skipped_builds = graph_writer;
+    let earlier = DerivationId::now_v7();
+    let record_writer_transaction = record_writer.start_transaction();
+    let transaction = ctx.memory.skipped_builds.start_transaction();
+    let staged = ctx.memory.skipped_builds.staged();
+    staged.add([earlier]);
+    staged.publish(&transaction);
+    drop((transaction, record_writer_transaction));
+    let rechecked: Vec<DerivationId> = (0..=MAX_SKIPPED_BUILDS_PER_RECHECK)
+        .map(|_| DerivationId::now_v7())
+        .collect();
+
+    let after_limit = recheck_skipped_builds(&ctx, None, rechecked.clone()).await;
+
+    assert_eq!(after_limit, rechecked[MAX_SKIPPED_BUILDS_PER_RECHECK..]);
+    assert_eq!(ctx.memory.skipped_builds.take_committed(), [earlier]);
     case.finish().await;
 }
 
