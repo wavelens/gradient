@@ -99,11 +99,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_table_that_grew_by_half_is_left_alone() {
+    async fn a_table_with_more_changes_than_the_floor_but_fewer_than_its_analysed_rows_is_left_alone()
+     {
         let db = TestDatabase::create().await;
         insert_derivations(&db, 1..=2000).await;
         db.execute("ANALYZE derivation").await;
-        insert_derivations(&db, 2001..=3000).await;
+        insert_derivations(&db, 2001..=3500).await;
 
         let analysed = analyze_outdated_tables(&db.connection()).await.unwrap();
 

@@ -300,23 +300,27 @@ pub(crate) async fn read_counters_now(
         .scalar(stats, [database.into()], "transactions")
         .await?;
     let snapshot = snapshot_through(stats, database).await?;
-    let totals = snapshot.statement_totals_by_query.values();
-    let counts_to_subtract = counting_connection.harness_transaction_count()
-        + sum_planner_stats_refresh_calls(&snapshot);
-    Ok(DatabaseCounters {
-        transactions: transactions - counts_to_subtract,
-        statements: totals.clone().map(|total| total.calls).sum::<i64>() - counts_to_subtract,
-        statement_execution_ms: totals.map(|total| total.total_ms).sum(),
-    })
-}
-
-fn sum_planner_stats_refresh_calls(snapshot: &StatementSnapshot) -> i64 {
-    snapshot
+    let (refresh_statement_totals, measured_statement_totals): (Vec<_>, Vec<_>) = snapshot
         .statement_totals_by_query
         .iter()
-        .filter(|(query, _)| is_planner_statistics_refresh_query(query))
+        .partition(|(query, _)| is_planner_statistics_refresh_query(query));
+    let status_poll_commits = counting_connection.harness_transaction_count();
+    let refresh_transaction_totals: i64 = refresh_statement_totals
+        .iter()
         .map(|(_, total)| total.calls)
-        .sum()
+        .sum();
+    Ok(DatabaseCounters {
+        transactions: transactions - status_poll_commits - refresh_transaction_totals,
+        statements: measured_statement_totals
+            .iter()
+            .map(|(_, total)| total.calls)
+            .sum::<i64>()
+            - status_poll_commits,
+        statement_execution_ms: measured_statement_totals
+            .iter()
+            .map(|(_, total)| total.total_ms)
+            .sum(),
+    })
 }
 
 async fn snapshot_through(
@@ -806,9 +810,10 @@ mod tests {
         assert_eq!(
             (
                 after.transactions - before.transactions,
-                after.statements - before.statements
+                after.statements - before.statements,
+                after.statement_execution_ms - before.statement_execution_ms
             ),
-            (0, 0)
+            (0, 0, 0.0)
         );
         db.finish().await;
     }
