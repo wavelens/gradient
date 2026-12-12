@@ -17,6 +17,11 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::EvaluationId;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
 use gradient_fixtures::shape::{Shape, shape};
+use gradient_storage::UploadedStorePathAndContentAddress;
+use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
+use harmonia_store_content_address::ContentAddress;
+use harmonia_store_path::StorePathSet;
+use harmonia_utils_hash::{Hash, Sha256};
 use sea_orm::sea_query::LockType;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 
@@ -26,7 +31,7 @@ use super::{
     commit_of, drv, drv_nar, nar, reported_output, together, transactions_writing, with_attr,
     with_output, with_verified_content_from_nar_bytes,
 };
-use crate::messages::{NarCommit, QueuedBuildOutput, StoredContentProducer};
+use crate::messages::{NarCommit, NarCommitContent, QueuedBuildOutput, StoredContentProducer};
 use crate::test_ctx::Batch;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
@@ -630,6 +635,55 @@ async fn n12_a_path_nobody_produces_is_stored_without_edges_and_marks_no_output(
     assert!(!report.created, "after 2: report.created");
     let row = case.cached_path(SOURCE).await;
     assert_eq!(row, stored, "after 2: row unchanged");
+    case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_server_computed_commit_of_a_stored_unverified_variant_marks_its_store_path_server_computed()
+ {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let contents = b"source";
+    let nar_bytes = gradient_util::nar::single_file_nar(contents, false);
+    let content_address = ContentAddress::Flat(Hash::SHA256(Sha256::digest(contents)));
+    let store_path = format!(
+        "/nix/store/{}",
+        path_for("source", &content_address, &StorePathSet::new()).unwrap()
+    );
+    let hash = &store_path["/nix/store/".len()..][..32];
+    let unverified = NarCommit {
+        store_path: store_path.clone(),
+        ca: Some(content_address.to_string()),
+        ..with_verified_content_from_nar_bytes(nar(SOURCE, "source"), &nar_bytes)
+    };
+
+    let first = case.commit_nar(unverified.clone()).await;
+
+    assert!(first.created, "after 1: report.created");
+    assert!(!case.cached_path(hash).await.server_computed_store_path);
+    let (_, facts) = gradient_storage::compress_nar_and_compute_hashes_and_sizes(
+        &nar_bytes,
+        &[],
+        UploadedStorePathAndContentAddress {
+            store_path: &store_path,
+            content_address: Some(content_address),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(facts.server_computed_store_path());
+
+    let second = case
+        .commit_nar(NarCommit {
+            content: NarCommitContent::ServerComputedNarAndCompressedFileHashesAndSizes(facts),
+            ..unverified
+        })
+        .await;
+
+    assert!(!second.created, "after 2: report.created");
+    assert_eq!(second.cached_path, first.cached_path);
+    assert!(case.cached_path(hash).await.server_computed_store_path);
     case.zero_drift("step 2").await;
     case.finish().await;
 }

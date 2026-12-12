@@ -6,7 +6,7 @@
 
 use sea_orm::{ConnectionTrait, DbErr};
 
-pub const REFRESHED_TABLE_NAMES: [&str; 9] = [
+pub const REFRESHED_TABLE_NAMES: [&str; 11] = [
     "derivation",
     "derivation_dependency",
     "derivation_output",
@@ -16,6 +16,8 @@ pub const REFRESHED_TABLE_NAMES: [&str; 9] = [
     "dispatched_job",
     "build_attempt",
     "cached_path",
+    "cached_path_signature",
+    "store_path_content_producer",
 ];
 
 const MIN_CHANGED_ROWS_SINCE_ANALYZE: i64 = 1000;
@@ -26,7 +28,7 @@ crate::sql! {
         WHERE s.schemaname = current_schema() AND s.relname = ANY($1::text[]) \
           AND s.n_mod_since_analyze > greatest($2::bigint, c.reltuples) \
         ORDER BY s.relname",
-        params = [Texts("derivation", 9), Int(1000)],
+        params = [Texts("derivation", 11), Int(1000)],
         tier = Hot;
 }
 
