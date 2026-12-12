@@ -8,34 +8,34 @@
   cfg = config.services.gradient.worker;
   exec = cfg.exec;
 
-  splitCidrSubnet = subnet: let
+  splitAddressPrefix = subnet: let
     parts = lib.splitString "/" subnet;
   in {
     address = lib.head parts;
     prefixLength = lib.toInt (lib.last parts);
   };
-  subnetV4 = splitCidrSubnet exec.subnet.v4;
+  subnetV4 = splitAddressPrefix exec.subnet.v4;
   subnetV4Octets = lib.splitString "." subnetV4.address;
-  bridgeV4Address = lib.concatStringsSep "." (lib.init subnetV4Octets ++ [ (toString (lib.toInt (lib.last subnetV4Octets) + 1)) ]);
-  subnetV6 = splitCidrSubnet exec.subnet.v6;
-  bridgeIpv6Address = if lib.hasSuffix "::" subnetV6.address then subnetV6.address + "1" else lib.removeSuffix "0" subnetV6.address + "1";
+  bridgeIPv4 = lib.concatStringsSep "." (lib.init subnetV4Octets ++ [ (toString (lib.toInt (lib.last subnetV4Octets) + 1)) ]);
+  subnetV6 = splitAddressPrefix exec.subnet.v6;
+  bridgeIpv6 = if lib.hasSuffix "::" subnetV6.address then subnetV6.address + "1" else lib.removeSuffix "0" subnetV6.address + "1";
 
   guestDnsForwarder = exec.allow.network && exec.nameservers == [ ];
   hasDevice = source: lib.any (device: device.${source} != null && device.${source} != [ ]) exec.devices;
-  renderedRulesetTexts = import ./exec-guest-network-filter-nftables-ruleset-texts.nix {
+  guestFilterRules = import ./exec-guest-network-filter-nftables-ruleset-texts.nix {
     inherit lib;
     inherit (exec) bridge;
     inherit (exec.allow) allowedPrivateNetworks blockedGlobalIPv6Networks guestConnectableHostTcpPorts;
-    bridgeAddress = bridgeV4Address;
+    bridgeAddress = bridgeIPv4;
     guestDnsForwarderEnabled = guestDnsForwarder;
     execGuestHasIpv6Address = exec.subnet.v6 != null;
   };
-  nftablesServiceLoadsHostFirewall = config.networking.nftables.enable;
-  guestNftablesLoadCommand = pkgs.writeShellScript "gradient-guest-nftables-load" ''
+  nftablesLoadsHostFirewall = config.networking.nftables.enable;
+  guestNftablesLoadScript = pkgs.writeShellScript "gradient-guest-nftables-load" ''
     export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.nftables pkgs.iproute2 pkgs.util-linux ]}
-    ${renderedRulesetTexts.reloadGuestNftablesScriptTextKeepingAddressesOfRunningGuests {
+    ${guestFilterRules.reloadGuestNftablesScriptTextKeepingAddressesOfRunningGuests {
       guestTapAddressRecordDirectory = "/run/gradient-guest-tap-addresses";
-      guestNetworkFilterNftablesScriptFilePath = pkgs.writeText "gradient-guest-nftables-load.nft" renderedRulesetTexts.atomicNftablesTableReloadScriptKeepingGuestAddressSet;
+      guestNetworkFilterNftablesScriptFilePath = pkgs.writeText "gradient-guest-nftables-load.nft" guestFilterRules.atomicNftablesTableReloadScriptKeepingGuestAddressSet;
     }}
   '';
 in {
@@ -121,28 +121,28 @@ in {
 
         gradient-guest-nftables = {
           description = "nftables tables that isolate Gradient guest networks";
-          wantedBy = [ "multi-user.target" ] ++ lib.optional nftablesServiceLoadsHostFirewall "nftables.service";
-          after = lib.optional nftablesServiceLoadsHostFirewall "nftables.service";
-          partOf = lib.optional nftablesServiceLoadsHostFirewall "nftables.service";
+          wantedBy = [ "multi-user.target" ] ++ lib.optional nftablesLoadsHostFirewall "nftables.service";
+          after = lib.optional nftablesLoadsHostFirewall "nftables.service";
+          partOf = lib.optional nftablesLoadsHostFirewall "nftables.service";
           reloadIfChanged = true;
-          unitConfig = lib.mkIf nftablesServiceLoadsHostFirewall { ReloadPropagatedFrom = "nftables.service"; };
+          unitConfig = lib.mkIf nftablesLoadsHostFirewall { ReloadPropagatedFrom = "nftables.service"; };
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
             RuntimeDirectory = "gradient-guest-tap-addresses";
             RuntimeDirectoryMode = "0700";
             RuntimeDirectoryPreserve = true;
-            ExecStart = guestNftablesLoadCommand;
-            ExecReload = guestNftablesLoadCommand;
+            ExecStart = guestNftablesLoadScript;
+            ExecReload = guestNftablesLoadScript;
           };
         };
 
-        nftables = lib.mkIf (nftablesServiceLoadsHostFirewall && exec.allow.network) {
+        nftables = lib.mkIf (nftablesLoadsHostFirewall && exec.allow.network) {
           serviceConfig = let
-            guestNftablesReloadCommandsOnHostFirewallStartStop = [ "-${lib.getExe' pkgs.coreutils "timeout"} 10 ${guestNftablesLoadCommand}" ];
+            guestNftablesReloadOnHostFirewall = [ "-${lib.getExe' pkgs.coreutils "timeout"} 10 ${guestNftablesLoadScript}" ];
           in {
-            ExecStartPost = lib.mkAfter guestNftablesReloadCommandsOnHostFirewallStartStop;
-            ExecStopPost = guestNftablesReloadCommandsOnHostFirewallStartStop;
+            ExecStartPost = lib.mkAfter guestNftablesReloadOnHostFirewall;
+            ExecStopPost = guestNftablesReloadOnHostFirewall;
           };
         };
 
@@ -239,11 +239,11 @@ in {
       interfaces.${exec.bridge} = {
         macAddress = lib.mkDefault "06:47:52:00:00:01";
         ipv4.addresses = [{
-          address = bridgeV4Address;
+          address = bridgeIPv4;
           inherit (subnetV4) prefixLength;
         }];
         ipv6.addresses = lib.optional (exec.subnet.v6 != null) {
-          address = bridgeIpv6Address;
+          address = bridgeIpv6;
           inherit (subnetV6) prefixLength;
         };
       };

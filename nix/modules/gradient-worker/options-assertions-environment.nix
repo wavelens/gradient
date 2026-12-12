@@ -5,7 +5,7 @@
  */
 
 { lib, pkgs, cfg }: let
-  workerOptionPathsOnlyLinuxModuleDeclares = [
+  linuxOnlyWorkerOptionPaths = [
     [ "exec" "image" ]
     [ "exec" "devices" ]
     [ "exec" "mounts" ]
@@ -14,10 +14,10 @@
     [ "build" "cgroup" ]
   ];
 
-  projectUuidStringOptionType = lib.types.strMatching "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+  projectUuidOptionType = lib.types.strMatching "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 
   workerResourceProjectsOption = lib.mkOption {
-    type = lib.types.either (lib.types.enum [ "all" ]) (lib.types.listOf projectUuidStringOptionType);
+    type = lib.types.either (lib.types.enum [ "all" ]) (lib.types.listOf projectUuidOptionType);
     example = "all";
     description = "Projects with jobs that can use this entry: `\"all\"`, or a list of project UUIDs. This entry is not present for jobs in projects outside the list.";
   };
@@ -37,9 +37,9 @@
     };
 
     withoutEnvironment = [ [ "peers" ] [ "sshBin" ] [ "evalSubprocess" ] [ "evalDriver" ] [ "guestSupervisor" ] [ "exec" "sops" "files" ] ]
-      ++ workerOptionPathsOnlyLinuxModuleDeclares;
+      ++ linuxOnlyWorkerOptionPaths;
 
-    writtenByHand = workerOptionPathsOnlyLinuxModuleDeclares ++ [
+    writtenByHand = linuxOnlyWorkerOptionPaths ++ [
       [ "validate" ]
       [ "exec" "sops" "files" ]
       [ "peers" ]
@@ -62,7 +62,7 @@
 
   workerExecutable = lib.getExe' cfg.packages.gradient "gradient-worker";
 
-  validatedWorkerEnvironment = environment: pkgs.runCommand "gradient-worker-config-validated" {
+  checkWorkerEnvironment = environment: pkgs.runCommand "gradient-worker-config-validated" {
     # This check never opens the paths in these values, so the check doesn't wait for those builds.
     env = lib.mapAttrs (_: value: builtins.unsafeDiscardStringContext (toString value))
       (lib.filterAttrs (_: value: value != null) environment);
@@ -266,8 +266,8 @@ in {
     GRADIENT_WORKER_EXEC_SOPS_FILES = builtins.toJSON cfg.exec.sops.files;
   } // workerOptions.environment cfg // lib.mapAttrs (_: environmentValue) cfg.environmentVariables;
 
-  inherit validatedWorkerEnvironment;
+  inherit checkWorkerEnvironment;
 
   workerExecutablePath = environment:
-    if cfg.validate then "${validatedWorkerEnvironment environment}/bin/gradient-worker" else workerExecutable;
+    if cfg.validate then "${checkWorkerEnvironment environment}/bin/gradient-worker" else workerExecutable;
 }

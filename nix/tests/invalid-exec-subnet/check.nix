@@ -30,7 +30,7 @@ let
   };
 
   workerUnit = workerSystemConfig.systemd.services.gradient-worker;
-  validation = workerSharedModule.validatedWorkerEnvironment (builtins.removeAttrs workerUnit.environment [ "PATH" ]);
+  validation = workerSharedModule.checkWorkerEnvironment (builtins.removeAttrs workerUnit.environment [ "PATH" ]);
   failedValidation = pkgs.testers.testBuildFailure validation;
 in
 assert lib.hasPrefix "${validation}" workerUnit.serviceConfig.ExecStart;

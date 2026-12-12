@@ -6,8 +6,8 @@
 
 { lib, pkgs, config, ... }: let
   cfg = config.services.gradient.worker;
-  sharedWorkerOptionsModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
-  ipv6NetworkCidrRegularExpressionText = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
+  sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
+  ipv6CidrRegex = "[0-9a-fA-F:]*:[0-9a-fA-F:]*/[0-9]{1,3}";
 in {
   options.services.gradient.worker = {
     packages = {
@@ -110,7 +110,7 @@ in {
               description = "USB device as `vendor:product`, attached to the guest over USB/IP.";
             };
 
-            projects = sharedWorkerOptionsModule.workerResourceProjectsOption;
+            projects = sharedWorkerModule.workerResourceProjectsOption;
           };
         });
         default = [ ];
@@ -136,7 +136,7 @@ in {
               description = "Mount name that exec jobs ask for. Guests find the mount at {file}`/mnt/<name>`.";
             };
 
-            projects = sharedWorkerOptionsModule.workerResourceProjectsOption;
+            projects = sharedWorkerModule.workerResourceProjectsOption;
 
             path = lib.mkOption {
               type = lib.types.path;
@@ -185,7 +185,7 @@ in {
         };
 
         allowedPrivateNetworks = lib.mkOption {
-          type = lib.types.listOf (lib.types.strMatching "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|${ipv6NetworkCidrRegularExpressionText}");
+          type = lib.types.listOf (lib.types.strMatching "[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|${ipv6CidrRegex}");
           default = [ ];
           example = [ "10.234.0.0/16" "192.168.10.5/32" "fd00:ec2:7::/64" ];
           description = ''
@@ -200,7 +200,7 @@ in {
         };
 
         blockedGlobalIPv6Networks = lib.mkOption {
-          type = lib.types.listOf (lib.types.strMatching ipv6NetworkCidrRegularExpressionText);
+          type = lib.types.listOf (lib.types.strMatching ipv6CidrRegex);
           default = [ ];
           example = [ "2001:db8:1234::/48" ];
           description = ''

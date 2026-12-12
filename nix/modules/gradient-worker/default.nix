@@ -4,16 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-{ lib, pkgs, config, options, ... }: let
+{ lib, pkgs, config, ... }: let
   cfg = config.services.gradient.worker;
   exec = cfg.exec;
 
-  sharedWorkerOptionsModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
+  sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
 
-  execOptionsSet = lib.any (option: option.highestPrio < (lib.mkOptionDefault null).priority)
-    (lib.collect lib.isOption options.services.gradient.worker.exec);
-
-  formatAllowPortEntry = entry:
+  formatPortEntry = entry:
     if lib.isList entry then lib.concatMapStringsSep "-" toString entry else toString entry;
 
   workerEnvironment = lib.optionalAttrs (cfg.peersFile != null) {
@@ -28,15 +25,15 @@
   } // lib.optionalAttrs (cfg.capabilities.exec && exec.sops.keyFile != null) {
     GRADIENT_WORKER_EXEC_SOPS_KEY_FILE = "%d/gradient_worker_exec_sops_key";
   } // lib.optionalAttrs (cfg.capabilities.exec && exec.allow.ports != null) {
-    GRADIENT_WORKER_EXEC_ALLOW_PORTS = lib.concatMapStringsSep "," formatAllowPortEntry exec.allow.ports;
+    GRADIENT_WORKER_EXEC_ALLOW_PORTS = lib.concatMapStringsSep "," formatPortEntry exec.allow.ports;
   } // lib.optionalAttrs (cfg.build.cgroup != null) {
     GRADIENT_WORKER_BUILD_CGROUP = cfg.build.cgroup;
-  } // sharedWorkerOptionsModule.environment;
+  } // sharedWorkerModule.environment;
 in {
   disabledModules = [ "services/continuous-integration/gradient/worker.nix" ];
 
   imports = [
-    { options.services.gradient.worker = sharedWorkerOptionsModule.options; }
+    { options.services.gradient.worker = sharedWorkerModule.options; }
     ./options.nix
     ./exec-vm.nix
     ./exec-host.nix
@@ -44,14 +41,10 @@ in {
   ];
 
   config = lib.mkIf cfg.enable {
-    assertions = sharedWorkerOptionsModule.assertions ++ [
+    assertions = sharedWorkerModule.assertions ++ [
       {
         assertion = config.systemd.services.gradient-worker.enable -> cfg.serverUrl != null || cfg.discoverable;
         message = "services.gradient.worker: serverUrl unset without discoverable, set either to connect to a server";
-      }
-      {
-        assertion = execOptionsSet -> cfg.capabilities.exec;
-        message = "The services.gradient.worker.exec options depend on capabilities.exec. Enable capabilities.exec or unset services.gradient.worker.exec.";
       }
     ];
 
@@ -98,7 +91,7 @@ in {
 
           serviceConfig = {
             Type = "notify";
-            ExecStart = sharedWorkerOptionsModule.workerExecutablePath workerEnvironment;
+            ExecStart = sharedWorkerModule.workerExecutablePath workerEnvironment;
             ExecReload = lib.mkIf cfg.capabilities.exec "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
             User = "gradient-worker";
             Group = "gradient-worker";
