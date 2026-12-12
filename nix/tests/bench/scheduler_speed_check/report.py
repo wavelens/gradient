@@ -25,23 +25,32 @@ def phase_speed_report(actual_ms, optimal_ms):
 
 
 def compute_speed_report(measurements):
+    first_assignment = measurements["phases_ms"]["first_assignment"]
     boundary = measurements["phases_ms"]["first_wide_assignment"]
     optimal = measurements["optimal_wall_ms"]
     graph = measurements["graph_measurement"]
-    chain = phase_speed_report(boundary, optimal["chain"])
-    chain["server_overhead_per_hop_ms"] = (boundary - optimal["chain"]) / graph["strict_chain_derivations"]
+    startup = {"first_build_assignment_wall_ms": first_assignment, "analyze_ms": measurements["analyze_ms"]}
+    chain_ms = boundary - first_assignment
+    chain = phase_speed_report(chain_ms, optimal["chain"])
+    chain["server_overhead_per_hop_ms"] = (chain_ms - optimal["chain"]) / graph["strict_chain_derivations"]
     wide_ms = measurements["wall_ms"] - boundary
     wide = phase_speed_report(wide_ms, optimal["wide"])
     wide_builds = graph["wide_phase_derivation_count"]
     wide["builds_per_second"] = wide_builds / wide_ms * 1000 if wide_ms else 0.0
     wide["wide_phase_max_builds_per_second"] = wide_builds / optimal["wide"] * 1000 if optimal["wide"] else 0.0
-    return {"chain": chain, "wide": wide,
+    return {"startup": startup, "chain": chain, "wide": wide,
             "total": phase_speed_report(measurements["wall_ms"], optimal["chain"] + optimal["wide"])}
 
 
+def startup_line(startup):
+    return (f"startup {startup['first_build_assignment_wall_ms']} ms before the first build assignment, "
+            f"ANALYZE {startup['analyze_ms']} ms")
+
+
 def phase_speed_gap_lines(distance):
-    chain, wide, total = distance["chain"], distance["wide"], distance["total"]
+    startup, chain, wide, total = distance["startup"], distance["chain"], distance["wide"], distance["total"]
     return [
+        startup_line(startup),
         f"chain phase {chain['phase_wall_time_ms']} ms, optimal {chain['optimal_wall_ms']} ms, "
         f"efficiency {chain['efficiency_percent']:.1f}%, {chain['server_overhead_per_hop_ms']:.1f} ms overhead per hop",
         f"wide phase {wide['phase_wall_time_ms']} ms, optimal {wide['optimal_wall_ms']} ms, "

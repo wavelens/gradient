@@ -60,7 +60,7 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 - Build time: 100 ms for each simulated build, from input arrival to completion report.
 - Statistics: one `ANALYZE` after the server saved the evaluation result. The harness can subtract the transaction and statement from the counts. Status polling can do the same.
 - Distance from optimal: wall time of each phase against wall time of a server with no delay. Optimal time can add one build time for each graph level. A level above 2,048 slots can need more rounds.
-- Phase boundary: first assignment of a build from a wide level.
+- Phase boundary: chain phase from first build assignment to first assignment of a wide-level build. Startup: time from evaluation claim to first build assignment. Report lines show startup and ANALYZE duration as separate lines outside the chain phase.
 - Report values: efficiency (optimal divided by measured), server overhead for each chain step, and builds per second in the wide phase.
 - `write_report.py`: each count divided by the number of builds and compared to the limits in `baseline.json`.
 - Failure: a count above its limit, or a wall time above 3x `reference_wall_ms`.

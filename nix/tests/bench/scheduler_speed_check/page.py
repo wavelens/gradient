@@ -56,10 +56,12 @@ def phase_speed_distance_table(measurements):
                      f"{values['efficiency_percent']:.1f}%",
                      "" if overhead is None else f"{overhead:.1f}",
                      "" if rate is None else f"{rate:.1f} of {values['wide_phase_max_builds_per_second']:.1f}"])
-    note = ("The optimal value is the real time of a server with no added delay. Build slots and build times are the "
-            "same. The first wide-phase assignment is the end of the chain phase.")
-    return table(["Phase", "Wall ms", "Optimal ms", "Efficiency", "Overhead per hop ms", "Builds/s of optimal"],
-                 rows) + f"<p>{escape(note)}</p>"
+    note = ("The optimal value is the wall time of a server with no added delay. Build slots and build time are the "
+            "same. The chain phase is the interval from the first build assignment to the first wide-phase "
+            "assignment. Startup is not part of the chain phase.")
+    return (f"<p>{escape(report.startup_line(distance['startup']))}</p>"
+            + table(["Phase", "Wall ms", "Optimal ms", "Efficiency", "Overhead per hop ms", "Builds/s of optimal"],
+                    rows) + f"<p>{escape(note)}</p>")
 
 
 def statements_table(rows):

@@ -154,11 +154,13 @@ mod tests {
         let eval = report_evaluation(&server, &graph, give_up_at)
             .await
             .unwrap();
+        let analyze_started_at = Instant::now();
         server
             .counting_connection
             .analyze_all_tables()
             .await
             .unwrap();
+        let analyze_ms = analyze_started_at.elapsed().as_millis();
         let finished_at = wait_for_evaluation_finished(
             &server,
             eval.evaluation,
@@ -195,6 +197,7 @@ mod tests {
             slots_per_worker: SLOTS_PER_WORKER,
             wall_ms: since_claim(finished_at),
             simulated_build_duration_ms: BUILD_DURATION.as_millis(),
+            analyze_ms,
             phases_ms: PhaseOffsets {
                 eval_reported: since_claim(eval.reported_at),
                 first_assignment: since_claim(first_assignment),

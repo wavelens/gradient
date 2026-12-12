@@ -112,6 +112,7 @@ pub(crate) struct SpeedTestMeasurements {
     pub slots_per_worker: u32,
     pub wall_ms: u128,
     pub simulated_build_duration_ms: u128,
+    pub analyze_ms: u128,
     pub phases_ms: PhaseOffsets,
     pub optimal_wall_ms: OptimalWallMillis,
     pub graph_measurement: GraphMeasurement,
@@ -416,6 +417,7 @@ mod tests {
             slots_per_worker: 1,
             wall_ms: 1,
             simulated_build_duration_ms: 1,
+            analyze_ms: 1,
             phases_ms: PhaseOffsets {
                 eval_reported: 1,
                 first_assignment: 1,
@@ -455,6 +457,7 @@ mod tests {
                 "slots_per_worker",
                 "wall_ms",
                 "simulated_build_duration_ms",
+                "analyze_ms",
                 "phases_ms",
                 "optimal_wall_ms",
                 "graph_measurement",
