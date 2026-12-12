@@ -5,6 +5,7 @@
  */
 
 use crate::graph::walks::{ClosureDirection, dependency_closure_cte};
+use crate::scheduling::dependency_graph::DependencyGraph;
 use crate::store_path_content_variant_reader_choice::{
     StorePathContentVariantReader,
     get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash,
@@ -127,9 +128,14 @@ pub async fn output_sizes_by_drv<C: ConnectionTrait>(
 
 async fn output_sizes_by_drv_from_best_ranked_copy_in_any_cache<C: ConnectionTrait>(
     db: &C,
+    graph: &DependencyGraph,
     drv_ids: &[DerivationId],
 ) -> Result<HashMap<DerivationId, i64>, DbErr> {
     let outputs = load_derivation_outputs_for_derivation_ids_in_chunks(db, drv_ids).await?;
+    let complete_derivation_sizes = sum_complete_nar_sizes(&outputs);
+    if !complete_derivation_sizes.is_empty() {
+        graph.store_output_sizes(&complete_derivation_sizes);
+    }
     let copies = get_best_ranked_stored_copy_in_any_cache_for_each_store_path_hash(
         db,
         &distinct_output_hashes_without_nar_size(&outputs),
@@ -141,6 +147,18 @@ async fn output_sizes_by_drv_from_best_ranked_copy_in_any_cache<C: ConnectionTra
             outputs, &copies,
         ),
     )
+}
+
+fn sum_complete_nar_sizes(outputs: &[MDerivationOutput]) -> Vec<(DerivationId, i64)> {
+    let mut sizes: HashMap<DerivationId, Option<i64>> = HashMap::new();
+    for output in outputs {
+        let size = sizes.entry(output.derivation).or_insert(Some(0));
+        *size = size.zip(output.nar_size).map(|(sum, bytes)| sum + bytes);
+    }
+    sizes
+        .into_iter()
+        .filter_map(|(derivation, size)| Some((derivation, size?)))
+        .collect()
 }
 
 fn distinct_output_hashes_without_nar_size(outputs: &[MDerivationOutput]) -> Vec<String> {
@@ -182,6 +200,7 @@ async fn load_derivation_outputs_for_derivation_ids_in_chunks<C: ConnectionTrait
 
 pub async fn transitive_closure_sizes<C>(
     db: &C,
+    graph: &DependencyGraph,
     roots: &[DerivationId],
 ) -> Result<HashMap<DerivationId, i64>, DbErr>
 where
@@ -191,6 +210,68 @@ where
         return Ok(HashMap::new());
     }
 
+    let (closure_by_root, unresolved_roots) = split_roots_by_graph_closure(graph, roots);
+    let edges = find_closure_edges(db, &unresolved_roots).await?;
+    let members: HashSet<DerivationId> = closure_by_root
+        .values()
+        .flatten()
+        .copied()
+        .chain(unresolved_roots.iter().copied())
+        .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
+        .collect();
+    let mut size_by_drv = cached_output_bytes_for_ids(graph, &members);
+    let uncached_output_size_ids: Vec<DerivationId> = members
+        .into_iter()
+        .filter(|derivation| !size_by_drv.contains_key(derivation))
+        .collect();
+    size_by_drv.extend(
+        output_sizes_by_drv_from_best_ranked_copy_in_any_cache(
+            db,
+            graph,
+            &uncached_output_size_ids,
+        )
+        .await?,
+    );
+
+    let mut sizes = transitive_closure_output_sizes(&unresolved_roots, &edges, &size_by_drv);
+    sizes.extend(closure_by_root.into_iter().map(|(root, closure)| {
+        let total: i64 = closure
+            .iter()
+            .filter_map(|member| size_by_drv.get(member))
+            .sum();
+        (root, total)
+    }));
+    Ok(sizes)
+}
+
+fn split_roots_by_graph_closure(
+    graph: &DependencyGraph,
+    roots: &[DerivationId],
+) -> (HashMap<DerivationId, Vec<DerivationId>>, Vec<DerivationId>) {
+    let mut closure_by_root = HashMap::new();
+    let mut unresolved_roots = Vec::new();
+    for &root in roots {
+        match graph.closure_member_ids(root) {
+            Some(closure) => {
+                closure_by_root.insert(root, closure);
+            }
+            None => unresolved_roots.push(root),
+        }
+    }
+    (closure_by_root, unresolved_roots)
+}
+
+async fn find_closure_edges<C>(
+    db: &C,
+    roots: &[DerivationId],
+) -> Result<Vec<(DerivationId, DerivationId)>, DbErr>
+where
+    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+{
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let ids: Vec<uuid::Uuid> = roots.iter().map(|d| d.into_inner()).collect();
     let walk = crate::graph::walks::begin_walk(db, &TRANSITIVE_CLOSURE_EDGES).await?;
     let edges = EdgeRow::find_by_statement(TRANSITIVE_CLOSURE_EDGES.bind([ids.into()]))
@@ -198,7 +279,7 @@ where
         .await?;
     walk.commit().await?;
 
-    let edges: Vec<(DerivationId, DerivationId)> = edges
+    Ok(edges
         .into_iter()
         .map(|edge| {
             (
@@ -206,18 +287,17 @@ where
                 DerivationId::new(edge.dependency),
             )
         })
-        .collect();
-    let reachable: Vec<DerivationId> = roots
-        .iter()
-        .copied()
-        .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let size_by_drv =
-        output_sizes_by_drv_from_best_ranked_copy_in_any_cache(db, &reachable).await?;
+        .collect())
+}
 
-    Ok(transitive_closure_output_sizes(roots, &edges, &size_by_drv))
+fn cached_output_bytes_for_ids(
+    graph: &DependencyGraph,
+    derivations: &HashSet<DerivationId>,
+) -> HashMap<DerivationId, i64> {
+    derivations
+        .iter()
+        .filter_map(|&derivation| Some((derivation, graph.cached_output_bytes(derivation)?)))
+        .collect()
 }
 
 fn transitive_closure_output_sizes(
@@ -272,6 +352,7 @@ mod tests {
     use super::*;
     use crate::graph::runtime_closure::runtime_closure_reachable;
     use crate::graph::sbom::with_referenced_paths;
+    use crate::scheduling::dependency_graph::EvaluationDerivation;
     use crate::store_path_content_variant_reader_choice::StorePathContentVariantReader;
     use gradient_fixtures::mock::{all_statements, empty_db, mock_db};
     use gradient_fixtures::rows::{derivation_dependency, derivation_output};
@@ -279,6 +360,7 @@ mod tests {
         BUILD_A, BUILD_B, FIRST_KEY, Readers, SECOND_KEY, SHARED,
         two_variants_of_one_hash_and_one_untrusted_hash,
     };
+    use sea_orm::DatabaseConnection;
 
     fn raise() -> sea_orm::MockExecResult {
         sea_orm::MockExecResult {
@@ -287,66 +369,162 @@ mod tests {
         }
     }
 
+    struct SizeFixture {
+        roots: Vec<DerivationId>,
+        edges: Vec<(DerivationId, DerivationId)>,
+        outputs: Vec<MDerivationOutput>,
+        copies: Vec<MCachedPath>,
+    }
+
+    fn diamond() -> SizeFixture {
+        let [root, a, b, c] = std::array::from_fn(|_| DerivationId::now_v7());
+        SizeFixture {
+            roots: vec![root],
+            edges: vec![(root, a), (root, b), (a, c), (b, c)],
+            outputs: vec![
+                derivation_output(root, "r", Some(10)),
+                derivation_output(a, "a", Some(20)),
+                derivation_output(b, "b", Some(30)),
+                derivation_output(c, "c", Some(40)),
+            ],
+            copies: Vec::new(),
+        }
+    }
+
+    fn shared_dependency_without_stored_size() -> SizeFixture {
+        let [first, second, shared] = std::array::from_fn(|_| DerivationId::now_v7());
+        SizeFixture {
+            roots: vec![first, second],
+            edges: vec![(first, shared), (second, shared)],
+            outputs: vec![
+                derivation_output(first, "first", Some(1)),
+                derivation_output(second, "second", Some(2)),
+                derivation_output(shared, "shared", None),
+            ],
+            copies: vec![MCachedPath {
+                hash: "shared".into(),
+                nar_size: 40,
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn graph_of(fixture: &SizeFixture) -> DependencyGraph {
+        let mut dependencies: HashMap<DerivationId, Vec<DerivationId>> = fixture
+            .roots
+            .iter()
+            .map(|&root| (root, Vec::new()))
+            .collect();
+        for &(from, to) in &fixture.edges {
+            dependencies.entry(from).or_default().push(to);
+            dependencies.entry(to).or_default();
+        }
+        let derivations: Vec<EvaluationDerivation> = dependencies
+            .into_iter()
+            .map(|(id, build_dependency_ids)| EvaluationDerivation {
+                id,
+                hash: format!("{id}"),
+                name: "d".into(),
+                drv_file_reported: true,
+                build_dependency_ids,
+            })
+            .collect();
+        let graph = DependencyGraph::default();
+        graph.add_derivations(None, &derivations);
+        graph
+    }
+
+    fn mock_with_outputs(
+        mut db: sea_orm::MockDatabase,
+        outputs: &[MDerivationOutput],
+        copies: &[MCachedPath],
+    ) -> sea_orm::MockDatabase {
+        db = db.append_query_results([outputs.to_vec()]);
+        if !copies.is_empty() {
+            db = db.append_query_results([copies.to_vec()]);
+        }
+        db
+    }
+
+    async fn sizes_from_the_database(fixture: &SizeFixture) -> HashMap<DerivationId, i64> {
+        let edges: Vec<_> = fixture
+            .edges
+            .iter()
+            .map(|&(from, to)| derivation_dependency(from, to))
+            .collect();
+        let db = mock_db()
+            .append_exec_results([raise()])
+            .append_query_results([edges]);
+        let db = mock_with_outputs(db, &fixture.outputs, &fixture.copies).into_connection();
+        transitive_closure_sizes(&db, &DependencyGraph::default(), &fixture.roots)
+            .await
+            .unwrap()
+    }
+
+    async fn sizes_from_the_graph(fixture: &SizeFixture) -> HashMap<DerivationId, i64> {
+        let db = mock_with_outputs(mock_db(), &fixture.outputs, &fixture.copies).into_connection();
+        let sizes = transitive_closure_sizes(&db, &graph_of(fixture), &fixture.roots)
+            .await
+            .unwrap();
+        let walks = all_statements(db.into_transaction_log())
+            .into_iter()
+            .filter(|statement| statement.sql.contains("WITH RECURSIVE"))
+            .count();
+        assert_eq!(walks, 0, "a graph root runs no SQL walk");
+        sizes
+    }
+
+    fn output_reads(db: DatabaseConnection) -> Vec<HashSet<DerivationId>> {
+        all_statements(db.into_transaction_log())
+            .into_iter()
+            .filter(|statement| statement.sql.contains("FROM \"derivation_output\""))
+            .map(|statement| {
+                statement
+                    .values
+                    .into_iter()
+                    .flat_map(|values| values.0)
+                    .filter_map(|value| match value {
+                        sea_orm::Value::Uuid(Some(id)) => Some(DerivationId::new(id)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn empty_roots_is_zero() {
         let db = empty_db();
-        let sizes = transitive_closure_sizes(&db, &[]).await.unwrap();
+        let sizes = transitive_closure_sizes(&db, &DependencyGraph::default(), &[])
+            .await
+            .unwrap();
         assert!(sizes.is_empty());
     }
 
     #[tokio::test]
     async fn bulk_sizes_dedup_diamond() {
-        let root = DerivationId::now_v7();
-        let a = DerivationId::now_v7();
-        let b = DerivationId::now_v7();
-        let c = DerivationId::now_v7();
-        let db = mock_db()
-            .append_exec_results([raise()])
-            .append_query_results([vec![
-                derivation_dependency(root, a),
-                derivation_dependency(root, b),
-                derivation_dependency(a, c),
-                derivation_dependency(b, c),
-            ]])
-            .append_query_results([vec![
-                derivation_output(root, "r", Some(10)),
-                derivation_output(a, "a", Some(20)),
-                derivation_output(b, "b", Some(30)),
-                derivation_output(c, "c", Some(40)),
-            ]])
-            .into_connection();
-
-        let sizes = transitive_closure_sizes(&db, &[root]).await.unwrap();
-        assert_eq!(sizes.get(&root).copied(), Some(100));
+        let fixture = diamond();
+        let sizes = sizes_from_the_database(&fixture).await;
+        assert_eq!(sizes, HashMap::from([(fixture.roots[0], 100)]));
     }
 
     #[tokio::test]
     async fn shared_dependency_size_looked_up_once_and_counted_for_both_roots() {
-        let first = DerivationId::now_v7();
-        let second = DerivationId::now_v7();
-        let shared = DerivationId::now_v7();
+        let fixture = shared_dependency_without_stored_size();
         let db = mock_db()
             .append_exec_results([raise()])
-            .append_query_results([vec![
-                derivation_dependency(first, shared),
-                derivation_dependency(second, shared),
-            ]])
-            .append_query_results([vec![
-                derivation_output(first, "first", Some(1)),
-                derivation_output(second, "second", Some(2)),
-                derivation_output(shared, "shared", None),
-            ]])
-            .append_query_results([vec![MCachedPath {
-                hash: "shared".into(),
-                nar_size: 40,
-                ..Default::default()
-            }]])
-            .into_connection();
+            .append_query_results([fixture
+                .edges
+                .iter()
+                .map(|&(from, to)| derivation_dependency(from, to))
+                .collect::<Vec<_>>()]);
+        let db = mock_with_outputs(db, &fixture.outputs, &fixture.copies).into_connection();
 
-        let sizes = transitive_closure_sizes(&db, &[first, second])
+        let sizes = transitive_closure_sizes(&db, &DependencyGraph::default(), &fixture.roots)
             .await
             .unwrap();
 
+        let [first, second] = [fixture.roots[0], fixture.roots[1]];
         assert_eq!(sizes, HashMap::from([(first, 41), (second, 42)]));
         let stored_copy_reads: Vec<_> = all_statements(db.into_transaction_log())
             .into_iter()
@@ -358,6 +536,88 @@ mod tests {
             vec![Some(sea_orm::Values(vec![
                 vec!["shared".to_owned()].into()
             ]))]
+        );
+    }
+
+    #[tokio::test]
+    async fn sizes_with_the_graph_equal_sizes_from_the_database() {
+        for fixture in [diamond(), shared_dependency_without_stored_size()] {
+            let from_the_database = sizes_from_the_database(&fixture).await;
+            assert_eq!(sizes_from_the_graph(&fixture).await, from_the_database);
+        }
+        let fixture = diamond();
+        assert_eq!(
+            sizes_from_the_graph(&fixture).await,
+            HashMap::from([(fixture.roots[0], 100)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dependency_size_is_read_once_for_two_admissions() {
+        let [first, second, shared] = std::array::from_fn(|_| DerivationId::now_v7());
+        let fixture = SizeFixture {
+            roots: vec![first, second],
+            edges: vec![(first, shared), (second, shared)],
+            outputs: Vec::new(),
+            copies: Vec::new(),
+        };
+        let graph = graph_of(&fixture);
+        let db = mock_db()
+            .append_query_results([vec![
+                derivation_output(first, "first", Some(1)),
+                derivation_output(shared, "shared", Some(40)),
+            ]])
+            .append_query_results([vec![derivation_output(second, "second", Some(2))]])
+            .into_connection();
+
+        let first_sizes = transitive_closure_sizes(&db, &graph, &[first])
+            .await
+            .unwrap();
+        let second_sizes = transitive_closure_sizes(&db, &graph, &[second])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (first_sizes, second_sizes),
+            (HashMap::from([(first, 41)]), HashMap::from([(second, 42)]))
+        );
+        assert_eq!(
+            output_reads(db),
+            vec![HashSet::from([first, shared]), HashSet::from([second])]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_without_a_stored_size_is_not_cached() {
+        let [root, dependency] = std::array::from_fn(|_| DerivationId::now_v7());
+        let fixture = SizeFixture {
+            roots: vec![root],
+            edges: vec![(root, dependency)],
+            outputs: vec![
+                derivation_output(root, "root", Some(1)),
+                derivation_output(dependency, "dev", Some(5)),
+                derivation_output(dependency, "out", None),
+            ],
+            copies: vec![MCachedPath {
+                hash: "out".into(),
+                nar_size: 40,
+                ..Default::default()
+            }],
+        };
+        let graph = graph_of(&fixture);
+        let db = mock_with_outputs(mock_db(), &fixture.outputs, &fixture.copies).into_connection();
+
+        let sizes = transitive_closure_sizes(&db, &graph, &[root])
+            .await
+            .unwrap();
+
+        assert_eq!(sizes, HashMap::from([(root, 46)]));
+        assert_eq!(
+            (
+                graph.cached_output_bytes(root),
+                graph.cached_output_bytes(dependency)
+            ),
+            (Some(1), None)
         );
     }
 
@@ -482,10 +742,13 @@ mod tests {
             ))
             .await;
 
-        let sizes =
-            transitive_closure_sizes(&readers.db.connection(), &[derivation_a, derivation_b])
-                .await
-                .expect("The closure size read ran.");
+        let sizes = transitive_closure_sizes(
+            &readers.db.connection(),
+            &DependencyGraph::default(),
+            &[derivation_a, derivation_b],
+        )
+        .await
+        .expect("The closure size read ran.");
 
         assert_eq!(
             (

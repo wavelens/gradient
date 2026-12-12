@@ -12,11 +12,12 @@ use std::time::Instant;
 
 use crate::assign_mode::decide_build_spec_kind;
 use crate::count::clamp_to_u32;
-use gradient_db::WorkerDb;
+use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_db::scheduling::dependency_graph_load::{
     load_finished_or_deleted_evaluation_ids, load_in_flight_evaluations,
 };
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
+use gradient_db::{DbContext, WorkerDb};
 use gradient_graph::{Graph, Transition};
 use gradient_types::*;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -412,8 +413,7 @@ impl AssignConfig {
 
 impl BuildAssignMaps {
     async fn load(
-        db: &WorkerDb,
-        config: &RuntimeConfig,
+        ctx: &DbContext,
         shared_builds: &[MDerivationBuild],
         scoring: Option<&Scoring>,
         waited_imports: &[DerivationBuildId],
@@ -422,6 +422,7 @@ impl BuildAssignMaps {
     ) -> anyhow::Result<Self> {
         // Every load below must propagate its error and abort the pass. Reading a failed query as
         // no rows was dispatching builds against phantom-empty inputs.
+        let (db, config) = (&ctx.worker_db, &*ctx.config);
         let drv_ids: Vec<DerivationId> = shared_builds.iter().map(|a| a.derivation).collect();
 
         let mut driving_eval: HashMap<DerivationBuildId, EvaluationId> = HashMap::new();
@@ -624,8 +625,13 @@ impl BuildAssignMaps {
         }
 
         let closure_sizes_started = Instant::now();
-        let (closure_sizes, computed_sizes) =
-            load_closure_sizes(db, &derivations, scoring.is_some()).await;
+        let (closure_sizes, computed_sizes) = load_closure_sizes(
+            db,
+            &ctx.memory.derivation_dependencies,
+            &derivations,
+            scoring.is_some(),
+        )
+        .await;
         record_pass_duration(stats, "kick.closure_sizes", closure_sizes_started);
         let estimates = match scoring {
             Some(scoring) => {
@@ -968,6 +974,7 @@ async fn input_realisations(
 
 async fn load_closure_sizes(
     db: &WorkerDb,
+    graph: &DependencyGraph,
     derivations: &HashMap<DerivationId, MDerivation>,
     compute_missing: bool,
 ) -> (
@@ -982,7 +989,7 @@ async fn load_closure_sizes(
     let computed = if need.is_empty() {
         HashMap::new()
     } else {
-        gradient_db::graph::closure::transitive_closure_sizes(db, &need)
+        gradient_db::graph::closure::transitive_closure_sizes(db, graph, &need)
             .await
             .unwrap_or_else(|e| {
                 error!(error = %e, "failed to compute closure sizes");
@@ -1229,8 +1236,7 @@ async fn assign_maps(
 ) -> anyhow::Result<BuildAssignMaps> {
     let waited_imports = scheduler.import_waits.waited_builds().await;
     let mut maps = BuildAssignMaps::load(
-        &scheduler.db.worker_db,
-        &scheduler.db.config,
+        &scheduler.db,
         shared_builds,
         scheduler
             .scoring
