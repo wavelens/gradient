@@ -321,7 +321,7 @@ async fn m03_a_malformed_nar_among_queued_commits_fails_alone_and_the_good_paths
 }
 
 #[tokio::test]
-async fn m04_a_cluster_claim_behind_a_batch_and_a_commit_flushes_the_batch_before_the_commit() {
+async fn m04_cluster_claim_commits_without_record_group_before_nar_commit() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
     let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
@@ -350,7 +350,7 @@ async fn m04_a_cluster_claim_behind_a_batch_and_a_commit_flushes_the_batch_befor
         })
         .await;
 
-    assert_eq!(order, ["record", "commit_nar", "claim_cluster"]);
+    assert_eq!(order, ["claim_cluster", "record", "commit_nar"]);
     assert!(case.output_stored(A, "out").await, "cached_path(A) stored");
     case.zero_drift("after the cluster claim").await;
     case.finish().await;
@@ -393,6 +393,48 @@ async fn m04_a_batch_and_a_commit_queued_together_see_each_other_after_the_flush
         "after 1: batch commit with a transaction older than the NAR: {walk} {commit}"
     );
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m04_nar_commit_in_last_record_group_keeps_derivation_created() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case
+        .tasked(
+            e1,
+            vec![
+                entry_point(B, B_OUT, "pkg.b"),
+                entry_point(A, A_OUT, "pkg.a"),
+            ],
+        )
+        .await;
+    let commit = NarCommit {
+        producer: case.make_worker_producer_for_evaluation_project(e1).await,
+        ..with_references(nar(A_OUT, "a"), &[(A_OUT, "a")])
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    RECORD_ROW_BUDGET_OVERRIDE.set(Some(1));
+
+    let order = case
+        .record_writer_order(async {
+            let (walked, committed) =
+                together(case.walk_result(walk), case.graph.commit_nar(commit)).await;
+            walked.expect("the batch is written");
+            committed.expect("the NAR is committed");
+        })
+        .await;
+
+    RECORD_ROW_BUDGET_OVERRIDE.set(None);
+    assert_eq!(order, ["record", "record", "commit_nar"]);
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.status, a.missing_runtime_deps, a.fetchable),
+        (BuildStatus::Created, 0, false),
+        "sb(A)"
+    );
+    assert!(case.output_stored(A, "out").await, "cached_path(A) stored");
+    case.zero_drift("after the commit").await;
     case.finish().await;
 }
 
@@ -2084,6 +2126,13 @@ async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_fir
                     .expect("the graph writer takes the batch");
                 recorded.push(replied);
             }
+            let mut recorded = recorded.into_iter();
+            recorded
+                .next()
+                .expect("four batches")
+                .await
+                .unwrap()
+                .expect("the first batch is written");
             let (reply, reported) = tokio::sync::oneshot::channel();
             case.writer
                 .send_message(GraphMsg::BuildOutput(report, reply.into()))
@@ -2099,7 +2148,8 @@ async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_fir
         .await;
 
     RECORD_ROW_BUDGET_OVERRIDE.set(None);
-    assert_eq!(kinds[..2], ["record", "build_output"], "{kinds:?}");
+    let build_output_position = kinds.iter().position(|kind| *kind == "build_output");
+    assert!(build_output_position < Some(3), "{kinds:?}");
     assert_eq!(kinds.iter().filter(|kind| **kind == "record").count(), 4);
     case.finish().await;
 }

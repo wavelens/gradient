@@ -401,6 +401,28 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
 }
 
 #[tokio::test]
+async fn b_failed_first_derivation_drops_rest() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let a = walked(A, A_OUT, &["/nix/store/not-a-store-path"]);
+    let failing = case
+        .tasked(e1, vec![with_attr(a, "pkg.a"), walked(C, C_OUT, &[])])
+        .await;
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(Some(1));
+
+    let result = case.walk_result(failing).await;
+
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(None);
+    assert!(result.is_err(), "result: {result:?}");
+    let c = case.find_derivation(C).await;
+    assert_eq!(c, None, "derivation(C)");
+    let status = case.evaluation(e1).await.status;
+    assert_eq!(status, EvaluationStatus::Failed, "status of E1");
+    case.zero_drift("after the failed split batch").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn b07_a_dependency_that_is_no_store_path_fails_the_whole_batch() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;

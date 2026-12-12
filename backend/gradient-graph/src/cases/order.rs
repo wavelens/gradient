@@ -17,8 +17,8 @@ use gradient_fixtures::shape::shape;
 use gradient_fixtures::test_date;
 
 use super::{
-    A, A_OUT, B, B_OUT, Case, GraphRows, as_set, chain, chain_done, drv, nar, narinfo,
-    walked_a_above_a_stub, with_attr, with_output, with_references,
+    A, A_OUT, B, B_OUT, C, C_OUT, Case, GraphRows, as_set, chain, chain_done, drv, nar, narinfo,
+    together, walked_a_above_a_stub, with_attr, with_output, with_references,
 };
 use crate::messages::{BuildStart, Demotion, GcRequest, NarCommit};
 
@@ -202,6 +202,33 @@ async fn o02_a_hit_before_the_dependency_is_walked_is_lost_and_has_to_be_asked_a
         "b after 2: sb(B)"
     );
     case.zero_drift("b step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn hit_waits_for_last_group() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(walked_a_above_a_stub(e1).with_http_upstream()).await;
+    let walk = case
+        .tasked(
+            e1,
+            vec![
+                with_output(drv(B, &[C]), B_OUT),
+                with_output(drv(C, &[]), C_OUT),
+            ],
+        )
+        .await;
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(Some(1));
+
+    together(
+        case.walk(walk),
+        case.upstream_hits(&[(C_OUT, narinfo(&[(C_OUT, "c")]))]),
+    )
+    .await;
+
+    crate::writer::RECORD_ROW_BUDGET_OVERRIDE.set(None);
+    assert!(case.sb(C).await.cache_available, "sb(C).cache_available");
+    case.zero_drift("after the hit").await;
     case.finish().await;
 }
 

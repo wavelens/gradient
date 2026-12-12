@@ -69,7 +69,7 @@ pub const GRAPH_WRITER_SIGNED_DEPENDENCY_OUTPUT_ROW_INSERT_TRANSACTION_LIMITS:
 const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const RECORD_TRANSACTION_TIME_TARGET: Duration = Duration::from_millis(200);
 pub const RECORD_ROW_COUNT_RANGE: std::ops::RangeInclusive<usize> = 100..=5000;
-pub const INITIAL_ROW_BUDGET: usize = 500;
+pub const INITIAL_ROW_BUDGET: usize = 250;
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
 pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
@@ -330,7 +330,9 @@ fn handle_graph_message(
             GraphMsg::RunNextMaintenanceUnit => {
                 st.run_next_maintenance_unit_message_is_queued = false;
                 flush(&myself, st).await;
-                run_next_maintenance_work(st).await;
+                if st.pending_batches.is_empty() {
+                    run_next_maintenance_work(st).await;
+                }
                 send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
                     &myself, st,
                 );
@@ -364,6 +366,7 @@ fn handle_graph_message(
             GraphMsg::Flush => {
                 st.flush_pending = false;
                 flush(&myself, st).await;
+                write_record_group(&myself, st).await;
             }
             GraphMsg::CommitBuildClaims => {
                 st.self_message_queued = false;
@@ -371,6 +374,8 @@ fn handle_graph_message(
             }
             GraphMsg::UpstreamHits(hits, reply) => {
                 flush(&myself, st).await;
+                write_until_store_paths_written(&myself, st, hits.keys().cloned().collect())
+                    .await;
                 let hits = &hits;
                 let limits = GraphWriterTransactionLimits::for_message_kind("upstream_hits");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -411,6 +416,8 @@ fn handle_graph_message(
             }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
                 flush(&myself, st).await;
+                let added_hash = store_path_hash(&added.store_path).into_iter().collect();
+                write_until_store_paths_written(&myself, st, added_hash).await;
                 let added = &added;
                 let limits = GraphWriterTransactionLimits::for_message_kind("nar_added_to_store");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -689,12 +696,13 @@ fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyh
 }
 
 async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.nars.len() >= NAR_COMMIT_BUDGET
+    let over_budget = st.nars.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
-        || st.build_completions.len() >= NAR_COMMIT_BUDGET
-    {
+        || st.build_completions.len() >= NAR_COMMIT_BUDGET;
+    if over_budget {
         flush(myself, st).await;
-    } else {
+    }
+    if !over_budget || !st.pending_batches.is_empty() {
         send_flush_unless_pending(myself, st);
     }
 }
@@ -720,9 +728,12 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     write_queued_build_work_in_one_transaction_and_reply(st).await;
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
     let build_output_reports = std::mem::take(&mut st.build_outputs);
-    let commits = std::mem::take(&mut st.nars);
-    let job_completed_reports = std::mem::take(&mut st.build_completions);
-    write_record_group(myself, st).await;
+    let commits = take_writable_nar_commits(st);
+    let job_completed_reports = if st.nars.is_empty() {
+        std::mem::take(&mut st.build_completions)
+    } else {
+        Vec::new()
+    };
     if !probe_answers.is_empty() {
         write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
     }
@@ -749,8 +760,52 @@ struct RecordGroup {
     first_batch_split: bool,
 }
 
+fn take_writable_nar_commits(st: &mut GraphState) -> Vec<(NarCommit, Reply<NarCommitted>)> {
+    let queued = std::mem::take(&mut st.nars);
+    if st.pending_batches.is_empty() {
+        return queued;
+    }
+    let queued_hashes = pending_batch_path_hashes(&st.pending_batches);
+    let (held, writable) = queued.into_iter().partition(|(commit, _)| {
+        store_path_hash(&commit.store_path).is_some_and(|hash| queued_hashes.contains(&hash))
+    });
+    st.nars = held;
+    writable
+}
+
+fn pending_batch_path_hashes(queue: &VecDeque<QueuedBatch>) -> HashSet<String> {
+    queue
+        .iter()
+        .flat_map(|queued| &queued.batch.derivations)
+        .flat_map(|derivation| {
+            let record = &derivation.store_path_verified_derivation_record;
+            std::iter::once(record.derivation_file_store_path())
+                .chain(record.outputs().iter().map(|output| output.path.as_str()))
+        })
+        .filter_map(store_path_hash)
+        .collect()
+}
+
+fn store_path_hash(path: &str) -> Option<String> {
+    StorePath::parse_stored(path)
+        .ok()
+        .map(|path| path.hash().to_owned())
+}
+
+async fn write_until_store_paths_written(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+    hashes: HashSet<String>,
+) {
+    while !st.pending_batches.is_empty()
+        && !pending_batch_path_hashes(&st.pending_batches).is_disjoint(&hashes)
+    {
+        write_record_group(myself, st).await;
+    }
+}
+
 async fn write_record_group(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    let budget = next_group_row_budget(st);
+    let budget = record_group_row_budget(st);
     let Some(group) = take_record_group_within_budget(&mut st.pending_batches, budget) else {
         return;
     };
@@ -758,12 +813,12 @@ async fn write_record_group(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     let started = Instant::now();
     write_record_batch_group_in_own_transaction(myself, st, group).await;
     st.record_row_budget = next_row_budget(st.record_row_budget, rows, started.elapsed());
-    if !st.pending_batches.is_empty() {
+    if !st.pending_batches.is_empty() || !st.nars.is_empty() {
         send_flush_unless_pending(myself, st);
     }
 }
 
-fn next_group_row_budget(st: &GraphState) -> usize {
+fn record_group_row_budget(st: &GraphState) -> usize {
     #[cfg(test)]
     if let Some(fixed) = RECORD_ROW_BUDGET_OVERRIDE.get() {
         return fixed;
@@ -1474,11 +1529,6 @@ fn take_record_group_within_budget(
 fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
     let rest = batch.derivations.split_off(rows);
     let derivations = std::mem::replace(&mut batch.derivations, rest);
-    let store_path_hash = |path: &str| {
-        StorePath::parse_stored(path)
-            .ok()
-            .map(|path| path.hash().to_owned())
-    };
     let taken_hashes: HashSet<String> = derivations
         .iter()
         .filter_map(|derivation| {

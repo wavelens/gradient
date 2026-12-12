@@ -12,7 +12,7 @@ use gradient_types::*;
 use gradient_util::nar::{single_file_nar, single_file_nar_frame};
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
-use gradient_wire::types::DiscoveredDerivation;
+use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
 use harmonia_store_content_address::ContentAddress;
 use harmonia_store_path::{StorePath as NixStorePath, StorePathSet};
 use harmonia_utils_hash::Sha256;
@@ -40,6 +40,10 @@ impl StorePathVerifiedDerivationRecord {
 
     pub fn derivation_file_store_path(&self) -> &str {
         &self.derivation.drv_path
+    }
+
+    pub fn outputs(&self) -> &[DerivationOutput] {
+        &self.derivation.outputs
     }
 
     pub fn original_client_derivation_store_path(&self) -> &str {
