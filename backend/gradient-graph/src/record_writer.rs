@@ -28,8 +28,8 @@ use crate::writer::{
     GraphMsg, GraphWriterTransactionLimits, INITIAL_ROW_BUDGET, NAR_COMMIT_BUDGET,
     RECORD_ROW_COUNT_RANGE, RECORD_TRANSACTION_TIME_TARGET, Reply, apply_transition,
     apply_upstream_cache_hits, ask_probe, commit_queued_nar_uploads,
-    derivation_save_failure_user_message, queue_builds_for_stored_inputs, record_cached_nar_added,
-    record_graph_health, store_path_hash, transact,
+    derivation_save_failure_user_message, queue_builds_for_stored_inputs, recheck_skipped_builds,
+    record_cached_nar_added, record_graph_health, store_path_hash, transact,
 };
 use crate::{nar, record};
 
@@ -82,6 +82,7 @@ pub(crate) enum RecordWriteJob {
     CachedNarAdded(CachedNarAddedToStore, Reply<Option<String>>),
     UpstreamCacheOutputs(HashMap<String, UpstreamHit>, Reply<()>),
     EvaluationTransition(Transition, Reply<TransitionReport>),
+    RecheckWantedFromSkipped(Vec<DerivationId>),
 }
 
 pub(crate) enum RecordWriterMsg {
@@ -101,7 +102,9 @@ pub(crate) fn job_store_path_hashes(job: &RecordWriteJob) -> Vec<String> {
             store_path_hash(&added.store_path).into_iter().collect()
         }
         RecordWriteJob::UpstreamCacheOutputs(hits, _) => hits.keys().cloned().collect(),
-        RecordWriteJob::EvaluationTransition(..) => Vec::new(),
+        RecordWriteJob::EvaluationTransition(..) | RecordWriteJob::RecheckWantedFromSkipped(..) => {
+            Vec::new()
+        }
     }
 }
 
@@ -207,6 +210,7 @@ fn handle_record_writer_message(
                 write_next_turn(st).await;
             }
         }
+        send_skipped_builds_to_graph_writer(st)?;
         if st.has_records_to_write() {
             if !st.write_next_queued {
                 myself.send_message(RecordWriterMsg::WriteNext)?;
@@ -219,6 +223,15 @@ fn handle_record_writer_message(
         Ok(())
     }
     .boxed()
+}
+
+fn send_skipped_builds_to_graph_writer(st: &RecordWriterState) -> Result<(), ActorProcessingErr> {
+    let skipped = st.ctx.memory.skipped_builds.take_committed();
+    if !skipped.is_empty() {
+        st.graph_writer
+            .send_message(GraphMsg::RecheckWantedFromSkipped(skipped))?;
+    }
+    Ok(())
 }
 
 async fn write_next_turn(st: &mut RecordWriterState) {
@@ -286,6 +299,10 @@ async fn write_next_queue_item(st: &mut RecordWriterState) {
         }
         RecordWriteJob::EvaluationTransition(transition, reply) => {
             let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), transition).await);
+            st.mark_unit_finished(&hashes, 1);
+        }
+        RecordWriteJob::RecheckWantedFromSkipped(skipped) => {
+            recheck_skipped_builds(&st.ctx, st.health.as_deref(), &skipped).await;
             st.mark_unit_finished(&hashes, 1);
         }
     }

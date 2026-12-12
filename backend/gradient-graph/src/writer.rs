@@ -189,6 +189,7 @@ pub enum GraphMsg {
     Flush,
     CommitBuildClaims,
     RunNextMaintenanceUnit,
+    RecheckWantedFromSkipped(Vec<DerivationId>),
 }
 
 impl GraphMsg {
@@ -212,6 +213,7 @@ impl GraphMsg {
             Self::Flush => "flush",
             Self::CommitBuildClaims => "commit_build_claims",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
+            Self::RecheckWantedFromSkipped(..) => "recheck_wanted_from_skipped",
         }
     }
 }
@@ -294,12 +296,15 @@ impl Actor for GraphWriter {
                 GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
                 &[],
             );
+        ctx.memory.skipped_builds = Default::default();
+        let mut record_writer_ctx = ctx.clone();
+        record_writer_ctx.memory.skipped_builds = Default::default();
         let pending_work = PendingWork::default();
         let (evaluation_record_writer, _) = Actor::spawn_linked(
             None,
             EvaluationRecordWriter,
             EvaluationRecordWriterArgs {
-                ctx: ctx.clone(),
+                ctx: record_writer_ctx,
                 health: args.health.clone(),
                 graph_writer: myself.clone(),
                 pending_work: pending_work.clone(),
@@ -496,7 +501,11 @@ fn handle_graph_message(
                 st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
                 let _ = reply.send(result);
             }
+            GraphMsg::RecheckWantedFromSkipped(derivations) => {
+                recheck_skipped_builds(&st.ctx, st.health.as_deref(), &derivations).await;
+            }
         }
+        queue_skipped_builds_for_recheck(st)?;
 
         Ok(())
     }
@@ -748,6 +757,41 @@ pub(crate) async fn apply_upstream_cache_hits(
     .await;
     record_graph_health(health, &result);
     ask_probe(ctx, result)
+}
+
+fn queue_skipped_builds_for_recheck(st: &GraphState) -> Result<(), ActorProcessingErr> {
+    let skipped = st.ctx.memory.skipped_builds.take_committed();
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    send_pending_work(st, RecordWriteJob::RecheckWantedFromSkipped(skipped))
+}
+
+pub(crate) async fn recheck_skipped_builds(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
+    skipped: &[DerivationId],
+) {
+    let limits = GraphWriterTransactionLimits::for_message_kind("need_recheck");
+    let result = transact(ctx, limits, move |scoped| async move {
+        for chunk in skipped.chunks(gradient_db::IN_CHUNK_SIZE) {
+            let settled =
+                gradient_db::graph::can_start::update_and_settle_need(&scoped.worker_db, chunk)
+                    .await?;
+            gradient_db::status::emit_transition_effects(&scoped, &settled.changes).await?;
+        }
+        Ok(())
+    })
+    .await;
+    record_graph_health(health, &result);
+    if let Err(e) = result {
+        warn!(
+            skipped = skipped.len(),
+            error = format!("{e:#}"),
+            "The transaction failed to recheck whether the scheduler can use a skipped build again. A skipped build for a new parent can stay skipped until the next consistency check."
+        );
+    }
+    ctx.memory.skipped_builds.take_committed();
 }
 
 pub(crate) async fn record_cached_nar_added(

@@ -14,15 +14,15 @@ use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_entity::{derivation, derivation_build};
 use gradient_fixtures::shape::shape;
-use gradient_wire::types::DiscoveredDerivation;
+use gradient_wire::types::{BuildFailureKind, DiscoveredDerivation};
 use ractor::RpcReplyPort;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio::sync::{Notify, oneshot};
 
 use super::writer::{building_with_open_dispatch, entry_point, output_report};
 use super::{
-    A, A_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, drv, drv_nar, nar, reported_output, with_attr,
-    with_output, with_references,
+    A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, drv, drv_nar,
+    nar, reported_output, with_attr, with_output, with_references,
 };
 use crate::messages::{
     BuildCompleted, GcRequest, NarCommit, OrphanCause, RecordReport, RequeueScope, Transition,
@@ -585,4 +585,74 @@ async fn w_two_writers_on_one_graph_end_like_one_writer() {
         retries,
         "graph transactions retried"
     );
+}
+
+#[tokio::test]
+async fn w_a_build_skipped_beside_a_new_wanted_parent_is_wanted_again() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let first = case
+        .tasked(
+            e1,
+            vec![
+                with_attr(with_output(drv(A1, &[D, X]), A1_OUT), "pkg.a1"),
+                with_output(drv(D, &[]), D_OUT),
+                with_output(drv(X, &[]), X_OUT),
+            ],
+        )
+        .await;
+    case.walk(first).await;
+    case.upstream_probed(&[A1]).await;
+    case.override_sb(X, |build| build.status = BuildStatus::Building)
+        .await;
+    let second = case
+        .tasked(
+            e1,
+            vec![with_attr(with_output(drv(A2, &[D]), A2_OUT), "pkg.a2")],
+        )
+        .await;
+    let failure_of_x = Transition::BuildFailed {
+        shared_build: case.sb(X).await.id,
+        error: format!("the build of {X} failed"),
+        log_banner: String::new(),
+        kind: BuildFailureKind::Permanent,
+        missing_paths: Vec::new(),
+        dispatch_that_reported_failure: None,
+    };
+    let release = pause_before_commit("record");
+
+    let recorded = ask(&case, |reply| GraphMsg::Record(second, reply));
+    until_paused().await;
+    let failed = ask(&case, |reply| GraphMsg::Transition(failure_of_x, reply));
+    answer_while_paused(failed, "the failure of X").await;
+    assert_eq!(
+        case.status(A1).await,
+        BuildStatus::DependencyFailed,
+        "sb(A1)"
+    );
+    assert_eq!(
+        case.status(D).await,
+        BuildStatus::Skipped,
+        "sb(D) before the release"
+    );
+    release.notify_one();
+    answer(recorded, "the batch").await;
+    let collected = ask(&case, |reply| {
+        GraphMsg::Gc(
+            GcRequest::OrphanObjects {
+                object_storage_keys: Vec::new(),
+            },
+            reply,
+        )
+    });
+    answer(collected, "the garbage collection").await;
+
+    let d = case.sb(D).await;
+    assert!(
+        d.wanted && matches!(d.status, BuildStatus::Created | BuildStatus::Queued),
+        "sb(D) is {:?} with wanted {}",
+        d.status,
+        d.wanted
+    );
+    case.finish().await;
 }
