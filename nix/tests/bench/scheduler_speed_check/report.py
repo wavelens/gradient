@@ -61,6 +61,40 @@ def phase_speed_gap_lines(distance):
     ]
 
 
+def phase_total_per_build(total, builds):
+    return total / builds if builds else None
+
+
+def total_sample_sum(metrics):
+    return sum(metric["sample_sum"] for metric in metrics.values())
+
+
+def phase_ms_per_completed_build(phase):
+    completed = phase["completed_builds"]
+    admission_ms = phase["pass_ms_by_part"].get("kick", {"sample_sum": 0.0})["sample_sum"]
+    return {
+        "graph_writer_transaction_ms_per_completed_build":
+            phase_total_per_build(total_sample_sum(phase["writer_transaction_ms_by_message_kind"]), completed),
+        "admission_ms_per_queued_build": phase_total_per_build(admission_ms, phase["queued_builds"]),
+        "scheduler_message_ms_per_build": phase_total_per_build(total_sample_sum(phase["scheduler_message_ms"]),
+                                                                completed),
+        "dispatch_session_ms": phase_total_per_build(total_sample_sum(phase["dispatch_milliseconds_by_step"]),
+                                                     completed),
+        "postgres_exec_ms_per_build": phase_total_per_build(phase["statement_execution_ms"], completed),
+    }
+
+
+def speed_run_table_lines(measurements):
+    lines = [f"{'phase':<8} {'wall ms':>8} {'builds':>7} {'builds/s':>8} {'writer':>9} {'admission':>9} "
+             f"{'actor':>9} {'dispatch':>9} {'sql':>9}  (ms per build)"]
+    for name, phase in measurements["phase_measurements"].items():
+        per_build = phase_ms_per_completed_build(phase).values()
+        cells = " ".join(f"{'-':>9}" if value is None else f"{value:>9.2f}" for value in per_build)
+        lines.append(f"{name:<8} {phase['phase_wall_time_ms']:>8} {phase['completed_builds']:>7} "
+                     f"{phase['builds_per_second']:>8.1f} {cells}")
+    return lines
+
+
 def speed_check_failures(measurements, baseline):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
@@ -91,5 +125,6 @@ def format_speed_summary(measurements, baseline, failures):
     else:
         lines.append(f"wall time {measurements['wall_ms']} ms, reference {reference} ms")
     lines += phase_speed_gap_lines(compute_speed_report(measurements))
+    lines += speed_run_table_lines(measurements)
     lines.append("verdict: " + ("fail: " + "; ".join(failures) if failures else "pass"))
     return "\n".join(lines) + "\n"

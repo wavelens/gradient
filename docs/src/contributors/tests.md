@@ -69,7 +69,7 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 
 | Output file | Content |
 |---|---|
-| `summary.txt` | One line per count with its limit, the distance from optimal per phase, and the verdict |
+| `summary.txt` | One line per count with its limit, the distance from optimal per phase, a table of milliseconds per build for each phase and the verdict |
 | `summary.json` | Counts per build, wall time, distance from optimal and failures |
 | `report/index.html` | Graph statistics, distance from optimal, count table, phase timeline and the slowest statements |
 | `scheduler-speed.tar.gz` | All files above in one bundle |
@@ -85,6 +85,25 @@ SPEED_TEST_JSON_DIR=$PWD/target/scheduler-speed cargo nextest run -p gradient-se
   -E 'package(gradient-server) & test(/^scheduler_speed_test::/)'
 python3 ../nix/tests/bench/scheduler_speed_check/write_report.py target/scheduler-speed/measurements.json \
   ../nix/tests/bench/scheduler_speed_check/baseline.json target/scheduler-speed/out
+```
+
+### Size Comparison
+
+Run `compare_speed_runs.py` to compare a 2,000-derivation run against a 20,000-derivation run with the scaling limits in `scheduler_scaling_limits.json`.
+
+- **Output:** one line per limit, format `<target> <PASS|FAIL> <value> <limit> <label>`. Exit code 1 on any FAIL.
+- **Coverage:** the metrics `a` through `f` are total wall time and the number of builds per second in the wide phase. They also cover the graph writer, admission pass, scheduler actor and milliseconds per build in a dispatch session. The rest: the increase in Postgres buffer hits for each statement call, the duration of the timer pass, evaluation records and chain efficiency.
+- **Ratio Limit:** the value for the 20,000 run divided by the value for the 2,000 run. Ratios closer to 1 point to a flat cost per build across evaluation sizes.
+- **Cargo Profile `speed-run-test`:** a test profile with `opt-level = 2`. Local size comparison: an extra `--cargo-profile speed-run-test`. CI check with the test profile. SQL time: the same in both profiles. CPU time in Rust: different.
+
+```sh
+for n in 2000 20000; do
+  psql -c 'SELECT pg_stat_statements_reset()'
+  SPEED_TEST_DERIVATIONS=$n SPEED_TEST_JSON_DIR=$PWD/target/scheduler-speed/n$n cargo nextest run -p gradient-server \
+    --cargo-profile speed-run-test --run-ignored only -E 'package(gradient-server) & test(/measure_full_scheduler_speed/)'
+done
+python3 ../nix/tests/bench/scheduler_speed_check/compare_speed_runs.py target/scheduler-speed/n2000/measurements.json \
+  target/scheduler-speed/n20000/measurements.json ../nix/tests/bench/scheduler_speed_check/scheduler_scaling_limits.json
 ```
 
 ## Shape Tests

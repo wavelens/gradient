@@ -9,15 +9,32 @@ import pathlib
 import tempfile
 import unittest
 
+import compare_speed_runs
 import write_report
 import page
-from report import compute_speed_report, divide_counts_by_builds, format_speed_summary, speed_check_failures
+from report import (compute_speed_report, divide_counts_by_builds, format_speed_summary, phase_ms_per_completed_build,
+                    speed_check_failures)
 
 COUNTS = {"transactions": 40_000, "statements": 100_000}
+LIMITS = pathlib.Path(__file__).resolve().parent / "scheduler_scaling_limits.json"
+
+
+def metric(total, max_value=None):
+    return {"sample_count": 1, "sample_sum": total, "max_value": total if max_value is None else max_value}
+
+
+def phase(completed, builds_per_second=120.0, writer_ms_per_build=8.0):
+    return {"phase_wall_time_ms": 1000, "completed_builds": completed, "builds_per_second": builds_per_second,
+            "writer_transaction_ms_by_message_kind": {"build_output": metric(writer_ms_per_build * completed)},
+            "scheduler_message_ms": {"EnqueueMany": metric(2.0 * completed)},
+            "pass_ms_by_part": {"kick": metric(2.0 * completed), "timer": metric(100.0)},
+            "dispatch_milliseconds_by_step": {"claim": metric(20.0 * completed)},
+            "queued_builds": completed, "statement_execution_ms": 5.0 * completed,
+            "sql_statement_count": 10 * completed, "committed_transactions": 3 * completed}
 
 
 def measurements(wall_ms=1000, builds=20_000):
-    statement = {"query": "SELECT 1", "calls": 5, "total_ms": 1.5}
+    statement = {"query": "SELECT 1", "calls": 5, "total_ms": 1.5, "row_count": 5, "shared_buffer_hits": 50}
     return {"derivations": builds, "builds": builds, "workers": 16, "slots_per_worker": 128,
             "wall_ms": wall_ms,
             "simulated_build_duration_ms": 100,
@@ -30,7 +47,42 @@ def measurements(wall_ms=1000, builds=20_000):
                                   "closure_size_summary": {"min": 200, "median": 1400, "max": 5400}},
             "steady_builds_per_second": 12.5,
             "counts": COUNTS,
-            "top_statements": {"by_total_time": [statement], "by_calls": [dict(statement, query="SELECT 2")]}}
+            "top_statements": {"by_total_time": [statement], "by_calls": [dict(statement, query="SELECT 2")]},
+            "phase_measurements": {"startup": phase(0, builds_per_second=0.0), "chain": phase(2),
+                                   "wide": phase(builds - 2)},
+            "latency_percentiles": {"chain_build_interval_ms": {"median": 110.0, "percentile_95": 150.0,
+                                                                "max_value": 200.0},
+                                    "chain_hop_percentiles_before_record_end": {"median": 110.0,
+                                                                                "percentile_95": 150.0,
+                                                                                "max_value": 200.0}},
+            "transaction_measurements": {"writer_ms": builds * 1.0, "record_transaction_count": 1,
+                                         "max_transaction_ms": 300.0, "last_record_finished_ms": 400},
+            "max_builds_in_progress": 2048}
+
+
+def passing_run(builds):
+    run = measurements(wall_ms=100_000, builds=builds)
+    run["phases_ms"].update(first_assignment=1_000, first_wide_assignment=21_000)
+    run["optimal_wall_ms"]["chain"] = 20_000
+    return run
+
+
+def with_statement(run, query, calls, shared_buffer_hits):
+    statement = {"query": query, "calls": calls, "total_ms": 1.0, "row_count": calls,
+                 "shared_buffer_hits": shared_buffer_hits}
+    run["top_statements"]["by_total_time"].append(statement)
+    return run
+
+
+def compare(small, large):
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [pathlib.Path(tmp) / name for name in ("small.json", "large.json")]
+        for path, run in zip(paths, (small, large)):
+            path.write_text(json.dumps(run))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = compare_speed_runs.main([str(paths[0]), str(paths[1]), str(LIMITS)])
+    return code, out.getvalue().splitlines()
 
 
 def chain_then_wide_run():
@@ -124,6 +176,54 @@ class ReportTest(unittest.TestCase):
         for expected in ["2.00", "1.6", "+25.0%", "1.8 to 2.1", "evaluation_finished", "SELECT 1", "SELECT 2",
                          "Top statements by total time", "Top statements by calls"]:
             self.assertIn(expected, html)
+
+    def test_summary_shows_the_per_build_times_of_each_phase(self):
+        summary = format_speed_summary(measurements(), baseline(), [])
+        self.assertRegex(summary, r"wide +1000 +19998 +120\.0 +8\.00 +2\.00 +2\.00 +20\.00 +5\.00")
+        self.assertRegex(summary, r"startup +1000 +0 +0\.0 +- +- +- +- +-")
+
+
+class CompareSpeedRunsTest(unittest.TestCase):
+    def test_compare_flags_a_statement_whose_buffers_per_call_grow_tenfold(self):
+        small = with_statement(passing_run(2_000), "q", calls=10, shared_buffer_hits=1000)
+        large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=10000)
+        code, lines = compare(small, large)
+        self.assertEqual(code, 1)
+        self.assertIn("c4 FAIL 10.00 3 q", lines)
+
+    def test_compare_passes_flat_writer_time(self):
+        code, lines = compare(passing_run(2_000), passing_run(20_000))
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(any(line.startswith("c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
+
+    def test_compare_fails_below_one_hundred_builds_per_second(self):
+        large = passing_run(20_000)
+        large["phase_measurements"]["wide"]["builds_per_second"] = 28.9
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(line.startswith("b1 FAIL 28.9 100") for line in lines), lines)
+
+    def test_compare_prints_every_exit_target(self):
+        _, lines = compare(passing_run(2_000), passing_run(20_000))
+        self.assertEqual(sorted({line.split()[0] for line in lines}),
+                         ["a", "b1", "b2", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f"])
+
+    def test_per_build_values_divide_phase_sums(self):
+        wide = phase(100, writer_ms_per_build=8.0)
+        wide["queued_builds"] = 50
+        per_build = phase_ms_per_completed_build(wide)
+        self.assertEqual(per_build["graph_writer_transaction_ms_per_completed_build"], 8.0)
+        self.assertEqual(per_build["admission_ms_per_queued_build"], 4.0)
+        self.assertEqual(per_build["dispatch_session_ms"], 20.0)
+
+    def test_timer_p95_falls_back_to_max_without_percentiles(self):
+        large = passing_run(20_000)
+        large["phase_measurements"]["chain"]["pass_ms_by_part"]["timer"] = metric(400.0, max_value=300.0)
+        _, lines = compare(passing_run(2_000), large)
+        self.assertTrue(any(line.startswith("d1 FAIL 300.0 250 timer pass p95") for line in lines), lines)
+        large["phase_measurements"]["chain"]["pass_ms_by_part"]["timer"]["percentile_95"] = 120.0
+        _, lines = compare(passing_run(2_000), large)
+        self.assertTrue(any(line.startswith("d1 PASS 120.0 250 timer pass p95") for line in lines), lines)
 
 
 if __name__ == "__main__":
