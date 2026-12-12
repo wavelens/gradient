@@ -209,6 +209,7 @@ pub(crate) struct RunCounts {
     pub statements: i64,
     pub writer_messages: i64,
     pub writer_transactions: i64,
+    pub retried_writer_transactions: i64,
     pub frames_to_server: u64,
     pub frames_from_server: u64,
 }
@@ -957,6 +958,7 @@ mod tests {
                 "statements",
                 "writer_messages",
                 "writer_transactions",
+                "retried_writer_transactions",
                 "frames_to_server",
                 "frames_from_server"
             ])

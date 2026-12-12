@@ -17,7 +17,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gradient_util::telemetry::metric::{
-        GRAPH_TRANSACTION_ATTEMPTS, GRAPH_TRANSACTION_MS, GRAPH_WRITER_MESSAGES_RECEIVED,
+        GRAPH_TRANSACTION_ATTEMPTS, GRAPH_TRANSACTION_MS, GRAPH_TRANSACTION_RETRIES,
+        GRAPH_WRITER_MESSAGES_RECEIVED,
     };
 
     use super::evaluation::{
@@ -227,6 +228,7 @@ mod tests {
         let counters_before = read_database_counters(server).await.unwrap();
         let messages_before = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_ATTEMPTS);
+        let retried_writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_RETRIES);
 
         let give_up_at = Instant::now() + deadline;
         let started = capture_phase_boundary(Instant::now(), &read_counters)
@@ -264,6 +266,7 @@ mod tests {
             .unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_ATTEMPTS);
+        let retried_writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_RETRIES);
         let builds = count_completed_derivation_builds(server, eval.evaluation)
             .await
             .unwrap();
@@ -337,6 +340,8 @@ mod tests {
                 statements: counters_after.statements - counters_before.statements,
                 writer_messages: messages_after - messages_before,
                 writer_transactions: writer_transactions_after - writer_transactions_before,
+                retried_writer_transactions: retried_writer_transactions_after
+                    - retried_writer_transactions_before,
                 frames_to_server: frames.to_server + eval.frames.to_server,
                 frames_from_server: frames.from_server + eval.frames.from_server,
             },
