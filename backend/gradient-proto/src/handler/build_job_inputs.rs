@@ -5,6 +5,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use futures::StreamExt as _;
 use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
@@ -20,6 +21,7 @@ use gradient_wire::types::{BuildJob, CachedPath, InlineDrvFile};
 
 use super::SessionHandles;
 use super::cache::{SharedBuildRequest, query_local_cache_entries_for_builds};
+use super::dispatch::record_step_duration_ms;
 use super::store_paths::project_mapper;
 
 const LIST_LENGTH_PREFIX_BYTES: usize = 16;
@@ -36,6 +38,7 @@ pub(super) async fn fill_build_jobs_from_closures(
     handles: &SessionHandles,
     jobs: Vec<BuildJobToFill<'_>>,
 ) -> anyhow::Result<()> {
+    let started = Instant::now();
     let mappers = mappers_by_project(handles, &jobs).await;
     let jobs: Vec<_> = jobs
         .into_iter()
@@ -43,6 +46,8 @@ pub(super) async fn fill_build_jobs_from_closures(
         .collect();
     let drv_files = trusted_derivation_files_by_project(handles, &mappers, &jobs).await?;
     let mut cached = query_local_cache_entries_for_builds(handles, &cache_requests(&jobs)).await?;
+    record_step_duration_ms("closure", started);
+    let started = Instant::now();
     let mut batch_bytes_left = MAX_PROTO_BATCH_BYTES;
     for job in jobs {
         let files = &drv_files[&job.project];
@@ -56,6 +61,7 @@ pub(super) async fn fill_build_jobs_from_closures(
         )
         .await;
     }
+    record_step_duration_ms("fill", started);
     Ok(())
 }
 

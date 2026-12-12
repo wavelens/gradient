@@ -4,25 +4,34 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use gradient_types::ids::EvaluationId;
 use gradient_util::telemetry::STATS;
+use gradient_util::telemetry::metric::{
+    ADMITTED_BUILDS, DISPATCH_MS, GRAPH_TRANSACTION_MS, SCHEDULER_DISPATCH_PASS_MS,
+    SCHEDULER_MESSAGE_MS,
+};
+use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sea_orm::{DatabaseConnection, SqlxPostgresConnector};
+use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
 use super::evaluation::TransactionCountingConnection;
 use super::server::SpeedTestServer;
+use super::workers::SimulatedBuildWorkers;
 use super::workload::{
     ClosureSizeSummary, SyntheticGraph, compute_derivation_levels, summarize_input_closure_sizes,
 };
 
 // A backend can flush counts of pending transactions up to 10 seconds after the start of an idle period (PGSTAT_IDLE_INTERVAL).
 const STATISTICS_FLUSH_WAIT: Duration = Duration::from_secs(11);
-const TOP_STATEMENT_COUNT: usize = 10;
+const RUN_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const TOP_STATEMENT_LIMIT: usize = 40;
 const SHOWN_QUERY_CHARACTERS: usize = 200;
 const STEADY_RATE_LOWER_MARK: usize = 10;
 const STEADY_RATE_UPPER_MARK: usize = 90;
@@ -35,7 +44,8 @@ gradient_db::sql! {
 
 gradient_db::sql! {
     DATABASE_QUERY_STATS = "SELECT regexp_replace(s.query, '\\s+', ' ', 'g') AS query, \
-        s.calls::bigint AS calls, s.total_exec_time::float8 AS total_ms \
+        s.calls::bigint AS calls, s.total_exec_time::float8 AS total_ms, \
+        s.rows::bigint AS row_count, s.shared_blks_hit::bigint AS shared_buffer_hits \
         FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid \
         WHERE d.datname = $1",
         params = [Text("test")];
@@ -47,14 +57,42 @@ gradient_db::sql! {
         params = [];
 }
 
+gradient_db::sql! {
+    BUILD_WAIT_TIMES = "WITH finished AS ( \
+            SELECT b.derivation, max(a.build_finished_at) AS finished_at \
+            FROM build_attempt a JOIN derivation_build b ON b.id = a.derivation_build \
+            GROUP BY b.derivation) \
+        SELECT (extract(epoch FROM b.ready_at - max(f.finished_at)) * 1000)::float8 \
+                AS dependency_finished_to_ready_ms, \
+            (extract(epoch FROM b.dispatched_at - b.ready_at) * 1000)::float8 \
+                AS ready_to_dispatched_ms \
+        FROM derivation_build b \
+        JOIN derivation_dependency e ON e.derivation = b.derivation \
+        JOIN finished f ON f.derivation = e.dependency \
+        WHERE b.id IN (SELECT derivation_build FROM build_job WHERE evaluation = $1) \
+            AND b.ready_at IS NOT NULL AND b.dispatched_at IS NOT NULL \
+        GROUP BY b.id, b.ready_at, b.dispatched_at",
+        params = [EvaluationId];
+}
+
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct DatabaseCounters {
     pub transactions: i64,
     pub statements: i64,
+    pub statement_execution_ms: f64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StatementTotals {
+    calls: i64,
+    total_ms: f64,
+    row_count: i64,
+    shared_buffer_hits: i64,
 }
 
 #[derive(Default)]
 pub(crate) struct StatementSnapshot {
-    query_calls_and_total_ms: BTreeMap<String, (i64, f64)>,
+    statement_totals_by_query: BTreeMap<String, StatementTotals>,
     statement_entry_evictions: i64,
 }
 
@@ -63,6 +101,8 @@ pub(crate) struct StatementCallTime {
     pub query: String,
     pub calls: i64,
     pub total_ms: f64,
+    pub row_count: i64,
+    pub shared_buffer_hits: i64,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -71,7 +111,74 @@ pub(crate) struct StatementTopTenLists {
     pub by_calls: Vec<StatementCallTime>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize, Default, Clone, Copy, PartialEq)]
+pub(crate) struct SampleCountSumMax {
+    pub sample_count: u64,
+    pub sample_sum: f64,
+    pub max_value: f64,
+}
+
+pub(crate) type MetricTotals = BTreeMap<(&'static str, String), SampleCountSumMax>;
+
+pub(crate) struct PhaseBoundarySnapshot {
+    pub happened_at: Instant,
+    pub metric_totals: MetricTotals,
+    pub database_counters: DatabaseCounters,
+}
+
+#[derive(Default)]
+pub(crate) struct RunObservation {
+    pub first_build_phase_boundary: Option<PhaseBoundarySnapshot>,
+    pub first_wide_phase_boundary: Option<PhaseBoundarySnapshot>,
+    pub last_derivation_record_transaction_finished_at: Option<Instant>,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct PhaseMeasurement {
+    pub phase_wall_time_ms: u128,
+    pub completed_builds: u64,
+    pub builds_per_second: f64,
+    pub writer_transaction_ms_by_message_kind: BTreeMap<String, SampleCountSumMax>,
+    pub scheduler_message_ms: BTreeMap<String, SampleCountSumMax>,
+    pub pass_ms_by_part: BTreeMap<String, SampleCountSumMax>,
+    pub dispatch_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
+    pub queued_builds: u64,
+    pub statement_execution_ms: f64,
+    pub sql_statement_count: i64,
+    pub committed_transactions: i64,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct PhaseTimings {
+    pub startup: PhaseMeasurement,
+    pub chain: PhaseMeasurement,
+    pub wide: PhaseMeasurement,
+}
+
+#[derive(Debug, Serialize, Default, PartialEq)]
+pub(crate) struct LatencyPercentiles {
+    pub median: f64,
+    pub percentile_95: f64,
+    pub max_value: f64,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct StageLatencyPercentiles {
+    pub chain_build_interval_ms: LatencyPercentiles,
+    pub chain_hop_percentiles_before_record_end: LatencyPercentiles,
+    pub dependency_finish_to_ready_percentiles_ms: LatencyPercentiles,
+    pub ready_to_dispatched_percentiles_ms: LatencyPercentiles,
+}
+
+#[derive(Serialize, Default)]
+pub(crate) struct RecordTransactionMeasurements {
+    pub writer_ms: f64,
+    pub record_transaction_count: u64,
+    pub max_transaction_ms: f64,
+    pub last_record_finished_ms: u128,
+}
+
+#[derive(Serialize, Default)]
 pub(crate) struct PhaseOffsets {
     pub eval_reported: u128,
     pub first_assignment: u128,
@@ -80,13 +187,13 @@ pub(crate) struct PhaseOffsets {
     pub evaluation_finished: u128,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub(crate) struct OptimalWallMillis {
     pub chain: u128,
     pub wide: u128,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub(crate) struct GraphMeasurement {
     pub strict_chain_derivations: usize,
     pub wide_phase_derivation_count: usize,
@@ -94,7 +201,7 @@ pub(crate) struct GraphMeasurement {
     pub closure_size_summary: ClosureSizeSummary,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub(crate) struct RunCounts {
     pub transactions: i64,
     pub statements: i64,
@@ -104,7 +211,7 @@ pub(crate) struct RunCounts {
     pub frames_from_server: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub(crate) struct SpeedTestMeasurements {
     pub derivations: usize,
     pub builds: usize,
@@ -119,6 +226,10 @@ pub(crate) struct SpeedTestMeasurements {
     pub steady_builds_per_second: f64,
     pub counts: RunCounts,
     pub top_statements: StatementTopTenLists,
+    pub phase_measurements: PhaseTimings,
+    pub latency_percentiles: StageLatencyPercentiles,
+    pub transaction_measurements: RecordTransactionMeasurements,
+    pub max_builds_in_progress: u32,
 }
 
 pub(crate) fn build_graph_measurement(
@@ -174,19 +285,25 @@ async fn read_counters_through(
     counting_connection: &TransactionCountingConnection,
 ) -> anyhow::Result<DatabaseCounters> {
     tokio::time::sleep(STATISTICS_FLUSH_WAIT).await;
+    read_counters_now(stats, database, counting_connection).await
+}
+
+pub(crate) async fn read_counters_now(
+    stats: &DatabaseConnection,
+    database: &str,
+    counting_connection: &TransactionCountingConnection,
+) -> anyhow::Result<DatabaseCounters> {
     let transactions: i64 = TRANSACTION_COMMIT_COUNT
         .scalar(stats, [database.into()], "transactions")
         .await?;
-    let statements: i64 = snapshot_through(stats, database)
-        .await?
-        .query_calls_and_total_ms
-        .values()
-        .map(|(calls, _)| calls)
-        .sum();
+    let snapshot = snapshot_through(stats, database).await?;
+    let totals = snapshot.statement_totals_by_query.values();
     let harness_transaction_count = counting_connection.harness_transaction_count();
     Ok(DatabaseCounters {
         transactions: transactions - harness_transaction_count,
-        statements: statements - harness_transaction_count,
+        statements: totals.clone().map(|total| total.calls).sum::<i64>()
+            - harness_transaction_count,
+        statement_execution_ms: totals.map(|total| total.total_ms).sum(),
     })
 }
 
@@ -194,8 +311,6 @@ async fn snapshot_through(
     stats: &DatabaseConnection,
     database: &str,
 ) -> anyhow::Result<StatementSnapshot> {
-    use sea_orm::ConnectionTrait;
-
     let rows = stats
         .query_all_raw(DATABASE_QUERY_STATS.bind([database.into()]))
         .await
@@ -209,12 +324,14 @@ async fn snapshot_through(
         ..StatementSnapshot::default()
     };
     for row in rows {
-        let entry = snapshot
-            .query_calls_and_total_ms
+        let total = snapshot
+            .statement_totals_by_query
             .entry(row.try_get("", "query")?)
-            .or_insert((0, 0.0));
-        entry.0 += row.try_get::<i64>("", "calls")?;
-        entry.1 += row.try_get::<f64>("", "total_ms")?;
+            .or_default();
+        total.calls += row.try_get::<i64>("", "calls")?;
+        total.total_ms += row.try_get::<f64>("", "total_ms")?;
+        total.row_count += row.try_get::<i64>("", "row_count")?;
+        total.shared_buffer_hits += row.try_get::<i64>("", "shared_buffer_hits")?;
     }
     Ok(snapshot)
 }
@@ -228,18 +345,20 @@ fn diff_top_statements(
         "pg_stat_statements evicted statement entries during the measurement, so the statement counts are too low. Raise pg_stat_statements.max."
     );
     let mut changed: Vec<StatementCallTime> = now
-        .query_calls_and_total_ms
+        .statement_totals_by_query
         .iter()
-        .filter_map(|(query, (calls, total_ms))| {
-            let (calls_before, total_ms_before) = since
-                .query_calls_and_total_ms
+        .filter_map(|(query, total)| {
+            let before = since
+                .statement_totals_by_query
                 .get(query)
                 .copied()
                 .unwrap_or_default();
-            (*calls > calls_before).then(|| StatementCallTime {
+            (total.calls > before.calls).then(|| StatementCallTime {
                 query: query.chars().take(SHOWN_QUERY_CHARACTERS).collect(),
-                calls: calls - calls_before,
-                total_ms: total_ms - total_ms_before,
+                calls: total.calls - before.calls,
+                total_ms: total.total_ms - before.total_ms,
+                row_count: total.row_count - before.row_count,
+                shared_buffer_hits: total.shared_buffer_hits - before.shared_buffer_hits,
             })
         })
         .collect();
@@ -255,13 +374,234 @@ fn diff_top_statements(
 fn take_top(sorted: &[StatementCallTime]) -> Vec<StatementCallTime> {
     sorted
         .iter()
-        .take(TOP_STATEMENT_COUNT)
+        .take(TOP_STATEMENT_LIMIT)
         .map(|statement| StatementCallTime {
             query: statement.query.clone(),
-            calls: statement.calls,
-            total_ms: statement.total_ms,
+            ..*statement
         })
         .collect()
+}
+
+pub(crate) fn sum_metrics_by_label_per_minute() -> MetricTotals {
+    let mut totals = MetricTotals::new();
+    for (key, aggregate) in STATS.snapshot() {
+        let total = totals.entry((key.metric, key.label)).or_default();
+        total.sample_count += u64::try_from(aggregate.count).unwrap_or_default();
+        total.sample_sum += aggregate.sum;
+        total.max_value = total.max_value.max(aggregate.max);
+    }
+    totals
+}
+
+pub(crate) fn snapshot_deltas_by_label(
+    before: &MetricTotals,
+    after: &MetricTotals,
+    metric: &'static str,
+) -> BTreeMap<String, SampleCountSumMax> {
+    after
+        .iter()
+        .filter(|((name, _), _)| *name == metric)
+        .filter_map(|(key, total)| {
+            let earlier = before.get(key).copied().unwrap_or_default();
+            (total.sample_count > earlier.sample_count).then(|| {
+                let delta = SampleCountSumMax {
+                    sample_count: total.sample_count - earlier.sample_count,
+                    sample_sum: total.sample_sum - earlier.sample_sum,
+                    max_value: total.max_value,
+                };
+                (key.1.clone(), delta)
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn capture_phase_boundary(
+    happened_at: Instant,
+    read_counters: &impl AsyncFn() -> anyhow::Result<DatabaseCounters>,
+) -> anyhow::Result<PhaseBoundarySnapshot> {
+    let metric_totals = sum_metrics_by_label_per_minute();
+    Ok(PhaseBoundarySnapshot {
+        happened_at,
+        metric_totals,
+        database_counters: read_counters().await?,
+    })
+}
+
+pub(crate) async fn run_future_watch_phases<T>(
+    workers: &SimulatedBuildWorkers,
+    chain_derivation_count: usize,
+    read_counters: &impl AsyncFn() -> anyhow::Result<DatabaseCounters>,
+    run: impl Future<Output = T>,
+) -> anyhow::Result<(T, RunObservation)> {
+    let run_future_finished = AtomicBool::new(false);
+    let run = async {
+        let output = run.await;
+        run_future_finished.store(true, Ordering::Relaxed);
+        output
+    };
+    let watch = async {
+        let mut observation = RunObservation::default();
+        let mut seen_transaction_count = 0;
+        while !run_future_finished.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let record_transactions = sum_metrics_by_label_per_minute()
+                .get(&(GRAPH_TRANSACTION_MS, "record".to_owned()))
+                .map_or(0, |total| total.sample_count);
+            if record_transactions > seen_transaction_count {
+                seen_transaction_count = record_transactions;
+                observation.last_derivation_record_transaction_finished_at = Some(now);
+            }
+            let assigned = workers.assigned_derivation_count();
+            if observation.first_build_phase_boundary.is_none() && assigned > 0 {
+                observation.first_build_phase_boundary =
+                    Some(capture_phase_boundary(now, read_counters).await?);
+            }
+            if observation.first_wide_phase_boundary.is_none() && assigned > chain_derivation_count
+            {
+                observation.first_wide_phase_boundary =
+                    Some(capture_phase_boundary(now, read_counters).await?);
+            }
+            tokio::time::sleep(RUN_WATCH_POLL_INTERVAL).await;
+        }
+        anyhow::Ok(observation)
+    };
+    let (output, observation) = tokio::join!(run, watch);
+    Ok((output, observation?))
+}
+
+pub(crate) fn phase_timings_from_boundaries(
+    started: &PhaseBoundarySnapshot,
+    observation: &RunObservation,
+    finished: &PhaseBoundarySnapshot,
+    completions: &[Instant],
+) -> anyhow::Result<PhaseTimings> {
+    let first_build = observation
+        .first_build_phase_boundary
+        .as_ref()
+        .context(
+            "No build assignment occurred during the run. The startup phase and chain phase have no end.",
+        )?;
+    let first_wide = observation.first_wide_phase_boundary.as_ref().context(
+        "No wide-phase build received an assignment during the run. The chain phase has no end.",
+    )?;
+    Ok(PhaseTimings {
+        startup: phase_measurement_from_bounds(started, first_build, completions),
+        chain: phase_measurement_from_bounds(first_build, first_wide, completions),
+        wide: phase_measurement_from_bounds(first_wide, finished, completions),
+    })
+}
+
+fn phase_measurement_from_bounds(
+    start: &PhaseBoundarySnapshot,
+    end: &PhaseBoundarySnapshot,
+    completions: &[Instant],
+) -> PhaseMeasurement {
+    let wall = end.happened_at.saturating_duration_since(start.happened_at);
+    let completed_builds = completions
+        .iter()
+        .filter(|at| **at > start.happened_at && **at <= end.happened_at)
+        .count();
+    let deltas =
+        |metric| snapshot_deltas_by_label(&start.metric_totals, &end.metric_totals, metric);
+    let (before, after) = (start.database_counters, end.database_counters);
+    PhaseMeasurement {
+        phase_wall_time_ms: wall.as_millis(),
+        completed_builds: completed_builds as u64,
+        builds_per_second: completed_builds as f64 / wall.as_secs_f64().max(f64::EPSILON),
+        writer_transaction_ms_by_message_kind: deltas(GRAPH_TRANSACTION_MS),
+        scheduler_message_ms: deltas(SCHEDULER_MESSAGE_MS),
+        pass_ms_by_part: deltas(SCHEDULER_DISPATCH_PASS_MS),
+        dispatch_milliseconds_by_step: deltas(DISPATCH_MS),
+        queued_builds: round_build_count_sum(
+            deltas(ADMITTED_BUILDS)
+                .values()
+                .map(|total| total.sample_sum)
+                .sum(),
+        ),
+        statement_execution_ms: after.statement_execution_ms - before.statement_execution_ms,
+        sql_statement_count: after.statements - before.statements,
+        committed_transactions: after.transactions - before.transactions,
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Whole builds add up to the total. That total is an integer far below 2^53."
+)]
+fn round_build_count_sum(sum: f64) -> u64 {
+    sum.round() as u64
+}
+
+pub(crate) fn p50_p95_max(values: &[f64]) -> LatencyPercentiles {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let at_percent = |percent: usize| {
+        let rank = (sorted.len() * percent).div_ceil(100);
+        sorted
+            .get(rank.saturating_sub(1))
+            .copied()
+            .unwrap_or_default()
+    };
+    LatencyPercentiles {
+        median: at_percent(50),
+        percentile_95: at_percent(95),
+        max_value: sorted.last().copied().unwrap_or_default(),
+    }
+}
+
+pub(crate) async fn server_latency_percentiles(
+    server: &SpeedTestServer,
+    evaluation: EvaluationId,
+) -> anyhow::Result<(LatencyPercentiles, LatencyPercentiles)> {
+    let rows = server
+        .db
+        .connection()
+        .query_all_raw(BUILD_WAIT_TIMES.bind([evaluation.into_inner().into()]))
+        .await?;
+    let mut finished_to_ready = Vec::with_capacity(rows.len());
+    let mut ready_to_dispatched = Vec::with_capacity(rows.len());
+    for row in rows {
+        finished_to_ready.push(row.try_get::<f64>("", "dependency_finished_to_ready_ms")?);
+        ready_to_dispatched.push(row.try_get::<f64>("", "ready_to_dispatched_ms")?);
+    }
+    Ok((
+        p50_p95_max(&finished_to_ready),
+        p50_p95_max(&ready_to_dispatched),
+    ))
+}
+
+pub(crate) fn chain_completion_gaps(
+    chain: &[DiscoveredDerivation],
+    completed_at: &HashMap<String, Instant>,
+) -> Vec<(Instant, f64)> {
+    chain
+        .windows(2)
+        .filter_map(|pair| {
+            let previous = completed_at.get(&pair[0].drv_path)?;
+            let next = completed_at.get(&pair[1].drv_path)?;
+            let gap_ms = next.saturating_duration_since(*previous).as_secs_f64() * 1000.0;
+            Some((*next, gap_ms))
+        })
+        .collect()
+}
+
+pub(crate) fn max_concurrent_builds(
+    assigned_at: &HashMap<String, Instant>,
+    completed_at: &HashMap<String, Instant>,
+) -> u32 {
+    let mut changes: Vec<(Instant, i64)> = assigned_at
+        .values()
+        .map(|at| (*at, 1))
+        .chain(completed_at.values().map(|at| (*at, -1)))
+        .collect();
+    changes.sort_unstable();
+    let mut in_progress = 0;
+    let mut most = 0;
+    for (_, change) in changes {
+        in_progress += change;
+        most = most.max(in_progress);
+    }
+    u32::try_from(most).unwrap_or(u32::MAX)
 }
 
 pub(crate) fn sum_sample_count(metric: &str) -> i64 {
@@ -309,7 +649,6 @@ mod tests {
 
     use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::shape;
-    use gradient_types::ids::EvaluationId;
 
     use super::*;
 
@@ -410,44 +749,7 @@ mod tests {
 
     #[test]
     fn the_measurements_serialize_to_the_report_contract() {
-        let measurements = SpeedTestMeasurements {
-            derivations: 1,
-            builds: 1,
-            workers: 1,
-            slots_per_worker: 1,
-            wall_ms: 1,
-            simulated_build_duration_ms: 1,
-            analyze_ms: 1,
-            phases_ms: PhaseOffsets {
-                eval_reported: 1,
-                first_assignment: 1,
-                first_wide_assignment: 1,
-                last_completion: 1,
-                evaluation_finished: 1,
-            },
-            optimal_wall_ms: OptimalWallMillis { chain: 1, wide: 1 },
-            graph_measurement: GraphMeasurement {
-                strict_chain_derivations: 1,
-                wide_phase_derivation_count: 1,
-                wide_dependency_levels: 1,
-                closure_size_summary: ClosureSizeSummary {
-                    min: 1,
-                    median: 1,
-                    max: 1,
-                },
-            },
-            steady_builds_per_second: 1.0,
-            counts: RunCounts {
-                transactions: 1,
-                statements: 1,
-                writer_messages: 1,
-                writer_transactions: 1,
-                frames_to_server: 1,
-                frames_from_server: 1,
-            },
-            top_statements: StatementTopTenLists::default(),
-        };
-        let json = serde_json::to_value(&measurements).unwrap();
+        let json = serde_json::to_value(SpeedTestMeasurements::default()).unwrap();
         assert_eq!(
             keys(&json),
             BTreeSet::from([
@@ -463,7 +765,11 @@ mod tests {
                 "graph_measurement",
                 "steady_builds_per_second",
                 "counts",
-                "top_statements"
+                "top_statements",
+                "phase_measurements",
+                "latency_percentiles",
+                "transaction_measurements",
+                "max_builds_in_progress"
             ])
         );
         assert_eq!(
@@ -507,6 +813,96 @@ mod tests {
         assert_eq!(
             keys(&json["top_statements"]),
             BTreeSet::from(["by_total_time", "by_calls"])
+        );
+    }
+
+    #[test]
+    fn measurements_json_names_every_scaling_field() {
+        let measurements = SpeedTestMeasurements {
+            top_statements: StatementTopTenLists {
+                by_total_time: vec![StatementCallTime::default()],
+                by_calls: Vec::new(),
+            },
+            ..SpeedTestMeasurements::default()
+        };
+        let json = serde_json::to_value(&measurements).unwrap();
+        let phase_keys = BTreeSet::from([
+            "phase_wall_time_ms",
+            "completed_builds",
+            "builds_per_second",
+            "writer_transaction_ms_by_message_kind",
+            "scheduler_message_ms",
+            "pass_ms_by_part",
+            "dispatch_milliseconds_by_step",
+            "queued_builds",
+            "statement_execution_ms",
+            "sql_statement_count",
+            "committed_transactions",
+        ]);
+        for phase in ["startup", "chain", "wide"] {
+            assert_eq!(keys(&json["phase_measurements"][phase]), phase_keys);
+        }
+        assert_eq!(
+            keys(&json["latency_percentiles"]),
+            BTreeSet::from([
+                "chain_build_interval_ms",
+                "chain_hop_percentiles_before_record_end",
+                "dependency_finish_to_ready_percentiles_ms",
+                "ready_to_dispatched_percentiles_ms"
+            ])
+        );
+        assert_eq!(
+            keys(&json["latency_percentiles"]["chain_build_interval_ms"]),
+            BTreeSet::from(["median", "percentile_95", "max_value"])
+        );
+        assert_eq!(
+            keys(&json["transaction_measurements"]),
+            BTreeSet::from([
+                "writer_ms",
+                "record_transaction_count",
+                "max_transaction_ms",
+                "last_record_finished_ms"
+            ])
+        );
+        assert!(json["max_builds_in_progress"].is_u64());
+        assert_eq!(
+            keys(&json["top_statements"]["by_total_time"][0]),
+            BTreeSet::from([
+                "query",
+                "calls",
+                "total_ms",
+                "row_count",
+                "shared_buffer_hits"
+            ])
+        );
+    }
+
+    #[test]
+    fn phase_totals_are_the_difference_of_two_metric_snapshots() {
+        let total = |sample_count, sample_sum, max_value| SampleCountSumMax {
+            sample_count,
+            sample_sum,
+            max_value,
+        };
+        let key = (GRAPH_TRANSACTION_MS, "commit_nar".to_owned());
+        let before = MetricTotals::from([(key.clone(), total(2, 10.0, 6.0))]);
+        let after = MetricTotals::from([(key, total(5, 40.0, 9.0))]);
+        assert_eq!(
+            snapshot_deltas_by_label(&before, &after, GRAPH_TRANSACTION_MS),
+            BTreeMap::from([("commit_nar".to_owned(), total(3, 30.0, 9.0))])
+        );
+    }
+
+    #[test]
+    fn percentiles_of_one_to_one_hundred() {
+        let values: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(
+            p50_p95_max(&values),
+            LatencyPercentiles {
+                median: 50.0,
+                percentile_95: 95.0,
+                max_value: 100.0
+            }
         );
     }
 

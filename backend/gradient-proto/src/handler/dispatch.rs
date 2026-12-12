@@ -5,9 +5,11 @@
  */
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, PendingJob};
+use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
 use gradient_wire::types::Job;
 use ractor::ActorRef;
@@ -66,13 +68,35 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
     if picked.is_empty() {
         return true;
     }
+    STATS.record(
+        metric::PROTO_DISPATCH_PICKED_ASSIGNMENTS,
+        "picked",
+        picked.len() as f64,
+    );
+    let started = Instant::now();
     let mut claimed = session
         .scheduler
         .claim_assignments_for_worker(&session.peer_id, picked)
         .await;
+    record_step_duration_ms("claim", started);
     if let Err(error) = cache_present_closures(&session.handles, &mut claimed).await {
         warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
     }
+    let started = Instant::now();
+    let sent = send_claimed_assignments(session, claimed).await;
+    record_step_duration_ms("send", started);
+    sent
+}
+
+pub(super) fn record_step_duration_ms(step: &str, started: Instant) {
+    STATS.record(
+        metric::DISPATCH_MS,
+        step,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+}
+
+async fn send_claimed_assignments(session: &DispatchSession, claimed: Vec<Assignment>) -> bool {
     for assignment in claimed {
         let job_id = assignment.job_id().to_owned();
         if matches!(

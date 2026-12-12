@@ -22,16 +22,35 @@ mod tests {
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
     };
     use super::measurement::{
-        PhaseOffsets, RunCounts, SpeedTestMeasurements, build_graph_measurement,
-        read_database_counters, read_statement_snapshot, steady_build_rate, sum_sample_count,
-        top_statements, write_measurements_json,
+        DatabaseCounters, PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements,
+        RunCounts, SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
+        capture_phase_boundary, chain_completion_gaps, connect_to_stats_database,
+        max_concurrent_builds, p50_p95_max, phase_timings_from_boundaries, read_counters_now,
+        read_database_counters, read_statement_snapshot, run_future_watch_phases,
+        server_latency_percentiles, snapshot_deltas_by_label, steady_build_rate,
+        sum_metrics_by_label_per_minute, sum_sample_count, top_statements, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
     use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
     use super::workload::{
-        SPEED_CHECK_GRAPH_PARAMETERS, TestGraphShape, make_synthetic_derivation_graph,
-        optimal_phase_wall_time,
+        SPEED_CHECK_GRAPH_PARAMETERS, SyntheticGraph, TestGraphShape,
+        make_synthetic_derivation_graph, optimal_phase_wall_time,
     };
+
+    const DEFAULT_SPEED_TEST_DEADLINE_SECS: u64 = 900;
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Read the size of the test graph and the run deadline from variables of the test harness. Server options don't set these values."
+    )]
+    fn read_env_number_or_default<T: std::str::FromStr>(name: &str, default: T) -> T {
+        match std::env::var(name) {
+            Ok(value) => value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} is not a number: {value}")),
+            Err(_) => default,
+        }
+    }
 
     const TINY_TEST_GRAPH_SHAPE: TestGraphShape = TestGraphShape {
         chain_derivation_count: 4,
@@ -48,17 +67,49 @@ mod tests {
                 .await
                 .unwrap();
         let give_up_at = Instant::now() + Duration::from_secs(60);
-        let eval = report_evaluation(&server, &graph, give_up_at)
+        let without_database_counters = async || Ok(DatabaseCounters::default());
+        let started = capture_phase_boundary(Instant::now(), &without_database_counters)
             .await
             .unwrap();
-        wait_for_evaluation_finished(
-            &server,
-            eval.evaluation,
-            give_up_at,
-            workers.wait_for_first_failure(),
+        let ((eval, finished_at), observation) = run_future_watch_phases(
+            &workers,
+            graph.chain_derivation_count,
+            &without_database_counters,
+            async {
+                let eval = report_evaluation(&server, &graph, give_up_at)
+                    .await
+                    .unwrap();
+                let finished_at = wait_for_evaluation_finished(
+                    &server,
+                    eval.evaluation,
+                    give_up_at,
+                    workers.wait_for_first_failure(),
+                )
+                .await
+                .unwrap();
+                (eval, finished_at)
+            },
         )
         .await
         .unwrap();
+        let finished = capture_phase_boundary(finished_at, &without_database_counters)
+            .await
+            .unwrap();
+        let phases = phase_timings_from_boundaries(
+            &started,
+            &observation,
+            &finished,
+            &workers.completion_times(),
+        )
+        .unwrap();
+        assert!(phases.wide.completed_builds > 0);
+        assert!(
+            phases
+                .wide
+                .writer_transaction_ms_by_message_kind
+                .contains_key("build_output")
+        );
+        assert!(phases.wide.pass_ms_by_part.contains_key("kick"));
         assert_eq!(workers.completion_times().len(), 12);
         assert_eq!(workers.first_assigned_times().len(), 12);
         assert_eq!(
@@ -126,58 +177,100 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     #[ignore = "scheduler speed check, run by the unittest derivation"]
     async fn measure_full_scheduler_speed() {
-        const SLOTS_PER_WORKER: u32 = 128;
+        let shape = TestGraphShape {
+            derivation_count: read_env_number_or_default(
+                "SPEED_TEST_DERIVATIONS",
+                SPEED_CHECK_GRAPH_PARAMETERS.derivation_count,
+            ),
+            ..SPEED_CHECK_GRAPH_PARAMETERS
+        };
+        let deadline = Duration::from_secs(read_env_number_or_default(
+            "SPEED_TEST_DEADLINE_SECS",
+            DEFAULT_SPEED_TEST_DEADLINE_SECS,
+        ));
         let server = SpeedTestServer::start().await.unwrap();
-        let graph = make_synthetic_derivation_graph(20261211, &SPEED_CHECK_GRAPH_PARAMETERS);
+        let graph = make_synthetic_derivation_graph(20261211, &shape);
+        let measurements = run_speed_test(&server, &graph, 128, deadline).await;
+        write_measurements_json(&measurements).unwrap();
+        server.stop().await;
+    }
+
+    async fn run_speed_test(
+        server: &SpeedTestServer,
+        graph: &SyntheticGraph,
+        slots_per_worker: u32,
+        deadline: Duration,
+    ) -> SpeedTestMeasurements {
         let dependencies = graph.dependency_indexes();
-        let graph_measurement = build_graph_measurement(&graph, &dependencies);
+        let graph_measurement = build_graph_measurement(graph, &dependencies);
         let optimal_wall_ms = optimal_phase_wall_time(
             &dependencies,
             graph.chain_derivation_count,
-            SIMULATED_WORKER_COUNT * usize::try_from(SLOTS_PER_WORKER).unwrap(),
+            SIMULATED_WORKER_COUNT * usize::try_from(slots_per_worker).unwrap(),
             BUILD_DURATION,
         );
         let workers = SimulatedBuildWorkers::connect(
-            &server,
+            server,
             SIMULATED_WORKER_COUNT,
-            SLOTS_PER_WORKER,
+            slots_per_worker,
             Arc::new(graph.output_nars.clone()),
         )
         .await
         .unwrap();
-        let statements_before = read_statement_snapshot(&server).await.unwrap();
-        let counters_before = read_database_counters(&server).await.unwrap();
+        let stats = connect_to_stats_database().await.unwrap();
+        let read_counters =
+            async || read_counters_now(&stats, server.db.name(), &server.counting_connection).await;
+        let statements_before = read_statement_snapshot(server).await.unwrap();
+        let counters_before = read_database_counters(server).await.unwrap();
         let messages_before = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_MS);
 
-        let give_up_at = Instant::now() + Duration::from_secs(15 * 60);
-        let eval = report_evaluation(&server, &graph, give_up_at)
+        let give_up_at = Instant::now() + deadline;
+        let started = capture_phase_boundary(Instant::now(), &read_counters)
             .await
             .unwrap();
-        let analyze_started_at = Instant::now();
-        server
-            .counting_connection
-            .analyze_all_tables()
-            .await
-            .unwrap();
-        let analyze_ms = analyze_started_at.elapsed().as_millis();
-        let finished_at = wait_for_evaluation_finished(
-            &server,
-            eval.evaluation,
-            give_up_at,
-            workers.wait_for_first_failure(),
+        let ((eval, analyze_ms, finished_at), observation) = run_future_watch_phases(
+            &workers,
+            graph.chain_derivation_count,
+            &read_counters,
+            async {
+                let eval = report_evaluation(server, graph, give_up_at).await.unwrap();
+                let analyze_started_at = Instant::now();
+                server
+                    .counting_connection
+                    .analyze_all_tables()
+                    .await
+                    .unwrap();
+                let analyze_ms = analyze_started_at.elapsed().as_millis();
+                let finished_at = wait_for_evaluation_finished(
+                    server,
+                    eval.evaluation,
+                    give_up_at,
+                    workers.wait_for_first_failure(),
+                )
+                .await
+                .unwrap();
+                (eval, analyze_ms, finished_at)
+            },
         )
         .await
         .unwrap();
+        let metrics_at_evaluation_end = sum_metrics_by_label_per_minute();
 
-        let counters_after = read_database_counters(&server).await.unwrap();
-        let top_statements = top_statements(&server, &statements_before).await.unwrap();
+        let counters_after = read_database_counters(server).await.unwrap();
+        let finished = PhaseBoundarySnapshot {
+            happened_at: finished_at,
+            metric_totals: metrics_at_evaluation_end,
+            database_counters: counters_after,
+        };
+        let top_statements = top_statements(server, &statements_before).await.unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
         let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_MS);
-        let builds = count_completed_derivation_builds(&server, eval.evaluation)
+        let builds = count_completed_derivation_builds(server, eval.evaluation)
             .await
             .unwrap();
         let completions = workers.completion_times();
+        let completed_at = workers.completion_time_by_path();
         let first_assignment = workers.first_assignment().expect("a build was assigned");
         let assigned = workers.first_assigned_times();
         let first_wide_assignment = graph.derivations[graph.chain_derivation_count..]
@@ -189,12 +282,44 @@ mod tests {
         let last_completion = *completions.iter().max().expect("a build completed");
         let frames = workers.stop().await;
 
-        let since_claim = |at: Instant| at.duration_since(eval.claimed_at).as_millis();
-        let measurements = SpeedTestMeasurements {
+        let started = PhaseBoundarySnapshot {
+            happened_at: eval.claimed_at,
+            ..started
+        };
+        let phase_measurements =
+            phase_timings_from_boundaries(&started, &observation, &finished, &completions).unwrap();
+        let last_record_finished_at = observation
+            .last_derivation_record_transaction_finished_at
+            .expect("the writer recorded the derivations");
+        let build_completion_gaps = chain_completion_gaps(
+            &graph.derivations[..graph.chain_derivation_count],
+            &completed_at,
+        );
+        let gaps_ms = |before: Instant| {
+            build_completion_gaps
+                .iter()
+                .filter(|(at, _)| *at <= before)
+                .map(|(_, gap_ms)| *gap_ms)
+                .collect::<Vec<f64>>()
+        };
+        let (dependency_finish_to_ready_percentiles_ms, ready_to_dispatched_percentiles_ms) =
+            server_latency_percentiles(server, eval.evaluation)
+                .await
+                .unwrap();
+        let record = snapshot_deltas_by_label(
+            &started.metric_totals,
+            &finished.metric_totals,
+            GRAPH_TRANSACTION_MS,
+        )
+        .remove("record")
+        .unwrap_or_default();
+
+        let since_claim = |at: Instant| at.saturating_duration_since(eval.claimed_at).as_millis();
+        SpeedTestMeasurements {
             derivations: graph.derivations.len(),
             builds: usize::try_from(builds).unwrap(),
             workers: SIMULATED_WORKER_COUNT,
-            slots_per_worker: SLOTS_PER_WORKER,
+            slots_per_worker,
             wall_ms: since_claim(finished_at),
             simulated_build_duration_ms: BUILD_DURATION.as_millis(),
             analyze_ms,
@@ -217,8 +342,22 @@ mod tests {
                 frames_from_server: frames.from_server + eval.frames.from_server,
             },
             top_statements,
-        };
-        write_measurements_json(&measurements).unwrap();
-        server.stop().await;
+            phase_measurements,
+            latency_percentiles: StageLatencyPercentiles {
+                chain_build_interval_ms: p50_p95_max(&gaps_ms(last_completion)),
+                chain_hop_percentiles_before_record_end: p50_p95_max(&gaps_ms(
+                    last_record_finished_at,
+                )),
+                dependency_finish_to_ready_percentiles_ms,
+                ready_to_dispatched_percentiles_ms,
+            },
+            transaction_measurements: RecordTransactionMeasurements {
+                writer_ms: record.sample_sum,
+                record_transaction_count: record.sample_count,
+                max_transaction_ms: record.max_value,
+                last_record_finished_ms: since_claim(last_record_finished_at),
+            },
+            max_builds_in_progress: max_concurrent_builds(&assigned, &completed_at),
+        }
     }
 }

@@ -57,6 +57,7 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 
 - Main test: synthetic evaluation of 20,000 derivations and a report to a live server. 16 simulated workers with 128 slots each do the builds.
 - Graph: strict chain of 200 derivations like the nixpkgs bootstrap, then 19,800 derivations across 20 wide levels of equal width. Each wide derivation can depend on the last chain derivation and up to 5 derivations at lower levels. Input closures range from hundreds to thousands of derivations.
+- **Size and Deadline:** Use `SPEED_TEST_DERIVATIONS` to set the derivation count (default 20,000). Use `SPEED_TEST_DEADLINE_SECS` to set the deadline in seconds (default 900). Other sizes keep the chain of 200 derivations and the 20 wide levels.
 - Build time: 100 ms for each simulated build, from input arrival to completion report.
 - Statistics: one `ANALYZE` after the server saved the evaluation result. The harness can subtract the transaction and statement from the counts. Status polling can do the same.
 - Distance from optimal: wall time of each phase against wall time of a server with no delay. Optimal time can add one build time for each graph level. A level above 2,048 slots can need more rounds.

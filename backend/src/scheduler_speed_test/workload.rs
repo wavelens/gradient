@@ -37,7 +37,7 @@ pub(crate) struct SyntheticGraph {
     pub chain_derivation_count: usize,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq, Eq, Default)]
 pub(crate) struct ClosureSizeSummary {
     pub min: usize,
     pub median: usize,

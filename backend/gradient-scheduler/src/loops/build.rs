@@ -21,6 +21,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use gradient_types::events::{Event, EventRx};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::supervision::{ChildCtx, ChildSpec, run_pass};
+use gradient_util::telemetry::{MinuteStats, metric};
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, warn};
@@ -47,6 +48,14 @@ use gradient_wire::types::{
 };
 
 use super::{ASSIGN_BUDGET, ASSIGN_TICK, STARTABLE_ENQUEUE_BUDGET, STARTABLE_RESYNC};
+
+fn record_pass_duration(stats: &MinuteStats, part: &str, started: Instant) {
+    stats.record(
+        metric::SCHEDULER_DISPATCH_PASS_MS,
+        part,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+}
 
 pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     if let Err(e) = admit_startable_moves(scheduler).await {
@@ -268,10 +277,13 @@ impl Actor for BuildAssigner {
             &state.ctx.cancel,
             &state.ctx.health,
             Box::pin(async move {
+                let started = Instant::now();
                 if timer_tick {
                     build_timer_pass(&scheduler, resync).await;
+                    record_pass_duration(scheduler.minute_stats, "timer", started);
                 } else {
                     build_kick_pass(&scheduler).await;
+                    record_pass_duration(scheduler.minute_stats, "kick", started);
                 }
                 Ok(())
             }),
@@ -359,6 +371,7 @@ impl BuildAssignMaps {
         scoring: Option<&Scoring>,
         waited_imports: &[DerivationBuildId],
         critical_path_cache: Arc<EvaluationCriticalPathCache>,
+        stats: &MinuteStats,
     ) -> anyhow::Result<Self> {
         // Every load below must propagate its error and abort the pass. Reading a failed query as
         // no rows was dispatching builds against phantom-empty inputs.
@@ -563,8 +576,10 @@ impl BuildAssignMaps {
                 .push(DerivationOutput { name: o.name, path });
         }
 
+        let closure_sizes_started = Instant::now();
         let (closure_sizes, computed_sizes) =
             load_closure_sizes(db, &derivations, scoring.is_some()).await;
+        record_pass_duration(stats, "kick.closure_sizes", closure_sizes_started);
         let estimates = match scoring {
             Some(scoring) => {
                 let driving_project_by_derivation: HashMap<DerivationId, ProjectId> = shared_builds
@@ -1011,16 +1026,20 @@ async fn admit_startable_derivations(
     }
 
     let derivations: Vec<DerivationId> = entered.iter().copied().collect();
+    let started = Instant::now();
     scheduler
         .prune_pending_builds(move |b| {
             left.contains(&b.derivation) || entered.contains(&b.derivation)
         })
         .await;
+    record_pass_duration(scheduler.minute_stats, "kick.prune", started);
+    let started = Instant::now();
     let shared_builds = gradient_db::graph::promotion::find_startable_shared_builds_among(
         &scheduler.db.worker_db,
         &derivations,
     )
     .await?;
+    record_pass_duration(scheduler.minute_stats, "kick.find_startable", started);
 
     enqueue_startable_shared_builds(scheduler, shared_builds).await
 }
@@ -1089,12 +1108,23 @@ async fn enqueue_startable_shared_builds(
     let enqueued_ids: Vec<_> = new_shared_builds.iter().map(|a| a.id).collect();
     let membership = Membership::load(&scheduler.db.worker_db, &[], &enqueued_ids, &[]).await?;
 
+    let assign_maps_started = Instant::now();
     let maps = assign_maps(scheduler, &new_shared_builds).await?;
+    record_pass_duration(
+        scheduler.minute_stats,
+        "kick.assign_maps",
+        assign_maps_started,
+    );
 
+    let enqueue_started = Instant::now();
     let mut enqueued = 0usize;
     for slice in new_shared_builds.chunks(STARTABLE_ENQUEUE_BUDGET) {
         enqueued += enqueue_build_slice(scheduler, &maps, &membership, slice).await;
     }
+    record_pass_duration(scheduler.minute_stats, "kick.enqueue", enqueue_started);
+    scheduler
+        .minute_stats
+        .record(metric::ADMITTED_BUILDS, "enqueued", enqueued as f64);
 
     debug!(
         enqueued,
@@ -1162,6 +1192,7 @@ async fn assign_maps(
             .then_some(&scheduler.scoring),
         &waited_imports,
         Arc::clone(&scheduler.critical_path_cache),
+        scheduler.minute_stats,
     )
     .await?;
     maps.project_store_path_mappers = scheduler

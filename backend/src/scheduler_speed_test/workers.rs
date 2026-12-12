@@ -30,7 +30,7 @@ pub(crate) struct WorkerFrameCounts {
 #[derive(Default)]
 struct JobTimestamps {
     first_assigned_at_by_drv: Mutex<HashMap<String, Instant>>,
-    completions: Mutex<Vec<Instant>>,
+    completions: Mutex<Vec<(String, Instant)>>,
 }
 
 type JobWakeSenders = HashMap<String, oneshot::Sender<()>>;
@@ -96,7 +96,27 @@ impl SimulatedBuildWorkers {
             .completions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|(_, at)| *at)
+            .collect()
+    }
+
+    pub fn completion_time_by_path(&self) -> HashMap<String, Instant> {
+        self.timestamps
+            .completions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn assigned_derivation_count(&self) -> usize {
+        self.timestamps
+            .first_assigned_at_by_drv
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     pub fn first_assigned_times(&self) -> HashMap<String, Instant> {
@@ -314,7 +334,7 @@ async fn run_build_job(
         .completions
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(Instant::now());
+        .push((build.drv_path.clone(), Instant::now()));
     Ok(())
 }
 
