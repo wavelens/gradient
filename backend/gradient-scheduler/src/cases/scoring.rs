@@ -1713,6 +1713,59 @@ async fn a_build_admitted_between_ticks_scores_with_rank_zero_until_the_tick_rec
 }
 
 #[tokio::test]
+async fn a_kick_pass_runs_while_a_refresh_is_in_flight() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(
+        shape()
+            .evaluation(e)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(A)
+            .walked()
+            .probed()
+            .drv_cached()
+            .entry_point(&attr_of(A))
+            .job()
+            .output(A_OUT)
+            .depends_on(B)
+            .derivation(B)
+            .walked()
+            .probed()
+            .drv_cached()
+            .job()
+            .output(B_OUT)
+            .build_status(BuildStatus::Queued),
+    )
+    .await;
+    let build_key = case.key(B).await;
+    let project = case.db.project_of(e).await;
+    let graph_maintenance = case.scheduler.maintenance_state.lock().await;
+    case.scheduler
+        .admitted_evaluations
+        .lock()
+        .insert(e, project);
+    crate::loops::spawn_critical_path_refresh(&case.scheduler, false);
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), case.build_kick_pass())
+        .await
+        .expect("the kick pass does not wait for the refresh");
+
+    assert!(case.pending_build_job(&build_key).await.is_some());
+    assert_eq!(case.pending_rank(&build_key).await, 0.0);
+    assert!(
+        case.scheduler
+            .critical_path_task
+            .lock()
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    );
+    drop(graph_maintenance);
+    case.await_refresh_and_rerank().await;
+    case.build_timer_pass(false).await;
+    assert!(case.pending_rank(&build_key).await > 0.0);
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn partially_walked_evaluation_is_recomputed_when_builds_arrive() {
     let e = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(e)).await;
@@ -1776,6 +1829,7 @@ async fn a_pass_refresh_keeps_cached_evaluations_outside_the_pass() {
     let every_cached = all_cached_evaluations(&cache);
     crate::build_time_longest_chain::refresh_critical_paths(
         &case.db.connection(),
+        &case.ctx.memory.derivation_dependencies,
         &cache,
         &every_cached,
         crate::build_time_longest_chain::CriticalPathRecomputeRule::RecomputeAll,
@@ -1794,8 +1848,16 @@ async fn derivations_estimated_on_refresh(
     e: EvaluationId,
 ) -> HashSet<gradient_entity::ids::DerivationId> {
     let estimated = gradient_util::sync::Mutex::<HashSet<_>>::default();
+    let graph = &case.ctx.memory.derivation_dependencies;
+    gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations(
+        &case.db.connection(),
+        graph,
+    )
+    .await
+    .expect("the running evaluation loads into memory");
     crate::build_time_longest_chain::refresh_critical_paths(
         &case.db.connection(),
+        graph,
         cache,
         &HashMap::from([(e, gradient_entity::ids::ProjectId::now_v7())]),
         crate::build_time_longest_chain::CriticalPathRecomputeRule::NewOrIncreasedBuildCount,
@@ -1924,4 +1986,16 @@ async fn add_build_depending_on(case: &SchedulerCase, e: EvaluationId, path: &st
     )
     .await
     .expect("the arriving edge inserts");
+    case.ctx.memory.derivation_dependencies.add_derivations(
+        Some(e),
+        &[
+            gradient_db::scheduling::dependency_graph::EvaluationDerivation {
+                id: derivation.id,
+                hash: hash.into(),
+                name: name.into(),
+                drv_file_reported: true,
+                build_dependency_ids: vec![case.db.id_of(input).await],
+            },
+        ],
+    );
 }

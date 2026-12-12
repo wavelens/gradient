@@ -62,10 +62,19 @@ impl SchedulerCase {
 
     pub async fn build_timer_pass(&self, resync: bool) {
         crate::loops::build_timer_pass(&self.scheduler, resync).await;
+        self.await_refresh_and_rerank().await;
         self.scheduler
             .counts()
             .await
             .expect("the scheduler core counts");
+    }
+
+    pub async fn await_refresh_and_rerank(&self) {
+        let running = self.scheduler.critical_path_task.lock().take();
+        if let Some(task) = running {
+            task.await.expect("the critical path refresh finishes");
+        }
+        crate::loops::rerank_changed_evaluations(&self.scheduler).await;
     }
 
     pub async fn pending_rank(&self, key: &str) -> f64 {

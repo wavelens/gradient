@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_pool::estimate::estimated_build_seconds;
 use gradient_pool::score::ChainRank;
 use gradient_types::ids::{DerivationId, EvaluationId, ProjectId};
@@ -18,110 +20,77 @@ pub fn critical_path_seconds(
     own_secs: &HashMap<DerivationId, f64>,
     edges: &[(DerivationId, DerivationId)],
 ) -> HashMap<DerivationId, f64> {
-    let known_edges: Vec<(DerivationId, DerivationId)> = edges
+    let (derivations, own): (Vec<DerivationId>, Vec<f64>) = own_secs
         .iter()
-        .copied()
-        .filter(|(dependent, dependency)| {
-            own_secs.contains_key(dependent) && own_secs.contains_key(dependency)
-        })
+        .map(|(derivation, seconds)| (*derivation, *seconds))
+        .unzip();
+    let derivation_positions: HashMap<DerivationId, usize> = derivations
+        .iter()
+        .enumerate()
+        .map(|(position, derivation)| (*derivation, position))
         .collect();
-    let dependencies_by_dependent = dependencies_by_dependent(&known_edges);
-    let mut unvisited_dependents = dependent_counts(own_secs, &known_edges);
-    let mut longest_downstream: HashMap<DerivationId, f64> = HashMap::new();
-    let mut secs = HashMap::with_capacity(own_secs.len());
+    let dependencies_by_dependent = dependencies_by_dependent(&derivation_positions, edges);
+    let mut unvisited_dependents = dependent_counts(&dependencies_by_dependent);
+    let mut longest_downstream = vec![0.0_f64; derivations.len()];
+    let mut secs: Vec<Option<f64>> = vec![None; derivations.len()];
 
-    let mut ready: Vec<DerivationId> = unvisited_dependents
-        .iter()
-        .filter(|(_, count)| **count == 0)
-        .map(|(derivation, _)| *derivation)
+    let mut ready: Vec<usize> = (0..derivations.len())
+        .filter(|position| unvisited_dependents[*position] == 0)
         .collect();
     while let Some(derivation) = ready.pop() {
-        let total = own_secs[&derivation] + longest_downstream.get(&derivation).unwrap_or(&0.0);
-        secs.insert(derivation, total);
-        for dependency in dependencies_by_dependent
-            .get(&derivation)
-            .into_iter()
-            .flatten()
-        {
-            let longest = longest_downstream.entry(*dependency).or_insert(0.0);
-            *longest = longest.max(total);
-            let count = unvisited_dependents.entry(*dependency).or_insert(0);
+        let total = own[derivation] + longest_downstream[derivation];
+        secs[derivation] = Some(total);
+        for &dependency in &dependencies_by_dependent[derivation] {
+            longest_downstream[dependency] = longest_downstream[dependency].max(total);
+            let count = &mut unvisited_dependents[dependency];
             *count = count.saturating_sub(1);
             if *count == 0 {
-                ready.push(*dependency);
+                ready.push(dependency);
             }
         }
     }
 
-    for (derivation, own) in own_secs {
-        secs.entry(*derivation)
-            .or_insert_with(|| own + longest_downstream.get(derivation).unwrap_or(&0.0));
-    }
-    secs
+    derivations
+        .into_iter()
+        .enumerate()
+        .map(|(position, derivation)| {
+            let seconds = secs[position].unwrap_or(own[position] + longest_downstream[position]);
+            (derivation, seconds)
+        })
+        .collect()
 }
 
 fn dependencies_by_dependent(
+    derivation_positions: &HashMap<DerivationId, usize>,
     edges: &[(DerivationId, DerivationId)],
-) -> HashMap<DerivationId, Vec<DerivationId>> {
-    let mut dependencies: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
+) -> Vec<Vec<usize>> {
+    let mut dependencies = vec![Vec::new(); derivation_positions.len()];
     for (dependent, dependency) in edges {
-        dependencies
-            .entry(*dependent)
-            .or_default()
-            .push(*dependency);
+        if let (Some(&dependent), Some(&dependency)) = (
+            derivation_positions.get(dependent),
+            derivation_positions.get(dependency),
+        ) {
+            dependencies[dependent].push(dependency);
+        }
     }
     dependencies
 }
 
-fn dependent_counts(
-    own_secs: &HashMap<DerivationId, f64>,
-    edges: &[(DerivationId, DerivationId)],
-) -> HashMap<DerivationId, usize> {
-    let mut counts: HashMap<DerivationId, usize> = own_secs.keys().map(|d| (*d, 0)).collect();
-    for (_, dependency) in edges {
-        *counts.entry(*dependency).or_insert(0) += 1;
+fn dependent_counts(dependencies_by_dependent: &[Vec<usize>]) -> Vec<usize> {
+    let mut counts = vec![0; dependencies_by_dependent.len()];
+    for &dependency in dependencies_by_dependent.iter().flatten() {
+        counts[dependency] += 1;
     }
     counts
 }
 
-gradient_db::sql_fn! {
-    UNFINISHED_BUILD_EDGES_OF_EVALUATION = unfinished_build_edges_of_evaluation_sql,
-        params = [EvaluationId],
-        tier = Bulk;
-}
-
-fn unfinished_build_edges_of_evaluation_sql() -> String {
-    format!(
-        "WITH unfinished AS (SELECT DISTINCT bj.derivation FROM build_job bj \
-           JOIN derivation_build db ON db.id = bj.derivation_build \
-           WHERE bj.evaluation = $1 AND NOT bj.aborted AND db.status IN ({unfinished})) \
-         SELECT dd.derivation AS dependent, dd.dependency FROM derivation_dependency dd \
-         JOIN unfinished dependent ON dependent.derivation = dd.derivation \
-         JOIN unfinished dependency ON dependency.derivation = dd.dependency \
-         WHERE dd.kind <> {runtime}",
-        unfinished =
-            gradient_db::sql::status::build_in(&gradient_db::graph::predicates::BUILDER_STATUSES),
-        runtime = gradient_entity::derivation_dependency::EdgeKind::Runtime as i16,
-    )
-}
-
-pub(crate) async fn unfinished_build_edges_of_evaluation(
-    db: &impl ConnectionTrait,
-    evaluation: EvaluationId,
-) -> Result<Vec<(DerivationId, DerivationId)>, DbErr> {
-    let rows = db
-        .query_all_raw(
-            UNFINISHED_BUILD_EDGES_OF_EVALUATION.bind([Value::Uuid(Some(evaluation.into_inner()))]),
-        )
-        .await?;
-    rows.iter()
-        .map(|row| {
-            Ok((
-                DerivationId::new(row.try_get::<uuid::Uuid>("", "dependent")?),
-                DerivationId::new(row.try_get::<uuid::Uuid>("", "dependency")?),
-            ))
-        })
-        .collect()
+fn critical_path_seconds_from_graph(
+    graph: &DependencyGraph,
+    nodes: &HashSet<DerivationId>,
+    own_secs: &HashMap<DerivationId, f64>,
+) -> Option<HashMap<DerivationId, f64>> {
+    let edges = graph.dependencies_within(nodes)?;
+    Some(critical_path_seconds(own_secs, &edges))
 }
 
 gradient_db::sql_fn! {
@@ -161,18 +130,61 @@ async fn unfinished_build_derivations_of_evaluation(
 
 const BUILD_GROWTH_RECOMPUTE_FRACTION: f64 = 0.05;
 
+struct OrderedSeconds(f64);
+
+impl PartialEq for OrderedSeconds {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrderedSeconds {}
+
+impl PartialOrd for OrderedSeconds {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedSeconds {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[derive(Default)]
+struct SecondsMultiset(BTreeMap<OrderedSeconds, usize>);
+
+impl SecondsMultiset {
+    fn insert(&mut self, seconds: f64) {
+        *self.0.entry(OrderedSeconds(seconds)).or_insert(0) += 1;
+    }
+
+    fn remove(&mut self, seconds: f64) {
+        let key = OrderedSeconds(seconds);
+        if let Some(count) = self.0.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.0.remove(&key);
+            }
+        }
+    }
+
+    fn max(&self) -> f64 {
+        self.0
+            .last_key_value()
+            .map_or(0.0, |(seconds, _)| seconds.0.max(0.0))
+    }
+}
+
 pub(crate) struct EvaluationCriticalPath {
     project_id: ProjectId,
     build_count: usize,
     estimated_build_seconds: HashMap<DerivationId, f64>,
     critical_path_seconds: HashMap<DerivationId, f64>,
-    longest_remaining_chain: f64,
+    unfinished_build_chain_seconds: SecondsMultiset,
     longest_chain_seen: f64,
-    longest_chain_changed: bool,
-}
-
-fn longest_of(critical_path_seconds: &HashMap<DerivationId, f64>) -> f64 {
-    critical_path_seconds.values().copied().fold(0.0, f64::max)
+    ranks_stale: bool,
 }
 
 impl EvaluationCriticalPath {
@@ -183,19 +195,26 @@ impl EvaluationCriticalPath {
         estimated_build_seconds: HashMap<DerivationId, f64>,
         critical_path_seconds: HashMap<DerivationId, f64>,
     ) -> Self {
-        let longest_remaining_chain = longest_of(&critical_path_seconds);
+        let mut unfinished_build_chain_seconds = SecondsMultiset::default();
+        critical_path_seconds
+            .values()
+            .for_each(|seconds| unfinished_build_chain_seconds.insert(*seconds));
         let longest_chain_seen = previous
             .map_or(0.0, |previous| previous.longest_chain_seen)
-            .max(longest_remaining_chain);
+            .max(unfinished_build_chain_seconds.max());
         Self {
             project_id,
             build_count,
             estimated_build_seconds,
             critical_path_seconds,
-            longest_remaining_chain,
+            unfinished_build_chain_seconds,
             longest_chain_seen,
-            longest_chain_changed: false,
+            ranks_stale: false,
         }
+    }
+
+    fn longest_remaining_chain(&self) -> f64 {
+        self.unfinished_build_chain_seconds.max()
     }
 
     fn remove_derivation_recompute_chain(&mut self, derivation: DerivationId) {
@@ -203,12 +222,9 @@ impl EvaluationCriticalPath {
         let Some(seconds) = self.critical_path_seconds.remove(&derivation) else {
             return;
         };
-        if seconds < self.longest_remaining_chain {
-            return;
-        }
-        let longest = longest_of(&self.critical_path_seconds);
-        self.longest_chain_changed |= longest != self.longest_remaining_chain;
-        self.longest_remaining_chain = longest;
+        let longest_chain_seconds = self.longest_remaining_chain();
+        self.unfinished_build_chain_seconds.remove(seconds);
+        self.ranks_stale |= self.longest_remaining_chain() != longest_chain_seconds;
     }
 }
 
@@ -251,7 +267,7 @@ pub(crate) fn take_changed_evaluations(
         .lock()
         .iter_mut()
         .filter_map(|(evaluation, entry)| {
-            std::mem::take(&mut entry.longest_chain_changed).then_some(*evaluation)
+            std::mem::take(&mut entry.ranks_stale).then_some(*evaluation)
         })
         .collect()
 }
@@ -277,23 +293,24 @@ fn critical_path_needs_recompute(
 
 pub(crate) async fn refresh_critical_paths<OwnSeconds>(
     db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
     cache: &EvaluationCriticalPathCache,
     evaluations: &HashMap<EvaluationId, ProjectId>,
     rule: CriticalPathRecomputeRule,
     own_build_seconds: impl Fn(Vec<DerivationId>, ProjectId) -> OwnSeconds,
-) -> anyhow::Result<HashSet<EvaluationId>>
+) -> anyhow::Result<HashMap<EvaluationId, ProjectId>>
 where
     OwnSeconds: Future<Output = anyhow::Result<HashMap<DerivationId, f64>>>,
 {
+    let mut evaluations_to_retry = HashMap::new();
     if evaluations.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(evaluations_to_retry);
     }
     let named_builds = named_builds_of_evaluations_with_unfinished_builds(db, evaluations).await?;
     cache.lock().retain(|evaluation, _| {
         !evaluations.contains_key(evaluation) || named_builds.contains_key(evaluation)
     });
 
-    let mut recomputed = HashSet::new();
     for (evaluation, project) in evaluations {
         let Some(named) = named_builds.get(evaluation).copied() else {
             continue;
@@ -301,28 +318,38 @@ where
         if !critical_path_needs_recompute(cache.lock().get(evaluation), named, rule) {
             continue;
         }
-        match refresh_critical_path(db, cache, *evaluation, *project, named, &own_build_seconds)
-            .await
+        match refresh_critical_path(
+            db,
+            graph,
+            cache,
+            *evaluation,
+            *project,
+            named,
+            &own_build_seconds,
+        )
+        .await
         {
-            Ok(()) => {
-                recomputed.insert(*evaluation);
+            Ok(true) => {}
+            Ok(false) => {
+                evaluations_to_retry.insert(*evaluation, *project);
             }
             Err(e) => {
                 warn!(%evaluation, error = %e, "failed to compute critical path seconds for the evaluation. Ready builds of that evaluation keep the critical path seconds from the last successful refresh.");
             }
         }
     }
-    Ok(recomputed)
+    Ok(evaluations_to_retry)
 }
 
 async fn refresh_critical_path<OwnSeconds>(
     db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
     cache: &EvaluationCriticalPathCache,
     evaluation: EvaluationId,
     project: ProjectId,
     named: usize,
     own_build_seconds: &impl Fn(Vec<DerivationId>, ProjectId) -> OwnSeconds,
-) -> anyhow::Result<()>
+) -> anyhow::Result<bool>
 where
     OwnSeconds: Future<Output = anyhow::Result<HashMap<DerivationId, f64>>>,
 {
@@ -331,7 +358,6 @@ where
         .get(&evaluation)
         .map(|entry| entry.estimated_build_seconds.clone())
         .unwrap_or_default();
-    let edges = unfinished_build_edges_of_evaluation(db, evaluation).await?;
     let nodes = unfinished_build_derivations_of_evaluation(db, evaluation).await?;
     let unseen: Vec<DerivationId> = nodes
         .iter()
@@ -342,17 +368,26 @@ where
         known_secs.extend(own_build_seconds(unseen, project).await?);
     }
     known_secs.retain(|derivation, _| nodes.contains(derivation));
-    let critical_path_seconds = critical_path_seconds(&known_secs, &edges);
+    let graph = graph.clone();
+    let (known_secs, critical_path_seconds) = tokio::task::spawn_blocking(move || {
+        let seconds = critical_path_seconds_from_graph(&graph, &nodes, &known_secs);
+        (known_secs, seconds)
+    })
+    .await?;
+    let Some(critical_path_seconds) = critical_path_seconds else {
+        return Ok(false);
+    };
     let mut cache = cache.lock();
-    let refreshed = EvaluationCriticalPath::new(
+    let mut refreshed = EvaluationCriticalPath::new(
         cache.get(&evaluation),
         project,
         named,
         known_secs,
         critical_path_seconds,
     );
+    refreshed.ranks_stale = true;
     cache.insert(evaluation, refreshed);
-    Ok(())
+    Ok(true)
 }
 
 async fn named_builds_of_evaluations_with_unfinished_builds(
@@ -386,7 +421,7 @@ fn derivation_seconds_and_chain_rank(
 ) -> (f64, ChainRank) {
     let rank = ChainRank::of(
         seconds,
-        entry.longest_remaining_chain,
+        entry.longest_remaining_chain(),
         entry.longest_chain_seen,
     );
     (seconds, rank)
@@ -463,6 +498,7 @@ pub(crate) fn update_pending_build_rank(build: &mut PendingBuildJob, ranks: &Der
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
 
     fn ids<const N: usize>() -> [DerivationId; N] {
         std::array::from_fn(|_| DerivationId::now_v7())
@@ -548,7 +584,7 @@ mod tests {
 
         remove_finished_derivation_from_cache(&cache, head);
 
-        assert_eq!(cache.lock()[&evaluation].longest_remaining_chain, 20.0);
+        assert_eq!(cache.lock()[&evaluation].longest_remaining_chain(), 20.0);
         assert_eq!(cache.lock()[&evaluation].longest_chain_seen, 200.0);
         rerank(&mut tracker);
         assert!(is_chain_step(&tracker));
@@ -578,8 +614,8 @@ mod tests {
                 .values()
                 .all(|entry| !entry.critical_path_seconds.contains_key(&shared))
         );
-        assert_eq!(cache_entries[&a].longest_remaining_chain, 30.0);
-        assert_eq!(cache_entries[&b].longest_remaining_chain, 500.0);
+        assert_eq!(cache_entries[&a].longest_remaining_chain(), 30.0);
+        assert_eq!(cache_entries[&b].longest_remaining_chain(), 500.0);
         drop(cache_entries);
         assert_eq!(take_changed_evaluations(&cache), HashSet::from([a]));
     }
@@ -594,7 +630,7 @@ mod tests {
             HashMap::new(),
             own(&[(a, 645.0), (b, 642.0)]),
         );
-        assert_eq!(first.longest_remaining_chain, 645.0);
+        assert_eq!(first.longest_remaining_chain(), 645.0);
         assert_eq!(first.longest_chain_seen, 645.0);
 
         let second = EvaluationCriticalPath::new(
@@ -604,7 +640,7 @@ mod tests {
             HashMap::new(),
             own(&[(c, 30.0)]),
         );
-        assert_eq!(second.longest_remaining_chain, 30.0);
+        assert_eq!(second.longest_remaining_chain(), 30.0);
         assert_eq!(second.longest_chain_seen, 645.0);
 
         let third = EvaluationCriticalPath::new(
@@ -614,7 +650,7 @@ mod tests {
             HashMap::new(),
             HashMap::new(),
         );
-        assert_eq!(third.longest_remaining_chain, 0.0);
+        assert_eq!(third.longest_remaining_chain(), 0.0);
         assert_eq!(third.longest_chain_seen, 645.0);
     }
 
@@ -772,6 +808,133 @@ mod tests {
         assert_eq!(secs[&short], 7.0);
         assert_eq!(secs[&long], 52.0);
         assert_eq!(secs[&top], 2.0);
+    }
+
+    fn graph_of(derivations: &[(DerivationId, &[DerivationId])]) -> DependencyGraph {
+        let graph = DependencyGraph::default();
+        let reported: Vec<EvaluationDerivation> = derivations
+            .iter()
+            .map(|(id, dependencies)| EvaluationDerivation {
+                id: *id,
+                hash: id.to_string(),
+                name: "step".into(),
+                drv_file_reported: true,
+                build_dependency_ids: dependencies.to_vec(),
+            })
+            .collect();
+        graph.add_derivations(None, &reported);
+        graph
+    }
+
+    fn seconds_from_graph(
+        graph: &DependencyGraph,
+        own_secs: &HashMap<DerivationId, f64>,
+    ) -> Option<HashMap<DerivationId, f64>> {
+        critical_path_seconds_from_graph(graph, &own_secs.keys().copied().collect(), own_secs)
+    }
+
+    #[test]
+    fn edges_from_the_graph_give_the_same_seconds_as_the_statement_gave() {
+        let [a, b, c, finished] = ids();
+        let chain = own(&[(a, 10.0), (b, 20.0), (c, 30.0)]);
+        let graph = graph_of(&[(finished, &[]), (a, &[finished]), (b, &[a]), (c, &[b])]);
+        assert_eq!(
+            seconds_from_graph(&graph, &chain),
+            Some(critical_path_seconds(&chain, &[(b, a), (c, b)]))
+        );
+        assert_eq!(
+            seconds_from_graph(&graph, &chain),
+            Some(own(&[(a, 60.0), (b, 50.0), (c, 30.0)]))
+        );
+
+        let [base, short, long, top] = ids();
+        let diamond = own(&[(base, 1.0), (short, 5.0), (long, 50.0), (top, 2.0)]);
+        let graph = graph_of(&[
+            (base, &[]),
+            (short, &[base]),
+            (long, &[base]),
+            (top, &[short, long]),
+        ]);
+        assert_eq!(
+            seconds_from_graph(&graph, &diamond),
+            Some(own(&[(base, 53.0), (short, 7.0), (long, 52.0), (top, 2.0)]))
+        );
+
+        let unknown = DerivationId::now_v7();
+        assert_eq!(
+            seconds_from_graph(&graph, &own(&[(base, 1.0), (unknown, 1.0)])),
+            None
+        );
+    }
+
+    #[test]
+    fn finishing_the_head_of_the_longest_chain_updates_the_maximum_without_a_scan() {
+        let evaluation = EvaluationId::now_v7();
+        let derivations: Vec<DerivationId> = (0..100_000).map(|_| DerivationId::now_v7()).collect();
+        let seconds = derivations
+            .iter()
+            .enumerate()
+            .map(|(index, derivation)| (*derivation, index as f64))
+            .collect();
+        let cache = cache_of([(evaluation, critical_path_entry(None, seconds))]);
+
+        let started = std::time::Instant::now();
+        for derivation in derivations.iter().rev().take(1_000) {
+            remove_finished_derivation_from_cache(&cache, *derivation);
+        }
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            cache.lock()[&evaluation].longest_remaining_chain(),
+            98_999.0
+        );
+        assert_eq!(
+            take_changed_evaluations(&cache),
+            HashSet::from([evaluation])
+        );
+    }
+
+    #[test]
+    fn a_refresh_of_one_hundred_thousand_builds_is_linear() {
+        let time_refresh = |count: usize| {
+            let derivations: Vec<DerivationId> =
+                (0..count).map(|_| DerivationId::now_v7()).collect();
+            let with_dependencies: Vec<(DerivationId, Vec<DerivationId>)> = derivations
+                .iter()
+                .enumerate()
+                .map(|(index, derivation)| {
+                    let earlier = &derivations[index.saturating_sub(10)..index];
+                    (*derivation, earlier.to_vec())
+                })
+                .collect();
+            let borrowed: Vec<(DerivationId, &[DerivationId])> = with_dependencies
+                .iter()
+                .map(|(derivation, dependencies)| (*derivation, dependencies.as_slice()))
+                .collect();
+            let graph = graph_of(&borrowed);
+            let own_secs = derivations.iter().map(|d| (*d, 1.0)).collect();
+            let nodes = derivations.iter().copied().collect();
+
+            let started = std::time::Instant::now();
+            let seconds = critical_path_seconds_from_graph(&graph, &nodes, &own_secs)
+                .expect("every derivation is in the graph");
+            let elapsed = started.elapsed();
+            assert_eq!(seconds[&derivations[0]], count as f64);
+            elapsed
+        };
+
+        let small = time_refresh(10_000);
+        let large = time_refresh(100_000);
+
+        assert!(
+            large.as_secs_f64() <= small.as_secs_f64() * 20.0,
+            "{small:?} vs {large:?}"
+        );
+        assert!(large < std::time::Duration::from_secs(1), "{large:?}");
     }
 
     #[test]

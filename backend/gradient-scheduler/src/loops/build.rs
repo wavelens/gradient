@@ -71,7 +71,7 @@ pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     settle_import_waits(scheduler).await;
 }
 
-pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
+pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
     // `rescore_count` is an anti-starvation timeout measured in dispatch intervals. Only the timer
     // may advance it, since kicks can fire many times per interval.
     let _ = scheduler
@@ -88,12 +88,8 @@ pub(crate) async fn build_timer_pass(scheduler: &Scheduler, resync: bool) {
     if scheduler.scoring.policy.uses_history() {
         reestimate_pending(scheduler).await;
     }
-    refresh_critical_paths_after_admission(scheduler, resync).await;
-    update_pending_ranks(
-        scheduler,
-        &take_changed_evaluations(&scheduler.critical_path_cache),
-    )
-    .await;
+    rerank_changed_evaluations(scheduler).await;
+    spawn_critical_path_refresh(scheduler, resync);
     settle_input_waits(scheduler).await;
     if let Err(e) = scheduler.refresh_waiting_state().await {
         error!(error = %e, "refresh_waiting_state in dispatch loop failed");
@@ -146,7 +142,14 @@ fn refresh_evaluation_graph(scheduler: &Scheduler) {
     });
 }
 
-async fn refresh_critical_paths_after_admission(scheduler: &Scheduler, resync: bool) {
+pub(crate) fn spawn_critical_path_refresh(scheduler: &Arc<Scheduler>, resync: bool) {
+    let mut refresh_task_guard = scheduler.critical_path_task.lock();
+    if refresh_task_guard
+        .as_ref()
+        .is_some_and(|task| !task.is_finished())
+    {
+        return;
+    }
     let mut evaluations = std::mem::take(&mut *scheduler.admitted_evaluations.lock());
     let rule = if resync {
         evaluations.extend(all_cached_evaluations(&scheduler.critical_path_cache));
@@ -154,7 +157,21 @@ async fn refresh_critical_paths_after_admission(scheduler: &Scheduler, resync: b
     } else {
         CriticalPathRecomputeRule::NewOrIncreasedBuildCount
     };
-    refresh_critical_paths_and_rerank(scheduler, &evaluations, rule).await;
+    if evaluations.is_empty() {
+        return;
+    }
+    let refresh_scheduler = Arc::clone(scheduler);
+    *refresh_task_guard = Some(scheduler.db.shutdown.spawn(async move {
+        recompute_critical_paths(&refresh_scheduler, &evaluations, rule).await;
+    }));
+}
+
+pub(crate) async fn rerank_changed_evaluations(scheduler: &Scheduler) {
+    update_pending_ranks(
+        scheduler,
+        &take_changed_evaluations(&scheduler.critical_path_cache),
+    )
+    .await;
 }
 
 async fn settle_input_waits(scheduler: &Scheduler) {
@@ -1252,7 +1269,7 @@ async fn assign_maps(
     Ok(maps)
 }
 
-async fn refresh_critical_paths_and_rerank(
+async fn recompute_critical_paths(
     scheduler: &Scheduler,
     evaluations: &HashMap<EvaluationId, ProjectId>,
     rule: CriticalPathRecomputeRule,
@@ -1261,6 +1278,9 @@ async fn refresh_critical_paths_and_rerank(
     scheduler
         .critical_path_recompute_count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Refresh operations wait for an in-progress load or sweep of the in-memory dependency graph,
+    // then read the loaded graph.
+    drop(scheduler.maintenance_state.lock().await);
     let db = &scheduler.db.worker_db;
     let scoring = scheduler
         .scoring
@@ -1269,6 +1289,7 @@ async fn refresh_critical_paths_and_rerank(
         .then_some(&scheduler.scoring);
     let refreshed = refresh_critical_paths(
         db,
+        &scheduler.db.memory.derivation_dependencies,
         &scheduler.critical_path_cache,
         evaluations,
         rule,
@@ -1276,7 +1297,10 @@ async fn refresh_critical_paths_and_rerank(
     )
     .await;
     match refreshed {
-        Ok(recomputed) => update_pending_ranks(scheduler, &recomputed).await,
+        Ok(evaluations_to_retry) => scheduler
+            .admitted_evaluations
+            .lock()
+            .extend(evaluations_to_retry),
         Err(e) => {
             warn!(error = %e, "Failed to refresh critical path seconds. Pending builds keep their previous rank.");
         }

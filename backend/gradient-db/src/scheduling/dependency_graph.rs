@@ -105,17 +105,32 @@ impl DependencyGraph {
         derivations: &HashSet<DerivationId>,
     ) -> Option<Vec<(DerivationId, DerivationId)>> {
         let graph = self.read_guard();
-        let mut pairs = Vec::new();
-        for &dependent in derivations {
-            let node = graph.drv_node_if_reported(dependent)?;
-            for &slot in &node.build_dependency_slots {
-                let dependency = graph.derivation_slots[slot as usize].as_ref()?.id;
-                if derivations.contains(&dependency) {
-                    pairs.push((dependent, dependency));
+        let requested_derivation_slots = derivations
+            .iter()
+            .map(|&derivation| {
+                let slot = *graph.slot_by_derivation.get(&derivation)?;
+                graph.derivation_slots[slot as usize]
+                    .as_ref()
+                    .filter(|node| node.drv_file_reported)
+                    .map(|node| (slot, node))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        THREAD_VISIT_MARKS.with_borrow_mut(|marks| {
+            marks.begin_walk(graph.derivation_slots.len());
+            for &(slot, _) in &requested_derivation_slots {
+                marks.mark_visited(slot);
+            }
+            let mut pairs = Vec::new();
+            for (_, node) in &requested_derivation_slots {
+                for &slot in &node.build_dependency_slots {
+                    let dependency = graph.derivation_slots[slot as usize].as_ref()?.id;
+                    if marks.was_visited(slot) {
+                        pairs.push((node.id, dependency));
+                    }
                 }
             }
-        }
-        Some(pairs)
+            Some(pairs)
+        })
     }
 
     pub fn cached_output_bytes(&self, derivation: DerivationId) -> Option<i64> {
@@ -524,6 +539,10 @@ impl WalkVisitMarks {
         let first_visit = *mark != self.current_walk_number;
         *mark = self.current_walk_number;
         first_visit
+    }
+
+    fn was_visited(&self, slot: u32) -> bool {
+        self.last_visiting_walk[slot as usize] == self.current_walk_number
     }
 }
 
