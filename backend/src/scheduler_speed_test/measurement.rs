@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use gradient_db::planner_statistics::SELECT_STALE_STATISTICS_TABLES;
 use gradient_types::ids::EvaluationId;
 use gradient_util::telemetry::STATS;
 use gradient_util::telemetry::metric::{
@@ -21,7 +22,7 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
-use super::evaluation::{ANALYZE_SQL, EVALUATION_STATUS_SQL, TransactionCountingConnection};
+use super::evaluation::{EVALUATION_STATUS_SQL, TransactionCountingConnection};
 use super::server::SpeedTestServer;
 use super::workers::SimulatedBuildWorkers;
 use super::workload::{
@@ -220,7 +221,7 @@ pub(crate) struct SpeedTestMeasurements {
     pub cargo_profile: String,
     pub wall_ms: u128,
     pub simulated_build_duration_ms: u128,
-    pub analyze_ms: u128,
+    pub analyze_count: i64,
     pub phases_ms: PhaseOffsets,
     pub optimal_wall_ms: OptimalWallMillis,
     pub graph_measurement: GraphMeasurement,
@@ -300,13 +301,22 @@ pub(crate) async fn read_counters_now(
         .await?;
     let snapshot = snapshot_through(stats, database).await?;
     let totals = snapshot.statement_totals_by_query.values();
-    let harness_transaction_count = counting_connection.harness_transaction_count();
+    let counts_to_subtract = counting_connection.harness_transaction_count()
+        + sum_planner_stats_refresh_calls(&snapshot);
     Ok(DatabaseCounters {
-        transactions: transactions - harness_transaction_count,
-        statements: totals.clone().map(|total| total.calls).sum::<i64>()
-            - harness_transaction_count,
+        transactions: transactions - counts_to_subtract,
+        statements: totals.clone().map(|total| total.calls).sum::<i64>() - counts_to_subtract,
         statement_execution_ms: totals.map(|total| total.total_ms).sum(),
     })
+}
+
+fn sum_planner_stats_refresh_calls(snapshot: &StatementSnapshot) -> i64 {
+    snapshot
+        .statement_totals_by_query
+        .iter()
+        .filter(|(query, _)| is_planner_statistics_refresh_query(query))
+        .map(|(_, total)| total.calls)
+        .sum()
 }
 
 async fn snapshot_through(
@@ -349,7 +359,7 @@ fn diff_statement_snapshots(
     let mut changed: Vec<StatementCallTime> = now
         .statement_totals_by_query
         .iter()
-        .filter(|(query, _)| !is_status_or_analyze_query(query))
+        .filter(|(query, _)| !is_evaluation_status_poll(query))
         .filter_map(|(query, total)| {
             let before = since
                 .statement_totals_by_query
@@ -369,11 +379,29 @@ fn diff_statement_snapshots(
     Ok(changed)
 }
 
-fn is_status_or_analyze_query(query: &str) -> bool {
-    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    [ANALYZE_SQL.text(), EVALUATION_STATUS_SQL.text()]
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_evaluation_status_poll(query: &str) -> bool {
+    collapse_whitespace(&EVALUATION_STATUS_SQL.text()) == collapse_whitespace(query)
+}
+
+fn is_planner_statistics_refresh_query(query: &str) -> bool {
+    is_analyze_do_block(query)
+        || collapse_whitespace(&SELECT_STALE_STATISTICS_TABLES.text()) == collapse_whitespace(query)
+}
+
+fn is_analyze_do_block(query: &str) -> bool {
+    collapse_whitespace(query).starts_with("DO $$ BEGIN ANALYZE ")
+}
+
+pub(crate) fn sum_analyze_calls(statements: &[StatementCallTime]) -> i64 {
+    statements
         .iter()
-        .any(|harness| words(harness) == words(query))
+        .filter(|statement| is_analyze_do_block(&statement.query))
+        .map(|statement| statement.calls)
+        .sum()
 }
 
 pub(crate) fn top_statements_by_time_and_calls(
@@ -742,20 +770,39 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "scheduler speed check, run by the unittest derivation"]
-    async fn the_harness_analyze_adds_nothing_to_the_counts() {
+    async fn planner_statistics_refreshes_add_nothing_to_the_counts() {
+        use gradient_db::WorkerDb;
+        use gradient_db::planner_statistics::{analyze_outdated_tables, tables_needing_analyze};
+
         let evaluation = EvaluationId::now_v7();
         let db = shape().evaluation(evaluation).into_database().await;
+        db.execute(
+            "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+             SELECT uuidv7(), lpad(g::text, 32, '0'), 'd', '', false, now() \
+             FROM generate_series(1, 2000) g; \
+             WITH first AS (SELECT id FROM derivation ORDER BY id LIMIT 1) \
+             INSERT INTO derivation_dependency (derivation, dependency) \
+             SELECT d.id, first.id FROM derivation d, first WHERE d.id <> first.id; \
+             SELECT pg_stat_force_next_flush()",
+        )
+        .await;
         let stats = connect_to_stats_database().await.unwrap();
         let counting_connection = TransactionCountingConnection::connect(db.name())
             .await
             .unwrap();
+        let refresh_connection = WorkerDb::new(db.connection())
+            .new_with_separate_connection_pool_and_session_settings(1, &[]);
+        tables_needing_analyze(&refresh_connection).await.unwrap();
         let before = read_counters_through(&stats, db.name(), &counting_connection)
             .await
             .unwrap();
-        counting_connection.analyze_all_tables().await.unwrap();
+        let analysed = analyze_outdated_tables(&refresh_connection).await.unwrap();
+        let analysed_again = analyze_outdated_tables(&refresh_connection).await.unwrap();
         let after = read_counters_through(&stats, db.name(), &counting_connection)
             .await
             .unwrap();
+        assert_eq!(analysed, ["derivation", "derivation_dependency"]);
+        assert_eq!(analysed_again, Vec::<String>::new());
         assert_eq!(
             (
                 after.transactions - before.transactions,
@@ -791,10 +838,10 @@ mod tests {
         };
         let mut server_queries: Vec<String> = (0..50).map(|n| format!("SELECT {n}")).collect();
         server_queries.push(long_query.clone());
-        let harness_queries = [
-            ANALYZE_SQL.text().into_owned(),
-            EVALUATION_STATUS_SQL.text().into_owned(),
-        ];
+        server_queries.push(collapse_whitespace(
+            &gradient_db::planner_statistics::ANALYZE_TABLES.text(),
+        ));
+        let harness_queries = [EVALUATION_STATUS_SQL.text().into_owned()];
         let since = StatementSnapshot {
             statement_totals_by_query: BTreeMap::from([("SELECT 0".to_owned(), totals(1))]),
             ..StatementSnapshot::default()
@@ -818,6 +865,7 @@ mod tests {
         );
         let first = diffs.iter().find(|diff| diff.query == "SELECT 0").unwrap();
         assert_eq!((first.calls, first.shared_buffer_hits), (2, 20));
+        assert_eq!(sum_analyze_calls(&diffs), 3);
         let lists = top_statements_by_time_and_calls(&diffs);
         assert_eq!(lists.by_total_time.len(), 40);
         assert!(
@@ -854,7 +902,7 @@ mod tests {
                 "cargo_profile",
                 "wall_ms",
                 "simulated_build_duration_ms",
-                "analyze_ms",
+                "analyze_count",
                 "phases_ms",
                 "optimal_wall_ms",
                 "graph_measurement",

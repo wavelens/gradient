@@ -59,9 +59,9 @@ The ignored tests in `scheduler_speed_test` follow the documentation tests under
 - Graph: strict chain of 200 derivations like the nixpkgs bootstrap, then 19,800 derivations across 20 wide levels of equal width. Each wide derivation can depend on the last chain derivation and up to 5 derivations at lower levels. Input closures range from hundreds to thousands of derivations.
 - **Size and Deadline:** Use `SPEED_TEST_DERIVATIONS` to set the derivation count (default 20,000). Use `SPEED_TEST_DEADLINE_SECS` to set the deadline in seconds (default 900). Other sizes keep the chain of 200 derivations and the 20 wide levels.
 - Build time: 100 ms for each simulated build, from input arrival to completion report.
-- Statistics: one `ANALYZE` after the server saved the evaluation result. The harness can subtract the transaction and statement from the counts. Status polling can do the same.
+- Statistics. The server can run its own ANALYZE every 5 seconds for fast-growing tables once they grow past the last analyzed size. The harness can subtract these statements and their transactions from the count, same as its own status polling. `analyze_count` of `measurements.json` can hold the number of ANALYZE runs.
 - Distance from optimal: wall time of each phase against wall time of a server with no delay. Optimal time can add one build time for each graph level. A level above 2,048 slots can need more rounds.
-- Phase boundary: chain phase from first build assignment to first assignment of a wide-level build. Startup: time from evaluation claim to first build assignment. Report lines show startup and ANALYZE duration as separate lines outside the chain phase.
+- Phase boundary: chain phase from first build assignment to first assignment of a wide-level build. Startup: time from evaluation claim to first build assignment. Report lines show startup as a separate line outside the chain phase.
 - Report values: efficiency (optimal divided by measured), server overhead for each chain step, and builds per second in the wide phase.
 - `write_report.py`: each count divided by the number of builds and compared to the limits in `baseline.json`.
 - Failure: a count above its limit, or a wall time above 3x `reference_wall_ms`.

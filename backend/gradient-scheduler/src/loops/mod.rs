@@ -29,8 +29,8 @@ mod exec;
 use background::{
     BuildHistoryRefit, ClosedWorkerJobRequeuer, DeadInstanceTermination, EvalCompletionWatchdog,
     GraphConsistency, GraphStuckReheal, InstanceMetrics, MissingRuntimeDepsRecheckQueueDrainPass,
-    NeededOutputRequeue, OrphanedDispatchRequeue, TransientRetryRequeue, UnreclaimedJobSweep,
-    WorkerLiveness, WorkerSample,
+    NeededOutputRequeue, OrphanedDispatchRequeue, PlannerStatisticsRefresh, TransientRetryRequeue,
+    UnreclaimedJobSweep, WorkerLiveness, WorkerSample,
 };
 use eval::EvalDispatch;
 use exec::ExecDispatch;
@@ -150,6 +150,12 @@ fn child_specs(scheduler: &Arc<Scheduler>) -> Vec<ChildSpec> {
         }),
         ChildSpec::pass(BuildHistoryRefit {
             scheduler: Arc::clone(scheduler),
+        }),
+        ChildSpec::pass(PlannerStatisticsRefresh {
+            db: scheduler
+                .db
+                .worker_db
+                .new_with_separate_connection_pool_and_session_settings(1, &[]),
         }),
         once_per_period(
             scheduler,

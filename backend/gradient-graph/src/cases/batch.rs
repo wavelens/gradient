@@ -1155,3 +1155,82 @@ async fn b25_a_batch_writes_the_first_of_two_outputs_with_one_name_a_floating_ou
     case.zero_drift("step 1").await;
     case.finish().await;
 }
+
+fn numbered_derivations(numbers: std::ops::Range<usize>) -> Vec<DiscoveredDerivation> {
+    let path = |i: usize| format!("{i:032}-n{i}.drv");
+    numbers
+        .map(|i| {
+            let dependencies: BTreeSet<String> = [i.saturating_sub(1), i / 2]
+                .into_iter()
+                .filter(|&dependency| dependency != i)
+                .map(path)
+                .collect();
+            let dependencies: Vec<&str> = dependencies.iter().map(String::as_str).collect();
+            walked(&path(i), &format!("v{i:031}"), &dependencies)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_first_evaluation_on_an_empty_database_is_analysed_before_its_second_record() {
+    use gradient_db::planner_statistics::{analyze_outdated_tables, tables_needing_analyze};
+    use sea_orm::ConnectionTrait;
+
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let connection = case.db.connection();
+    walk(&case, e1, numbered_derivations(0..2000)).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !tables_needing_analyze(&connection)
+        .await
+        .unwrap()
+        .iter()
+        .any(|table| table == "derivation_dependency")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edge inserts never reached pg_stat_user_tables"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let analysed = analyze_outdated_tables(&connection).await.unwrap();
+    assert!(
+        analysed
+            .iter()
+            .any(|table| table == "derivation_dependency")
+    );
+
+    walk(&case, e1, numbered_derivations(2000..4000)).await;
+
+    let second: Vec<uuid::Uuid> = case
+        .db
+        .texts(&format!(
+            "SELECT id::text FROM derivation WHERE hash >= '{:032}'",
+            2000
+        ))
+        .await
+        .iter()
+        .map(|id| id.parse().unwrap())
+        .collect();
+    assert_eq!(second.len(), 2000);
+    let fresh = vec![true; second.len()];
+    let seed = gradient_db::sql::registry()
+        .find(|query| query.name == "SEED_UNWALKED_INPUTS")
+        .expect("the registry holds the walk completeness seed");
+    let plan: Vec<String> = connection
+        .query_all_raw(seed.bind_built(
+            format!("EXPLAIN {}", seed.text()),
+            [second.into(), fresh.into()],
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("", "QUERY PLAN").unwrap())
+        .collect();
+    let plan = plan.join("\n");
+    assert!(
+        !plan.contains("Seq Scan on derivation_dependency"),
+        "{plan}"
+    );
+    case.finish().await;
+}

@@ -62,6 +62,7 @@ pub mod metrics;
 pub mod notices;
 pub mod notifications;
 pub mod open_multipart_upload_queries;
+pub mod planner_statistics;
 pub mod pool;
 pub mod project_git_https_credentials;
 pub mod project_nix_channels;

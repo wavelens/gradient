@@ -2904,7 +2904,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "
         "--database-url postgresql://postgres@127.0.0.1/gradient "
-        "--max-unmeasured 23 2>/dev/console"
+        "--max-unmeasured 25 2>/dev/console"
     ))
 
     banner("E2E test PASSED")

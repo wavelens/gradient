@@ -28,8 +28,8 @@ mod tests {
         max_concurrent_builds, measure_statement_diffs, p50_p95_max, phase_timings_from_boundaries,
         read_counters_now, read_database_counters, read_statement_snapshot,
         run_future_watch_phases, server_latency_percentiles, snapshot_deltas_by_label,
-        steady_build_rate, sum_metrics_by_label_per_minute, sum_sample_count, test_binary_profile,
-        top_statements_by_time_and_calls, write_measurements_json,
+        steady_build_rate, sum_analyze_calls, sum_metrics_by_label_per_minute, sum_sample_count,
+        test_binary_profile, top_statements_by_time_and_calls, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
     use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
@@ -230,19 +230,12 @@ mod tests {
         let started = capture_phase_boundary(Instant::now(), &read_counters)
             .await
             .unwrap();
-        let ((eval, analyze_ms, finished_at), observation) = run_future_watch_phases(
+        let ((eval, finished_at), observation) = run_future_watch_phases(
             &workers,
             graph.chain_derivation_count,
             &read_counters,
             async {
                 let eval = report_evaluation(server, graph, give_up_at).await.unwrap();
-                let analyze_started_at = Instant::now();
-                server
-                    .counting_connection
-                    .analyze_all_tables()
-                    .await
-                    .unwrap();
-                let analyze_ms = analyze_started_at.elapsed().as_millis();
                 let finished_at = wait_for_evaluation_finished(
                     server,
                     eval.evaluation,
@@ -251,7 +244,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                (eval, analyze_ms, finished_at)
+                (eval, finished_at)
             },
         )
         .await
@@ -326,7 +319,7 @@ mod tests {
             cargo_profile: test_binary_profile(&std::env::current_exe().unwrap()),
             wall_ms: since_claim(finished_at),
             simulated_build_duration_ms: BUILD_DURATION.as_millis(),
-            analyze_ms,
+            analyze_count: sum_analyze_calls(&all_statements),
             phases_ms: PhaseOffsets {
                 eval_reported: since_claim(eval.reported_at),
                 first_assignment: since_claim(first_assignment),

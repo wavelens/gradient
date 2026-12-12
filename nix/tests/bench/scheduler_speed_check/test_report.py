@@ -39,7 +39,7 @@ def measurements(wall_ms=1000, builds=20_000):
             "cargo_profile": "test",
             "wall_ms": wall_ms,
             "simulated_build_duration_ms": 100,
-            "analyze_ms": 30,
+            "analyze_count": 2,
             "phases_ms": {"eval_reported": 10, "first_assignment": 50, "first_wide_assignment": 400,
                           "last_completion": 900, "evaluation_finished": 1000},
             "optimal_wall_ms": {"chain": 200, "wide": 100},
@@ -90,7 +90,6 @@ def compare(small, large):
 def chain_then_wide_run():
     run = measurements(wall_ms=50_000, builds=2_000)
     run["phases_ms"].update(first_assignment=15_000, first_wide_assignment=40_000, evaluation_finished=50_000)
-    run["analyze_ms"] = 300
     run["optimal_wall_ms"] = {"chain": 20_000, "wide": 2_000}
     run["graph_measurement"].update(strict_chain_derivations=200, wide_phase_derivation_count=1_800,
                                     wide_dependency_levels=20)
@@ -141,7 +140,7 @@ class ReportTest(unittest.TestCase):
 
     def test_distance_from_optimal_splits_the_run_at_the_first_wide_assignment(self):
         distance = compute_speed_report(chain_then_wide_run())
-        self.assertEqual(distance["startup"], {"first_build_assignment_wall_ms": 15_000, "analyze_ms": 300})
+        self.assertEqual(distance["startup"], {"first_build_assignment_wall_ms": 15_000})
         self.assertEqual(distance["chain"], {"phase_wall_time_ms": 25_000, "optimal_wall_ms": 20_000,
                                              "efficiency_percent": 80.0, "server_overhead_per_hop_ms": 25.0})
         self.assertEqual(distance["wide"], {"phase_wall_time_ms": 10_000, "optimal_wall_ms": 2_000,
@@ -153,13 +152,13 @@ class ReportTest(unittest.TestCase):
     def test_summary_and_page_show_the_distance_from_optimal(self):
         run = chain_then_wide_run()
         summary = format_speed_summary(run, baseline(), [])
-        self.assertIn("startup 15000 ms before the first build assignment, ANALYZE 300 ms", summary)
+        self.assertIn("startup 15000 ms before the first build assignment", summary)
         self.assertIn("chain phase 25000 ms, optimal 20000 ms, efficiency 80.0%, 25.0 ms overhead per hop", summary)
         self.assertIn("wide phase 10000 ms, optimal 2000 ms, efficiency 20.0%, 180.0 of 900.0 builds/s", summary)
         self.assertIn("total 50000 ms, optimal 22000 ms, efficiency 44.0%", summary)
         html = page.render_speed_check_page(run, baseline(), [])
         for expected in ["Distance from optimal", "first wide-phase assignment", "80.0%", "25.0", "180.0",
-                         "900.0", "44.0%", "1400", "15000 ms before the first build assignment", "ANALYZE 300 ms"]:
+                         "900.0", "44.0%", "1400", "15000 ms before the first build assignment"]:
             self.assertIn(expected, html)
 
     def test_summary_json_holds_the_distance_from_optimal(self):

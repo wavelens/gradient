@@ -32,11 +32,6 @@ use super::workload::SyntheticGraph;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 gradient_db::sql! {
-    pub(crate) ANALYZE_SQL = "DO $$ BEGIN ANALYZE; END $$",
-        params = [];
-}
-
-gradient_db::sql! {
     pub(crate) EVALUATION_STATUS_SQL = "SELECT status FROM evaluation WHERE id = $1",
         params = [EvaluationId];
 }
@@ -79,15 +74,6 @@ impl TransactionCountingConnection {
             .scalar(&self.connection, [evaluation.into_inner().into()], "status")
             .await
             .with_context(|| format!("no evaluation {evaluation}"))
-    }
-
-    pub async fn analyze_all_tables(&self) -> anyhow::Result<()> {
-        self.harness_transaction_count
-            .fetch_add(1, Ordering::Relaxed);
-        self.connection
-            .execute_unprepared(&ANALYZE_SQL.text())
-            .await?;
-        Ok(())
     }
 
     pub fn harness_transaction_count(&self) -> i64 {

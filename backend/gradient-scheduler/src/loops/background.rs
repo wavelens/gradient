@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use gradient_db::WorkerDb;
 use gradient_db::evaluations::watchdog::LostCompletion;
 use gradient_db::maintenance::recovery::{FreeLockSince, end_dead_instances};
+use gradient_db::planner_statistics::analyze_outdated_tables;
 use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_graph::{ConsistencyCheckDemotionFailed, Graph, RequeueScope, Transition};
 
@@ -38,6 +39,8 @@ const ABORT_CONFIRM_GRACE: Duration = Duration::from_secs(300);
 const UNRECLAIMED_JOB_SWEEP_PERIOD: Duration = Duration::from_secs(10);
 
 const LONG_WINDOW_FITS_REUSE_PERIOD: Duration = Duration::from_secs(300);
+
+const PLANNER_STATISTICS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn liveness_period(config: &RuntimeConfig) -> Option<Duration> {
     let timeout_secs = config.proto.worker_heartbeat_timeout_secs;
@@ -183,6 +186,28 @@ impl Pass for MissingRuntimeDepsRecheckQueueDrainPass {
             &self.db,
         )
         .await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct PlannerStatisticsRefresh {
+    pub(crate) db: WorkerDb,
+}
+
+impl Pass for PlannerStatisticsRefresh {
+    const NAME: &'static str = "planner-stats-refresh";
+    const BUDGET: Duration = super::METRICS_BUDGET;
+    const RUN_AT_START: bool = true;
+
+    fn period(&self) -> Duration {
+        PLANNER_STATISTICS_CHECK_INTERVAL
+    }
+
+    async fn run(&self) -> Result<(), PassError> {
+        let analysed = analyze_outdated_tables(&self.db).await?;
+        if !analysed.is_empty() {
+            debug!(tables = ?analysed, "planner statistics refreshed");
+        }
         Ok(())
     }
 }

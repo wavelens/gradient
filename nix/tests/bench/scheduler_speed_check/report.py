@@ -29,7 +29,7 @@ def compute_speed_report(measurements):
     boundary = measurements["phases_ms"]["first_wide_assignment"]
     optimal = measurements["optimal_wall_ms"]
     graph = measurements["graph_measurement"]
-    startup = {"first_build_assignment_wall_ms": first_assignment, "analyze_ms": measurements["analyze_ms"]}
+    startup = {"first_build_assignment_wall_ms": first_assignment}
     chain_ms = boundary - first_assignment
     chain = phase_speed_report(chain_ms, optimal["chain"])
     chain["server_overhead_per_hop_ms"] = (chain_ms - optimal["chain"]) / graph["strict_chain_derivations"]
@@ -43,8 +43,7 @@ def compute_speed_report(measurements):
 
 
 def startup_line(startup):
-    return (f"startup {startup['first_build_assignment_wall_ms']} ms before the first build assignment, "
-            f"ANALYZE {startup['analyze_ms']} ms")
+    return f"startup {startup['first_build_assignment_wall_ms']} ms before the first build assignment"
 
 
 def phase_speed_gap_lines(distance):
