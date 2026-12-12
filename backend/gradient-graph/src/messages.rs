@@ -12,7 +12,6 @@ use gradient_db::graph::consistency::{
 };
 use gradient_db::graph::repair::RepairScope;
 pub use gradient_db::scheduling::build_claim::{BatchClaimResult, BuildClaim, BuildClaimResult};
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 pub use gradient_db::scheduling::cluster::{ClaimMember, ClusterClaim};
 use gradient_db::status::BuildRefusal;
 pub use gradient_db::status::SubstituteLog;
@@ -187,7 +186,6 @@ pub struct QueuedBuildOutput {
 pub struct BuildOutputReportReply {
     pub substitute_logs: Vec<SubstituteLog>,
     pub parent_builds_ready_to_assign: Vec<ParentWithPendingInput>,
-    pub parent_input_closures: Vec<ClosureQueryRow>,
 }
 
 #[derive(Debug, Clone)]

@@ -33,6 +33,8 @@ use crate::actor::{INSUFFICIENT_CAPACITY_REASON, PROJECT_ACCESS_LOST_REASON};
 use crate::jobs::{Assignment, AssignmentMessage, DispatchAction};
 use crate::pending_job_input_store_paths::PendingJobInputStorePath;
 use crate::test_jobs::{RESTRICTED_WORKER, TRUSTED_KEY, TrustedSubstitutionsOnly};
+use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const W1: &str = "w1";
@@ -873,8 +875,7 @@ async fn c13_eight_picked_builds_are_claimed_together_and_the_aborted_one_is_not
         .claim_picked_builds(W1, connection, picked)
         .await
         .ok()
-        .expect("the claim batch is written")
-        .results;
+        .expect("the claim batch is written");
 
     assert_eq!(
         results
@@ -2418,6 +2419,74 @@ async fn c40_a_claimed_build_carries_only_the_closure_rows_the_worker_lacks() {
     assert!(hashes.contains(&B_OUT), "{hashes:?}");
     assert!(!hashes.contains(&C_OUT), "{hashes:?}");
     case.finish().await;
+}
+
+async fn drv_rows_of_a_claimed_build(load_graph: bool) -> BTreeSet<(String, String)> {
+    let seed = shape()
+        .one(EvaluationId::now_v7(), A, A_OUT)
+        .add_missing_cached_build_input(A, B, B_OUT);
+    let case = SchedulerCase::start(seed).await;
+    let graph = &case.ctx.memory.derivation_dependencies;
+    if load_graph {
+        load_in_flight_evaluations(&case.db.connection(), graph)
+            .await
+            .expect("the running evaluation loads into memory");
+    }
+    let a = case.db.id_of(A).await;
+    assert_eq!(graph.reachable_build_derivations(a).is_some(), load_graph);
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+
+    let assignment = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets the build of A");
+
+    let rows = assignment
+        .input_closure_rows
+        .iter()
+        .filter(|row| row.derivation.is_some())
+        .map(|row| (row.hash.clone(), row.name.clone()))
+        .collect();
+    case.finish().await;
+    rows
+}
+
+#[tokio::test]
+async fn a_build_claimed_before_the_graph_is_loaded_gets_the_closure_from_the_database() {
+    let from_database = drv_rows_of_a_claimed_build(false).await;
+    let from_memory = drv_rows_of_a_claimed_build(true).await;
+
+    assert_eq!(from_database.len(), 1, "the .drv file of B");
+    assert_eq!(from_database, from_memory);
+}
+
+#[tokio::test]
+async fn a_chain_link_assigned_at_its_inputs_build_output_carries_the_drv_file_of_its_input() {
+    let chain = chain_with_b_building_on(W1, 2).await;
+    let case = &chain.case;
+    let b = case.db.id_of(B).await;
+
+    report_b_output(&chain, W1).await;
+    case.scheduler.counts().await.expect("the scheduler counts");
+    let assigned = case.process_queued_dispatch(W1).await;
+
+    let [a] = assigned.as_slice() else {
+        panic!("W1 gets A only, got {}", assigned.len());
+    };
+    assert_eq!(a.job_id(), chain.a);
+    let drv_rows: Vec<_> = a
+        .input_closure_rows
+        .iter()
+        .filter_map(|row| row.derivation)
+        .collect();
+    assert_eq!(drv_rows, vec![b]);
+    assert!(
+        a.input_closure_rows.iter().all(|row| row.hash != B_OUT),
+        "the uploading output of B is left out: {:?}",
+        a.input_closure_rows
+    );
+    chain.case.finish().await;
 }
 
 #[tokio::test]

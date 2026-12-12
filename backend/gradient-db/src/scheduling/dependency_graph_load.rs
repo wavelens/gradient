@@ -216,7 +216,7 @@ fn evaluation_derivation_from_row(row: &QueryResult) -> Result<EvaluationDerivat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduling::build_input_closure::load_input_closure_paths;
+    use crate::scheduling::build_input_closure::input_closure_rows_after_commit;
     use gradient_fixtures::shape::{Shape, shape};
     use std::collections::BTreeSet;
 
@@ -232,7 +232,10 @@ mod tests {
             .iter()
             .map(|&build| (build, BTreeSet::new()))
             .collect();
-        for row in load_input_closure_paths(db, builds).await.unwrap() {
+        for row in input_closure_rows_after_commit(db, &DependencyGraph::default(), builds)
+            .await
+            .unwrap()
+        {
             if let Some(derivation) = row.derivation {
                 closures.entry(row.build).or_default().insert(derivation);
             }

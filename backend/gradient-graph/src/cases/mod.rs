@@ -716,7 +716,6 @@ impl Case {
             derivation_build,
             output_names_to_substitute,
             build_context: serde_json::json!({}),
-            needs_input_closure: true,
         }
     }
 

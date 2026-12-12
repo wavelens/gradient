@@ -14,7 +14,9 @@ use tokio::task::JoinHandle;
 use tracing::{Instrument as _, warn};
 
 use gradient_db::DbContext;
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
+use gradient_db::scheduling::build_input_closure::{
+    ClosureQueryRow, input_closure_rows_after_commit,
+};
 use gradient_graph::{
     BatchClaimResult, BuildClaim, BuildClaimResult, Graph, OrphanCause, Transition,
 };
@@ -122,14 +124,18 @@ impl Scheduler {
             }
         };
         match claimed {
-            Ok(PickedBuildClaimResult {
-                results,
-                input_closure_rows,
-            }) => (
-                self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
-                    .await,
-                input_closure_rows,
-            ),
+            Ok(results) => {
+                let started: Vec<DerivationId> = results
+                    .iter()
+                    .filter_map(|(a, result)| derivation_needing_input_closure(a, *result))
+                    .collect();
+                let input_closure_rows = self.read_committed_input_closures(&started).await;
+                (
+                    self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
+                        .await,
+                    input_closure_rows,
+                )
+            }
             Err(picked) => {
                 for a in picked {
                     if matches!(
@@ -150,6 +156,22 @@ impl Scheduler {
                 (Vec::new(), Vec::new())
             }
         }
+    }
+
+    pub(crate) async fn read_committed_input_closures(
+        &self,
+        builds: &[DerivationId],
+    ) -> Vec<ClosureQueryRow> {
+        input_closure_rows_after_commit(
+            &self.db.worker_db,
+            &self.db.memory.derivation_dependencies,
+            builds,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, builds = builds.len(), "The scheduler cannot read the input closure of started builds from the database. The scheduler can send the build without the input closure. The worker can fetch the inputs itself.");
+            Vec::new()
+        })
     }
 
     async fn assign_missing_input_closure(
@@ -196,10 +218,15 @@ impl Scheduler {
                 let mapper = project_ids_by_derivation
                     .get(&row.build)
                     .and_then(|project| mappers.get(project)?.as_ref());
-                let words = stored_store_path_to_bloom_filter_probe_words(
-                    mapper,
-                    &format!("{}-{}", row.hash, row.name),
-                );
+                let words = row
+                    .bloom_probe_words
+                    .filter(|_| mapper.is_none())
+                    .or_else(|| {
+                        stored_store_path_to_bloom_filter_probe_words(
+                            mapper,
+                            &format!("{}-{}", row.hash, row.name),
+                        )
+                    });
                 (row, words)
             })
             .collect();
@@ -294,7 +321,7 @@ impl Scheduler {
         worker_id: &str,
         connection: WorkerConnectionId,
         picked: Vec<Assignment>,
-    ) -> Result<PickedBuildClaimResult, Vec<Assignment>> {
+    ) -> Result<Vec<(Assignment, BuildClaimResult)>, Vec<Assignment>> {
         let now = now();
         let claims = picked
             .iter()
@@ -308,19 +335,13 @@ impl Scheduler {
             .spawn(async move { graph.claim_build_batch(&worker, connection, claims).await });
         let budget = transition_budget(self.db.config.proto.worker_heartbeat_timeout_secs);
         let error = match tokio::time::timeout(budget, &mut claim).await {
-            Ok(Ok(Ok(BatchClaimResult {
-                results,
-                input_closure_rows,
-            }))) => {
+            Ok(Ok(Ok(BatchClaimResult { results }))) => {
                 let aborted = results
                     .iter()
                     .filter(|r| **r == BuildClaimResult::BuildAborted)
                     .count();
                 self.record_abandoned_dispatch_claims("aborted", aborted);
-                return Ok(PickedBuildClaimResult {
-                    results: picked.into_iter().zip(results).collect(),
-                    input_closure_rows,
-                });
+                return Ok(picked.into_iter().zip(results).collect());
             }
             Ok(Ok(Err(e))) => e,
             Ok(Err(e)) => e.into(),
@@ -537,9 +558,19 @@ pub(crate) fn assignment_row(
     }
 }
 
-pub(crate) struct PickedBuildClaimResult {
-    pub results: Vec<(Assignment, BuildClaimResult)>,
-    pub input_closure_rows: Vec<ClosureQueryRow>,
+fn derivation_needing_input_closure(
+    a: &Assignment,
+    result: BuildClaimResult,
+) -> Option<DerivationId> {
+    let PendingJob::Build(build) = &a.pending else {
+        return None;
+    };
+    let early = matches!(
+        a.assignment_kind,
+        DispatchAction::EarlyAssignmentInputsCommitted { .. }
+    );
+    (result == BuildClaimResult::Claimed && !a.assignment_record.substitute && !early)
+        .then_some(build.derivation)
 }
 
 fn assign_won_build_inputs(kept: &mut [(usize, Assignment)], rows: Vec<ClosureQueryRow>) {
@@ -569,10 +600,6 @@ fn claim_from_assignment(
             .expect("only build assignments are claimed in a batch"),
         output_names_to_substitute: rec.substitute.then(|| rec.output_names.clone()),
         build_context: a.pending.build_context_or_null(),
-        needs_input_closure: !matches!(
-            a.assignment_kind,
-            DispatchAction::EarlyAssignmentInputsCommitted { .. }
-        ),
     }
 }
 
@@ -708,6 +735,7 @@ mod tests {
             hash: hash.into(),
             name: "n".into(),
             derivation: None,
+            bloom_probe_words: None,
         }
     }
 
@@ -733,6 +761,37 @@ mod tests {
         };
         assert_eq!(hashes(0), ["a", "b"]);
         assert!(hashes(1).is_empty());
+    }
+
+    #[test]
+    fn only_a_started_build_that_is_no_substitute_and_not_committed_early_needs_its_closure() {
+        let derivation = DerivationId::now_v7();
+        let (_, built) = build_assignment(derivation);
+        let (_, mut substitute) = build_assignment(derivation);
+        substitute.assignment_record.substitute = true;
+        let (_, mut committed_early) = build_assignment(derivation);
+        committed_early.assignment_kind = DispatchAction::EarlyAssignmentInputsCommitted {
+            committed_input_paths: Vec::new(),
+        };
+
+        assert_eq!(
+            derivation_needing_input_closure(&built, BuildClaimResult::Claimed),
+            Some(derivation)
+        );
+        for result in [
+            BuildClaimResult::ClaimRejected,
+            BuildClaimResult::BuildAborted,
+        ] {
+            assert_eq!(derivation_needing_input_closure(&built, result), None);
+        }
+        assert_eq!(
+            derivation_needing_input_closure(&substitute, BuildClaimResult::Claimed),
+            None
+        );
+        assert_eq!(
+            derivation_needing_input_closure(&committed_early, BuildClaimResult::Claimed),
+            None
+        );
     }
 
     #[test]

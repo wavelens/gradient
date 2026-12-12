@@ -86,7 +86,7 @@ async fn trusted_derivation_files_by_project<'a>(
 ) -> anyhow::Result<HashMap<ProjectId, TrustedDerivationFiles<'a>>> {
     let mut files = HashMap::new();
     for (project, mapper) in mappers {
-        let drv_paths: Vec<String> = jobs
+        let drv_paths: HashSet<String> = jobs
             .iter()
             .filter(|job| job.project == *project)
             .flat_map(|job| {
@@ -98,7 +98,7 @@ async fn trusted_derivation_files_by_project<'a>(
             &handles.db.storage.nar_storage,
             mapper,
             *project,
-            &drv_paths,
+            &drv_paths.into_iter().collect::<Vec<_>>(),
         )
         .await?;
         files.insert(*project, project_files);
@@ -213,7 +213,9 @@ impl MessageBytesRemaining {
 mod tests {
     use super::*;
     use crate::handler::stored_paths::hash_part_from_store_path;
-    use gradient_db::scheduling::build_input_closure::load_input_closure_paths;
+    use gradient_db::scheduling::build_input_closure::input_closure_rows_after_commit;
+    use gradient_db::scheduling::dependency_graph::DependencyGraph;
+    use gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations;
     use gradient_entity::derivation_build::BuildStatus;
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_fixtures::shape::shape;
@@ -253,6 +255,63 @@ mod tests {
 
     fn output_hash(file: &DerivationFileFromReportedFacts) -> String {
         hash_part_from_store_path(&file.derivation.outputs[0].path)
+    }
+
+    async fn rows_from_memory(
+        db: &gradient_fixtures::database::TestDatabase,
+        builds: &[DerivationId],
+    ) -> Vec<ClosureQueryRow> {
+        let graph = DependencyGraph::default();
+        load_in_flight_evaluations(&db.connection(), &graph)
+            .await
+            .unwrap();
+        input_closure_rows_after_commit(&db.connection(), &graph, builds)
+            .await
+            .unwrap()
+    }
+
+    async fn store_drv_nars<'a>(
+        nar_storage: &gradient_storage::NarStore,
+        files: impl IntoIterator<Item = &'a DerivationFileFromReportedFacts>,
+    ) {
+        for file in files {
+            let nar =
+                zstd::encode_all(file.uncompressed_nar_archive_bytes().as_slice(), 0).unwrap();
+            let hash = hash_part_from_store_path(&file.derivation.drv_path);
+            nar_storage.put(&format!("{hash}-abc"), nar).await.unwrap();
+        }
+    }
+
+    fn handles_on(
+        db: &gradient_fixtures::database::TestDatabase,
+        nar_storage: &gradient_storage::NarStore,
+    ) -> (SessionHandles, Arc<AtomicUsize>) {
+        let statements = Arc::new(AtomicUsize::new(0));
+        let mut counted = db.connection();
+        let counter = Arc::clone(&statements);
+        counted.set_metric_callback(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let state = TestState::new()
+            .worker_db(counted.clone())
+            .web_db(counted.clone())
+            .cache_db(counted)
+            .nar_storage(nar_storage.clone())
+            .build();
+        (SessionHandles::from_state(&state), statements)
+    }
+
+    async fn derivation_build_of(
+        db: &gradient_fixtures::database::TestDatabase,
+        derivation: DerivationId,
+    ) -> DerivationBuildId {
+        db.texts(&format!(
+            "SELECT id::text FROM derivation_build WHERE derivation = '{derivation}'"
+        ))
+        .await[0]
+            .parse()
+            .map(DerivationBuildId::new)
+            .unwrap()
     }
 
     struct BuildInputsFixture {
@@ -311,44 +370,21 @@ mod tests {
         let untrusted_project_id = db.project_of(untrusted_evaluation).await;
         let storage = tempfile::TempDir::new().unwrap();
         let nar_storage = gradient_storage::NarStore::local(storage.path()).unwrap();
-        for file in builds.iter().flat_map(|build| [&build.a, &build.b]) {
-            let nar =
-                zstd::encode_all(file.uncompressed_nar_archive_bytes().as_slice(), 0).unwrap();
-            let hash = hash_part_from_store_path(&file.derivation.drv_path);
-            nar_storage.put(&format!("{hash}-abc"), nar).await.unwrap();
-        }
-
-        let statements = Arc::new(AtomicUsize::new(0));
-        let mut counted = db.connection();
-        let counter = Arc::clone(&statements);
-        counted.set_metric_callback(move |_| {
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
-        let state = TestState::new()
-            .worker_db(counted.clone())
-            .web_db(counted.clone())
-            .cache_db(counted)
-            .nar_storage(nar_storage.clone())
-            .build();
-        let handles = SessionHandles::from_state(&state);
+        store_drv_nars(
+            &nar_storage,
+            builds.iter().flat_map(|build| [&build.a, &build.b]),
+        )
+        .await;
+        let (handles, statements) = handles_on(&db, &nar_storage);
 
         let mut targets = Vec::new();
         for build in &builds {
             let derivation: DerivationId = db.id_of(&build.a.derivation.drv_path).await;
-            let derivation_build = db
-                .texts(&format!(
-                    "SELECT id::text FROM derivation_build WHERE derivation = '{derivation}'"
-                ))
-                .await[0]
-                .parse()
-                .map(DerivationBuildId::new)
-                .unwrap();
-            targets.push((derivation, derivation_build));
+            targets.push((derivation, derivation_build_of(&db, derivation).await));
         }
         let derivations: Vec<DerivationId> = targets.iter().map(|(id, _)| *id).collect();
-        let rows = load_input_closure_paths(&db.connection(), &derivations)
-            .await
-            .unwrap();
+        let rows = rows_from_memory(&db, &derivations).await;
+        assert!(rows.iter().any(|row| row.bloom_probe_words.is_some()));
         BuildInputsFixture {
             db,
             _storage: storage,
@@ -476,5 +512,71 @@ mod tests {
             assert_eq!(drv_files, &vec![b.derivation.drv_path.clone()]);
             assert_eq!(paths, &vec![b.derivation.outputs[0].path.clone()]);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closure_of_ten_thousand_derivations_is_proposed_in_full_and_cut_by_the_payload_budget()
+     {
+        let mut chain: Vec<DerivationFileFromReportedFacts> = Vec::new();
+        for at in 0..=10_000 {
+            let dependencies: Vec<&DerivationFileFromReportedFacts> =
+                chain.last().into_iter().collect();
+            let link = derivation_file(&format!("link{at}"), &dependencies);
+            chain.push(link);
+        }
+        let evaluation = EvaluationId::now_v7();
+        let fixture = chain.iter().enumerate().fold(
+            shape()
+                .evaluation(evaluation)
+                .evaluation_status(EvaluationStatus::Building)
+                .into_cache(CacheId::now_v7()),
+            |shape, (at, link)| {
+                let shape = shape
+                    .derivation(&link.derivation.drv_path)
+                    .walked()
+                    .probed()
+                    .drv_cached()
+                    .job()
+                    .output(&output_hash(link))
+                    .build_status(BuildStatus::Queued);
+                match at.checked_sub(1) {
+                    Some(previous) => shape.depends_on(&chain[previous].derivation.drv_path),
+                    None => shape,
+                }
+            },
+        );
+        let db = fixture.into_database().await;
+        let storage = tempfile::TempDir::new().unwrap();
+        let nar_storage = gradient_storage::NarStore::local(storage.path()).unwrap();
+        store_drv_nars(&nar_storage, &chain).await;
+        let (handles, _) = handles_on(&db, &nar_storage);
+        let root = chain.last().unwrap();
+        let derivation = db.id_of(&root.derivation.drv_path).await;
+        let mut job = BuildJob {
+            build: BuildSpec {
+                drv_path: root.derivation.drv_path.clone(),
+                ..Default::default()
+            },
+            requirement: BuildRequirement::default(),
+        };
+
+        let rows = rows_from_memory(&db, &[derivation]).await;
+        let proposed_drv_files = rows.iter().filter(|row| row.derivation.is_some()).count();
+        let to_fill = BuildJobToFill {
+            project: db.project_of(evaluation).await,
+            derivation_build: derivation_build_of(&db, derivation).await,
+            job: &mut job,
+            rows,
+        };
+        fill_build_jobs_from_closures(&handles, vec![to_fill])
+            .await
+            .unwrap();
+
+        assert_eq!(proposed_drv_files, 10_000);
+        assert!(job.build.drv_bytes.is_some());
+        let sent_drv_files = job.build.missing_drv_files.len();
+        assert!((1..10_000).contains(&sent_drv_files), "{sent_drv_files}");
+        assert!(encoded_size(&job) <= MAX_PROTO_BATCH_BYTES);
+        db.finish().await;
     }
 }

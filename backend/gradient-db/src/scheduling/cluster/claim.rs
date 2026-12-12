@@ -83,7 +83,6 @@ async fn claim_cluster_attempt(
                 derivation_build: *shared_build,
                 output_names_to_substitute: output_names_to_substitute.clone(),
                 build_context: member.build_context.clone(),
-                needs_input_closure: true,
             });
         }
         if !inserted(txn, claim_statement(dispatch_row, member.gate.clone())?).await? {

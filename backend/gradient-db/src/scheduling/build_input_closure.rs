@@ -4,9 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashSet;
+
 use gradient_entity::ids::DerivationId;
 use sea_orm::{ConnectionTrait, DbErr, QueryResult};
 use uuid::Uuid;
+
+use crate::scheduling::dependency_graph::DependencyGraph;
 
 pub const MAX_ROWS_PER_BATCH: i64 = 16_384;
 
@@ -64,45 +68,81 @@ pub struct ClosureQueryRow {
     pub hash: String,
     pub name: String,
     pub derivation: Option<DerivationId>,
+    pub bloom_probe_words: Option<[u64; 2]>,
 }
 
-pub async fn load_input_closure_paths(
+pub async fn input_closure_rows_after_commit(
+    db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
+    builds: &[DerivationId],
+) -> Result<Vec<ClosureQueryRow>, DbErr> {
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut rows, sql_builds) = split_closure_rows_and_sql_builds(graph, builds);
+    rows.extend(read_derivation_closure_rows(db, &sql_builds).await?);
+    let paths = query_input_store_paths(db, builds, &rows).await?;
+    rows.extend(paths);
+    Ok(rows)
+}
+
+fn split_closure_rows_and_sql_builds(
+    graph: &DependencyGraph,
+    builds: &[DerivationId],
+) -> (Vec<ClosureQueryRow>, Vec<DerivationId>) {
+    let mut rows = Vec::new();
+    let mut sql_builds = Vec::new();
+    for build in builds.iter().copied().collect::<HashSet<_>>() {
+        match graph.reachable_build_derivations(build) {
+            Some(derivations) => {
+                rows.extend(derivations.into_iter().map(|derivation| ClosureQueryRow {
+                    build,
+                    hash: derivation.hash,
+                    name: derivation.drv_name,
+                    derivation: Some(derivation.id),
+                    bloom_probe_words: derivation.bloom_probe_words,
+                }));
+            }
+            None => sql_builds.push(build),
+        }
+    }
+    (rows, sql_builds)
+}
+
+async fn read_derivation_closure_rows(
     db: &impl ConnectionTrait,
     builds: &[DerivationId],
 ) -> Result<Vec<ClosureQueryRow>, DbErr> {
     if builds.is_empty() {
         return Ok(Vec::new());
     }
-
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
-    let mut rows = db
-        .query_all_raw(
-            DERIVATION_DEPENDENCY_CLOSURE_SQL
-                .bind([ids.clone().into(), (MAX_ROWS_PER_BATCH / 2).into()]),
-        )
-        .await?
-        .iter()
-        .map(|row| closure_row(row, true))
-        .collect::<Result<Vec<_>, _>>()?;
+    db.query_all_raw(
+        DERIVATION_DEPENDENCY_CLOSURE_SQL.bind([ids.into(), (MAX_ROWS_PER_BATCH / 2).into()]),
+    )
+    .await?
+    .iter()
+    .map(|row| closure_row(row, true))
+    .collect()
+}
 
-    let remaining = MAX_ROWS_PER_BATCH - rows.len() as i64;
-    if remaining <= 0 {
-        return Ok(rows);
-    }
-
-    let (drv_builds, drv_derivations) = split_build_and_derivation_ids(&rows);
-    let paths = db
-        .query_all_raw(INPUT_CLOSURE_STORE_PATHS_SQL.bind([
-            ids.into(),
-            drv_builds.into(),
-            drv_derivations.into(),
-            remaining.into(),
-        ]))
-        .await?;
-    for row in &paths {
-        rows.push(closure_row(row, false)?);
-    }
-    Ok(rows)
+async fn query_input_store_paths(
+    db: &impl ConnectionTrait,
+    builds: &[DerivationId],
+    drv_rows: &[ClosureQueryRow],
+) -> Result<Vec<ClosureQueryRow>, DbErr> {
+    let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
+    let (drv_builds, drv_derivations) = split_build_and_derivation_ids(drv_rows);
+    db.query_all_raw(INPUT_CLOSURE_STORE_PATHS_SQL.bind([
+        ids.into(),
+        drv_builds.into(),
+        drv_derivations.into(),
+        MAX_ROWS_PER_BATCH.into(),
+    ]))
+    .await?
+    .iter()
+    .map(|row| closure_row(row, false))
+    .collect()
 }
 
 fn split_build_and_derivation_ids(rows: &[ClosureQueryRow]) -> (Vec<Uuid>, Vec<Uuid>) {
@@ -123,15 +163,18 @@ fn closure_row(row: &QueryResult, with_derivation: bool) -> Result<ClosureQueryR
         hash: row.try_get("", "hash")?,
         name: row.try_get("", "name")?,
         derivation,
+        bloom_probe_words: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduling::dependency_graph::EvaluationDerivation;
+    use gradient_fixtures::database::TestDatabase;
     use gradient_fixtures::shape::shape;
     use sea_orm::TransactionTrait;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
 
     fn hashes_of(rows: &[ClosureQueryRow], build: DerivationId) -> BTreeSet<String> {
         rows.iter()
@@ -148,8 +191,56 @@ mod tests {
         c.to_string().repeat(32)
     }
 
-    #[tokio::test]
-    async fn a_5_level_input_closure_is_returned_by_one_call() {
+    async fn rows_from_the_database(
+        db: &impl ConnectionTrait,
+        builds: &[DerivationId],
+    ) -> Vec<ClosureQueryRow> {
+        input_closure_rows_after_commit(db, &DependencyGraph::default(), builds)
+            .await
+            .unwrap()
+    }
+
+    async fn graph_of_every_derivation(db: &TestDatabase) -> DependencyGraph {
+        let mut dependencies: HashMap<String, Vec<DerivationId>> = HashMap::new();
+        for edge in db
+            .texts(
+                "SELECT derivation::text || ' ' || dependency::text \
+                 FROM derivation_dependency WHERE kind IN (0, 2)",
+            )
+            .await
+        {
+            let (derivation, dependency) = edge.split_once(' ').unwrap();
+            dependencies
+                .entry(derivation.to_owned())
+                .or_default()
+                .push(dependency.parse().map(DerivationId::new).unwrap());
+        }
+        let derivations: Vec<EvaluationDerivation> = db
+            .texts("SELECT id::text || ' ' || hash || ' ' || name FROM derivation")
+            .await
+            .iter()
+            .map(|row| {
+                let mut columns = row.splitn(3, ' ');
+                let (id, hash, name) = (
+                    columns.next().unwrap(),
+                    columns.next().unwrap(),
+                    columns.next().unwrap(),
+                );
+                EvaluationDerivation {
+                    id: id.parse().map(DerivationId::new).unwrap(),
+                    hash: hash.to_owned(),
+                    name: name.to_owned(),
+                    drv_file_reported: true,
+                    build_dependency_ids: dependencies.remove(id).unwrap_or_default(),
+                }
+            })
+            .collect();
+        let graph = DependencyGraph::default();
+        graph.add_derivations(None, &derivations);
+        graph
+    }
+
+    async fn five_level_closure() -> (TestDatabase, DerivationId) {
         let (a, b) = (drv('a', "a"), drv('b', "b"));
         let source = format!("/nix/store/{}-src", hash('s'));
         let db = shape()
@@ -169,9 +260,50 @@ mod tests {
             .into_database()
             .await;
         let a_id = db.id_of(&a).await;
+        (db, a_id)
+    }
+
+    async fn closure_with_an_output_without_a_package() -> (TestDatabase, DerivationId) {
+        let (a, b) = (drv('a', "a"), drv('b', "b"));
+        let db = shape()
+            .derivation(&b)
+            .output(&hash('B'))
+            .derivation(&a)
+            .depends_on(&b)
+            .into_database()
+            .await;
+        db.connection()
+            .execute_unprepared("UPDATE derivation_output SET package = NULL")
+            .await
+            .unwrap();
+        let a_id = db.id_of(&a).await;
+        (db, a_id)
+    }
+
+    async fn chain_with_three_dependencies_per_link() -> (TestDatabase, DerivationId) {
+        let chain: Vec<String> = (0..1_500)
+            .map(|i| format!("/nix/store/{i:0>32}-pkg{i}.drv"))
+            .collect();
+        let mut fixture = shape();
+        for (at, path) in chain.iter().enumerate() {
+            fixture = fixture.derivation(path);
+            for back in 1..=3 {
+                if let Some(dependency) = at.checked_sub(back).map(|i| &chain[i]) {
+                    fixture = fixture.depends_on(dependency);
+                }
+            }
+        }
+        let db = fixture.into_database().await;
+        let root = db.id_of(chain.last().unwrap()).await;
+        (db, root)
+    }
+
+    #[tokio::test]
+    async fn a_5_level_input_closure_is_returned_by_one_call() {
+        let (db, a_id) = five_level_closure().await;
         let txn = db.connection().begin().await.unwrap();
 
-        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+        let rows = rows_from_the_database(&txn, &[a_id]).await;
 
         let expected = [
             (hash('b'), "b.drv"),
@@ -192,6 +324,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rows_from_memory_equal_rows_from_the_database() {
+        for (db, root) in [
+            five_level_closure().await,
+            closure_with_an_output_without_a_package().await,
+            chain_with_three_dependencies_per_link().await,
+        ] {
+            let connection = db.connection();
+            let graph = graph_of_every_derivation(&db).await;
+            let row_set = |rows: &[ClosureQueryRow]| -> BTreeSet<_> {
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.build,
+                            row.hash.clone(),
+                            row.name.clone(),
+                            row.derivation,
+                        )
+                    })
+                    .collect()
+            };
+
+            let from_memory = input_closure_rows_after_commit(&connection, &graph, &[root])
+                .await
+                .unwrap();
+            let from_database = rows_from_the_database(&connection, &[root]).await;
+
+            assert!(
+                from_memory
+                    .iter()
+                    .any(|row| row.derivation.is_some() && row.bloom_probe_words.is_some()),
+                "{from_memory:?}"
+            );
+            assert_eq!(row_set(&from_memory), row_set(&from_database));
+            db.finish().await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_drv_closure_beyond_its_half_of_the_budget_still_leaves_room_for_direct_outputs() {
         let (a, b) = (drv('a', "a"), drv('b', "b"));
         let leaves: Vec<String> = (0..17_000)
@@ -209,7 +379,7 @@ mod tests {
         let a_id = db.id_of(&a).await;
         let txn = db.connection().begin().await.unwrap();
 
-        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+        let rows = rows_from_the_database(&txn, &[a_id]).await;
 
         assert_eq!(
             rows.iter().filter(|row| row.derivation.is_some()).count() as i64,
@@ -221,21 +391,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_output_without_a_package_does_not_fail_the_closure() {
-        let (a, b) = (drv('a', "a"), drv('b', "b"));
-        let db = shape()
-            .derivation(&b)
-            .output(&hash('B'))
-            .derivation(&a)
-            .depends_on(&b)
-            .into_database()
-            .await;
-        let a_id = db.id_of(&a).await;
-        let txn = db.connection().begin().await.unwrap();
-        txn.execute_unprepared("UPDATE derivation_output SET package = NULL")
-            .await
-            .unwrap();
+        let (db, a_id) = closure_with_an_output_without_a_package().await;
 
-        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+        let rows = rows_from_the_database(&db.connection(), &[a_id]).await;
 
         assert_eq!(hashes_of(&rows, a_id), BTreeSet::from([hash('b')]));
         db.finish().await;
@@ -251,20 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_drv_closure_walk_looks_up_edges_per_derivation_without_statistics() {
-        let chain: Vec<String> = (0..1_500)
-            .map(|i| format!("/nix/store/{i:0>32}-pkg{i}.drv"))
-            .collect();
-        let mut fixture = shape();
-        for (at, path) in chain.iter().enumerate() {
-            fixture = fixture.derivation(path);
-            for back in 1..=3 {
-                if let Some(dependency) = at.checked_sub(back).map(|i| &chain[i]) {
-                    fixture = fixture.depends_on(dependency);
-                }
-            }
-        }
-        let db = fixture.into_database().await;
-        let root = db.id_of(chain.last().unwrap()).await.into_inner();
+        let (db, root) = chain_with_three_dependencies_per_link().await;
         let txn = db.connection().begin().await.unwrap();
         txn.execute_unprepared("SET LOCAL plan_cache_mode = force_generic_plan")
             .await
@@ -276,7 +421,10 @@ mod tests {
                     "EXPLAIN (FORMAT JSON) {}",
                     DERIVATION_DEPENDENCY_CLOSURE_SQL.text()
                 ),
-                [vec![root].into(), (MAX_ROWS_PER_BATCH / 2).into()],
+                [
+                    vec![root.into_inner()].into(),
+                    (MAX_ROWS_PER_BATCH / 2).into(),
+                ],
             ))
             .await
             .unwrap()
@@ -324,9 +472,10 @@ mod tests {
         let a_id = db.id_of(&a).await;
         let txn = db.connection().begin().await.unwrap();
 
-        let rows = load_input_closure_paths(&txn, &[a_id]).await.unwrap();
+        let rows = rows_from_the_database(&txn, &[a_id]).await;
 
-        assert_eq!(rows.len() as i64, MAX_ROWS_PER_BATCH);
+        let path_rows = rows.iter().filter(|row| row.derivation.is_none());
+        assert_eq!(path_rows.count() as i64, MAX_ROWS_PER_BATCH);
         assert!(rows.iter().any(|row| row.hash == hash('B')));
         db.finish().await;
     }

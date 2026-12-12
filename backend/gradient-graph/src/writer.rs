@@ -18,7 +18,6 @@ use gradient_db::graph::repair::{
     RepairReport, RepairScope, RepairStep, log_repair_progress, next_repair_step,
 };
 use gradient_db::scheduling::build_claim::claim_build_batch;
-use gradient_db::scheduling::build_input_closure::{ClosureQueryRow, load_input_closure_paths};
 use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
@@ -843,10 +842,6 @@ async fn write_queued_build_reports_and_check_completion(
             .map(|(_, derivation)| *derivation)
             .collect();
         let parents = find_startable_parent_builds(&scoped.worker_db, &derivations).await?;
-        let early_derivation_ids: Vec<DerivationId> =
-            parents.iter().map(|parent| parent.derivation).collect();
-        let input_closure_rows =
-            load_input_closure_paths(&scoped.worker_db, &early_derivation_ids).await?;
         let substitute_logs = complete_reported_builds(
             &scoped,
             &derivations,
@@ -858,7 +853,6 @@ async fn write_queued_build_reports_and_check_completion(
             &written_build_id_pairs,
             substitute_logs,
             parents,
-            input_closure_rows,
         ))
     })
     .await;
@@ -882,7 +876,6 @@ fn split_batch_result_into_replies(
     written_build_id_pairs: &[(DerivationBuildId, DerivationId)],
     substitute_logs: Vec<SubstituteLog>,
     parents: Vec<ParentWithPendingInput>,
-    input_closure_rows: Vec<ClosureQueryRow>,
 ) -> Vec<BuildOutputReportReply> {
     let derivation_id_by_build_id: HashMap<DerivationBuildId, DerivationId> =
         written_build_id_pairs.iter().copied().collect();
@@ -898,34 +891,18 @@ fn split_batch_result_into_replies(
             .or_default()
             .push(parent);
     }
-    let mut input_rows_by_build: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
-    for row in input_closure_rows {
-        input_rows_by_build.entry(row.build).or_default().push(row);
-    }
 
     reports
         .iter()
-        .map(|report| {
-            let parent_builds_ready_to_assign = derivation_id_by_build_id
+        .map(|report| BuildOutputReportReply {
+            substitute_logs: substitute_logs_by_build_id
+                .remove(&report.shared_build)
+                .into_iter()
+                .collect(),
+            parent_builds_ready_to_assign: derivation_id_by_build_id
                 .get(&report.shared_build)
                 .and_then(|derivation| parents_by_pending_input.remove(derivation))
-                .unwrap_or_default();
-            let parent_input_closures = parent_builds_ready_to_assign
-                .iter()
-                .flat_map(|parent| {
-                    input_rows_by_build
-                        .remove(&parent.derivation)
-                        .unwrap_or_default()
-                })
-                .collect();
-            BuildOutputReportReply {
-                substitute_logs: substitute_logs_by_build_id
-                    .remove(&report.shared_build)
-                    .into_iter()
-                    .collect(),
-                parent_builds_ready_to_assign,
-                parent_input_closures,
-            }
+                .unwrap_or_default(),
         })
         .collect()
 }

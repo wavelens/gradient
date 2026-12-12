@@ -8,7 +8,6 @@ use anyhow::Result;
 use chrono::NaiveDateTime;
 use gradient_db::graph::can_start::ParentWithPendingInput;
 use gradient_db::lookup::{by_id, by_ids};
-use gradient_db::scheduling::build_input_closure::ClosureQueryRow;
 use tracing::{info, warn};
 
 use gradient_db::scheduling::assignment_record::finish_dispatched_job;
@@ -145,7 +144,6 @@ impl Scheduler {
                     worker_id,
                     uncommitted_input_paths,
                     reply.parent_builds_ready_to_assign,
-                    reply.parent_input_closures,
                 )
                 .await;
                 reply.substitute_logs
@@ -178,7 +176,6 @@ impl Scheduler {
         reporting_worker: &str,
         uncommitted_input_paths: Vec<String>,
         parents: Vec<ParentWithPendingInput>,
-        parent_input_closures: Vec<ClosureQueryRow>,
     ) {
         if parents.is_empty() {
             return;
@@ -194,6 +191,13 @@ impl Scheduler {
                 return;
             }
         };
+        let parent_derivations: Vec<DerivationId> = parent_build_jobs
+            .iter()
+            .map(|(_, job)| job.derivation)
+            .collect();
+        let parent_input_closures = self
+            .read_committed_input_closures(&parent_derivations)
+            .await;
         if let Err(e) = self
             .cast(SchedulerMsg::AssignDuringUpload {
                 reporting_worker: reporting_worker.to_owned(),

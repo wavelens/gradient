@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use gradient_db::scheduling::build_input_closure::load_input_closure_paths;
+use gradient_db::scheduling::build_input_closure::input_closure_rows_after_commit;
+use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_db::scheduling::dependency_graph_load::load_evaluation_derivations;
 use gradient_entity::build::BuildStatus::{self, Completed, Created, Queued, Skipped, Substituted};
 use gradient_entity::derivation_dependency::EdgeKind;
@@ -1276,13 +1277,17 @@ async fn b_a_recorded_batch_is_in_memory_after_commit() {
         .into_iter()
         .map(|derivation| derivation.hash)
         .collect();
-    let walked_in_sql: BTreeSet<String> = load_input_closure_paths(&case.db.connection(), &[root])
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|row| row.derivation.is_some())
-        .map(|row| row.hash)
-        .collect();
+    let walked_in_sql: BTreeSet<String> = input_closure_rows_after_commit(
+        &case.db.connection(),
+        &DependencyGraph::default(),
+        &[root],
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|row| row.derivation.is_some())
+    .map(|row| row.hash)
+    .collect();
     assert_eq!(in_memory.len(), 2, "B and C");
     assert_eq!(in_memory, walked_in_sql);
     case.finish().await;

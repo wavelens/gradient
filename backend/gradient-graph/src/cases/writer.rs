@@ -1719,15 +1719,6 @@ async fn an_output_report_returns_the_parent_waiting_only_on_it() {
             pending_input: b,
         }]
     );
-    let closure_hashes: BTreeSet<&str> = reply
-        .parent_input_closures
-        .iter()
-        .map(|row| {
-            assert_eq!(row.build, a, "{row:?}");
-            row.hash.as_str()
-        })
-        .collect();
-    assert!(closure_hashes.contains(B_OUT), "{closure_hashes:?}");
     case.finish().await;
 }
 

@@ -318,7 +318,6 @@ impl Graph {
         if self.stub {
             return Ok(BatchClaimResult {
                 results: vec![BuildClaimResult::Claimed; claims.len()],
-                input_closure_rows: Vec::new(),
             });
         }
         let worker_id = worker_id.to_owned();
