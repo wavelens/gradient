@@ -254,8 +254,8 @@ pub enum SchedulerMsg {
     },
     MissingInputClosureRows {
         worker: String,
-        rows: Vec<(ClosureQueryRow, Option<[u64; 2]>)>,
-        reply: RpcReplyPort<Vec<ClosureQueryRow>>,
+        probe_words: Vec<[u64; 2]>,
+        reply: RpcReplyPort<HashSet<[u64; 2]>>,
     },
     CancelDraining {
         worker: String,
@@ -2402,19 +2402,15 @@ impl CoreActor {
             }
             SchedulerMsg::MissingInputClosureRows {
                 worker,
-                rows,
+                probe_words,
                 reply,
             } => {
                 let filter = core.pool.worker_local_store_bloom_filter(&worker);
-                let missing = rows
+                let missing = probe_words
                     .into_iter()
-                    .filter(|(_, words)| match (filter, words) {
-                        (Some(filter), Some(words)) => {
-                            !filter.probably_contains_probe_words(*words)
-                        }
-                        _ => true,
+                    .filter(|words| {
+                        filter.is_none_or(|filter| !filter.probably_contains_probe_words(*words))
                     })
-                    .map(|(row, _)| row)
                     .collect();
                 let _ = reply.send(missing);
             }

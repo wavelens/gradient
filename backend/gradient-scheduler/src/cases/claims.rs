@@ -2462,6 +2462,54 @@ async fn a_build_claimed_before_the_graph_is_loaded_gets_the_closure_from_the_da
 }
 
 #[tokio::test]
+async fn a_build_whose_closure_read_fails_is_not_sent_and_is_claimed_again() {
+    let seed = shape()
+        .one(EvaluationId::now_v7(), A, A_OUT)
+        .add_input_source_and_cache_path("/nix/store/pppppppppppppppppppppppppppppppp-src")
+        .add_missing_cached_build_input(A, B, B_OUT);
+    let case = SchedulerCase::start(seed).await;
+    case.connect(W1, w_all()).await;
+    case.admit_startable_moves().await;
+    for statement in [
+        "ALTER TABLE derivation_input_source RENAME TO input_source_hidden",
+        "CREATE FUNCTION failing_store_path(text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS \
+         $$ BEGIN RAISE EXCEPTION 'injected closure read failure'; END $$",
+        "CREATE VIEW derivation_input_source AS SELECT derivation, hash, \
+         failing_store_path(store_path::text) AS store_path, created_at FROM input_source_hidden",
+    ] {
+        case.db.execute(statement).await;
+    }
+
+    let unsent = case.request_job(W1, JobKind::Build).await;
+
+    for statement in [
+        "DROP VIEW derivation_input_source",
+        "ALTER TABLE input_source_hidden RENAME TO derivation_input_source",
+    ] {
+        case.db.execute(statement).await;
+    }
+    assert!(unsent.is_none());
+    assert_eq!(case.sb(A).await.status, BuildStatus::Queued);
+    assert_eq!(
+        case.attempts(A).await.last().unwrap().outcome,
+        AttemptOutcome::Aborted
+    );
+    case.admit_startable_moves().await;
+    let again = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 gets the build of A again");
+    assert!(
+        again
+            .input_closure_rows
+            .iter()
+            .any(|row| row.derivation.is_some())
+    );
+    case.check("after the second claim").await;
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_chain_link_assigned_at_its_inputs_build_output_carries_the_drv_file_of_its_input() {
     let chain = chain_with_b_building_on(W1, 2).await;
     let case = &chain.case;

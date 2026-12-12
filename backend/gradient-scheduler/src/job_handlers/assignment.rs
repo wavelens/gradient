@@ -5,7 +5,7 @@
  */
 
 use gradient_types::events::worker;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -129,12 +129,29 @@ impl Scheduler {
                     .iter()
                     .filter_map(|(a, result)| derivation_needing_input_closure(a, *result))
                     .collect();
-                let input_closure_rows = self.read_committed_input_closures(&started).await;
-                (
-                    self.keep_claimed_assignments(worker_id, positions.into_iter().zip(results))
-                        .await,
-                    input_closure_rows,
-                )
+                let results = positions.into_iter().zip(results);
+                match self.read_committed_input_closures(&started).await {
+                    Some(input_closure_rows) => (
+                        self.keep_claimed_assignments(worker_id, results).await,
+                        input_closure_rows,
+                    ),
+                    None => {
+                        let (without_closure, sendable): (Vec<_>, Vec<_>) =
+                            results.partition(|(_, (a, result))| {
+                                derivation_needing_input_closure(a, *result).is_some()
+                            });
+                        self.requeue_builds_without_closure(
+                            worker_id,
+                            without_closure.into_iter().map(|(_, (a, _))| a),
+                        )
+                        .await;
+                        (
+                            self.keep_claimed_assignments(worker_id, sendable.into_iter())
+                                .await,
+                            Vec::new(),
+                        )
+                    }
+                }
             }
             Err(picked) => {
                 for a in picked {
@@ -161,17 +178,47 @@ impl Scheduler {
     pub(crate) async fn read_committed_input_closures(
         &self,
         builds: &[DerivationId],
-    ) -> Vec<ClosureQueryRow> {
-        input_closure_rows_after_commit(
+    ) -> Option<Vec<ClosureQueryRow>> {
+        let budget = transition_budget(self.db.config.proto.worker_heartbeat_timeout_secs);
+        let read = input_closure_rows_after_commit(
             &self.db.worker_db,
             &self.db.memory.derivation_dependencies,
             builds,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            warn!(error = %e, builds = builds.len(), "The scheduler cannot read the input closure of started builds from the database. The scheduler can send the build without the input closure. The worker can fetch the inputs itself.");
-            Vec::new()
-        })
+        );
+        match tokio::time::timeout(budget, read).await {
+            Ok(Ok(rows)) => Some(rows),
+            Ok(Err(e)) => {
+                warn!(error = %e, builds = builds.len(), "The scheduler couldn't read the input closure of the started builds from the database. The builds go back to the queue. No build can reach a worker without its .drv files.");
+                None
+            }
+            Err(_) => {
+                warn!(
+                    builds = builds.len(),
+                    budget_ms = budget.as_millis(),
+                    "The read of input closures for a started build exceeded its time budget. The build is back in the queue, so no build can reach a worker without a `.drv` file."
+                );
+                None
+            }
+        }
+    }
+
+    async fn requeue_builds_without_closure(
+        &self,
+        worker_id: &str,
+        assignments: impl Iterator<Item = Assignment>,
+    ) {
+        let assignments: Vec<Assignment> = assignments.collect();
+        if assignments.is_empty() {
+            return;
+        }
+        self.record_abandoned_dispatch_claims("error", assignments.len());
+        let job_ids = assignments.iter().map(|a| a.job_id().to_owned()).collect();
+        self.requeue_unaccepted_assignments(worker_id, job_ids)
+            .await;
+        for a in &assignments {
+            self.return_unclaimed_assignment(worker_id, a, UnclaimedReason::ClaimFailed)
+                .await;
+        }
     }
 
     async fn assign_missing_input_closure(
@@ -212,7 +259,7 @@ impl Scheduler {
                 mappers.insert(*project, self.db.project_mapper(*project).await.ok());
             }
         }
-        let rows = rows
+        let rows: Vec<(ClosureQueryRow, Option<[u64; 2]>)> = rows
             .into_iter()
             .map(|row| {
                 let mapper = project_ids_by_derivation
@@ -230,17 +277,26 @@ impl Scheduler {
                 (row, words)
             })
             .collect();
+        let probe_words: HashSet<[u64; 2]> = rows.iter().filter_map(|(_, words)| *words).collect();
         let worker = worker_id.to_owned();
-        self.call(|reply| SchedulerMsg::MissingInputClosureRows {
-            worker,
-            rows,
-            reply,
-        })
-        .await
-        .unwrap_or_else(|e| {
-            warn!(%worker_id, error = %e, "The scheduler failed to check which paths in the input closure the worker already had. The scheduler sent the build without the input closure and the worker fetched the inputs itself.");
-            Vec::new()
-        })
+        let missing = match self
+            .call(|reply| SchedulerMsg::MissingInputClosureRows {
+                worker,
+                probe_words: probe_words.into_iter().collect(),
+                reply,
+            })
+            .await
+        {
+            Ok(missing) => missing,
+            Err(e) => {
+                warn!(%worker_id, error = %e, "The scheduler failed to check which paths in the input closure the worker already had. The scheduler sent the build without the input closure and the worker fetched the inputs itself.");
+                return Vec::new();
+            }
+        };
+        rows.into_iter()
+            .filter(|(_, words)| words.is_none_or(|words| missing.contains(&words)))
+            .map(|(row, _)| row)
+            .collect()
     }
 
     async fn keep_claimed_assignments(

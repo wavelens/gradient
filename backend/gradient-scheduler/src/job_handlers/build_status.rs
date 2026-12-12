@@ -195,9 +195,12 @@ impl Scheduler {
             .iter()
             .map(|(_, job)| job.derivation)
             .collect();
-        let parent_input_closures = self
+        let Some(parent_input_closures) = self
             .read_committed_input_closures(&parent_derivations)
-            .await;
+            .await
+        else {
+            return;
+        };
         if let Err(e) = self
             .cast(SchedulerMsg::AssignDuringUpload {
                 reporting_worker: reporting_worker.to_owned(),
