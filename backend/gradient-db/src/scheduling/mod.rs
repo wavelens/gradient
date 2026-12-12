@@ -10,6 +10,7 @@ pub mod build_claim;
 pub mod build_input_closure;
 pub mod build_watchdog;
 pub mod cluster;
+pub mod dependency_graph;
 pub mod job_timeline;
 pub mod priority;
 pub mod startable_set;

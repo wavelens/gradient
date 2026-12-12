@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use tokio::sync::{Notify, mpsc};
 
 use crate::pool::{WebDb, WorkerDb};
+use crate::scheduling::dependency_graph::DependencyGraph;
 use crate::scheduling::startable_set::StartableSet;
 use gradient_entity::ids::{CacheId, ProjectId, ServerInstanceId};
 use gradient_entity::{MappingError, StorePathMapper, StorePathMapping};
@@ -316,6 +317,7 @@ pub struct Wakeups {
 pub struct DbMemory {
     pub probe_requests: ProbeRequests,
     pub startable_set: StartableSet,
+    pub derivation_dependencies: DependencyGraph,
     pub held_evaluations: HeldEvaluations,
     pub dependency_output_publish_requests: DependencyOutputPublishRequests,
     pub session_lock_task: crate::fleet_pass::SessionLockTask,
@@ -328,6 +330,7 @@ impl DbMemory {
     pub fn staged(&self) -> Self {
         Self {
             startable_set: self.startable_set.staged(),
+            derivation_dependencies: self.derivation_dependencies.staged(),
             probe_requests: self.probe_requests.staged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.staged(),
             ..self.clone()
@@ -337,6 +340,7 @@ impl DbMemory {
     pub fn unstaged(&self) -> Self {
         Self {
             startable_set: self.startable_set.unstaged(),
+            derivation_dependencies: self.derivation_dependencies.unstaged(),
             probe_requests: self.probe_requests.unstaged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.unstaged(),
             ..self.clone()

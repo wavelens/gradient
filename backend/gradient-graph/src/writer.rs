@@ -1482,6 +1482,7 @@ where
     )?;
     let scoped = ctx.in_transaction(Arc::clone(&tx));
     let startable_set = scoped.memory.startable_set.clone();
+    let derivation_dependencies = scoped.memory.derivation_dependencies.clone();
     let probe_requests = scoped.memory.probe_requests.clone();
     let dependency_output_signing_requests =
         scoped.memory.dependency_output_publish_requests.clone();
@@ -1509,6 +1510,7 @@ where
 
             tx.commit().await.context("commit")?;
             startable_set.publish();
+            derivation_dependencies.publish();
             probe_requests.publish();
             dependency_output_signing_requests.publish(&ctx.wake.run_signature_sweep_now);
             Ok(value)

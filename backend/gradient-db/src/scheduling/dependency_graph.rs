@@ -1,0 +1,797 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use gradient_types::{DerivationId, EvaluationId};
+use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
+
+pub const MAX_STORED_DERIVATIONS: usize = 4_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvaluationDerivation {
+    pub id: DerivationId,
+    pub hash: String,
+    pub name: String,
+    pub drv_file_reported: bool,
+    pub build_dependency_ids: Vec<DerivationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputClosureDerivation {
+    pub id: DerivationId,
+    pub hash: String,
+    pub drv_name: String,
+    pub bloom_probe_words: Option<[u64; 2]>,
+}
+
+#[derive(Clone, Default)]
+pub struct DependencyGraph {
+    shared_slots: Arc<RwLock<GraphSlots>>,
+    staged_changes: Option<Arc<Mutex<Vec<PendingGraphChange>>>>,
+}
+
+impl std::fmt::Debug for DependencyGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencyGraph")
+            .field("staged", &self.staged_changes.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DependencyGraph {
+    #[cfg(test)]
+    pub fn new_for_test_with_smaller_derivation_limit(max_derivations_in_memory: usize) -> Self {
+        let graph = Self::default();
+        graph.write_guard().max_derivations_in_memory = max_derivations_in_memory;
+        graph
+    }
+
+    pub fn add_derivations(
+        &self,
+        evaluation: Option<EvaluationId>,
+        derivations: &[EvaluationDerivation],
+    ) {
+        let prepared = derivations.iter().map(DerivationToInsert::from).collect();
+        self.apply_or_buffer_change(PendingGraphChange::AddDerivations(evaluation, prepared));
+    }
+
+    pub fn remove_deleted_derivations(&self, derivations: &[DerivationId]) {
+        self.apply_or_buffer_change(PendingGraphChange::DerivationsRemoved(derivations.to_vec()));
+    }
+
+    pub fn store_output_sizes(&self, sizes: &[(DerivationId, i64)]) {
+        self.apply_or_buffer_change(PendingGraphChange::StoreOutputSizes(sizes.to_vec()));
+    }
+
+    pub fn reachable_build_derivations(
+        &self,
+        build: DerivationId,
+    ) -> Option<Vec<InputClosureDerivation>> {
+        let graph = self.read_guard();
+        let slots = graph.reachable_slots(build)?;
+        Some(
+            slots[1..]
+                .iter()
+                .filter_map(|&slot| graph.derivation_slots[slot as usize].as_ref())
+                .map(DerivationSlot::to_input_closure_derivation)
+                .collect(),
+        )
+    }
+
+    pub fn closure_member_ids(&self, build: DerivationId) -> Option<Vec<DerivationId>> {
+        let graph = self.read_guard();
+        let slots = graph.reachable_slots(build)?;
+        Some(
+            slots
+                .iter()
+                .filter_map(|&slot| graph.derivation_slots[slot as usize].as_ref())
+                .map(|node| node.id)
+                .collect(),
+        )
+    }
+
+    pub fn dependencies_within(
+        &self,
+        derivations: &HashSet<DerivationId>,
+    ) -> Option<Vec<(DerivationId, DerivationId)>> {
+        let graph = self.read_guard();
+        let mut pairs = Vec::new();
+        for &dependent in derivations {
+            let node = graph.drv_node_if_reported(dependent)?;
+            for &slot in &node.build_dependency_slots {
+                let dependency = graph.derivation_slots[slot as usize].as_ref()?.id;
+                if derivations.contains(&dependency) {
+                    pairs.push((dependent, dependency));
+                }
+            }
+        }
+        Some(pairs)
+    }
+
+    pub fn cached_output_bytes(&self, derivation: DerivationId) -> Option<i64> {
+        let graph = self.read_guard();
+        let slot = *graph.slot_by_derivation.get(&derivation)?;
+        graph.derivation_slots[slot as usize]
+            .as_ref()?
+            .final_output_size_bytes
+    }
+
+    pub fn remove_inactive_evaluations_and_unreachable_derivations(
+        &self,
+        in_flight: &HashSet<EvaluationId>,
+    ) {
+        let mut graph = self.write_guard();
+        graph
+            .members_by_evaluation
+            .retain(|evaluation, _| in_flight.contains(evaluation));
+        graph.free_unreachable_slots();
+    }
+
+    pub fn evaluation_ids(&self) -> HashSet<EvaluationId> {
+        self.read_guard()
+            .members_by_evaluation
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.read_guard().slot_by_derivation.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn staged(&self) -> Self {
+        Self {
+            staged_changes: Some(self.staged_changes.clone().unwrap_or_default()),
+            ..self.clone()
+        }
+    }
+
+    pub fn unstaged(&self) -> Self {
+        Self {
+            staged_changes: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn publish(&self) {
+        let Some(staged) = &self.staged_changes else {
+            return;
+        };
+        let changes = std::mem::take(&mut *staged.lock().unwrap_or_else(PoisonError::into_inner));
+        if changes.is_empty() {
+            return;
+        }
+        let mut graph = self.write_guard();
+        changes
+            .into_iter()
+            .for_each(|change| graph.apply_change(change));
+    }
+
+    fn apply_or_buffer_change(&self, change: PendingGraphChange) {
+        match &self.staged_changes {
+            Some(staged) => staged
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(change),
+            None => self.write_guard().apply_change(change),
+        }
+    }
+
+    fn read_guard(&self) -> RwLockReadGuard<'_, GraphSlots> {
+        self.shared_slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_guard(&self) -> RwLockWriteGuard<'_, GraphSlots> {
+        self.shared_slots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+enum PendingGraphChange {
+    AddDerivations(Option<EvaluationId>, Vec<DerivationToInsert>),
+    DerivationsRemoved(Vec<DerivationId>),
+    StoreOutputSizes(Vec<(DerivationId, i64)>),
+}
+
+struct DerivationToInsert {
+    slot_with_empty_dependencies: DerivationSlot,
+    build_dependency_ids: Vec<DerivationId>,
+}
+
+impl From<&EvaluationDerivation> for DerivationToInsert {
+    fn from(derivation: &EvaluationDerivation) -> Self {
+        let mut build_dependency_ids = derivation.build_dependency_ids.clone();
+        build_dependency_ids.sort_unstable();
+        build_dependency_ids.dedup();
+        Self {
+            slot_with_empty_dependencies: DerivationSlot {
+                id: derivation.id,
+                hash: derivation.hash.as_str().into(),
+                name: derivation.name.as_str().into(),
+                bloom_probe_words: decode_store_path_hash_into_two_u64_words(&derivation.hash),
+                drv_file_reported: derivation.drv_file_reported,
+                build_dependency_slots: Box::default(),
+                final_output_size_bytes: None,
+            },
+            build_dependency_ids,
+        }
+    }
+}
+
+struct DerivationSlot {
+    id: DerivationId,
+    hash: Box<str>,
+    name: Box<str>,
+    bloom_probe_words: Option<[u64; 2]>,
+    drv_file_reported: bool,
+    build_dependency_slots: Box<[u32]>,
+    final_output_size_bytes: Option<i64>,
+}
+
+impl DerivationSlot {
+    fn new_unreported_dependency(id: DerivationId) -> Self {
+        Self {
+            id,
+            hash: Box::default(),
+            name: Box::default(),
+            bloom_probe_words: None,
+            drv_file_reported: false,
+            build_dependency_slots: Box::default(),
+            final_output_size_bytes: None,
+        }
+    }
+
+    fn to_input_closure_derivation(&self) -> InputClosureDerivation {
+        InputClosureDerivation {
+            id: self.id,
+            hash: self.hash.to_string(),
+            drv_name: format!("{}.drv", self.name),
+            bloom_probe_words: self.bloom_probe_words,
+        }
+    }
+}
+
+// The graph can reuse a slot that became empty only after checks by `free_unreachable_slots` show that no remaining edge can reach it.
+struct GraphSlots {
+    derivation_slots: Vec<Option<DerivationSlot>>,
+    free_slots: Vec<u32>,
+    slot_by_derivation: HashMap<DerivationId, u32>,
+    members_by_evaluation: HashMap<EvaluationId, Vec<u32>>,
+    max_derivations_in_memory: usize,
+}
+
+impl Default for GraphSlots {
+    fn default() -> Self {
+        Self {
+            derivation_slots: Vec::new(),
+            free_slots: Vec::new(),
+            slot_by_derivation: HashMap::new(),
+            members_by_evaluation: HashMap::new(),
+            max_derivations_in_memory: MAX_STORED_DERIVATIONS,
+        }
+    }
+}
+
+impl GraphSlots {
+    fn apply_change(&mut self, change: PendingGraphChange) {
+        match change {
+            PendingGraphChange::AddDerivations(evaluation, derivations) => {
+                let added: Vec<u32> = derivations
+                    .into_iter()
+                    .filter_map(|derivation| self.try_add_derivation(derivation))
+                    .collect();
+                if let Some(evaluation) = evaluation {
+                    self.members_by_evaluation
+                        .entry(evaluation)
+                        .or_default()
+                        .extend(added);
+                }
+            }
+            PendingGraphChange::DerivationsRemoved(derivations) => {
+                for derivation in derivations {
+                    if let Some(slot) = self.slot_by_derivation.remove(&derivation) {
+                        self.derivation_slots[slot as usize] = None;
+                    }
+                }
+            }
+            PendingGraphChange::StoreOutputSizes(sizes) => {
+                for (derivation, bytes) in sizes {
+                    if let Some(&slot) = self.slot_by_derivation.get(&derivation)
+                        && let Some(node) = &mut self.derivation_slots[slot as usize]
+                    {
+                        node.final_output_size_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_add_derivation(&mut self, derivation: DerivationToInsert) -> Option<u32> {
+        let DerivationToInsert {
+            slot_with_empty_dependencies: incoming,
+            build_dependency_ids,
+        } = derivation;
+        let unknown = std::iter::once(&incoming.id)
+            .chain(&build_dependency_ids)
+            .filter(|id| !self.slot_by_derivation.contains_key(id))
+            .count();
+        if self.slot_by_derivation.len() + unknown > self.max_derivations_in_memory {
+            return None;
+        }
+
+        let slot = self.get_or_create_node_slot(incoming.id);
+        let mut dependency_slots: Vec<u32> = build_dependency_ids
+            .into_iter()
+            .map(|dependency| self.get_or_create_node_slot(dependency))
+            .collect();
+        dependency_slots.sort_unstable();
+
+        let node = self.derivation_slots[slot as usize]
+            .as_mut()
+            .expect("All slots in the index of ids hold their derivation.");
+        if node.hash.is_empty() {
+            node.hash = incoming.hash;
+            node.name = incoming.name;
+            node.bloom_probe_words = incoming.bloom_probe_words;
+        }
+        node.drv_file_reported |= incoming.drv_file_reported;
+        merge_sorted_slots(&mut node.build_dependency_slots, &dependency_slots);
+        Some(slot)
+    }
+
+    fn get_or_create_node_slot(&mut self, derivation: DerivationId) -> u32 {
+        if let Some(&slot) = self.slot_by_derivation.get(&derivation) {
+            return slot;
+        }
+        let node = Some(DerivationSlot::new_unreported_dependency(derivation));
+        let slot = match self.free_slots.pop() {
+            Some(slot) => {
+                self.derivation_slots[slot as usize] = node;
+                slot
+            }
+            None => {
+                let slot = u32::try_from(self.derivation_slots.len()).expect(
+                    "slot numbers stay below u32::MAX because the cap on the graph is MAX_STORED_DERIVATIONS",
+                );
+                self.derivation_slots.push(node);
+                slot
+            }
+        };
+        self.slot_by_derivation.insert(derivation, slot);
+        slot
+    }
+
+    fn drv_node_if_reported(&self, derivation: DerivationId) -> Option<&DerivationSlot> {
+        let slot = *self.slot_by_derivation.get(&derivation)?;
+        self.derivation_slots[slot as usize]
+            .as_ref()
+            .filter(|node| node.drv_file_reported)
+    }
+
+    fn reachable_slots(&self, build: DerivationId) -> Option<Vec<u32>> {
+        let start = *self.slot_by_derivation.get(&build)?;
+        THREAD_VISIT_MARKS.with_borrow_mut(|marks| {
+            marks.begin_walk(self.derivation_slots.len());
+            marks.mark_visited(start);
+            let mut reached = vec![start];
+            let mut next = 0;
+            while let Some(&slot) = reached.get(next) {
+                next += 1;
+                let node = self.derivation_slots[slot as usize]
+                    .as_ref()
+                    .filter(|node| node.drv_file_reported)?;
+                for &dependency in &node.build_dependency_slots {
+                    if marks.mark_visited(dependency) {
+                        reached.push(dependency);
+                    }
+                }
+            }
+            Some(reached)
+        })
+    }
+
+    fn reachable_slot_flags(&mut self) -> Vec<bool> {
+        let mut reachable = vec![false; self.derivation_slots.len()];
+        let mut reached = Vec::new();
+        for members in self.members_by_evaluation.values_mut() {
+            members.retain(|&slot| self.derivation_slots[slot as usize].is_some());
+            members.sort_unstable();
+            members.dedup();
+            for &slot in members.iter() {
+                if !std::mem::replace(&mut reachable[slot as usize], true) {
+                    reached.push(slot);
+                }
+            }
+        }
+        while let Some(slot) = reached.pop() {
+            let Some(node) = &self.derivation_slots[slot as usize] else {
+                continue;
+            };
+            for &dependency in &node.build_dependency_slots {
+                if !std::mem::replace(&mut reachable[dependency as usize], true) {
+                    reached.push(dependency);
+                }
+            }
+        }
+        reachable
+    }
+
+    fn free_unreachable_slots(&mut self) {
+        let reachable = self.reachable_slot_flags();
+        self.free_slots.clear();
+        for (slot, kept) in (0_u32..).zip(reachable) {
+            if kept {
+                continue;
+            }
+            if let Some(node) = self.derivation_slots[slot as usize].take() {
+                self.slot_by_derivation.remove(&node.id);
+            }
+            self.free_slots.push(slot);
+        }
+    }
+}
+
+fn merge_sorted_slots(existing: &mut Box<[u32]>, incoming: &[u32]) {
+    if incoming
+        .iter()
+        .all(|slot| existing.binary_search(slot).is_ok())
+    {
+        return;
+    }
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    merged.extend_from_slice(existing);
+    merged.extend_from_slice(incoming);
+    merged.sort_unstable();
+    merged.dedup();
+    *existing = merged.into_boxed_slice();
+}
+
+#[derive(Default)]
+struct WalkVisitMarks {
+    last_visiting_walk: Vec<u32>,
+    current_walk_number: u32,
+}
+
+impl WalkVisitMarks {
+    fn begin_walk(&mut self, slot_count: usize) {
+        if self.last_visiting_walk.len() < slot_count {
+            self.last_visiting_walk.resize(slot_count, 0);
+        }
+        self.current_walk_number = self.current_walk_number.wrapping_add(1);
+        if self.current_walk_number == 0 {
+            self.last_visiting_walk.fill(0);
+            self.current_walk_number = 1;
+        }
+    }
+
+    fn mark_visited(&mut self, slot: u32) -> bool {
+        let mark = &mut self.last_visiting_walk[slot as usize];
+        let first_visit = *mark != self.current_walk_number;
+        *mark = self.current_walk_number;
+        first_visit
+    }
+}
+
+thread_local! {
+    static THREAD_VISIT_MARKS: RefCell<WalkVisitMarks> = RefCell::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::time::{Duration, Instant};
+
+    const NIX32_HASH: &str = "gkfmcqx2y2wd0m9ryddvbbzq8gb6d0m2";
+
+    fn id(n: u128) -> DerivationId {
+        DerivationId::new(uuid::Uuid::from_u128(n))
+    }
+
+    fn evaluation(n: u128) -> EvaluationId {
+        EvaluationId::new(uuid::Uuid::from_u128(n))
+    }
+
+    fn named(n: u128, name: &str, dependencies: &[u128]) -> EvaluationDerivation {
+        EvaluationDerivation {
+            id: id(n),
+            hash: format!("hash{n}"),
+            name: name.to_owned(),
+            drv_file_reported: true,
+            build_dependency_ids: dependencies.iter().copied().map(id).collect(),
+        }
+    }
+
+    fn reported(n: u128, dependencies: &[u128]) -> EvaluationDerivation {
+        named(n, &format!("d{n}"), dependencies)
+    }
+
+    fn closure_ids(graph: &DependencyGraph, build: u128) -> Option<HashSet<DerivationId>> {
+        graph
+            .reachable_build_derivations(id(build))
+            .map(|closure| closure.into_iter().map(|d| d.id).collect())
+    }
+
+    fn ids(numbers: &[u128]) -> HashSet<DerivationId> {
+        numbers.iter().copied().map(id).collect()
+    }
+
+    #[test]
+    fn a_diamond_closure_lists_the_shared_dependency_once() {
+        let graph = DependencyGraph::default();
+        let mut c = named(4, "c", &[]);
+        c.hash = NIX32_HASH.to_owned();
+        graph.add_derivations(
+            None,
+            &[
+                named(1, "root", &[2, 3]),
+                named(2, "a", &[4]),
+                named(3, "b", &[4]),
+                c,
+            ],
+        );
+
+        let closure = graph.reachable_build_derivations(id(1)).expect("known");
+        assert_eq!(closure.len(), 3);
+        assert_eq!(
+            closure.iter().map(|d| d.id).collect::<HashSet<_>>(),
+            ids(&[2, 3, 4])
+        );
+        let shared = closure.iter().find(|d| d.id == id(4)).expect("c");
+        assert_eq!(shared.drv_name, "c.drv");
+        assert_eq!(shared.hash, NIX32_HASH);
+        assert!(shared.bloom_probe_words.is_some());
+        assert_eq!(
+            shared.bloom_probe_words,
+            gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(NIX32_HASH)
+        );
+    }
+
+    #[test]
+    fn a_closure_reaching_an_unwalked_derivation_is_unknown() {
+        let graph = DependencyGraph::default();
+        graph.add_derivations(None, &[reported(1, &[2])]);
+        assert_eq!(closure_ids(&graph, 1), None);
+        assert_eq!(graph.closure_member_ids(id(1)), None);
+
+        graph.add_derivations(None, &[reported(2, &[])]);
+        assert_eq!(closure_ids(&graph, 1), Some(ids(&[2])));
+    }
+
+    #[test]
+    fn inserting_the_same_batch_twice_changes_nothing() {
+        let graph = DependencyGraph::default();
+        let batch = [reported(1, &[2, 3]), reported(2, &[3]), reported(3, &[])];
+        let snapshot = |graph: &DependencyGraph| {
+            (
+                graph.len(),
+                graph.evaluation_ids(),
+                closure_ids(graph, 1),
+                graph
+                    .dependencies_within(&ids(&[1, 2, 3]))
+                    .map(|pairs| pairs.into_iter().collect::<HashSet<_>>()),
+            )
+        };
+
+        graph.add_derivations(Some(evaluation(1)), &batch);
+        let once = snapshot(&graph);
+        graph.add_derivations(Some(evaluation(1)), &batch);
+
+        assert_eq!(snapshot(&graph), once);
+        assert_eq!(once.0, 3);
+        assert_eq!(
+            once.3,
+            Some(HashSet::from([
+                (id(1), id(2)),
+                (id(1), id(3)),
+                (id(2), id(3))
+            ]))
+        );
+    }
+
+    #[test]
+    fn an_edge_added_by_a_later_batch_joins_the_closure() {
+        let graph = DependencyGraph::default();
+        graph.add_derivations(None, &[reported(1, &[2]), reported(2, &[])]);
+        graph.add_derivations(None, &[reported(1, &[3]), reported(3, &[])]);
+
+        assert_eq!(closure_ids(&graph, 1), Some(ids(&[2, 3])));
+        assert_eq!(
+            graph.closure_member_ids(id(1)).map(HashSet::from_iter),
+            Some(ids(&[1, 2, 3]))
+        );
+    }
+
+    #[test]
+    fn a_shared_derivation_survives_when_one_of_its_evaluations_is_dropped() {
+        let graph = DependencyGraph::default();
+        let (x, s, y) = (1, 2, 3);
+        graph.add_derivations(Some(evaluation(1)), &[reported(x, &[s]), reported(s, &[])]);
+        graph.add_derivations(Some(evaluation(2)), &[reported(y, &[s]), reported(s, &[])]);
+
+        graph.remove_inactive_evaluations_and_unreachable_derivations(&HashSet::from([
+            evaluation(2),
+        ]));
+
+        assert_eq!(graph.evaluation_ids(), HashSet::from([evaluation(2)]));
+        assert_eq!(graph.len(), 2);
+        assert_eq!(closure_ids(&graph, x), None);
+        assert_eq!(closure_ids(&graph, y), Some(ids(&[s])));
+    }
+
+    #[test]
+    fn a_closure_through_a_removed_derivation_stays_unknown_after_its_slot_is_freed() {
+        let graph = DependencyGraph::default();
+        graph.add_derivations(Some(evaluation(1)), &[reported(1, &[2]), reported(2, &[])]);
+        graph.remove_deleted_derivations(&[id(2)]);
+        assert_eq!(closure_ids(&graph, 1), None);
+
+        graph.remove_inactive_evaluations_and_unreachable_derivations(&HashSet::from([
+            evaluation(1),
+        ]));
+        graph.add_derivations(None, &[reported(3, &[])]);
+
+        assert_eq!(closure_ids(&graph, 1), None);
+        assert_eq!(graph.dependencies_within(&ids(&[1, 3])), None);
+        assert_eq!(closure_ids(&graph, 3), Some(HashSet::new()));
+    }
+
+    #[test]
+    fn a_staged_insert_is_invisible_until_published() {
+        let graph = DependencyGraph::default();
+        let transaction = graph.staged();
+        transaction
+            .staged()
+            .add_derivations(None, &[reported(1, &[2]), reported(2, &[])]);
+        transaction.store_output_sizes(&[(id(2), 42)]);
+        assert_eq!(closure_ids(&graph, 1), None);
+        assert_eq!(graph.cached_output_bytes(id(2)), None);
+
+        transaction.publish();
+        assert_eq!(closure_ids(&graph, 1), Some(ids(&[2])));
+        assert_eq!(graph.cached_output_bytes(id(2)), Some(42));
+
+        let rolled_back = graph.staged();
+        rolled_back.add_derivations(None, &[reported(3, &[])]);
+        drop(rolled_back);
+        graph
+            .staged()
+            .unstaged()
+            .add_derivations(None, &[reported(4, &[])]);
+        assert_eq!(closure_ids(&graph, 3), None);
+        assert_eq!(closure_ids(&graph, 4), Some(HashSet::new()));
+    }
+
+    #[test]
+    fn inserts_above_the_bound_are_dropped_and_their_closures_unknown() {
+        let graph = DependencyGraph::new_for_test_with_smaller_derivation_limit(3);
+        graph.add_derivations(None, &[reported(1, &[2]), reported(2, &[])]);
+        graph.add_derivations(
+            None,
+            &[reported(3, &[4]), reported(4, &[]), reported(5, &[1])],
+        );
+
+        assert_eq!(graph.len(), 3);
+        assert_eq!(closure_ids(&graph, 1), Some(ids(&[2])));
+        assert_eq!(closure_ids(&graph, 3), None);
+        assert_eq!(closure_ids(&graph, 5), None);
+    }
+
+    fn time_closure_of_chain(length: u128) -> Duration {
+        let graph = DependencyGraph::default();
+        let chain: Vec<_> = (0..length)
+            .map(|n| reported(n, &(n + 1..length).take(1).collect::<Vec<_>>()))
+            .collect();
+        graph.add_derivations(None, &chain);
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let closure = graph.reachable_build_derivations(id(0)).expect("walked");
+                let elapsed = started.elapsed();
+                assert_eq!(closure.len() as u128, length - 1);
+                elapsed
+            })
+            .min()
+            .expect("three runs")
+    }
+
+    #[test]
+    fn a_closure_walk_is_linear_in_the_closure() {
+        let small = time_closure_of_chain(10_000);
+        let large = time_closure_of_chain(100_000);
+
+        assert!(large <= small * 20, "{small:?} -> {large:?}");
+        assert!(large < Duration::from_millis(100), "{large:?}");
+    }
+
+    #[derive(Debug)]
+    struct GeneratedGraph {
+        dependencies: Vec<Vec<usize>>,
+        missing: Vec<bool>,
+        insert_order: Vec<usize>,
+        batch_ends: Vec<bool>,
+    }
+
+    fn generated_graph() -> impl Strategy<Value = GeneratedGraph> {
+        (1_usize..=60).prop_flat_map(|count| {
+            let dependencies = (0..count)
+                .map(|node| proptest::collection::vec(any::<bool>(), node))
+                .collect::<Vec<_>>();
+            (
+                dependencies,
+                proptest::collection::vec(proptest::bool::weighted(0.05), count),
+                Just((0..count).collect::<Vec<_>>()).prop_shuffle(),
+                proptest::collection::vec(proptest::bool::weighted(0.2), count),
+            )
+                .prop_map(|(edges, missing, insert_order, batch_ends)| {
+                    GeneratedGraph {
+                        dependencies: edges
+                            .into_iter()
+                            .map(|row| (0..row.len()).filter(|&d| row[d]).collect())
+                            .collect(),
+                        missing,
+                        insert_order,
+                        batch_ends,
+                    }
+                })
+        })
+    }
+
+    fn naive_closure(generated: &GeneratedGraph, build: usize) -> Option<HashSet<DerivationId>> {
+        let mut reached = HashSet::new();
+        let mut pending = vec![build];
+        while let Some(node) = pending.pop() {
+            if generated.missing[node] {
+                return None;
+            }
+            for &dependency in &generated.dependencies[node] {
+                if reached.insert(dependency) {
+                    pending.push(dependency);
+                }
+            }
+        }
+        Some(reached.into_iter().map(|n| id(n as u128)).collect())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 200,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn a_closure_equals_naive_reachability(generated in generated_graph()) {
+            let graph = DependencyGraph::default();
+            let mut batch = Vec::new();
+            for &node in &generated.insert_order {
+                if !generated.missing[node] {
+                    let dependencies: Vec<u128> =
+                        generated.dependencies[node].iter().map(|&d| d as u128).collect();
+                    batch.push(reported(node as u128, &dependencies));
+                }
+                if generated.batch_ends[node] {
+                    graph.add_derivations(Some(evaluation(1)), &std::mem::take(&mut batch));
+                }
+            }
+            graph.add_derivations(Some(evaluation(1)), &batch);
+
+            for node in 0..generated.dependencies.len() {
+                prop_assert_eq!(closure_ids(&graph, node as u128), naive_closure(&generated, node));
+            }
+        }
+    }
+}
