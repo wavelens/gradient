@@ -9,13 +9,7 @@
   user = config.users.users._gradient-worker;
   group = config.users.groups._gradient-worker;
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
-  workerEnvironment = lib.filterAttrs (_: value: value != null) (lib.optionalAttrs (cfg.peersFile != null) {
-    GRADIENT_WORKER_PEERS_FILE = toString cfg.peersFile;
-  } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
-    GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = toString cfg.acceptedServerTokensFile;
-  } // sharedWorkerModule.environment);
   workerLogPath = "/var/log/gradient-worker.log";
-  makeWorkerDirectoryCommand = mode: directory: "install -d -m ${mode} -o ${toString user.uid} -g ${toString group.gid} ${lib.escapeShellArg directory}";
 in {
   imports = [
     { options.services.gradient.worker = sharedWorkerModule.options; }
@@ -45,7 +39,9 @@ in {
       }
     ];
 
-    system.activationScripts.preActivation.text = ''
+    system.activationScripts.preActivation.text = let
+      makeWorkerDirectoryCommand = mode: directory: "install -d -m ${mode} -o ${toString user.uid} -g ${toString group.gid} ${lib.escapeShellArg directory}";
+    in ''
       ${makeWorkerDirectoryCommand "0755" cfg.baseDir}
       ${lib.optionalString (cfg.gcrootsDir != "") (makeWorkerDirectoryCommand "0755" cfg.gcrootsDir)}
       ${lib.optionalString (cfg.log.traceDir != null) (makeWorkerDirectoryCommand "0750" cfg.log.traceDir)}
@@ -53,7 +49,13 @@ in {
       chown ${toString user.uid}:${toString group.gid} ${workerLogPath}
     '';
 
-    launchd.daemons.gradient-worker = {
+    launchd.daemons.gradient-worker = let
+      workerEnvironment = lib.filterAttrs (_: value: value != null) (lib.optionalAttrs (cfg.peersFile != null) {
+        GRADIENT_WORKER_PEERS_FILE = toString cfg.peersFile;
+      } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
+        GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = toString cfg.acceptedServerTokensFile;
+      } // sharedWorkerModule.environment);
+    in {
       path = [ cfg.packages.git cfg.packages.ssh ];
       environment = workerEnvironment;
 
