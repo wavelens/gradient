@@ -177,6 +177,7 @@ pub enum GraphMsg {
     BuildOutput(QueuedBuildOutput, Reply<BuildOutputReportReply>),
     BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
     Flush,
+    CommitBuildClaims,
     RunNextMaintenanceUnit,
 }
 
@@ -199,6 +200,7 @@ impl GraphMsg {
             Self::BuildOutput(..) => "build_output",
             Self::BuildCompleted(..) => "build_completed",
             Self::Flush => "flush",
+            Self::CommitBuildClaims => "commit_build_claims",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
         }
     }
@@ -223,6 +225,7 @@ pub struct GraphState {
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
+    self_message_queued: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
 }
@@ -282,6 +285,7 @@ impl Actor for GraphWriter {
             build_outputs: Vec::new(),
             build_completions: Vec::new(),
             flush_pending: false,
+            self_message_queued: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
         })
@@ -346,6 +350,10 @@ fn handle_graph_message(
             GraphMsg::Flush => {
                 st.flush_pending = false;
                 flush(&myself, st).await;
+            }
+            GraphMsg::CommitBuildClaims => {
+                st.self_message_queued = false;
+                write_queued_build_work_in_one_transaction_and_reply(st).await;
             }
             GraphMsg::UpstreamHits(hits, reply) => {
                 flush(&myself, st).await;
@@ -430,7 +438,7 @@ fn handle_graph_message(
                     claims,
                 };
                 st.queued_claims.push((claim, reply));
-                queue_flush(&myself, st).await;
+                queue_claims(&myself, st).await;
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
                 flush(&myself, st).await;
@@ -669,7 +677,6 @@ fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyh
 async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if st.queued_rows >= RECORD_ROW_BUDGET
         || st.nars.len() >= NAR_COMMIT_BUDGET
-        || st.queued_claims.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
         || st.build_completions.len() >= NAR_COMMIT_BUDGET
     {
@@ -677,6 +684,15 @@ async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     } else if !st.flush_pending {
         st.flush_pending = true;
         let _ = myself.send_message(GraphMsg::Flush);
+    }
+}
+
+async fn queue_claims(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    if st.queued_claims.len() >= NAR_COMMIT_BUDGET {
+        write_queued_build_work_in_one_transaction_and_reply(st).await;
+    } else if !st.self_message_queued {
+        st.self_message_queued = true;
+        let _ = myself.send_message(GraphMsg::CommitBuildClaims);
     }
 }
 
