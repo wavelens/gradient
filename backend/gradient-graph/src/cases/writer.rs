@@ -46,8 +46,7 @@ use super::{
     with_attr, with_output, with_references,
 };
 use crate::messages::{
-    BuildClaimResult, BuildCompleted, GcRequest, NarCommit, QueuedBuildOutput, RequeueScope,
-    Transition,
+    BuildClaimResult, GcRequest, NarCommit, QueuedBuildOutput, RequeueScope, Transition,
 };
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
@@ -1888,15 +1887,6 @@ async fn m15_an_output_report_of_a_closed_dispatch_is_ignored() {
     case.finish().await;
 }
 
-const NOTE_BUILD_WRITES: &str = "
-    CREATE TRIGGER note_build_attempt_update AFTER UPDATE ON build_attempt
-        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
-    CREATE TRIGGER note_dispatched_job_update AFTER UPDATE ON dispatched_job
-        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
-    CREATE TRIGGER note_cached_path_insert AFTER INSERT ON cached_path
-        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
-";
-
 fn queued_build(shape: Shape, path: &str, output: &str) -> Shape {
     shape
         .derivation(path)
@@ -1910,7 +1900,7 @@ fn queued_build(shape: Shape, path: &str, output: &str) -> Shape {
 }
 
 #[tokio::test]
-async fn m_claims_of_three_workers_queued_together_commit_in_one_transaction() {
+async fn m_claims_queued_in_one_mailbox_turn_commit_in_one_transaction_before_their_replies() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(queued_build(queued_build(chain(e1), C, C_OUT), D, D_OUT)).await;
     let mut connections = Vec::new();
@@ -1921,22 +1911,29 @@ async fn m_claims_of_three_workers_queued_together_commit_in_one_transaction() {
     }
     case.sql(NOTE_TRANSACTIONS).await;
     let (third, second, first) = (claims.pop(), claims.pop(), claims.pop());
+    let claim_and_read_dispatch = |worker, connection, claims, path| {
+        let case = &case;
+        async move {
+            let result = case
+                .graph
+                .claim_build_batch(worker, connection, claims)
+                .await;
+            (result, case.open_assignment(path).await)
+        }
+    };
 
     let (first, second, third) = tokio::join!(
-        case.graph
-            .claim_build_batch("w1", connections[0], first.expect("claims of w1")),
-        case.graph
-            .claim_build_batch("w2", connections[1], second.expect("claims of w2")),
-        case.graph
-            .claim_build_batch("w3", connections[2], third.expect("claims of w3")),
+        claim_and_read_dispatch("w1", connections[0], first.expect("claims of w1"), B),
+        claim_and_read_dispatch("w2", connections[1], second.expect("claims of w2"), C),
+        claim_and_read_dispatch("w3", connections[2], third.expect("claims of w3"), D),
     );
 
-    for (worker, result) in [("w1", first), ("w2", second), ("w3", third)] {
+    for (worker, path, (result, assignment_at_reply)) in
+        [("w1", B, first), ("w2", C, second), ("w3", D, third)]
+    {
         let results = result.expect("the claim batch is written").results;
         assert_eq!(results, [BuildClaimResult::Claimed], "claims of {worker}");
-    }
-    for (worker, path) in [("w1", B), ("w2", C), ("w3", D)] {
-        let assignment = case.open_assignment(path).await.expect("an open dispatch");
+        let assignment = assignment_at_reply.expect("the dispatch is committed at the reply");
         assert_eq!(assignment.worker_id, worker, "worker of {path}");
     }
     let transactions: BTreeSet<String> = transactions_writing(&case, "dispatched_job")
@@ -1944,59 +1941,6 @@ async fn m_claims_of_three_workers_queued_together_commit_in_one_transaction() {
         .into_iter()
         .collect();
     assert_eq!(transactions.len(), 1, "transactions writing dispatched_job");
-    case.zero_drift("after the flush").await;
-    case.finish().await;
-}
-
-#[tokio::test]
-async fn m_an_output_report_a_nar_commit_and_a_completion_in_one_flush_commit_once() {
-    let e1 = EvaluationId::now_v7();
-    let case = Case::start(
-        chain(e1)
-            .derivation(B)
-            .build_status(BuildStatus::Building)
-            .attempt(AttemptOutcome::Running, None)
-            .open_assignment(),
-    )
-    .await;
-    let commit = NarCommit {
-        producer: case.make_worker_producer_for_evaluation_project(e1).await,
-        ..nar(B_OUT, "b")
-    };
-    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
-    let shared_build = case.sb(B).await.id;
-    let dispatched_job = case.open_assignment(B).await.expect("a dispatch").id;
-    let report = QueuedBuildOutput {
-        shared_build,
-        dispatched_job,
-        outputs: vec![reported_output(B_OUT, "b")],
-        metrics: None,
-        substituted: false,
-    };
-    let completed = BuildCompleted {
-        shared_build,
-        dispatched_job,
-        received_at: gradient_types::now(),
-    };
-    case.sql(NOTE_TRANSACTIONS).await;
-    case.sql(NOTE_BUILD_WRITES).await;
-
-    let (reported, committed, finished) = tokio::join!(
-        case.graph.queue_build_output(report),
-        case.graph.commit_nar(commit),
-        case.graph.queue_build_result(completed),
-    );
-
-    reported.expect("the build output report is written");
-    committed.expect("the NAR is committed");
-    finished.expect("the completion is written");
-    assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
-    assert_eq!(case.status(A).await, BuildStatus::Queued, "sb(A)");
-    let transactions: BTreeSet<String> = transactions_writing(&case, "build_write")
-        .await
-        .into_iter()
-        .collect();
-    assert_eq!(transactions.len(), 1, "transactions writing the build");
     case.zero_drift("after the flush").await;
     case.finish().await;
 }
