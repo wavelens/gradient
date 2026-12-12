@@ -55,16 +55,22 @@ Test structure and the patterns new tests follow. The source tree is the catalog
 
 The ignored tests in `scheduler_speed_test` follow the documentation tests under the `unittest` check.
 
-- Main test: synthetic evaluation of 20,000 derivations, a report to the real server, and a build by 16 simulated workers.
+- Main test: synthetic evaluation of 20,000 derivations and a report to a live server. 16 simulated workers with 128 slots each do the builds.
+- Graph: strict chain of 200 derivations like the nixpkgs bootstrap, then 19,800 derivations across 20 wide levels of equal width. Each wide derivation can depend on the last chain derivation and up to 5 derivations at lower levels. Input closures range from hundreds to thousands of derivations.
+- Build time: 100 ms for each simulated build, from input arrival to completion report.
+- Statistics: one `ANALYZE` after the server saved the evaluation result. The harness can subtract the transaction and statement from the counts. Status polling can do the same.
+- Distance from optimal: wall time of each phase against wall time of a server with no delay. Optimal time can add one build time for each graph level. A level above 2,048 slots can need more rounds.
+- Phase boundary: first assignment of a build from a wide level.
+- Report values: efficiency (optimal divided by measured), server overhead for each chain step, and builds per second in the wide phase.
 - `write_report.py`: each count divided by the number of builds and compared to the limits in `baseline.json`.
 - Failure: a count above its limit, or a wall time above 3x `reference_wall_ms`.
 - No wall-time check while `reference_wall_ms` is `null`.
 
 | Output file | Content |
 |---|---|
-| `summary.txt` | One line per count with its limit, and the verdict |
-| `summary.json` | Counts per build, wall time and failures |
-| `report/index.html` | Count table, phase timeline and the slowest statements |
+| `summary.txt` | One line per count with its limit, the distance from optimal per phase, and the verdict |
+| `summary.json` | Counts per build, wall time, distance from optimal and failures |
+| `report/index.html` | Graph statistics, distance from optimal, count table, phase timeline and the slowest statements |
 | `scheduler-speed.tar.gz` | All files above in one bundle |
 
 CI build pages use `nix-support/hydra-build-products` to show these files.
