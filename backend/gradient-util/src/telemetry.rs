@@ -53,6 +53,7 @@ pub mod metric {
     pub const GRAPH_LOCK_TIMEOUTS: &str = "graph.lock_timeouts";
     pub const SCHEDULER_MESSAGE_MS: &str = "scheduler.message_ms";
     pub const SCHEDULER_DISPATCH_PASS_MS: &str = "scheduler.dispatch_pass_ms";
+    pub const SCHEDULER_FILL_PART_MS: &str = "scheduler.fill_part_ms";
     pub const ADMITTED_BUILDS: &str = "scheduler.admitted_builds";
     pub const DISPATCH_MS: &str = "proto.dispatch_ms";
     pub const PROTO_DISPATCH_PICKED_ASSIGNMENTS: &str = "proto.dispatch_builds";

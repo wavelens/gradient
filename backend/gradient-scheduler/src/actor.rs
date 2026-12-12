@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ use crate::jobs::{
     PendingBuildJob, PendingJob, PendingJobInfo, Reattached, RefusedAndRevokedReattachedJobs,
     WorkerJobScore, visible_to, worker_capability_flags_allow_job,
 };
-use crate::storage_backlog::{BuildTransfer, RunningTransferCounts, StorageBacklogInputs};
+use crate::storage_backlog::{AssignedJobTransfers, BuildTransfer};
 use crate::uncommitted_job_assignments::{UncommittedJobAssignment, UncommittedJobAssignments};
 use gradient_pool::session_port::{SessionPort, SessionSignal};
 use gradient_pool::worker_pool::WorkerSlotFreeSoon;
@@ -708,6 +708,40 @@ impl SchedulerMsg {
     }
 }
 
+struct FillPartTimer {
+    minute_stats: &'static MinuteStats,
+    lap_started: Instant,
+}
+
+impl FillPartTimer {
+    fn start(minute_stats: &'static MinuteStats) -> Self {
+        Self {
+            minute_stats,
+            lap_started: Instant::now(),
+        }
+    }
+
+    fn lap(&mut self, part: &str) {
+        let now = Instant::now();
+        let ms = now.duration_since(self.lap_started).as_secs_f64() * 1000.0;
+        self.minute_stats
+            .record(metric::SCHEDULER_FILL_PART_MS, part, ms);
+        self.lap_started = now;
+    }
+}
+
+#[derive(Debug, Default)]
+struct NextFillWorkers {
+    every_worker: bool,
+    workers: BTreeSet<String>,
+}
+
+impl NextFillWorkers {
+    fn includes(&self, worker: &str) -> bool {
+        self.every_worker || self.workers.contains(worker)
+    }
+}
+
 pub struct CoreArgs {
     pub policy: Arc<dyn ScoringPolicy>,
     pub job_policy: Arc<dyn gradient_pool::WorkerJobPolicy>,
@@ -721,8 +755,9 @@ pub struct SchedulerCore {
     reservation: Option<crate::cluster::Reservation>,
     latest_instance_snapshot: Arc<InstanceContext>,
     fill_pending: bool,
+    next_fill_workers: NextFillWorkers,
     self_actor_ref: Option<ActorRef<SchedulerMsg>>,
-    transfers: RunningTransferCounts,
+    transfers: AssignedJobTransfers,
     minute_stats: &'static MinuteStats,
     assignment_senders: HashMap<String, tokio::sync::mpsc::UnboundedSender<AssignmentMessage>>,
     last_sent_ready_counts_by_worker: HashMap<String, HashMap<JobKind, u32>>,
@@ -731,6 +766,18 @@ pub struct SchedulerCore {
 
 impl SchedulerCore {
     fn request_worker_fill(&mut self) {
+        self.next_fill_workers.every_worker = true;
+        self.cast_fill_request();
+    }
+
+    fn request_one_worker_fill(&mut self, worker: &str) {
+        if !self.next_fill_workers.includes(worker) {
+            self.next_fill_workers.workers.insert(worker.to_owned());
+        }
+        self.cast_fill_request();
+    }
+
+    fn cast_fill_request(&mut self) {
         if std::mem::replace(&mut self.fill_pending, true) {
             return;
         }
@@ -743,38 +790,48 @@ impl SchedulerCore {
         if !std::mem::take(&mut self.fill_pending) {
             return false;
         }
+        let requested = std::mem::take(&mut self.next_fill_workers);
+        let mut timer = FillPartTimer::start(self.minute_stats);
         let mut non_draining_workers: Vec<String> = self
             .pool
-            .all_workers()
-            .into_iter()
-            .filter(|w| !w.draining)
-            .map(|w| w.id)
+            .non_draining_worker_ids()
+            .map(str::to_owned)
             .collect();
         non_draining_workers.sort_unstable();
-        self.tracker.replace_connected_workers(
-            self.collect_connected_non_draining_worker_access_and_capabilities(),
-        );
+        self.rebuild_worker_list();
+        timer.lap("worker list");
         for worker in &non_draining_workers {
             self.update_worker_job_demand(worker);
         }
+        timer.lap("demand");
         if !self.tracker.has_pending() {
             return false;
         }
-        let workers: Vec<String> = non_draining_workers
-            .into_iter()
-            .filter(|w| self.assignment_senders.contains_key(w))
-            .collect();
         let mut fill_limit_hit = false;
-        for worker in workers {
-            if !self.has_free_slot_for_any_job(&worker) {
+        for worker in non_draining_workers {
+            if !requested.includes(&worker)
+                || !self.assignment_senders.contains_key(&worker)
+                || !self.has_free_slot_for_any_job(&worker)
+            {
                 continue;
             }
             let instance = Arc::clone(&self.latest_instance_snapshot);
             let picked = self.assign_pending_jobs(&worker, &instance);
+            timer.lap("picks");
             let reached_fill_limit = picked.len() == MAX_JOBS_PER_WORKER_PER_FILL;
-            fill_limit_hit |= self.send_assignments(&worker, picked) && reached_fill_limit;
+            if self.send_assignments(&worker, picked) && reached_fill_limit {
+                self.request_one_worker_fill(&worker);
+                fill_limit_hit = true;
+            }
+            timer.lap("send");
         }
         fill_limit_hit
+    }
+
+    fn rebuild_worker_list(&mut self) {
+        self.tracker.replace_connected_workers(
+            self.collect_connected_non_draining_worker_access_and_capabilities(),
+        );
     }
 
     fn update_worker_job_demand(&mut self, worker: &str) {
@@ -844,6 +901,7 @@ impl SchedulerCore {
         if failed_assignment_job_ids.is_empty() {
             return true;
         }
+        self.request_worker_fill();
         for job_id in failed_assignment_job_ids {
             self.release_job(worker, &job_id);
             if let Some(job) = self.tracker.remove_active(&job_id) {
@@ -859,11 +917,11 @@ impl SchedulerCore {
             self.transfers
                 .set_job_stage_count(worker, job_id, stage, large);
         }
-        self.request_worker_fill();
+        self.request_one_worker_fill(worker);
     }
 
     fn release_job(&mut self, worker: &str, job_id: &str) -> bool {
-        self.request_worker_fill();
+        self.request_one_worker_fill(worker);
         self.release_job_without_fill(worker, job_id)
     }
 
@@ -967,7 +1025,7 @@ impl SchedulerCore {
     fn cancel_worker_drain(&mut self, worker: &str) -> bool {
         self.pool.cancel_draining(worker);
         self.last_sent_ready_counts_by_worker.remove(worker);
-        self.request_worker_fill();
+        self.request_one_worker_fill(worker);
         self.pool.signal(worker, SessionSignal::DrainCancelled)
     }
 
@@ -996,12 +1054,9 @@ impl SchedulerCore {
 
     fn assign_pending_jobs(&mut self, worker: &str, instance: &InstanceContext) -> Vec<Assignment> {
         let policy = Arc::clone(&self.policy);
-        let mut storage_backlog = self.build_storage_backlog(instance);
-        let mut instance = Arc::new(self.with_live_transfers(instance, storage_backlog.as_ref()));
-        self.latest_instance_snapshot = Arc::clone(&instance);
-        self.tracker.replace_connected_workers(
-            self.collect_connected_non_draining_worker_access_and_capabilities(),
-        );
+        let mut instance = instance.clone();
+        self.refresh_instance_context(&mut instance);
+        self.latest_instance_snapshot = Arc::new(instance.clone());
         let mut picked = Vec::new();
         for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
             let slot = crate::cluster::SlotKind::from(&kind);
@@ -1053,14 +1108,8 @@ impl SchedulerCore {
                     break;
                 };
                 self.reserve_assignment_on_worker(worker, &assignment, &instance);
-                if let (Some(inputs), Some(transfer)) = (
-                    storage_backlog.as_mut(),
-                    self.active_build_transfer(assignment.job_id(), None),
-                ) {
-                    inputs.add_build_transfer(&transfer);
-                }
                 picked.push(assignment);
-                instance = Arc::new(self.with_live_transfers(&instance, storage_backlog.as_ref()));
+                self.refresh_instance_context(&mut instance);
             }
             let winners: Vec<&Assignment> = picked[first_pick_of_kind..].iter().collect();
             self.tracker.record_fill_pass_candidates(
@@ -1165,7 +1214,8 @@ impl SchedulerCore {
         outputs_present: bool,
         expected_end: Option<Instant>,
     ) {
-        self.transfers.remove_job(worker, job_id);
+        let build = self.active_build_transfer(job_id);
+        self.transfers.set_job_transfer_data(worker, job_id, build);
         let reserved_ram_mb =
             ram_need.reserved_mb(self.latest_instance_snapshot.unmeasured_build_ram_mb());
         if matches!(job, PendingJob::Build(_)) && !job.is_derivation_build(outputs_present) {
@@ -1211,9 +1261,9 @@ impl SchedulerCore {
     }
 
     fn set_instance_snapshot_recompute_cpu(&mut self, instance: &InstanceContext) {
-        self.latest_instance_snapshot = Arc::new(
-            self.with_live_transfers(instance, self.build_storage_backlog(instance).as_ref()),
-        );
+        let mut instance = instance.clone();
+        self.refresh_instance_context(&mut instance);
+        self.latest_instance_snapshot = Arc::new(instance);
         self.recompute_running_build_cpu(|_| true);
     }
 
@@ -1513,7 +1563,10 @@ impl SchedulerCore {
             worker,
             Reattached::single(waiting.job_id.clone(), waiting.assignment_id, job.clone()),
         );
-        self.request_worker_fill();
+        let build = self.active_build_transfer(&waiting.job_id);
+        self.transfers
+            .replace_build_transfer(worker, &waiting.job_id, build);
+        self.request_one_worker_fill(worker);
         Ok(())
     }
 
@@ -1751,44 +1804,27 @@ impl SchedulerCore {
         }
     }
 
-    fn with_live_transfers(
-        &self,
-        instance: &InstanceContext,
-        storage_backlog: Option<&StorageBacklogInputs>,
-    ) -> InstanceContext {
-        InstanceContext {
-            downloads_in_flight: self.transfers.downloads,
-            large_downloads_in_flight: self.transfers.large_downloads,
-            uploads_in_flight: self.transfers.uploads,
-            large_uploads_in_flight: self.transfers.large_uploads,
-            storage_backlog: storage_backlog
-                .map(|inputs| inputs.storage_backlog(instance))
-                .unwrap_or_default(),
-            ..instance.clone()
-        }
-    }
-
-    fn build_storage_backlog(&self, instance: &InstanceContext) -> Option<StorageBacklogInputs> {
+    fn refresh_instance_context(&self, instance: &mut InstanceContext) {
+        instance.downloads_in_flight = self.transfers.downloads;
+        instance.large_downloads_in_flight = self.transfers.large_downloads;
+        instance.uploads_in_flight = self.transfers.uploads;
+        instance.large_uploads_in_flight = self.transfers.large_uploads;
+        let mut backlog = std::mem::take(&mut instance.storage_backlog);
         if instance.storage_backlog_limit_secs == 0 {
-            return None;
+            return;
         }
-        Some(StorageBacklogInputs::new(
+        self.transfers.fill_backlog(
+            &mut backlog,
             Instant::now(),
             Duration::from_secs(instance.storage_backlog_limit_secs),
-            self.pool
-                .fleet_job_stages()
-                .filter_map(|(job_id, stage)| self.active_build_transfer(job_id, stage)),
-        ))
+            instance,
+        );
+        instance.storage_backlog = backlog;
     }
 
-    fn active_build_transfer(
-        &self,
-        job_id: &str,
-        stage: Option<BuildStage>,
-    ) -> Option<BuildTransfer> {
+    fn active_build_transfer(&self, job_id: &str) -> Option<BuildTransfer> {
         let job = self.tracker.active_build_job(job_id)?;
         Some(BuildTransfer {
-            stage,
             substitute: job.substitute,
             missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
             output_nar_bytes: job.estimate.output_nar_bytes,
@@ -1989,13 +2025,11 @@ impl SchedulerCore {
             .collect();
 
         let policy = Arc::clone(&self.policy);
-        let instance = Arc::new(
-            self.with_live_transfers(instance, self.build_storage_backlog(instance).as_ref()),
-        );
+        let mut instance = instance.clone();
+        self.refresh_instance_context(&mut instance);
+        let instance = Arc::new(instance);
         self.latest_instance_snapshot = Arc::clone(&instance);
-        self.tracker.replace_connected_workers(
-            self.collect_connected_non_draining_worker_access_and_capabilities(),
-        );
+        self.rebuild_worker_list();
         let seats: Option<Vec<CommittedSeat>> = placement
             .seats
             .iter()
@@ -2198,8 +2232,9 @@ impl Actor for CoreActor {
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
+            next_fill_workers: NextFillWorkers::default(),
             self_actor_ref: Some(myself.clone()),
-            transfers: RunningTransferCounts::default(),
+            transfers: AssignedJobTransfers::default(),
             minute_stats: args.minute_stats,
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
@@ -2255,7 +2290,7 @@ impl CoreActor {
                 }
                 core.assignment_senders
                     .insert(reg.worker.clone(), reg.assignment_sender);
-                core.request_worker_fill();
+                core.request_one_worker_fill(&reg.worker);
                 core.transfers.remove_worker_transfers(&reg.worker);
                 let last_seen = core.pool.register(
                     reg.worker.clone(),
@@ -2398,7 +2433,7 @@ impl CoreActor {
                 reply,
             } => {
                 core.update_capabilities(&worker, caps);
-                core.request_worker_fill();
+                core.request_one_worker_fill(&worker);
                 let _ = reply.send(());
             }
             SchedulerMsg::UpdateWorkerLocalStoreBloomFilter {
@@ -2408,7 +2443,7 @@ impl CoreActor {
             } => {
                 core.pool
                     .replace_worker_local_store_bloom_filter(&worker, filter);
-                core.request_worker_fill();
+                core.request_one_worker_fill(&worker);
                 let _ = reply.send(());
             }
             SchedulerMsg::MissingInputClosureRows {
@@ -3013,9 +3048,7 @@ impl CoreActor {
             }
             SchedulerMsg::ReOffer | SchedulerMsg::AssignPendingWork => core.request_worker_fill(),
             SchedulerMsg::AssignPendingJobs => {
-                if core.fill_requested_workers() {
-                    core.request_worker_fill();
-                }
+                core.fill_requested_workers();
             }
             SchedulerMsg::UpdateInstanceContext(instance) => {
                 core.set_instance_snapshot_recompute_cpu(&instance);
@@ -3026,7 +3059,7 @@ impl CoreActor {
                 limit,
             } => {
                 core.pool.set_job_limit(&worker, &kind, limit);
-                core.request_worker_fill();
+                core.request_one_worker_fill(&worker);
             }
         }
         Ok(())
@@ -3723,8 +3756,9 @@ mod tests {
             reservation: None,
             latest_instance_snapshot: Arc::default(),
             fill_pending: false,
+            next_fill_workers: NextFillWorkers::default(),
             self_actor_ref: None,
-            transfers: RunningTransferCounts::default(),
+            transfers: AssignedJobTransfers::default(),
             minute_stats: Box::leak(Box::new(MinuteStats::default())),
             assignment_senders: HashMap::new(),
             last_sent_ready_counts_by_worker: HashMap::new(),
@@ -4715,6 +4749,61 @@ mod tests {
         ]
     }
 
+    fn storage_backlog_by_scan(
+        core: &SchedulerCore,
+        now: Instant,
+        limit: Duration,
+    ) -> (u64, Vec<(f64, u64)>) {
+        let large = |bytes: Option<u64>| {
+            bytes.filter(|b| *b > gradient_pool::score::weights::SMALL_TRANSFER_BYTES)
+        };
+        let mut download_bytes = 0;
+        let mut uploads = Vec::new();
+        for (job_id, stage) in core.pool.fleet_job_stages() {
+            let Some(job) = core.tracker.active_build_job(job_id) else {
+                continue;
+            };
+            if matches!(stage, None | Some(BuildStage::Prefetch)) && !job.substitute {
+                download_bytes +=
+                    large(core.tracker.active_job_missing_nar_size(job_id)).unwrap_or(0);
+            }
+            let starts_in_secs = if stage == Some(BuildStage::Upload) {
+                Some(0.0)
+            } else {
+                core.tracker
+                    .active_job_upload_expected_at(job_id)
+                    .and_then(|at| match at.checked_duration_since(now) {
+                        Some(ahead) => Some(ahead.as_secs_f64()),
+                        None => (now.duration_since(at) <= limit).then_some(0.0),
+                    })
+            };
+            if let (Some(starts_in_secs), Some(nar_bytes)) =
+                (starts_in_secs, large(job.estimate.output_nar_bytes))
+            {
+                uploads.push((starts_in_secs, nar_bytes));
+            }
+        }
+        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        (download_bytes, uploads)
+    }
+
+    fn storage_backlog_counted(
+        core: &SchedulerCore,
+        now: Instant,
+        limit: Duration,
+    ) -> (f64, Vec<(f64, u64)>) {
+        let mut backlog = gradient_pool::score::StorageBacklog::default();
+        core.transfers
+            .fill_backlog(&mut backlog, now, limit, &InstanceContext::default());
+        let mut uploads: Vec<(f64, u64)> = backlog
+            .expected_uploads
+            .iter()
+            .map(|upload| (upload.starts_in_secs, upload.nar_bytes))
+            .collect();
+        uploads.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        (backlog.download_secs, uploads)
+    }
+
     #[test]
     fn live_transfer_totals_equal_a_full_recount_after_every_step() {
         use proptest::prelude::*;
@@ -4764,6 +4853,7 @@ mod tests {
                             .into();
                             job.estimate.output_nar_bytes = [None, Some(100), Some(5 << 20)]
                                 [usize::try_from(index % 3).unwrap()];
+                            job.substitute = index % 4 == 1;
                         })
                     })
                     .collect();
@@ -4791,6 +4881,16 @@ mod tests {
                             counted.large_uploads
                         ],
                         count_inflight_transfers_by_scan(&core)
+                    );
+                    let now = Instant::now();
+                    let limit = Duration::from_secs(120);
+                    let (download_bytes, uploads) = storage_backlog_by_scan(&core, now, limit);
+                    prop_assert_eq!(
+                        storage_backlog_counted(&core, now, limit),
+                        (
+                            InstanceContext::default().download_storage_secs(download_bytes),
+                            uploads
+                        )
                     );
                 }
                 Ok(())
@@ -4973,6 +5073,89 @@ mod tests {
         assert_eq!(
             signals(&mut received),
             [SessionSignal::DrainCancelled, build_demand(3)]
+        );
+    }
+
+    fn fleet_with_full_build_slots(
+        slots_per_worker: u32,
+    ) -> (
+        SchedulerCore,
+        Vec<(
+            String,
+            tokio::sync::mpsc::UnboundedReceiver<AssignmentMessage>,
+        )>,
+    ) {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.unregister("w1");
+        core.latest_instance_snapshot = Arc::new(InstanceContext {
+            storage_backlog_limit_secs: 120,
+            ..InstanceContext::default()
+        });
+        let workers: Vec<_> = (0..16)
+            .map(|index| {
+                let worker = format!("w{index:02}");
+                core.pool.register(
+                    worker.clone(),
+                    build_capabilities(),
+                    ProjectAccess::AllProjects,
+                    port().0,
+                );
+                core.update_capabilities(
+                    &worker,
+                    gradient_pool::WorkerProfile {
+                        architectures: vec!["x86_64-linux".into()],
+                        max_concurrent_builds: slots_per_worker,
+                        ram_total_mb: 128_000,
+                        ..Default::default()
+                    },
+                );
+                core.pool
+                    .set_job_limit(&worker, &JobKind::Build, slots_per_worker);
+                let receiver = assignment_channel(&mut core, &worker);
+                (worker, receiver)
+            })
+            .collect();
+        for _ in 0..16 * slots_per_worker + 64 {
+            pending_heavy_build(&mut core, 1_000);
+        }
+        while fill(&mut core) {}
+        (core, workers)
+    }
+
+    fn fastest_fill_after_one_finished_build(slots_per_worker: u32) -> Duration {
+        let (mut core, mut workers) = fleet_with_full_build_slots(slots_per_worker);
+        let mut running: Vec<Vec<String>> = workers
+            .iter_mut()
+            .map(|(_, receiver)| received(receiver))
+            .collect();
+        (0..4)
+            .map(|_| {
+                let mut spent = Duration::ZERO;
+                for (index, (worker, receiver)) in workers.iter_mut().enumerate() {
+                    let finished = running[index].remove(0);
+                    core.release_job(worker, &finished);
+                    core.tracker.remove_active(&finished);
+                    let started = Instant::now();
+                    core.fill_requested_workers();
+                    spent += started.elapsed();
+                    let assigned = received(receiver);
+                    assert_eq!(assigned.len(), 1);
+                    running[index].extend(assigned);
+                }
+                spent
+            })
+            .min()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_fill_costs_the_same_with_eight_and_with_one_hundred_twenty_eight_running_builds_per_worker()
+     {
+        let few = fastest_fill_after_one_finished_build(8);
+        let many = fastest_fill_after_one_finished_build(128);
+        assert!(
+            many.as_secs_f64() <= 1.5 * few.as_secs_f64(),
+            "16 fills took {few:?} with 8 and {many:?} with 128 running builds per worker"
         );
     }
 }

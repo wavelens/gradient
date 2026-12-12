@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use gradient_pool::score::weights::SMALL_TRANSFER_BYTES;
@@ -17,16 +17,61 @@ struct TransferCountChange {
     large: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BuildTransfer {
+    pub(crate) substitute: bool,
+    pub(crate) missing_nar_size: Option<u64>,
+    pub(crate) output_nar_bytes: Option<u64>,
+    pub(crate) upload_expected_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AssignedJobTransfer {
+    stage: Option<BuildStage>,
+    count: Option<TransferCountChange>,
+    build: Option<BuildTransfer>,
+}
+
+type ExpectedUploadKey = (Option<Instant>, String, String);
+
 #[derive(Debug, Default)]
-pub(crate) struct RunningTransferCounts {
-    by_worker: HashMap<String, HashMap<String, TransferCountChange>>,
+pub(crate) struct AssignedJobTransfers {
+    by_worker: HashMap<String, HashMap<String, AssignedJobTransfer>>,
     pub(crate) downloads: u32,
     pub(crate) large_downloads: u32,
     pub(crate) uploads: u32,
     pub(crate) large_uploads: u32,
+    download_bytes: u64,
+    expected_uploads: BTreeMap<ExpectedUploadKey, u64>,
 }
 
-impl RunningTransferCounts {
+impl AssignedJobTransfers {
+    pub(crate) fn set_job_transfer_data(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        build: Option<BuildTransfer>,
+    ) {
+        self.replace(
+            worker,
+            job_id,
+            AssignedJobTransfer {
+                build,
+                ..AssignedJobTransfer::default()
+            },
+        );
+    }
+
+    pub(crate) fn replace_build_transfer(
+        &mut self,
+        worker: &str,
+        job_id: &str,
+        build: Option<BuildTransfer>,
+    ) {
+        let entry = self.entry(worker, job_id).unwrap_or_default();
+        self.replace(worker, job_id, AssignedJobTransfer { build, ..entry });
+    }
+
     pub(crate) fn set_job_stage_count(
         &mut self,
         worker: &str,
@@ -34,145 +79,154 @@ impl RunningTransferCounts {
         stage: BuildStage,
         large: bool,
     ) {
-        self.remove_job(worker, job_id);
-        let upload = match stage {
-            BuildStage::Prefetch => false,
-            BuildStage::Upload => true,
-            BuildStage::Build => return,
+        let count = match stage {
+            BuildStage::Prefetch => Some(TransferCountChange {
+                upload: false,
+                large,
+            }),
+            BuildStage::Upload => Some(TransferCountChange {
+                upload: true,
+                large,
+            }),
+            BuildStage::Build => None,
         };
-        let change = TransferCountChange { upload, large };
-        self.apply(change, true);
-        self.by_worker
-            .entry(worker.to_owned())
-            .or_default()
-            .insert(job_id.to_owned(), change);
+        let entry = self.entry(worker, job_id).unwrap_or_default();
+        self.replace(
+            worker,
+            job_id,
+            AssignedJobTransfer {
+                stage: Some(stage),
+                count,
+                ..entry
+            },
+        );
     }
 
     pub(crate) fn remove_job(&mut self, worker: &str, job_id: &str) {
         let Some(jobs) = self.by_worker.get_mut(worker) else {
             return;
         };
-        if let Some(change) = jobs.remove(job_id) {
+        if let Some(entry) = jobs.remove(job_id) {
             if jobs.is_empty() {
                 self.by_worker.remove(worker);
             }
-            self.apply(change, false);
+            self.apply(worker, job_id, &entry, false);
         }
     }
 
     pub(crate) fn remove_worker_transfers(&mut self, worker: &str) {
         let removed = self.by_worker.remove(worker).unwrap_or_default();
-        for change in removed.into_values() {
-            self.apply(change, false);
+        for (job_id, entry) in removed {
+            self.apply(worker, &job_id, &entry, false);
         }
     }
 
-    fn apply(&mut self, change: TransferCountChange, add: bool) {
-        let (count, large_count) = if change.upload {
-            (&mut self.uploads, &mut self.large_uploads)
-        } else {
-            (&mut self.downloads, &mut self.large_downloads)
-        };
-        let step = |value: &mut u32| {
-            *value = if add {
-                value.saturating_add(1)
-            } else {
-                value.saturating_sub(1)
-            };
-        };
-        step(count);
-        if change.large {
-            step(large_count);
-        }
-    }
-}
-
-pub(crate) struct BuildTransfer {
-    pub(crate) stage: Option<BuildStage>,
-    pub(crate) substitute: bool,
-    pub(crate) missing_nar_size: Option<u64>,
-    pub(crate) output_nar_bytes: Option<u64>,
-    pub(crate) upload_expected_at: Option<Instant>,
-}
-
-pub(crate) struct StorageBacklogInputs {
-    now: Instant,
-    limit: Duration,
-    download_bytes: u64,
-    expected_uploads: Vec<ExpectedUpload>,
-}
-
-impl StorageBacklogInputs {
-    pub(crate) fn new(
+    pub(crate) fn fill_backlog(
+        &self,
+        backlog: &mut StorageBacklog,
         now: Instant,
         limit: Duration,
-        builds: impl IntoIterator<Item = BuildTransfer>,
-    ) -> Self {
-        let mut inputs = Self {
-            now,
-            limit,
-            download_bytes: 0,
-            expected_uploads: Vec::new(),
-        };
-        for build in builds {
-            if let Some(upload) = inputs.count_download_and_expected_upload(&build) {
-                inputs.expected_uploads.push(upload);
+        instance: &InstanceContext,
+    ) {
+        backlog.download_secs = instance.download_storage_secs(self.download_bytes);
+        backlog.expected_uploads.clear();
+        backlog
+            .expected_uploads
+            .extend(
+                self.expected_uploads
+                    .iter()
+                    .filter_map(|((starts_at, _, _), nar_bytes)| {
+                        let starts_in_secs = match starts_at {
+                            None => 0.0,
+                            Some(at) => seconds_until(*at, now, limit)?,
+                        };
+                        Some(ExpectedUpload {
+                            starts_in_secs,
+                            nar_bytes: *nar_bytes,
+                        })
+                    }),
+            );
+        backlog.upload_secs = instance
+            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, limit.as_secs_f64()));
+    }
+
+    fn entry(&self, worker: &str, job_id: &str) -> Option<AssignedJobTransfer> {
+        self.by_worker.get(worker)?.get(job_id).copied()
+    }
+
+    fn replace(&mut self, worker: &str, job_id: &str, entry: AssignedJobTransfer) {
+        self.remove_job(worker, job_id);
+        self.apply(worker, job_id, &entry, true);
+        self.by_worker
+            .entry(worker.to_owned())
+            .or_default()
+            .insert(job_id.to_owned(), entry);
+    }
+
+    fn apply(&mut self, worker: &str, job_id: &str, entry: &AssignedJobTransfer, add: bool) {
+        if let Some(change) = entry.count {
+            let (count, large_count) = if change.upload {
+                (&mut self.uploads, &mut self.large_uploads)
+            } else {
+                (&mut self.downloads, &mut self.large_downloads)
+            };
+            step(count, add);
+            if change.large {
+                step(large_count, add);
             }
         }
-        inputs
-            .expected_uploads
-            .sort_by(|a, b| a.starts_in_secs.total_cmp(&b.starts_in_secs));
-        inputs
-    }
-
-    pub(crate) fn add_build_transfer(&mut self, build: &BuildTransfer) {
-        if let Some(upload) = self.count_download_and_expected_upload(build) {
-            let at = self
-                .expected_uploads
-                .partition_point(|u| u.starts_in_secs <= upload.starts_in_secs);
-            self.expected_uploads.insert(at, upload);
-        }
-    }
-
-    pub(crate) fn storage_backlog(&self, instance: &InstanceContext) -> StorageBacklog {
-        let mut backlog = StorageBacklog {
-            download_secs: instance.download_storage_secs(self.download_bytes),
-            expected_uploads: self.expected_uploads.clone(),
-            ..StorageBacklog::default()
+        let Some(build) = entry.build else {
+            return;
         };
-        backlog.upload_secs = instance
-            .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, self.limit.as_secs_f64()));
-        backlog
-    }
-
-    fn count_download_and_expected_upload(
-        &mut self,
-        build: &BuildTransfer,
-    ) -> Option<ExpectedUpload> {
-        let large_bytes = |bytes: Option<u64>| bytes.filter(|b| *b > SMALL_TRANSFER_BYTES);
-        let downloading = matches!(build.stage, None | Some(BuildStage::Prefetch));
+        let downloading = matches!(entry.stage, None | Some(BuildStage::Prefetch));
         if downloading && !build.substitute {
-            self.download_bytes = self
-                .download_bytes
-                .saturating_add(large_bytes(build.missing_nar_size).unwrap_or(0));
+            let bytes = large_bytes(build.missing_nar_size).unwrap_or(0);
+            if add {
+                self.download_bytes = self.download_bytes.saturating_add(bytes);
+            } else {
+                debug_assert!(
+                    self.download_bytes >= bytes,
+                    "download bytes drifted below zero"
+                );
+                self.download_bytes = self.download_bytes.saturating_sub(bytes);
+            }
         }
-        let starts_in_secs = if build.stage == Some(BuildStage::Upload) {
-            Some(0.0)
+        let starts_at = if entry.stage == Some(BuildStage::Upload) {
+            None
         } else {
-            build
-                .upload_expected_at
-                .and_then(|at| self.seconds_until(at))
-        }?;
-        large_bytes(build.output_nar_bytes).map(|nar_bytes| ExpectedUpload {
-            starts_in_secs,
-            nar_bytes,
-        })
-    }
-
-    fn seconds_until(&self, at: Instant) -> Option<f64> {
-        match at.checked_duration_since(self.now) {
-            Some(ahead) => Some(ahead.as_secs_f64()),
-            None => (self.now.duration_since(at) <= self.limit).then_some(0.0),
+            match build.upload_expected_at {
+                Some(at) => Some(at),
+                None => return,
+            }
+        };
+        let Some(nar_bytes) = large_bytes(build.output_nar_bytes) else {
+            return;
+        };
+        let key = (starts_at, worker.to_owned(), job_id.to_owned());
+        if add {
+            self.expected_uploads.insert(key, nar_bytes);
+        } else {
+            self.expected_uploads.remove(&key);
         }
+    }
+}
+
+fn step(value: &mut u32, add: bool) {
+    *value = if add {
+        value.saturating_add(1)
+    } else {
+        debug_assert!(*value > 0, "transfer count drifted below zero");
+        value.saturating_sub(1)
+    };
+}
+
+fn large_bytes(bytes: Option<u64>) -> Option<u64> {
+    bytes.filter(|b| *b > SMALL_TRANSFER_BYTES)
+}
+
+fn seconds_until(at: Instant, now: Instant, limit: Duration) -> Option<f64> {
+    match at.checked_duration_since(now) {
+        Some(ahead) => Some(ahead.as_secs_f64()),
+        None => (now.duration_since(at) <= limit).then_some(0.0),
     }
 }

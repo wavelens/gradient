@@ -20,6 +20,7 @@ use crate::worker_caps::{effective_free, effective_free_amount};
 
 use crate::project_access::ProjectAccess;
 use crate::session_port::SessionPort;
+use crate::worker_jobs::JobsWithTotals;
 
 mod private {
     pub trait Sealed {}
@@ -100,7 +101,7 @@ pub struct WorkerShared {
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
     pub download_speed_mbps: Option<f32>,
-    pub assigned_jobs: HashMap<String, AssignedJob>,
+    pub assigned_jobs: JobsWithTotals,
     pub job_kind_limits: HashMap<JobKind, u32>,
     pub observes_build_ram: bool,
     pub reclaims_jobs: bool,
@@ -119,64 +120,32 @@ impl WorkerShared {
     }
 
     pub fn count_jobs_of_kind(&self, kind: &JobKind) -> u32 {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.kind == *kind)
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
+        self.assigned_jobs.count_of_kind(kind)
     }
 
     pub fn assigned_cpu_build_jobs(&self) -> u32 {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.runs_build)
-            .filter(|job| stage_reserves_cpu_cores(job))
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
+        self.assigned_jobs.cpu_build_jobs()
     }
 
     pub fn assigned_over_limit_jobs(&self) -> u32 {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.allowed_over_limit)
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
+        self.assigned_jobs.over_limit()
     }
 
     pub fn next_build_to_finish(&self, now: Instant) -> Option<(Duration, &AssignedJob)> {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.kind == JobKind::Build)
-            .filter_map(|job| Some((job.expected_end?.checked_duration_since(now)?, job)))
-            .min_by_key(|(until_end, _)| *until_end)
+        self.assigned_jobs.next_build_to_finish(now)
     }
 
     pub fn ram_reserved_mb(&self) -> u64 {
-        self.assigned_jobs
-            .values()
-            .map(|job| job.reserved_ram_mb.max(job.observed_ram_mb))
-            .sum()
+        self.assigned_jobs.ram_reserved_mb()
     }
 
     pub fn cpu_reserved_millicores(&self) -> u32 {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.kind == JobKind::Build)
-            .filter(|job| stage_reserves_cpu_cores(job))
-            .map(|job| job.reserved_cpu_millicores)
-            .fold(0, u32::saturating_add)
+        self.assigned_jobs.cpu_reserved_millicores()
     }
 
     pub fn ram_reserved_unused_mb(&self) -> Option<u64> {
-        self.observes_build_ram.then(|| {
-            self.assigned_jobs
-                .values()
-                .map(|job| job.reserved_ram_mb.saturating_sub(job.observed_ram_mb))
-                .sum()
-        })
+        self.observes_build_ram
+            .then(|| self.assigned_jobs.ram_reserved_unused_mb())
     }
 
     pub fn observed_build_ram(&self) -> impl Iterator<Item = (String, u64)> + '_ {
@@ -187,19 +156,11 @@ impl WorkerShared {
     }
 
     pub fn jobs_in(&self, stage: BuildStage) -> u32 {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.stage == Some(stage))
-            .count()
-            .try_into()
-            .unwrap_or(u32::MAX)
+        self.assigned_jobs.in_stage(stage)
     }
 
     pub fn jobs_waiting_for_input(&self) -> usize {
-        self.assigned_jobs
-            .values()
-            .filter(|job| job.waiting_for_input)
-            .count()
+        self.assigned_jobs.waiting_for_input()
     }
 
     pub fn profile(&self) -> WorkerProfile {
@@ -322,7 +283,7 @@ impl TypedWorker<Active> {
                 disk_speed_mbps: None,
                 upload_speed_mbps: None,
                 download_speed_mbps: None,
-                assigned_jobs: HashMap::new(),
+                assigned_jobs: JobsWithTotals::default(),
                 job_kind_limits: HashMap::new(),
                 observes_build_ram: false,
                 reclaims_jobs: false,

@@ -14,6 +14,7 @@ pub mod project_access;
 pub mod score;
 pub mod session_port;
 pub mod worker_caps;
+pub mod worker_jobs;
 pub mod worker_pool;
 pub mod worker_state;
 

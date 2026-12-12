@@ -330,11 +330,11 @@ impl WorkerPool {
         s.observes_build_ram = peak_ram_mb.is_some();
         let ram_total_mb = s.ram_total_mb;
         for (job_id, peak) in peak_ram_mb.into_iter().flatten() {
-            if let Some(job) = s.assigned_jobs.get_mut(&job_id) {
-                if peak > ram_total_mb {
-                    tracing::debug!(worker = %id, %job_id, ram_total_mb, "A worker reported a peak RAM above the advertised RAM for a build in progress. The server clamps that value to the advertised RAM.");
-                }
+            let known = s.assigned_jobs.update_job(&job_id, |job| {
                 job.observed_ram_mb = job.observed_ram_mb.max(peak.min(ram_total_mb));
+            });
+            if known.is_some() && peak > ram_total_mb {
+                tracing::debug!(worker = %id, %job_id, ram_total_mb, "A worker reported a peak RAM above the advertised RAM for a build in progress. The server clamps that value to the advertised RAM.");
             }
         }
     }
@@ -593,19 +593,21 @@ impl WorkerPool {
         reserved_cpu_millicores: u32,
         expected_end: Option<Instant>,
     ) -> bool {
-        let Some(job) = self
-            .workers
+        self.workers
             .get_mut(worker_id)
-            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-            .filter(|job| job.waiting_for_input)
-        else {
-            return false;
-        };
-        job.waiting_for_input = false;
-        job.reserved_ram_mb = reserved_ram_mb;
-        job.reserved_cpu_millicores = reserved_cpu_millicores;
-        job.expected_end = expected_end;
-        true
+            .and_then(|slot| {
+                slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
+                    if !job.waiting_for_input {
+                        return false;
+                    }
+                    job.waiting_for_input = false;
+                    job.reserved_ram_mb = reserved_ram_mb;
+                    job.reserved_cpu_millicores = reserved_cpu_millicores;
+                    job.expected_end = expected_end;
+                    true
+                })
+            })
+            .unwrap_or(false)
     }
 
     pub fn assign_non_build_job(
@@ -659,12 +661,14 @@ impl WorkerPool {
         devices: Vec<DeviceRequest>,
         guest: GuestSize,
     ) {
-        if let Some(slot) = self.workers.get_mut(worker_id) {
-            let held = slot
-                .shared_mut()
-                .assigned_jobs
-                .entry(job_id.to_owned())
-                .or_insert_with(|| AssignedJob {
+        let Some(slot) = self.workers.get_mut(worker_id) else {
+            return;
+        };
+        let jobs = &mut slot.shared_mut().assigned_jobs;
+        if !jobs.contains_key(job_id) {
+            jobs.insert(
+                job_id.to_owned(),
+                AssignedJob {
                     kind: JobKind::Exec,
                     runs_build: false,
                     stage: None,
@@ -676,10 +680,13 @@ impl WorkerPool {
                     guest: GuestSize::default(),
                     allowed_over_limit: false,
                     waiting_for_input: false,
-                });
+                },
+            );
+        }
+        jobs.update_job(job_id, |held| {
             held.devices = devices;
             held.guest = guest;
-        }
+        });
     }
 
     pub fn set_job_reserved_cpu_millicores(
@@ -688,31 +695,31 @@ impl WorkerPool {
         job_id: &str,
         millicores: u32,
     ) {
-        if let Some(job) = self
-            .workers
-            .get_mut(worker_id)
-            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-            .filter(|job| job.runs_build)
-        {
-            job.reserved_cpu_millicores = millicores;
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
+                if job.runs_build {
+                    job.reserved_cpu_millicores = millicores;
+                }
+            });
         }
     }
 
     pub fn mark_job_over_throughput_limit(&mut self, worker_id: &str, job_id: &str) {
-        if let Some(job) = self
-            .workers
-            .get_mut(worker_id)
-            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-        {
-            job.allowed_over_limit = true;
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut()
+                .assigned_jobs
+                .update_job(job_id, |job| job.allowed_over_limit = true);
         }
     }
 
     pub fn enter_stage(&mut self, worker_id: &str, job_id: &str, stage: BuildStage) -> bool {
         self.workers
             .get_mut(worker_id)
-            .and_then(|slot| slot.shared_mut().assigned_jobs.get_mut(job_id))
-            .map(|job| job.stage = Some(stage))
+            .and_then(|slot| {
+                slot.shared_mut()
+                    .assigned_jobs
+                    .update_job(job_id, |job| job.stage = Some(stage))
+            })
             .is_some()
     }
 
@@ -823,6 +830,13 @@ impl WorkerPool {
             .iter()
             .map(|(id, slot)| self.info_for(id, slot))
             .collect()
+    }
+
+    pub fn non_draining_worker_ids(&self) -> impl Iterator<Item = &str> {
+        self.workers
+            .iter()
+            .filter(|(_, slot)| !slot.is_draining())
+            .map(|(id, _)| id.as_str())
     }
 
     pub fn stale_worker_ids(&self, now_ms: i64, timeout_ms: i64) -> Vec<String> {

@@ -15,7 +15,7 @@ use gradient_types::ids::EvaluationId;
 use gradient_util::telemetry::STATS;
 use gradient_util::telemetry::metric::{
     ADMITTED_BUILDS, DISPATCH_MS, GRAPH_TRANSACTION_MS, SCHEDULER_DISPATCH_PASS_MS,
-    SCHEDULER_MESSAGE_MS,
+    SCHEDULER_FILL_PART_MS, SCHEDULER_MESSAGE_MS,
 };
 use gradient_wire::types::DiscoveredDerivation;
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -142,6 +142,7 @@ pub(crate) struct PhaseMeasurement {
     pub writer_transaction_ms_by_message_kind: BTreeMap<String, SampleCountSumMax>,
     pub scheduler_message_ms: BTreeMap<String, SampleCountSumMax>,
     pub pass_ms_by_part: BTreeMap<String, SampleCountSumMax>,
+    pub fill_ms_by_part: BTreeMap<String, SampleCountSumMax>,
     pub dispatch_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
     pub queued_builds: u64,
     pub statement_execution_ms: f64,
@@ -576,6 +577,7 @@ fn phase_measurement_from_bounds(
         writer_transaction_ms_by_message_kind: deltas(GRAPH_TRANSACTION_MS),
         scheduler_message_ms: deltas(SCHEDULER_MESSAGE_MS),
         pass_ms_by_part: deltas(SCHEDULER_DISPATCH_PASS_MS),
+        fill_ms_by_part: deltas(SCHEDULER_FILL_PART_MS),
         dispatch_milliseconds_by_step: deltas(DISPATCH_MS),
         queued_builds: round_build_count_sum(
             deltas(ADMITTED_BUILDS)
@@ -982,6 +984,7 @@ mod tests {
             "writer_transaction_ms_by_message_kind",
             "scheduler_message_ms",
             "pass_ms_by_part",
+            "fill_ms_by_part",
             "dispatch_milliseconds_by_step",
             "queued_builds",
             "statement_execution_ms",
