@@ -1516,18 +1516,14 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
         let marked: HashSet<DerivationId> = marked.into_iter().collect();
         report.to_probe.retain(|d| !marked.contains(d));
 
-        gradient_db::task_board::dep_counts::bump_graph_version(writer.db(), &[evaluation_id])
+        let mut changed =
+            gradient_db::task_board::dep_counts::evaluations_with_build_jobs(writer.db(), &grew)
+                .await
+                .context("find the evaluations sharing the new edges")?;
+        changed.push(evaluation_id);
+        gradient_db::task_board::dep_counts::bump_graph_version_deferred(ctx, &changed)
             .await
             .context("bump the graph version for the batch")?;
-
-        if !grew.is_empty() {
-            gradient_db::task_board::dep_counts::bump_graph_version_for_derivations(
-                writer.db(),
-                &grew,
-            )
-            .await
-            .context("bump the graph version of evaluations sharing the new edges")?;
-        }
 
         writer.claim_cached_outputs(ids).await?;
         report.walked = newly_walked.len();

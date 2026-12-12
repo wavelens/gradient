@@ -104,6 +104,98 @@ impl ProbeRequests {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TransactionSkippedBuilds {
+    staged: Option<Arc<Mutex<Vec<DerivationId>>>>,
+    committed: Arc<Mutex<Vec<DerivationId>>>,
+}
+
+impl TransactionSkippedBuilds {
+    pub fn add(&self, derivations: impl IntoIterator<Item = DerivationId>) {
+        if let Some(staged) = &self.staged {
+            lock(staged).extend(derivations);
+        }
+    }
+
+    pub fn staged(&self) -> Self {
+        Self {
+            staged: Some(self.staged.clone().unwrap_or_default()),
+            ..self.clone()
+        }
+    }
+
+    pub fn unstaged(&self) -> Self {
+        Self {
+            staged: None,
+            ..self.clone()
+        }
+    }
+
+    fn staged_count(&self) -> usize {
+        self.staged.as_ref().map_or(0, |staged| lock(staged).len())
+    }
+
+    fn truncate_staged(&self, count: usize) {
+        if let Some(staged) = &self.staged {
+            lock(staged).truncate(count);
+        }
+    }
+
+    pub fn publish(&self) {
+        if let Some(staged) = &self.staged {
+            let skipped = std::mem::take(&mut *lock(staged));
+            lock(&self.committed).extend(skipped);
+        }
+    }
+
+    pub fn take_committed(&self) -> Vec<DerivationId> {
+        std::mem::take(&mut *lock(&self.committed))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StagedEvaluations {
+    staged: Option<Arc<Mutex<std::collections::BTreeSet<EvaluationId>>>>,
+}
+
+impl StagedEvaluations {
+    pub fn add(&self, evaluations: &[EvaluationId]) -> bool {
+        let Some(staged) = &self.staged else {
+            return false;
+        };
+        lock(staged).extend(evaluations.iter().copied());
+        true
+    }
+
+    pub fn staged(&self) -> Self {
+        Self {
+            staged: Some(self.staged.clone().unwrap_or_default()),
+        }
+    }
+
+    pub fn unstaged(&self) -> Self {
+        Self { staged: None }
+    }
+
+    fn copy(&self) -> std::collections::BTreeSet<EvaluationId> {
+        self.staged
+            .as_ref()
+            .map_or_else(Default::default, |staged| lock(staged).clone())
+    }
+
+    fn restore(&self, copy: std::collections::BTreeSet<EvaluationId>) {
+        if let Some(staged) = &self.staged {
+            *lock(staged) = copy;
+        }
+    }
+
+    pub fn take(&self) -> Vec<EvaluationId> {
+        self.staged.as_ref().map_or_else(Vec::new, |staged| {
+            std::mem::take(&mut *lock(staged)).into_iter().collect()
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DependencyOutputSigningRequest {
     pub parent_build_derivation_ids_to_check_for_dependency_outputs_to_sign: HashSet<DerivationId>,
@@ -347,6 +439,9 @@ pub struct DbMemory {
     pub build_log_write_states: crate::status::build_log_upload::AttemptLogWriteStates,
     pub store_path_hashes_awaiting_unsigned_signature_placeholder:
         AlreadyStoredPushCacheQueryStorePathHashesByProject,
+    pub skipped_builds: TransactionSkippedBuilds,
+    pub changed_graph_evaluations: StagedEvaluations,
+    pub commit_order_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DbMemory {
@@ -356,6 +451,8 @@ impl DbMemory {
             derivation_dependencies: self.derivation_dependencies.staged(),
             probe_requests: self.probe_requests.staged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.staged(),
+            skipped_builds: self.skipped_builds.staged(),
+            changed_graph_evaluations: self.changed_graph_evaluations.staged(),
             ..self.clone()
         }
     }
@@ -366,6 +463,8 @@ impl DbMemory {
             derivation_dependencies: self.derivation_dependencies.unstaged(),
             probe_requests: self.probe_requests.unstaged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.unstaged(),
+            skipped_builds: self.skipped_builds.unstaged(),
+            changed_graph_evaluations: self.changed_graph_evaluations.unstaged(),
             ..self.clone()
         }
     }
@@ -378,6 +477,8 @@ impl DbMemory {
             dependency_output_signing_request: self
                 .dependency_output_publish_requests
                 .clone_staged_signing_request(),
+            skipped_build_count: self.skipped_builds.staged_count(),
+            changed_graph_evaluations: self.changed_graph_evaluations.copy(),
         }
     }
 
@@ -390,6 +491,10 @@ impl DbMemory {
             .truncate_staged_changes(copy.dependency_change_count);
         self.dependency_output_publish_requests
             .restore_signing_request(copy.dependency_output_signing_request);
+        self.skipped_builds
+            .truncate_staged(copy.skipped_build_count);
+        self.changed_graph_evaluations
+            .restore(copy.changed_graph_evaluations);
     }
 }
 
@@ -399,6 +504,8 @@ pub struct SavepointStagedMemory {
     probe_derivation_count: usize,
     dependency_change_count: usize,
     dependency_output_signing_request: DependencyOutputSigningRequest,
+    skipped_build_count: usize,
+    changed_graph_evaluations: std::collections::BTreeSet<EvaluationId>,
 }
 
 #[derive(Clone, Debug)]

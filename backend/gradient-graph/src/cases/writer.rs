@@ -2149,7 +2149,133 @@ async fn m_a_build_output_queued_behind_four_record_groups_commits_after_the_fir
 
     RECORD_ROW_BUDGET_OVERRIDE.set(None);
     let build_output_position = kinds.iter().position(|kind| *kind == "build_output");
-    assert!(build_output_position < Some(3), "{kinds:?}");
+    assert!(
+        build_output_position.is_some_and(|position| position < 3),
+        "{kinds:?}"
+    );
     assert_eq!(kinds.iter().filter(|kind| **kind == "record").count(), 4);
+    case.finish().await;
+}
+
+const NOTE_STATEMENTS: &str = "
+    CREATE TABLE statement_log (id serial, source text, top_level text);
+    CREATE FUNCTION note_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO statement_log (source, top_level) VALUES (TG_ARGV[0], pg_current_xact_id()::text);
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER note_graph_version AFTER UPDATE OF graph_version ON evaluation
+        FOR EACH STATEMENT EXECUTE FUNCTION note_statement('graph_version');
+    CREATE TRIGGER note_derivation_build AFTER INSERT OR UPDATE ON derivation_build
+        FOR EACH STATEMENT EXECUTE FUNCTION note_statement('derivation_build');
+";
+
+async fn output_report(case: &Case, path: &str, output: &str, name: &str) -> QueuedBuildOutput {
+    QueuedBuildOutput {
+        shared_build: case.sb(path).await.id,
+        dispatched_job: case.open_assignment(path).await.expect("a dispatch").id,
+        outputs: vec![reported_output(output, name)],
+        metrics: None,
+        substituted: false,
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_bumps_each_evaluation_once_as_its_last_statement() {
+    let e1 = EvaluationId::now_v7();
+    let building = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building);
+    let open = queued_build(building, D, D_OUT);
+    let case = Case::start(
+        building_with_open_dispatch(building_with_open_dispatch(open, B, B_OUT), C, C_OUT)
+            .cached_output(B)
+            .cached_output(C),
+    )
+    .await;
+    let (of_b, of_c) = (
+        output_report(&case, B, B_OUT, "b").await,
+        output_report(&case, C, C_OUT, "c").await,
+    );
+    case.sql(NOTE_STATEMENTS).await;
+    let before = case.gv(e1).await;
+
+    let (b, c) = together(
+        case.graph.queue_build_output(of_b),
+        case.graph.queue_build_output(of_c),
+    )
+    .await;
+
+    b.expect("the output of b is written");
+    c.expect("the output of c is written");
+    assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
+    assert_eq!(case.status(C).await, BuildStatus::Completed, "sb(C)");
+    let bumps = case
+        .db
+        .texts(
+            "SELECT id::text || ' ' || top_level FROM statement_log WHERE source = 'graph_version'",
+        )
+        .await;
+    assert_eq!(bumps.len(), 1, "{bumps:?}");
+    let (bump, transaction) = bumps[0].split_once(' ').expect("an id and a transaction");
+    let later_build_statements = case
+        .count(&format!(
+            "SELECT count(*) FROM statement_log WHERE source = 'derivation_build' \
+             AND top_level = '{transaction}' AND id > {bump}"
+        ))
+        .await;
+    assert_eq!(later_build_statements, 0, "the bump is the last statement");
+    assert_eq!(case.gv(e1).await, before + 1);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_rolled_back_savepoint_bumps_no_evaluation() {
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let of_e1 = queued_build(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building),
+        D,
+        D_OUT,
+    );
+    let case = Case::start(queued_build(
+        of_e1
+            .evaluation(e2)
+            .evaluation_status(EvaluationStatus::Building),
+        Z,
+        Z_OUT,
+    ))
+    .await;
+    let failing = case.make_build_claim(e1, D, None).await;
+    let good = case.make_build_claim(e2, Z, None).await;
+    let (w1, w2) = (
+        case.db.ensure_open_worker_connection_id("w1").await,
+        case.db.ensure_open_worker_connection_id("w2").await,
+    );
+    case.sql(
+        "CREATE FUNCTION refuse_w1() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.worker_id = 'w1' THEN RAISE EXCEPTION 'refused'; END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER refuse_w1 BEFORE INSERT ON phase_event
+             FOR EACH ROW EXECUTE FUNCTION refuse_w1();",
+    )
+    .await;
+    let (first, second) = (case.gv(e1).await, case.gv(e2).await);
+
+    let (failed, claimed) = together(
+        case.graph.claim_build_batch("w1", w1, vec![failing]),
+        case.graph.claim_build_batch("w2", w2, vec![good]),
+    )
+    .await;
+
+    assert!(failed.is_err(), "{failed:?}");
+    let results = claimed.expect("the claim of w2 is written").results;
+    assert_eq!(results, [BuildClaimResult::Claimed]);
+    assert_eq!(case.status(D).await, BuildStatus::Queued, "sb(D)");
+    assert_eq!(case.gv(e1).await, first, "the refused claim");
+    assert_eq!(case.gv(e2).await, second + 1, "the written claim");
     case.finish().await;
 }

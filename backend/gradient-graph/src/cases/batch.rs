@@ -377,7 +377,7 @@ async fn b06_a_grown_edge_set_raises_graph_version_of_every_naming_evaluation_on
     }
 
     let after = [case.gv(e1).await, case.gv(e2).await, case.gv(e3).await];
-    let expected = [gv[0] + 3, gv[1] + 1, gv[2]];
+    let expected = [gv[0] + 1, gv[1] + 1, gv[2]];
     assert_eq!(after, expected, "after 1: gv of E1, E2, E3");
     let a = case.sb(A).await;
     let columns = (a.status, a.wanted, a.blocking_deps, a.probed);
@@ -879,7 +879,7 @@ async fn b19_a_kind_upgrade_to_both_is_a_grown_edge_set_for_the_other_naming_eva
     let inputs = unwalked_inputs(&case, A).await;
     assert_eq!(inputs, 0, "after 1: derivation(A).unwalked_inputs");
     let after = (case.gv(e1).await, case.gv(e2).await);
-    assert_eq!(after, (gv.0 + 2, gv.1 + 3), "after 1: gv of E1, E2");
+    assert_eq!(after, (gv.0 + 1, gv.1 + 1), "after 1: gv of E1, E2");
     let a = case.sb(A).await;
     let columns = (a.blocking_deps, a.missing_runtime_deps, a.status);
     assert_eq!(columns, (1, 1, Created), "after 1: sb(A)");

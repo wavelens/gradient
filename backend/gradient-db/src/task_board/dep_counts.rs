@@ -43,12 +43,8 @@ crate::sql! {
              WHERE e.id = locked.id",
         params = [EvaluationIds(64)];
 
-    BUMP_GRAPH_VERSION_FOR_DERIVATIONS = "UPDATE evaluation e SET graph_version = e.graph_version + 1 \
-             FROM (SELECT id FROM evaluation \
-                   WHERE id = ANY(ARRAY(SELECT DISTINCT evaluation FROM build_job \
-                                        WHERE derivation = ANY($1::uuid[]))) \
-                   ORDER BY id FOR NO KEY UPDATE) locked \
-             WHERE e.id = locked.id",
+    EVALUATION_IDS_FOR_DERIVATIONS_UNLOCKED = "SELECT DISTINCT evaluation FROM build_job \
+             WHERE derivation = ANY($1::uuid[])",
         params = [DerivationIds(64)],
         tier = Bulk;
 }
@@ -69,20 +65,32 @@ pub async fn bump_graph_version<C: ConnectionTrait>(
     Ok(res.rows_affected())
 }
 
-pub async fn bump_graph_version_for_derivations<C: ConnectionTrait>(
+pub async fn bump_graph_version_deferred(
+    ctx: &crate::DbContext,
+    evaluations: &[EvaluationId],
+) -> Result<(), DbErr> {
+    if !ctx.memory.changed_graph_evaluations.add(evaluations) {
+        bump_graph_version(&ctx.worker_db, evaluations).await?;
+    }
+
+    Ok(())
+}
+
+pub async fn evaluations_with_build_jobs<C: ConnectionTrait>(
     db: &C,
     derivations: &[DerivationId],
-) -> Result<u64, DbErr> {
+) -> Result<Vec<EvaluationId>, DbErr> {
     if derivations.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let ids: Vec<uuid::Uuid> = derivations.iter().map(|d| d.into_inner()).collect();
-    let res = db
-        .execute_raw(BUMP_GRAPH_VERSION_FOR_DERIVATIONS.bind([ids.into()]))
+    let rows = db
+        .query_all_raw(EVALUATION_IDS_FOR_DERIVATIONS_UNLOCKED.bind([ids.into()]))
         .await?;
-
-    Ok(res.rows_affected())
+    rows.iter()
+        .map(|row| Ok(EvaluationId::new(row.try_get("", "evaluation")?)))
+        .collect()
 }
 
 pub async fn cached_entry_point_dep_counts<C>(
@@ -434,10 +442,13 @@ mod tests {
         let bumped = bump_graph_version(&db.connection(), &[evaluation])
             .await
             .unwrap();
-        let bumped_for_derivation =
-            bump_graph_version_for_derivations(&db.connection(), &[db.id_of(&drv("a")).await])
+        let found_for_derivation =
+            evaluations_with_build_jobs(&db.connection(), &[db.id_of(&drv("a")).await])
                 .await
                 .unwrap();
+        let bumped_for_derivation = bump_graph_version(&db.connection(), &found_for_derivation)
+            .await
+            .unwrap();
         let bumped_nothing = bump_graph_version(&db.connection(), &[]).await.unwrap();
         let version = db.rows::<EEvaluation>().await[0].graph_version;
 
@@ -481,8 +492,14 @@ mod tests {
         );
         assert_eq!(rows_after_age, 1);
         assert_eq!(
-            (bumped, bumped_for_derivation, bumped_nothing, version),
-            (1, 1, 0, 2)
+            (
+                found_for_derivation,
+                bumped,
+                bumped_for_derivation,
+                bumped_nothing,
+                version
+            ),
+            (vec![evaluation], 1, 1, 0, 2)
         );
         assert_eq!(
             status_of(&claimed_elsewhere, BuildStatus::Completed),

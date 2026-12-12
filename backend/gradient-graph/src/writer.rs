@@ -88,6 +88,8 @@ thread_local! {
     pub(crate) static REPAIR_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static RECORD_ROW_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    pub(crate) static WAIT_AFTER_LAST_STATEMENT: std::cell::RefCell<Option<(&'static str, Arc<tokio::sync::Notify>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1801,6 +1803,20 @@ where
     }
 }
 
+#[cfg(test)]
+async fn wait_after_last_statement(message_kind: &'static str) {
+    let release = WAIT_AFTER_LAST_STATEMENT.with_borrow_mut(|wait| {
+        if wait.as_ref().is_some_and(|(kind, _)| *kind == message_kind) {
+            wait.take().map(|(_, release)| release)
+        } else {
+            None
+        }
+    });
+    if let Some(release) = release {
+        release.notified().await;
+    }
+}
+
 fn build_graph_writer_transaction_settings_sql(limits: GraphWriterTransactionLimits) -> String {
     format!(
         "SET LOCAL statement_timeout = {}; SET LOCAL lock_timeout = {}; \
@@ -1922,11 +1938,23 @@ where
     let probe_requests = scoped.memory.probe_requests.clone();
     let dependency_output_signing_requests =
         scoped.memory.dependency_output_publish_requests.clone();
+    let skipped_builds = scoped.memory.skipped_builds.clone();
+    let changed_graph_evaluations = scoped.memory.changed_graph_evaluations.clone();
     let outcome = tokio::time::timeout(budget, work(scoped)).await;
     let tx =
         Arc::try_unwrap(tx).map_err(|_| anyhow!("a transaction handle escaped its message"))?;
     match outcome {
         Ok(Ok(value)) => {
+            #[cfg(test)]
+            wait_after_last_statement(limits.message_kind).await;
+            let changed = changed_graph_evaluations.take();
+            if let Err(e) =
+                gradient_db::task_board::dep_counts::bump_graph_version(&tx, &changed).await
+            {
+                let _ = tx.rollback().await;
+                return Err(anyhow::Error::new(e).context("transaction aborted before commit"));
+            }
+            let _commit_order = ctx.memory.commit_order_lock.lock().await;
             let named = match gradient_db::store_path_content_variant_trust::list_build_job_derivation_ids_created_in_current_transaction(&tx).await {
                 Ok(named) => named,
                 Err(e) => {
@@ -1949,6 +1977,7 @@ where
             derivation_dependencies.publish();
             probe_requests.publish();
             dependency_output_signing_requests.publish(&ctx.wake.run_signature_sweep_now);
+            skipped_builds.publish();
             Ok(value)
         }
         Ok(Err(e)) => {

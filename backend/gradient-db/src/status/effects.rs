@@ -61,6 +61,12 @@ pub async fn emit_transition_effects(
     let mut round = changes.to_vec();
     while !round.is_empty() {
         ctx.memory.startable_set.record(&round);
+        ctx.memory.skipped_builds.add(
+            round
+                .iter()
+                .filter(|c| c.to == BuildStatus::Skipped && c.from != c.to)
+                .map(|c| c.derivation),
+        );
         announce(ctx, &round).await?;
         let Moved {
             regated,
@@ -163,7 +169,7 @@ async fn announce(ctx: &DbContext, changes: &[TransitionChange]) -> Result<(), D
         .into_iter()
         .collect();
 
-    crate::task_board::dep_counts::bump_graph_version(db, &moved).await?;
+    crate::task_board::dep_counts::bump_graph_version_deferred(ctx, &moved).await?;
 
     let mut reports: Vec<gradient_types::events::Event> = Vec::new();
     for c in changes {
@@ -392,6 +398,46 @@ mod tests {
                 .any(|s| s.contains("JOIN derivation_build b ON b.id = a.derivation_build")),
             "the finished build's log is asked for: {log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_staged_announce_leaves_the_graph_version_bump_to_the_commit() {
+        let d = DerivationId::now_v7();
+        let evaluation = EvaluationId::now_v7();
+        let job = MBuildJob {
+            id: BuildJobId::now_v7(),
+            evaluation,
+            derivation: d,
+            ..Default::default()
+        };
+        let db = mock_db()
+            .append_query_results([vec![job]])
+            .append_query_results([Vec::<MEntryPoint>::new()])
+            .append_exec_results([sea_orm::MockExecResult::default()])
+            .into_connection();
+        let (ctx, pool) = crate::test_ctx::ctx(db).await;
+        let staged = DbContext {
+            memory: ctx.memory.staged(),
+            ..ctx.clone()
+        };
+
+        emit_transition_effects(
+            &staged,
+            &[TransitionChange {
+                derivation: d,
+                from: BuildStatus::Created,
+                to: BuildStatus::Queued,
+            }],
+        )
+        .await
+        .expect("effects");
+        let changed = staged.memory.changed_graph_evaluations.take();
+        drop(staged);
+        crate::test_ctx::settle(ctx).await;
+
+        let log = statements(pool.into_transaction_log());
+        assert!(!log.iter().any(|s| s.contains("graph_version")), "{log:?}");
+        assert_eq!(changed, vec![evaluation]);
     }
 
     #[tokio::test]
