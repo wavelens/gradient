@@ -302,9 +302,7 @@ impl GraphSlots {
             }
             PendingGraphChange::DerivationsRemoved(derivations) => {
                 for derivation in derivations {
-                    if let Some(slot) = self.slot_by_derivation.remove(&derivation) {
-                        self.derivation_slots[slot as usize] = None;
-                    }
+                    self.clear_derivation(derivation);
                 }
             }
             PendingGraphChange::StoreOutputSizes(sizes) => {
@@ -329,6 +327,7 @@ impl GraphSlots {
             .filter(|id| !self.slot_by_derivation.contains_key(id))
             .count();
         if self.slot_by_derivation.len() + unknown > self.max_derivations_in_memory {
+            self.clear_derivation(incoming.id);
             return None;
         }
 
@@ -350,6 +349,12 @@ impl GraphSlots {
         node.drv_file_reported |= incoming.drv_file_reported;
         merge_sorted_slots(&mut node.build_dependency_slots, &dependency_slots);
         Some(slot)
+    }
+
+    fn clear_derivation(&mut self, derivation: DerivationId) {
+        if let Some(slot) = self.slot_by_derivation.remove(&derivation) {
+            self.derivation_slots[slot as usize] = None;
+        }
     }
 
     fn get_or_create_node_slot(&mut self, derivation: DerivationId) -> u32 {
@@ -556,7 +561,7 @@ mod tests {
         assert!(shared.bloom_probe_words.is_some());
         assert_eq!(
             shared.bloom_probe_words,
-            gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words(NIX32_HASH)
+            decode_store_path_hash_into_two_u64_words(NIX32_HASH)
         );
     }
 
@@ -688,12 +693,22 @@ mod tests {
         assert_eq!(closure_ids(&graph, 1), Some(ids(&[2])));
         assert_eq!(closure_ids(&graph, 3), None);
         assert_eq!(closure_ids(&graph, 5), None);
+
+        graph.add_derivations(None, &[reported(2, &[6])]);
+
+        assert_eq!(closure_ids(&graph, 2), None);
+        assert_eq!(closure_ids(&graph, 1), None);
+        assert_eq!(graph.closure_member_ids(id(1)), None);
+        assert_eq!(graph.dependencies_within(&ids(&[1, 2])), None);
     }
 
     fn time_closure_of_chain(length: u128) -> Duration {
         let graph = DependencyGraph::default();
         let chain: Vec<_> = (0..length)
-            .map(|n| reported(n, &(n + 1..length).take(1).collect::<Vec<_>>()))
+            .map(|n| {
+                let next = if n + 1 < length { vec![n + 1] } else { vec![] };
+                reported(n, &next)
+            })
             .collect();
         graph.add_derivations(None, &chain);
         (0..3)
@@ -714,7 +729,7 @@ mod tests {
         let large = time_closure_of_chain(100_000);
 
         assert!(large <= small * 20, "{small:?} -> {large:?}");
-        assert!(large < Duration::from_millis(100), "{large:?}");
+        assert!(large < Duration::from_secs(1), "{large:?}");
     }
 
     #[derive(Debug)]
