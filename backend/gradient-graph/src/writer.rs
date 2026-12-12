@@ -407,13 +407,13 @@ fn handle_graph_message(
                 if hits.keys().any(|hash| st.pending_work.has_hash(hash)) {
                     send_pending_work(st, RecordWriteJob::UpstreamCacheOutputs(hits, reply))?;
                 } else {
-                    st.pending_work.record_work_item(&[]);
+                    st.pending_work.add_queued_message(&[]);
                     st.evaluation_record_writer
                         .send_message(RecordWriterMsg::HitsBeforeQueue(hits, reply))?;
                 }
             }
             GraphMsg::UpstreamProbed(shared_builds, reply) => {
-                st.pending_work.record_work_item(&[]);
+                st.pending_work.add_queued_message(&[]);
                 st.evaluation_record_writer
                     .send_message(RecordWriterMsg::UpstreamProbeAnswers(shared_builds, reply))?;
             }
@@ -813,7 +813,7 @@ pub(crate) async fn record_cached_nar_added(
 
 fn send_pending_work(st: &GraphState, job: RecordWriteJob) -> Result<(), ActorProcessingErr> {
     st.pending_work
-        .record_work_item(&job_store_path_hashes(&job));
+        .add_queued_message(&job_store_path_hashes(&job));
     st.evaluation_record_writer
         .send_message(RecordWriterMsg::Enqueue(Box::new(job)))?;
     Ok(())

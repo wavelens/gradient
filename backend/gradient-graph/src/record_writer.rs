@@ -40,7 +40,7 @@ pub(crate) struct PendingWork {
 }
 
 impl PendingWork {
-    pub(crate) fn record_work_item(&self, hashes: &[String]) {
+    pub(crate) fn add_queued_message(&self, hashes: &[String]) {
         let mut counts = self.queued_job_counts_by_store_path_hash.lock();
         for hash in hashes {
             *counts.entry(hash.clone()).or_default() += 1;
@@ -659,12 +659,12 @@ mod tests {
     }
 
     #[test]
-    fn waiting_store_paths_keep_a_path_until_its_last_holder_is_removed() {
+    fn pending_work_keeps_a_hash_until_its_last_holder_is_finished() {
         let pending = PendingWork::default();
         let held = ["h".to_owned()];
 
-        pending.record_work_item(&held);
-        pending.record_work_item(&held);
+        pending.add_queued_message(&held);
+        pending.add_queued_message(&held);
         pending.decrement_store_path_hash_counts(&held);
         pending.mark_finished(1);
 
