@@ -482,7 +482,7 @@ async fn write_record_batch_group_in_own_transaction(
     })
     .await;
     record_graph_health(st.health.as_deref(), &outcome);
-    st.mark_unit_finished(&group_hashes, replies.len());
+    let batch_count = replies.len();
 
     match outcome {
         Ok((report, committed)) => {
@@ -530,6 +530,7 @@ async fn write_record_batch_group_in_own_transaction(
             }
         }
     }
+    st.mark_unit_finished(&group_hashes, batch_count);
 }
 
 fn take_record_group_within_budget(
