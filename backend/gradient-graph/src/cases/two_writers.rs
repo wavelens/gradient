@@ -1,0 +1,588 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::future::join_all;
+use gradient_entity::build::BuildStatus;
+use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::ids::{DerivationId, EvaluationId};
+use gradient_entity::{derivation, derivation_build};
+use gradient_fixtures::shape::shape;
+use gradient_wire::types::DiscoveredDerivation;
+use ractor::RpcReplyPort;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use tokio::sync::{Notify, oneshot};
+
+use super::writer::{building_with_open_dispatch, entry_point, output_report};
+use super::{
+    A, A_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, drv, drv_nar, nar, reported_output, with_attr,
+    with_output, with_references,
+};
+use crate::messages::{
+    BuildCompleted, GcRequest, NarCommit, OrphanCause, RecordReport, RequeueScope, Transition,
+};
+use crate::test_ctx::Batch;
+use crate::writer::{
+    CLAIM_TRANSACTION_KIND, GraphMsg, RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT,
+};
+
+const REPLY_WAIT: Duration = Duration::from_secs(2);
+const LAYERS: usize = 6;
+const LAYER_WIDTH: usize = 50;
+
+fn pause_before_commit(kind: &'static str) -> Arc<Notify> {
+    let release = Arc::new(Notify::new());
+    WAIT_AFTER_LAST_STATEMENT.set(Some((kind, Arc::clone(&release))));
+    release
+}
+
+async fn until_paused() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while WAIT_AFTER_LAST_STATEMENT.with_borrow(Option::is_some) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the transaction pauses after its last statement");
+}
+
+fn ask<T>(
+    case: &Case,
+    message: impl FnOnce(RpcReplyPort<anyhow::Result<T>>) -> GraphMsg,
+) -> oneshot::Receiver<anyhow::Result<T>> {
+    let (reply, replied) = oneshot::channel();
+    case.writer
+        .send_message(message(reply.into()))
+        .expect("the graph writer takes the message");
+    replied
+}
+
+async fn answer<T>(replied: oneshot::Receiver<anyhow::Result<T>>, what: &str) -> T {
+    tokio::time::timeout(Duration::from_secs(30), replied)
+        .await
+        .unwrap_or_else(|_| panic!("{what} has no reply"))
+        .unwrap_or_else(|_| panic!("{what} lost its reply"))
+        .unwrap_or_else(|e| panic!("{what} failed: {e:#}"))
+}
+
+async fn answer_while_paused<T>(replied: oneshot::Receiver<anyhow::Result<T>>, what: &str) -> T {
+    tokio::time::timeout(REPLY_WAIT, replied)
+        .await
+        .unwrap_or_else(|_| panic!("{what} waits for the open record group"))
+        .unwrap_or_else(|_| panic!("{what} lost its reply"))
+        .unwrap_or_else(|e| panic!("{what} failed: {e:#}"))
+}
+
+async fn still_open<T>(replied: &mut oneshot::Receiver<anyhow::Result<T>>) -> bool {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    matches!(replied.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+}
+
+fn walked_derivations(count: usize) -> Vec<DiscoveredDerivation> {
+    (0..count)
+        .map(|i| with_output(drv(&format!("{i:032}-g{i}.drv"), &[]), &format!("w{i:031}")))
+        .collect()
+}
+
+async fn nar_of(case: &Case, evaluation: EvaluationId, commit: NarCommit) -> NarCommit {
+    let commit = NarCommit {
+        producer: case
+            .make_worker_producer_for_evaluation_project(evaluation)
+            .await,
+        ..commit
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    commit
+}
+
+async fn completion_of(case: &Case, path: &str) -> BuildCompleted {
+    BuildCompleted {
+        shared_build: case.sb(path).await.id,
+        dispatched_job: case.open_assignment(path).await.expect("a dispatch").id,
+        received_at: gradient_types::now(),
+    }
+}
+
+#[tokio::test]
+async fn w_a_build_output_commits_while_a_record_group_of_its_evaluation_is_open() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(building_with_open_dispatch(shape().evaluation(e1), B, B_OUT).cached_output(B))
+            .await;
+    let walk = case.tasked(e1, walked_derivations(50)).await;
+    let of_b = output_report(&case, B, B_OUT, "b").await;
+    let completed = completion_of(&case, B).await;
+    let release = pause_before_commit("record");
+
+    let kinds = case
+        .record_writer_order(async {
+            let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+            until_paused().await;
+            let output = ask(&case, |reply| GraphMsg::BuildOutput(of_b, reply));
+            answer_while_paused(output, "the build output").await;
+            let completion = ask(&case, |reply| GraphMsg::BuildCompleted(completed, reply));
+            answer_while_paused(completion, "the job completion").await;
+            release.notify_one();
+            answer(recorded, "the batch").await;
+        })
+        .await;
+
+    assert_eq!(kinds, ["build_output", "build_completed", "record"]);
+    assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_nar_commit_for_a_queued_path_follows_its_batch_and_holds_no_completion() {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(building_with_open_dispatch(shape().evaluation(e1), B, B_OUT).cached_output(B))
+            .await;
+    let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let commit = nar_of(&case, e1, with_references(nar(A_OUT, "a"), &[(A_OUT, "a")])).await;
+    let completed = completion_of(&case, B).await;
+    let shared_build_of_b = case.sb(B).await.id;
+    let release = pause_before_commit("record");
+
+    let kinds = case
+        .record_writer_order(async {
+            let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+            until_paused().await;
+            let mut committed = ask(&case, |reply| GraphMsg::CommitNar(commit, reply));
+            let completion = ask(&case, |reply| GraphMsg::BuildCompleted(completed, reply));
+            answer_while_paused(completion, "the job completion of B").await;
+            assert_eq!(
+                case.status(B).await,
+                BuildStatus::Completed,
+                "sb(B) before the release"
+            );
+            let orphaned = ask(&case, |reply| {
+                GraphMsg::Transition(
+                    crate::test_ctx::worker_loss(
+                        vec![shared_build_of_b],
+                        OrphanCause::AssignmentNotAccepted,
+                    ),
+                    reply,
+                )
+            });
+            answer_while_paused(orphaned, "the orphan transition of B").await;
+            assert_eq!(
+                case.status(B).await,
+                BuildStatus::Completed,
+                "sb(B) after the orphan"
+            );
+            assert!(
+                still_open(&mut committed).await,
+                "the NAR commit waits for its batch"
+            );
+            release.notify_one();
+            answer(recorded, "the batch").await;
+            answer(committed, "the NAR commit").await;
+        })
+        .await;
+
+    assert!(kinds.ends_with(&["record", "commit_nar"]), "{kinds:?}");
+    let a = case.sb(A).await;
+    assert_eq!(
+        (a.status, a.missing_runtime_deps, a.fetchable),
+        (BuildStatus::Created, 0, false),
+        "sb(A)"
+    );
+    assert!(case.output_stored(A, "out").await, "cached_path(A) stored");
+    case.zero_drift("after the commit").await;
+    case.finish().await;
+}
+
+async fn dependent_of_completing_dependency(pause_record: bool) {
+    let e1 = EvaluationId::now_v7();
+    let case =
+        Case::start(building_with_open_dispatch(shape().evaluation(e1), D, D_OUT).cached_output(D))
+            .await;
+    let of_p = with_attr(with_output(drv(P, &[D]), P_OUT), "pkg.p");
+    let walk = Batch {
+        inline_drv_nar_commits: vec![nar_of(&case, e1, drv_nar(P)).await],
+        ..case.tasked(e1, vec![of_p]).await
+    };
+    let of_d = output_report(&case, D, D_OUT, "d").await;
+    case.ctx.memory.startable_set.take();
+
+    if pause_record {
+        let release = pause_before_commit("record");
+        let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+        until_paused().await;
+        let mut output = ask(&case, |reply| GraphMsg::BuildOutput(of_d, reply));
+        assert!(
+            still_open(&mut output).await,
+            "the output of D waits for the key of D"
+        );
+        release.notify_one();
+        answer(recorded, "the batch").await;
+        answer(output, "the output of D").await;
+    } else {
+        let release = pause_before_commit("build_output");
+        let output = ask(&case, |reply| GraphMsg::BuildOutput(of_d, reply));
+        until_paused().await;
+        let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        release.notify_one();
+        answer(output, "the output of D").await;
+        answer(recorded, "the batch").await;
+    }
+    case.upstream_probed(&[P]).await;
+
+    let p = case.sb(P).await;
+    assert_eq!(
+        (p.blocking_deps, p.status),
+        (0, BuildStatus::Queued),
+        "sb(P)"
+    );
+    let entered = case.ctx.memory.startable_set.take().entered;
+    assert!(entered.contains(&p.derivation), "P is startable");
+    case.zero_drift("after both commits").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_dependent_recorded_while_its_dependency_completes_is_not_left_blocked() {
+    dependent_of_completing_dependency(true).await;
+}
+
+#[tokio::test]
+async fn w_a_dependent_recorded_while_its_dependency_completes_is_not_left_blocked_when_the_output_commits_last()
+ {
+    dependent_of_completing_dependency(false).await;
+}
+
+fn abort_of(evaluation: EvaluationId) -> Transition {
+    Transition::AbortEvaluationSharedBuilds {
+        evaluation,
+        hard: true,
+    }
+}
+
+#[tokio::test]
+async fn w_an_evaluation_abort_behind_a_batch_aborts_the_builds_of_that_batch() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case
+        .tasked(
+            e1,
+            vec![
+                with_attr(with_output(drv(A, &[B]), A_OUT), "pkg.a"),
+                with_output(drv(B, &[]), B_OUT),
+            ],
+        )
+        .await;
+    let release = pause_before_commit("record");
+
+    let kinds = case
+        .record_writer_order(async {
+            let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+            until_paused().await;
+            case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+                .await;
+            let aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            release.notify_one();
+            answer(recorded, "the batch").await;
+            answer(aborted, "the abort").await;
+        })
+        .await;
+
+    assert_eq!(kinds, ["record", "transition"]);
+    for path in [A, B] {
+        let status = case.status(path).await;
+        assert!(
+            !matches!(status, BuildStatus::Created | BuildStatus::Queued),
+            "sb({path}) is {status:?}"
+        );
+    }
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_batch_behind_an_evaluation_abort_is_skipped() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    case.set_evaluation_status(e1, EvaluationStatus::Aborted)
+        .await;
+
+    let aborted = ask(&case, |reply| GraphMsg::Transition(abort_of(e1), reply));
+    let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+
+    answer(aborted, "the abort").await;
+    let report: RecordReport = answer(recorded, "the batch").await;
+    assert!(report.skipped, "{report:?}");
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_maintenance_starts_after_the_open_record_group() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let release = pause_before_commit("record");
+
+    let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+    until_paused().await;
+    let mut collected = ask(&case, |reply| {
+        GraphMsg::Gc(
+            GcRequest::OrphanObjects {
+                object_storage_keys: Vec::new(),
+            },
+            reply,
+        )
+    });
+
+    assert!(
+        still_open(&mut collected).await,
+        "the Gc waits for the record group"
+    );
+    release.notify_one();
+    answer(recorded, "the batch").await;
+    answer(collected, "the Gc").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_requeue_runs_while_a_record_group_is_open() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    let walk = case.tasked(e1, vec![entry_point(A, A_OUT, "pkg.a")]).await;
+    let release = pause_before_commit("record");
+
+    let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+    until_paused().await;
+    let requeued = ask(&case, |reply| {
+        GraphMsg::Requeue(RequeueScope::TransientRetries, reply)
+    });
+
+    answer_while_paused(requeued, "the requeue").await;
+    release.notify_one();
+    answer(recorded, "the batch").await;
+    case.finish().await;
+}
+
+fn layer_number(layer: usize, index: usize) -> usize {
+    layer * LAYER_WIDTH + index
+}
+
+fn layer_path(layer: usize, index: usize) -> String {
+    format!("{:032}-l{layer}i{index}.drv", layer_number(layer, index))
+}
+
+fn layer_output(number: usize) -> String {
+    format!("w{number:031}")
+}
+
+fn layer_derivation(layer: usize, index: usize) -> DiscoveredDerivation {
+    let dependencies: Vec<String> = match layer {
+        0 => Vec::new(),
+        _ => [index, (index + 1) % LAYER_WIDTH]
+            .map(|below| layer_path(layer - 1, below))
+            .into(),
+    };
+    let dependencies: Vec<&str> = dependencies.iter().map(String::as_str).collect();
+    with_attr(
+        with_output(
+            drv(&layer_path(layer, index), &dependencies),
+            &layer_output(layer_number(layer, index)),
+        ),
+        &format!("pkg.l{layer}i{index}"),
+    )
+}
+
+async fn record_and_probe_every_layer(case: &Case, evaluation: EvaluationId) {
+    for layer in 0..LAYERS {
+        let mut inline_drv_nar_commits = Vec::with_capacity(LAYER_WIDTH);
+        for index in 0..LAYER_WIDTH {
+            inline_drv_nar_commits
+                .push(nar_of(case, evaluation, drv_nar(&layer_path(layer, index))).await);
+        }
+        let derivations = (0..LAYER_WIDTH)
+            .map(|index| layer_derivation(layer, index))
+            .collect();
+        let walk = Batch {
+            inline_drv_nar_commits,
+            ..case.tasked(evaluation, derivations).await
+        };
+        case.walk(walk).await;
+        let paths: Vec<String> = (0..LAYER_WIDTH)
+            .map(|index| layer_path(layer, index))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        case.upstream_probed(&paths).await;
+    }
+}
+
+async fn shared_builds_by_hash(case: &Case) -> BTreeMap<String, derivation_build::Model> {
+    let connection = case.db.connection();
+    let hashes: HashMap<DerivationId, String> = derivation::Entity::find()
+        .all(&connection)
+        .await
+        .expect("the derivations read")
+        .into_iter()
+        .map(|derivation| (derivation.id, derivation.hash))
+        .collect();
+    derivation_build::Entity::find()
+        .all(&connection)
+        .await
+        .expect("the shared builds read")
+        .into_iter()
+        .map(|build| (hashes[&build.derivation].clone(), build))
+        .collect()
+}
+
+struct QueuedLayerBuild {
+    path: String,
+    output: String,
+    package: String,
+}
+
+async fn queued_layer_builds(case: &Case) -> Vec<QueuedLayerBuild> {
+    let connection = case.db.connection();
+    let queued: Vec<DerivationId> = derivation_build::Entity::find()
+        .filter(derivation_build::Column::Status.eq(BuildStatus::Queued))
+        .all(&connection)
+        .await
+        .expect("the queued builds read")
+        .into_iter()
+        .map(|build| build.derivation)
+        .collect();
+    derivation::Entity::find()
+        .filter(derivation::Column::Id.is_in(queued))
+        .all(&connection)
+        .await
+        .expect("the derivations read")
+        .into_iter()
+        .map(|derivation| {
+            let number: usize = derivation.hash.parse().expect("a layer hash");
+            let (layer, index) = (number / LAYER_WIDTH, number % LAYER_WIDTH);
+            QueuedLayerBuild {
+                path: layer_path(layer, index),
+                output: layer_output(number),
+                package: format!("l{layer}i{index}"),
+            }
+        })
+        .collect()
+}
+
+async fn build_every_queued_build(case: &Case) {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let builds = shared_builds_by_hash(case).await;
+        let completed = builds
+            .values()
+            .filter(|build| build.status == BuildStatus::Completed)
+            .count();
+        if completed == LAYERS * LAYER_WIDTH {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "builds left unfinished: {builds:#?}"
+        );
+        let queued = queued_layer_builds(case).await;
+        if queued.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        let paths: Vec<&str> = queued.iter().map(|build| build.path.as_str()).collect();
+        case.claim_batch(&paths).await;
+        join_all(queued.iter().map(|build| async move {
+            case.commit_nar(nar(&build.output, &build.package)).await;
+            case.built_outputs(
+                &build.path,
+                vec![reported_output(&build.output, &build.package)],
+                false,
+            )
+            .await;
+            case.build_completed(&build.path).await;
+        }))
+        .await;
+    }
+}
+
+fn graph_transaction_retries() -> i64 {
+    let kinds = [
+        "record",
+        "commit_nar",
+        "build_output",
+        "build_completed",
+        "upstream_probed",
+        "need_recheck",
+        CLAIM_TRANSACTION_KIND,
+    ];
+    gradient_util::telemetry::STATS
+        .snapshot()
+        .into_iter()
+        .filter(|(key, _)| {
+            key.metric == gradient_util::telemetry::metric::GRAPH_TRANSACTION_RETRIES
+                && kinds.contains(&key.label.as_str())
+        })
+        .map(|(_, agg)| agg.count)
+        .sum()
+}
+
+type BuildCounters = (BuildStatus, bool, i32, i32, bool);
+
+async fn build_counters(case: &Case) -> BTreeMap<String, BuildCounters> {
+    shared_builds_by_hash(case)
+        .await
+        .into_iter()
+        .map(|(hash, build)| {
+            (
+                hash,
+                (
+                    build.status,
+                    build.wanted,
+                    build.blocking_deps,
+                    build.missing_runtime_deps,
+                    build.fetchable,
+                ),
+            )
+        })
+        .collect()
+}
+
+async fn layered_graph_built(record_beside_builds: bool) -> BTreeMap<String, BuildCounters> {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(shape().evaluation(e1)).await;
+    RECORD_ROW_BUDGET_OVERRIDE.set(Some(25));
+    if record_beside_builds {
+        tokio::join!(
+            record_and_probe_every_layer(&case, e1),
+            build_every_queued_build(&case)
+        );
+    } else {
+        record_and_probe_every_layer(&case, e1).await;
+        build_every_queued_build(&case).await;
+    }
+    RECORD_ROW_BUDGET_OVERRIDE.set(None);
+    let counters = build_counters(&case).await;
+    case.zero_drift("after every build").await;
+    case.finish().await;
+    counters
+}
+
+#[tokio::test]
+async fn w_two_writers_on_one_graph_end_like_one_writer() {
+    let recorded_first = layered_graph_built(false).await;
+    let retries = graph_transaction_retries();
+
+    let recorded_beside_builds = layered_graph_built(true).await;
+
+    assert_eq!(recorded_beside_builds, recorded_first);
+    assert_eq!(
+        graph_transaction_retries(),
+        retries,
+        "graph transactions retried"
+    );
+}

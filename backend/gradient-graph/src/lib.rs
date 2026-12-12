@@ -23,6 +23,7 @@ mod nar;
 pub mod policy;
 pub mod read_derivation_from_trusted_nar;
 mod record;
+mod record_writer;
 mod requeue;
 mod self_heal;
 #[cfg(any(test, feature = "testing"))]

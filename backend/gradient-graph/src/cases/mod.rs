@@ -22,6 +22,7 @@ mod sharing;
 mod signing;
 mod substitution;
 mod transitions;
+mod two_writers;
 mod verdicts;
 mod walk;
 mod writer;
@@ -787,7 +788,10 @@ impl Case {
 
     pub async fn flush(&self) {
         self.graph
-            .upstream_hits(HashMap::new())
+            .transition(Transition::Ready {
+                shared_builds: Vec::new(),
+                closure_sizes: Vec::new(),
+            })
             .await
             .expect("the queued writes are flushed");
     }

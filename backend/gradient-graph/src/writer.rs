@@ -34,7 +34,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::messages::{
     BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildStart,
@@ -43,6 +43,10 @@ use crate::messages::{
     Transition, TransitionReport, UpstreamHit,
 };
 use crate::record;
+use crate::record_writer::{
+    EvaluationRecordWriter, EvaluationRecordWriterArgs, PendingWork, RecordWriteJob,
+    RecordWriterMsg, job_store_path_hashes,
+};
 use crate::{build_output, claims, demote, gc, nar, requeue, transition};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,7 +83,7 @@ pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
     "demote_completed_builds_missing_needed_stored_output_copies";
 
-type Reply<T> = RpcReplyPort<anyhow::Result<T>>;
+pub(crate) type Reply<T> = RpcReplyPort<anyhow::Result<T>>;
 
 #[cfg(test)]
 thread_local! {
@@ -220,9 +224,8 @@ pub struct GraphArgs {
 pub struct GraphState {
     ctx: DbContext,
     health: Option<Arc<SupervisorHealth>>,
-    pending_batches: VecDeque<QueuedBatch>,
-    record_row_budget: usize,
-    queued_upstream_probe_answers: Vec<(Vec<DerivationId>, Reply<()>)>,
+    evaluation_record_writer: ActorRef<RecordWriterMsg>,
+    pending_work: PendingWork,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
     queued_shared_build_ids: Vec<DerivationBuildId>,
@@ -251,18 +254,25 @@ enum QueuedMaintenanceWork {
 }
 
 impl GraphState {
-    fn record(&self, outcome: &anyhow::Result<()>) {
-        let Some(health) = &self.health else {
-            return;
-        };
-        health.with(HEALTH_NAME, |h| match outcome {
-            Ok(()) => h.last_ok_at = Some(Instant::now()),
-            Err(e) => {
-                h.pass_errors += 1;
-                h.last_error = Some(e.to_string());
-            }
-        });
+    fn record<T>(&self, outcome: &anyhow::Result<T>) {
+        record_graph_health(self.health.as_deref(), outcome);
     }
+}
+
+pub(crate) fn record_graph_health<T>(
+    health: Option<&SupervisorHealth>,
+    outcome: &anyhow::Result<T>,
+) {
+    let Some(health) = health else {
+        return;
+    };
+    health.with(HEALTH_NAME, |h| match outcome {
+        Ok(_) => h.last_ok_at = Some(Instant::now()),
+        Err(e) => {
+            h.pass_errors += 1;
+            h.last_error = Some(e.to_string());
+        }
+    });
 }
 
 pub struct GraphWriter;
@@ -274,7 +284,7 @@ impl Actor for GraphWriter {
 
     async fn pre_start(
         &self,
-        _myself: ActorRef<Self::Msg>,
+        myself: ActorRef<Self::Msg>,
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let mut ctx = args.ctx;
@@ -284,12 +294,24 @@ impl Actor for GraphWriter {
                 GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
                 &[],
             );
+        let pending_work = PendingWork::default();
+        let (evaluation_record_writer, _) = Actor::spawn_linked(
+            None,
+            EvaluationRecordWriter,
+            EvaluationRecordWriterArgs {
+                ctx: ctx.clone(),
+                health: args.health.clone(),
+                graph_writer: myself.clone(),
+                pending_work: pending_work.clone(),
+            },
+            myself.get_cell(),
+        )
+        .await?;
         Ok(GraphState {
             ctx,
             health: args.health,
-            pending_batches: VecDeque::new(),
-            record_row_budget: INITIAL_ROW_BUDGET,
-            queued_upstream_probe_answers: Vec::new(),
+            evaluation_record_writer,
+            pending_work,
             nars: Vec::new(),
             build_starts: Vec::new(),
             queued_shared_build_ids: Vec::new(),
@@ -317,6 +339,18 @@ impl Actor for GraphWriter {
         );
         handle_graph_message(myself, msg, st).await
     }
+
+    async fn post_stop(
+        &self,
+        _myself: ActorRef<Self::Msg>,
+        st: &mut Self::State,
+    ) -> Result<(), ActorProcessingErr> {
+        let _ = st
+            .evaluation_record_writer
+            .stop_and_wait(None, Some(GRAPH_TX_BUDGET))
+            .await;
+        Ok(())
+    }
 }
 
 // No inlining via type erasure. rustc can inline cross-crate functions. Crates that run this
@@ -331,13 +365,9 @@ fn handle_graph_message(
         match msg {
             GraphMsg::RunNextMaintenanceUnit => {
                 st.run_next_maintenance_unit_message_is_queued = false;
-                flush(&myself, st).await;
-                if st.pending_batches.is_empty() {
-                    run_next_maintenance_work(st).await;
-                }
-                send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
-                    &myself, st,
-                );
+                flush(&myself, st).await?;
+                run_next_maintenance_work(st).await;
+                send_run_next_maintenance_unit_if_not_queued(&myself, st);
             }
             GraphMsg::Transition(
                 t @ (Transition::RunConsistencyCheckStep { .. }
@@ -358,47 +388,37 @@ fn handle_graph_message(
                 queue_maintenance_work(&myself, st, QueuedMaintenanceWork::Gc(request, reply))
             }
             GraphMsg::Record(batch, reply) => {
-                st.pending_batches.push_back(QueuedBatch {
-                    batch,
-                    reply,
-                    committed_parts_report: None,
-                });
-                queue_flush(&myself, st).await;
+                send_pending_work(st, RecordWriteJob::EvaluationBatch(batch, reply))?;
             }
             GraphMsg::Flush => {
                 st.flush_pending = false;
-                flush(&myself, st).await;
-                write_record_group(&myself, st).await;
+                flush(&myself, st).await?;
             }
             GraphMsg::CommitBuildClaims => {
                 st.self_message_queued = false;
                 write_queued_build_work_in_one_transaction_and_reply(st).await;
             }
             GraphMsg::UpstreamHits(hits, reply) => {
-                flush(&myself, st).await;
-                write_until_store_paths_written(&myself, st, hits.keys().cloned().collect())
-                    .await;
-                let hits = &hits;
-                let limits = GraphWriterTransactionLimits::for_message_kind("upstream_hits");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    record::apply_upstream_hits(&scoped, hits).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                let _ = reply.send(ask_probe(st, result));
+                if hits.keys().any(|hash| st.pending_work.has_hash(hash)) {
+                    send_pending_work(st, RecordWriteJob::UpstreamCacheOutputs(hits, reply))?;
+                } else {
+                    st.pending_work.record_work_item(&[]);
+                    st.evaluation_record_writer
+                        .send_message(RecordWriterMsg::HitsBeforeQueue(hits, reply))?;
+                }
             }
             GraphMsg::UpstreamProbed(shared_builds, reply) => {
-                st.queued_upstream_probe_answers
-                    .push((shared_builds, reply));
-                queue_flush(&myself, st).await;
+                st.pending_work.record_work_item(&[]);
+                st.evaluation_record_writer
+                    .send_message(RecordWriterMsg::UpstreamProbeAnswers(shared_builds, reply))?;
             }
             GraphMsg::CommitNar(commit, reply) => {
                 st.nars.push((commit, reply));
-                queue_flush(&myself, st).await;
+                queue_flush(&myself, st).await?;
             }
             GraphMsg::BuildStarted(start) => {
                 st.build_starts.push(start);
-                queue_flush(&myself, st).await;
+                queue_flush(&myself, st).await?;
             }
             GraphMsg::MarkReadyBuilds {
                 shared_builds,
@@ -406,31 +426,26 @@ fn handle_graph_message(
             } => {
                 st.queued_shared_build_ids.extend(shared_builds);
                 st.queued_derivation_closure_sizes.extend(closure_sizes);
-                queue_flush(&myself, st).await;
+                queue_flush(&myself, st).await?;
             }
             GraphMsg::BuildOutput(report, reply) => {
                 st.build_outputs.push((report, reply));
-                queue_flush(&myself, st).await;
+                queue_flush(&myself, st).await?;
             }
             GraphMsg::BuildCompleted(completed, reply) => {
                 st.build_completions.push((completed, reply));
-                queue_flush(&myself, st).await;
+                queue_flush(&myself, st).await?;
             }
             GraphMsg::CachedNarAddedToStore(added, reply) => {
-                flush(&myself, st).await;
-                let added_hash = store_path_hash(&added.store_path).into_iter().collect();
-                write_until_store_paths_written(&myself, st, added_hash).await;
-                let added = &added;
-                let limits = GraphWriterTransactionLimits::for_message_kind("nar_added_to_store");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    nar::apply_cached_nar_added_to_store(&scoped, added).await
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                if let Ok(Some(staged_key)) = &result {
-                    nar::delete_staged_nar_file(&st.ctx, staged_key).await;
+                if store_path_hash(&added.store_path)
+                    .is_some_and(|hash| st.pending_work.has_hash(&hash))
+                {
+                    send_pending_work(st, RecordWriteJob::CachedNarAdded(added, reply))?;
+                } else {
+                    flush(&myself, st).await?;
+                    let _ = reply
+                        .send(record_cached_nar_added(&st.ctx, st.health.as_deref(), &added).await);
                 }
-                let _ = reply.send(result);
             }
             GraphMsg::Transition(Transition::EvalStreamCompleted { evaluation }, reply) => {
                 queue_maintenance_work(
@@ -445,9 +460,16 @@ fn handle_graph_message(
                     },
                 );
             }
+            GraphMsg::Transition(
+                t @ (Transition::EvalFailed { .. }
+                | Transition::AbortEvaluationSharedBuilds { .. }
+                | Transition::AbortEvaluationBuildJobs { .. }
+                | Transition::Repair { .. }),
+                reply,
+            ) => send_pending_work(st, RecordWriteJob::EvaluationTransition(t, reply))?,
             GraphMsg::Transition(t, reply) => {
-                flush(&myself, st).await;
-                let _ = reply.send(apply_transition(st, t).await);
+                flush(&myself, st).await?;
+                let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), t).await);
             }
             GraphMsg::ClaimBuildBatch {
                 worker_id,
@@ -464,7 +486,7 @@ fn handle_graph_message(
                 queue_claims(&myself, st).await;
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
-                flush(&myself, st).await;
+                flush(&myself, st).await?;
                 let claim = &claim;
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_cluster");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -488,18 +510,11 @@ fn queue_maintenance_work(
 ) {
     st.maintenance_work_waiting_behind_foreground_messages
         .push_back(work);
-    send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
-        myself, st,
-    );
+    send_run_next_maintenance_unit_if_not_queued(myself, st);
 }
 
-fn send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not_queued(
-    myself: &ActorRef<GraphMsg>,
-    st: &mut GraphState,
-) {
-    if !st
-        .maintenance_work_waiting_behind_foreground_messages
-        .is_empty()
+fn send_run_next_maintenance_unit_if_not_queued(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    if first_runnable_maintenance_index(st).is_some()
         && !st.run_next_maintenance_unit_message_is_queued
     {
         st.run_next_maintenance_unit_message_is_queued = myself
@@ -508,27 +523,42 @@ fn send_maintenance_unit_self_message_if_maintenance_queued_and_self_message_not
     }
 }
 
-async fn apply_transition(st: &mut GraphState, t: Transition) -> anyhow::Result<TransitionReport> {
+fn first_runnable_maintenance_index(st: &GraphState) -> Option<usize> {
+    let record_writer_idle = st.pending_work.unfinished_work_count() == 0;
+    st.maintenance_work_waiting_behind_foreground_messages
+        .iter()
+        .position(|work| record_writer_idle || !maintenance_waits_for_record_writer(work))
+}
+
+fn maintenance_waits_for_record_writer(work: &QueuedMaintenanceWork) -> bool {
+    !matches!(work, QueuedMaintenanceWork::Requeue(..))
+}
+
+pub(crate) async fn apply_transition(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
+    t: Transition,
+) -> anyhow::Result<TransitionReport> {
     let limits = graph_writer_transaction_limits_for_transition_message(&t);
     let t = &t;
-    let result = transact(&st.ctx, limits, move |scoped| async move {
+    let result = transact(ctx, limits, move |scoped| async move {
         transition::apply(&scoped, t.clone()).await
     })
     .await;
-    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    record_graph_health(health, &result);
     result
 }
 
 async fn run_next_maintenance_work(st: &mut GraphState) {
-    let Some(work) = st
-        .maintenance_work_waiting_behind_foreground_messages
-        .pop_front()
-    else {
+    let Some(work) = first_runnable_maintenance_index(st).and_then(|index| {
+        st.maintenance_work_waiting_behind_foreground_messages
+            .remove(index)
+    }) else {
         return;
     };
     match work {
         QueuedMaintenanceWork::Transition(t, reply) => {
-            let _ = reply.send(apply_transition(st, *t).await);
+            let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), *t).await);
         }
         QueuedMaintenanceWork::Requeue(scope, reply) => {
             let _ = reply.send(requeue(st, scope).await);
@@ -627,8 +657,14 @@ async fn run_repair_step(
                 error = format!("{e:#}"),
                 "The repair step failed too many times after the evaluation stream ended. The graph writer can run the whole repair in one transaction instead."
             );
-            let _ = reply
-                .send(apply_transition(st, Transition::EvalStreamCompleted { evaluation }).await);
+            let _ = reply.send(
+                apply_transition(
+                    &st.ctx,
+                    st.health.as_deref(),
+                    Transition::EvalStreamCompleted { evaluation },
+                )
+                .await,
+            );
         }
     }
 }
@@ -693,19 +729,64 @@ fn graph_writer_transaction_limits_for_transition_message(
     }
 }
 
-fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyhow::Result<()> {
-    result.map(|gained| st.ctx.memory.probe_requests.send(gained))
+pub(crate) fn ask_probe(
+    ctx: &DbContext,
+    result: anyhow::Result<Vec<DerivationId>>,
+) -> anyhow::Result<()> {
+    result.map(|gained| ctx.memory.probe_requests.send(gained))
 }
 
-async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+pub(crate) async fn apply_upstream_cache_hits(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
+    hits: &HashMap<String, UpstreamHit>,
+) -> anyhow::Result<()> {
+    let limits = GraphWriterTransactionLimits::for_message_kind("upstream_hits");
+    let result = transact(ctx, limits, move |scoped| async move {
+        record::apply_upstream_hits(&scoped, hits).await
+    })
+    .await;
+    record_graph_health(health, &result);
+    ask_probe(ctx, result)
+}
+
+pub(crate) async fn record_cached_nar_added(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
+    added: &CachedNarAddedToStore,
+) -> anyhow::Result<Option<String>> {
+    let limits = GraphWriterTransactionLimits::for_message_kind("nar_added_to_store");
+    let result = transact(ctx, limits, move |scoped| async move {
+        nar::apply_cached_nar_added_to_store(&scoped, added).await
+    })
+    .await;
+    record_graph_health(health, &result);
+    if let Ok(Some(staged_key)) = &result {
+        nar::delete_staged_nar_file(ctx, staged_key).await;
+    }
+    result
+}
+
+fn send_pending_work(st: &GraphState, job: RecordWriteJob) -> Result<(), ActorProcessingErr> {
+    st.pending_work
+        .record_work_item(&job_store_path_hashes(&job));
+    st.evaluation_record_writer
+        .send_message(RecordWriterMsg::Enqueue(Box::new(job)))?;
+    Ok(())
+}
+
+async fn queue_flush(
+    myself: &ActorRef<GraphMsg>,
+    st: &mut GraphState,
+) -> Result<(), ActorProcessingErr> {
     let over_budget = st.nars.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
         || st.build_completions.len() >= NAR_COMMIT_BUDGET;
     if over_budget {
-        flush(myself, st).await;
-    }
-    if !over_budget || !st.pending_batches.is_empty() {
+        flush(myself, st).await
+    } else {
         send_flush_unless_pending(myself, st);
+        Ok(())
     }
 }
 
@@ -725,121 +806,46 @@ async fn queue_claims(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(batches = st.pending_batches.len(), row_budget = st.record_row_budget, nars = st.nars.len(), claims = st.queued_claims.len()))]
-async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+#[tracing::instrument(level = "debug", skip_all, fields(nars = st.nars.len(), claims = st.queued_claims.len()))]
+async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) -> Result<(), ActorProcessingErr> {
     write_queued_build_work_in_one_transaction_and_reply(st).await;
-    let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
     let build_output_reports = std::mem::take(&mut st.build_outputs);
-    let commits = take_writable_nar_commits(st);
-    let job_completed_reports = if st.nars.is_empty() {
-        std::mem::take(&mut st.build_completions)
-    } else {
-        Vec::new()
-    };
-    if !probe_answers.is_empty() {
-        write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
-    }
+    let commits = split_pending_record_commits(st)?;
+    let job_completed_reports = std::mem::take(&mut st.build_completions);
     if !build_output_reports.is_empty() {
         write_queued_build_reports_and_check_completion(st, build_output_reports).await;
     }
     if !commits.is_empty() {
-        commit_queued_nar_uploads(myself, st, commits).await;
+        let deferred = commit_queued_nar_uploads(&st.ctx, st.health.as_deref(), commits).await;
+        if !deferred.is_empty() {
+            st.nars.splice(0..0, deferred);
+            send_flush_unless_pending(myself, st);
+        }
     }
     if !job_completed_reports.is_empty() {
         commit_queued_job_completed_reports(st, job_completed_reports).await;
     }
+    Ok(())
 }
 
-struct QueuedBatch {
-    batch: RecordBatch,
-    reply: Reply<RecordReport>,
-    committed_parts_report: Option<RecordReport>,
-}
-
-struct RecordGroup {
-    batch: RecordBatch,
-    replies: Vec<(Reply<RecordReport>, Option<RecordReport>)>,
-    first_batch_split: bool,
-}
-
-fn take_writable_nar_commits(st: &mut GraphState) -> Vec<(NarCommit, Reply<NarCommitted>)> {
-    let queued = std::mem::take(&mut st.nars);
-    if st.pending_batches.is_empty() {
-        return queued;
+fn split_pending_record_commits(
+    st: &mut GraphState,
+) -> Result<Vec<(NarCommit, Reply<NarCommitted>)>, ActorProcessingErr> {
+    let mut writable = Vec::new();
+    for (commit, reply) in std::mem::take(&mut st.nars) {
+        if store_path_hash(&commit.store_path).is_some_and(|hash| st.pending_work.has_hash(&hash)) {
+            send_pending_work(st, RecordWriteJob::NarCommit(commit, reply))?;
+        } else {
+            writable.push((commit, reply));
+        }
     }
-    let queued_hashes = pending_batch_path_hashes(&st.pending_batches);
-    let (held, writable) = queued.into_iter().partition(|(commit, _)| {
-        store_path_hash(&commit.store_path).is_some_and(|hash| queued_hashes.contains(&hash))
-    });
-    st.nars = held;
-    writable
+    Ok(writable)
 }
 
-fn pending_batch_path_hashes(queue: &VecDeque<QueuedBatch>) -> HashSet<String> {
-    queue
-        .iter()
-        .flat_map(|queued| &queued.batch.derivations)
-        .flat_map(|derivation| {
-            let record = &derivation.store_path_verified_derivation_record;
-            std::iter::once(record.derivation_file_store_path())
-                .chain(record.outputs().iter().map(|output| output.path.as_str()))
-        })
-        .filter_map(store_path_hash)
-        .collect()
-}
-
-fn store_path_hash(path: &str) -> Option<String> {
+pub(crate) fn store_path_hash(path: &str) -> Option<String> {
     StorePath::parse_stored(path)
         .ok()
         .map(|path| path.hash().to_owned())
-}
-
-async fn write_until_store_paths_written(
-    myself: &ActorRef<GraphMsg>,
-    st: &mut GraphState,
-    hashes: HashSet<String>,
-) {
-    while !st.pending_batches.is_empty()
-        && !pending_batch_path_hashes(&st.pending_batches).is_disjoint(&hashes)
-    {
-        write_record_group(myself, st).await;
-    }
-}
-
-async fn write_record_group(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    let budget = record_group_row_budget(st);
-    let Some(group) = take_record_group_within_budget(&mut st.pending_batches, budget) else {
-        return;
-    };
-    let rows = group.batch.derivations.len();
-    let started = Instant::now();
-    write_record_batch_group_in_own_transaction(myself, st, group).await;
-    st.record_row_budget = next_row_budget(st.record_row_budget, rows, started.elapsed());
-    if !st.pending_batches.is_empty() || !st.nars.is_empty() {
-        send_flush_unless_pending(myself, st);
-    }
-}
-
-fn record_group_row_budget(st: &GraphState) -> usize {
-    #[cfg(test)]
-    if let Some(fixed) = RECORD_ROW_BUDGET_OVERRIDE.get() {
-        return fixed;
-    }
-    st.record_row_budget
-}
-
-fn next_row_budget(current: usize, rows: usize, elapsed: Duration) -> usize {
-    let next = if elapsed > RECORD_TRANSACTION_TIME_TARGET * 2 {
-        current / 2
-    } else if rows >= current && elapsed < RECORD_TRANSACTION_TIME_TARGET / 2 {
-        current + current / 4
-    } else {
-        current
-    };
-    next.clamp(
-        *RECORD_ROW_COUNT_RANGE.start(),
-        *RECORD_ROW_COUNT_RANGE.end(),
-    )
 }
 
 struct QueuedClaim {
@@ -1132,106 +1138,6 @@ async fn flush_queued_build_contexts(
     Ok(())
 }
 
-async fn write_record_batch_group_in_own_transaction(
-    myself: &ActorRef<GraphMsg>,
-    st: &mut GraphState,
-    record_group: RecordGroup,
-) {
-    let RecordGroup {
-        batch: mut group,
-        replies,
-        first_batch_split,
-    } = record_group;
-    group
-        .inline_drv_nar_commits
-        .sort_unstable_by(|a, b| a.store_path.cmp(&b.store_path));
-    group
-        .inline_drv_nar_commits
-        .dedup_by(|a, b| a.store_path == b.store_path);
-    let existing_object_keys =
-        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &group.inline_drv_nar_commits)
-            .await;
-    let group_ref = &group;
-    let limits = GraphWriterTransactionLimits::for_message_kind("record");
-    let outcome = transact(&st.ctx, limits, move |scoped| async move {
-        record_one(&scoped, group_ref, existing_object_keys).await
-    })
-    .await;
-    st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-
-    match outcome {
-        Ok((report, committed)) => {
-            for (commit, done) in group.inline_drv_nar_commits.iter().zip(&committed) {
-                nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, commit, done).await;
-            }
-            record::after_commit(&st.ctx, myself, &group, &report).await;
-            if first_batch_split && let Some(rest) = st.pending_batches.front_mut() {
-                rest.committed_parts_report = Some(merge_record_reports(
-                    rest.committed_parts_report.take(),
-                    report.clone(),
-                ));
-            }
-            for (reply, committed_parts_report) in replies {
-                let _ = reply.send(Ok(merge_record_reports(
-                    committed_parts_report,
-                    report.clone(),
-                )));
-            }
-        }
-        Err(e) => {
-            error!(evaluation = %group.evaluation, error = format!("{e:#}"), "Failed to save a batch of derivations. The evaluation status changes to failed.");
-            record::fail_evaluation(
-                &st.ctx,
-                group.evaluation,
-                &derivation_save_failure_user_message(&e),
-            )
-            .await;
-            let mut replies: Vec<Reply<RecordReport>> =
-                replies.into_iter().map(|(reply, _)| reply).collect();
-            if first_batch_split && let Some(rest) = st.pending_batches.pop_front() {
-                replies.push(rest.reply);
-            }
-            let mut replies = replies.into_iter();
-            let first = replies.next();
-            for reply in replies {
-                let _ = reply.send(Err(anyhow!("{e:#}")));
-            }
-            if let Some(reply) = first {
-                let _ = reply.send(Err(e));
-            }
-        }
-    }
-}
-
-async fn write_queued_probe_answers_in_one_transaction_and_reply(
-    st: &GraphState,
-    queued: Vec<(Vec<DerivationId>, Reply<()>)>,
-) {
-    let (answers, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let mut shared_builds: Vec<DerivationId> = answers.into_iter().flatten().collect();
-    shared_builds.sort_unstable();
-    shared_builds.dedup();
-    let shared_builds = &shared_builds;
-    let limits = GraphWriterTransactionLimits::for_message_kind("upstream_probed");
-    let result = transact(&st.ctx, limits, move |scoped| async move {
-        record::mark_probed(&scoped, shared_builds).await
-    })
-    .await;
-    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-    match ask_probe(st, result) {
-        Ok(()) => {
-            for reply in replies {
-                let _ = reply.send(Ok(()));
-            }
-        }
-        Err(e) => {
-            for reply in replies {
-                let _ = reply.send(Err(anyhow!("{e:#}")));
-            }
-        }
-    }
-}
-
 async fn write_queued_build_reports_and_check_completion(
     st: &GraphState,
     queued: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
@@ -1416,25 +1322,25 @@ pub(crate) async fn complete_or_fail_shared_builds(
     Ok(substitute_logs)
 }
 
-async fn commit_queued_nar_uploads(
-    myself: &ActorRef<GraphMsg>,
-    st: &mut GraphState,
+pub(crate) async fn commit_queued_nar_uploads(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
     queued: Vec<(NarCommit, Reply<NarCommitted>)>,
-) {
+) -> Vec<(NarCommit, Reply<NarCommitted>)> {
     let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
         queued.into_iter().unzip();
-    // Demotion and garbage collection remove objects only inside this writer and so do the orphan pass of shard repair and deletion of unused uploads. So objects found here remain when commits write their keys into rows.
+    // Demotion, garbage collection, and the orphan pass of shard repair only run inside the graph writer, and only when the record writer is idle. Only the writer for the commit of a store path can remove the unused uploads of that store path. So the objects found here stay in place until the commit can write their key to a row.
     let existing_object_keys =
-        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &commits).await;
+        &nar::find_object_keys_in_storage_at_batch_start(ctx, &commits).await;
     let commits_ref = &commits;
     let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
-    let committed = transact(&st.ctx, limits, move |scoped| async move {
+    let committed = transact(ctx, limits, move |scoped| async move {
         let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
         let substitute_logs = claim_landed_paths(&scoped, commits_ref, &committed).await?;
         Ok((committed, substitute_logs))
     })
     .await;
-    st.record(&committed.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    record_graph_health(health, &committed);
 
     match committed {
         Ok((committed, substitute_logs)) => {
@@ -1445,18 +1351,17 @@ async fn commit_queued_nar_uploads(
             {
                 if let Ok(done) = &mut outcome {
                     done.substitute_logs = logs;
-                    nar::delete_uploaded_object_if_no_row_references_it(&st.ctx, &commit, done)
-                        .await;
-                    nar::after_commit(&st.ctx, done, &commit.store_path);
+                    nar::delete_uploaded_object_if_no_row_references_it(ctx, &commit, done).await;
+                    nar::after_commit(ctx, done, &commit.store_path);
                 }
                 let _ = reply.send(outcome);
             }
-            if !deferred.is_empty() {
-                st.nars.splice(0..0, deferred);
-                send_flush_unless_pending(myself, st);
-            }
+            deferred
         }
-        Err(e) => send_error_to_replies(commit_replies, &e),
+        Err(e) => {
+            send_error_to_replies(commit_replies, &e);
+            Vec::new()
+        }
     }
 }
 
@@ -1475,132 +1380,11 @@ pub fn derivation_save_failure_user_message(err: &anyhow::Error) -> String {
     )
 }
 
-fn take_record_group_within_budget(
-    queue: &mut VecDeque<QueuedBatch>,
-    budget: usize,
-) -> Option<RecordGroup> {
-    let first = queue.front_mut()?;
-    if first.batch.derivations.len() > budget {
-        return Some(RecordGroup {
-            batch: take_first_derivations(&mut first.batch, budget),
-            replies: Vec::new(),
-            first_batch_split: true,
-        });
-    }
-    let first = queue.pop_front()?;
-    let mut group = RecordGroup {
-        batch: first.batch,
-        replies: vec![(first.reply, first.committed_parts_report)],
-        first_batch_split: false,
-    };
-    let mut index = 0;
-    while let Some(queued) = queue.get(index) {
-        if (
-            queued.batch.evaluation,
-            queued.batch.task,
-            queued.batch.continuation,
-        ) != (
-            group.batch.evaluation,
-            group.batch.task,
-            group.batch.continuation,
-        ) {
-            index += 1;
-            continue;
-        }
-        if group.batch.derivations.len() + queued.batch.derivations.len() > budget {
-            break;
-        }
-        let Some(joined) = queue.remove(index) else {
-            break;
-        };
-        group.batch.derivations.extend(joined.batch.derivations);
-        group.batch.warnings.extend(joined.batch.warnings);
-        group.batch.errors.extend(joined.batch.errors);
-        group
-            .batch
-            .inline_drv_nar_commits
-            .extend(joined.batch.inline_drv_nar_commits);
-        group
-            .replies
-            .push((joined.reply, joined.committed_parts_report));
-    }
-
-    Some(group)
-}
-
-fn take_first_derivations(batch: &mut RecordBatch, rows: usize) -> RecordBatch {
-    let rest = batch.derivations.split_off(rows);
-    let derivations = std::mem::replace(&mut batch.derivations, rest);
-    let taken_hashes: HashSet<String> = derivations
-        .iter()
-        .filter_map(|derivation| {
-            store_path_hash(
-                derivation
-                    .store_path_verified_derivation_record
-                    .derivation_file_store_path(),
-            )
-        })
-        .collect();
-    let (inline_drv_nar_commits, rest_commits) = std::mem::take(&mut batch.inline_drv_nar_commits)
-        .into_iter()
-        .partition(|commit| {
-            store_path_hash(&commit.store_path).is_some_and(|hash| taken_hashes.contains(&hash))
-        });
-    batch.inline_drv_nar_commits = rest_commits;
-    RecordBatch {
-        evaluation: batch.evaluation,
-        task: batch.task,
-        derivations,
-        warnings: Vec::new(),
-        errors: Vec::new(),
-        continuation: batch.continuation,
-        inline_drv_nar_commits,
-    }
-}
-
-fn merge_record_reports(earlier: Option<RecordReport>, later: RecordReport) -> RecordReport {
-    let Some(earlier) = earlier else {
-        return later;
-    };
-    RecordReport {
-        skipped: earlier.skipped || later.skipped,
-        walked: earlier.walked + later.walked,
-        entry_points: [earlier.entry_points, later.entry_points].concat(),
-        exec_entry_points: earlier.exec_entry_points + later.exec_entry_points,
-        to_probe: [earlier.to_probe, later.to_probe].concat(),
-        ..later
-    }
-}
-
 fn escalate_retryable<T>(outcome: anyhow::Result<T>) -> anyhow::Result<anyhow::Result<T>> {
     match outcome {
         Err(e) if is_retryable(&e) => Err(e),
         outcome => Ok(outcome),
     }
-}
-
-#[tracing::instrument(level = "debug", skip_all)]
-async fn record_one(
-    scoped: &DbContext,
-    batch: &RecordBatch,
-    existing_object_keys: &HashSet<String>,
-) -> anyhow::Result<(RecordReport, Vec<NarCommitted>)> {
-    let committed = if batch.inline_drv_nar_commits.is_empty() {
-        Vec::new()
-    } else {
-        nar::commit_batch(scoped, &batch.inline_drv_nar_commits, existing_object_keys).await?
-    };
-    let report = record::apply_batch(scoped, batch).await?;
-    let hashes: Vec<String> = batch
-        .inline_drv_nar_commits
-        .iter()
-        .filter_map(|commit| StorePath::parse_stored(&commit.store_path).ok())
-        .map(|path| path.hash().to_owned())
-        .collect();
-    if !hashes.is_empty() {
-        queue_builds_for_stored_inputs(scoped, &hashes).await?;
-    }
-    Ok((report, committed))
 }
 
 #[tracing::instrument(level = "debug", skip_all, fields(nars = commits.len()))]
@@ -1716,7 +1500,7 @@ fn substitute_logs_per_commit(
     substitute_logs_by_commit
 }
 
-async fn queue_builds_for_stored_inputs(
+pub(crate) async fn queue_builds_for_stored_inputs(
     scoped: &DbContext,
     hashes: &[String],
 ) -> anyhow::Result<()> {
@@ -2043,241 +1827,6 @@ mod tests {
         anyhow::Error::new(sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
             Arc::new(sea_orm::sqlx::Error::Database(Box::new(Coded(code)))),
         )))
-    }
-
-    fn batch(
-        evaluation: gradient_types::EvaluationId,
-        task: Option<gradient_types::TaskId>,
-        continuation: Option<gradient_types::ExecJobId>,
-        paths: &[&str],
-    ) -> RecordBatch {
-        RecordBatch {
-            evaluation,
-            task,
-            continuation,
-            inline_drv_nar_commits: Vec::new(),
-            derivations: paths
-                .iter()
-                .map(|path| {
-                    crate::messages::EvaluationBatchDerivation::test_batch_entry_from_discovered_derivation(
-                        gradient_wire::types::DiscoveredDerivation {
-                            drv_path: (*path).to_owned(),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-            warnings: paths.iter().map(|path| format!("warning {path}")).collect(),
-            errors: paths.iter().map(|path| format!("error {path}")).collect(),
-        }
-    }
-
-    fn record_groups(batches: Vec<RecordBatch>, budget: usize) -> Vec<RecordGroup> {
-        let mut queue: VecDeque<QueuedBatch> = batches
-            .into_iter()
-            .map(|batch| QueuedBatch {
-                batch,
-                reply: tokio::sync::oneshot::channel().0.into(),
-                committed_parts_report: None,
-            })
-            .collect();
-        std::iter::from_fn(|| take_record_group_within_budget(&mut queue, budget)).collect()
-    }
-
-    fn paths(batch: &RecordBatch) -> Vec<&str> {
-        batch
-            .derivations
-            .iter()
-            .map(|d| {
-                d.store_path_verified_derivation_record
-                    .derivation_file_store_path()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn batches_of_one_evaluation_merge_in_arrival_order() {
-        let (e1, e2) = (
-            gradient_types::EvaluationId::now_v7(),
-            gradient_types::EvaluationId::now_v7(),
-        );
-
-        let groups = record_groups(
-            vec![
-                batch(e1, None, None, &["a"]),
-                batch(e2, None, None, &["c"]),
-                batch(e1, None, None, &["b"]),
-            ],
-            INITIAL_ROW_BUDGET,
-        );
-
-        assert_eq!(groups.len(), 2);
-        let first = &groups[0];
-        assert_eq!(first.batch.evaluation, e1);
-        assert_eq!(paths(&first.batch), vec!["a", "b"]);
-        assert_eq!(first.batch.warnings, vec!["warning a", "warning b"]);
-        assert_eq!(first.batch.errors, vec!["error a", "error b"]);
-        assert_eq!(first.replies.len(), 2);
-        let second = &groups[1];
-        assert_eq!(second.batch.evaluation, e2);
-        assert_eq!(paths(&second.batch), vec!["c"]);
-        assert_eq!(second.replies.len(), 1);
-    }
-
-    #[test]
-    fn a_different_task_or_continuation_keeps_its_own_group() {
-        let evaluation = gradient_types::EvaluationId::now_v7();
-        let task = Some(gradient_types::TaskId::now_v7());
-        let continuation = Some(gradient_types::ExecJobId::now_v7());
-
-        let groups = record_groups(
-            vec![
-                batch(evaluation, task, None, &["a"]),
-                batch(evaluation, None, None, &["b"]),
-                batch(evaluation, None, continuation, &["c"]),
-                batch(evaluation, task, None, &["d"]),
-            ],
-            INITIAL_ROW_BUDGET,
-        );
-
-        let keys: Vec<_> = groups
-            .iter()
-            .map(|group| {
-                (
-                    group.batch.task,
-                    group.batch.continuation,
-                    paths(&group.batch),
-                    group.replies.len(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            keys,
-            vec![
-                (task, None, vec!["a", "d"], 2),
-                (None, None, vec!["b"], 1),
-                (None, continuation, vec!["c"], 1),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_later_batch_of_the_same_evaluation_waits_behind_one_that_does_not_fit() {
-        let evaluation = gradient_types::EvaluationId::now_v7();
-
-        let groups = record_groups(
-            vec![
-                batch(evaluation, None, None, &["a", "b"]),
-                batch(evaluation, None, None, &["c", "d"]),
-                batch(evaluation, None, None, &["e"]),
-            ],
-            3,
-        );
-
-        let grouped: Vec<_> = groups.iter().map(|group| paths(&group.batch)).collect();
-        assert_eq!(grouped, vec![vec!["a", "b"], vec!["c", "d", "e"]]);
-    }
-
-    #[test]
-    fn a_batch_over_the_budget_is_split_and_replied_to_with_its_last_part() {
-        let evaluation = gradient_types::EvaluationId::now_v7();
-        let drv_paths: Vec<String> = (0..5)
-            .map(|i| crate::cases::store_path(&format!("{i:032}"), &format!("p{i}.drv")))
-            .collect();
-        let drv_paths: Vec<&str> = drv_paths.iter().map(String::as_str).collect();
-        let mut oversized = batch(evaluation, None, None, &drv_paths);
-        oversized.inline_drv_nar_commits = (0..5)
-            .rev()
-            .map(|i| crate::cases::nar(&format!("{i:032}"), &format!("p{i}.drv")))
-            .collect();
-
-        let groups = record_groups(vec![oversized], 2);
-
-        let parts: Vec<_> = groups
-            .iter()
-            .map(|group| {
-                let mut committed: Vec<&str> = group
-                    .batch
-                    .inline_drv_nar_commits
-                    .iter()
-                    .map(|commit| commit.store_path.as_str())
-                    .collect();
-                committed.sort_unstable();
-                (
-                    paths(&group.batch),
-                    committed,
-                    group.batch.warnings.len(),
-                    group.replies.len(),
-                    group.first_batch_split,
-                )
-            })
-            .collect();
-        assert_eq!(
-            parts,
-            vec![
-                (drv_paths[..2].to_vec(), drv_paths[..2].to_vec(), 0, 0, true),
-                (
-                    drv_paths[2..4].to_vec(),
-                    drv_paths[2..4].to_vec(),
-                    0,
-                    0,
-                    true
-                ),
-                (
-                    drv_paths[4..].to_vec(),
-                    drv_paths[4..].to_vec(),
-                    5,
-                    1,
-                    false
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_reply_of_a_split_batch_sums_the_reports_of_its_parts() {
-        let evaluation = gradient_types::EvaluationId::now_v7();
-        let part = |walked, entry_point: DerivationId| RecordReport {
-            evaluation,
-            walked,
-            entry_points: vec![entry_point],
-            exec_entry_points: 1,
-            ..Default::default()
-        };
-        let (first, second) = (DerivationId::now_v7(), DerivationId::now_v7());
-
-        let merged = merge_record_reports(Some(part(3, first)), part(4, second));
-
-        assert_eq!(
-            merged,
-            RecordReport {
-                evaluation,
-                walked: 7,
-                entry_points: vec![first, second],
-                exec_entry_points: 2,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn next_record_row_budget_follows_the_record_transaction_time() {
-        let ms = Duration::from_millis;
-        let cases = [
-            ((500, 500, ms(50)), 625),
-            ((500, 500, ms(450)), 250),
-            ((500, 120, ms(50)), 500),
-            ((100, 100, Duration::from_secs(2)), 100),
-            ((5000, 5000, ms(10)), 5000),
-        ];
-
-        for ((current, rows, elapsed), expected) in cases {
-            assert_eq!(
-                next_row_budget(current, rows, elapsed),
-                expected,
-                "budget {current}, rows {rows}, {elapsed:?}"
-            );
-        }
     }
 
     #[test]

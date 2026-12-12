@@ -169,7 +169,7 @@ async fn open_second_transaction_and_lock_derivation_build_row(
     holder
 }
 
-fn entry_point(path: &str, output: &str, attr: &str) -> DiscoveredDerivation {
+pub(super) fn entry_point(path: &str, output: &str, attr: &str) -> DiscoveredDerivation {
     with_attr(with_output(drv(path, &[]), output), attr)
 }
 
@@ -1630,7 +1630,7 @@ async fn failed_commit_of_finished_evaluation_sends_no_signature_sweep_wake() {
 }
 
 #[tokio::test]
-async fn test_evaluation_batch_and_other_foreground_messages_queued_in_mailbox_after_maintenance_messages_get_replies_before_any_maintenance_reply()
+async fn test_evaluation_batch_and_hits_queued_in_mailbox_after_maintenance_messages_get_replies_before_gc_and_consistency_check()
  {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
@@ -1680,11 +1680,12 @@ async fn test_evaluation_batch_and_other_foreground_messages_queued_in_mailbox_a
     }));
     let order: Vec<&str> = replies.collect().await;
 
+    let position = |label: &str| order.iter().position(|seen| *seen == label).unwrap();
     assert!(
-        order[..2]
+        ["gc", "check"]
             .iter()
-            .all(|label| ["record", "hits"].contains(label)),
-        "All foreground replies need to arrive before any maintenance reply. The actual order was {order:?}."
+            .all(|gated| position(gated) > position("record").max(position("hits"))),
+        "The record and hits replies need to arrive before the gc and check replies. The actual order was {order:?}."
     );
     case.finish().await;
 }
@@ -1749,7 +1750,7 @@ const BUILD_ATTEMPT_WRITE_TRANSACTION_TRIGGER_SQL: &str = "
         FOR EACH ROW EXECUTE FUNCTION note_transaction();
 ";
 
-fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape {
+pub(super) fn building_with_open_dispatch(shape: Shape, path: &str, output: &str) -> Shape {
     shape
         .derivation(path)
         .walked()
@@ -2170,7 +2171,12 @@ const NOTE_STATEMENTS: &str = "
         FOR EACH STATEMENT EXECUTE FUNCTION note_statement('derivation_build');
 ";
 
-async fn output_report(case: &Case, path: &str, output: &str, name: &str) -> QueuedBuildOutput {
+pub(super) async fn output_report(
+    case: &Case,
+    path: &str,
+    output: &str,
+    name: &str,
+) -> QueuedBuildOutput {
     QueuedBuildOutput {
         shared_build: case.sb(path).await.id,
         dispatched_job: case.open_assignment(path).await.expect("a dispatch").id,

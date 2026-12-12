@@ -136,6 +136,7 @@ pub async fn complete_builds(
     }
 
     let now = gradient_types::now();
+    let _candidates = lock_shared_builds(txn, derivations).await?;
     let moved_shared_builds = finish_builds(txn, derivations, set, now).await?;
     if moved_shared_builds.is_empty() {
         return Ok(Default::default());
