@@ -38,6 +38,7 @@ in {
     ./exec-vm.nix
     ./exec-host.nix
     ./reverse-proxy.nix
+    (lib.mkRemovedOptionModule [ "services" "gradient" "worker" "exec" "noSwap" ] "Swap is off by default now. Set `services.gradient.worker.exec.useSwap` to let guest and worker services use swap.")
   ];
 
   config = lib.mkIf cfg.enable {
@@ -67,10 +68,6 @@ in {
           group = "gradient-worker";
           mode = "0750";
         };
-      };
-
-      slices = lib.mkIf cfg.exec.noSwap {
-        gradient-guests.sliceConfig.MemorySwapMax = 0;
       };
 
       services = {
@@ -115,7 +112,7 @@ in {
             RestartSec = 10;
             KillMode = "mixed";
             LimitNOFILE = 65535;
-            MemorySwapMax = lib.mkIf cfg.exec.noSwap 0;
+            MemorySwapMax = lib.mkIf (!cfg.exec.useSwap) 0;
             RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_NETLINK" "AF_UNIX" ];
             RestrictNamespaces = true;
             RestrictRealtime = true;

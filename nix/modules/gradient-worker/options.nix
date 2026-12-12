@@ -66,13 +66,13 @@ in {
         '';
       };
 
-      noSwap = lib.mkOption {
+      useSwap = lib.mkOption {
         type = lib.types.bool;
         default = false;
         description = ''
-          Whether to keep the worker service and `gradient-guests.slice` out of swap. Guest
-          memory and the secrets in it then stay in RAM. Under memory pressure the kernel kills
-          guests and worker processes instead of swapping them out.
+          Whether to use swap for the worker service and the guests in `gradient-guests.slice`.
+          Swapped guests and evaluations run slower. Swap can write secrets in guest memory to
+          disk. The kernel can kill guests and evaluations under memory pressure without swap.
         '';
       };
 
