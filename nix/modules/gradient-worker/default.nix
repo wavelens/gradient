@@ -6,7 +6,7 @@
 
 { lib, pkgs, config, ... }: let
   cfg = config.services.gradient.worker;
-  exec = cfg.exec;
+  inherit (cfg) exec;
 
   sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
 
