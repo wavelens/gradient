@@ -8,7 +8,7 @@ use crate::DbContext;
 use crate::scheduling::assignment_record::abandon_open_assignments;
 use crate::scheduling::build_attempt::latest_attempts;
 use crate::sql::StatusWrite;
-use crate::status::logging::{PhaseSubjectKind, record_phase_events};
+use crate::status::logging::record_phase_events_for_build_workers;
 use crate::status::{TransitionChange, emit_transition_effects, enqueue_log_finalize};
 use chrono::NaiveDateTime;
 use gradient_entity::build::BuildStatus;
@@ -24,15 +24,16 @@ INSERT INTO dispatched_job
     (id, kind, evaluation_id, project, task, worker_id, worker_connection, job_id, score, queued_at, ready_at,
      dispatched_at, score_breakdown, worker_context, job_context, instance_context, created_at,
      missing_nar_size, missing_count, dependency_count)
-SELECT p.id, p.kind, p.evaluation_id, p.project, p.task, $2, $3, p.job_id, p.score, p.queued_at, p.ready_at,
-       $4, coalesce(p.score_breakdown, 'null'::jsonb), coalesce(p.worker_context, 'null'::jsonb),
-       coalesce(p.job_context, 'null'::jsonb), p.instance_context -> 0, $4,
-       p.missing_nar_size, p.missing_count, p.dependency_count
+SELECT p.id, p.kind, p.evaluation_id, p.project, p.task, p.worker_id, p.worker_connection, p.job_id, p.score,
+       p.queued_at, p.ready_at, $2, coalesce(p.score_breakdown, 'null'::jsonb),
+       coalesce(p.worker_context, 'null'::jsonb), coalesce(p.job_context, 'null'::jsonb),
+       p.instance_context -> 0, $2, p.missing_nar_size, p.missing_count, p.dependency_count
 FROM jsonb_to_recordset($1::jsonb) AS p(
-    id uuid, derivation_build uuid, kind smallint, evaluation_id uuid, project uuid, task uuid, job_id text,
-    score double precision, queued_at timestamp, ready_at timestamp, score_breakdown jsonb,
-    worker_context jsonb, job_context jsonb, instance_context jsonb, missing_nar_size bigint,
-    missing_count integer, dependency_count integer, substitute boolean, output_names text[])
+    id uuid, derivation_build uuid, kind smallint, evaluation_id uuid, project uuid, task uuid,
+    worker_id text, worker_connection uuid, job_id text, score double precision, queued_at timestamp,
+    ready_at timestamp, score_breakdown jsonb, worker_context jsonb, job_context jsonb,
+    instance_context jsonb, missing_nar_size bigint, missing_count integer, dependency_count integer,
+    substitute boolean, output_names text[])
 JOIN derivation_build db ON db.id = p.derivation_build
 WHERE db.status = 1
   AND db.cache_available = p.substitute
@@ -42,14 +43,14 @@ WHERE db.status = 1
           AND o.name <> ALL(db.unneeded_outputs)
           AND o.name <> ALL(p.output_names)))
   AND NOT EXISTS (SELECT 1 FROM fleet_settings WHERE draining)
-  AND EXISTS (SELECT 1 FROM worker_connection wc WHERE wc.id = $3 AND wc.disconnected_at IS NULL)
+  AND EXISTS (
+        SELECT 1 FROM worker_connection wc
+        WHERE wc.id = p.worker_connection AND wc.disconnected_at IS NULL)
 ON CONFLICT (job_id) WHERE finished_at IS NULL DO NOTHING
 RETURNING id
 "#,
         params = [
-            Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "derivation_build": "00000000-0000-7000-8000-000000000002", "kind": 1, "evaluation_id": "00000000-0000-7000-8000-000000000003", "project": "00000000-0000-7000-8000-000000000004", "job_id": "build:00000000-0000-7000-8000-000000000002", "score": 0, "queued_at": "2026-01-01T00:00:00", "score_breakdown": {}, "worker_context": {}, "job_context": {}, "substitute": false, "output_names": []}]"#),
-            Text("worker"),
-            NewUuid,
+            Text(r#"[{"id": "00000000-0000-7000-8000-000000000001", "derivation_build": "00000000-0000-7000-8000-000000000002", "kind": 1, "evaluation_id": "00000000-0000-7000-8000-000000000003", "project": "00000000-0000-7000-8000-000000000004", "worker_id": "worker", "worker_connection": "00000000-0000-7000-8000-000000000005", "job_id": "build:00000000-0000-7000-8000-000000000002", "score": 0, "queued_at": "2026-01-01T00:00:00", "score_breakdown": {}, "worker_context": {}, "job_context": {}, "substitute": false, "output_names": []}]"#),
             Now,
         ];
 
@@ -109,62 +110,96 @@ pub enum BuildClaimResult {
     BuildAborted,
 }
 
-pub async fn claim_build_batch(
-    ctx: &DbContext,
-    worker_id: &str,
-    connection: WorkerConnectionId,
-    claims: &[BuildClaim],
-) -> Result<BatchClaimResult, DbErr> {
-    if claims.is_empty() {
-        return Ok(BatchClaimResult {
-            results: Vec::new(),
-        });
-    }
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerClaims<'a> {
+    pub worker_id: &'a str,
+    pub connection: WorkerConnectionId,
+    pub claims: &'a [BuildClaim],
+}
 
-    let now = gradient_types::now();
-    let won_dispatch_ids =
-        insert_dispatched_jobs(&ctx.worker_db, worker_id, connection, claims, now).await?;
-    start_claimed_builds(ctx, worker_id, claims, &won_dispatch_ids, now).await
+struct WorkerBuildClaim<'a> {
+    worker_id: &'a str,
+    connection: WorkerConnectionId,
+    claim: &'a BuildClaim,
+}
+
+pub async fn claim_builds_for_workers(
+    ctx: &DbContext,
+    workers: &[WorkerClaims<'_>],
+) -> Result<Vec<BatchClaimResult>, DbErr> {
+    let claims: Vec<WorkerBuildClaim> = workers
+        .iter()
+        .flat_map(|worker| {
+            worker.claims.iter().map(|claim| WorkerBuildClaim {
+                worker_id: worker.worker_id,
+                connection: worker.connection,
+                claim,
+            })
+        })
+        .collect();
+    let results = if claims.is_empty() {
+        Vec::new()
+    } else {
+        let now = gradient_types::now();
+        let won_dispatch_ids = insert_dispatched_jobs(&ctx.worker_db, &claims, now).await?;
+        start_claimed_builds(ctx, &claims, &won_dispatch_ids, now).await?
+    };
+
+    let mut results = results.into_iter();
+    Ok(workers
+        .iter()
+        .map(|worker| BatchClaimResult {
+            results: results.by_ref().take(worker.claims.len()).collect(),
+        })
+        .collect())
 }
 
 async fn start_claimed_builds(
     ctx: &DbContext,
-    worker_id: &str,
-    claims: &[BuildClaim],
+    claims: &[WorkerBuildClaim<'_>],
     won_dispatch_ids: &HashSet<DispatchedJobId>,
     now: NaiveDateTime,
-) -> Result<BatchClaimResult, DbErr> {
+) -> Result<Vec<BuildClaimResult>, DbErr> {
     let db = &ctx.worker_db;
-    let won: Vec<&BuildClaim> = claims
+    let won: Vec<(&str, &BuildClaim)> = claims
         .iter()
-        .filter(|claim| won_dispatch_ids.contains(&claim.dispatch_row.id))
+        .filter(|worker_claim| won_dispatch_ids.contains(&worker_claim.claim.dispatch_row.id))
+        .map(|worker_claim| (worker_claim.worker_id, worker_claim.claim))
         .collect();
-    let won_build_ids: Vec<DerivationBuildId> =
-        won.iter().map(|claim| claim.derivation_build).collect();
+    let won_build_ids: Vec<DerivationBuildId> = won
+        .iter()
+        .map(|(_, claim)| claim.derivation_build)
+        .collect();
     let moved = mark_queued_builds_building(db, &won_build_ids, now).await?;
     let moved_builds: HashSet<DerivationBuildId> = moved.iter().map(|&(build, _)| build).collect();
-    let (started, stale): (Vec<&BuildClaim>, Vec<&BuildClaim>) = won
+    let (started, stale): (Vec<_>, Vec<_>) = won
         .into_iter()
-        .partition(|claim| moved_builds.contains(&claim.derivation_build));
+        .partition(|(_, claim)| moved_builds.contains(&claim.derivation_build));
     if !started.is_empty() {
-        record_claims_that_started_building(ctx, worker_id, &started, &moved, now).await?;
+        record_claims_that_started_building(ctx, &started, &moved, now).await?;
     }
-    let stale_dispatch_ids: Vec<DispatchedJobId> =
-        stale.iter().map(|claim| claim.dispatch_row.id).collect();
+    let stale_dispatch_ids: Vec<DispatchedJobId> = stale
+        .iter()
+        .map(|(_, claim)| claim.dispatch_row.id)
+        .collect();
     abandon_open_assignments(db, &stale_dispatch_ids).await?;
 
-    let started_dispatch_ids: HashSet<DispatchedJobId> =
-        started.iter().map(|claim| claim.dispatch_row.id).collect();
+    let started_dispatch_ids: HashSet<DispatchedJobId> = started
+        .iter()
+        .map(|(_, claim)| claim.dispatch_row.id)
+        .collect();
     let unstarted_build_ids: Vec<DerivationBuildId> = claims
         .iter()
+        .map(|worker_claim| worker_claim.claim)
         .filter(|claim| !started_dispatch_ids.contains(&claim.dispatch_row.id))
         .map(|claim| claim.derivation_build)
         .collect();
     let aborted = aborted_derivation_build_ids(db, &unstarted_build_ids).await?;
 
-    let results = claims
+    Ok(claims
         .iter()
-        .map(|claim| {
+        .map(|worker_claim| {
+            let claim = worker_claim.claim;
             if started_dispatch_ids.contains(&claim.dispatch_row.id) {
                 BuildClaimResult::Claimed
             } else if aborted.contains(&claim.derivation_build) {
@@ -173,24 +208,23 @@ async fn start_claimed_builds(
                 BuildClaimResult::ClaimRejected
             }
         })
-        .collect();
-    Ok(BatchClaimResult { results })
+        .collect())
 }
 
 pub(crate) async fn record_claims_that_started_building(
     ctx: &DbContext,
-    worker_id: &str,
-    started: &[&BuildClaim],
+    started_by_worker: &[(&str, &BuildClaim)],
     moved: &[(DerivationBuildId, DerivationId)],
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
     let db = &ctx.worker_db;
+    let started: Vec<&BuildClaim> = started_by_worker.iter().map(|(_, claim)| *claim).collect();
     let started_build_ids: Vec<DerivationBuildId> =
         started.iter().map(|claim| claim.derivation_build).collect();
-    let inserted = insert_claimed_build_jobs(db, started, now).await?;
+    let inserted = insert_claimed_build_jobs(db, &started, now).await?;
     ctx.request_signature_sweep_to_check_parent_build_derivations(inserted);
     let superseded = latest_attempts(db, &started_build_ids).await?;
-    insert_build_attempts(db, started, now).await?;
+    insert_build_attempts(db, &started, now).await?;
     enqueue_log_finalize(db, superseded.into_values().map(|attempt| attempt.id)).await?;
 
     let changes: Vec<TransitionChange> = moved
@@ -202,22 +236,24 @@ pub(crate) async fn record_claims_that_started_building(
         })
         .collect();
     emit_transition_effects(ctx, &changes).await?;
-    let moved_ids: Vec<Uuid> = moved.iter().map(|(build, _)| build.into_inner()).collect();
-    record_phase_events(
+    let started_builds_by_worker: Vec<(Uuid, &str)> = started_by_worker
+        .iter()
+        .map(|(worker_id, claim)| (claim.derivation_build.into_inner(), *worker_id))
+        .collect();
+    record_phase_events_for_build_workers(
         db,
-        PhaseSubjectKind::Build,
-        &moved_ids,
+        &started_builds_by_worker,
         i16::from(BuildStatus::Building),
-        Some(worker_id),
         now,
     )
     .await
 }
 
-fn claims_to_json(claims: &[BuildClaim]) -> String {
+fn claims_to_json(claims: &[WorkerBuildClaim<'_>]) -> String {
     let rows = claims
         .iter()
-        .map(|claim| {
+        .map(|worker_claim| {
+            let claim = worker_claim.claim;
             let row = &claim.dispatch_row;
             serde_json::json!({
                 "id": row.id,
@@ -226,6 +262,8 @@ fn claims_to_json(claims: &[BuildClaim]) -> String {
                 "evaluation_id": row.evaluation_id,
                 "project": row.project,
                 "task": row.task,
+                "worker_id": worker_claim.worker_id,
+                "worker_connection": worker_claim.connection,
                 "job_id": row.job_id,
                 "score": row.score,
                 "queued_at": row.queued_at,
@@ -249,17 +287,12 @@ fn claims_to_json(claims: &[BuildClaim]) -> String {
 
 async fn insert_dispatched_jobs(
     db: &impl ConnectionTrait,
-    worker_id: &str,
-    connection: WorkerConnectionId,
-    claims: &[BuildClaim],
+    claims: &[WorkerBuildClaim<'_>],
     now: NaiveDateTime,
 ) -> Result<HashSet<DispatchedJobId>, DbErr> {
-    db.query_all_raw(CLAIM_BUILD_BATCH_DISPATCH_ROWS.bind([
-        claims_to_json(claims).into(),
-        worker_id.into(),
-        connection.into_inner().into(),
-        now.into(),
-    ]))
+    db.query_all_raw(
+        CLAIM_BUILD_BATCH_DISPATCH_ROWS.bind([claims_to_json(claims).into(), now.into()]),
+    )
     .await?
     .iter()
     .map(|row| row.try_get::<Uuid>("", "id").map(DispatchedJobId::new))
@@ -384,8 +417,8 @@ mod tests {
     use gradient_fixtures::shape::{build_assignment, shape};
     use sea_orm::sea_query::Expr;
     use sea_orm::{
-        ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-        IntoActiveModel, QueryFilter,
+        ActiveModelTrait, ColumnTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+        EntityTrait, IntoActiveModel, QueryFilter, Statement,
     };
     use std::sync::{Arc, Mutex};
 
@@ -414,18 +447,170 @@ mod tests {
         }
     }
 
+    async fn claim_builds_for_w1(
+        ctx: &DbContext,
+        connection: WorkerConnectionId,
+        claims: &[BuildClaim],
+    ) -> Vec<BuildClaimResult> {
+        let worker = WorkerClaims {
+            worker_id: "w1",
+            connection,
+            claims,
+        };
+        let mut results = claim_builds_for_workers(ctx, &[worker])
+            .await
+            .expect("Run the claim.");
+        results.pop().expect("One result per worker.").results
+    }
+
     async fn claim(
         db: &DatabaseConnection,
         connection: WorkerConnectionId,
         claims: &[BuildClaim],
     ) -> Vec<BuildClaimResult> {
         in_one_transaction(db, async |ctx, _| {
-            claim_build_batch(ctx, "w1", connection, claims)
-                .await
-                .expect("Run the claim.")
-                .results
+            claim_builds_for_w1(ctx, connection, claims).await
         })
         .await
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The test can compare rows with SQL that the entities don't cover."
+    )]
+    async fn read_claim_rows(transaction: &DatabaseTransaction) -> Vec<String> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT concat_ws(' ', id, worker_id, worker_connection, job_id, finished_at IS NULL) AS row FROM dispatched_job ORDER BY 1",
+            "SELECT concat_ws(' ', derivation_build, dispatched_job, substitute, outcome) AS row FROM build_attempt ORDER BY 1",
+            "SELECT concat_ws(' ', id, status, dispatched_at IS NOT NULL) AS row FROM derivation_build ORDER BY 1",
+            "SELECT concat_ws(' ', subject_id, phase, worker_id) AS row FROM phase_event ORDER BY 1",
+        ] {
+            let found = transaction
+                .query_all_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+                .await
+                .expect("Read the claimed rows.");
+            rows.extend(
+                found
+                    .iter()
+                    .map(|row| row.try_get::<String>("", "row").expect("A text row.")),
+            );
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn claims_of_two_workers_in_one_call_equal_two_calls() {
+        let evaluation = EvaluationId::now_v7();
+        let paths: Vec<String> = (0..4).map(path).collect();
+        let mut fixture = shape().evaluation(evaluation);
+        for (index, path) in paths.iter().enumerate() {
+            let status = if index == 3 {
+                BuildStatus::Aborted
+            } else {
+                BuildStatus::Queued
+            };
+            fixture = fixture.derivation(path).build_status(status);
+        }
+        let db = fixture.into_database().await;
+        let w1 = db.ensure_open_worker_connection_id("w1").await;
+        let w2 = db.ensure_open_worker_connection_id("w2").await;
+        let mut claims = Vec::new();
+        for path in &paths {
+            claims.push(claim_for(&db, evaluation, path, None).await);
+        }
+        let (of_w1, of_w2) = claims.split_at(2);
+        let workers = [
+            WorkerClaims {
+                worker_id: "w1",
+                connection: w1,
+                claims: of_w1,
+            },
+            WorkerClaims {
+                worker_id: "w2",
+                connection: w2,
+                claims: of_w2,
+            },
+        ];
+
+        let (in_one_call, rows_of_one_call) =
+            in_rolled_back_transaction(&db.connection(), async |ctx, transaction| {
+                let results = claim_builds_for_workers(ctx, &workers)
+                    .await
+                    .expect("Run the claims of both workers.");
+                (results, read_claim_rows(transaction).await)
+            })
+            .await;
+        let (in_two_calls, rows_of_two_calls) =
+            in_rolled_back_transaction(&db.connection(), async |ctx, transaction| {
+                let mut results = Vec::new();
+                for worker in &workers {
+                    results.extend(
+                        claim_builds_for_workers(ctx, std::slice::from_ref(worker))
+                            .await
+                            .expect("Run the claims of one worker."),
+                    );
+                }
+                (results, read_claim_rows(transaction).await)
+            })
+            .await;
+
+        assert_eq!(in_one_call, in_two_calls);
+        assert_eq!(rows_of_one_call, rows_of_two_calls);
+        assert_eq!(
+            in_one_call[1].results,
+            [BuildClaimResult::Claimed, BuildClaimResult::BuildAborted]
+        );
+        assert_eq!(rows_of_one_call.len(), 3 + 3 + 4 + 3);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn two_workers_claiming_one_build_in_one_call_start_it_once() {
+        let evaluation = EvaluationId::now_v7();
+        let build = path(1);
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&build)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let w1 = db.ensure_open_worker_connection_id("w1").await;
+        let w2 = db.ensure_open_worker_connection_id("w2").await;
+        let of_w1 = [claim_for(&db, evaluation, &build, None).await];
+        let of_w2 = [claim_for(&db, evaluation, &build, None).await];
+        let workers = [
+            WorkerClaims {
+                worker_id: "w1",
+                connection: w1,
+                claims: &of_w1,
+            },
+            WorkerClaims {
+                worker_id: "w2",
+                connection: w2,
+                claims: &of_w2,
+            },
+        ];
+
+        let results = in_one_transaction(&db.connection(), async |ctx, _| {
+            claim_builds_for_workers(ctx, &workers)
+                .await
+                .expect("Run the claims of both workers.")
+        })
+        .await;
+
+        let results: Vec<_> = results.into_iter().map(|batch| batch.results).collect();
+        assert_eq!(
+            results,
+            [
+                vec![BuildClaimResult::Claimed],
+                vec![BuildClaimResult::ClaimRejected]
+            ]
+        );
+        let conn = db.connection();
+        assert_eq!(count(&conn, "SELECT count(*) FROM dispatched_job").await, 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM build_attempt").await, 1);
+        db.finish().await;
     }
 
     async fn claim_again(
@@ -624,9 +809,18 @@ mod tests {
         ];
         let aborted_build = claims[1].derivation_build;
 
+        let claims: Vec<WorkerBuildClaim> = claims
+            .iter()
+            .map(|claim| WorkerBuildClaim {
+                worker_id: "w1",
+                connection,
+                claim,
+            })
+            .collect();
+
         let results = in_one_transaction(&db.connection(), async |ctx, _| {
             let now = gradient_types::now();
-            let won = insert_dispatched_jobs(&ctx.worker_db, "w1", connection, &claims, now)
+            let won = insert_dispatched_jobs(&ctx.worker_db, &claims, now)
                 .await
                 .expect("Insert the dispatch rows.");
             EDerivationBuild::update_many()
@@ -638,10 +832,9 @@ mod tests {
                 .exec(&ctx.worker_db)
                 .await
                 .expect("Abort the build.");
-            start_claimed_builds(ctx, "w1", &claims, &won, now)
+            start_claimed_builds(ctx, &claims, &won, now)
                 .await
                 .expect("Start the claimed builds.")
-                .results
         })
         .await;
 
@@ -813,10 +1006,7 @@ mod tests {
     ) -> bool {
         in_rolled_back_transaction(&db.connection(), async |ctx, transaction| {
             write_extra_case_state(transaction, row.state, claim, connection).await;
-            claim_build_batch(ctx, "w1", connection, std::slice::from_ref(claim))
-                .await
-                .expect("Run the batch claim.")
-                .results
+            claim_builds_for_w1(ctx, connection, std::slice::from_ref(claim)).await
                 == [BuildClaimResult::Claimed]
         })
         .await

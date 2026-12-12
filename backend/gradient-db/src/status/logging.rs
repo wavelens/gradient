@@ -118,10 +118,35 @@ pub async fn record_phase_events(
     worker_id: Option<&str>,
     at: chrono::NaiveDateTime,
 ) -> Result<(), sea_orm::DbErr> {
-    let insert_chunk = 65535 / gradient_entity::phase_event::Column::iter().count();
-    let rows: Vec<_> = subject_ids
+    let subjects: Vec<(uuid::Uuid, Option<&str>)> =
+        subject_ids.iter().map(|&id| (id, worker_id)).collect();
+    insert_phase_event_rows(db, subject_kind, &subjects, phase, at).await
+}
+
+pub async fn record_phase_events_for_build_workers(
+    db: &impl ConnectionTrait,
+    builds_by_worker: &[(uuid::Uuid, &str)],
+    phase: i16,
+    at: chrono::NaiveDateTime,
+) -> Result<(), sea_orm::DbErr> {
+    let subjects: Vec<(uuid::Uuid, Option<&str>)> = builds_by_worker
         .iter()
-        .map(|&subject_id| {
+        .map(|&(build, worker_id)| (build, Some(worker_id)))
+        .collect();
+    insert_phase_event_rows(db, PhaseSubjectKind::Build, &subjects, phase, at).await
+}
+
+async fn insert_phase_event_rows(
+    db: &impl ConnectionTrait,
+    subject_kind: PhaseSubjectKind,
+    subjects: &[(uuid::Uuid, Option<&str>)],
+    phase: i16,
+    at: chrono::NaiveDateTime,
+) -> Result<(), sea_orm::DbErr> {
+    let insert_chunk = 65535 / gradient_entity::phase_event::Column::iter().count();
+    let rows: Vec<_> = subjects
+        .iter()
+        .map(|&(subject_id, worker_id)| {
             gradient_entity::phase_event::Model {
                 id: gradient_entity::ids::PhaseEventId::now_v7(),
                 subject_kind,

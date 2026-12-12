@@ -24,7 +24,6 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait, QueryFilter,
     TransactionTrait,
 };
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 pub struct ClusterClaim {
@@ -101,30 +100,11 @@ async fn record_started_build_claims(
     (builds, moved): ClaimedBuildWork,
     now: NaiveDateTime,
 ) -> Result<(), DbErr> {
-    let mut started_claims_by_worker: BTreeMap<&str, Vec<&BuildClaim>> = BTreeMap::new();
-    for build in &builds {
-        started_claims_by_worker
-            .entry(build.dispatch_row.worker_id.as_str())
-            .or_default()
-            .push(build);
-    }
-    for (worker_id, started) in started_claims_by_worker {
-        let worker_started_builds_in_building: Vec<(DerivationBuildId, DerivationId)> = moved
-            .iter()
-            .filter(|(build, _)| started.iter().any(|claim| claim.derivation_build == *build))
-            .copied()
-            .collect();
-        record_claims_that_started_building(
-            ctx,
-            worker_id,
-            &started,
-            &worker_started_builds_in_building,
-            now,
-        )
-        .await?;
-    }
-
-    Ok(())
+    let started_by_worker: Vec<(&str, &BuildClaim)> = builds
+        .iter()
+        .map(|build| (build.dispatch_row.worker_id.as_str(), build))
+        .collect();
+    record_claims_that_started_building(ctx, &started_by_worker, &moved, now).await
 }
 
 async fn inserted(txn: &DatabaseTransaction, insert: InsertStatement) -> Result<bool, DbErr> {

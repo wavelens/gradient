@@ -45,7 +45,10 @@ use super::{
     chain, drv, nar, reported_output, together, transactions_writing, walked_a_above_a_stub,
     with_attr, with_output, with_references,
 };
-use crate::messages::{GcRequest, NarCommit, QueuedBuildOutput, RequeueScope, Transition};
+use crate::messages::{
+    BuildClaimResult, BuildCompleted, GcRequest, NarCommit, QueuedBuildOutput, RequeueScope,
+    Transition,
+};
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
     DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
@@ -1846,6 +1849,163 @@ async fn m15_an_output_report_of_a_closed_dispatch_is_ignored() {
         attempts.iter().all(|a| a.outputs_reported_at.is_none()),
         "{attempts:?}"
     );
+    case.finish().await;
+}
+
+const NOTE_BUILD_WRITES: &str = "
+    CREATE TRIGGER note_build_attempt_update AFTER UPDATE ON build_attempt
+        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
+    CREATE TRIGGER note_dispatched_job_update AFTER UPDATE ON dispatched_job
+        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
+    CREATE TRIGGER note_cached_path_insert AFTER INSERT ON cached_path
+        FOR EACH ROW EXECUTE FUNCTION note_transaction('build_write');
+";
+
+fn queued_build(shape: Shape, path: &str, output: &str) -> Shape {
+    shape
+        .derivation(path)
+        .walked()
+        .entry_point(path)
+        .job()
+        .probed()
+        .drv_cached()
+        .output(output)
+        .build_status(BuildStatus::Queued)
+}
+
+#[tokio::test]
+async fn m_claims_of_three_workers_queued_together_commit_in_one_transaction() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(queued_build(queued_build(chain(e1), C, C_OUT), D, D_OUT)).await;
+    let mut connections = Vec::new();
+    let mut claims = Vec::new();
+    for (worker, path) in [("w1", B), ("w2", C), ("w3", D)] {
+        connections.push(case.db.ensure_open_worker_connection_id(worker).await);
+        claims.push(vec![case.make_build_claim(e1, path, None).await]);
+    }
+    case.sql(NOTE_TRANSACTIONS).await;
+    let (third, second, first) = (claims.pop(), claims.pop(), claims.pop());
+
+    let (first, second, third) = tokio::join!(
+        case.graph
+            .claim_build_batch("w1", connections[0], first.expect("claims of w1")),
+        case.graph
+            .claim_build_batch("w2", connections[1], second.expect("claims of w2")),
+        case.graph
+            .claim_build_batch("w3", connections[2], third.expect("claims of w3")),
+    );
+
+    for (worker, result) in [("w1", first), ("w2", second), ("w3", third)] {
+        let results = result.expect("the claim batch is written").results;
+        assert_eq!(results, [BuildClaimResult::Claimed], "claims of {worker}");
+    }
+    for (worker, path) in [("w1", B), ("w2", C), ("w3", D)] {
+        let assignment = case.open_assignment(path).await.expect("an open dispatch");
+        assert_eq!(assignment.worker_id, worker, "worker of {path}");
+    }
+    let transactions: BTreeSet<String> = transactions_writing(&case, "dispatched_job")
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(transactions.len(), 1, "transactions writing dispatched_job");
+    case.zero_drift("after the flush").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m_an_output_report_a_nar_commit_and_a_completion_in_one_flush_commit_once() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        chain(e1)
+            .derivation(B)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .open_assignment(),
+    )
+    .await;
+    let commit = NarCommit {
+        producer: case.make_worker_producer_for_evaluation_project(e1).await,
+        ..nar(B_OUT, "b")
+    };
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    let shared_build = case.sb(B).await.id;
+    let dispatched_job = case.open_assignment(B).await.expect("a dispatch").id;
+    let report = QueuedBuildOutput {
+        shared_build,
+        dispatched_job,
+        outputs: vec![reported_output(B_OUT, "b")],
+        metrics: None,
+        substituted: false,
+    };
+    let completed = BuildCompleted {
+        shared_build,
+        dispatched_job,
+        received_at: gradient_types::now(),
+    };
+    case.sql(NOTE_TRANSACTIONS).await;
+    case.sql(NOTE_BUILD_WRITES).await;
+
+    let (reported, committed, finished) = tokio::join!(
+        case.graph.queue_build_output(report),
+        case.graph.commit_nar(commit),
+        case.graph.queue_build_result(completed),
+    );
+
+    reported.expect("the build output report is written");
+    committed.expect("the NAR is committed");
+    finished.expect("the completion is written");
+    assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
+    assert_eq!(case.status(A).await, BuildStatus::Queued, "sb(A)");
+    let transactions: BTreeSet<String> = transactions_writing(&case, "build_write")
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(transactions.len(), 1, "transactions writing the build");
+    case.zero_drift("after the flush").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn m_a_failing_claim_batch_does_not_undo_the_output_reports_of_the_same_flush() {
+    let e1 = EvaluationId::now_v7();
+    let building = building_with_open_dispatch(
+        shape()
+            .evaluation(e1)
+            .evaluation_status(EvaluationStatus::Building),
+        B,
+        B_OUT,
+    )
+    .cached_output(B);
+    let case = Case::start(queued_build(queued_build(building, C, C_OUT), D, D_OUT)).await;
+    let open_of_b = case.open_assignment(B).await.expect("a dispatch");
+    let report = QueuedBuildOutput {
+        shared_build: case.sb(B).await.id,
+        dispatched_job: open_of_b.id,
+        outputs: vec![reported_output(B_OUT, "b")],
+        metrics: None,
+        substituted: false,
+    };
+    let good = case.make_build_claim(e1, C, None).await;
+    let mut failing = case.make_build_claim(e1, D, None).await;
+    failing.dispatch_row.id = open_of_b.id;
+    let (w1, w2) = (
+        case.db.ensure_open_worker_connection_id("w1").await,
+        case.db.ensure_open_worker_connection_id("w2").await,
+    );
+
+    let (good, failing, reported) = tokio::join!(
+        case.graph.claim_build_batch("w1", w1, vec![good]),
+        case.graph.claim_build_batch("w2", w2, vec![failing]),
+        case.graph.queue_build_output(report),
+    );
+
+    let good = good.expect("the claims of w1 are written").results;
+    assert_eq!(good, [BuildClaimResult::Claimed], "claims of w1");
+    assert!(failing.is_err(), "w2 gets the error: {failing:?}");
+    reported.expect("the build output report is written");
+    assert_eq!(case.status(B).await, BuildStatus::Completed, "sb(B)");
+    assert_eq!(case.status(C).await, BuildStatus::Building, "sb(C)");
+    assert_eq!(case.status(D).await, BuildStatus::Queued, "sb(D)");
     case.finish().await;
 }
 

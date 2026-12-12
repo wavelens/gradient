@@ -5,6 +5,7 @@
  */
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
@@ -17,7 +18,7 @@ use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
 use gradient_db::graph::repair::{
     RepairReport, RepairScope, RepairStep, log_repair_progress, next_repair_step,
 };
-use gradient_db::scheduling::build_claim::claim_build_batch;
+use gradient_db::scheduling::build_claim::{WorkerClaims, claim_builds_for_workers};
 use gradient_db::scheduling::cluster::claim_cluster;
 use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
@@ -69,6 +70,7 @@ const GRAPH_TX_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const RECORD_ROW_BUDGET: usize = 5000;
 pub const NAR_COMMIT_BUDGET: usize = 128;
 pub const NAR_FLUSH_TIME: Duration = Duration::from_millis(100);
+pub const FLUSH_TRANSACTION_KIND: &str = "build_flush";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
@@ -216,6 +218,7 @@ pub struct GraphState {
     build_starts: Vec<BuildStart>,
     queued_shared_build_ids: Vec<DerivationBuildId>,
     queued_derivation_closure_sizes: Vec<(DerivationId, i64)>,
+    queued_claims: Vec<(QueuedClaim, Reply<BatchClaimResult>)>,
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
@@ -274,6 +277,7 @@ impl Actor for GraphWriter {
             build_starts: Vec::new(),
             queued_shared_build_ids: Vec::new(),
             queued_derivation_closure_sizes: Vec::new(),
+            queued_claims: Vec::new(),
             build_outputs: Vec::new(),
             build_completions: Vec::new(),
             flush_pending: false,
@@ -419,18 +423,16 @@ fn handle_graph_message(
                 claims,
                 reply,
             } => {
-                commit_queued_ready_stamps_and_closure_sizes(st).await;
-                let (worker_id, claims) = (worker_id.as_str(), claims.as_slice());
-                let limits = GraphWriterTransactionLimits::for_message_kind("claim_build_batch");
-                let result = transact(&st.ctx, limits, move |scoped| async move {
-                    Ok(claim_build_batch(&scoped, worker_id, connection, claims).await?)
-                })
-                .await;
-                st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-                let _ = reply.send(result);
+                let claim = QueuedClaim {
+                    worker_id,
+                    connection,
+                    claims,
+                };
+                st.queued_claims.push((claim, reply));
+                queue_flush(&myself, st).await;
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
-                commit_queued_ready_stamps_and_closure_sizes(st).await;
+                write_queued_build_work(&myself, st).await;
                 let claim = &claim;
                 let limits = GraphWriterTransactionLimits::for_message_kind("claim_cluster");
                 let result = transact(&st.ctx, limits, move |scoped| async move {
@@ -666,6 +668,7 @@ fn ask_probe(st: &GraphState, result: anyhow::Result<Vec<DerivationId>>) -> anyh
 async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if st.queued_rows >= RECORD_ROW_BUDGET
         || st.nars.len() >= NAR_COMMIT_BUDGET
+        || st.queued_claims.len() >= NAR_COMMIT_BUDGET
         || st.build_outputs.len() >= NAR_COMMIT_BUDGET
         || st.build_completions.len() >= NAR_COMMIT_BUDGET
     {
@@ -676,28 +679,10 @@ async fn queue_flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(batches = st.queued.len(), rows = st.queued_rows, nars = st.nars.len()))]
+#[tracing::instrument(level = "debug", skip_all, fields(batches = st.queued.len(), rows = st.queued_rows, nars = st.nars.len(), claims = st.queued_claims.len()))]
 async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.queued.is_empty()
-        && st.queued_upstream_probe_answers.is_empty()
-        && st.nars.is_empty()
-        && st.build_starts.is_empty()
-        && st.build_outputs.is_empty()
-        && st.build_completions.is_empty()
-        && st.queued_shared_build_ids.is_empty()
-        && st.queued_derivation_closure_sizes.is_empty()
-    {
-        return;
-    }
-
-    commit_queued_ready_stamps_and_closure_sizes(st).await;
-    flush_queued_build_contexts(st).await;
-
     let groups = merge_queued(std::mem::take(&mut st.queued));
     let probe_answers = std::mem::take(&mut st.queued_upstream_probe_answers);
-    let build_output_reports = std::mem::take(&mut st.build_outputs);
-    let commits = std::mem::take(&mut st.nars);
-    let job_completed_reports = std::mem::take(&mut st.build_completions);
     st.queued_rows = 0;
     for (group, replies) in groups {
         write_record_batch_group_in_own_transaction(myself, st, group, replies).await;
@@ -705,15 +690,369 @@ async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     if !probe_answers.is_empty() {
         write_queued_probe_answers_in_one_transaction_and_reply(st, probe_answers).await;
     }
-    if !build_output_reports.is_empty() {
-        write_queued_build_reports_and_check_completion(st, build_output_reports).await;
+    write_queued_build_work(myself, st).await;
+}
+
+struct QueuedClaim {
+    worker_id: String,
+    connection: WorkerConnectionId,
+    claims: Vec<BuildClaim>,
+}
+
+struct FlushBuildWork {
+    build_starts: Vec<BuildStart>,
+    shared_build_ids: Vec<DerivationBuildId>,
+    derivation_closure_sizes: Vec<(DerivationId, i64)>,
+    claims: Vec<QueuedClaim>,
+    build_outputs: Vec<QueuedBuildOutput>,
+    nars: Vec<NarCommit>,
+    build_completions: Vec<BuildCompleted>,
+}
+
+struct FlushReplyChannels {
+    claims: Vec<Reply<BatchClaimResult>>,
+    build_outputs: Vec<Reply<BuildOutputReportReply>>,
+    nars: Vec<Reply<NarCommitted>>,
+    build_completions: Vec<Reply<Option<SubstituteLog>>>,
+}
+
+type CommitOutcomesWithLogs = (Vec<anyhow::Result<NarCommitted>>, Vec<Vec<SubstituteLog>>);
+
+struct FlushStepResults {
+    build_contexts: anyhow::Result<()>,
+    ready_stamps: anyhow::Result<()>,
+    claims: Vec<anyhow::Result<BatchClaimResult>>,
+    build_outputs: anyhow::Result<Vec<BuildOutputReportReply>>,
+    nars: anyhow::Result<CommitOutcomesWithLogs>,
+    build_completions: anyhow::Result<Vec<SubstituteLog>>,
+}
+
+impl FlushBuildWork {
+    fn take_build_work(st: &mut GraphState) -> (Self, FlushReplyChannels) {
+        let (claims, claim_replies) = std::mem::take(&mut st.queued_claims).into_iter().unzip();
+        let (build_outputs, build_output_replies) =
+            std::mem::take(&mut st.build_outputs).into_iter().unzip();
+        let (nars, nar_replies) = std::mem::take(&mut st.nars).into_iter().unzip();
+        let (build_completions, build_completion_replies) =
+            std::mem::take(&mut st.build_completions)
+                .into_iter()
+                .unzip();
+        let work = Self {
+            build_starts: std::mem::take(&mut st.build_starts),
+            shared_build_ids: std::mem::take(&mut st.queued_shared_build_ids),
+            derivation_closure_sizes: std::mem::take(&mut st.queued_derivation_closure_sizes),
+            claims,
+            build_outputs,
+            nars,
+            build_completions,
+        };
+        let replies = FlushReplyChannels {
+            claims: claim_replies,
+            build_outputs: build_output_replies,
+            nars: nar_replies,
+            build_completions: build_completion_replies,
+        };
+        (work, replies)
     }
-    if !commits.is_empty() {
-        commit_queued_nar_uploads(myself, st, commits).await;
+
+    fn has_ready_stamps_or_closure_sizes(&self) -> bool {
+        !self.shared_build_ids.is_empty() || !self.derivation_closure_sizes.is_empty()
     }
-    if !job_completed_reports.is_empty() {
-        commit_queued_job_completed_reports(st, job_completed_reports).await;
+
+    fn flush_step_queue_flags(&self) -> [(&'static str, bool); 6] {
+        [
+            ("build_context", !self.build_starts.is_empty()),
+            (
+                "ready_stamp_write",
+                self.has_ready_stamps_or_closure_sizes(),
+            ),
+            ("claim_build_batch", !self.claims.is_empty()),
+            ("build_output", !self.build_outputs.is_empty()),
+            ("commit_nar", !self.nars.is_empty()),
+            ("build_completed", !self.build_completions.is_empty()),
+        ]
     }
+}
+
+async fn write_queued_build_work(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
+    let (work, replies) = FlushBuildWork::take_build_work(st);
+    if !work
+        .flush_step_queue_flags()
+        .iter()
+        .any(|(_, has_work)| *has_work)
+    {
+        return;
+    }
+
+    // Demotion and garbage collection remove objects only inside this writer and so do the orphan pass of shard repair and deletion of unused uploads. So objects found here remain when commits write their keys into rows.
+    let existing_object_keys =
+        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &work.nars).await;
+    let flush_steps_time_ns = &AtomicU64::new(0);
+    let work_ref = &work;
+    let started = Instant::now();
+    let limits = GraphWriterTransactionLimits::for_message_kind(FLUSH_TRANSACTION_KIND);
+    let outcome = transact(&st.ctx, limits, move |scoped| async move {
+        run_flush_steps(&scoped, work_ref, existing_object_keys, flush_steps_time_ns).await
+    })
+    .await;
+    let steps_time = Duration::from_nanos(flush_steps_time_ns.load(Ordering::Relaxed));
+    STATS.record(
+        metric::GRAPH_TRANSACTION_MS,
+        FLUSH_TRANSACTION_KIND,
+        started.elapsed().saturating_sub(steps_time).as_secs_f64() * 1000.0,
+    );
+    st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    #[cfg(test)]
+    if outcome.is_ok() {
+        COMMITTED_MESSAGE_KINDS.with_borrow_mut(|kinds| {
+            if let Some(kinds) = kinds {
+                let steps = work.flush_step_queue_flags().into_iter();
+                kinds.extend(
+                    steps
+                        .filter(|(_, has_work)| *has_work)
+                        .map(|(kind, _)| kind),
+                );
+            }
+        });
+    }
+    replies.complete_flush(myself, st, work, outcome).await;
+}
+
+async fn run_flush_steps(
+    scoped: &DbContext,
+    work: &FlushBuildWork,
+    existing_object_keys: &HashSet<String>,
+    flush_steps_time_ns: &AtomicU64,
+) -> anyhow::Result<FlushStepResults> {
+    let build_contexts = run_flush_step_in_savepoint(
+        scoped,
+        "build_context",
+        flush_steps_time_ns,
+        !work.build_starts.is_empty(),
+        |inner| async move { flush_queued_build_contexts(&inner, &work.build_starts).await },
+    )
+    .await?;
+    let ready_stamps = run_flush_step_in_savepoint(
+        scoped,
+        "ready_stamp_write",
+        flush_steps_time_ns,
+        work.has_ready_stamps_or_closure_sizes(),
+        |inner| async move {
+            transition::ready(
+                &inner,
+                &work.shared_build_ids,
+                &work.derivation_closure_sizes,
+            )
+            .await
+        },
+    )
+    .await?;
+    let claims = run_flush_step_in_savepoint(
+        scoped,
+        "claim_build_batch",
+        flush_steps_time_ns,
+        !work.claims.is_empty(),
+        |inner| async move { claim_worker_build_batches(&inner, &work.claims).await },
+    )
+    .await?
+    .unwrap_or_else(|e| work.claims.iter().map(|_| Err(anyhow!("{e:#}"))).collect());
+    let build_outputs = run_flush_step_in_savepoint(
+        scoped,
+        "build_output",
+        flush_steps_time_ns,
+        !work.build_outputs.is_empty(),
+        |inner| async move {
+            write_queued_build_reports_and_check_completion(&inner, &work.build_outputs).await
+        },
+    )
+    .await?;
+    let nars = run_flush_step_in_savepoint(
+        scoped,
+        "commit_nar",
+        flush_steps_time_ns,
+        !work.nars.is_empty(),
+        |inner| async move {
+            let committed = commit_nars(&inner, &work.nars, existing_object_keys).await?;
+            let substitute_logs = claim_landed_paths(&inner, &work.nars, &committed).await?;
+            Ok((committed, substitute_logs))
+        },
+    )
+    .await?;
+    let build_completions = run_flush_step_in_savepoint(
+        scoped,
+        "build_completed",
+        flush_steps_time_ns,
+        !work.build_completions.is_empty(),
+        |inner| async move { commit_job_completed_reports(&inner, &work.build_completions).await },
+    )
+    .await?;
+
+    Ok(FlushStepResults {
+        build_contexts,
+        ready_stamps,
+        claims,
+        build_outputs,
+        nars,
+        build_completions,
+    })
+}
+
+async fn run_flush_step_in_savepoint<T, F, Fut>(
+    scoped: &DbContext,
+    step_kind: &'static str,
+    flush_steps_time_ns: &AtomicU64,
+    has_work: bool,
+    work: F,
+) -> anyhow::Result<anyhow::Result<T>>
+where
+    T: Default,
+    F: FnOnce(DbContext) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    if !has_work {
+        return Ok(Ok(T::default()));
+    }
+
+    let started = Instant::now();
+    let outcome = in_savepoint(scoped, work).await;
+    let elapsed = started.elapsed();
+    STATS.record(
+        metric::GRAPH_TRANSACTION_MS,
+        step_kind,
+        elapsed.as_secs_f64() * 1000.0,
+    );
+    flush_steps_time_ns.fetch_add(
+        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    escalate_retryable(outcome)
+}
+
+async fn claim_worker_build_batches(
+    scoped: &DbContext,
+    queued: &[QueuedClaim],
+) -> anyhow::Result<Vec<anyhow::Result<BatchClaimResult>>> {
+    let workers: Vec<WorkerClaims> = queued
+        .iter()
+        .map(|claim| WorkerClaims {
+            worker_id: &claim.worker_id,
+            connection: claim.connection,
+            claims: &claim.claims,
+        })
+        .collect();
+    let workers_ref = &workers;
+    let together = in_savepoint(scoped, |inner| async move {
+        Ok(claim_builds_for_workers(&inner, workers_ref).await?)
+    })
+    .await;
+    match escalate_retryable(together)? {
+        Ok(results) => return Ok(results.into_iter().map(Ok).collect()),
+        Err(e) => {
+            warn!(error = %e, workers = workers.len(), "The claims of several workers failed together. Each worker's claims now run on their own.")
+        }
+    }
+
+    let mut results = Vec::with_capacity(workers.len());
+    for worker in &workers {
+        let one = in_savepoint(scoped, |inner| async move {
+            let mut claimed =
+                claim_builds_for_workers(&inner, std::slice::from_ref(worker)).await?;
+            claimed
+                .pop()
+                .context("A claim for one worker returns exactly one result.")
+        })
+        .await;
+        results.push(escalate_retryable(one)?);
+    }
+    Ok(results)
+}
+
+impl FlushReplyChannels {
+    async fn complete_flush(
+        self,
+        myself: &ActorRef<GraphMsg>,
+        st: &mut GraphState,
+        work: FlushBuildWork,
+        outcome: anyhow::Result<FlushStepResults>,
+    ) {
+        let results = match outcome {
+            Ok(results) => results,
+            Err(e) => {
+                if !work.build_starts.is_empty() {
+                    warn_build_context_save_failure(&e);
+                }
+                if work.has_ready_stamps_or_closure_sizes() {
+                    warn_ready_times_not_saved(&e, work.shared_build_ids.len());
+                }
+                self.send_transaction_error(&e);
+                return;
+            }
+        };
+
+        if let Err(e) = &results.build_contexts {
+            warn_build_context_save_failure(e);
+        }
+        if let Err(e) = &results.ready_stamps {
+            warn_ready_times_not_saved(e, work.shared_build_ids.len());
+        }
+        for (reply, result) in self.claims.into_iter().zip(results.claims) {
+            let _ = reply.send(result);
+        }
+        send_results_to_replies(self.build_outputs, results.build_outputs);
+        complete_commit_batch(myself, st, work.nars, self.nars, results.nars).await;
+        match results.build_completions {
+            Ok(logs) => {
+                let mut substitute_logs_by_build_id: HashMap<_, _> = logs
+                    .into_iter()
+                    .map(|log| (log.shared_build, log))
+                    .collect();
+                for (report, reply) in work.build_completions.iter().zip(self.build_completions) {
+                    let _ =
+                        reply.send(Ok(substitute_logs_by_build_id.remove(&report.shared_build)));
+                }
+            }
+            Err(e) => send_error_to_replies(self.build_completions, &e),
+        }
+    }
+
+    fn send_transaction_error(self, e: &anyhow::Error) {
+        send_error_to_replies(self.claims, e);
+        send_error_to_replies(self.build_outputs, e);
+        send_error_to_replies(self.nars, e);
+        send_error_to_replies(self.build_completions, e);
+    }
+}
+
+fn send_results_to_replies<T>(replies: Vec<Reply<T>>, results: anyhow::Result<Vec<T>>) {
+    match results {
+        Ok(results) => {
+            for (reply, result) in replies.into_iter().zip(results) {
+                let _ = reply.send(Ok(result));
+            }
+        }
+        Err(e) => send_error_to_replies(replies, &e),
+    }
+}
+
+fn send_error_to_replies<T>(replies: Vec<Reply<T>>, e: &anyhow::Error) {
+    for reply in replies {
+        let _ = reply.send(Err(anyhow!("{e:#}")));
+    }
+}
+
+fn warn_build_context_save_failure(e: &anyhow::Error) {
+    warn!(
+        error = format!("{e:#}"),
+        "Failed to save the build context and substitute flag that workers sent with their Building updates. The build attempts keep the values from the claim."
+    );
+}
+
+fn warn_ready_times_not_saved(e: &anyhow::Error, builds: usize) {
+    warn!(
+        error = format!("{e:#}"),
+        builds,
+        "The graph writer cannot save the ready time of the admitted builds. The builds stay in the scheduler queue."
+    );
 }
 
 gradient_db::sql! {
@@ -726,68 +1065,31 @@ WHERE a.dispatched_job = v.dispatched_job AND a.outcome = 0
         params = [NewUuids(64), Texts("{}", 64), Bools(false, 64)];
 }
 
-async fn commit_queued_ready_stamps_and_closure_sizes(st: &mut GraphState) {
-    let shared_builds = std::mem::take(&mut st.queued_shared_build_ids);
-    let closure_sizes = std::mem::take(&mut st.queued_derivation_closure_sizes);
-    if shared_builds.is_empty() && closure_sizes.is_empty() {
-        return;
-    }
-
-    let (shared_builds, closure_sizes) = (&shared_builds, &closure_sizes);
-    let limits = GraphWriterTransactionLimits::for_message_kind("ready_stamp_write");
-    let result = transact(&st.ctx, limits, move |scoped| async move {
-        transition::ready(&scoped, shared_builds, closure_sizes).await
-    })
-    .await;
-    st.record(&result);
-    if let Err(e) = result {
-        warn!(
-            error = format!("{e:#}"),
-            builds = shared_builds.len(),
-            "The graph writer cannot save the ready time of the admitted builds. The builds stay in the scheduler queue."
-        );
-    }
-}
-
-async fn flush_queued_build_contexts(st: &mut GraphState) {
-    let queued_build_starts = std::mem::take(&mut st.build_starts);
-    if queued_build_starts.is_empty() {
-        return;
-    }
-
+async fn flush_queued_build_contexts(
+    scoped: &DbContext,
+    build_starts: &[BuildStart],
+) -> anyhow::Result<()> {
     let (dispatched_job_ids, (building_contexts, substitute_flags)): (
         Vec<uuid::Uuid>,
         (Vec<serde_json::Value>, Vec<bool>),
-    ) = queued_build_starts
-        .into_iter()
+    ) = build_starts
+        .iter()
         .map(|start| {
             (
                 start.dispatched_job.into_inner(),
-                (start.build_context, start.substitute),
+                (start.build_context.clone(), start.substitute),
             )
         })
         .unzip();
-    let build_attempt_update = &FLUSH_QUEUED_BUILD_CONTEXTS.bind([
-        dispatched_job_ids.into(),
-        building_contexts.into(),
-        substitute_flags.into(),
-    ]);
-    let limits = GraphWriterTransactionLimits::for_message_kind("build_context");
-    let result = transact(&st.ctx, limits, move |scoped| async move {
-        scoped
-            .worker_db
-            .execute_raw(build_attempt_update.clone())
-            .await?;
-        Ok(())
-    })
-    .await;
-    st.record(&result);
-    if let Err(e) = result {
-        warn!(
-            error = format!("{e:#}"),
-            "Failed to save the build context and substitute flag that workers sent with their Building updates. The build attempts keep the values from the claim."
-        );
-    }
+    scoped
+        .worker_db
+        .execute_raw(FLUSH_QUEUED_BUILD_CONTEXTS.bind([
+            dispatched_job_ids.into(),
+            building_contexts.into(),
+            substitute_flags.into(),
+        ]))
+        .await?;
+    Ok(())
 }
 
 async fn write_record_batch_group_in_own_transaction(
@@ -873,47 +1175,27 @@ async fn write_queued_probe_answers_in_one_transaction_and_reply(
 }
 
 async fn write_queued_build_reports_and_check_completion(
-    st: &GraphState,
-    queued: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
-) {
-    let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let reports_ref = &reports;
-    let limits = GraphWriterTransactionLimits::for_message_kind("build_output");
-    let result = transact(&st.ctx, limits, move |scoped| async move {
-        let written_build_id_pairs =
-            build_output::write_build_outputs(&scoped, reports_ref).await?;
-        let derivations: Vec<DerivationId> = written_build_id_pairs
-            .iter()
-            .map(|(_, derivation)| *derivation)
-            .collect();
-        let parents = find_startable_parent_builds(&scoped.worker_db, &derivations).await?;
-        let substitute_logs = complete_reported_builds(
-            &scoped,
-            &derivations,
-            CompletionCheckBuildSet::BuildsWithReportedOutputs,
-        )
-        .await?;
-        Ok(split_batch_result_into_replies(
-            reports_ref,
-            &written_build_id_pairs,
-            substitute_logs,
-            parents,
-        ))
-    })
-    .await;
-    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-    match result {
-        Ok(report_replies) => {
-            for (reply, report_reply) in replies.into_iter().zip(report_replies) {
-                let _ = reply.send(Ok(report_reply));
-            }
-        }
-        Err(e) => {
-            for reply in replies {
-                let _ = reply.send(Err(anyhow!("{e:#}")));
-            }
-        }
-    }
+    scoped: &DbContext,
+    reports: &[QueuedBuildOutput],
+) -> anyhow::Result<Vec<BuildOutputReportReply>> {
+    let written_build_id_pairs = build_output::write_build_outputs(scoped, reports).await?;
+    let derivations: Vec<DerivationId> = written_build_id_pairs
+        .iter()
+        .map(|(_, derivation)| *derivation)
+        .collect();
+    let parents = find_startable_parent_builds(&scoped.worker_db, &derivations).await?;
+    let substitute_logs = complete_reported_builds(
+        scoped,
+        &derivations,
+        CompletionCheckBuildSet::BuildsWithReportedOutputs,
+    )
+    .await?;
+    Ok(split_batch_result_into_replies(
+        reports,
+        &written_build_id_pairs,
+        substitute_logs,
+        parents,
+    ))
 }
 
 fn split_batch_result_into_replies(
@@ -977,36 +1259,6 @@ SELECT id FROM derivation_build WHERE id = ANY($1::uuid[]) AND status = 2
         params = [SharedBuildIds(64)];
 }
 
-async fn commit_queued_job_completed_reports(
-    st: &mut GraphState,
-    queued: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
-) {
-    let (reports, replies): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-    let reports_ref = &reports;
-    let limits = GraphWriterTransactionLimits::for_message_kind("build_completed");
-    let result = transact(&st.ctx, limits, move |scoped| async move {
-        commit_job_completed_reports(&scoped, reports_ref).await
-    })
-    .await;
-    st.record(&result.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-    match result {
-        Ok(logs) => {
-            let mut substitute_logs_by_build_id: HashMap<_, _> = logs
-                .into_iter()
-                .map(|log| (log.shared_build, log))
-                .collect();
-            for (report, reply) in reports.iter().zip(replies) {
-                let _ = reply.send(Ok(substitute_logs_by_build_id.remove(&report.shared_build)));
-            }
-        }
-        Err(e) => {
-            for reply in replies {
-                let _ = reply.send(Err(anyhow!("{e:#}")));
-            }
-        }
-    }
-}
-
 async fn commit_job_completed_reports(
     scoped: &DbContext,
     reports: &[BuildCompleted],
@@ -1064,26 +1316,13 @@ pub(crate) async fn complete_or_fail_shared_builds(
     Ok(substitute_logs)
 }
 
-async fn commit_queued_nar_uploads(
+async fn complete_commit_batch(
     myself: &ActorRef<GraphMsg>,
     st: &mut GraphState,
-    queued: Vec<(NarCommit, Reply<NarCommitted>)>,
+    commits: Vec<NarCommit>,
+    commit_replies: Vec<Reply<NarCommitted>>,
+    committed: anyhow::Result<CommitOutcomesWithLogs>,
 ) {
-    let (commits, commit_replies): (Vec<NarCommit>, Vec<Reply<NarCommitted>>) =
-        queued.into_iter().unzip();
-    // Demotion and garbage collection remove objects only inside this writer and so do the orphan pass of shard repair and deletion of unused uploads. So objects found here remain when commits write their keys into rows.
-    let existing_object_keys =
-        &nar::find_object_keys_in_storage_at_batch_start(&st.ctx, &commits).await;
-    let commits_ref = &commits;
-    let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
-    let committed = transact(&st.ctx, limits, move |scoped| async move {
-        let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
-        let substitute_logs = claim_landed_paths(&scoped, commits_ref, &committed).await?;
-        Ok((committed, substitute_logs))
-    })
-    .await;
-    st.record(&committed.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
-
     match committed {
         Ok((committed, substitute_logs)) => {
             let mut landed: Vec<_> = commits.into_iter().zip(commit_replies).collect();
@@ -1426,13 +1665,17 @@ where
 {
     let started = Instant::now();
     let outcome = write_graph_in_transaction_once(ctx, limits, work).await;
-    STATS.record(
-        metric::GRAPH_TRANSACTION_MS,
-        limits.message_kind,
-        started.elapsed().as_secs_f64() * 1000.0,
-    );
+    STATS.record(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
+    let is_flush = limits.message_kind == FLUSH_TRANSACTION_KIND;
+    if !is_flush {
+        STATS.record(
+            metric::GRAPH_TRANSACTION_MS,
+            limits.message_kind,
+            started.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
     #[cfg(test)]
-    if outcome.is_ok() {
+    if outcome.is_ok() && !is_flush {
         COMMITTED_MESSAGE_KINDS.with_borrow_mut(|kinds| {
             if let Some(kinds) = kinds {
                 kinds.push(limits.message_kind);

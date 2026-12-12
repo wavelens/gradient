@@ -16,7 +16,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gradient_util::telemetry::metric::{GRAPH_TRANSACTION_MS, GRAPH_WRITER_MESSAGES_RECEIVED};
+    use gradient_util::telemetry::metric::{
+        GRAPH_TRANSACTION_ATTEMPTS, GRAPH_TRANSACTION_MS, GRAPH_WRITER_MESSAGES_RECEIVED,
+    };
 
     use super::evaluation::{
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
@@ -224,7 +226,7 @@ mod tests {
         let statements_before = read_statement_snapshot(server).await.unwrap();
         let counters_before = read_database_counters(server).await.unwrap();
         let messages_before = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
-        let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_MS);
+        let writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_ATTEMPTS);
 
         let give_up_at = Instant::now() + deadline;
         let started = capture_phase_boundary(Instant::now(), &read_counters)
@@ -261,7 +263,7 @@ mod tests {
             .await
             .unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
-        let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_MS);
+        let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_ATTEMPTS);
         let builds = count_completed_derivation_builds(server, eval.evaluation)
             .await
             .unwrap();
