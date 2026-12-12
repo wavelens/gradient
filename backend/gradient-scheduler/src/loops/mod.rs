@@ -42,7 +42,8 @@ pub(crate) use background::{
 };
 pub(crate) use build::pending_build_jobs;
 pub(crate) use build::{
-    BuildKick, GraphRefreshState, apply_remote_build_events, update_pending_ranks,
+    BuildKick, CriticalPathRecomputeState, GraphRefreshState, apply_remote_build_events,
+    update_pending_ranks,
 };
 #[cfg(test)]
 pub(crate) use build::{

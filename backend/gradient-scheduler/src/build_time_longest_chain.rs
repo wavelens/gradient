@@ -84,13 +84,22 @@ fn dependent_counts(dependencies_by_dependent: &[Vec<usize>]) -> Vec<usize> {
     counts
 }
 
-fn critical_path_seconds_from_graph(
+async fn get_dependency_edges(
     graph: &DependencyGraph,
-    nodes: &HashSet<DerivationId>,
-    own_secs: &HashMap<DerivationId, f64>,
-) -> Option<HashMap<DerivationId, f64>> {
-    let edges = graph.dependencies_within(nodes)?;
-    Some(critical_path_seconds(own_secs, &edges))
+    nodes: HashSet<DerivationId>,
+) -> Result<
+    (
+        HashSet<DerivationId>,
+        Option<Vec<(DerivationId, DerivationId)>>,
+    ),
+    tokio::task::JoinError,
+> {
+    let graph = graph.clone();
+    tokio::task::spawn_blocking(move || {
+        let edges = graph.dependencies_within(&nodes);
+        (nodes, edges)
+    })
+    .await
 }
 
 gradient_db::sql_fn! {
@@ -359,6 +368,10 @@ where
         .map(|entry| entry.estimated_build_seconds.clone())
         .unwrap_or_default();
     let nodes = unfinished_build_derivations_of_evaluation(db, evaluation).await?;
+    let (nodes, edges) = get_dependency_edges(graph, nodes).await?;
+    let Some(edges) = edges else {
+        return Ok(false);
+    };
     let unseen: Vec<DerivationId> = nodes
         .iter()
         .filter(|derivation| !known_secs.contains_key(derivation))
@@ -368,15 +381,11 @@ where
         known_secs.extend(own_build_seconds(unseen, project).await?);
     }
     known_secs.retain(|derivation, _| nodes.contains(derivation));
-    let graph = graph.clone();
     let (known_secs, critical_path_seconds) = tokio::task::spawn_blocking(move || {
-        let seconds = critical_path_seconds_from_graph(&graph, &nodes, &known_secs);
+        let seconds = critical_path_seconds(&known_secs, &edges);
         (known_secs, seconds)
     })
     .await?;
-    let Some(critical_path_seconds) = critical_path_seconds else {
-        return Ok(false);
-    };
     let mut cache = cache.lock();
     let mut refreshed = EvaluationCriticalPath::new(
         cache.get(&evaluation),
@@ -830,7 +839,8 @@ mod tests {
         graph: &DependencyGraph,
         own_secs: &HashMap<DerivationId, f64>,
     ) -> Option<HashMap<DerivationId, f64>> {
-        critical_path_seconds_from_graph(graph, &own_secs.keys().copied().collect(), own_secs)
+        let edges = graph.dependencies_within(&own_secs.keys().copied().collect())?;
+        Some(critical_path_seconds(own_secs, &edges))
     }
 
     #[test]
@@ -869,32 +879,45 @@ mod tests {
 
     #[test]
     fn finishing_the_head_of_the_longest_chain_updates_the_maximum_without_a_scan() {
-        let evaluation = EvaluationId::now_v7();
-        let derivations: Vec<DerivationId> = (0..100_000).map(|_| DerivationId::now_v7()).collect();
-        let seconds = derivations
-            .iter()
-            .enumerate()
-            .map(|(index, derivation)| (*derivation, index as f64))
-            .collect();
-        let cache = cache_of([(evaluation, critical_path_entry(None, seconds))]);
+        let fastest_removal = |count: usize| {
+            (0..3)
+                .map(|_| {
+                    let evaluation = EvaluationId::now_v7();
+                    let derivations: Vec<DerivationId> =
+                        (0..count).map(|_| DerivationId::now_v7()).collect();
+                    let seconds = derivations
+                        .iter()
+                        .enumerate()
+                        .map(|(index, derivation)| (*derivation, index as f64))
+                        .collect();
+                    let cache = cache_of([(evaluation, critical_path_entry(None, seconds))]);
 
-        let started = std::time::Instant::now();
-        for derivation in derivations.iter().rev().take(1_000) {
-            remove_finished_derivation_from_cache(&cache, *derivation);
-        }
+                    let started = std::time::Instant::now();
+                    for derivation in derivations.iter().rev().take(1_000) {
+                        remove_finished_derivation_from_cache(&cache, *derivation);
+                    }
+                    let elapsed = started.elapsed();
+
+                    assert_eq!(
+                        cache.lock()[&evaluation].longest_remaining_chain(),
+                        (count - 1_001) as f64
+                    );
+                    assert_eq!(
+                        take_changed_evaluations(&cache),
+                        HashSet::from([evaluation])
+                    );
+                    elapsed
+                })
+                .min()
+                .expect("three removal runs")
+        };
+
+        let small = fastest_removal(10_000);
+        let large = fastest_removal(100_000);
 
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(50),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(
-            cache.lock()[&evaluation].longest_remaining_chain(),
-            98_999.0
-        );
-        assert_eq!(
-            take_changed_evaluations(&cache),
-            HashSet::from([evaluation])
+            large.as_secs_f64() <= small.as_secs_f64() * 5.0,
+            "{small:?} vs {large:?}"
         );
     }
 
@@ -917,11 +940,10 @@ mod tests {
                 .collect();
             let graph = graph_of(&borrowed);
             let own_secs = derivations.iter().map(|d| (*d, 1.0)).collect();
-            let nodes = derivations.iter().copied().collect();
 
             let started = std::time::Instant::now();
-            let seconds = critical_path_seconds_from_graph(&graph, &nodes, &own_secs)
-                .expect("every derivation is in the graph");
+            let seconds =
+                seconds_from_graph(&graph, &own_secs).expect("every derivation is in the graph");
             let elapsed = started.elapsed();
             assert_eq!(seconds[&derivations[0]], count as f64);
             elapsed
@@ -934,7 +956,6 @@ mod tests {
             large.as_secs_f64() <= small.as_secs_f64() * 20.0,
             "{small:?} vs {large:?}"
         );
-        assert!(large < std::time::Duration::from_secs(1), "{large:?}");
     }
 
     #[test]

@@ -70,7 +70,12 @@ impl SchedulerCase {
     }
 
     pub async fn await_refresh_and_rerank(&self) {
-        let running = self.scheduler.critical_path_task.lock().take();
+        let running = self
+            .scheduler
+            .critical_path_recompute_state
+            .lock()
+            .critical_path_task
+            .take();
         if let Some(task) = running {
             task.await.expect("the critical path refresh finishes");
         }

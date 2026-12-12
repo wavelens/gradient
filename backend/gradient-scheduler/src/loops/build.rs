@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use futures::FutureExt;
 use gradient_db::lookup::by_ids;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -142,16 +143,25 @@ fn refresh_evaluation_graph(scheduler: &Scheduler) {
     });
 }
 
+#[derive(Default)]
+pub(crate) struct CriticalPathRecomputeState {
+    pub(crate) critical_path_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) resync_pending: bool,
+}
+
 pub(crate) fn spawn_critical_path_refresh(scheduler: &Arc<Scheduler>, resync: bool) {
-    let mut refresh_task_guard = scheduler.critical_path_task.lock();
-    if refresh_task_guard
-        .as_ref()
-        .is_some_and(|task| !task.is_finished())
+    let mut state = scheduler.critical_path_recompute_state.lock();
+    state.resync_pending |= resync;
+    if let Some(finished) = state.critical_path_task.take_if(|task| task.is_finished())
+        && let Some(Err(e)) = finished.now_or_never()
     {
+        warn!(error = %e, "A background task panicked while it recalculated critical path seconds. Ready builds keep the critical path seconds from the last successful recompute. The next full resync (at most 60 seconds later) can recompute all cached evaluations.");
+    }
+    if state.critical_path_task.is_some() {
         return;
     }
     let mut evaluations = std::mem::take(&mut *scheduler.admitted_evaluations.lock());
-    let rule = if resync {
+    let rule = if std::mem::take(&mut state.resync_pending) {
         evaluations.extend(all_cached_evaluations(&scheduler.critical_path_cache));
         CriticalPathRecomputeRule::RecomputeAll
     } else {
@@ -161,7 +171,7 @@ pub(crate) fn spawn_critical_path_refresh(scheduler: &Arc<Scheduler>, resync: bo
         return;
     }
     let refresh_scheduler = Arc::clone(scheduler);
-    *refresh_task_guard = Some(scheduler.db.shutdown.spawn(async move {
+    state.critical_path_task = Some(scheduler.db.shutdown.spawn(async move {
         recompute_critical_paths(&refresh_scheduler, &evaluations, rule).await;
     }));
 }

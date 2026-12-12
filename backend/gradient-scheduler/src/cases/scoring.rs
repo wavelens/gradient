@@ -1713,7 +1713,7 @@ async fn a_build_admitted_between_ticks_scores_with_rank_zero_until_the_tick_rec
 }
 
 #[tokio::test]
-async fn a_kick_pass_runs_while_a_refresh_is_in_flight() {
+async fn kick_and_timer_passes_run_while_a_refresh_is_in_flight() {
     let e = EvaluationId::now_v7();
     let case = SchedulerCase::start(
         shape()
@@ -1748,13 +1748,20 @@ async fn a_kick_pass_runs_while_a_refresh_is_in_flight() {
     tokio::time::timeout(std::time::Duration::from_secs(20), case.build_kick_pass())
         .await
         .expect("the kick pass does not wait for the refresh");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::loops::build_timer_pass(&case.scheduler, false),
+    )
+    .await
+    .expect("the timer pass does not wait for the refresh");
 
     assert!(case.pending_build_job(&build_key).await.is_some());
     assert_eq!(case.pending_rank(&build_key).await, 0.0);
     assert!(
         case.scheduler
-            .critical_path_task
+            .critical_path_recompute_state
             .lock()
+            .critical_path_task
             .as_ref()
             .is_some_and(|task| !task.is_finished())
     );
@@ -1762,6 +1769,57 @@ async fn a_kick_pass_runs_while_a_refresh_is_in_flight() {
     case.await_refresh_and_rerank().await;
     case.build_timer_pass(false).await;
     assert!(case.pending_rank(&build_key).await > 0.0);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_resync_requested_during_a_running_refresh_runs_after_it() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    case.build_timer_pass(false).await;
+    let project = case.db.project_of(e).await;
+    let graph_maintenance = case.scheduler.maintenance_state.lock().await;
+    case.scheduler
+        .admitted_evaluations
+        .lock()
+        .insert(e, project);
+    crate::loops::spawn_critical_path_refresh(&case.scheduler, false);
+    crate::loops::spawn_critical_path_refresh(&case.scheduler, true);
+    drop(graph_maintenance);
+    case.await_refresh_and_rerank().await;
+    assert!(case.scheduler.admitted_evaluations.lock().is_empty());
+    let recomputes = case.critical_path_recomputes();
+
+    crate::loops::spawn_critical_path_refresh(&case.scheduler, false);
+    case.await_refresh_and_rerank().await;
+
+    assert_eq!(case.critical_path_recomputes(), recomputes + 1);
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn an_evaluation_missing_from_the_graph_is_retried_without_estimates() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    let project = gradient_entity::ids::ProjectId::now_v7();
+    let estimate_calls = std::sync::atomic::AtomicUsize::new(0);
+
+    let evaluations_to_retry = crate::build_time_longest_chain::refresh_critical_paths(
+        &case.db.connection(),
+        &gradient_db::scheduling::dependency_graph::DependencyGraph::default(),
+        &crate::build_time_longest_chain::EvaluationCriticalPathCache::default(),
+        &HashMap::from([(e, project)]),
+        crate::build_time_longest_chain::CriticalPathRecomputeRule::RecomputeAll,
+        |derivations, _| {
+            estimate_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async move { Ok(derivations.into_iter().map(|d| (d, 1.0)).collect()) }
+        },
+    )
+    .await
+    .expect("the critical paths refresh");
+
+    assert_eq!(evaluations_to_retry, HashMap::from([(e, project)]));
+    assert_eq!(estimate_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     case.finish().await;
 }
 
