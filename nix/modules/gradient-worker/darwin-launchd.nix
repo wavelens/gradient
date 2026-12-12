@@ -8,17 +8,17 @@
   cfg = config.services.gradient.worker;
   user = config.users.users._gradient-worker;
   group = config.users.groups._gradient-worker;
-  sharedWorkerOptionsModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
+  sharedWorkerModule = import ./options-assertions-environment.nix { inherit lib pkgs cfg; };
   workerEnvironment = lib.filterAttrs (_: value: value != null) (lib.optionalAttrs (cfg.peersFile != null) {
     GRADIENT_WORKER_PEERS_FILE = toString cfg.peersFile;
   } // lib.optionalAttrs (cfg.acceptedServerTokensFile != null) {
     GRADIENT_WORKER_ACCEPTED_SERVER_TOKENS_FILE = toString cfg.acceptedServerTokensFile;
-  } // sharedWorkerOptionsModule.environment);
-  gradientWorkerLogFilePath = "/var/log/gradient-worker.log";
-  makeGradientWorkerOwnedDirectoryCommand = mode: directory: "install -d -m ${mode} -o ${toString user.uid} -g ${toString group.gid} ${lib.escapeShellArg directory}";
+  } // sharedWorkerModule.environment);
+  workerLogPath = "/var/log/gradient-worker.log";
+  makeWorkerDirectoryCommand = mode: directory: "install -d -m ${mode} -o ${toString user.uid} -g ${toString group.gid} ${lib.escapeShellArg directory}";
 in {
   imports = [
-    { options.services.gradient.worker = sharedWorkerOptionsModule.options; }
+    { options.services.gradient.worker = sharedWorkerModule.options; }
   ];
 
   options.services.gradient.worker.packages = {
@@ -34,7 +34,7 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
-    assertions = sharedWorkerOptionsModule.assertions ++ [
+    assertions = sharedWorkerModule.assertions ++ [
       {
         assertion = cfg.serverUrl != null || cfg.discoverable;
         message = "services.gradient.worker: serverUrl unset without discoverable, set either to connect to a server";
@@ -46,11 +46,11 @@ in {
     ];
 
     system.activationScripts.preActivation.text = ''
-      ${makeGradientWorkerOwnedDirectoryCommand "0755" cfg.baseDir}
-      ${lib.optionalString (cfg.gcrootsDir != "") (makeGradientWorkerOwnedDirectoryCommand "0755" cfg.gcrootsDir)}
-      ${lib.optionalString (cfg.log.traceDir != null) (makeGradientWorkerOwnedDirectoryCommand "0750" cfg.log.traceDir)}
-      touch ${gradientWorkerLogFilePath}
-      chown ${toString user.uid}:${toString group.gid} ${gradientWorkerLogFilePath}
+      ${makeWorkerDirectoryCommand "0755" cfg.baseDir}
+      ${lib.optionalString (cfg.gcrootsDir != "") (makeWorkerDirectoryCommand "0755" cfg.gcrootsDir)}
+      ${lib.optionalString (cfg.log.traceDir != null) (makeWorkerDirectoryCommand "0750" cfg.log.traceDir)}
+      touch ${workerLogPath}
+      chown ${toString user.uid}:${toString group.gid} ${workerLogPath}
     '';
 
     launchd.daemons.gradient-worker = {
@@ -58,7 +58,7 @@ in {
       environment = workerEnvironment;
 
       serviceConfig = {
-        ProgramArguments = [ (sharedWorkerOptionsModule.workerExecutablePath workerEnvironment) ];
+        ProgramArguments = [ (sharedWorkerModule.workerExecutablePath workerEnvironment) ];
         UserName = user.name;
         GroupName = group.name;
         WorkingDirectory = cfg.baseDir;
@@ -67,8 +67,8 @@ in {
         ThrottleInterval = 10;
         SoftResourceLimits.NumberOfFiles = 65535;
         HardResourceLimits.NumberOfFiles = 65535;
-        StandardOutPath = gradientWorkerLogFilePath;
-        StandardErrorPath = gradientWorkerLogFilePath;
+        StandardOutPath = workerLogPath;
+        StandardErrorPath = workerLogPath;
       };
     };
 
