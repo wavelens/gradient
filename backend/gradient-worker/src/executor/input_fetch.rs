@@ -90,21 +90,19 @@ impl InputDownloader for SubprocessDownloader {
         git_subprocess_environment: Vec<(String, String)>,
         sink: Arc<dyn DownloadSink>,
     ) -> Result<String> {
-        let mut worker = EvalWorker::spawn_for_fetch(&self.0, eval_mode).await?;
+        let worker = EvalWorker::spawn_for_fetch(&self.0, eval_mode).await?;
         let allowed_fetch_uri_prefixes = ALLOWED_URI_SCHEMES_FOR_ALL_REMOTE_SOURCES
             .iter()
             .map(|scheme| (*scheme).to_owned())
             .collect();
-        let fetched = worker
-            .fetch(
+        worker
+            .fetch_input_once(
                 request,
                 git_subprocess_environment,
                 allowed_fetch_uri_prefixes,
                 sink,
             )
-            .await;
-        worker.shutdown().await;
-        fetched
+            .await
     }
 }
 
