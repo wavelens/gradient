@@ -40,7 +40,7 @@ fn project_ssh_host_key_row_for_host_port_and_public_key(
 }
 
 fn ed25519_public_key() -> String {
-    include_str!("../../gradient-sops/tests/fixtures/ed25519.pub")
+    include_str!("../../../gradient-sops/tests/fixtures/ed25519.pub")
         .split_whitespace()
         .take(2)
         .collect::<Vec<_>>()
@@ -67,7 +67,7 @@ async fn saving_a_host_key_with_an_rsa_key_is_rejected() {
         .json(&json!({
             "host": "git.elektrat.de",
             "port": 22,
-            "public_key": include_str!("../../gradient-sops/tests/fixtures/rsa.pub").trim(),
+            "public_key": include_str!("../../../gradient-sops/tests/fixtures/rsa.pub").trim(),
         }))
         .await;
 

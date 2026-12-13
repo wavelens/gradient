@@ -170,7 +170,7 @@ async fn an_invalid_name_is_400() {
 
 #[tokio::test]
 async fn the_sops_recipient_of_an_ed25519_project_is_an_age_key() {
-    let public_key = include_str!("../../gradient-sops/tests/fixtures/ed25519.pub")
+    let public_key = include_str!("../../../gradient-sops/tests/fixtures/ed25519.pub")
         .split_whitespace()
         .take(2)
         .collect::<Vec<_>>()
