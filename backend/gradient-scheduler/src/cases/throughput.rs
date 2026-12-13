@@ -1394,6 +1394,134 @@ async fn a_slow_output_commit_of_one_build_does_not_delay_the_stage_of_another_o
         assert_eq!(dispatches.len(), 1);
         assert_eq!(dispatches[0].outcome, Some(DispatchedJobOutcome::Completed));
     }
+    case.finish().await;
+}
 
+#[tokio::test]
+async fn a_worker_that_lost_a_source_of_a_held_drv_still_builds() {
+    use super::{A, A_OUT, B, B_OUT, S_OUT, failure, store_path};
+    use gradient_entity::build::BuildStatus;
+    use gradient_wire::types::{BuildFailureKind, BuildStage};
+    use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
+
+    let evaluation = EvaluationId::now_v7();
+    let source_path = store_path(S_OUT, "b-src");
+    let seed = shape()
+        .evaluation(evaluation)
+        .evaluation_status(EvaluationStatus::Building)
+        .derivation(A)
+        .walked()
+        .probed()
+        .drv_cached()
+        .entry_point(&attr_of(A))
+        .job()
+        .output(A_OUT)
+        .depends_on(B)
+        .build_status(BuildStatus::Queued)
+        .derivation(B)
+        .walked()
+        .probed()
+        .drv_cached()
+        .job()
+        .output(B_OUT)
+        .build_status(BuildStatus::Completed)
+        .cached_output(B)
+        .add_input_source_and_cache_path(&source_path);
+    let case = SchedulerCase::start(seed).await;
+    let stored_source = case.cached_path(S_OUT).await.expect("the source is cached");
+    case.ctx
+        .storage
+        .nar_storage
+        .put(
+            &stored_source.nar_object_storage_key,
+            b"source-nar".to_vec(),
+        )
+        .await
+        .expect("the source NAR is stored");
+    gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations(
+        &case.ctx.worker_db,
+        &case.ctx.memory.derivation_dependencies,
+    )
+    .await
+    .expect("the dependency graph loads");
+
+    case.connect(BUILD_WORKER, w_all()).await;
+    let b_drv_hash = B.split_once('-').expect("store path hash").0;
+    let b_drv_words =
+        decode_store_path_hash_into_two_u64_words(b_drv_hash).expect("valid nix base32 hash");
+    case.scheduler
+        .enter_build_stage(BUILD_WORKER, "prior", BuildStage::Build, vec![b_drv_words])
+        .await;
+    case.wait_for_scheduler().await;
+
+    case.admit_startable_moves().await;
+    let first = case
+        .request_job(BUILD_WORKER, JobKind::Build)
+        .await
+        .expect("first assignment");
+    assert!(
+        !first.input_closure_rows.iter().any(|row| row.hash == S_OUT),
+        "held drv source should be skipped: {:?}",
+        first.input_closure_rows
+    );
+    assert!(
+        first.input_closure_rows.iter().any(|row| row.hash == B_OUT),
+        "dependency output should still arrive: {:?}",
+        first.input_closure_rows
+    );
+
+    let key = first.job_id().to_owned();
+    case.report_building(BUILD_WORKER, &key).await;
+    case.fail(
+        BUILD_WORKER,
+        &key,
+        first.assignment_id(),
+        failure(BuildFailureKind::InputsUnavailable)
+            .error("missing source")
+            .missing(&[source_path]),
+    )
+    .await;
+    assert!(
+        case.cached_path(S_OUT).await.is_some(),
+        "present source remains cached"
+    );
+    assert_eq!(case.sb(A).await.status, BuildStatus::FailedTransient);
+
+    case.install_worker_local_store_bloom_filter(BUILD_WORKER, &[])
+        .await;
+    case.backdate_shared_build(A, gradient_types::now() - chrono::Duration::seconds(60))
+        .await;
+    case.requeue_transient_retries().await;
+    case.admit_startable_moves().await;
+
+    let retry = case
+        .request_job(BUILD_WORKER, JobKind::Build)
+        .await
+        .expect("retry assignment");
+    assert!(
+        retry.input_closure_rows.iter().any(|row| row.hash == S_OUT),
+        "after refreshing filters, the source arrives in the closure: {:?}",
+        retry.input_closure_rows
+    );
+    let retry_key = retry.job_id().to_owned();
+    case.report_building(BUILD_WORKER, &retry_key).await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.report_build_output(
+        BUILD_WORKER,
+        &retry_key,
+        instant_outputs(&retry),
+        false,
+        None,
+    )
+    .await;
+    case.complete(
+        BUILD_WORKER,
+        &retry_key,
+        retry.assignment_id(),
+        Vec::new(),
+        0,
+    )
+    .await;
+    assert_eq!(case.sb(A).await.status, BuildStatus::Completed);
     case.finish().await;
 }

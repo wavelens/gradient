@@ -80,17 +80,46 @@ pub async fn input_closure_rows_after_commit(
     graph: &DependencyGraph,
     builds: &[DerivationId],
 ) -> Result<Vec<ClosureQueryRow>, DbErr> {
-    let mut seen = HashSet::new();
-    let builds: Vec<DerivationId> = builds.iter().copied().filter(|b| seen.insert(*b)).collect();
+    let mut rows = read_derivation_closure_rows_for_builds(db, graph, builds).await?;
+    let lacking: HashSet<DerivationId> = rows.iter().filter_map(|row| row.derivation).collect();
+    let path_rows = copy_input_store_paths_to_builds(db, builds, &rows, &lacking).await?;
+    rows.extend(path_rows);
+    Ok(rows)
+}
+
+pub async fn read_derivation_closure_rows_for_builds(
+    db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
+    builds: &[DerivationId],
+) -> Result<Vec<ClosureQueryRow>, DbErr> {
+    let builds = dedupe_derivation_ids(builds);
     if builds.is_empty() {
         return Ok(Vec::new());
     }
     let (mut rows, sql_builds) = split_closure_rows_and_sql_builds(graph, &builds);
     rows.extend(read_derivation_closure_rows(db, &sql_builds).await?);
-    let paths = query_input_store_paths(db, &builds, &rows).await?;
-    let path_rows = copy_input_rows_to_builds(&builds, &rows, &paths);
-    rows.extend(path_rows);
     Ok(rows)
+}
+
+pub async fn copy_input_store_paths_to_builds(
+    db: &impl ConnectionTrait,
+    builds: &[DerivationId],
+    drv_rows: &[ClosureQueryRow],
+    lacking: &HashSet<DerivationId>,
+) -> Result<Vec<ClosureQueryRow>, DbErr> {
+    let builds = dedupe_derivation_ids(builds);
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = query_input_store_paths(db, &builds, drv_rows, lacking).await?;
+    Ok(copy_input_rows_to_builds(
+        &builds, drv_rows, &paths, lacking,
+    ))
+}
+
+fn dedupe_derivation_ids(builds: &[DerivationId]) -> Vec<DerivationId> {
+    let mut seen = HashSet::new();
+    builds.iter().copied().filter(|b| seen.insert(*b)).collect()
 }
 
 fn split_closure_rows_and_sql_builds(
@@ -145,11 +174,12 @@ async fn query_input_store_paths(
     db: &impl ConnectionTrait,
     builds: &[DerivationId],
     drv_rows: &[ClosureQueryRow],
+    lacking: &HashSet<DerivationId>,
 ) -> Result<Vec<DerivationStorePathRow>, DbErr> {
     let ids: Vec<Uuid> = builds.iter().map(|build| build.into_inner()).collect();
     db.query_all_raw(INPUT_CLOSURE_STORE_PATHS_SQL.bind([
         ids.into(),
-        derivation_ids_with_source_reads(builds, drv_rows).into(),
+        derivation_ids_with_source_reads(builds, drv_rows, lacking).into(),
         MAX_ROWS_PER_BATCH.into(),
     ]))
     .await?
@@ -161,12 +191,18 @@ async fn query_input_store_paths(
 fn derivation_ids_with_source_reads(
     builds: &[DerivationId],
     drv_rows: &[ClosureQueryRow],
+    lacking: &HashSet<DerivationId>,
 ) -> Vec<Uuid> {
     let mut seen = HashSet::new();
     builds
         .iter()
         .copied()
-        .chain(drv_rows.iter().filter_map(|row| row.derivation))
+        .chain(
+            drv_rows
+                .iter()
+                .filter_map(|row| row.derivation)
+                .filter(|derivation| lacking.contains(derivation)),
+        )
         .filter(|derivation| seen.insert(*derivation))
         .map(|derivation| derivation.into_inner())
         .collect()
@@ -185,6 +221,7 @@ fn copy_input_rows_to_builds(
     builds: &[DerivationId],
     drv_rows: &[ClosureQueryRow],
     paths: &[DerivationStorePathRow],
+    lacking: &HashSet<DerivationId>,
 ) -> Vec<ClosureQueryRow> {
     let mut paths_by_derivation: HashMap<DerivationId, Vec<&DerivationStorePathRow>> =
         HashMap::new();
@@ -196,7 +233,9 @@ fn copy_input_rows_to_builds(
     }
     let mut closure_by_build: HashMap<DerivationId, Vec<DerivationId>> = HashMap::new();
     for row in drv_rows {
-        if let Some(derivation) = row.derivation {
+        if let Some(derivation) = row.derivation
+            && lacking.contains(&derivation)
+        {
             closure_by_build
                 .entry(row.build)
                 .or_default()
@@ -616,5 +655,101 @@ mod tests {
         assert_eq!(path_rows.count() as i64, MAX_ROWS_PER_BATCH);
         assert!(rows.iter().any(|row| row.hash == hash('B')));
         db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn sources_are_read_only_for_drv_files_the_worker_lacks() {
+        let (b, d1, d2, d3) = (
+            drv('b', "b"),
+            drv('1', "d1"),
+            drv('2', "d2"),
+            drv('3', "d3"),
+        );
+        let source = |c: char, name: &str| format!("/nix/store/{}-{name}", hash(c));
+        let db = shape()
+            .derivation(&d3)
+            .input_source(&source('z', "src3"))
+            .derivation(&d2)
+            .depends_on(&d3)
+            .input_source(&source('y', "src2"))
+            .derivation(&d1)
+            .depends_on(&d2)
+            .input_source(&source('x', "src1"))
+            .output(&hash('D'))
+            .cached_path(&hash('D'), "d1")
+            .derivation(&b)
+            .depends_on(&d1)
+            .input_source(&source('s', "srcb"))
+            .into_database()
+            .await;
+        let (b_id, d2_id) = (db.id_of(&b).await, db.id_of(&d2).await);
+        let connection = db.connection();
+        let graph = graph_of_every_derivation(&db).await;
+
+        let drv_rows = read_derivation_closure_rows_for_builds(&connection, &graph, &[b_id])
+            .await
+            .unwrap();
+        let lacking = HashSet::from([d2_id]);
+        let path_rows = copy_input_store_paths_to_builds(&connection, &[b_id], &drv_rows, &lacking)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            hashes_of(&path_rows, b_id),
+            BTreeSet::from([hash('s'), hash('y'), hash('D')])
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_lacks_every_drv_gets_the_rows_of_today() {
+        let (b, d1, d2, d3) = (
+            drv('b', "b"),
+            drv('1', "d1"),
+            drv('2', "d2"),
+            drv('3', "d3"),
+        );
+        let source = |c: char, name: &str| format!("/nix/store/{}-{name}", hash(c));
+        let multi_source_db = shape()
+            .derivation(&d3)
+            .input_source(&source('z', "src3"))
+            .derivation(&d2)
+            .depends_on(&d3)
+            .input_source(&source('y', "src2"))
+            .derivation(&d1)
+            .depends_on(&d2)
+            .input_source(&source('x', "src1"))
+            .output(&hash('D'))
+            .cached_path(&hash('D'), "d1")
+            .references(&[(&hash('R'), "r")])
+            .derivation(&b)
+            .depends_on(&d1)
+            .input_source(&source('s', "srcb"))
+            .into_database()
+            .await;
+        let multi_root = multi_source_db.id_of(&b).await;
+
+        for (db, root) in [
+            (multi_source_db, multi_root),
+            five_level_closure().await,
+            closure_with_an_output_without_a_package().await,
+        ] {
+            let connection = db.connection();
+            let graph = graph_of_every_derivation(&db).await;
+            let mut rows = read_derivation_closure_rows_for_builds(&connection, &graph, &[root])
+                .await
+                .unwrap();
+            let lacking: HashSet<DerivationId> =
+                rows.iter().filter_map(|row| row.derivation).collect();
+            rows.extend(
+                copy_input_store_paths_to_builds(&connection, &[root], &rows, &lacking)
+                    .await
+                    .unwrap(),
+            );
+            let baseline = rows_from_the_database(&connection, &[root]).await;
+
+            assert_eq!(row_set(&rows), row_set(&baseline));
+            db.finish().await;
+        }
     }
 }

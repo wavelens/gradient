@@ -258,6 +258,11 @@ pub enum SchedulerMsg {
         probe_words: Vec<[u64; 2]>,
         reply: RpcReplyPort<HashSet<[u64; 2]>>,
     },
+    MissingDrvFiles {
+        worker: String,
+        derivations: Vec<(DerivationId, Option<[u64; 2]>)>,
+        reply: RpcReplyPort<Vec<DerivationId>>,
+    },
     CancelDraining {
         worker: String,
         reply: RpcReplyPort<bool>,
@@ -621,6 +626,7 @@ impl SchedulerMsg {
             Self::UpdateMetrics { .. } => "UpdateMetrics",
             Self::UpdateWorkerLocalStoreBloomFilter { .. } => "UpdateWorkerLocalStoreBloomFilter",
             Self::MissingInputClosureRows { .. } => "MissingInputClosureRows",
+            Self::MissingDrvFiles { .. } => "MissingDrvFiles",
             Self::CancelDraining { .. } => "CancelDraining",
             Self::MarkDraining { .. } => "MarkDraining",
             Self::EnterStage { .. } => "EnterStage",
@@ -2507,6 +2513,27 @@ impl CoreActor {
                     })
                     .collect();
                 let _ = reply.send(missing);
+            }
+            SchedulerMsg::MissingDrvFiles {
+                worker,
+                derivations,
+                reply,
+            } => {
+                let store = core.pool.worker_local_store_bloom_filter(&worker);
+                let sent = core.pool.worker_sent_drv_filter(&worker);
+                let lacking = derivations
+                    .into_iter()
+                    .filter_map(|(derivation, probe_words)| {
+                        let lacks = probe_words.is_none_or(|words| {
+                            !store.is_some_and(|filter| filter.probably_contains_probe_words(words))
+                                && !sent.is_some_and(|filter| {
+                                    filter.probably_contains_probe_words(words)
+                                })
+                        });
+                        lacks.then_some(derivation)
+                    })
+                    .collect();
+                let _ = reply.send(lacking);
             }
             SchedulerMsg::UpdateMetrics {
                 worker,

@@ -754,3 +754,272 @@ fn a_fill_pass_costs_the_same_with_five_thousand_and_fifty_thousand_pending_buil
         scenario.name
     );
 }
+
+#[test]
+fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime builds");
+    runtime.block_on(async {
+        use std::sync::Arc;
+
+        use gradient_entity::derivation_build::BuildStatus;
+        use gradient_entity::evaluation::EvaluationStatus;
+        use gradient_fixtures::shape::shape;
+        use gradient_pool::WorkerProfile;
+        use gradient_scheduler::jobs::AssignmentMessage;
+        use gradient_scheduler::{ConnectionFacts, Scheduler};
+        use gradient_test_support::state::TestState;
+        use gradient_wire::types::BuildStage;
+        use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
+
+        const DEPENDENCY_COUNT: usize = 1_992;
+        const BATCH_SIZE: usize = 8;
+        const LACKING_DRV_COUNT: usize = 10;
+
+        let evaluation = EvaluationId::now_v7();
+        let dep_paths: Vec<String> = (0..DEPENDENCY_COUNT)
+            .map(|i| format!("/nix/store/{i:0>32}-dep{i}.drv"))
+            .collect();
+        let build_paths: Vec<String> = (0..BATCH_SIZE)
+            .map(|i| format!("/nix/store/3{i:0>31}-build{i}.drv"))
+            .collect();
+
+        let mut fixture = shape()
+            .evaluation(evaluation)
+            .evaluation_status(EvaluationStatus::Building);
+        for (i, path) in dep_paths.iter().enumerate() {
+            fixture = fixture
+                .derivation(path)
+                .walked()
+                .input_source(&format!("/nix/store/2{i:0>31}-src{i}"));
+            if i > 0 {
+                fixture = fixture.depends_on(&dep_paths[i - 1]);
+            }
+            if i + 1 == DEPENDENCY_COUNT {
+                fixture = fixture
+                    .probed()
+                    .drv_cached()
+                    .job()
+                    .output(&format!("1{i:0>31}"))
+                    .build_status(BuildStatus::Completed)
+                    .cached_output(path);
+            }
+        }
+        let tip = dep_paths.last().expect("dependency chain is non-empty");
+        for (i, path) in build_paths.iter().enumerate() {
+            fixture = fixture
+                .derivation(path)
+                .walked()
+                .probed()
+                .drv_cached()
+                .entry_point(&format!("packages.x86_64-linux.build{i}"))
+                .job()
+                .output(&format!("4{i:0>31}"))
+                .depends_on(tip)
+                .build_status(BuildStatus::Queued);
+        }
+
+        let db = fixture.into_database().await;
+        let project_id = db.project_of(evaluation).await;
+        let bound_counts: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+        let recorded = Arc::clone(&bound_counts);
+        let mut counted = db.connection();
+        counted.set_metric_callback(move |info| {
+            if !info.statement.sql.contains("path_closure") {
+                return;
+            }
+            let lengths: Vec<usize> = info
+                .statement
+                .values
+                .iter()
+                .flat_map(|values| &values.0)
+                .filter_map(|value| match value {
+                    sea_orm::Value::Array(_, Some(items)) => Some(items.len()),
+                    _ => None,
+                })
+                .collect();
+            if lengths.len() >= 2 {
+                recorded
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((lengths[0], lengths[1]));
+            }
+        });
+
+        let state = TestState::new()
+            .worker_db(counted.clone())
+            .web_db(counted.clone())
+            .cache_db(counted)
+            .build();
+        let writer = state
+            .graph
+            .spawn(state.db(), None, None)
+            .await
+            .expect("graph writer starts");
+        gradient_db::scheduling::dependency_graph_load::load_in_flight_evaluations(
+            &state.db().worker_db,
+            &state.db().memory.derivation_dependencies,
+        )
+        .await
+        .expect("dependency graph loads");
+
+        let scheduler = Scheduler::new(Arc::clone(&state));
+        let core = scheduler
+            .spawn_core(None)
+            .await
+            .expect("scheduler core starts");
+        let (port, _signals) =
+            tokio::sync::mpsc::unbounded_channel::<gradient_pool::session_port::SessionSignal>();
+        let (assignment_tx, mut assignment_rx) = tokio::sync::mpsc::unbounded_channel();
+        scheduler
+            .register_worker(
+                "w1",
+                GradientCapabilities {
+                    build: true,
+                    ..Default::default()
+                },
+                ProjectAccess::AllProjects,
+                Arc::new(port),
+                ConnectionFacts {
+                    reclaims_jobs: false,
+                    protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                },
+                assignment_tx,
+            )
+            .await
+            .expect("worker registers");
+        scheduler
+            .update_worker_capabilities(
+                "w1",
+                WorkerProfile {
+                    architectures: vec!["x86_64-linux".into()],
+                    max_concurrent_builds: u32::try_from(BATCH_SIZE).unwrap_or(8),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        let held_drv_probe_words: Vec<[u64; 2]> = dep_paths[..DEPENDENCY_COUNT - LACKING_DRV_COUNT]
+            .iter()
+            .map(|path| {
+                let hash = path
+                    .strip_prefix("/nix/store/")
+                    .and_then(|rest| rest.split_once('-'))
+                    .map(|(hash, _)| hash)
+                    .expect("store path hash");
+                decode_store_path_hash_into_two_u64_words(hash).expect("valid nix base32 hash")
+            })
+            .collect();
+        scheduler
+            .enter_build_stage("w1", "warmup", BuildStage::Build, held_drv_probe_words)
+            .await;
+        scheduler.counts().await.expect("scheduler counts");
+
+        let now = gradient_types::now();
+        for (i, path) in build_paths.iter().enumerate() {
+            let derivation = db.id_of(path).await;
+            let derivation_build = db
+                .texts(&format!(
+                    "SELECT id::text FROM derivation_build WHERE derivation = '{derivation}'"
+                ))
+                .await[0]
+                .parse()
+                .map(DerivationBuildId::new)
+                .expect("derivation_build id");
+            scheduler
+                .enqueue_build_job(
+                    build_job_key(derivation_build),
+                    PendingBuildJob {
+                        derivation_build,
+                        derivation,
+                        evaluation_id: evaluation,
+                        project_id,
+                        job: BuildJob {
+                            build: BuildSpec {
+                                build_id: derivation_build.to_string(),
+                                drv_path: path.clone(),
+                                kind: BuildSpecKind::Build,
+                                is_fixed_output: false,
+                                outputs: Vec::new(),
+                                timeout_secs: None,
+                                max_silent_secs: None,
+                                build_cores: None,
+                                input_realisations: Vec::new(),
+                                ..Default::default()
+                            },
+                            requirement: BuildRequirement {
+                                architecture: "x86_64-linux".into(),
+                                required_features: Vec::new(),
+                            },
+                        },
+                        shared_direct_input_store_paths_with_probe_words_and_nar_sizes:
+                            Default::default(),
+                        output_path_bloom_filter_probe_words_after_store_path_mapping:
+                            Default::default(),
+                        dependency_count: 1,
+                        critical_path_seconds: 0.0,
+                        chain: ChainRank::default(),
+                        closure_size: None,
+                        prefer_local_build: false,
+                        is_fixed_output: false,
+                        estimate: BuildEstimate::default(),
+                        history_key: None,
+                        queued_at: now,
+                        ready_at: now,
+                        rescore_count: 0,
+                        prioritized: false,
+                        build_request: false,
+                        ifd: false,
+                        pname: Some(format!("build-{i}")),
+                        substitute: false,
+                        verifying_keys: Vec::new(),
+                    },
+                )
+                .await
+                .expect("build enqueues");
+        }
+
+        scheduler
+            .update_job_limit("w1", JobKind::Build, u32::try_from(BATCH_SIZE).unwrap_or(8))
+            .await;
+        let mut picked: Vec<Assignment> = Vec::with_capacity(BATCH_SIZE);
+        while picked.len() < BATCH_SIZE {
+            let message = tokio::time::timeout(Duration::from_secs(10), assignment_rx.recv())
+                .await
+                .expect("the fill assigns every build within 10 s")
+                .expect("the assignment channel stays open");
+            if let AssignmentMessage::JobAssignment(assignment) = message {
+                picked.push(assignment);
+            }
+        }
+
+        let claimed = scheduler.claim_assignments_for_worker("w1", picked).await;
+        assert_eq!(claimed.len(), BATCH_SIZE);
+
+        let statements = bound_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            !statements.is_empty(),
+            "expected at least one path_closure query"
+        );
+        for (batch_size, source_read_ids) in statements {
+            assert_eq!(batch_size, BATCH_SIZE);
+            assert!(
+                source_read_ids <= batch_size + LACKING_DRV_COUNT,
+                "expected at most {} source-read derivation ids, got {source_read_ids}",
+                batch_size + LACKING_DRV_COUNT
+            );
+        }
+
+        core.stop(None);
+        writer.stop(None);
+        db.finish().await;
+    });
+}
