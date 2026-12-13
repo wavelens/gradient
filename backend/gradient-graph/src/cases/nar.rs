@@ -1410,13 +1410,23 @@ async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_land
             vec![with_attr(with_output(drv(A, &[]), A_OUT), "pkg.a")],
         )
         .await;
-    case.walk(Batch {
-        inline_drv_nar_commits: vec![drv_of_a],
-        ..batch_of_a
-    })
-    .await;
+    let metrics = case
+        .record_writer_metrics(case.walk(Batch {
+            inline_drv_nar_commits: vec![drv_of_a],
+            ..batch_of_a
+        }))
+        .await;
 
     assert_eq!(case.status(B).await, Queued, "after 1: sb(B)");
+    let savepoints: Vec<&str> = metrics
+        .iter()
+        .filter(|(metric, _)| *metric == gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT)
+        .map(|(_, label)| *label)
+        .collect();
+    assert!(
+        savepoints.is_empty(),
+        "the record transaction queues B without a savepoint: {savepoints:?}"
+    );
     case.zero_drift("step 1").await;
     case.finish().await;
 }

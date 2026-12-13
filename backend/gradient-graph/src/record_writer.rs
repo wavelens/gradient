@@ -29,7 +29,8 @@ use crate::writer::{
     RECORD_ROW_COUNT_RANGE, RECORD_TRANSACTION_TIME_TARGET, Reply, apply_transition,
     apply_upstream_cache_hits, ask_probe, commit_queued_nar_uploads,
     derivation_save_failure_user_message, queue_builds_for_stored_inputs, recheck_skipped_builds,
-    record_cached_nar_added, record_graph_health, store_path_hash, transact,
+    record_cached_nar_added, record_graph_health, run_transaction_with_savepoint_retry,
+    store_path_hash, transact,
 };
 use crate::{nar, record};
 
@@ -476,7 +477,7 @@ async fn write_record_batch_group_in_own_transaction(
             .await;
     let group_ref = &group;
     let limits = GraphWriterTransactionLimits::for_message_kind("record");
-    let outcome = transact(&st.ctx, limits, move |scoped| async move {
+    let outcome = run_transaction_with_savepoint_retry(&st.ctx, limits, move |scoped| async move {
         record_one(&scoped, group_ref, existing_object_keys).await
     })
     .await;
