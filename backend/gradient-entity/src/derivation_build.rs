@@ -30,6 +30,7 @@ pub struct Model {
     pub substituted: bool,
     pub fetchable: bool,
     pub blocking_deps: i32,
+    pub last_unblocked_parent_id: Option<DerivationId>,
     pub missing_runtime_deps: i32,
     /// `wanted` is true while an entry point or a wanted, named builder is still needing these
     /// outputs in our cache. `can_start::update_need` is updating it, and every arm of the
