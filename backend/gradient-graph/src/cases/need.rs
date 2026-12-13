@@ -1355,42 +1355,50 @@ enum NeedUpdateBelowRoot {
     WalkOnlyBelowOpenDependency,
 }
 
-async fn rows_read_by_need_update_below_a_building_root(
-    unprobed_dependents: usize,
-    update: NeedUpdateBelowRoot,
-) -> i64 {
-    let e1 = EvaluationId::now_v7();
-    let (case, _) = Case::start_with_drift(
-        shape()
-            .evaluation(e1)
-            .derivation(A)
-            .walked()
-            .entry_point("pkg.a")
-            .job()
-            .probed()
-            .drv_cached()
-            .output(A_OUT)
-            .build_status(BuildStatus::Created)
-            .depends_on(R)
-            .derivation(R)
-            .walked()
-            .job()
-            .probed()
-            .drv_cached()
-            .output(R_OUT)
-            .build_status(BuildStatus::Building)
-            .attempt(AttemptOutcome::Running, None)
-            .depends_on(D)
+#[derive(Clone, Copy)]
+enum NeedUpdateRootShape {
+    NoOpenDependency,
+    OpenDependency,
+}
+
+fn root_shape_with_dependency(root_shape: NeedUpdateRootShape) -> Shape {
+    let root = shape()
+        .evaluation(EvaluationId::now_v7())
+        .derivation(R)
+        .walked()
+        .entry_point("pkg.r")
+        .job()
+        .probed()
+        .drv_cached()
+        .output(R_OUT);
+    let dependency = |root: Shape| {
+        root.depends_on(D)
             .derivation(D)
             .walked()
             .job()
             .probed()
             .drv_cached()
             .output(D_OUT)
-            .build_status(BuildStatus::Completed)
-            .cached_output(D),
-    )
-    .await;
+    };
+    match root_shape {
+        NeedUpdateRootShape::NoOpenDependency => dependency(
+            root.build_status(BuildStatus::Building)
+                .attempt(AttemptOutcome::Running, None),
+        )
+        .build_status(BuildStatus::Completed)
+        .cached_output(D),
+        NeedUpdateRootShape::OpenDependency => {
+            dependency(root.build_status(BuildStatus::Created)).build_status(BuildStatus::Queued)
+        }
+    }
+}
+
+async fn rows_read_by_need_update(
+    root_shape: NeedUpdateRootShape,
+    unprobed_dependents: usize,
+    update: NeedUpdateBelowRoot,
+) -> i64 {
+    let (case, _) = Case::start_with_drift(root_shape_with_dependency(root_shape)).await;
     insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
         &case,
         R,
@@ -1399,11 +1407,14 @@ async fn rows_read_by_need_update_below_a_building_root(
     .await;
     let root = case.db.id_of(R).await;
     case.sql(&format!(
-        "UPDATE derivation_build SET probed = false, probed_at = NULL \
-         WHERE NOT wanted AND derivation IN \
-         (SELECT derivation FROM derivation_dependency WHERE dependency = '{root}')"
+        "UPDATE derivation_build SET status = {created}, wanted = true, probed = false, \
+         probed_at = NULL WHERE derivation IN \
+         (SELECT derivation FROM derivation_dependency WHERE dependency = '{root}')",
+        created = gradient_db::sql::status::build(BuildStatus::Created),
     ))
     .await;
+    case.sql("ANALYZE derivation, derivation_build, derivation_dependency")
+        .await;
     let txn = case
         .db
         .connection()
@@ -1443,25 +1454,47 @@ async fn rows_read_by_need_update_below_a_building_root(
 }
 
 #[tokio::test]
-async fn a_need_update_reads_no_more_rows_for_ten_thousand_unprobed_dependents_than_for_ten() {
+async fn unprobed_dependents_cost_rows_only_in_walks_of_a_root_with_an_open_dependency() {
     let mut read = Vec::new();
-    for update in [
-        NeedUpdateBelowRoot::WalkEveryRoot,
-        NeedUpdateBelowRoot::WalkOnlyBelowOpenDependency,
+    for (root_shape, update) in [
+        (
+            NeedUpdateRootShape::NoOpenDependency,
+            NeedUpdateBelowRoot::WalkEveryRoot,
+        ),
+        (
+            NeedUpdateRootShape::NoOpenDependency,
+            NeedUpdateBelowRoot::WalkOnlyBelowOpenDependency,
+        ),
+        (
+            NeedUpdateRootShape::OpenDependency,
+            NeedUpdateBelowRoot::WalkOnlyBelowOpenDependency,
+        ),
     ] {
-        let ten = rows_read_by_need_update_below_a_building_root(10, update).await;
-        let ten_thousand = rows_read_by_need_update_below_a_building_root(10_000, update).await;
+        let ten = rows_read_by_need_update(root_shape, 10, update).await;
+        let ten_thousand = rows_read_by_need_update(root_shape, 10_000, update).await;
         read.push((ten, ten_thousand));
     }
     eprintln!(
-        "rows read (10, 10000): walk every root {:?}, walk below open dependency {:?}",
-        read[0], read[1]
+        "rows read (10, 10000): building root, old walk {:?}, without a walk {:?}; \
+         root with an open dependency {:?}",
+        read[0], read[1], read[2]
     );
 
-    let (ten, ten_thousand) = read[1];
+    let grows = |(ten, ten_thousand): (i64, i64)| ten_thousand > 10 * ten;
     assert!(
-        ten_thousand as f64 <= 1.5 * ten as f64,
-        "rows read for 10 dependents {ten}, for 10,000 dependents {ten_thousand}"
+        grows(read[0]),
+        "the old walk of a building root reads every unprobed dependent: {:?}",
+        read[0]
+    );
+    assert!(
+        read[1].1 as f64 <= 1.5 * read[1].0 as f64,
+        "a building root without an open dependency is settled without a walk: {:?}",
+        read[1]
+    );
+    assert!(
+        grows(read[2]),
+        "a root with an open dependency still walks and reads every unprobed dependent: {:?}",
+        read[2]
     );
 }
 
@@ -1483,6 +1516,7 @@ async fn wanted_rows(db: &impl ConnectionTrait) -> Vec<(uuid::Uuid, bool)> {
 
 async fn wanted_after_walking_every_root(
     case: &Case,
+    walk: &str,
     roots: &[DerivationId],
 ) -> Vec<(uuid::Uuid, bool)> {
     let query = |name: &str| {
@@ -1498,7 +1532,7 @@ async fn wanted_after_walking_every_root(
         .await
         .expect("a transaction opens");
     let region = txn
-        .query_all_raw(query("UPDATE_NEED").bind([sea_orm::Value::from(roots)]))
+        .query_all_raw(query(walk).bind([sea_orm::Value::from(roots)]))
         .await
         .unwrap();
     let (derivations, wanted): (Vec<uuid::Uuid>, Vec<bool>) = region
@@ -1528,7 +1562,21 @@ async fn need_with_and_without_a_walk(shape: Shape, roots: &[&str], set_up: &str
         case.sql(set_up).await;
     }
 
-    let walked = wanted_after_walking_every_root(&case, &ids).await;
+    let gain_walked = wanted_after_walking_every_root(&case, "GAIN_NEED", &ids).await;
+    let txn = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("a transaction opens");
+    gradient_db::graph::can_start::gain_and_settle_need(&txn, &ids)
+        .await
+        .expect("the need gain runs");
+    let gained = wanted_rows(&txn).await;
+    txn.rollback().await.expect("Transaction rollback");
+    assert_eq!(gained, gain_walked, "wanted after the gain of {roots:?}");
+
+    let walked = wanted_after_walking_every_root(&case, "UPDATE_NEED", &ids).await;
     gradient_db::graph::can_start::update_and_settle_need(&case.db.connection(), &ids)
         .await
         .expect("the need update runs");
