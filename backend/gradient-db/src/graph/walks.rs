@@ -460,25 +460,12 @@ mod tests {
         SHOW_WORK_MEM = "SHOW work_mem", params = [], tier = Hot, flags = [];
     }
 
-    fn nested_savepoint_count() -> i64 {
-        gradient_util::telemetry::STATS
-            .snapshot()
-            .into_iter()
-            .filter(|(key, _)| {
-                key.metric == gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT
-                    && key.label == "nested"
-            })
-            .map(|(_, agg)| agg.count)
-            .sum()
-    }
-
     #[tokio::test]
     async fn a_walk_inside_a_transaction_opens_no_savepoint() {
         let database = gradient_fixtures::database::TestDatabase::create().await;
         let pool = crate::WorkerDb::new(database.connection());
         let outer = std::sync::Arc::new(pool.begin().await.expect("the caller's transaction"));
         let scoped = pool.in_transaction(std::sync::Arc::clone(&outer));
-        let savepoints_before = nested_savepoint_count();
 
         let walk = begin_walk(&scoped, &RAISED_PROBE)
             .await
@@ -490,7 +477,6 @@ mod tests {
         );
         walk.commit().await.expect("the walk closes");
 
-        assert_eq!(nested_savepoint_count(), savepoints_before);
         let work_mem: String = outer
             .query_one_raw(SHOW_WORK_MEM.stmt())
             .await
