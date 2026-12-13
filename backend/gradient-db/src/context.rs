@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Notify, mpsc};
 
@@ -228,6 +228,61 @@ impl TransactionSkippedBuilds {
 
     pub fn take_committed(&self) -> Vec<DerivationId> {
         std::mem::take(&mut *lock(&self.committed))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransactionBlockedParents {
+    staged: Option<Arc<AtomicBool>>,
+    committed: Arc<AtomicBool>,
+}
+
+impl TransactionBlockedParents {
+    pub fn mark_unblock_needed(&self) {
+        self.staged
+            .as_ref()
+            .unwrap_or(&self.committed)
+            .store(true, Ordering::SeqCst);
+    }
+
+    pub fn staged(&self) -> Self {
+        Self {
+            staged: Some(self.staged.clone().unwrap_or_default()),
+            ..self.clone()
+        }
+    }
+
+    pub fn unstaged(&self) -> Self {
+        Self {
+            staged: None,
+            ..self.clone()
+        }
+    }
+
+    fn staged_flag(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|staged| staged.load(Ordering::SeqCst))
+    }
+
+    fn restore_staged_flag(&self, flag: bool) {
+        if let Some(staged) = &self.staged {
+            staged.store(flag, Ordering::SeqCst);
+        }
+    }
+
+    pub fn publish(&self) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.swap(false, Ordering::SeqCst))
+        {
+            self.committed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn take_committed(&self) -> bool {
+        self.committed.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -518,6 +573,7 @@ pub struct DbMemory {
     pub store_path_hashes_awaiting_unsigned_signature_placeholder:
         AlreadyStoredPushCacheQueryStorePathHashesByProject,
     pub skipped_builds: TransactionSkippedBuilds,
+    pub parents_still_blocked: TransactionBlockedParents,
     pub changed_graph_evaluations: StagedEvaluations,
     pub commit_order_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -530,6 +586,7 @@ impl DbMemory {
             probe_requests: self.probe_requests.staged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.staged(),
             skipped_builds: self.skipped_builds.staged(),
+            parents_still_blocked: self.parents_still_blocked.staged(),
             changed_graph_evaluations: self.changed_graph_evaluations.staged(),
             ..self.clone()
         }
@@ -542,6 +599,7 @@ impl DbMemory {
             probe_requests: self.probe_requests.unstaged(),
             dependency_output_publish_requests: self.dependency_output_publish_requests.unstaged(),
             skipped_builds: self.skipped_builds.unstaged(),
+            parents_still_blocked: self.parents_still_blocked.unstaged(),
             changed_graph_evaluations: self.changed_graph_evaluations.unstaged(),
             ..self.clone()
         }
@@ -556,6 +614,7 @@ impl DbMemory {
                 .dependency_output_publish_requests
                 .clone_staged_signing_request(),
             skipped_build_count: self.skipped_builds.staged_count(),
+            parents_still_blocked: self.parents_still_blocked.staged_flag(),
             changed_graph_evaluations: self.changed_graph_evaluations.copy(),
         }
     }
@@ -571,6 +630,8 @@ impl DbMemory {
             .restore_signing_request(copy.dependency_output_signing_request);
         self.skipped_builds
             .truncate_staged(copy.skipped_build_count);
+        self.parents_still_blocked
+            .restore_staged_flag(copy.parents_still_blocked);
         self.changed_graph_evaluations
             .restore(copy.changed_graph_evaluations);
     }
@@ -583,6 +644,7 @@ pub struct SavepointStagedMemory {
     dependency_change_count: usize,
     dependency_output_signing_request: DependencyOutputSigningRequest,
     skipped_build_count: usize,
+    parents_still_blocked: bool,
     changed_graph_evaluations: std::collections::BTreeSet<EvaluationId>,
 }
 
@@ -701,7 +763,11 @@ impl DbContext {
     pub fn request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         &self,
         dependencies: impl IntoIterator<Item = DerivationId>,
+        parents_still_blocked: bool,
     ) {
+        if parents_still_blocked {
+            self.memory.parents_still_blocked.mark_unblock_needed();
+        }
         self.memory.dependency_output_publish_requests.request(
             &self.wake.run_signature_sweep_now,
             DependencyOutputSigningRequest {

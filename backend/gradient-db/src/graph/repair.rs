@@ -119,6 +119,7 @@ pub async fn next_repair_step(
             let advanced = crate::graph::can_start::advance_fetchable(db, &derivations).await?;
             ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
                 advanced.marked,
+                advanced.parents_still_blocked,
             );
             emit_transition_effects(ctx, &advanced.changes).await?;
             Ok(Some(RepairStep::PropagateDependencyFailure))

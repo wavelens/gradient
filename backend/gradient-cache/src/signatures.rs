@@ -1960,9 +1960,10 @@ mod sign_sweep_pending_signature_query_tests {
             dependency_output_has_signed_row_in_cache(&db, signing_cache).await;
         state
             .db()
-            .request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs([db
-                .id_of(DEPENDENCY_BUILD_DERIVATION_STORE_PATH)
-                .await]);
+            .request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+                [db.id_of(DEPENDENCY_BUILD_DERIVATION_STORE_PATH).await],
+                false,
+            );
         sweep
             .publish_pending_requests()
             .await

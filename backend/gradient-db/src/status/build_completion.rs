@@ -220,6 +220,7 @@ async fn mark_fetchable_and_unblock_parents(
     let fetchable = became_fetchable(&lock).await?;
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         fetchable.marked,
+        fetchable.parents_still_blocked,
     );
 
     Ok(fetchable.changes)

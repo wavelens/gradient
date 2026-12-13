@@ -40,6 +40,7 @@ use sea_orm::{
 };
 
 use super::signing::add_waiting_build_that_depends_on_completed_build;
+use super::two_writers::{pause_before_commit, until_paused};
 use super::{
     A, A_OUT, B, B_OUT, C, C_OUT, Case, D, D_OUT, NOTE_TRANSACTIONS, SOURCE, Z, Z_OUT, batch,
     chain, drv, nar, reported_output, together, transactions_writing, walked_a_above_a_stub,
@@ -1845,6 +1846,140 @@ pub(super) fn building_with_open_dispatch(shape: Shape, path: &str, output: &str
         .build_status(BuildStatus::Building)
         .attempt(AttemptOutcome::Running, None)
         .open_assignment()
+}
+
+pub(super) const TEST_PARENT_DERIVATIONS_WAITING: usize = 600;
+
+pub(super) fn parent_drv_path(index: usize) -> String {
+    format!("q{index:031}-p{index}.drv")
+}
+
+pub(super) fn add_parent_derivations(shape: Shape) -> Shape {
+    (0..TEST_PARENT_DERIVATIONS_WAITING).fold(shape, |shape, index| {
+        shape
+            .derivation(&parent_drv_path(index))
+            .walked()
+            .entry_point(&format!("pkg.p{index}"))
+            .job()
+            .probed()
+            .drv_cached()
+            .output(&format!("r{index:031}"))
+            .depends_on(D)
+    })
+}
+
+pub(super) fn parents_waiting_on_building_d(evaluation: EvaluationId) -> Shape {
+    add_parent_derivations(building_with_open_dispatch(
+        shape().evaluation(evaluation),
+        D,
+        D_OUT,
+    ))
+}
+
+pub(super) async fn parent_derivation_ids(case: &Case) -> BTreeSet<DerivationId> {
+    case.db
+        .texts("SELECT id::text FROM derivation WHERE hash LIKE 'q%'")
+        .await
+        .iter()
+        .map(|id| DerivationId::new(id.parse().expect("a derivation id")))
+        .collect()
+}
+
+pub(super) async fn count_queued_parent_builds(case: &Case) -> i64 {
+    case.count(&format!(
+        "SELECT count(*) FROM derivation_build b JOIN derivation d ON d.id = b.derivation \
+         WHERE d.hash LIKE 'q%' AND b.status = {} AND b.blocking_deps = 0",
+        gradient_db::sql::status::build(BuildStatus::Queued),
+    ))
+    .await
+}
+
+pub(super) async fn wait_for_unblocked_parents(case: &Case) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while case
+            .count(
+                "SELECT count(*) FROM derivation_build WHERE last_unblocked_parent_id IS NOT NULL",
+            )
+            .await
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the graph writer unblocks every parent");
+    case.flush().await;
+}
+
+#[tokio::test]
+async fn w_another_message_runs_between_two_steps() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(parents_waiting_on_building_d(e1)).await;
+    case.built_outputs(D, vec![reported_output(D_OUT, "d")], false)
+        .await;
+    let d = case.db.id_of(D).await;
+    let release = pause_before_commit("unblock_parents");
+
+    let kinds = case
+        .record_writer_order(async {
+            case.commit_nar(with_references(nar(D_OUT, "d"), &[(D_OUT, "d")]))
+                .await;
+            until_paused().await;
+            case.writer
+                .send_message(GraphMsg::RecheckWantedFromSkipped(vec![d]))
+                .expect("the graph writer takes the message");
+            release.notify_one();
+            wait_for_unblocked_parents(&case).await;
+        })
+        .await;
+
+    let kinds: Vec<&str> = kinds
+        .into_iter()
+        .filter(|kind| ["unblock_parents", "need_recheck"].contains(kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        ["unblock_parents", "need_recheck", "unblock_parents"]
+    );
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_flip_in_a_record_group_over_the_limit_is_continued_by_the_graph_writer() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(
+        add_parent_derivations(shape().evaluation(e1))
+            .derivation(D)
+            .output(D_OUT)
+            .cached_output(D),
+    )
+    .await;
+    let d = case.db.id_of(D).await;
+    case.sql(&format!(
+        "DELETE FROM derivation_build WHERE derivation = '{d}'"
+    ))
+    .await;
+    assert_eq!(count_queued_parent_builds(&case).await, 0, "after the seed");
+    assert_eq!(
+        case.drift().await.counter_drift,
+        0,
+        "the parents still count D after its build row is removed"
+    );
+
+    case.walk(case.tasked(e1, vec![with_output(drv(D, &[]), D_OUT)]).await)
+        .await;
+    wait_for_unblocked_parents(&case).await;
+
+    assert!(case.sb(D).await.fetchable, "sb(D) is fetchable");
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64
+    );
+    case.finish().await;
 }
 
 #[tokio::test]

@@ -13,13 +13,17 @@ use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_entity::ids::{DerivationId, EvaluationId};
 use gradient_entity::{derivation, derivation_build};
-use gradient_fixtures::shape::shape;
+use gradient_fixtures::shape::{Shape, shape};
+use gradient_util::telemetry::metric::GRAPH_TRANSACTION_RETRIES;
 use gradient_wire::types::{BuildFailureKind, DiscoveredDerivation};
 use ractor::RpcReplyPort;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio::sync::{Notify, oneshot};
 
-use super::writer::{building_with_open_dispatch, entry_point, output_report};
+use super::writer::{
+    TEST_PARENT_DERIVATIONS_WAITING, add_parent_derivations, building_with_open_dispatch,
+    count_queued_parent_builds, entry_point, output_report, wait_for_unblocked_parents,
+};
 use super::{
     A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, drv, drv_nar,
     nar, reported_output, with_attr, with_output, with_references,
@@ -29,21 +33,21 @@ use crate::messages::{
 };
 use crate::test_ctx::Batch;
 use crate::writer::{
-    CLAIM_TRANSACTION_KIND, GraphMsg, MAX_SKIPPED_BUILDS_PER_RECHECK, RECORD_ROW_BUDGET_OVERRIDE,
-    WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds,
+    CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAX_SKIPPED_BUILDS_PER_RECHECK,
+    RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(2);
 const LAYERS: usize = 6;
 const LAYER_WIDTH: usize = 50;
 
-fn pause_before_commit(kind: &'static str) -> Arc<Notify> {
+pub(super) fn pause_before_commit(kind: &'static str) -> Arc<Notify> {
     let release = Arc::new(Notify::new());
     WAIT_AFTER_LAST_STATEMENT.set(Some((kind, Arc::clone(&release))));
     release
 }
 
-async fn until_paused() {
+pub(super) async fn until_paused() {
     tokio::time::timeout(Duration::from_secs(10), async {
         while WAIT_AFTER_LAST_STATEMENT.with_borrow(Option::is_some) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -261,6 +265,194 @@ async fn w_a_dependent_recorded_while_its_dependency_completes_is_not_left_block
 async fn w_a_dependent_recorded_while_its_dependency_completes_is_not_left_blocked_when_the_output_commits_last()
  {
     dependent_of_completing_dependency(false).await;
+}
+
+fn unfetchable_completed_dependency_with_waiting_parents(evaluation: EvaluationId) -> Shape {
+    add_parent_derivations(
+        shape()
+            .evaluation(evaluation)
+            .derivation(D)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(D_OUT)
+            .build_status(BuildStatus::Completed),
+    )
+}
+
+async fn commit_nar_outside_writer(case: &Case, evaluation: EvaluationId) {
+    let commit = nar_of(
+        case,
+        evaluation,
+        with_references(nar(D_OUT, "d"), &[(D_OUT, "d")]),
+    )
+    .await;
+    let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+        &case.ctx,
+        std::slice::from_ref(&commit),
+    )
+    .await;
+    case.run_in_transaction_with_limits(
+        GraphWriterTransactionLimits::for_message_kind("commit_nar"),
+        |scoped| {
+            let (commit, existing_object_keys) = (&commit, &existing_object_keys);
+            async move { crate::nar::commit(&scoped, commit, existing_object_keys).await }
+        },
+    )
+    .await
+    .expect("the output of D is committed");
+}
+
+async fn record_two_parents_with_commit_order(record_commits_first: bool) {
+    let e1 = EvaluationId::now_v7();
+    let below = DerivationId::now_v7();
+    let case = Case::start_with_unstored_outputs(
+        unfetchable_completed_dependency_with_waiting_parents(e1),
+        1,
+    )
+    .await;
+    let (hash_of_p, _) = P.split_once('-').expect("a store path");
+    case.sql(&format!(
+        "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+         VALUES ('{below}', '{hash_of_p}', 'p', '', false, now())"
+    ))
+    .await;
+    commit_nar_outside_writer(&case, e1).await;
+    case.ctx.memory.parents_still_blocked.take_committed();
+    let unblocked_up_to = case
+        .sb(D)
+        .await
+        .last_unblocked_parent_id
+        .expect("the first step leaves parents of D blocked");
+    assert!(below < unblocked_up_to, "P sorts below the position");
+    let walk = Batch {
+        inline_drv_nar_commits: vec![
+            nar_of(&case, e1, drv_nar(P)).await,
+            nar_of(&case, e1, drv_nar(X)).await,
+        ],
+        ..case
+            .tasked(
+                e1,
+                vec![
+                    with_attr(with_output(drv(P, &[D]), P_OUT), "pkg.p"),
+                    with_attr(with_output(drv(X, &[D]), X_OUT), "pkg.x"),
+                ],
+            )
+            .await
+    };
+
+    let metrics = case
+        .record_writer_metrics(async {
+            if record_commits_first {
+                let release = pause_before_commit("record");
+                let recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+                until_paused().await;
+                case.writer
+                    .send_message(GraphMsg::UnblockMoreParents)
+                    .expect("the graph writer takes the message");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(
+                    count_queued_parent_builds(&case).await,
+                    250,
+                    "the step waits for the key of D"
+                );
+                release.notify_one();
+                answer(recorded, "the batch").await;
+            } else {
+                let release = pause_before_commit("unblock_parents");
+                case.writer
+                    .send_message(GraphMsg::UnblockMoreParents)
+                    .expect("the graph writer takes the message");
+                until_paused().await;
+                let mut recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+                assert!(
+                    still_open(&mut recorded).await,
+                    "the batch waits for the key of D"
+                );
+                release.notify_one();
+                answer(recorded, "the batch").await;
+            }
+            wait_for_unblocked_parents(&case).await;
+        })
+        .await;
+    case.upstream_probed(&[P, X]).await;
+
+    assert_eq!(case.db.id_of(P).await, below, "P keeps the id of its stub");
+    assert!(
+        case.db.id_of(X).await > unblocked_up_to,
+        "X sorts above the position"
+    );
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64
+    );
+    for path in [P, X] {
+        let parent = case.sb(path).await;
+        assert_eq!(
+            (parent.blocking_deps, parent.status),
+            (0, BuildStatus::Queued),
+            "sb({path})"
+        );
+    }
+    assert_eq!(
+        case.count("SELECT count(*) FROM derivation_build WHERE blocking_deps < 0")
+            .await,
+        0
+    );
+    let retries = metrics
+        .iter()
+        .filter(|(metric, _)| *metric == GRAPH_TRANSACTION_RETRIES)
+        .count();
+    assert!(retries <= 1, "{metrics:?}");
+    case.zero_drift("after both commits").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_dependent_recorded_between_two_steps_is_not_left_blocked() {
+    record_two_parents_with_commit_order(true).await;
+}
+
+#[tokio::test]
+async fn w_a_dependent_recorded_between_two_steps_is_not_left_blocked_when_the_step_commits_last() {
+    record_two_parents_with_commit_order(false).await;
+}
+
+#[tokio::test]
+async fn w_a_started_writer_continues_parents_left_blocked() {
+    let e1 = EvaluationId::now_v7();
+    let mut case = Case::start_with_unstored_outputs(
+        unfetchable_completed_dependency_with_waiting_parents(e1),
+        1,
+    )
+    .await;
+    case.writer
+        .kill_and_wait(None)
+        .await
+        .expect("the graph writer stops");
+    commit_nar_outside_writer(&case, e1).await;
+    case.ctx.memory.parents_still_blocked.take_committed();
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        250,
+        "before the start"
+    );
+
+    case.writer = case
+        .graph
+        .spawn(case.ctx.clone(), None, None)
+        .await
+        .expect("the graph writer starts");
+    wait_for_unblocked_parents(&case).await;
+
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64
+    );
+    assert_eq!(case.sb(D).await.last_unblocked_parent_id, None, "sb(D)");
+    case.zero_drift("after the start").await;
+    case.finish().await;
 }
 
 fn abort_of(evaluation: EvaluationId) -> Transition {

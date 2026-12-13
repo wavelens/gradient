@@ -86,6 +86,7 @@ pub async fn update_derivation_build_status(
                 .await?;
         ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
             fetchable.marked,
+            fetchable.parents_still_blocked,
         );
         emit_transition_effects(ctx, &fetchable.changes).await?;
     }

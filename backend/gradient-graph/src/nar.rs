@@ -120,6 +120,7 @@ pub(crate) async fn commit(
         .unwrap_or_default();
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         producers.iter().copied(),
+        false,
     );
     if !referenced.is_empty() {
         ctx.request_signature_sweep_to_check_parent_build_derivations(producers);
@@ -218,7 +219,9 @@ pub(crate) async fn commit_batch(
         .map(|((c, sp), u)| (&c.producer, sp, u))
         .collect();
     let signed = sign_into_caches(ctx, &signing).await?;
-    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(recounted);
+    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+        recounted, false,
+    );
 
     Ok(upserted
         .into_iter()
@@ -441,6 +444,7 @@ async fn advance_shared_builds(
     let fetchable = gradient_db::graph::can_start::became_fetchable(&lock).await?;
     ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
         fetchable.marked,
+        fetchable.parents_still_blocked,
     );
     let mut changes = fetchable.changes;
     changes.extend(gradient_db::graph::can_start::promote(txn, owners).await?);

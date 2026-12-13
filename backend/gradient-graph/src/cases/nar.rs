@@ -25,6 +25,11 @@ use harmonia_utils_hash::{Hash, Sha256};
 use sea_orm::sea_query::LockType;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 
+use super::two_writers::{pause_before_commit, until_paused};
+use super::writer::{
+    TEST_PARENT_DERIVATIONS_WAITING, count_queued_parent_builds, parent_derivation_ids,
+    parents_waiting_on_building_d, wait_for_unblocked_parents,
+};
 use super::{
     A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, M, M_OUT,
     NOTE_TRANSACTIONS, P, P_OUT, SOURCE, X, X_OUT, assert_only_unstored_outputs, chain, chain_done,
@@ -33,6 +38,7 @@ use super::{
 };
 use crate::messages::{NarCommit, NarCommitContent, QueuedBuildOutput, StoredContentProducer};
 use crate::test_ctx::Batch;
+use gradient_util::telemetry::metric::GRAPH_TRANSACTION_MS;
 
 fn chain_with_b_building(evaluation: EvaluationId) -> Shape {
     chain(evaluation)
@@ -1521,6 +1527,52 @@ async fn committing_the_last_output_completes_the_build_and_promotes_its_parents
         "the commit completes B and promotes A in one transaction"
     );
     case.zero_drift("after the last commit").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w_a_widely_used_dependency_unblocks_its_parents_over_several_writer_turns() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(parents_waiting_on_building_d(e1)).await;
+    case.built_outputs(D, vec![reported_output(D_OUT, "d")], false)
+        .await;
+    assert_eq!(case.status(D).await, Building, "after the report");
+    case.ctx.memory.startable_set.take();
+    let release = pause_before_commit("unblock_parents");
+
+    let metrics = case
+        .record_writer_metrics(async {
+            case.commit_nar(commit_of(D_OUT, "d", &[(D_OUT, "d")]))
+                .await;
+            assert_eq!(case.status(D).await, Completed, "after the commit");
+            assert_eq!(
+                count_queued_parent_builds(&case).await,
+                250,
+                "after the commit"
+            );
+            until_paused().await;
+            release.notify_one();
+            wait_for_unblocked_parents(&case).await;
+        })
+        .await;
+
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64,
+        "after the writer is idle"
+    );
+    assert_eq!(case.sb(D).await.last_unblocked_parent_id, None, "sb(D)");
+    let unblock_transactions = metrics
+        .iter()
+        .filter(|sample| *sample == &(GRAPH_TRANSACTION_MS, "unblock_parents"))
+        .count();
+    assert_eq!(unblock_transactions, 2, "{metrics:?}");
+    assert_eq!(
+        case.ctx.memory.startable_set.take().entered,
+        parent_derivation_ids(&case).await.into_iter().collect(),
+        "every parent entered the startable set"
+    );
+    case.zero_drift("after the writer is idle").await;
     case.finish().await;
 }
 

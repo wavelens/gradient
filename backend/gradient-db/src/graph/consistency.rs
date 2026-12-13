@@ -336,6 +336,7 @@ async fn repair_fetchable_flag_for_next_slice(
     )
     .await?;
     crate::status::emit_transition_effects(ctx, &fetchable.unqueued).await?;
+    ctx.memory.parents_still_blocked.mark_unblock_needed();
     progress.report_so_far.counter_drift += fetchable.marked as i64;
     Ok(())
 }

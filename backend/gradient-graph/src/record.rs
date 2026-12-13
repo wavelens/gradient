@@ -931,6 +931,7 @@ impl BatchWriter<'_> {
         self.ctx
             .request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
                 fetchable.marked,
+                fetchable.parents_still_blocked,
             );
         let mut changes = fetchable.changes;
         gradient_db::graph::can_start::seed_blocking_deps(&lock)
@@ -1828,6 +1829,7 @@ async fn substitute_available(
         let fetchable = gradient_db::graph::can_start::became_fetchable(&lock).await?;
         ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
             fetchable.marked,
+            fetchable.parents_still_blocked,
         );
         changes.extend(fetchable.changes);
     }

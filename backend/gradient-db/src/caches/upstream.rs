@@ -514,12 +514,13 @@ pub async fn write_never_copy_outputs(
     let seeded =
         crate::graph::runtime_can_start::seed_runtime_deps(&seed_lock, &incomplete_build_ids)
             .await?;
-    let mut marked = Vec::new();
+    let (mut marked, mut parents_still_blocked) = (Vec::new(), false);
     if !seeded.complete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.complete).await?;
         let fetchable = crate::graph::can_start::became_fetchable(&lock).await?;
         changes.extend(fetchable.changes);
         marked = fetchable.marked;
+        parents_still_blocked = fetchable.parents_still_blocked;
     }
     if !seeded.incomplete.is_empty() {
         let lock = crate::graph::can_start::lock_shared_builds(&txn, &seeded.incomplete).await?;
@@ -527,7 +528,10 @@ pub async fn write_never_copy_outputs(
     }
     txn.commit().await?;
 
-    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(marked);
+    ctx.request_parent_build_checks_for_dependency_derivations_with_fetchable_outputs(
+        marked,
+        parents_still_blocked,
+    );
     if let Err(error) = crate::status::emit_transition_effects(ctx, &changes).await {
         tracing::warn!(%error, "failed to emit never-copy upstream retention effects");
     }
