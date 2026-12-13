@@ -87,6 +87,20 @@ python3 ../nix/tests/bench/scheduler_speed_check/write_report.py target/schedule
   ../nix/tests/bench/scheduler_speed_check/baseline.json target/scheduler-speed/out
 ```
 
+### Measurement Fields
+
+Test runs write `measurements.json` to `SPEED_TEST_JSON_DIR`. These groups also go into the file, beyond totals such as `wall_ms` and `analyze_count`.
+
+| Field | Content |
+|---|---|
+| `counts` | Transactions, statements, graph writer messages and transactions, retried writer transactions (`retried_writer_transactions`), writer savepoints (`writer_savepoint_count`) and WebSocket frames in both directions |
+| `phase_measurements` | Per phase (`startup`, `chain`, `wide`): wall time, builds per second, graph writer and scheduler timings, SQL time and statement count |
+| `latency_percentiles` | Median, 95th percentile and maximum for the time between chain builds, for chain builds before the last record transaction, for dependency finish until the build can start and for start until dispatch |
+| `transaction_measurements` | Graph writer time, count and longest duration of record transactions and the end of the last record transaction |
+| `unblock_measurements` | Parent count of the derivation with the most parents, the unblock transactions and the time until its last parent could start and rows with `last_unblocked_parent_id` still set at the end |
+| `top_statements`, `all_statements` | Calls, time, rows and buffer hits per statement from `pg_stat_statements` |
+| `max_builds_in_progress` | Peak count of builds in progress at the same time |
+
 ### Size Comparison
 
 Run `compare_speed_runs.py` to compare a 2,000-derivation run against a 20,000-derivation run with the scaling limits in `scheduler_scaling_limits.json`.
@@ -101,6 +115,7 @@ Run `compare_speed_runs.py` to compare a 2,000-derivation run against a 20,000-d
   - `e1`, `e2`: recording of evaluation results
   - `f`: chain efficiency
 - **Ratio Limit:** the value for the 20,000 run divided by the value for the 2,000 run. Ratios closer to 1 point to a flat cost per build across evaluation sizes.
+- **Run Noise:** wide builds per second can differ by 6% between runs of one size. The longest record transaction can differ by 50%. Compare the median of three runs per size for a value close to its limit.
 - **Cargo Profile `speed-run-test`:** a test profile with `opt-level = 2`. Local size comparison: an extra `--cargo-profile speed-run-test`. CI check with the test profile. SQL time: the same in both profiles. CPU time in Rust: different.
 
 ```sh
