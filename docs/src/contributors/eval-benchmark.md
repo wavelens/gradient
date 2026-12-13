@@ -150,7 +150,7 @@ Set `services.gradient.log.traceDir` and `services.gradient.worker.log.traceDir`
 | `eval` | `open`, `lock_flake`, `discover`, `plan_shards`, `resolve` (`attr`) |
 
 - Subtract `flush` from `record` to get the time a batch spent waiting in the graph writer's mailbox.
-- `job_event.queue_wait_us` measures how long a report waited behind earlier reports from the same worker.
+- Values in `job_event.queue_wait_us` measure how long an accepted report waited in the queue of its job behind earlier reports from that job.
 - A `job_event` span with `kind = eval_result` can apply the evaluation results of one job as a single batch of up to 5000 derivations. The evaluations for that job waited back-to-back. Use `combined_report_count` for the number of those reports and `queue_wait_us` for the wait time of the oldest report.
 - All responses to shard requests use `shard_take_answered_immediately` outside the lane for job events. A `job_event` span with `kind = finished_shard_report` can apply to the `Done` mark of shards that the worker reported.
 

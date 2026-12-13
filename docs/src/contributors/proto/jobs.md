@@ -11,7 +11,7 @@ Workers process two job kinds: flake jobs and build jobs. The sections below doc
 - Echo the `assignment_id` in `JobUpdate`, `JobCompleted`, `JobFailed`, `BuildProgress` and `EvalProgress`. Reports with a stale `assignment_id` will be rejected by the server.
 - Workers accept a re-sent `AssignJob` for a job already in progress. Reports for that job then echo the new `assignment_id`.
 - Only [cluster members](../scheduler/clusters.md) receive a `cluster` field.
-- Reports of a session go into a queue of 64 events, off the session's read loop. Reports apply in arrival order.
+- Worker sessions share a limit of 64 reports across queued reports and reports that apply now. Those reports run off the session read loop with one queue per job. Reports for one job apply in arrival order. A job's updates and build output finish before its completion. Reports for different jobs apply in parallel. A slow write or log flush on one job won't block another. A session close can return only after all queued reports across jobs apply.
 
 ## Flake Jobs
 
@@ -95,7 +95,7 @@ sequenceDiagram
 - Walk and batch uploads run side by side. Uploads of consecutive batches overlap.
 - Batch uploads come before the `EvalResult` message for each batch. Batches go out when they reach 500 derivations or 1 MiB during traversal. A derivation can only join a batch, if each input derivation is in that batch, in an earlier batch of the job, or in `known`.
 - Batches also go out 5 s after their first derivation (`EVAL_RESULT_BATCH_MAX_AGE`). Builds can then start while discovery of other attributes is still active.
-- A batch closed by age comes at least 5 s after the batch before it. A slow stream of derivations can then send at most one batch per 5 s. The serial event queue of the worker on the server stays short.
+- Batches that close by age arrive at least 5 seconds after the previous batch. The stream of a slow derivation can then send at most one batch every 5 seconds. That job's report queue on the server can stay short.
 - The batch still open at the end of the walk travels with the last `EvalResult` and its warnings. That message follows the walk at once.
 - Workers query and upload each path no more than once per evaluation, apart from the input upload of the fetch step.
 - The server can store each batch in the graph and move each startable build to `Queued` right away.
