@@ -336,7 +336,9 @@ async fn repair_fetchable_flag_for_next_slice(
     )
     .await?;
     crate::status::emit_transition_effects(ctx, &fetchable.unqueued).await?;
-    ctx.memory.parents_still_blocked.mark_unblock_needed();
+    if fetchable.parents_still_blocked {
+        ctx.memory.parents_still_blocked.mark_unblock_needed();
+    }
     progress.report_so_far.counter_drift += fetchable.marked as i64;
     Ok(())
 }
@@ -740,6 +742,44 @@ mod tests {
 
         assert_eq!(counter_drift, 1, "only the parent edited by hand drifted");
         assert_eq!(counts, [0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    async fn check_unblocks_more_parents(parents: usize) -> bool {
+        use crate::graph::can_start::{
+            MAX_PARENT_EDGES_PER_UNBLOCK, db_with_unfetchable_cached_derivation,
+            insert_dependent_parent_builds,
+        };
+        let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, parents, 1], 0).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+
+        graph_consistency_report(&ctx).await.unwrap();
+        let requested = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ctx.memory.parents_still_blocked.wait_for_unblock_needed(),
+        )
+        .await
+        .is_ok();
+        let positions_left = crate::test_ctx::count(
+            &db.connection(),
+            "SELECT count(*) FROM derivation_build WHERE last_unblocked_parent_id IS NOT NULL",
+        )
+        .await;
+        drop(ctx);
+        db.finish().await;
+
+        assert_eq!(
+            positions_left > 0,
+            parents > usize::try_from(MAX_PARENT_EDGES_PER_UNBLOCK).unwrap()
+        );
+        requested
+    }
+
+    #[tokio::test]
+    async fn consistency_check_skips_unblock_request_without_blocked_parents() {
+        assert!(!check_unblocks_more_parents(3).await);
+        assert!(check_unblocks_more_parents(251).await);
     }
 
     #[tokio::test]

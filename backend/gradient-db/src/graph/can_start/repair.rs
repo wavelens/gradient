@@ -63,6 +63,7 @@ crate::sql_lazy! {
 pub struct RepairedFetchable {
     pub marked: u64,
     pub unqueued: Vec<TransitionChange>,
+    pub parents_still_blocked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -122,6 +123,7 @@ where
 
         repaired.marked += (fetchable.marked.len() + unfetchable.marked.len()) as u64;
         repaired.unqueued.extend(unfetchable.unqueued);
+        repaired.parents_still_blocked |= fetchable.parents_still_blocked;
     }
 
     Ok(repaired)
