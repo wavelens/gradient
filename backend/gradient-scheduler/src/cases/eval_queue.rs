@@ -2267,6 +2267,179 @@ async fn q29_reports_applied_past_the_hold_keep_the_dispatch_and_evaluation() {
 }
 
 #[tokio::test]
+async fn q30_worker_leaves_lifetime_reports_still_applying() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1).worker_registration(W1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 60
+    })
+    .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let (first, second) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (first, second) = (
+        with_inline_bytes(&first, &first.text),
+        with_inline_bytes(&second, &second.text),
+    );
+    case.eval_result(&key, vec![first]).await.unwrap();
+    case.scheduler
+        .update_worker_metrics(
+            W1,
+            crate::actor::WorkerMetrics {
+                cpu_usage_pct: 0.0,
+                ram_free_mb: 1024,
+                disk_speed_mbps: None,
+                upload_speed_mbps: None,
+                download_speed_mbps: None,
+                build_peak_ram_mb: None,
+                exits_at: Some(std::time::Instant::now() - Duration::from_secs(1)),
+                exec: None,
+            },
+        )
+        .await;
+    let unapplied_reports = tokio::sync::watch::Sender::new(1_usize);
+    case.scheduler
+        .set_unapplied_report_count_receiver(W1, unapplied_reports.subscribe());
+
+    let record_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the record");
+    record_pause
+        .execute_unprepared("LOCK TABLE derivation IN SHARE MODE")
+        .await
+        .expect("derivation table has a lock");
+    let second_recorded = std::sync::atomic::AtomicBool::new(false);
+    let second_batch = async {
+        let recorded = case.eval_result(&key, vec![second]).await;
+        second_recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+        recorded
+    };
+    let worker_leaves = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        case.scheduler
+            .release_worker_slot(W1, &key, assignment, true)
+            .await;
+        case.disconnect(W1).await;
+        case.run_closed_worker_job_pass().await;
+        case.requeue_unreclaimed_after(Duration::ZERO).await;
+        case.refresh_waiting_state().await;
+        let seen = (
+            waiting_state(&case, e1).await,
+            case.assignments(&key).await[0].outcome,
+            !second_recorded.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        record_pause.rollback().await.expect("table lock released");
+        seen
+    };
+    let (recorded, (state, outcome, paused)) = tokio::join!(second_batch, worker_leaves);
+    recorded.unwrap();
+    assert!(paused, "after 1: the second batch waited for the record");
+    assert_eq!(
+        (state, outcome),
+        ((EvaluationStatus::EvaluatingDerivation, None), None),
+        "after 1: immediate sweep keeps the dispatch open and evaluation evaluating when lifetime ended"
+    );
+
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    unapplied_reports.send_replace(0);
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
+    );
+    assert_eq!(
+        case.assignments(&key).await[0].outcome,
+        Some(DispatchedJobOutcome::Completed),
+        "after 2: dj(eval:E1).outcome"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q31_disconnect_during_apply_zero_grace() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1).worker_registration(W1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 0
+    })
+    .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let (first, second) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (first, second) = (
+        with_inline_bytes(&first, &first.text),
+        with_inline_bytes(&second, &second.text),
+    );
+    case.eval_result(&key, vec![first]).await.unwrap();
+    let unapplied_reports = tokio::sync::watch::Sender::new(1_usize);
+    case.scheduler
+        .set_unapplied_report_count_receiver(W1, unapplied_reports.subscribe());
+
+    let record_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the record");
+    record_pause
+        .execute_unprepared("LOCK TABLE derivation IN SHARE MODE")
+        .await
+        .expect("derivation table has a lock");
+    let second_recorded = std::sync::atomic::AtomicBool::new(false);
+    let second_batch = async {
+        let recorded = case.eval_result(&key, vec![second]).await;
+        second_recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+        recorded
+    };
+    let worker_leaves = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        case.scheduler
+            .release_worker_slot(W1, &key, assignment, true)
+            .await;
+        case.disconnect(W1).await;
+        case.run_closed_worker_job_pass().await;
+        case.requeue_unreclaimed_after(Duration::ZERO).await;
+        case.refresh_waiting_state().await;
+        let seen = (
+            waiting_state(&case, e1).await,
+            case.assignments(&key).await[0].outcome,
+            !second_recorded.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        record_pause.rollback().await.expect("table lock released");
+        seen
+    };
+    let (recorded, (state, outcome, paused)) = tokio::join!(second_batch, worker_leaves);
+    recorded.unwrap();
+    assert!(paused, "after 1: the second batch waited for the record");
+    assert_eq!(
+        (state, outcome),
+        ((EvaluationStatus::EvaluatingDerivation, None), None),
+        "after 1: sweep with zero reclaim grace keeps the dispatch open and evaluation evaluating"
+    );
+
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    unapplied_reports.send_replace(0);
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
+    );
+    assert_eq!(
+        case.assignments(&key).await[0].outcome,
+        Some(DispatchedJobOutcome::Completed),
+        "after 2: dj(eval:E1).outcome"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q27_an_evaluation_with_a_completed_dispatch_is_not_parked() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;

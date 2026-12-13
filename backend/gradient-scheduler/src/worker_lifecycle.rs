@@ -46,6 +46,7 @@ pub struct ConnectionFacts {
 
 const WORKER_CONNECTION_CLOSE_RETRY_FIRST_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_CLOSE_CONNECTION_DELAY: Duration = Duration::from_secs(30);
+const DEFAULT_RECLAIM_GRACE: Duration = Duration::from_secs(30);
 
 pub(crate) async fn record_worker_sample(
     db: &impl sea_orm::ConnectionTrait,
@@ -489,14 +490,25 @@ impl Scheduler {
             .remove(worker_id);
         self.workers.forget(worker_id);
         self.pre_warm.forget(worker_id);
-        self.hold_worker_jobs_on_disconnect(worker_id, connection, grace)
+        let disconnect_job_hold_duration = unapplied_reports_hold_duration(Duration::from_secs(
+            self.db.config.proto.assignment_reclaim_grace_secs,
+        ));
+        let initial_job_hold_duration = if unapplied_reports
+            .as_ref()
+            .is_some_and(|watch| *watch.borrow() > 0)
+        {
+            grace.max(disconnect_job_hold_duration)
+        } else {
+            grace
+        };
+        self.hold_worker_jobs_on_disconnect(worker_id, connection, initial_job_hold_duration)
             .await;
         if let (Some(connection), Some(unapplied_reports)) = (connection, unapplied_reports) {
             self.db.shutdown.spawn(extend_jobs_held_until(
                 self.db.clone(),
                 connection,
                 unapplied_reports,
-                Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs),
+                disconnect_job_hold_duration,
             ));
         }
         let worker = worker_id.to_owned();
@@ -783,24 +795,32 @@ async fn retry_close_connection(
     }
 }
 
+fn unapplied_reports_hold_duration(reclaim_grace: Duration) -> Duration {
+    if reclaim_grace.is_zero() {
+        DEFAULT_RECLAIM_GRACE
+    } else {
+        reclaim_grace
+    }
+}
+
 async fn extend_jobs_held_until(
     db: gradient_db::DbContext,
     connection: WorkerConnectionId,
     mut unapplied_reports: tokio::sync::watch::Receiver<usize>,
     grace: Duration,
 ) {
-    if grace.is_zero() {
+    if *unapplied_reports.borrow() == 0 {
         return;
     }
     loop {
+        if let Err(e) = set_jobs_held_until(&db.worker_db, connection, jobs_held_until(grace)).await
+        {
+            debug!(error = %e, %connection, "extending the job hold of the closed connection failed");
+        }
         tokio::select! {
             () = db.shutdown.cancelled() => return,
             _ = unapplied_reports.wait_for(|count| *count == 0) => return,
             () = tokio::time::sleep(grace / 3) => {}
-        }
-        if let Err(e) = set_jobs_held_until(&db.worker_db, connection, jobs_held_until(grace)).await
-        {
-            debug!(error = %e, %connection, "extending the job hold of the closed connection failed");
         }
     }
 }
