@@ -405,9 +405,6 @@ mod tests {
     use crate::scheduling::build_input_closure::input_closure_rows_after_commit;
     use crate::scheduling::dependency_graph::{DependencyGraph, EvaluationDerivation};
     use crate::test_ctx::{count, in_one_transaction, in_rolled_back_transaction};
-    use gradient_entity::derivation_build::{
-        Column as CDerivationBuild, Entity as EDerivationBuild,
-    };
     use gradient_entity::dispatched_job::DispatchedJobOutcome;
     use gradient_entity::ids::EvaluationId;
     use gradient_entity::worker_connection::{
@@ -823,13 +820,11 @@ mod tests {
             let won = insert_dispatched_jobs(&ctx.worker_db, &claims, now)
                 .await
                 .expect("Insert the dispatch rows.");
-            EDerivationBuild::update_many()
-                .col_expr(
-                    CDerivationBuild::Status,
-                    Expr::value(i16::from(BuildStatus::Aborted)),
-                )
-                .filter(CDerivationBuild::Id.eq(aborted_build))
-                .exec(&ctx.worker_db)
+            ctx.worker_db
+                .execute_unprepared(&format!(
+                    "UPDATE derivation_build SET status = {} WHERE id = '{aborted_build}'",
+                    i16::from(BuildStatus::Aborted)
+                ))
                 .await
                 .expect("Abort the build.");
             start_claimed_builds(ctx, &claims, &won, now)

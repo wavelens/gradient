@@ -344,7 +344,6 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use gradient_core::ServerState;
     use gradient_entity::derivation_build::BuildStatus;
     use gradient_entity::evaluation::EvaluationStatus;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
@@ -360,17 +359,18 @@ mod tests {
     use super::*;
 
     async fn make_dispatch_session(
-        state: &Arc<ServerState>,
+        state: TestState,
         active: ActiveJobs,
     ) -> (DispatchSession, mpsc::Receiver<Bytes>) {
+        let state = state.build();
         let (writer, sent) = ProtoWriter::spy(Duration::from_secs(5));
         let (session_actor, _) = ractor::Actor::spawn(None, DecliningSession, ())
             .await
             .expect("session actor");
         let session = DispatchSession {
-            scheduler: Arc::new(Scheduler::new(Arc::clone(state))),
+            scheduler: Arc::new(Scheduler::new(Arc::clone(&state))),
             writer,
-            handles: SessionHandles::from_state(state),
+            handles: SessionHandles::from_state(&state),
             peer_id: "w1".into(),
             active,
             session_actor,
@@ -410,7 +410,7 @@ mod tests {
                 drv_probe_words: Vec::new(),
             },
         )]));
-        let (session, mut sent) = make_dispatch_session(&TestState::new().build(), active).await;
+        let (session, mut sent) = make_dispatch_session(TestState::new(), active).await;
 
         let written =
             abort_and_remove_job(&session, "build:waiting".into(), "withdrawn".into()).await;
@@ -467,9 +467,8 @@ mod tests {
             .worker_db(db.connection())
             .web_db(db.connection())
             .cache_db(db.connection())
-            .store_path_mapping(Arc::new(RotatedHashMapping))
-            .build();
-        let (session, mut sent) = make_dispatch_session(&state, ActiveJobs::default()).await;
+            .store_path_mapping(Arc::new(RotatedHashMapping));
+        let (session, mut sent) = make_dispatch_session(state, ActiveJobs::default()).await;
 
         let committed = |paths: Vec<String>| {
             send_inputs_committed(
