@@ -4513,6 +4513,59 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_reconnected_worker_gets_every_granted_drv_file_again() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let (_assignments, assigned) = one_slot_worker_with_an_assigned_build(&mut core, false);
+        let sent: Vec<[u64; 2]> = (1..=3).map(drv_words).collect();
+        enter_stage_with_held_drvs(
+            &mut core,
+            &stats,
+            assigned.job_id(),
+            gradient_wire::types::BuildStage::Build,
+            &sent,
+        )
+        .await;
+        assert!(missing_rows(&mut core, &stats, &sent).await.is_empty());
+
+        let (reply, disconnected) = ractor::concurrency::oneshot();
+        let msg = SchedulerMsg::Unregister {
+            worker: "w1".into(),
+            grace: Duration::from_secs(60),
+            held_attempts: HashSet::new(),
+            reply: reply.into(),
+        };
+        handle_message(&mut core, msg, &stats).await.unwrap();
+        disconnected.await.expect("the disconnect replies");
+        let (reply, registered) = ractor::concurrency::oneshot();
+        let msg = SchedulerMsg::Register(
+            Registration {
+                worker: "w1".into(),
+                capabilities: GradientCapabilities {
+                    build: true,
+                    ..GradientCapabilities::default()
+                },
+                project_access: ProjectAccess::AllProjects,
+                session: port().0,
+                active: Vec::new(),
+                reclaims_jobs: true,
+                protocol_version: *gradient_wire::PROTO_VERSIONS.end(),
+                held_jobs_wait_deadline: Instant::now() + Duration::from_secs(60),
+                is_new_worker_connection: true,
+                assignment_sender: tokio::sync::mpsc::unbounded_channel().0,
+            },
+            reply.into(),
+        );
+        handle_message(&mut core, msg, &stats).await.unwrap();
+        assert!(registered.await.expect("the register replies").is_some());
+
+        assert_eq!(
+            missing_rows(&mut core, &stats, &sent).await,
+            sent.iter().copied().collect()
+        );
+    }
+
     #[test]
     fn one_worker_can_take_a_build_only_within_its_ram_cores_and_throughput_limit() {
         let mut core = core_with_a_128_gb_worker();
