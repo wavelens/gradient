@@ -1119,9 +1119,6 @@ impl SchedulerCore {
             let max_jobs_to_assign = usize::try_from(self.pool.remaining_capacity(worker, &kind))
                 .unwrap_or(usize::MAX)
                 .min(remaining_job_slots);
-            if max_jobs_to_assign == 0 {
-                continue;
-            }
             let (authorized, caps) = self.auth_and_caps(worker);
             let exec_peers = self.warm_exec_peers(worker, &kind);
             let higher_scoring_workers = attach_local_store_filters(
