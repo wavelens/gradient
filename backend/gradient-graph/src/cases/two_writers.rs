@@ -337,6 +337,17 @@ async fn count_sessions_waiting_on_lock(case: &Case) -> i64 {
     .await
 }
 
+async fn until_sessions_wait_on_lock(case: &Case, expected: i64) -> i64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let waiting = count_sessions_waiting_on_lock(case).await;
+        if waiting == expected || Instant::now() >= deadline {
+            return waiting;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn record_two_parents_with_commit_order(record_commits_first: bool) {
     let e1 = EvaluationId::now_v7();
     let below = DerivationId::now_v7();
@@ -402,7 +413,7 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
                         "the batch waits for the key of D"
                     );
                     assert_eq!(
-                        count_sessions_waiting_on_lock(&case).await,
+                        until_sessions_wait_on_lock(&case, 1).await,
                         1,
                         "the seed of the batch waits on the row of D"
                     );
