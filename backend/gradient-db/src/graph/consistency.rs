@@ -582,7 +582,15 @@ mod tests {
                 ("derivation".to_owned(), Value::from(unnamed)),
             ])]])
             .append_exec_results([exec(1), exec(0)])
-            .append_query_results([empty.clone(), empty.clone()])
+            .append_query_results([
+                vec![BTreeMap::from([
+                    ("derivation".to_owned(), Value::from(unnamed)),
+                    ("root_build_is_open".to_owned(), Value::from(true)),
+                    ("has_open_build_dependency".to_owned(), Value::from(false)),
+                ])],
+                empty.clone(),
+                empty.clone(),
+            ])
             .append_exec_results([exec(0)])
         } else {
             db.append_query_results([empty.clone()])
@@ -721,18 +729,19 @@ mod tests {
             "window scan found an unnamed build, walk named it and the naming evaluation updated the graph version in the same transaction: {log:?}"
         );
         assert!(
-            log[23].contains("SET LOCAL work_mem")
-                && log[24].contains("ORDER BY derivation FOR NO KEY UPDATE")
-                && log[25].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
+            log[23].contains("ORDER BY derivation FOR NO KEY UPDATE")
+                && log[24].contains("has_open_build_dependency")
+                && log[25].contains("SET LOCAL work_mem")
+                && log[26].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
             "a later transaction in the same run of the consistency check can give the named closure its need flag: {log:?}"
         );
         assert!(
-            log[26].contains("SET status = 1"),
+            log[27].contains("SET status = 1"),
             "next, add the named build to the queue: {log:?}"
         );
         assert!(
-            log[27].contains("SELECT DISTINCT o.hash")
-                && log[31].contains("active_shared_builds = 0"),
+            log[28].contains("SELECT DISTINCT o.hash")
+                && log[32].contains("active_shared_builds = 0"),
             "the alarms still come last: {log:?}"
         );
     }

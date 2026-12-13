@@ -195,6 +195,11 @@ mod tests {
                 ("derivation".to_owned(), Value::from(d.into_inner())),
             ])]])
             .append_exec_results([exec(0), exec(0)])
+            .append_query_results([vec![BTreeMap::from([
+                ("derivation".to_owned(), Value::from(d.into_inner())),
+                ("root_build_is_open".to_owned(), Value::from(true)),
+                ("has_open_build_dependency".to_owned(), Value::from(false)),
+            ])]])
             .append_query_results([empty.clone()])
             .append_exec_results([exec(1)])
             .append_exec_results([exec(0)])

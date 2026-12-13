@@ -1215,52 +1215,56 @@ async fn insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
 ) {
     let dependency_derivation_row = case.derivation(dependency).await;
     let dependency_derivation_build_row = case.sb(dependency).await;
-    let new_parent_derivation_ids: Vec<DerivationId> = (0..parent_count_to_insert)
+    let all_new_parent_derivation_ids: Vec<DerivationId> = (0..parent_count_to_insert)
         .map(|_| DerivationId::now_v7())
         .collect();
     let connection = case.db.connection();
 
-    derivation::Entity::insert_many(new_parent_derivation_ids.iter().enumerate().map(
-        |(index, id)| {
-            derivation::Model {
-                id: *id,
-                hash: format!("{index:032}"),
-                ..dependency_derivation_row.clone()
+    for (chunk_at, new_parent_derivation_ids) in
+        all_new_parent_derivation_ids.chunks(1000).enumerate()
+    {
+        derivation::Entity::insert_many(new_parent_derivation_ids.iter().enumerate().map(
+            |(index, id)| {
+                derivation::Model {
+                    id: *id,
+                    hash: format!("{:032}", chunk_at * 1000 + index),
+                    ..dependency_derivation_row.clone()
+                }
+                .into_active_model()
+                .reset_all()
+            },
+        ))
+        .exec_without_returning(&connection)
+        .await
+        .expect("Write the parent derivation.");
+        derivation_build::Entity::insert_many(new_parent_derivation_ids.iter().map(|id| {
+            derivation_build::Model {
+                id: DerivationBuildId::now_v7(),
+                derivation: *id,
+                status: BuildStatus::Skipped,
+                wanted: false,
+                ..dependency_derivation_build_row.clone()
             }
             .into_active_model()
             .reset_all()
-        },
-    ))
-    .exec_without_returning(&connection)
-    .await
-    .expect("Write the parent derivation.");
-    derivation_build::Entity::insert_many(new_parent_derivation_ids.iter().map(|id| {
-        derivation_build::Model {
-            id: DerivationBuildId::now_v7(),
-            derivation: *id,
-            status: BuildStatus::Skipped,
-            wanted: false,
-            ..dependency_derivation_build_row.clone()
-        }
-        .into_active_model()
-        .reset_all()
-    }))
-    .exec_without_returning(&connection)
-    .await
-    .expect("Write the shared builds of the parents.");
-    derivation_dependency::Entity::insert_many(new_parent_derivation_ids.iter().map(|id| {
-        derivation_dependency::Model {
-            derivation: *id,
-            dependency: dependency_derivation_row.id,
-            kind: EdgeKind::Buildtime,
-            dependency_outputs: None,
-        }
-        .into_active_model()
-        .reset_all()
-    }))
-    .exec_without_returning(&connection)
-    .await
-    .expect("The parent edges get written");
+        }))
+        .exec_without_returning(&connection)
+        .await
+        .expect("Write the shared builds of the parents.");
+        derivation_dependency::Entity::insert_many(new_parent_derivation_ids.iter().map(|id| {
+            derivation_dependency::Model {
+                derivation: *id,
+                dependency: dependency_derivation_row.id,
+                kind: EdgeKind::Buildtime,
+                dependency_outputs: None,
+            }
+            .into_active_model()
+            .reset_all()
+        }))
+        .exec_without_returning(&connection)
+        .await
+        .expect("The parent edges get written");
+    }
 }
 
 fn collect_explain_plan_nodes(node: &serde_json::Value) -> Vec<&serde_json::Value> {
@@ -1335,4 +1339,366 @@ async fn d18_two_probe_answers_written_together_leave_same_need_state_as_two_ans
     together.zero_drift("together").await;
     separate.finish().await;
     together.finish().await;
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Tests read table statistics and a column that no entity has."
+)]
+fn raw_sql_statement(sql: &str) -> sea_orm::Statement {
+    sea_orm::Statement::from_string(sea_orm::DatabaseBackend::Postgres, sql)
+}
+
+#[derive(Clone, Copy)]
+enum NeedUpdateBelowRoot {
+    WalkEveryRoot,
+    WalkOnlyBelowOpenDependency,
+}
+
+async fn rows_read_by_need_update_below_a_building_root(
+    unprobed_dependents: usize,
+    update: NeedUpdateBelowRoot,
+) -> i64 {
+    let e1 = EvaluationId::now_v7();
+    let (case, _) = Case::start_with_drift(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(BuildStatus::Created)
+            .depends_on(R)
+            .derivation(R)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(R_OUT)
+            .build_status(BuildStatus::Building)
+            .attempt(AttemptOutcome::Running, None)
+            .depends_on(D)
+            .derivation(D)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(D_OUT)
+            .build_status(BuildStatus::Completed)
+            .cached_output(D),
+    )
+    .await;
+    insert_many_unwanted_parent_derivations_with_unwanted_shared_build(
+        &case,
+        R,
+        unprobed_dependents,
+    )
+    .await;
+    let root = case.db.id_of(R).await;
+    case.sql(&format!(
+        "UPDATE derivation_build SET probed = false, probed_at = NULL \
+         WHERE NOT wanted AND derivation IN \
+         (SELECT derivation FROM derivation_dependency WHERE dependency = '{root}')"
+    ))
+    .await;
+    let txn = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("a transaction opens");
+    let rows_read = "SELECT (sum(coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0)))::bigint AS n \
+                     FROM pg_stat_xact_user_tables";
+    let read = |row: Option<sea_orm::QueryResult>| -> i64 {
+        row.expect("one row").try_get("", "n").expect("a count")
+    };
+    let before = read(
+        txn.query_one_raw(raw_sql_statement(rows_read))
+            .await
+            .unwrap(),
+    );
+    match update {
+        NeedUpdateBelowRoot::WalkEveryRoot => {
+            gradient_db::graph::can_start::update_and_settle_need(&txn, &[root])
+                .await
+                .expect("the need update runs");
+        }
+        NeedUpdateBelowRoot::WalkOnlyBelowOpenDependency => {
+            gradient_db::graph::can_start::settle_need_with_open_dependency(&txn, &[root])
+                .await
+                .expect("the need update runs");
+        }
+    }
+    let after = read(
+        txn.query_one_raw(raw_sql_statement(rows_read))
+            .await
+            .unwrap(),
+    );
+    txn.rollback().await.expect("Transaction rollback");
+    case.finish_with_drift().await;
+    after - before
+}
+
+#[tokio::test]
+async fn a_need_update_reads_no_more_rows_for_ten_thousand_unprobed_dependents_than_for_ten() {
+    let mut read = Vec::new();
+    for update in [
+        NeedUpdateBelowRoot::WalkEveryRoot,
+        NeedUpdateBelowRoot::WalkOnlyBelowOpenDependency,
+    ] {
+        let ten = rows_read_by_need_update_below_a_building_root(10, update).await;
+        let ten_thousand = rows_read_by_need_update_below_a_building_root(10_000, update).await;
+        read.push((ten, ten_thousand));
+    }
+    eprintln!(
+        "rows read (10, 10000): walk every root {:?}, walk below open dependency {:?}",
+        read[0], read[1]
+    );
+
+    let (ten, ten_thousand) = read[1];
+    assert!(
+        ten_thousand as f64 <= 1.5 * ten as f64,
+        "rows read for 10 dependents {ten}, for 10,000 dependents {ten_thousand}"
+    );
+}
+
+async fn wanted_rows(db: &impl ConnectionTrait) -> Vec<(uuid::Uuid, bool)> {
+    db.query_all_raw(raw_sql_statement(
+        "SELECT derivation, wanted FROM derivation_build ORDER BY derivation",
+    ))
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.try_get("", "derivation").unwrap(),
+            row.try_get("", "wanted").unwrap(),
+        )
+    })
+    .collect()
+}
+
+async fn wanted_after_walking_every_root(
+    case: &Case,
+    roots: &[DerivationId],
+) -> Vec<(uuid::Uuid, bool)> {
+    let query = |name: &str| {
+        gradient_db::sql::registry()
+            .find(|query| query.name == name)
+            .expect("the statement registry holds the query")
+    };
+    let roots: Vec<uuid::Uuid> = roots.iter().map(|root| root.into_inner()).collect();
+    let txn = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("a transaction opens");
+    let region = txn
+        .query_all_raw(query("UPDATE_NEED").bind([sea_orm::Value::from(roots)]))
+        .await
+        .unwrap();
+    let (derivations, wanted): (Vec<uuid::Uuid>, Vec<bool>) = region
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<uuid::Uuid>("", "derivation").unwrap(),
+                row.try_get::<bool>("", "wanted").unwrap(),
+            )
+        })
+        .unzip();
+    txn.query_all_raw(query("WRITE_NEED").bind([derivations.into(), wanted.into()]))
+        .await
+        .unwrap();
+    let rows = wanted_rows(&txn).await;
+    txn.rollback().await.expect("Transaction rollback");
+    rows
+}
+
+async fn need_with_and_without_a_walk(shape: Shape, roots: &[&str], set_up: &str) {
+    let (case, _) = Case::start_with_drift(shape).await;
+    let mut ids = Vec::new();
+    for root in roots {
+        ids.push(case.db.id_of(root).await);
+    }
+    if !set_up.is_empty() {
+        case.sql(set_up).await;
+    }
+
+    let walked = wanted_after_walking_every_root(&case, &ids).await;
+    gradient_db::graph::can_start::update_and_settle_need(&case.db.connection(), &ids)
+        .await
+        .expect("the need update runs");
+    let updated = wanted_rows(&case.db.connection()).await;
+
+    assert_eq!(updated, walked, "wanted after the update of {roots:?}");
+    case.finish_with_drift().await;
+}
+
+fn built_below(shape: Shape, path: &str, output: &str) -> Shape {
+    shape
+        .derivation(path)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(output)
+        .build_status(BuildStatus::Completed)
+        .cached_output(path)
+}
+
+fn unbuilt_below(shape: Shape, path: &str, output: &str) -> Shape {
+    shape
+        .derivation(path)
+        .walked()
+        .job()
+        .probed()
+        .drv_cached()
+        .output(output)
+        .build_status(BuildStatus::Skipped)
+}
+
+fn want_sql(paths: &[&str]) -> String {
+    let hashes: Vec<String> = paths
+        .iter()
+        .map(|path| format!("'{}'", &path[..32]))
+        .collect();
+    format!(
+        "derivation IN (SELECT id FROM derivation WHERE hash IN ({}))",
+        hashes.join(", ")
+    )
+}
+
+#[tokio::test]
+async fn need_without_a_walk_equals_the_walk() {
+    let e1 = EvaluationId::now_v7();
+    let root = |status: BuildStatus| {
+        shape()
+            .evaluation(e1)
+            .derivation(R)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(R_OUT)
+            .build_status(status)
+    };
+
+    let completed_root = built_below(
+        root(BuildStatus::Completed).cached_output(R).depends_on(D),
+        D,
+        D_OUT,
+    );
+    need_with_and_without_a_walk(
+        completed_root,
+        &[R],
+        &format!(
+            "UPDATE derivation_build SET wanted = true WHERE {}",
+            want_sql(&[R])
+        ),
+    )
+    .await;
+
+    let substituted_root = unbuilt_below(
+        unbuilt_below(
+            root(BuildStatus::Substituted)
+                .cached_output(R)
+                .depends_on(G)
+                .depends_on(H),
+            G,
+            G_OUT,
+        ),
+        H,
+        H_OUT,
+    );
+    need_with_and_without_a_walk(
+        substituted_root,
+        &[R],
+        &format!(
+            "UPDATE derivation_build SET wanted = true WHERE {}",
+            want_sql(&[R, G, H])
+        ),
+    )
+    .await;
+
+    let open_root_of_an_entry_point = built_below(
+        root(BuildStatus::Queued).entry_point("pkg.r").depends_on(D),
+        D,
+        D_OUT,
+    );
+    need_with_and_without_a_walk(
+        open_root_of_an_entry_point,
+        &[R],
+        &format!(
+            "UPDATE derivation_build SET wanted = false WHERE {}",
+            want_sql(&[R])
+        ),
+    )
+    .await;
+
+    let open_root_of_an_aborted_parent = built_below(
+        shape()
+            .evaluation(e1)
+            .derivation(A)
+            .walked()
+            .entry_point("pkg.a")
+            .job()
+            .probed()
+            .drv_cached()
+            .output(A_OUT)
+            .build_status(BuildStatus::Created)
+            .depends_on(R)
+            .derivation(R)
+            .walked()
+            .job()
+            .probed()
+            .drv_cached()
+            .output(R_OUT)
+            .build_status(BuildStatus::Queued)
+            .depends_on(D),
+        D,
+        D_OUT,
+    );
+    need_with_and_without_a_walk(
+        open_root_of_an_aborted_parent,
+        &[R],
+        &format!(
+            "UPDATE evaluation SET status = {}",
+            gradient_db::sql::status::eval(EvaluationStatus::Aborted)
+        ),
+    )
+    .await;
+
+    let two_roots = unbuilt_below(
+        built_below(
+            root(BuildStatus::Completed)
+                .cached_output(R)
+                .depends_on(D)
+                .derivation(C)
+                .walked()
+                .job()
+                .probed()
+                .drv_cached()
+                .output(C_OUT)
+                .build_status(BuildStatus::Completed)
+                .cached_output(C)
+                .depends_on(G),
+            D,
+            D_OUT,
+        ),
+        G,
+        G_OUT,
+    );
+    need_with_and_without_a_walk(
+        two_roots,
+        &[R, C],
+        &format!(
+            "UPDATE derivation_build SET wanted = true WHERE {}",
+            want_sql(&[R, C, G])
+        ),
+    )
+    .await;
 }

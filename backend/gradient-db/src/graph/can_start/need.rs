@@ -282,6 +282,23 @@ crate::sql_lazy! {
         flags = [Walk, DefaultWorkMem];
 }
 
+fn roots_with_open_dependency_sql() -> String {
+    format!(
+        "SELECT root.derivation, {root_open} AS root_build_is_open, \
+         EXISTS (SELECT 1 FROM derivation_dependency e \
+                 JOIN derivation_build dep ON dep.derivation = e.dependency \
+                 WHERE e.derivation = root.derivation AND {dependency_open}) AS has_open_build_dependency \
+         FROM derivation_build root WHERE root.derivation = ANY($1::uuid[])",
+        root_open = open_predicate("root"),
+        dependency_open = open_predicate("dep"),
+    )
+}
+
+crate::sql_fn! {
+    ROOTS_WITH_OPEN_DEPENDENCY = roots_with_open_dependency_sql,
+        params = [DerivationIds(64)];
+}
+
 crate::sql! {
     /// The region is applied as bound arrays, not as a membership test.
     /// A recursive CTE is carrying no usable row estimate.
@@ -297,13 +314,14 @@ RETURNING db.derivation, db.wanted
         params = [DerivationIds(64), Bools(false, 64)];
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(rows = region.len()))]
+#[tracing::instrument(level = "debug", skip_all, fields(rows = region.len() + unwalked_roots.len()))]
 async fn write_need(
     txn: &DatabaseTransaction,
     region: &[QueryResult],
+    unwalked_roots: &[DerivationId],
 ) -> Result<Vec<QueryResult>, DbErr> {
-    let mut derivations: Vec<uuid::Uuid> = Vec::with_capacity(region.len());
-    let mut wanted: Vec<bool> = Vec::with_capacity(region.len());
+    let mut derivations: Vec<uuid::Uuid> = Vec::with_capacity(region.len() + unwalked_roots.len());
+    let mut wanted: Vec<bool> = Vec::with_capacity(region.len() + unwalked_roots.len());
     for row in region {
         let (Ok(derivation), Ok(want)) = (
             row.try_get::<uuid::Uuid>("", "derivation"),
@@ -315,6 +333,10 @@ async fn write_need(
         derivations.push(derivation);
         wanted.push(want);
     }
+    for root in unwalked_roots {
+        derivations.push(root.into_inner());
+        wanted.push(false);
+    }
 
     if derivations.is_empty() {
         return Ok(Vec::new());
@@ -322,6 +344,31 @@ async fn write_need(
 
     txn.query_all_raw(WRITE_NEED.bind([derivations.into(), wanted.into()]))
         .await
+}
+
+struct RootWithOpenDependency {
+    derivation: DerivationId,
+    root_build_is_open: bool,
+    has_open_build_dependency: bool,
+}
+
+async fn load_roots_with_open_dependency(
+    txn: &DatabaseTransaction,
+    roots: &[DerivationId],
+) -> Result<Vec<RootWithOpenDependency>, DbErr> {
+    let rows = txn
+        .query_all_raw(ROOTS_WITH_OPEN_DEPENDENCY.bind([ids(roots)]))
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some(RootWithOpenDependency {
+                derivation: DerivationId::new(row.try_get("", "derivation").ok()?),
+                root_build_is_open: row.try_get("", "root_build_is_open").ok()?,
+                has_open_build_dependency: row.try_get("", "has_open_build_dependency").ok()?,
+            })
+        })
+        .collect())
 }
 
 pub(crate) async fn update_need<C>(db: &C, roots: &[DerivationId]) -> Result<NeedMoved, DbErr>
@@ -351,10 +398,15 @@ where
         return Ok(NeedMoved::default());
     }
 
-    let txn = crate::graph::walks::begin_walk(db, walk).await?;
+    let txn = db.begin().await?;
     let _lock = lock_shared_builds(&txn, roots).await?;
-    let region = txn.query_all_raw(walk.bind([ids(roots)])).await?;
-    let rows = write_need(&txn, &region).await?;
+    let (walked, unwalked): (Vec<_>, Vec<_>) = load_roots_with_open_dependency(&txn, roots)
+        .await?
+        .into_iter()
+        .partition(|root| root.root_build_is_open || root.has_open_build_dependency);
+    let walked: Vec<DerivationId> = walked.iter().map(|root| root.derivation).collect();
+    let unwalked: Vec<DerivationId> = unwalked.iter().map(|root| root.derivation).collect();
+    let rows = walk_need_and_mark_wanted(&txn, walk, &walked, &unwalked).await?;
     txn.commit().await?;
 
     let mut moved = NeedMoved::default();
@@ -374,6 +426,22 @@ where
     }
 
     Ok(moved)
+}
+
+async fn walk_need_and_mark_wanted(
+    txn: &DatabaseTransaction,
+    walk: &crate::sql::Query,
+    walked: &[DerivationId],
+    unwalked: &[DerivationId],
+) -> Result<Vec<QueryResult>, DbErr> {
+    let region = if walked.is_empty() {
+        Vec::new()
+    } else {
+        txn.execute_unprepared(crate::graph::walks::work_mem(walk))
+            .await?;
+        txn.query_all_raw(walk.bind([ids(walked)])).await?
+    };
+    write_need(txn, &region, unwalked).await
 }
 
 pub(crate) async fn settle_need<C>(
@@ -537,6 +605,27 @@ where
     Ok(SettledNeed { moved, changes })
 }
 
+pub async fn settle_need_with_open_dependency(
+    txn: &DatabaseTransaction,
+    roots: &[DerivationId],
+) -> Result<SettledNeed, DbErr> {
+    if roots.is_empty() {
+        return Ok(SettledNeed::default());
+    }
+    let _lock = lock_shared_builds(txn, roots).await?;
+    let with_open_dependency: Vec<DerivationId> = load_roots_with_open_dependency(txn, roots)
+        .await?
+        .into_iter()
+        .filter(|root| root.has_open_build_dependency)
+        .map(|root| root.derivation)
+        .collect();
+    if with_open_dependency.is_empty() {
+        return Ok(SettledNeed::default());
+    }
+
+    update_and_settle_need(txn, &with_open_dependency).await
+}
+
 pub async fn gain_and_settle_need<C>(db: &C, roots: &[DerivationId]) -> Result<SettledNeed, DbErr>
 where
     C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
@@ -629,6 +718,58 @@ mod tests {
         ])
     }
 
+    fn root_row(id: DerivationId, open: bool, open_dependency: bool) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("derivation".to_owned(), Value::from(id.into_inner())),
+            ("root_build_is_open".to_owned(), Value::from(open)),
+            (
+                "has_open_build_dependency".to_owned(),
+                Value::from(open_dependency),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_fetchable_root_without_an_open_dependency_is_unwanted_without_a_walk() {
+        let root = DerivationId::now_v7();
+        let db = mock_db()
+            .append_exec_results([exec(1)])
+            .append_query_results([vec![root_row(root, false, false)]])
+            .append_query_results([vec![need_row(root, false)]])
+            .into_connection();
+
+        let moved = update_need(&db, &[root]).await.unwrap();
+
+        assert_eq!(moved.lost, vec![root]);
+        assert!(moved.gained.is_empty());
+        let statements: Vec<String> = db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| s.sql.clone())
+            .collect();
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("has_open_build_dependency"))
+        );
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("SET wanted = x.wanted"))
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|sql| sql.contains("WITH RECURSIVE region"))
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|sql| sql.contains("SET LOCAL work_mem"))
+        );
+    }
+
     #[tokio::test]
     async fn a_need_move_thaws_what_gained_it_and_skips_what_lost_it() {
         let root = DerivationId::now_v7();
@@ -637,6 +778,7 @@ mod tests {
         let empty = Vec::<BTreeMap<String, Value>>::new();
         let db = mock_db()
             .append_exec_results([exec(0), exec(1), exec(0)])
+            .append_query_results([vec![root_row(root, true, false)]])
             .append_query_results([vec![need_row(on, true), need_row(off, false)]])
             .append_query_results([vec![need_row(on, true), need_row(off, false)]])
             .append_query_results([
@@ -675,6 +817,7 @@ mod tests {
         let empty = Vec::<BTreeMap<String, Value>>::new();
         let db = mock_db()
             .append_exec_results([exec(0), exec(1), exec(0)])
+            .append_query_results([vec![root_row(root, true, false)]])
             .append_query_results([vec![need_row(on, true), need_row(off, false)]])
             .append_query_results([vec![need_row(on, true), need_row(off, false)]])
             .append_query_results([

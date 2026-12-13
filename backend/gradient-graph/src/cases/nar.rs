@@ -1685,3 +1685,62 @@ async fn m_sixty_four_nar_commits_run_as_many_statements_as_two() {
         "statements of a batch of 2 and of 64 NAR commits"
     );
 }
+
+async fn batch_commit_statement_texts(case: &Case, commits: &[NarCommit]) -> Vec<String> {
+    let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut recorded = case.db.connection();
+    let log = std::sync::Arc::clone(&statements);
+    recorded.set_metric_callback(move |info| {
+        log.lock().unwrap().push(info.statement.sql.clone());
+    });
+    let ctx = gradient_db::DbContext {
+        worker_db: gradient_db::WorkerDb::new(recorded),
+        ..case.ctx.clone()
+    };
+    let keys = &crate::nar::find_object_keys_in_storage_at_batch_start(&ctx, commits).await;
+    statements.lock().unwrap().clear();
+    crate::writer::transact(
+        &ctx,
+        crate::writer::DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move { crate::nar::commit_batch(&scoped, commits, keys).await },
+    )
+    .await
+    .expect("the NAR batch is committed");
+    std::mem::take(&mut *statements.lock().unwrap())
+}
+
+#[tokio::test]
+async fn m_a_nar_commit_with_references_walks_no_need_when_its_producer_has_no_open_dependency() {
+    let evaluation = EvaluationId::now_v7();
+    let cache = gradient_entity::ids::CacheId::now_v7();
+    let case = Case::start(shape_with_stored_dependency_and_builders(
+        evaluation, cache, 8,
+    ))
+    .await;
+    let commits = create_build_output_commits(&case, evaluation, 8).await;
+
+    let statements = batch_commit_statement_texts(&case, &commits).await;
+
+    assert!(
+        !statements
+            .iter()
+            .any(|sql| sql.contains("WITH RECURSIVE region")),
+        "a NAR commit whose producer has no open dependency walks no need"
+    );
+    let stored = case.sb(B).await;
+    assert_eq!(
+        (stored.wanted, stored.status, stored.fetchable),
+        (false, Completed, true),
+        "sb(B)"
+    );
+    for at in 0..8 {
+        let builder = case.sb(&format!("q{at:0>31}-p{at}.drv")).await;
+        assert_eq!(
+            (builder.wanted, builder.status, builder.fetchable),
+            (true, Building, false),
+            "sb(p{at})"
+        );
+    }
+    case.zero_drift("the batch commit").await;
+    case.finish().await;
+}

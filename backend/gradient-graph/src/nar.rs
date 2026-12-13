@@ -79,7 +79,8 @@ pub(crate) async fn commit(
         .await?;
 
         let settled =
-            gradient_db::graph::can_start::update_and_settle_need(txn, &producers).await?;
+            gradient_db::graph::can_start::settle_need_with_open_dependency(txn, &producers)
+                .await?;
         gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
     }
 
@@ -418,9 +419,11 @@ async fn commit_runtime_dependencies(
         &runtime_dependency_edges,
     )
     .await?;
-    let settled =
-        gradient_db::graph::can_start::update_and_settle_need(txn, &need_recount_derivations)
-            .await?;
+    let settled = gradient_db::graph::can_start::settle_need_with_open_dependency(
+        txn,
+        &need_recount_derivations,
+    )
+    .await?;
     gradient_db::status::emit_transition_effects(ctx, &settled.changes).await?;
     ctx.request_signature_sweep_to_check_parent_build_derivations(need_recount_derivations);
 

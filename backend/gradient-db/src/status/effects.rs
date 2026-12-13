@@ -481,6 +481,17 @@ mod tests {
                 },
                 sea_orm::MockExecResult::default(),
             ])
+            .append_query_results([vec![std::collections::BTreeMap::from([
+                (
+                    "derivation".to_owned(),
+                    sea_orm::Value::from(crossed.into_inner()),
+                ),
+                ("root_build_is_open".to_owned(), sea_orm::Value::from(false)),
+                (
+                    "has_open_build_dependency".to_owned(),
+                    sea_orm::Value::from(true),
+                ),
+            ])]])
             .append_query_results(std::iter::repeat_n(
                 vec![std::collections::BTreeMap::from([
                     (
@@ -532,6 +543,17 @@ mod tests {
                     rows_affected: 1,
                 },
             ])
+            .append_query_results([vec![std::collections::BTreeMap::from([
+                (
+                    "derivation".to_owned(),
+                    sea_orm::Value::from(crossed.into_inner()),
+                ),
+                ("root_build_is_open".to_owned(), sea_orm::Value::from(false)),
+                (
+                    "has_open_build_dependency".to_owned(),
+                    sea_orm::Value::from(true),
+                ),
+            ])]])
             .append_query_results(std::iter::repeat_n(
                 vec![std::collections::BTreeMap::from([
                     (

@@ -32,7 +32,8 @@ pub(crate) use lock::{ids, lock_unavailable};
 pub use need::{
     BudgetedNeedUpdate, NeedMoved, SettledNeed, gain_and_settle_need,
     gain_and_update_and_settle_need, recheck_forgotten_need, recount_wanted, settle_created,
-    settle_skipped, update_and_settle_need, update_and_settle_need_with_advisory_key_limit,
+    settle_need_with_open_dependency, settle_skipped, update_and_settle_need,
+    update_and_settle_need_with_advisory_key_limit,
 };
 pub(crate) use need::{settle_need, update_need, wanted_by_its_evaluation};
 pub use queue::{promote, promote_closure, unpromote_ungated, unwalk_derivations};
