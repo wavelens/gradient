@@ -49,6 +49,6 @@ pub use queue::{promote, promote_closure, unpromote_ungated, unwalk_derivations}
 pub use repair::{
     RepairedFetchable, SWEEP_CHUNKS_PER_TRANSACTION, SWEEP_LOCK_CHUNK,
     UnpromotedAndPromotedStatusTransitions, can_start_scope,
-    recount_blocking_deps_for_derivation_ids, repair_all_shared_build_start_gate_states,
-    repair_fetchable,
+    has_fetchable_dependency_awaiting_unblock, recount_blocking_deps_for_derivation_ids,
+    repair_all_shared_build_start_gate_states, repair_fetchable,
 };

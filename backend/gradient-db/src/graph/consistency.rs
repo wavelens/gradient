@@ -330,13 +330,12 @@ async fn repair_fetchable_flag_for_next_slice(
     progress: &mut ConsistencyCheckRepairScopeChunkProgress,
 ) -> Result<(), DbErr> {
     let range = progress.take_next_slice_range(progress.covered_derivation_ids.len());
-    let fetchable = crate::graph::can_start::repair_fetchable(
-        &ctx.worker_db,
-        &progress.covered_derivation_ids[range],
-    )
-    .await?;
+    let slice = &progress.covered_derivation_ids[range];
+    let fetchable = crate::graph::can_start::repair_fetchable(&ctx.worker_db, slice).await?;
     crate::status::emit_transition_effects(ctx, &fetchable.unqueued).await?;
-    if fetchable.parents_still_blocked {
+    if crate::graph::can_start::has_fetchable_dependency_awaiting_unblock(&ctx.worker_db, slice)
+        .await?
+    {
         ctx.memory.parents_still_blocked.mark_unblock_needed();
     }
     progress.report_so_far.counter_drift += fetchable.marked as i64;
@@ -561,6 +560,7 @@ mod tests {
                 )])],
                 empty.clone(),
                 empty.clone(),
+                vec![BTreeMap::from([("found".to_owned(), Value::from(false))])],
             ])
             .append_query_results([drifted])
             .append_query_results([empty.clone(), empty.clone()])
@@ -671,49 +671,50 @@ mod tests {
             log[7].contains("FOR NO KEY UPDATE")
                 && log[8].contains("SET fetchable = true")
                 && log[9].contains("blocking_deps - c.n")
-                && log[10].contains("SET fetchable = false"),
+                && log[10].contains("SET fetchable = false")
+                && log[11].contains("last_unblocked_parent_id IS NOT NULL"),
             "the flag is repaired under its own ordered lock, before the need walk \
              that stops at a fetchable shared build: {log:?}"
         );
         assert!(
-            log[11].contains("SET LOCAL work_mem") && log[12].contains("SET wanted ="),
+            log[12].contains("SET LOCAL work_mem") && log[13].contains("SET wanted ="),
             "the table-wide need walk takes place under its own raise, on a repaired flag: {log:?}"
         );
         assert!(
-            log[13].contains("db.status IN (5, 10) AND db.wanted")
-                && log[14].contains("db.status = 0 AND NOT db.wanted"),
+            log[14].contains("db.status IN (5, 10) AND db.wanted")
+                && log[15].contains("db.status = 0 AND NOT db.wanted"),
             "both Skipped directions read the need this pass corrected: {log:?}"
         );
         assert!(
-            log[15].contains("FOR NO KEY UPDATE") && log[16].contains("SET blocking_deps"),
+            log[16].contains("FOR NO KEY UPDATE") && log[17].contains("SET blocking_deps"),
             "the counter recount follows the need recount, in a second locked pass \
              over the same scope: {log:?}"
         );
         assert!(
-            log[17].contains("SET status = 0") && log[18].contains("SET status = 1"),
+            log[18].contains("SET status = 0") && log[19].contains("SET status = 1"),
             "the queue is settled against the repaired counters and the corrected need: {log:?}"
         );
         assert!(
-            log[19].contains(
+            log[20].contains(
                 "NOT EXISTS (SELECT 1 FROM build_job bj WHERE bj.derivation = s.derivation)"
-            ) && log[19].contains("ORDER BY db.derivation LIMIT $2"),
+            ) && log[20].contains("ORDER BY db.derivation LIMIT $2"),
             "naming backstop scanned the open build window for builds without a build job: {log:?}"
         );
         assert!(
-            log[20].contains("SELECT DISTINCT o.hash"),
+            log[21].contains("SELECT DISTINCT o.hash"),
             "the unbacked alarm follows the repairs: {log:?}"
         );
         assert!(
-            log[21].contains("SELECT id FROM evaluation WHERE status IN")
-                && log[22].contains("pg_advisory_xact_lock")
-                && log[23].contains("DELETE FROM evaluation_shared_build_delta"),
+            log[22].contains("SELECT id FROM evaluation WHERE status IN")
+                && log[23].contains("pg_advisory_xact_lock")
+                && log[24].contains("DELETE FROM evaluation_shared_build_delta"),
             "the evaluation counters are recounted under the fold's lock: {log:?}"
         );
         assert!(
-            log[24].contains("active_shared_builds = 0"),
+            log[25].contains("active_shared_builds = 0"),
             "the wedged alarm reads the counters the recount just corrected: {log:?}"
         );
-        assert_eq!(log.len(), 25, "{log:?}");
+        assert_eq!(log.len(), 26, "{log:?}");
     }
 
     #[tokio::test]
@@ -783,6 +784,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consistency_check_requests_unblock_for_dependency_with_leftover_marker() {
+        use crate::graph::can_start::{
+            db_with_unfetchable_cached_derivation, insert_dependent_parent_builds,
+        };
+        let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 3, 1], 0).await;
+        db.execute(&format!(
+            "UPDATE derivation_build SET fetchable = true, last_unblocked_parent_id = '{}' \
+             WHERE derivation = '{dependency}'",
+            DerivationId::nil()
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(db.connection(), tmp.path()).await;
+
+        let counter_drift = graph_consistency_report(&ctx).await.unwrap().counter_drift;
+        let requested = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ctx.memory.parents_still_blocked.wait_for_unblock_needed(),
+        )
+        .await
+        .is_ok();
+        drop(ctx);
+        db.finish().await;
+
+        assert_eq!(counter_drift, 0);
+        assert!(requested, "a leftover marker must wake the graph writer");
+    }
+
+    #[tokio::test]
     async fn the_sweep_adopts_when_a_live_evaluation_reaches_an_unnamed_pending_shared_build() {
         let (ctx, pool) = crate::test_ctx::ctx(scripted(true)).await;
         let report = graph_consistency_report(&ctx).await.unwrap();
@@ -791,26 +822,26 @@ mod tests {
         assert_eq!(report.adopted, 1);
         let log = statements(pool.into_transaction_log());
         assert!(
-            log[19].contains("ORDER BY db.derivation LIMIT $2")
-                && log[20].contains("SET LOCAL work_mem")
-                && log[21].contains("INSERT INTO build_job")
-                && log[22].contains("graph_version = e.graph_version + 1"),
+            log[20].contains("ORDER BY db.derivation LIMIT $2")
+                && log[21].contains("SET LOCAL work_mem")
+                && log[22].contains("INSERT INTO build_job")
+                && log[23].contains("graph_version = e.graph_version + 1"),
             "window scan found an unnamed build, walk named it and the naming evaluation updated the graph version in the same transaction: {log:?}"
         );
         assert!(
-            log[23].contains("ORDER BY derivation FOR NO KEY UPDATE")
-                && log[24].contains("has_open_build_dependency")
-                && log[25].contains("SET LOCAL work_mem")
-                && log[26].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
+            log[24].contains("ORDER BY derivation FOR NO KEY UPDATE")
+                && log[25].contains("has_open_build_dependency")
+                && log[26].contains("SET LOCAL work_mem")
+                && log[27].contains("ON d.derivation = r.derivation ORDER BY r.derivation"),
             "a later transaction in the same run of the consistency check can give the named closure its need flag: {log:?}"
         );
         assert!(
-            log[27].contains("SET status = 1"),
+            log[28].contains("SET status = 1"),
             "next, add the named build to the queue: {log:?}"
         );
         assert!(
-            log[28].contains("SELECT DISTINCT o.hash")
-                && log[32].contains("active_shared_builds = 0"),
+            log[29].contains("SELECT DISTINCT o.hash")
+                && log[33].contains("active_shared_builds = 0"),
             "the alarms still come last: {log:?}"
         );
     }

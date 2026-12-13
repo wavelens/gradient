@@ -63,7 +63,6 @@ crate::sql_lazy! {
 pub struct RepairedFetchable {
     pub marked: u64,
     pub unqueued: Vec<TransitionChange>,
-    pub parents_still_blocked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -123,10 +122,31 @@ where
 
         repaired.marked += (fetchable.marked.len() + unfetchable.marked.len()) as u64;
         repaired.unqueued.extend(unfetchable.unqueued);
-        repaired.parents_still_blocked |= fetchable.parents_still_blocked;
     }
 
     Ok(repaired)
+}
+
+crate::sql! {
+    FETCHABLE_DEPENDENCY_WITH_BLOCKED_PARENT_EXISTS_SQL =
+        "SELECT EXISTS (SELECT 1 FROM derivation_build \
+           WHERE derivation = ANY($1::uuid[]) AND last_unblocked_parent_id IS NOT NULL \
+             AND fetchable) AS found",
+        params = [DerivationIds(64)],
+        tier = Sweep;
+}
+
+pub async fn has_fetchable_dependency_awaiting_unblock<C: ConnectionTrait>(
+    db: &C,
+    scope: &[DerivationId],
+) -> Result<bool, DbErr> {
+    if scope.is_empty() {
+        return Ok(false);
+    }
+
+    FETCHABLE_DEPENDENCY_WITH_BLOCKED_PARENT_EXISTS_SQL
+        .scalar(db, [ids(scope)], "found")
+        .await
 }
 
 pub async fn recount_blocking_deps_for_derivation_ids<C>(
