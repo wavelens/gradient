@@ -7,7 +7,7 @@
 //! Reports are applied off the session's read loop. Waiting inline on a loaded graph writer was
 //! stalling reads, and the worker's other jobs timed out on unread `CacheQuery` replies.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -357,8 +357,8 @@ async fn drain(
     handler: impl ApplyJobEvent + Clone,
 ) {
     let mut queues: HashMap<String, VecDeque<QueuedJobReport>> = HashMap::new();
-    let mut applying: HashSet<String> = HashSet::new();
-    let mut tasks: JoinSet<(String, Duration)> = JoinSet::new();
+    let mut applying: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut tasks: JoinSet<Duration> = JoinSet::new();
     let mut inbound_open = true;
 
     loop {
@@ -367,11 +367,11 @@ async fn drain(
         }
         tokio::select! {
             biased;
-            finished = tasks.join_next(), if !tasks.is_empty() => {
+            finished = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 if let Some(finished) = finished {
                     finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
                 }
-                while let Some(finished) = tasks.try_join_next() {
+                while let Some(finished) = tasks.try_join_next_with_id() {
                     finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
                 }
                 if inbound_open {
@@ -445,29 +445,29 @@ fn drain_inbound_reports(
 
 fn start_queued_report_applies(
     queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
-    applying: &mut HashSet<String>,
-    tasks: &mut JoinSet<(String, Duration)>,
+    applying: &mut HashMap<tokio::task::Id, String>,
+    tasks: &mut JoinSet<Duration>,
     handler: &(impl ApplyJobEvent + Clone),
 ) {
     queues.retain(|job_id, queue| {
-        if applying.contains(job_id) {
+        if applying.values().any(|applying_job| applying_job == job_id) {
             return !queue.is_empty();
         }
         let Some(report) = queue.pop_front() else {
             return false;
         };
-        applying.insert(job_id.clone());
-        spawn_report_apply(tasks, handler.clone(), job_id.clone(), report);
+        let task = spawn_report_apply(tasks, handler.clone(), job_id.clone(), report);
+        applying.insert(task, job_id.clone());
         !queue.is_empty()
     });
 }
 
 fn spawn_report_apply(
-    tasks: &mut JoinSet<(String, Duration)>,
+    tasks: &mut JoinSet<Duration>,
     handler: impl ApplyJobEvent,
     job_id: String,
     report: QueuedJobReport,
-) {
+) -> tokio::task::Id {
     let queue_wait = report.accepted_at.elapsed();
     let queue_wait_us = u64::try_from(queue_wait.as_micros()).unwrap_or(u64::MAX);
     let kind = report.job_event.kind();
@@ -480,30 +480,36 @@ fn spawn_report_apply(
         queue_wait_us,
     );
     let started = Instant::now();
-    tasks.spawn(
-        async move {
-            handler.apply(report.job_event).await;
-            drop(report.unapplied_report_guards);
-            for applied in report.applied_senders {
-                let _ = applied.send(());
+    tasks
+        .spawn(
+            async move {
+                handler.apply(report.job_event).await;
+                drop(report.unapplied_report_guards);
+                for applied in report.applied_senders {
+                    let _ = applied.send(());
+                }
+                drop(report.capacity_permits);
+                started.elapsed()
             }
-            drop(report.capacity_permits);
-            (job_id, started.elapsed())
-        }
-        .instrument(span),
-    );
+            .instrument(span),
+        )
+        .id()
 }
 
 fn finish_apply_task(
-    finished: Result<(String, Duration), JoinError>,
+    finished: Result<(tokio::task::Id, Duration), JoinError>,
     peer_id: &str,
     queues: &HashMap<String, VecDeque<QueuedJobReport>>,
-    applying: &mut HashSet<String>,
+    applying: &mut HashMap<tokio::task::Id, String>,
     inbound_queued: usize,
 ) {
+    let task = match &finished {
+        Ok((task, _)) => *task,
+        Err(error) => error.id(),
+    };
+    let job_id = applying.remove(&task).unwrap_or_default();
     match finished {
-        Ok((job_id, took)) => {
-            applying.remove(&job_id);
+        Ok((_, took)) => {
             if took > SLOW_JOB_EVENT {
                 warn!(
                     %peer_id,
@@ -515,7 +521,7 @@ fn finish_apply_task(
             }
         }
         Err(error) => {
-            error!(%peer_id, %error, "job event apply task failed");
+            error!(%peer_id, %job_id, %error, "job event apply task failed");
         }
     }
 }
@@ -1126,6 +1132,47 @@ mod tests {
         let order = drained(vec![eval_result("j", half), eval_result("j", half)]).await;
 
         assert_eq!(order, [format!("j:{half}"), format!("j:{half}")]);
+    }
+
+    #[derive(Clone)]
+    struct PanicOnBuilding {
+        apply_started: Arc<Notify>,
+        applied: UnboundedSender<&'static str>,
+    }
+
+    impl ApplyJobEvent for PanicOnBuilding {
+        async fn apply(&self, event: JobEvent) {
+            let kind = event.kind();
+            if kind == "building" {
+                self.apply_started.notify_one();
+                panic!("apply of building failed");
+            }
+            let _ = self.applied.send(kind);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_report_frees_the_lane_of_its_job() {
+        let (applied, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            PanicOnBuilding {
+                apply_started: Arc::clone(&apply_started),
+                applied,
+            },
+        );
+        events.push(building_job_event("job-a")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("building starts applying");
+        events.push(build_output_event("job-a")).await;
+
+        tokio::time::timeout(Duration::from_secs(1), events.finish())
+            .await
+            .expect("the lane drains after the panic");
+        assert_eq!(applied_rx.try_recv().ok(), Some("build_output"));
     }
 
     #[tokio::test]
