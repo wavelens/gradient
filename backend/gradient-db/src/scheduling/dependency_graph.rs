@@ -12,6 +12,69 @@ use gradient_types::{DerivationId, EvaluationId};
 use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
 
 pub const MAX_STORED_DERIVATIONS: usize = 4_000_000;
+const BATCH_ROOTS_PER_BITSET: usize = 64;
+
+#[derive(Debug, Default)]
+pub struct DependencyClosureWalk {
+    pub resolved_root_nodes: Vec<(DerivationId, usize)>,
+    pub unloaded_roots: Vec<DerivationId>,
+    pub ordered_union_ids: Vec<DerivationId>,
+    pub output_nar_sizes: Vec<Option<i64>>,
+    dependency_start_offsets: Vec<usize>,
+    dependency_indices: Vec<usize>,
+    pub visited_node_count: usize,
+}
+
+impl DependencyClosureWalk {
+    pub fn closure_byte_sizes(
+        &self,
+        node_bytes: impl Fn(usize, DerivationId, Option<i64>) -> i64,
+    ) -> HashMap<DerivationId, i64> {
+        let node_count = self.ordered_union_ids.len();
+        let mut result = HashMap::with_capacity(self.resolved_root_nodes.len());
+        if self.resolved_root_nodes.is_empty() {
+            return result;
+        }
+        let weights: Vec<i64> = self
+            .ordered_union_ids
+            .iter()
+            .zip(&self.output_nar_sizes)
+            .enumerate()
+            .map(|(index, (&id, &cached))| node_bytes(index, id, cached))
+            .collect();
+        let mut reach_masks = vec![0_u64; node_count];
+        for chunk in self.resolved_root_nodes.chunks(BATCH_ROOTS_PER_BITSET) {
+            reach_masks.fill(0);
+            let mut chunk_totals = [0_i64; BATCH_ROOTS_PER_BITSET];
+            for (bit_index, &(_, node_index)) in chunk.iter().enumerate() {
+                reach_masks[node_index] |= 1_u64 << bit_index;
+            }
+            for node_index in 0..node_count {
+                let mut mask = reach_masks[node_index];
+                if mask == 0 {
+                    continue;
+                }
+                let start = self.dependency_start_offsets[node_index];
+                let end = self.dependency_start_offsets[node_index + 1];
+                for &dependency_index in &self.dependency_indices[start..end] {
+                    reach_masks[dependency_index] |= mask;
+                }
+                let weight = weights[node_index];
+                if weight != 0 {
+                    while mask != 0 {
+                        let bit = usize::try_from(mask.trailing_zeros()).unwrap_or_default();
+                        chunk_totals[bit] += weight;
+                        mask &= mask - 1;
+                    }
+                }
+            }
+            for (bit_index, &(root_id, _)) in chunk.iter().enumerate() {
+                result.insert(root_id, chunk_totals[bit_index]);
+            }
+        }
+        result
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvaluationDerivation {
@@ -98,6 +161,10 @@ impl DependencyGraph {
                 .map(|node| node.id)
                 .collect(),
         )
+    }
+
+    pub fn collect_closure_batch(&self, roots: &[DerivationId]) -> DependencyClosureWalk {
+        self.read_guard().walk_dependency_closure(roots)
     }
 
     pub fn dependencies_within(
@@ -460,6 +527,167 @@ impl GraphSlots {
         })
     }
 
+    fn walk_dependency_closure(&self, roots: &[DerivationId]) -> DependencyClosureWalk {
+        if roots.is_empty() {
+            return DependencyClosureWalk::default();
+        }
+
+        let mut unique_roots = Vec::with_capacity(roots.len());
+        let mut seen_roots = HashSet::with_capacity(roots.len());
+        for &root in roots {
+            if seen_roots.insert(root) {
+                unique_roots.push(root);
+            }
+        }
+
+        THREAD_VISIT_MARKS.with_borrow_mut(|marks| {
+            marks.begin_walk(self.derivation_slots.len());
+            let mut discovered_slots: Vec<u32> = Vec::new();
+            let mut is_complete: Vec<bool> = Vec::new();
+            let mut post_order: Vec<usize> = Vec::new();
+            let mut dfs_stack: Vec<(u32, usize, usize)> = Vec::new();
+            let mut present_roots: Vec<(DerivationId, usize)> = Vec::new();
+            let mut unloaded_roots: Vec<DerivationId> = Vec::new();
+
+            for root in unique_roots {
+                let Some(&start_slot) = self.slot_by_derivation.get(&root) else {
+                    unloaded_roots.push(root);
+                    continue;
+                };
+                let root_local_index = if marks.mark_visited(start_slot) {
+                    let index = discovered_slots.len();
+                    let index_u32 = u32::try_from(index).expect(
+                        "visited nodes stay below u32::MAX because the cap on the graph is MAX_STORED_DERIVATIONS",
+                    );
+                    marks.store_discovery_index(start_slot, index_u32);
+                    discovered_slots.push(start_slot);
+                    is_complete.push(false);
+                    dfs_stack.push((start_slot, index, 0));
+                    index
+                } else {
+                    marks.local_discovery_index(start_slot) as usize
+                };
+                present_roots.push((root, root_local_index));
+
+                while let Some(frame) = dfs_stack.last_mut() {
+                    let (slot, local_idx, next_dep) = *frame;
+                    let Some(node) = self.derivation_slots[slot as usize]
+                        .as_ref()
+                        .filter(|node| node.drv_file_reported)
+                    else {
+                        post_order.push(local_idx);
+                        dfs_stack.pop();
+                        continue;
+                    };
+                    if next_dep < node.build_dependency_slots.len() {
+                        let dep_slot = node.build_dependency_slots[next_dep];
+                        frame.2 += 1;
+                        if marks.mark_visited(dep_slot) {
+                            let dep_index = discovered_slots.len();
+                            let dep_index_u32 = u32::try_from(dep_index).expect(
+                                "visited nodes stay below u32::MAX because the cap on the graph is MAX_STORED_DERIVATIONS",
+                            );
+                            marks.store_discovery_index(dep_slot, dep_index_u32);
+                            discovered_slots.push(dep_slot);
+                            is_complete.push(false);
+                            dfs_stack.push((dep_slot, dep_index, 0));
+                        }
+                    } else {
+                        is_complete[local_idx] = node.build_dependency_slots.iter().all(|&dep| {
+                            let dep_local = marks.local_discovery_index(dep) as usize;
+                            is_complete[dep_local]
+                        });
+                        post_order.push(local_idx);
+                        dfs_stack.pop();
+                    }
+                }
+            }
+
+            let visited_node_count = discovered_slots.len();
+            let mut complete_roots: Vec<(DerivationId, usize)> = Vec::new();
+            for (root, local_idx) in present_roots {
+                if is_complete[local_idx] {
+                    complete_roots.push((root, local_idx));
+                } else {
+                    unloaded_roots.push(root);
+                }
+            }
+            if complete_roots.is_empty() {
+                return DependencyClosureWalk {
+                    unloaded_roots,
+                    visited_node_count,
+                    ..DependencyClosureWalk::default()
+                };
+            }
+
+            let mut reached_by_resolved = vec![false; visited_node_count];
+            if unloaded_roots.is_empty() {
+                reached_by_resolved.fill(true);
+            } else {
+                for &(_, root_local_idx) in &complete_roots {
+                    reached_by_resolved[root_local_idx] = true;
+                }
+                for &local_idx in post_order.iter().rev() {
+                    if !reached_by_resolved[local_idx] {
+                        continue;
+                    }
+                    let slot = discovered_slots[local_idx];
+                    if let Some(node) = &self.derivation_slots[slot as usize] {
+                        for &dep in &node.build_dependency_slots {
+                            let dep_local = marks.local_discovery_index(dep) as usize;
+                            reached_by_resolved[dep_local] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut topo_index_by_local = vec![usize::MAX; visited_node_count];
+            let mut ordered_local_indices = Vec::with_capacity(visited_node_count);
+            for &local_idx in post_order.iter().rev() {
+                if reached_by_resolved[local_idx] {
+                    topo_index_by_local[local_idx] = ordered_local_indices.len();
+                    ordered_local_indices.push(local_idx);
+                }
+            }
+
+            let union_len = ordered_local_indices.len();
+            let mut ordered_union_ids = Vec::with_capacity(union_len);
+            let mut output_nar_sizes = Vec::with_capacity(union_len);
+            let mut dependency_start_offsets = Vec::with_capacity(union_len + 1);
+            let mut dependency_indices = Vec::new();
+            dependency_start_offsets.push(0);
+
+            for &local_idx in &ordered_local_indices {
+                let slot = discovered_slots[local_idx];
+                let node = self.derivation_slots[slot as usize]
+                    .as_ref()
+                    .expect("All nodes in the resolved closure are in the graph.");
+                ordered_union_ids.push(node.id);
+                output_nar_sizes.push(node.final_output_size_bytes);
+                for &dep in &node.build_dependency_slots {
+                    let dep_local = marks.local_discovery_index(dep) as usize;
+                    dependency_indices.push(topo_index_by_local[dep_local]);
+                }
+                dependency_start_offsets.push(dependency_indices.len());
+            }
+
+            let resolved_root_nodes = complete_roots
+                .into_iter()
+                .map(|(root, local_idx)| (root, topo_index_by_local[local_idx]))
+                .collect();
+
+            DependencyClosureWalk {
+                resolved_root_nodes,
+                unloaded_roots,
+                ordered_union_ids,
+                output_nar_sizes,
+                dependency_start_offsets,
+                dependency_indices,
+                visited_node_count,
+            }
+        })
+    }
+
     fn reachable_slot_flags(&mut self) -> Vec<bool> {
         let mut reachable = vec![false; self.derivation_slots.len()];
         let mut reached = Vec::new();
@@ -519,6 +747,7 @@ fn merge_sorted_slots(existing: &mut Box<[u32]>, incoming: &[u32]) {
 #[derive(Default)]
 struct WalkVisitMarks {
     last_visiting_walk: Vec<u32>,
+    local_index: Vec<u32>,
     current_walk_number: u32,
 }
 
@@ -526,6 +755,7 @@ impl WalkVisitMarks {
     fn begin_walk(&mut self, slot_count: usize) {
         if self.last_visiting_walk.len() < slot_count {
             self.last_visiting_walk.resize(slot_count, 0);
+            self.local_index.resize(slot_count, 0);
         }
         self.current_walk_number = self.current_walk_number.wrapping_add(1);
         if self.current_walk_number == 0 {
@@ -543,6 +773,14 @@ impl WalkVisitMarks {
 
     fn was_visited(&self, slot: u32) -> bool {
         self.last_visiting_walk[slot as usize] == self.current_walk_number
+    }
+
+    fn store_discovery_index(&mut self, slot: u32, index: u32) {
+        self.local_index[slot as usize] = index;
+    }
+
+    fn local_discovery_index(&self, slot: u32) -> u32 {
+        self.local_index[slot as usize]
     }
 }
 

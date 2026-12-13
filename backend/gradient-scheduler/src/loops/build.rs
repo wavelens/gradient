@@ -1683,3 +1683,114 @@ mod remote_event_tests {
         assert!(missed);
     }
 }
+
+#[cfg(test)]
+mod batch_closure_size_tests {
+    use super::*;
+    use gradient_db::scheduling::dependency_graph::EvaluationDerivation;
+
+    fn next_random_state(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn build_seeded_random_dag() -> (DependencyGraph, Vec<DerivationId>) {
+        let mut state = 0x5eed_0073_u64;
+        let ids: Vec<DerivationId> = (0..5_000_u128)
+            .map(|index| DerivationId::new(uuid::Uuid::from_u128(index + 1)))
+            .collect();
+        let mut derivations = Vec::with_capacity(ids.len());
+        let mut sizes = Vec::with_capacity(ids.len());
+        for (index, &id) in ids.iter().enumerate() {
+            let mut build_dependency_ids = Vec::new();
+            if index > 0 {
+                let dep_count = usize::try_from(1 + (next_random_state(&mut state) % 4))
+                    .expect("small dependency count");
+                let index_u64 = u64::try_from(index).expect("small node index");
+                for _ in 0..dep_count {
+                    let dep_index = usize::try_from(next_random_state(&mut state) % index_u64)
+                        .expect("dependency index fits usize");
+                    build_dependency_ids.push(ids[dep_index]);
+                }
+            }
+            derivations.push(EvaluationDerivation {
+                id,
+                hash: format!("hash{index:05}"),
+                name: format!("d{index}"),
+                drv_file_reported: true,
+                build_dependency_ids,
+            });
+            let nar_bytes = i64::try_from(100 + (next_random_state(&mut state) % 10_000))
+                .expect("small nar byte size");
+            sizes.push((id, nar_bytes));
+        }
+
+        let graph = DependencyGraph::default();
+        graph.add_derivations(None, &derivations);
+        graph.store_output_sizes(&sizes);
+        let batch = ids[4_900..5_000].to_vec();
+        (graph, batch)
+    }
+
+    #[test]
+    fn closure_sizes_of_a_batch_equal_the_sizes_of_single_walks() {
+        let (graph, batch) = build_seeded_random_dag();
+        let walk = graph.collect_closure_batch(&batch);
+        assert!(walk.unloaded_roots.is_empty());
+
+        let batch_byte_sizes = walk.closure_byte_sizes(|_, _, cached| cached.unwrap_or(0));
+        let batch_node_counts = walk.closure_byte_sizes(|_, _, _| 1);
+
+        let mut expected_byte_sizes = HashMap::with_capacity(batch.len());
+        let mut expected_node_counts = HashMap::with_capacity(batch.len());
+        for &root in &batch {
+            let members = graph
+                .closure_member_ids(root)
+                .expect("the root is loaded in the graph");
+            let total_bytes: i64 = members
+                .iter()
+                .filter_map(|&member| graph.cached_output_bytes(member))
+                .sum();
+            expected_byte_sizes.insert(root, total_bytes);
+            expected_node_counts.insert(
+                root,
+                i64::try_from(members.len()).expect("closure size fits i64"),
+            );
+        }
+
+        assert_eq!(batch_byte_sizes, expected_byte_sizes);
+        assert_eq!(batch_node_counts, expected_node_counts);
+    }
+
+    #[test]
+    fn closure_sizes_of_a_batch_visit_each_node_once() {
+        let (graph, batch) = build_seeded_random_dag();
+        let mut union = HashSet::new();
+        let mut single_walk_visits = 0_usize;
+        for &root in &batch {
+            let members = graph
+                .closure_member_ids(root)
+                .expect("the root is loaded in the graph");
+            single_walk_visits += members.len();
+            union.extend(members);
+        }
+
+        let walk = graph.collect_closure_batch(&batch);
+
+        assert!(
+            walk.visited_node_count <= union.len() + batch.len(),
+            "batch walk visited {} nodes for a union of {} and batch of {}",
+            walk.visited_node_count,
+            union.len(),
+            batch.len()
+        );
+        assert_eq!(walk.visited_node_count, union.len());
+        assert!(
+            walk.visited_node_count < single_walk_visits,
+            "expected overlapping closures in the test DAG"
+        );
+    }
+}

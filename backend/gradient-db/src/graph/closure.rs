@@ -220,55 +220,53 @@ where
         return Ok(HashMap::new());
     }
 
-    let (closure_by_root, unresolved_roots) = split_roots_by_graph_closure(graph, roots);
-    let edges = find_closure_edges(db, &unresolved_roots).await?;
-    let members: HashSet<DerivationId> = closure_by_root
-        .values()
-        .flatten()
-        .copied()
-        .chain(unresolved_roots.iter().copied())
-        .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
+    let walk = graph.collect_closure_batch(roots);
+    let edges = find_closure_edges(db, &walk.unloaded_roots).await?;
+    let mut uncached_output_size_ids: Vec<DerivationId> = walk
+        .ordered_union_ids
+        .iter()
+        .zip(&walk.output_nar_sizes)
+        .filter_map(|(&id, cached)| cached.is_none().then_some(id))
         .collect();
-    let mut size_by_drv = cached_output_bytes_for_ids(graph, &members);
-    let uncached_output_size_ids: Vec<DerivationId> = members
-        .into_iter()
-        .filter(|derivation| !size_by_drv.contains_key(derivation))
-        .collect();
-    size_by_drv.extend(
-        output_sizes_by_drv_from_best_ranked_copy_in_any_cache(
-            db,
-            graph,
-            &uncached_output_size_ids,
-        )
-        .await?,
-    );
-
-    let mut sizes = transitive_closure_output_sizes(&unresolved_roots, &edges, &size_by_drv);
-    sizes.extend(closure_by_root.into_iter().map(|(root, closure)| {
-        let total: i64 = closure
+    let mut size_by_drv: HashMap<DerivationId, i64> = HashMap::new();
+    if !walk.unloaded_roots.is_empty() {
+        let unresolved_members: HashSet<DerivationId> = walk
+            .unloaded_roots
             .iter()
-            .filter_map(|member| size_by_drv.get(member))
-            .sum();
-        (root, total)
-    }));
-    Ok(sizes)
-}
-
-fn split_roots_by_graph_closure(
-    graph: &DependencyGraph,
-    roots: &[DerivationId],
-) -> (HashMap<DerivationId, Vec<DerivationId>>, Vec<DerivationId>) {
-    let mut closure_by_root = HashMap::new();
-    let mut unresolved_roots = Vec::new();
-    for &root in roots {
-        match graph.closure_member_ids(root) {
-            Some(closure) => {
-                closure_by_root.insert(root, closure);
+            .copied()
+            .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
+            .collect();
+        size_by_drv = cached_output_bytes_for_ids(graph, &unresolved_members);
+        let mut seen_uncached: HashSet<DerivationId> =
+            uncached_output_size_ids.iter().copied().collect();
+        for derivation in unresolved_members {
+            if !size_by_drv.contains_key(&derivation) && seen_uncached.insert(derivation) {
+                uncached_output_size_ids.push(derivation);
             }
-            None => unresolved_roots.push(root),
         }
     }
-    (closure_by_root, unresolved_roots)
+    if !uncached_output_size_ids.is_empty() {
+        size_by_drv.extend(
+            output_sizes_by_drv_from_best_ranked_copy_in_any_cache(
+                db,
+                graph,
+                &uncached_output_size_ids,
+            )
+            .await?,
+        );
+    }
+
+    let mut sizes = if walk.unloaded_roots.is_empty() {
+        HashMap::with_capacity(walk.resolved_root_nodes.len())
+    } else {
+        transitive_closure_output_sizes(&walk.unloaded_roots, &edges, &size_by_drv)
+    };
+    sizes.extend(walk.closure_byte_sizes(|_, id, cached| {
+        cached
+            .or_else(|| size_by_drv.get(&id).copied())
+            .unwrap_or(0)
+    }));
+    Ok(sizes)
 }
 
 async fn find_closure_edges<C>(
