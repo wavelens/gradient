@@ -11,7 +11,7 @@ Workers process two job kinds: flake jobs and build jobs. The sections below doc
 - Echo the `assignment_id` in `JobUpdate`, `JobCompleted`, `JobFailed`, `BuildProgress` and `EvalProgress`. Reports with a stale `assignment_id` will be rejected by the server.
 - Workers accept a re-sent `AssignJob` for a job already in progress. Reports for that job then echo the new `assignment_id`.
 - Only [cluster members](../scheduler/clusters.md) receive a `cluster` field.
-- Worker sessions share a limit of 64 reports across queued reports and reports that apply now. Those reports run off the session read loop with one queue per job. Reports for one job apply in arrival order. A job's updates and build output finish before its completion. Reports for different jobs apply in parallel. A slow write or log flush on one job won't block another. A session close can return only after all queued reports across jobs apply.
+- Each worker session can hold up to 64 reports across queued reports and reports that apply now. Those reports run off the session read loop with one queue per job. Reports for one job apply in arrival order. A job's updates and build output finish before its completion. Reports for different jobs apply in parallel. A slow write or log flush on one job won't block another. A session close can return only after all queued reports across jobs apply.
 
 ## Flake Jobs
 

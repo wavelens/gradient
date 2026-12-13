@@ -82,7 +82,7 @@ A worker can publish a store summary. This summary is a Bloom filter over store 
 - Workers send one `RequestJob` per kind with free slots to a server at protocol 74 or lower.
 - The server can scan pending jobs of that kind in dispatch order on each fill. Priority jobs come first, then the oldest `ready_at`, then the job ID. Jobs that the worker can't run or access never appear in that scan.
 - A build job and its `BuildJob` message carry a `requirement` with the Nix system and required system features. Evaluation jobs for flakes leave out this field.
-- The server can score at most 2,048 of the remaining jobs. It can stop after 512 jobs without a veto (`MAX_SCORED_JOBS_PER_REQUEST`). The rest wait for a later fill.
+- The server can score up to 2,048 of the remaining jobs. The server can stop after 64 jobs with no rejection for each free worker slot (`SCORED_JOBS_PER_FREE_SLOT`). A fill can score up to 512 jobs (`MAX_SCORED_JOBS_PER_REQUEST`). The rest wait for a later fill.
 - The [scheduling policy](../../reference/scheduler-policies.md) provides the score, and the server picks the highest. Ties go to the smaller job ID.
 - Jobs below the assignment floor of 0 never leave the queue.
 - The server claims the winner by inserting a new `dispatched_job` row.
