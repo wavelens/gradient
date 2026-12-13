@@ -121,7 +121,15 @@ let
     inherit dummyrs;
   });
 
-  testArtifacts = craneLib.buildDepsOnly (commonArgs // {
+  moldCraneLib = craneLib.overrideScope (_: _: {
+    stdenvSelector = p:
+      if p.stdenv.hostPlatform.isLinux then
+        p.stdenvAdapters.useMoldLinker p.stdenv
+      else
+        p.stdenv;
+  });
+
+  testArtifacts = moldCraneLib.buildDepsOnly (commonArgs // {
     src = depsSrc;
     pname = "gradient-server-test";
     inherit dummyrs;
@@ -169,7 +177,7 @@ craneLib.buildPackage (commonArgs // rec {
       doInstallCargoArtifacts = false;
     });
 
-    tests = craneLib.cargoNextest (commonArgs // {
+    tests = moldCraneLib.cargoNextest (commonArgs // {
       inherit version;
       cargoArtifacts = testArtifacts;
       CARGO_PROFILE = "test";
