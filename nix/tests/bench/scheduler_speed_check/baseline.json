@@ -5,6 +5,8 @@
     "statements": 1000000000,
     "writer_messages": 1000000000,
     "writer_transactions": 1000000000,
+    "retried_writer_transactions": 1000000000,
+    "writer_savepoint_count": 1000000000,
     "frames_to_server": 1000000000,
     "frames_from_server": 1000000000
   },
