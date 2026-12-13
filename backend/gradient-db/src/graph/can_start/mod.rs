@@ -10,6 +10,10 @@
 //!
 //! `blocking_deps` must not get a `CHECK (blocking_deps >= 0)` constraint.
 //! A ripple is passing through intermediate values inside its own transaction.
+//!
+//! Fetchable dependencies unblock parents in the order of parent ID. Transactions process at most
+//! `MAX_PARENT_EDGES_PER_UNBLOCK` edges each. `last_unblocked_parent_id` can identify the last
+//! unblocked parent. All parents above that parent still have the dependency in the blocked state.
 
 mod early;
 mod fetchable;
@@ -23,9 +27,15 @@ mod test_rows;
 pub use early::{
     MAX_PARENT_BUILDS_PER_BATCH, ParentWithPendingInput, find_startable_parent_builds,
 };
+#[cfg(test)]
+pub(crate) use fetchable::tests::{
+    db_with_unfetchable_cached_derivation, insert_dependent_parent_builds,
+    mark_dependency_fetchable_once, parent_blocking_deps,
+};
 pub use fetchable::{
-    FetchableStatusChangesAndNewlyMarkedDerivations, advance_fetchable, became_fetchable,
-    lost_fetchability, queue_builds_for_stored_sources, seed_blocking_deps,
+    FetchableStatusChangesAndNewlyMarkedDerivations, MAX_PARENT_EDGES_PER_UNBLOCK,
+    advance_fetchable, became_fetchable, find_dependency_ids_with_blocking_parent,
+    lost_fetchability, queue_builds_for_stored_sources, seed_blocking_deps, unblock_parent_builds,
 };
 pub use lock::{SeedLock, SharedBuildLock, lock_seed_shared_builds, lock_shared_builds};
 pub(crate) use lock::{ids, lock_unavailable};

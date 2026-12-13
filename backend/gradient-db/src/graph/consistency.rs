@@ -714,6 +714,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_consistency_check_reports_no_drift_between_two_steps() {
+        use crate::graph::can_start::{
+            db_with_unfetchable_cached_derivation, insert_dependent_parent_builds,
+            mark_dependency_fetchable_once, parent_blocking_deps,
+        };
+        let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
+        let parents =
+            insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        let connection = db.connection();
+        mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _pool) = crate::test_ctx::ctx_at(connection, tmp.path()).await;
+
+        db.execute(&format!(
+            "UPDATE derivation_build SET blocking_deps = 0 WHERE derivation = '{}'",
+            parents[4]
+        ))
+        .await;
+        let counter_drift = graph_consistency_report(&ctx).await.unwrap().counter_drift;
+        drop(ctx);
+        let counts = parent_blocking_deps(&db, dependency).await;
+        db.finish().await;
+
+        assert_eq!(counter_drift, 1, "only the parent edited by hand drifted");
+        assert_eq!(counts, [0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    #[tokio::test]
     async fn the_sweep_adopts_when_a_live_evaluation_reaches_an_unnamed_pending_shared_build() {
         let (ctx, pool) = crate::test_ctx::ctx(scripted(true)).await;
         let report = graph_consistency_report(&ctx).await.unwrap();
