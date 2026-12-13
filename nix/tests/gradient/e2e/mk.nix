@@ -1553,16 +1553,17 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "SELECT dj.id, db.status FROM dispatched_job dj "
         "JOIN build_job bj ON dj.job_id = 'build:' || bj.derivation_build::text "
         "JOIN derivation_build db ON db.id = bj.derivation_build "
-        "WHERE dj.kind = 1 AND dj.finished_at IS NOT NULL "
-        "AND db.status = 3 "
+        "JOIN derivation d ON d.id = db.derivation "
+        f"WHERE bj.evaluation = '{eval_id}' AND d.hash = '{drv_hash}' "
+        "AND dj.kind = 1 AND dj.finished_at IS NOT NULL "
         "ORDER BY dj.dispatched_at DESC LIMIT 1;"
     ).partition("|")[::2]
-    assert job_id, "no finished locally built job was recorded"
+    assert job_id, f"no finished build job was recorded for hello ({drv_hash})"
 
     job = json.loads(api_get(token, f"board/jobs/{job_id}"))["message"]
     phases = {p["phase"] for p in job["phases"]}
     print(f"job {job_id} (status {build_status}) phases: {sorted(phases)}")
-    assert "build" in phases, f"no build span in {sorted(phases)}"
+    assert ("build" in phases) == (build_status == "3"), f"status {build_status} with {sorted(phases)}"
     assert "nar_push" in phases, f"no nar push span in {sorted(phases)}"
     assert all(p["end_ms"] >= p["start_ms"] for p in job["phases"]), job["phases"]
     assert job["outcome"] == "completed", job["outcome"]
