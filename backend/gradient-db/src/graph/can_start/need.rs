@@ -415,8 +415,12 @@ where
     let rows = walk_need_and_mark_wanted(&txn, walk, &walked, &unwalked).await?;
     txn.commit().await?;
 
+    Ok(partition_need_rows(&rows))
+}
+
+fn partition_need_rows(rows: &[QueryResult]) -> NeedMoved {
     let mut moved = NeedMoved::default();
-    for row in &rows {
+    for row in rows {
         let (Ok(derivation), Ok(wanted)) = (
             row.try_get::<uuid::Uuid>("", "derivation"),
             row.try_get::<bool>("", "wanted"),
@@ -431,7 +435,7 @@ where
         }
     }
 
-    Ok(moved)
+    moved
 }
 
 async fn walk_need_and_mark_wanted(
@@ -640,8 +644,12 @@ pub async fn settle_need_with_open_dependency(
     if with_open_dependency.is_empty() {
         return Ok(SettledNeed::default());
     }
+    let moved = partition_need_rows(
+        &walk_need_and_mark_wanted(txn, &UPDATE_NEED, &with_open_dependency, &[]).await?,
+    );
+    let changes = settle_need(txn, &moved).await?;
 
-    update_and_settle_need(txn, &with_open_dependency).await
+    Ok(SettledNeed { moved, changes })
 }
 
 pub async fn gain_and_settle_need<C>(db: &C, roots: &[DerivationId]) -> Result<SettledNeed, DbErr>
@@ -794,6 +802,32 @@ mod tests {
                 .iter()
                 .any(|sql| sql.contains("SET LOCAL work_mem"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_root_with_an_open_dependency_is_looked_up_once_before_its_walk() {
+        let root = DerivationId::now_v7();
+        let db = mock_db()
+            .append_exec_results([exec(1), exec(0)])
+            .append_query_results([vec![root_row(root, false, true)]])
+            .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+            .into_connection();
+
+        let txn = db.begin().await.unwrap();
+        settle_need_with_open_dependency(&txn, &[root])
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let statements: Vec<String> = db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|t| t.statements())
+            .map(|s| s.sql.clone())
+            .collect();
+        let count = |needle: &str| statements.iter().filter(|sql| sql.contains(needle)).count();
+        assert_eq!(count("has_open_build_dependency"), 1);
+        assert_eq!(count("WITH RECURSIVE region"), 1);
     }
 
     #[tokio::test]
