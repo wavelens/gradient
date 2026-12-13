@@ -603,6 +603,57 @@ async fn m07_a_transaction_aborted_by_a_swallowed_error_is_rolled_back_not_commi
     case.finish().await;
 }
 
+const FAIL_WANTED_WRITE_TRIGGER_SQL: &str = "
+    CREATE FUNCTION fail_wanted_write() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = '22P02'; END $$;
+    CREATE TRIGGER fail_wanted_write
+        BEFORE UPDATE OF wanted ON derivation_build
+        FOR EACH ROW WHEN (OLD.wanted <> NEW.wanted)
+        EXECUTE FUNCTION fail_wanted_write();
+";
+
+#[tokio::test]
+async fn a_walk_error_inside_the_writer_transaction_fails_it_once_with_its_own_code() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let a = case.db.id_of(A).await;
+    let set_wanted_of_b = |wanted: bool| {
+        format!(
+            "UPDATE derivation_build SET wanted = {wanted} WHERE derivation IN \
+             (SELECT id FROM derivation WHERE hash = '{}')",
+            &B[..32]
+        )
+    };
+    case.sql(&set_wanted_of_b(false)).await;
+    case.sql(FAIL_WANTED_WRITE_TRIGGER_SQL).await;
+    let attempts = &AtomicU32::new(0);
+
+    let result = case
+        .run_in_transaction_with_limits(
+            DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+            move |scoped| async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                gradient_db::graph::can_start::update_and_settle_need(&scoped.worker_db, &[a])
+                    .await?;
+                Ok(())
+            },
+        )
+        .await;
+
+    let error = result.expect_err("the walk cannot write wanted");
+    assert_eq!(
+        postgres_sqlstate_from_error_chain(&error).as_deref(),
+        Some("22P02"),
+        "the walk error reaches the writer, not a later statement: {error:#}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "no retry");
+    assert!(!case.sb(B).await.wanted, "sb(B).wanted stays false");
+    case.sql("DROP TRIGGER fail_wanted_write ON derivation_build")
+        .await;
+    case.sql(&set_wanted_of_b(true)).await;
+    case.finish().await;
+}
+
 #[tokio::test]
 async fn m08_a_commit_outside_the_transaction_of_the_writer_is_refused() {
     let e1 = EvaluationId::now_v7();
