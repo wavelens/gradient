@@ -12,6 +12,7 @@ use gradient_db::store_path_content_variant_reader_choice::{
 use gradient_entity::build::BuildStatus;
 use gradient_entity::build_attempt::{AttemptFailureReason, AttemptOutcome};
 use gradient_entity::commit;
+use gradient_entity::dispatched_job::DispatchedJobOutcome;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
 use gradient_entity::evaluation_message::MessageLevel;
 use gradient_entity::ids::{CacheId, EvaluationId};
@@ -2112,6 +2113,117 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
         case.sb(A).await.status,
         BuildStatus::Created,
         "after 2: sb(A).status"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q26_an_evaluation_whose_worker_left_after_its_end_records_every_batch() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let (first, second) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (first, second) = (
+        with_inline_bytes(&first, &first.text),
+        with_inline_bytes(&second, &second.text),
+    );
+    case.eval_result(&key, vec![first.clone()]).await.unwrap();
+
+    let record_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the record");
+    record_pause
+        .execute_unprepared("LOCK TABLE derivation IN SHARE MODE")
+        .await
+        .expect("derivation table has a lock");
+    let second_recorded = std::sync::atomic::AtomicBool::new(false);
+    let second_batch = async {
+        let recorded = case.eval_result(&key, vec![second.clone()]).await;
+        second_recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+        recorded
+    };
+    let worker_leaves = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        case.scheduler
+            .release_worker_slot(W1, &key, assignment, true)
+            .await;
+        case.disconnect(W1).await;
+        case.refresh_waiting_state().await;
+        let state = waiting_state(&case, e1).await;
+        let paused = !second_recorded.load(std::sync::atomic::Ordering::SeqCst);
+        record_pause.rollback().await.expect("table lock released");
+        (state, paused)
+    };
+    let (recorded, (state, paused)) = tokio::join!(second_batch, worker_leaves);
+    recorded.unwrap();
+    assert!(paused, "after 1: the second batch waited for the record");
+    assert_eq!(
+        state,
+        (EvaluationStatus::EvaluatingDerivation, None),
+        "after 1: the evaluation is not parked while its batches are recorded"
+    );
+    case.check("step 1").await;
+
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
+    );
+    for reported in [&first, &second] {
+        let (base, _) = base_and_hash(reported);
+        assert_eq!(
+            case.sb(&base).await.status,
+            BuildStatus::Queued,
+            "after 2: sb({base}).status"
+        );
+    }
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q27_an_evaluation_with_a_completed_dispatch_is_not_parked() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let file = drv_file(A, A_OUT);
+    case.eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+        .await
+        .unwrap();
+    case.scheduler
+        .release_worker_slot(W1, &key, assignment, true)
+        .await;
+    case.scheduler.enqueue_job_timeline(
+        assignment,
+        DispatchedJobOutcome::Completed,
+        crate::ReportedTimeline::received(Vec::new(), 5),
+    );
+    case.wait_for_timelines().await;
+    case.disconnect(W1).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::EvaluatingDerivation, None),
+        "after 1: the evaluation whose end is still applied is not parked"
+    );
+    case.check("step 1").await;
+
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
     );
     case.check("step 2").await;
 

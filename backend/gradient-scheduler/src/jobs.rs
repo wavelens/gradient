@@ -1143,6 +1143,7 @@ struct ActiveJob {
     build_output_accepted: bool,
     missing_nar_size: Option<u64>,
     upload_expected_at: Option<Instant>,
+    end_reported: bool,
 }
 
 impl ActiveJob {
@@ -1156,6 +1157,7 @@ impl ActiveJob {
             build_output_accepted: false,
             missing_nar_size: None,
             upload_expected_at: None,
+            end_reported: false,
         }
     }
 }
@@ -2319,6 +2321,12 @@ impl JobTracker {
             .is_some_and(|a| a.worker == worker_id && a.assignment_id == assignment_id)
     }
 
+    pub fn set_end_reported(&mut self, job_id: &str) {
+        if let Some(active) = self.active.get_mut(job_id) {
+            active.end_reported = true;
+        }
+    }
+
     pub fn is_active_job_on_worker(&self, worker_id: &str, job_id: &str) -> bool {
         self.active
             .get(job_id)
@@ -2584,7 +2592,7 @@ impl JobTracker {
         let orphaned: Vec<String> = self
             .active
             .iter()
-            .filter(|(_, a)| a.worker == worker_id)
+            .filter(|(_, a)| a.worker == worker_id && !a.end_reported)
             .map(|(id, _)| id.clone())
             .collect();
         let mut gone = Disconnected::default();
@@ -2626,6 +2634,7 @@ impl JobTracker {
             .filter(|(_, a)| {
                 a.worker == worker_id
                     && a.aborted_at.is_none()
+                    && !a.end_reported
                     && a.cluster
                         .is_none_or(|attempt| held_attempts.contains(&attempt))
             })
@@ -5716,6 +5725,42 @@ mod tests {
         assert!(tracker.take_finished_job("w2", "m2").is_none());
         assert!(tracker.take_finished_job("w1", "m2").is_some());
         assert!(!tracker.contains_job("m2"));
+    }
+
+    #[test]
+    fn a_job_whose_worker_reported_its_end_is_not_orphaned_by_a_disconnect() {
+        let peer = ProjectId::now_v7();
+        let mut tracker = JobTracker::new();
+        let ended = held_on_w1(&mut tracker, "eval:ended", eval_job(peer));
+        let running = held_on_w1(&mut tracker, "eval:running", eval_job(peer));
+        tracker.set_end_reported("eval:ended");
+
+        let gone = tracker.worker_disconnected("w1");
+
+        assert_eq!(gone.requeued, vec![running]);
+        assert_eq!(gone.requeued_keys, vec!["eval:running".to_owned()]);
+        assert!(tracker.owns_dispatch("w1", "eval:ended", ended));
+    }
+
+    #[test]
+    fn a_held_worker_keeps_no_hold_on_a_job_with_a_reported_end() {
+        let peer = ProjectId::now_v7();
+        let mut tracker = JobTracker::new();
+        let ended = held_on_w1(&mut tracker, "eval:ended", eval_job(peer));
+        let running = held_on_w1(&mut tracker, "eval:running", eval_job(peer));
+        tracker.set_end_reported("eval:ended");
+
+        let gone = tracker.hold_for_reclaim(
+            "w1",
+            Instant::now() + Duration::from_secs(600),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+
+        assert_eq!(gone.held_dispatch_ids, vec![running]);
+        assert!(gone.requeued.is_empty());
+        assert!(tracker.owns_dispatch("w1", "eval:ended", ended));
+        assert!(!tracker.owns_dispatch("w1", "eval:running", running));
     }
 
     #[test]

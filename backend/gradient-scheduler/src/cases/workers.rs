@@ -2516,6 +2516,40 @@ async fn w51_a_late_disconnect_without_grace_keeps_the_row_another_instance_took
     case.finish().await;
 }
 
+#[tokio::test]
+async fn a_build_with_a_reported_end_is_not_rebuilt_after_its_worker_left() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let (a, a1) = building_on_w1(&case).await;
+    case.scheduler.release_worker_slot(W1, &a, a1, true).await;
+    case.disconnect(W1).await;
+
+    assert!(!case.pending(&a).await, "after 2: build:A is not requeued");
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, None)],
+        "after 2: dj(build:A) stays open"
+    );
+    case.check("step 2").await;
+
+    case.commit_nar(output_nar(A, A_OUT)).await;
+    case.complete(W1, &a, a1, Vec::new(), 5).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Completed,
+        "after 3: sb(A).status"
+    );
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, Some(DispatchedJobOutcome::Completed))],
+        "after 3: dj(build:A)"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
 async fn building_on_w1(case: &SchedulerCase) -> (String, DispatchedJobId) {
     let a = case.key(A).await;
     case.admit_startable_moves().await;

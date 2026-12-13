@@ -974,6 +974,7 @@ impl SchedulerCore {
         if !self.tracker.owns_dispatch(worker, job_id, assignment_id) {
             return;
         }
+        self.tracker.set_end_reported(job_id);
         self.release_job(worker, job_id);
         let finished_build = self
             .tracker
