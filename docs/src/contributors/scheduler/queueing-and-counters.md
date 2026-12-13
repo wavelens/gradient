@@ -25,7 +25,7 @@ All on `derivation_build`, moved by transitions and never derived by a per-row w
 |---|---|---|
 | `missing_runtime_deps` | Runtime dependencies (`kind IN (1, 2)`) leading to a shared build without a complete closure | `runtime_can_start`: seeded on a NAR landing, spread up and down through the SQL function `ripple_missing_runtime_deps` |
 | `fetchable` | Terminal success (`Completed`, `Substituted`) with a complete closure | `can_start::became_fetchable`, `can_start::lost_fetchability` |
-| `blocking_deps` | Direct build dependencies (edges of kind `Buildtime` or `Both` in `derivation_dependency`) that are not `fetchable` or whose `unneeded_outputs` include an output the edge names. A stored copy in any cache counts, with no trust or subscription term ([Trusted Build Outputs](../../reference/upgrade-notes.md#trusted-build-outputs)) | One-hop spread from the shared builds a `fetchable` change returned |
+| `blocking_deps` | Direct build dependencies (edges of kind `Buildtime` or `Both` in `derivation_dependency`) that are not `fetchable` or whose `unneeded_outputs` include an output the edge names. A stored copy in any cache counts, with no trust or subscription term ([Trusted Build Outputs](../../reference/upgrade-notes.md#trusted-build-outputs)). Later steps still count the `fetchable` dependency for parents with an ID above its `last_unblocked_parent_id` until those later steps reach them. | One-hop spread from the shared builds a `fetchable` change returned |
 | `wanted` | Shared build still wanted by some open entry point, unless its evaluation or the build was aborted there. An aborted build on an edge where failure doesn't spread can stay unwanted until an admin starts a retry | `can_start::update_need` |
 
 - **Complete closure** (`graph_sql::shared_build_complete_predicate`): a shared build counts as complete when every output outside `unneeded_outputs` is present in the cache and `missing_runtime_deps = 0`. The `EXISTS` over `derivation_output` must stay readable for shared builds without output rows.
@@ -53,7 +53,7 @@ All on `derivation_build`, moved by transitions and never derived by a per-row w
 Queue every touched shared build through `can_start::promote`. The call embeds the queue condition, and the candidate list acts only as a bound.
 
 - An imported batch: run `seed_blocking_deps`, then `promote` over the batch and over whatever the needs-build update of the batch gained.
-- A dependency turned `fetchable`: `became_fetchable` can queue each build that need the dependency, once its counter reached zero.
+- A dependency can become `fetchable`. `became_fetchable` can queue each build with that dependency once the counter of that build is zero. The first 250 parent edges are the scope of this change. The graph writer can process the rest in a later step (see [Counter Locking](shared-builds.md#counter-locking)).
 - A `.drv` NAR arrival: `gradient-graph/src/nar.rs` can queue the `.drv` owners.
 - Any newly needed build, through `update_and_settle_need` (see [Skipped and Thaw](#skipped-and-thaw)).
 - Stream completion and the graph-stuck heal: `can_start::promote_closure` over the evaluation's closure (see the [repair pass](repair-pass.md)).

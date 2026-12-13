@@ -23,7 +23,7 @@ flowchart LR
 | Table | Key | Role |
 |---|---|---|
 | `derivation` | UNIQUE `(hash, name)` | A node in the global graph. `walked` and `unwalked_inputs` track whether the subtree has been explored |
-| `derivation_build` | UNIQUE `derivation` | The shared build itself: `status`, `attempt`, `cache_available`, `probed`, `fetchable`, `wanted`, `blocking_deps`, `missing_runtime_deps`, and limits |
+| `derivation_build` | UNIQUE `derivation` | The shared build itself: `status`, `attempt`, `cache_available`, `probed`, `fetchable`, `wanted`, `blocking_deps`, `last_unblocked_parent_id`, `missing_runtime_deps` and limits |
 | `build_job` | `evaluation`, `derivation_build` | Ties a single evaluation to a shared build and stores the assignment `score` |
 | `build_attempt` | `derivation_build`, `dispatched_job` | A single execution, with `outcome`, `reason`, timings, and `build_context` |
 | `build_log_chunk` | `build_attempt` | Holds the log output of an attempt |
@@ -137,6 +137,9 @@ The counters stay correct even without serialisation by the graph writer. Multip
 - Writers that add stored outputs take the producers' keys before the read of the previous state. A NAR commit must take them before its `cached_path` read. A substitution must take them before `FLIP_CACHE_AVAILABLE`.
 - Only a shared build without a complete closure before that write can pass its new state to the builds that want it. A second server instance with the same store path must wait for the first commit and can then find the path already stored.
 - Shared keys never block each other. A dependency referenced by every `.drv` (`source-stdenv.sh`) therefore causes no queueing.
+- A dependency with many parents can unblock those parents in stages. A change to `fetchable` can unblock up to 250 parent edges per transaction (`MAX_PARENT_EDGES_PER_UNBLOCK`) in the order of parent IDs. Each `last_unblocked_parent_id` on a dependency can store the ID of the last parent that was unblocked. nil UUID values mark a dependency with no unblocked parent yet. NULL values mean all parents completed.
+- Dependencies still count in `blocking_deps` for every parent with an id greater than `last_unblocked_parent_id`. Parents recorded between the two steps get higher ids. That dependency counted as blocked until a later step unblocked it. Older parents with a lower id already count the dependency as fetchable.
+- The graph writer can send each later step in its own message (`UnblockMoreParents`). Other messages can execute between two steps. Each step can take the exclusive lock on the dependency key. The graph writer and the consistency check, both started, continue steps that a stopped server instance left unfinished.
 - One exception: `wanted`. `update_need` can lock only its own roots. Builds with no need receive a recheck inside one server. A writer can pass Skipped builds to another writer after commit. This transfer can succeed only with an open transaction from the other writer at the same time. The other writer can update need for those builds in its own transaction (`need_recheck`), with a maximum of 500 builds per transaction. A recheck can find parent records that another writer recorded at the same time. The `recount_wanted` step of the consistency check can fix drift between server instances. A lost update can leave a shared build in the `Skipped` state until the next check.
 
 ## Related

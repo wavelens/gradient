@@ -83,6 +83,7 @@ The start counters count edges. The far end of every edge is in the file. An abs
 - One hop is enough. The `blocking_deps` counter will count one per build edge and read the dependency's own shared build, outputs and cached paths.
 - Deeper levels are summarised in the dependency's stored `blocking_deps`.
 - `missing_runtime_deps` is the same count over the runtime dependencies (`derivation_dependency.kind IN (1, 2)`).
+- `last_unblocked_parent_id` marks the last parent whose counter a `fetchable` dependency already lowered. A value other than NULL means parents above that id still wait for the next unblock step.
 - A dependency row without a `build_job` row is evidence, not work of its own. The `why-stuck` command can tell the two apart this way.
 - The `build_job` table can reach past the evaluation. The substitute-miss budget is scoped per `(shared build, evaluation)` through `build_attempt.build_job`.
 
