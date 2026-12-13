@@ -41,7 +41,8 @@ ON CONFLICT (dispatched_job, seq) DO NOTHING
         params = [
             NewUuids(768), NewUuids(768), Positions(768), Ints(-1, 768), Ints(0, 768), Ints(0, 768),
             Ints(0, 768), Ints(0, 768), Ints(0, 768), Texts("2026-01-01 00:00:00", 768),
-        ];
+        ],
+        tier = Bulk;
 
     WRITE_FINISHED_TIMELINES_CLOSED_BY_REPORT = r#"
 SELECT dj.* FROM dispatched_job dj

@@ -2902,6 +2902,19 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
         "INSERT INTO evaluation_shared_build_delta (evaluation, named, active, failed, queued, building) "
         "SELECT id, 0, 0, 0, 0, 0 FROM evaluation;"
     )
+    sql(
+        "INSERT INTO fleet_settings (id, draining) VALUES (1, false) ON CONFLICT (id) DO NOTHING;"
+    )
+    sql(
+        "INSERT INTO build_product (id, derivation_output, file_type, subtype, name, path, size, created_at) "
+        "SELECT gen_random_uuid(), id, 'file', 'text', 'summary', 'summary.txt', 1, NOW() "
+        "FROM derivation_output LIMIT 1;"
+    )
+    sql(
+        "INSERT INTO entry_point_dep_count (id, entry_point, status, count) "
+        "SELECT gen_random_uuid(), id, 3, 1 FROM entry_point LIMIT 1 "
+        "ON CONFLICT (entry_point, status) DO NOTHING;"
+    )
 
     print(server.succeed(
         "${pkgs.gradient.gate}/bin/gradient-sql-gate "

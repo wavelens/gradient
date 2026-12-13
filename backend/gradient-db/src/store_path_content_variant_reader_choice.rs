@@ -270,6 +270,9 @@ CROSS JOIN LATERAL ({choice}) chosen"#,
     ),
         params = [SharedBuildIds(64), CachedPathHashes(64)],
         tier = Walk,
+        budget = crate::sql::Budget::walk().amplification(10_000).because(
+            "One batch can walk the transitive input closure of 64 builds. The same batch can scan each build's dependency edges against the 64 requested paths."
+        ),
         flags = [Walk];
 
     BEST_STORED_COPY_PER_WANTED_STORE_PATH_HASH_IN_ALLOWED_CLOSURE_HASHES_OR_TRUSTED_BY_PROJECT_SHARED_BY_EXEC_AND_EVALUATION_JOBS_QUERY = || per_wanted_hash(

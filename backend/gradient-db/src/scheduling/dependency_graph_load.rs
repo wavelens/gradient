@@ -24,7 +24,10 @@ ORDER BY j.derivation
 LIMIT $3
 "#,
         params = [EvaluationId, DerivationId, Int(30_000)],
-        tier = Bulk;
+        tier = Bulk,
+        budget = crate::sql::Budget::bulk().buffers(150_000).because(
+            "Evaluation derivations joined with build jobs enter memory at startup as a page of 30,000 rows. Rows access about 3 buffers each."
+        );
 
     DERIVATION_ROWS_BY_ID = "SELECT id, hash, name, walked FROM derivation WHERE id = ANY($1::uuid[])",
         params = [DerivationIds(64)],
