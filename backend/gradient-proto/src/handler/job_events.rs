@@ -7,6 +7,7 @@
 //! Reports are applied off the session's read loop. Waiting inline on a loaded graph writer was
 //! stalling reads, and the worker's other jobs timed out on unread `CacheQuery` replies.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,12 @@ use gradient_scheduler::{DispatchedJobCompletion, ReportedTimeline, Scheduler};
 use gradient_types::ids::{DispatchedJobId, EvaluationId};
 use gradient_util::shutdown::Shutdown;
 use gradient_util::sync::Mutex;
+use gradient_util::telemetry::STATS;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, ExecMetrics, FinishedShard, InputOutcome,
 };
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, debug_span, error, info, warn};
 
 use gradient_wire::messages::JobUpdateKind;
@@ -30,6 +32,7 @@ use super::inbound::ActiveJobs;
 
 const JOB_EVENT_QUEUE: usize = 64;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
+const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
 
 pub(super) enum JobEvent {
     Update {
@@ -104,6 +107,18 @@ impl JobEvent {
                 update: JobUpdateKind::EvalResult { .. },
                 ..
             } => "eval_result",
+            JobEvent::Update {
+                update: JobUpdateKind::Building { .. },
+                ..
+            } => "building",
+            JobEvent::Update {
+                update: JobUpdateKind::Stage(..),
+                ..
+            } => "stage",
+            JobEvent::Update {
+                update: JobUpdateKind::BuildOutput { .. },
+                ..
+            } => "build_output",
             JobEvent::Update { .. } => "update",
             JobEvent::Completed { .. } => "completed",
             JobEvent::Failed { .. } => "failed",
@@ -155,12 +170,14 @@ pub(super) trait ApplyJobEvent: Send + Sync + 'static {
     fn apply(&self, event: JobEvent) -> impl Future<Output = ()> + Send;
 }
 
-type QueuedEvent = (
-    Instant,
-    JobEvent,
-    Option<oneshot::Sender<()>>,
-    UnappliedReportGuard,
-);
+struct QueuedJobReport {
+    accepted_at: Instant,
+    job_event: JobEvent,
+    applied_senders: Vec<oneshot::Sender<()>>,
+    unapplied_report_guards: Vec<UnappliedReportGuard>,
+    capacity_permits: Vec<OwnedSemaphorePermit>,
+    combined_report_count: u32,
+}
 
 /// Finish messages wait in the lane behind the eval results that the worker sent before them. Shards become Done only at the commit of that eval result. Takes of that job count the shard as held until then.
 #[derive(Clone, Default)]
@@ -200,8 +217,9 @@ impl Drop for UnappliedReportGuard {
 }
 
 pub(super) struct JobEvents {
-    tx: Option<mpsc::Sender<QueuedEvent>>,
+    tx: Option<mpsc::Sender<QueuedJobReport>>,
     drained: Option<JoinHandle<()>>,
+    report_limit: Arc<Semaphore>,
     queued_finishes: QueuedFinishedShardReportRegistry,
     unapplied_report_count_tx: watch::Sender<usize>,
 }
@@ -217,6 +235,7 @@ impl JobEvents {
         Self {
             tx: Some(tx),
             drained: Some(drained),
+            report_limit: Arc::new(Semaphore::new(JOB_EVENT_QUEUE)),
             queued_finishes: QueuedFinishedShardReportRegistry::default(),
             unapplied_report_count_tx: watch::Sender::new(0),
         }
@@ -287,10 +306,38 @@ impl JobEvents {
             );
             return;
         };
+        let permit = tokio::select! {
+            biased;
+            () = tx.closed() => {
+                error!(
+                    job_id = event.job_id(),
+                    "job event lane closed; report dropped"
+                );
+                return;
+            }
+            acquired = Arc::clone(&self.report_limit).acquire_owned() => match acquired {
+                Ok(permit) => permit,
+                Err(_) => {
+                    error!(
+                        job_id = event.job_id(),
+                        "job event lane closed; report dropped"
+                    );
+                    return;
+                }
+            },
+        };
         let guard = UnappliedReportGuard::new(&self.unapplied_report_count_tx);
-        if let Err(lost) = tx.send((Instant::now(), event, applied, guard)).await {
+        let report = QueuedJobReport {
+            accepted_at: Instant::now(),
+            job_event: event,
+            applied_senders: applied.into_iter().collect(),
+            unapplied_report_guards: vec![guard],
+            capacity_permits: vec![permit],
+            combined_report_count: 1,
+        };
+        if let Err(lost) = tx.send(report).await {
             error!(
-                job_id = (lost.0).1.job_id(),
+                job_id = lost.0.job_event.job_id(),
                 "job event lane closed; report dropped"
             );
         }
@@ -305,79 +352,176 @@ impl JobEvents {
 }
 
 async fn drain(
-    mut rx: mpsc::Receiver<QueuedEvent>,
+    mut rx: mpsc::Receiver<QueuedJobReport>,
     peer_id: String,
     handler: impl ApplyJobEvent + Clone,
 ) {
-    let mut tasks = JoinSet::new();
-    let mut held = None;
+    let mut queues: HashMap<String, VecDeque<QueuedJobReport>> = HashMap::new();
+    let mut applying: HashSet<String> = HashSet::new();
+    let mut tasks: JoinSet<(String, Duration)> = JoinSet::new();
+    let mut inbound_open = true;
+
     loop {
-        let next = match held.take() {
-            Some(next) => Some(next),
-            None => rx.recv().await,
-        };
-        let Some((received, mut event, applied, guard)) = next else {
+        if !inbound_open && tasks.is_empty() {
             break;
-        };
-        let mut combined_report_awaited_senders: Vec<_> = applied.into_iter().collect();
-        let mut combined_report_guards = vec![guard];
-        let mut combined_report_count: u32 = 1;
-        while let Ok((arrived, following, following_applied, following_guard)) = rx.try_recv() {
-            match event.absorb(following) {
-                Some(following) => {
-                    held = Some((arrived, following, following_applied, following_guard));
-                    break;
+        }
+        tokio::select! {
+            biased;
+            finished = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(finished) = finished {
+                    finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
                 }
-                None => {
-                    combined_report_count += 1;
-                    combined_report_awaited_senders.extend(following_applied);
-                    combined_report_guards.push(following_guard);
+                while let Some(finished) = tasks.try_join_next() {
+                    finish_apply_task(finished, &peer_id, &queues, &mut applying, rx.len());
+                }
+                if inbound_open {
+                    drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open);
+                }
+                start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
+            }
+            incoming = rx.recv(), if inbound_open => {
+                match incoming {
+                    Some(report) => {
+                        push_report(&mut queues, report);
+                        drain_inbound_reports(&mut rx, &mut queues, &mut inbound_open);
+                        start_queued_report_applies(&mut queues, &mut applying, &mut tasks, &handler);
+                    }
+                    None => {
+                        inbound_open = false;
+                    }
                 }
             }
         }
-
-        let job_id = event.job_id().to_owned();
-        let span = debug_span!(
-            "job_event",
-            %job_id,
-            kind = event.kind(),
-            combined_report_count,
-            queue_wait_us = u64::try_from(received.elapsed().as_micros()).unwrap_or(u64::MAX),
-        );
-        let started = Instant::now();
-        if matches!(event, JobEvent::Completed { .. } | JobEvent::Failed { .. }) {
-            span.in_scope(|| {
-                apply_terminal_event(&mut tasks, handler.clone(), event, combined_report_guards)
-            });
-        } else {
-            handler.apply(event).instrument(span).await;
-            drop(combined_report_guards);
-        }
-        for applied in combined_report_awaited_senders {
-            let _ = applied.send(());
-        }
-        let took = started.elapsed();
-        if took > SLOW_JOB_EVENT {
-            warn!(%peer_id, %job_id, took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX), queued = rx.len(), "job event applied slowly; the graph is behind");
-        }
     }
-    while tasks.join_next().await.is_some() {}
 }
 
-fn apply_terminal_event(
-    tasks: &mut JoinSet<()>,
-    handler: impl ApplyJobEvent + Clone,
-    event: JobEvent,
-    guards: Vec<UnappliedReportGuard>,
+fn push_report(queues: &mut HashMap<String, VecDeque<QueuedJobReport>>, incoming: QueuedJobReport) {
+    let job_id = incoming.job_event.job_id().to_owned();
+    let queue = queues.entry(job_id).or_default();
+    let unmerged = match queue.back_mut() {
+        Some(back) => match back.job_event.absorb(incoming.job_event) {
+            None => {
+                back.combined_report_count = back
+                    .combined_report_count
+                    .saturating_add(incoming.combined_report_count);
+                back.applied_senders.extend(incoming.applied_senders);
+                back.unapplied_report_guards
+                    .extend(incoming.unapplied_report_guards);
+                back.capacity_permits.extend(incoming.capacity_permits);
+                None
+            }
+            Some(job_event) => Some(QueuedJobReport {
+                accepted_at: incoming.accepted_at,
+                job_event,
+                applied_senders: incoming.applied_senders,
+                unapplied_report_guards: incoming.unapplied_report_guards,
+                capacity_permits: incoming.capacity_permits,
+                combined_report_count: incoming.combined_report_count,
+            }),
+        },
+        None => Some(incoming),
+    };
+    if let Some(report) = unmerged {
+        queue.push_back(report);
+    }
+}
+
+fn drain_inbound_reports(
+    rx: &mut mpsc::Receiver<QueuedJobReport>,
+    queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
+    inbound_open: &mut bool,
 ) {
-    while tasks.try_join_next().is_some() {}
+    loop {
+        match rx.try_recv() {
+            Ok(report) => push_report(queues, report),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *inbound_open = false;
+                break;
+            }
+        }
+    }
+}
+
+fn start_queued_report_applies(
+    queues: &mut HashMap<String, VecDeque<QueuedJobReport>>,
+    applying: &mut HashSet<String>,
+    tasks: &mut JoinSet<(String, Duration)>,
+    handler: &(impl ApplyJobEvent + Clone),
+) {
+    queues.retain(|job_id, queue| {
+        if applying.contains(job_id) {
+            return !queue.is_empty();
+        }
+        let Some(report) = queue.pop_front() else {
+            return false;
+        };
+        applying.insert(job_id.clone());
+        spawn_report_apply(tasks, handler.clone(), job_id.clone(), report);
+        !queue.is_empty()
+    });
+}
+
+fn spawn_report_apply(
+    tasks: &mut JoinSet<(String, Duration)>,
+    handler: impl ApplyJobEvent,
+    job_id: String,
+    report: QueuedJobReport,
+) {
+    let queue_wait = report.accepted_at.elapsed();
+    let queue_wait_us = u64::try_from(queue_wait.as_micros()).unwrap_or(u64::MAX);
+    let kind = report.job_event.kind();
+    STATS.record(REPORT_LANE_WAIT_MS, kind, queue_wait.as_secs_f64() * 1000.0);
+    let span = debug_span!(
+        "job_event",
+        %job_id,
+        kind,
+        combined_report_count = report.combined_report_count,
+        queue_wait_us,
+    );
+    let started = Instant::now();
     tasks.spawn(
         async move {
-            handler.apply(event).await;
-            drop(guards);
+            handler.apply(report.job_event).await;
+            drop(report.unapplied_report_guards);
+            for applied in report.applied_senders {
+                let _ = applied.send(());
+            }
+            drop(report.capacity_permits);
+            (job_id, started.elapsed())
         }
-        .in_current_span(),
+        .instrument(span),
     );
+}
+
+fn finish_apply_task(
+    finished: Result<(String, Duration), JoinError>,
+    peer_id: &str,
+    queues: &HashMap<String, VecDeque<QueuedJobReport>>,
+    applying: &mut HashSet<String>,
+    inbound_queued: usize,
+) {
+    match finished {
+        Ok((job_id, took)) => {
+            applying.remove(&job_id);
+            if took > SLOW_JOB_EVENT {
+                warn!(
+                    %peer_id,
+                    %job_id,
+                    took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                    queued = count_queued_reports(queues) + inbound_queued,
+                    "job event applied slowly; the graph is behind",
+                );
+            }
+        }
+        Err(error) => {
+            error!(%peer_id, %error, "job event apply task failed");
+        }
+    }
+}
+
+fn count_queued_reports(queues: &HashMap<String, VecDeque<QueuedJobReport>>) -> usize {
+    queues.values().map(VecDeque::len).sum()
 }
 
 #[derive(Clone)]
@@ -687,6 +831,102 @@ mod tests {
         (events, rx, gate)
     }
 
+    fn building_job_event(job_id: &str) -> JobEvent {
+        JobEvent::Update {
+            job_id: job_id.to_owned(),
+            update: JobUpdateKind::Building {
+                build_id: job_id.to_owned(),
+            },
+        }
+    }
+
+    fn stage_job_event(job_id: &str, stage: BuildStage) -> JobEvent {
+        JobEvent::Update {
+            job_id: job_id.to_owned(),
+            update: JobUpdateKind::Stage(stage),
+        }
+    }
+
+    fn build_output_event(job_id: &str) -> JobEvent {
+        JobEvent::Update {
+            job_id: job_id.to_owned(),
+            update: JobUpdateKind::BuildOutput {
+                build_id: job_id.to_owned(),
+                outputs: Vec::new(),
+                metrics: None,
+                substituted: false,
+            },
+        }
+    }
+
+    #[derive(Clone)]
+    struct BlockingApplyRecorder {
+        blocking_job_id: String,
+        blocked_report_kind: Option<&'static str>,
+        apply_started: Arc<Notify>,
+        gate: Arc<Notify>,
+        applied: UnboundedSender<(String, &'static str)>,
+    }
+
+    impl ApplyJobEvent for BlockingApplyRecorder {
+        async fn apply(&self, event: JobEvent) {
+            let job_id = event.job_id().to_owned();
+            let kind = event.kind();
+            let matches_kind = self
+                .blocked_report_kind
+                .is_none_or(|blocked| blocked == kind);
+            if job_id == self.blocking_job_id && matches_kind {
+                self.apply_started.notify_one();
+                self.gate.notified().await;
+            }
+            let _ = self.applied.send((job_id, kind));
+        }
+    }
+
+    #[derive(Clone)]
+    struct SemaphoreWaitApplyJobEvent {
+        apply_semaphore: Arc<Semaphore>,
+    }
+
+    impl ApplyJobEvent for SemaphoreWaitApplyJobEvent {
+        async fn apply(&self, _event: JobEvent) {
+            if let Ok(permit) = self.apply_semaphore.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FirstEvalResultPauseRecorder {
+        blocking_job_id: String,
+        already_paused: Arc<std::sync::atomic::AtomicBool>,
+        apply_started: Arc<Notify>,
+        gate: Arc<Notify>,
+        applied: UnboundedSender<String>,
+    }
+
+    impl ApplyJobEvent for FirstEvalResultPauseRecorder {
+        async fn apply(&self, event: JobEvent) {
+            let job_id = event.job_id().to_owned();
+            if job_id == self.blocking_job_id
+                && !self
+                    .already_paused
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.apply_started.notify_one();
+                self.gate.notified().await;
+            }
+            let label = match &event {
+                JobEvent::Update {
+                    update: JobUpdateKind::EvalResult { derivations, .. },
+                    ..
+                } => format!("{job_id}:{}", derivations.len()),
+                _ => job_id,
+            };
+            let _ = self.applied.send(label);
+        }
+    }
+
     #[test]
     fn an_eval_result_is_told_apart_from_other_updates() {
         let eval_result = JobEvent::Update {
@@ -698,6 +938,9 @@ mod tests {
             },
         };
         assert_eq!(eval_result.kind(), "eval_result");
+        assert_eq!(building_job_event("j").kind(), "building");
+        assert_eq!(stage_job_event("j", BuildStage::Build).kind(), "stage");
+        assert_eq!(build_output_event("j").kind(), "build_output");
         assert_eq!(update("j").kind(), "update");
     }
 
@@ -730,10 +973,21 @@ mod tests {
 
     async fn drained(events: Vec<JobEvent>) -> Vec<String> {
         let (tx, rx) = mpsc::channel(JOB_EVENT_QUEUE);
+        let report_limit = Arc::new(Semaphore::new(JOB_EVENT_QUEUE));
         let unapplied_report_count = watch::Sender::new(0);
-        for event in events {
+        for job_event in events {
             let guard = UnappliedReportGuard::new(&unapplied_report_count);
-            tx.send((Instant::now(), event, None, guard)).await.unwrap();
+            let permit = Arc::clone(&report_limit).acquire_owned().await.unwrap();
+            tx.send(QueuedJobReport {
+                accepted_at: Instant::now(),
+                job_event,
+                applied_senders: Vec::new(),
+                unapplied_report_guards: vec![guard],
+                capacity_permits: vec![permit],
+                combined_report_count: 1,
+            })
+            .await
+            .unwrap();
         }
         drop(tx);
         let (labels, mut applied) = mpsc::unbounded_channel();
@@ -760,15 +1014,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eval_results_of_other_jobs_keep_their_place() {
-        let order = drained(vec![
-            eval_result("a", 1),
-            eval_result("b", 1),
-            eval_result("a", 1),
-        ])
-        .await;
+    async fn eval_results_of_one_job_are_merged_only_with_their_own_job() {
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            FirstEvalResultPauseRecorder {
+                blocking_job_id: "a".into(),
+                already_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
 
-        assert_eq!(order, ["a:1", "b:1", "a:1"]);
+        events.push(eval_result("a", 1)).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("job a first batch starts applying");
+        events.push(eval_result("a", 2)).await;
+        events.push(eval_result("a", 4)).await;
+        events.push(eval_result("b", 1)).await;
+        events.push(eval_result("b", 2)).await;
+        events.push(eval_result("b", 4)).await;
+
+        let mut b_derivations = 0usize;
+        while b_derivations < 7 {
+            let label = tokio::time::timeout(Duration::from_secs(1), applied_rx.recv())
+                .await
+                .expect("job b batches apply while job a is gated")
+                .expect("recorder channel stays open");
+            let count = label
+                .strip_prefix("b:")
+                .unwrap_or_else(|| panic!("expected job b batch while job a is gated, got {label}"))
+                .parse::<usize>()
+                .unwrap();
+            b_derivations += count;
+        }
+        assert_eq!(b_derivations, 7);
+        assert!(
+            applied_rx.try_recv().is_err(),
+            "job a waits until its gate opens"
+        );
+
+        gate.notify_one();
+        events.finish().await;
+
+        let mut a_labels = Vec::new();
+        while let Ok(label) = applied_rx.try_recv() {
+            a_labels.push(label);
+        }
+        assert_eq!(a_labels, ["a:1", "a:6"]);
     }
 
     #[tokio::test]
@@ -787,10 +1085,31 @@ mod tests {
 
     #[tokio::test]
     async fn two_awaited_reports_in_one_batch_signal_applied_after_batch_applied() {
-        let (events, _applied, gate) = lane();
-        events.push(update("blocked")).await;
+        let (applied_tx, _applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: "j".into(),
+                blocked_report_kind: Some("update"),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
+        events.push(update("j")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("the blocking update starts applying");
         let first = events.push_awaited(eval_result("j", 1)).await;
         let second = events.push_awaited(eval_result("j", 1)).await;
+        let other = events.push_awaited(update("other")).await;
+        tokio::time::timeout(Duration::from_secs(1), other)
+            .await
+            .expect("other job applies once drain pulled earlier reports")
+            .expect("other job signals");
 
         gate.notify_one();
         for done in [first, second] {
@@ -821,17 +1140,43 @@ mod tests {
 
     #[tokio::test]
     async fn reports_apply_in_the_order_they_arrived() {
-        let (events, mut applied, gate) = lane();
-        for job_id in ["blocked", "a", "b"] {
-            events.push(update(job_id)).await;
-        }
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: "job-a".into(),
+                blocked_report_kind: Some("building"),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
+        events.push(building_job_event("job-a")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("first report starts applying");
+        events
+            .push(stage_job_event("job-a", BuildStage::Build))
+            .await;
+        events.push(build_output_event("job-a")).await;
         gate.notify_one();
+        events.finish().await;
 
         let mut order = Vec::new();
-        for _ in 0..3 {
-            order.push(applied.recv().await.unwrap());
+        while let Ok(entry) = applied_rx.try_recv() {
+            order.push(entry);
         }
-        assert_eq!(order, ["blocked", "a", "b"]);
+        assert_eq!(
+            order,
+            [
+                ("job-a".to_owned(), "building"),
+                ("job-a".to_owned(), "stage"),
+                ("job-a".to_owned(), "build_output"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1068,16 +1413,246 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_jobs_own_updates_are_applied_before_its_completion() {
-        let (mut lane, recording) = spawn_lane_with_recorder();
+    async fn a_jobs_completion_is_applied_after_its_build_output_returned() {
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut lane = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: "job-a".into(),
+                blocked_report_kind: Some("build_output"),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
         let (flush_a_tx, flush_a_rx) = oneshot::channel();
         flush_a_tx.send(()).unwrap();
 
-        lane.push(update("job-a")).await;
+        lane.push(build_output_event("job-a")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("build_output starts applying");
         lane.push(completed("job-a", flush_a_rx)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            applied_rx.try_recv().is_err(),
+            "completion must not apply while build_output is still running"
+        );
+
+        gate.notify_one();
         lane.finish().await;
 
-        assert_eq!(recording.applied(), vec!["update job-a", "completed job-a"]);
+        assert_eq!(
+            applied_rx.try_recv().unwrap(),
+            ("job-a".to_owned(), "build_output")
+        );
+        assert_eq!(
+            applied_rx.try_recv().unwrap(),
+            ("job-a".to_owned(), "completed")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_of_one_job_is_applied_while_another_jobs_report_is_still_applying() {
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut lane = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: "job-a".into(),
+                blocked_report_kind: Some("build_output"),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
+
+        lane.push(build_output_event("job-a")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("job-a build_output starts applying");
+        lane.push(stage_job_event("job-b", BuildStage::Build)).await;
+
+        let applied = tokio::time::timeout(Duration::from_secs(1), applied_rx.recv())
+            .await
+            .expect("job-b stage applies while job-a is gated")
+            .unwrap();
+        assert_eq!(applied, ("job-b".to_owned(), "stage"));
+        assert!(
+            applied_rx.try_recv().is_err(),
+            "job-a stays blocked while its gate is closed"
+        );
+
+        gate.notify_one();
+        lane.finish().await;
+        assert_eq!(
+            applied_rx.try_recv().unwrap(),
+            ("job-a".to_owned(), "build_output")
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_of_one_job_apply_in_the_order_they_arrived() {
+        let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
+        let apply_started = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut lane = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: "job-a".into(),
+                blocked_report_kind: Some("building"),
+                apply_started: Arc::clone(&apply_started),
+                gate: Arc::clone(&gate),
+                applied: applied_tx,
+            },
+        );
+        let (flush_a_tx, flush_a_rx) = oneshot::channel();
+        let (flush_b_tx, flush_b_rx) = oneshot::channel();
+        flush_a_tx.send(()).unwrap();
+        flush_b_tx.send(()).unwrap();
+
+        lane.push(building_job_event("job-a")).await;
+        tokio::time::timeout(Duration::from_secs(1), apply_started.notified())
+            .await
+            .expect("job-a building starts applying");
+        lane.push(building_job_event("job-b")).await;
+        lane.push(stage_job_event("job-a", BuildStage::Build)).await;
+        lane.push(stage_job_event("job-b", BuildStage::Build)).await;
+        lane.push(build_output_event("job-a")).await;
+        lane.push(build_output_event("job-b")).await;
+        lane.push(completed("job-a", flush_a_rx)).await;
+        lane.push(completed("job-b", flush_b_rx)).await;
+
+        let mut before_gate = Vec::new();
+        for _ in 0..4 {
+            before_gate.push(
+                tokio::time::timeout(Duration::from_secs(1), applied_rx.recv())
+                    .await
+                    .expect("job-b reports apply while job-a is gated")
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            before_gate,
+            [
+                ("job-b".to_owned(), "building"),
+                ("job-b".to_owned(), "stage"),
+                ("job-b".to_owned(), "build_output"),
+                ("job-b".to_owned(), "completed"),
+            ]
+        );
+        assert!(
+            applied_rx.try_recv().is_err(),
+            "none of job-a's reports apply before its gate opens"
+        );
+
+        gate.notify_one();
+        lane.finish().await;
+
+        let mut after_gate = Vec::new();
+        while let Ok(entry) = applied_rx.try_recv() {
+            after_gate.push(entry);
+        }
+        assert_eq!(
+            after_gate,
+            [
+                ("job-a".to_owned(), "building"),
+                ("job-a".to_owned(), "stage"),
+                ("job-a".to_owned(), "build_output"),
+                ("job-a".to_owned(), "completed"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_more_than_the_queue_bound_is_accepted_while_applies_are_blocked() {
+        let apply_semaphore = Arc::new(Semaphore::new(0));
+        let mut lane = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            SemaphoreWaitApplyJobEvent {
+                apply_semaphore: Arc::clone(&apply_semaphore),
+            },
+        );
+
+        for index in 0..JOB_EVENT_QUEUE {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                lane.push(update(&format!("job-{}", index % 16))),
+            )
+            .await
+            .expect("reports up to the 64-report bound are accepted");
+        }
+
+        {
+            let mut sixty_fifth = std::pin::pin!(lane.push(update("job-0")));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut sixty_fifth)
+                    .await
+                    .is_err(),
+                "the 65th report waits while 64 reports are queued or applying"
+            );
+
+            apply_semaphore.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(1), &mut sixty_fifth)
+                .await
+                .expect("opening one gate admits one waiting report");
+        }
+        {
+            let mut sixty_sixth = std::pin::pin!(lane.push(update("job-1")));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut sixty_sixth)
+                    .await
+                    .is_err(),
+                "opening one gate admits no more than one report"
+            );
+
+            apply_semaphore.add_permits(80);
+            sixty_sixth.await;
+        }
+        for index in 66..80 {
+            lane.push(update(&format!("job-{}", index % 16))).await;
+        }
+        lane.finish().await;
+    }
+
+    #[tokio::test]
+    async fn report_lane_wait_ms_is_recorded_per_kind() {
+        let count_for = |kind: &str| -> i64 {
+            STATS
+                .snapshot()
+                .into_iter()
+                .filter(|(key, _)| key.metric == REPORT_LANE_WAIT_MS && key.label == kind)
+                .map(|(_, agg)| agg.count)
+                .sum()
+        };
+        let stage_before = count_for("stage");
+        let output_before = count_for("build_output");
+        let (applied_tx, _applied_rx) = mpsc::unbounded_channel();
+        let mut lane = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            BlockingApplyRecorder {
+                blocking_job_id: String::new(),
+                blocked_report_kind: None,
+                apply_started: Arc::new(Notify::new()),
+                gate: Arc::new(Notify::new()),
+                applied: applied_tx,
+            },
+        );
+
+        lane.push(stage_job_event("job-a", BuildStage::Build)).await;
+        lane.push(build_output_event("job-a")).await;
+        lane.finish().await;
+
+        assert!(count_for("stage") > stage_before);
+        assert!(count_for("build_output") > output_before);
     }
 
     #[tokio::test]
@@ -1090,7 +1665,11 @@ mod tests {
 
         events.finish().await;
 
-        assert_eq!(applied.try_recv().unwrap(), "blocked");
-        assert_eq!(applied.try_recv().unwrap(), "failed");
+        let mut got = Vec::new();
+        while let Ok(job_id) = applied.try_recv() {
+            got.push(job_id);
+        }
+        got.sort();
+        assert_eq!(got, ["blocked", "failed"]);
     }
 }

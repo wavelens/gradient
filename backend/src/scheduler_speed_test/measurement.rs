@@ -39,6 +39,7 @@ const TOP_STATEMENT_LIMIT: usize = 40;
 const SHOWN_QUERY_CHARACTERS: usize = 200;
 const STEADY_RATE_LOWER_MARK: usize = 10;
 const STEADY_RATE_UPPER_MARK: usize = 90;
+const REPORT_LANE_WAIT_MS: &str = "proto.report_lane_wait_ms";
 
 gradient_db::sql! {
     TRANSACTION_COMMIT_COUNT = "SELECT xact_commit::bigint AS transactions \
@@ -143,6 +144,11 @@ pub(crate) struct RunObservation {
     pub last_derivation_record_transaction_finished_at: Option<Instant>,
 }
 
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub(crate) struct ReportKindQueueWait {
+    pub queue_wait_ms: BTreeMap<String, SampleCountSumMax>,
+}
+
 #[derive(Serialize, Default)]
 pub(crate) struct PhaseMeasurement {
     pub phase_wall_time_ms: u128,
@@ -153,6 +159,7 @@ pub(crate) struct PhaseMeasurement {
     pub pass_ms_by_part: BTreeMap<String, SampleCountSumMax>,
     pub fill_ms_by_part: BTreeMap<String, SampleCountSumMax>,
     pub dispatch_milliseconds_by_step: BTreeMap<String, SampleCountSumMax>,
+    pub report_lane: ReportKindQueueWait,
     pub queued_builds: u64,
     pub statement_execution_ms: f64,
     pub sql_statement_count: i64,
@@ -651,6 +658,9 @@ fn phase_measurement_from_bounds(
         pass_ms_by_part: deltas(SCHEDULER_DISPATCH_PASS_MS),
         fill_ms_by_part: deltas(SCHEDULER_FILL_PART_MS),
         dispatch_milliseconds_by_step: deltas(DISPATCH_MS),
+        report_lane: ReportKindQueueWait {
+            queue_wait_ms: deltas(REPORT_LANE_WAIT_MS),
+        },
         queued_builds: round_build_count_sum(
             deltas(ADMITTED_BUILDS)
                 .values()
@@ -1081,6 +1091,7 @@ mod tests {
             "pass_ms_by_part",
             "fill_ms_by_part",
             "dispatch_milliseconds_by_step",
+            "report_lane",
             "queued_builds",
             "statement_execution_ms",
             "sql_statement_count",
@@ -1088,6 +1099,10 @@ mod tests {
         ]);
         for phase in ["startup", "chain", "wide"] {
             assert_eq!(keys(&json["phase_measurements"][phase]), phase_keys);
+            assert_eq!(
+                keys(&json["phase_measurements"][phase]["report_lane"]),
+                BTreeSet::from(["queue_wait_ms"])
+            );
         }
         assert_eq!(
             keys(&json["latency_percentiles"]),
@@ -1163,5 +1178,40 @@ mod tests {
         completions.insert(0, start);
         let rate = steady_build_rate(&completions);
         assert!((900.0..1100.0).contains(&rate), "{rate}");
+    }
+
+    #[test]
+    fn phase_measurement_reads_report_lane_wait_by_kind() {
+        let total = |sample_count, sample_sum, max_value| SampleCountSumMax {
+            sample_count,
+            sample_sum,
+            max_value,
+        };
+        let stage_key = (REPORT_LANE_WAIT_MS, "stage".to_owned());
+        let output_key = (REPORT_LANE_WAIT_MS, "build_output".to_owned());
+        let started_at = Instant::now();
+        let start = PhaseBoundarySnapshot {
+            happened_at: started_at,
+            metric_totals: MetricTotals::from([(stage_key.clone(), total(1, 2.0, 2.0))]),
+            database_counters: DatabaseCounters::default(),
+        };
+        let end = PhaseBoundarySnapshot {
+            happened_at: started_at + Duration::from_secs(1),
+            metric_totals: MetricTotals::from([
+                (stage_key, total(5, 14.0, 4.0)),
+                (output_key, total(3, 30.0, 15.0)),
+            ]),
+            database_counters: DatabaseCounters::default(),
+        };
+        let measurement = phase_measurement_from_bounds(&start, &end, &[]);
+        assert_eq!(
+            measurement.report_lane,
+            ReportKindQueueWait {
+                queue_wait_ms: BTreeMap::from([
+                    ("build_output".to_owned(), total(3, 30.0, 15.0)),
+                    ("stage".to_owned(), total(4, 12.0, 4.0)),
+                ]),
+            }
+        );
     }
 }

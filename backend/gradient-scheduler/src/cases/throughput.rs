@@ -1270,3 +1270,130 @@ async fn five_thousand_startable_builds_are_enqueued_in_chunks_each_after_its_re
         .expect("the graph writer stamps every queued build");
     case.finish().await;
 }
+
+fn extract_derivation_and_hash(assignment: &Assignment) -> (String, String) {
+    let Job::Build(build) = &assignment.job else {
+        panic!("a build job, got {:?}", assignment.job);
+    };
+    let drv = build
+        .build
+        .drv_path
+        .trim_start_matches("/nix/store/")
+        .to_owned();
+    let hash = build.build.outputs[0]
+        .path
+        .trim_start_matches("/nix/store/")
+        .split_once('-')
+        .map_or_else(String::new, |(hash, _)| hash.to_owned());
+    (drv, hash)
+}
+
+#[tokio::test]
+async fn a_slow_output_commit_of_one_build_does_not_delay_the_stage_of_another_on_the_same_worker()
+{
+    use gradient_entity::build::BuildStatus;
+    use gradient_entity::dispatched_job::DispatchedJobOutcome;
+    use gradient_util::telemetry::metric;
+    use gradient_wire::types::BuildStage;
+    use sea_orm::TransactionTrait;
+
+    let case = SchedulerCase::start(ready_builds(shape(), EvaluationId::now_v7(), 4)).await;
+    case.connect(BUILD_WORKER, w_all().slots(4)).await;
+    case.admit_startable_moves().await;
+    let mut assignments = Vec::new();
+    for _ in 0..4 {
+        assignments.push(
+            case.request_job(BUILD_WORKER, JobKind::Build)
+                .await
+                .expect("the worker takes each of the four builds"),
+        );
+    }
+    for assignment in &assignments {
+        case.report_building(BUILD_WORKER, assignment.job_id())
+            .await;
+    }
+
+    let output_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause build output commit");
+    output_pause
+        .execute_unprepared("LOCK TABLE derivation_output IN SHARE MODE")
+        .await
+        .expect("derivation_output table has a lock");
+    let enter_stage_before = super::count_of(
+        case.scheduler.minute_stats,
+        metric::SCHEDULER_MESSAGE_MS,
+        "EnterStage",
+    );
+    let first_output_committed = AtomicBool::new(false);
+    let first_output = async {
+        case.report_build_output(
+            BUILD_WORKER,
+            assignments[0].job_id(),
+            instant_outputs(&assignments[0]),
+            false,
+            None,
+        )
+        .await;
+        first_output_committed.store(true, Ordering::SeqCst);
+    };
+    let second_stage_while_paused = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            case.enter_stage(BUILD_WORKER, assignments[1].job_id(), BuildStage::Build),
+        )
+        .await
+        .expect("the second build's Build stage applies while the first output commit is paused");
+        let paused = !first_output_committed.load(Ordering::SeqCst);
+        let enter_stage_during_pause = super::count_of(
+            case.scheduler.minute_stats,
+            metric::SCHEDULER_MESSAGE_MS,
+            "EnterStage",
+        );
+        output_pause
+            .rollback()
+            .await
+            .expect("derivation_output lock released");
+        (paused, enter_stage_during_pause)
+    };
+    let ((), (paused, enter_stage_during_pause)) =
+        tokio::join!(first_output, second_stage_while_paused);
+    assert!(paused, "the first build output commit waited for the pause");
+    assert!(
+        enter_stage_during_pause > enter_stage_before,
+        "the second build entered Build while the first build output commit was paused"
+    );
+
+    for assignment in &assignments[1..] {
+        case.report_build_output(
+            BUILD_WORKER,
+            assignment.job_id(),
+            instant_outputs(assignment),
+            false,
+            None,
+        )
+        .await;
+    }
+    for assignment in &assignments {
+        let (drv, hash) = extract_derivation_and_hash(assignment);
+        case.commit_nar(output_nar(&drv, &hash)).await;
+        case.complete(
+            BUILD_WORKER,
+            assignment.job_id(),
+            assignment.assignment_id(),
+            Vec::new(),
+            0,
+        )
+        .await;
+        assert_eq!(case.sb(&drv).await.status, BuildStatus::Completed);
+        let dispatches = case.assignments(assignment.job_id()).await;
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].outcome, Some(DispatchedJobOutcome::Completed));
+    }
+
+    case.finish().await;
+}
