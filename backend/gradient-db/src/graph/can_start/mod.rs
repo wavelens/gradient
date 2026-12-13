@@ -11,7 +11,8 @@
 //! `blocking_deps` must not get a `CHECK (blocking_deps >= 0)` constraint.
 //! A ripple is passing through intermediate values inside its own transaction.
 //!
-//! Fetchable dependencies still block every parent with an ID above ``last_unblocked_parent_id`` and a single transaction can move that position by at most ``MAX_PARENT_EDGES_PER_UNBLOCK`` edges.
+//! Fetchable dependencies still block every parent with an ID above `last_unblocked_parent_id`
+//! and a single transaction can move that position by at most `MAX_PARENT_EDGES_PER_UNBLOCK` edges.
 
 mod early;
 mod fetchable;
