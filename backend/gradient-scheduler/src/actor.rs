@@ -46,23 +46,21 @@ fn should_send_demand(last_sent: u32, ready: u32) -> bool {
             || u64::from(ready.abs_diff(last_sent)) * 4 >= u64::from(last_sent))
 }
 
-fn remove_uploading_outputs_from_closure(
-    rows: &[ClosureQueryRow],
-    build: DerivationId,
+fn group_rows_by_build_without_uploads(
+    rows: Vec<ClosureQueryRow>,
     uncommitted_input_paths: &[String],
-) -> Vec<ClosureQueryRow> {
-    let uploading_output_basenames: HashSet<&str> = uncommitted_input_paths
+) -> HashMap<DerivationId, Vec<ClosureQueryRow>> {
+    let uploading_outputs: HashSet<(&str, &str)> = uncommitted_input_paths
         .iter()
-        .filter_map(|path| path.rsplit('/').next())
+        .filter_map(|path| path.rsplit('/').next()?.split_once('-'))
         .collect();
-    rows.iter()
-        .filter(|row| {
-            row.build == build
-                && !uploading_output_basenames
-                    .contains(format!("{}-{}", row.hash, row.name).as_str())
-        })
-        .cloned()
-        .collect()
+    let mut rows_by_build: HashMap<DerivationId, Vec<ClosureQueryRow>> = HashMap::new();
+    for row in rows {
+        if !uploading_outputs.contains(&(row.hash.as_str(), row.name.as_str())) {
+            rows_by_build.entry(row.build).or_default().push(row);
+        }
+    }
+    rows_by_build
 }
 
 fn estimated_end_instant(slot_busy_seconds: Option<f64>) -> Option<Instant> {
@@ -1353,12 +1351,14 @@ impl SchedulerCore {
         &mut self,
         reporting_worker: &str,
         parents: Vec<ParentWithPendingInput>,
-        parent_input_closures: &[ClosureQueryRow],
+        parent_input_closures: Vec<ClosureQueryRow>,
         parent_build_jobs: Vec<(String, PendingBuildJob)>,
         uncommitted_input_paths: &[String],
     ) {
         let mut parent_build_jobs: HashMap<String, PendingBuildJob> =
             parent_build_jobs.into_iter().collect();
+        let mut input_closure_rows_by_build =
+            group_rows_by_build_without_uploads(parent_input_closures, uncommitted_input_paths);
         let mut handled_derivation_ids = HashSet::new();
         for parent in parents {
             if !handled_derivation_ids.insert(parent.derivation) {
@@ -1393,11 +1393,9 @@ impl SchedulerCore {
                 project_id: job.project_id(),
                 assignment_record: record,
                 pending: job,
-                input_closure_rows: remove_uploading_outputs_from_closure(
-                    parent_input_closures,
-                    parent.derivation,
-                    uncommitted_input_paths,
-                ),
+                input_closure_rows: input_closure_rows_by_build
+                    .remove(&parent.derivation)
+                    .unwrap_or_default(),
                 assignment_kind: DispatchAction::UncommittedInputAssignment {
                     uncommitted_input_paths: uncommitted_input_paths.to_vec(),
                 },
@@ -1424,7 +1422,8 @@ impl SchedulerCore {
     ) -> Option<(String, AssignmentRecord, WorkerJobScore)> {
         let instance = Arc::clone(&self.latest_instance_snapshot);
         let build_slot_kind = crate::cluster::SlotKind::from(&JobKind::Build);
-        self.pool
+        let free_workers: Vec<String> = self
+            .pool
             .all_workers()
             .into_iter()
             .filter(|worker| {
@@ -1436,29 +1435,37 @@ impl SchedulerCore {
                         .as_ref()
                         .is_some_and(|held| held.holds(&worker.id, build_slot_kind))
             })
-            .filter_map(|worker| {
-                let (authorized, caps) = self.auth_and_caps(&worker.id);
-                if !visible_to(job, &authorized, caps.as_ref()) {
-                    return None;
-                }
-                let (record, score) = self.tracker.score_job_without_reservation(
-                    &worker.id,
-                    caps.as_ref(),
-                    self.pool.worker_local_store_bloom_filter(&worker.id),
-                    job_id,
-                    job,
-                    &*self.policy,
-                    &instance,
-                )?;
-                Some((worker.id, record, score))
-            })
+            .map(|worker| worker.id)
+            .collect();
+        let score_on = |worker: &String| {
+            let (authorized, caps) = self.auth_and_caps(worker);
+            if !visible_to(job, &authorized, caps.as_ref()) {
+                return None;
+            }
+            let (record, score) = self.tracker.score_job_without_reservation(
+                worker,
+                caps.as_ref(),
+                self.pool.worker_local_store_bloom_filter(worker),
+                job_id,
+                job,
+                &*self.policy,
+                &instance,
+            )?;
+            Some((worker.clone(), record, score))
+        };
+        if let Some(reporting) = free_workers
+            .iter()
+            .find(|worker| *worker == reporting_worker)
+            && let Some(picked) = score_on(reporting)
+        {
+            return Some(picked);
+        }
+        free_workers
+            .iter()
+            .filter(|worker| *worker != reporting_worker)
+            .filter_map(score_on)
             .min_by_key(|(worker, _, score)| {
-                (
-                    worker != reporting_worker,
-                    score.missing_nar_size,
-                    score.missing_count,
-                    worker.clone(),
-                )
+                (score.missing_nar_size, score.missing_count, worker.clone())
             })
     }
 
@@ -3035,7 +3042,7 @@ impl CoreActor {
             } => core.assign_during_upload(
                 &reporting_worker,
                 parents,
-                &parent_input_closures,
+                parent_input_closures,
                 parent_build_jobs,
                 &uncommitted_input_paths,
             ),
@@ -4115,7 +4122,7 @@ mod tests {
         core.assign_during_upload(
             "w1",
             vec![parent(first), parent(second)],
-            &[],
+            Vec::new(),
             vec![job_of(first), job_of(second)],
             &[],
         );
