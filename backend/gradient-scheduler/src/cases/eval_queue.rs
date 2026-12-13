@@ -31,6 +31,7 @@ use super::{
     w_network, w_network_eval, w_network_secrets, with_attr, with_output, with_references,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use std::time::Duration;
 
 const SSH_REPOSITORY: &str = "git+ssh://git@example.invalid/repo.git";
 const HTTPS_REPOSITORY_URL_WITH_STORED_PROJECT_CREDENTIAL: &str =
@@ -2113,6 +2114,75 @@ async fn unstick_after_waiting_refresh_budget_keeps_waiting_reason() {
         "after 2: sb(A).status"
     );
     case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q28_an_evaluation_held_for_its_leaving_worker_waits_only_after_the_hold() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 1
+    })
+    .await;
+    case.connect_reclaiming(W1, w_all()).await;
+    evaluating_derivations_on(&case, W1, e1).await;
+    case.disconnect(W1).await;
+
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::EvaluatingDerivation, None),
+        "after 1: the held evaluation is not parked"
+    );
+    case.check("step 1").await;
+
+    case.requeue_unreclaimed_after(Duration::from_secs(2)).await;
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (
+            EvaluationStatus::Waiting,
+            Some(WaitingReason::eval_workers(EvalCapability::Eval, 0)),
+        ),
+        "after 2: the evaluation waits for an eval worker"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn q28b_a_worker_that_returns_within_the_hold_reclaims_its_evaluation() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 1
+    })
+    .await;
+    case.connect_reclaiming(W1, w_all()).await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    case.disconnect(W1).await;
+    case.refresh_waiting_state().await;
+
+    case.connect_reclaiming(W1, w_all()).await;
+    let reclaimed = case.reclaim(W1, &[assignment]).await;
+    assert_eq!(
+        reclaimed
+            .reattached
+            .iter()
+            .map(|job| (job.job_id.clone(), job.assignment_id))
+            .collect::<Vec<_>>(),
+        vec![(key.clone(), assignment)],
+        "after 1: W1 reclaims the eval job"
+    );
+    case.refresh_waiting_state().await;
+    assert_eq!(
+        waiting_state(&case, e1).await,
+        (EvaluationStatus::EvaluatingDerivation, None),
+        "after 1: the evaluation keeps evaluating"
+    );
+    case.check("step 1").await;
 
     case.finish().await;
 }

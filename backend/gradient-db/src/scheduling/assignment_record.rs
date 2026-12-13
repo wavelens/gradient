@@ -76,6 +76,19 @@ pub fn no_open_assignment_predicate(job_key_sql: &str) -> String {
     )
 }
 
+pub fn eval_dispatch_open_or_completed_sql(evaluation_id_expr: &str) -> String {
+    let key = eval_job_key_sql(evaluation_id_expr);
+    format!(
+        "(EXISTS (SELECT 1 FROM dispatched_job WHERE dispatched_job.job_id = {key} \
+         AND dispatched_job.finished_at IS NULL AND {live}) \
+         OR EXISTS (SELECT 1 FROM (SELECT latest.outcome FROM dispatched_job latest \
+         WHERE latest.job_id = {key} ORDER BY latest.dispatched_at DESC LIMIT 1) last_dispatch \
+         WHERE last_dispatch.outcome = {completed}))",
+        live = job_is_live_sql(),
+        completed = i16::from(DispatchedJobOutcome::Completed),
+    )
+}
+
 pub fn job_is_live_sql() -> &'static str {
     "EXISTS (SELECT 1 FROM worker_connection wc \
      WHERE wc.id = \"dispatched_job\".\"worker_connection\" \

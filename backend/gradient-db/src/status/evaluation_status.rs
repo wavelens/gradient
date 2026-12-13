@@ -14,7 +14,9 @@ use gradient_entity::transition::Transition;
 use gradient_types::events::EventBus;
 use gradient_types::*;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, UpdateMany};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, UpdateMany,
+};
 use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,45 @@ pub async fn stamp_superseded_by_on_aborted_evaluations<C: ConnectionTrait>(
         .exec(db)
         .await?;
     Ok(())
+}
+
+fn running_evaluations_with_job_may_finish_sql() -> String {
+    format!(
+        "SELECT evaluation.*, {can_finish} AS eval_job_can_finish FROM evaluation \
+         WHERE evaluation.status IN ({running}) ORDER BY evaluation.id",
+        can_finish = crate::scheduling::assignment_record::eval_dispatch_open_or_completed_sql(
+            r#""evaluation"."id""#
+        ),
+        running = crate::sql::status::eval_in(&[
+            EvaluationStatus::Queued,
+            EvaluationStatus::Fetching,
+            EvaluationStatus::EvaluatingFlake,
+            EvaluationStatus::EvaluatingDerivation,
+            EvaluationStatus::Building,
+            EvaluationStatus::Waiting,
+        ]),
+    )
+}
+
+crate::sql_fn! {
+    RUNNING_EVALUATIONS_WITH_JOB_MAY_FINISH = running_evaluations_with_job_may_finish_sql,
+        params = [],
+        tier = Sweep;
+}
+
+pub async fn load_running_evaluations_with_job_can_finish<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<(MEvaluation, bool)>, DbErr> {
+    db.query_all_raw(RUNNING_EVALUATIONS_WITH_JOB_MAY_FINISH.stmt())
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                MEvaluation::from_query_result(row, "")?,
+                row.try_get("", "eval_job_can_finish")?,
+            ))
+        })
+        .collect()
 }
 
 pub async fn update_evaluation_status(

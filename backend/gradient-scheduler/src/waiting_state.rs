@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use gradient_db::status::update_evaluation_status;
+use gradient_db::status::{load_running_evaluations_with_job_can_finish, update_evaluation_status};
 use gradient_db::{DbContext, WorkerDb, database_error_kind_text_and_sqlstate_for_warning_log};
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::{EvaluationKind, EvaluationStatus};
@@ -21,8 +21,7 @@ use gradient_types::events::worker_demand::WorkerDemand;
 use gradient_types::input::check_repository_url_is_ssh;
 use gradient_types::*;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait, Value,
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait, Value,
 };
 use tracing::{debug, error, info, warn};
 
@@ -177,19 +176,21 @@ impl WaitingRefresh<'_> {
             .await
             .context("fold evaluation shared build deltas")?;
 
-        let evals = EEvaluation::find()
-            .filter(CEvaluation::Status.is_in(vec![
-                EvaluationStatus::Queued,
-                EvaluationStatus::Fetching,
-                EvaluationStatus::EvaluatingFlake,
-                EvaluationStatus::EvaluatingDerivation,
-                EvaluationStatus::Building,
-                EvaluationStatus::Waiting,
-            ]))
-            .order_by_asc(CEvaluation::Id)
-            .all(&self.db.worker_db)
-            .await
-            .context("fetch in-flight evaluations")?;
+        let (evals, unfinished_eval_ids) =
+            load_running_evaluations_with_job_can_finish(&self.db.worker_db)
+                .await
+                .context("fetch in-flight evaluations")?
+                .into_iter()
+                .fold(
+                    (Vec::new(), HashSet::new()),
+                    |(mut evals, mut can_finish), (eval, eval_job_can_finish)| {
+                        if eval_job_can_finish {
+                            can_finish.insert(eval.id);
+                        }
+                        evals.push(eval);
+                        (evals, can_finish)
+                    },
+                );
         if evals.is_empty() {
             return Ok(Vec::new());
         }
@@ -241,6 +242,7 @@ impl WaitingRefresh<'_> {
             workers,
             tasks,
             counters,
+            unfinished_eval_ids,
             now: gradient_types::now(),
             caps_by_project: HashMap::new(),
             has_writable_cache_by_project: HashMap::new(),
@@ -303,6 +305,7 @@ impl WaitingRefresh<'_> {
             .entry(project)
             .or_insert_with(|| project_worker_caps(workers, project))
             .as_slice();
+        let eval_job_can_finish = pass.unfinished_eval_ids.contains(&eval.id);
 
         if eval.status == EvaluationStatus::Waiting
             && matches!(reason, Some(WaitingReason::CacheStorageFull))
@@ -316,6 +319,7 @@ impl WaitingRefresh<'_> {
                 reason.as_ref(),
                 project,
                 project_workers,
+                eval_job_can_finish,
                 &mut pass.has_writable_cache_by_project,
             )
             .await?;
@@ -353,6 +357,7 @@ impl WaitingRefresh<'_> {
                     eval.status,
                     check_repository_url_is_ssh(&eval.repository),
                     project_workers,
+                    eval_job_can_finish,
                 ),
                 EvaluationStatus::Building => {
                     match self
@@ -428,6 +433,7 @@ impl WaitingRefresh<'_> {
         reason: Option<&WaitingReason>,
         project: Option<ProjectId>,
         workers: ProjectWorkerCounts,
+        eval_job_can_finish: bool,
         has_writable_cache_by_project: &mut HashMap<ProjectId, bool>,
     ) -> Result<Option<(EvaluationStatus, Option<WaitingReason>)>> {
         let parked_for_cache = matches!(reason, Some(WaitingReason::NoCache));
@@ -466,6 +472,7 @@ impl WaitingRefresh<'_> {
                     EvaluationStatus::Queued,
                     check_repository_url_is_ssh(&eval.repository),
                     workers,
+                    eval_job_can_finish,
                 )
                 .unwrap_or((EvaluationStatus::Queued, None)),
             ),
@@ -538,6 +545,7 @@ struct WaitingRefreshPassSharedInputs<'a> {
     workers: &'a [WorkerInfo],
     tasks: EvalTasks,
     counters: HashMap<EvaluationId, EvalCounters>,
+    unfinished_eval_ids: HashSet<EvaluationId>,
     now: chrono::NaiveDateTime,
     caps_by_project: HashMap<Option<ProjectId>, Vec<BuildWorkerCaps>>,
     has_writable_cache_by_project: HashMap<ProjectId, bool>,
@@ -1065,9 +1073,10 @@ fn decide_pre_build_target(
     current: EvaluationStatus,
     ssh_repository: bool,
     workers: ProjectWorkerCounts,
+    eval_job_can_finish: bool,
 ) -> Option<(EvaluationStatus, Option<WaitingReason>)> {
     let capability = pre_build_capability(kind, current, ssh_repository)?;
-    if workers.provide(capability) {
+    if workers.provide(capability) || eval_job_can_finish {
         return None;
     }
 
@@ -1317,6 +1326,7 @@ pub(crate) mod tests {
             EvaluationStatus::Queued,
             false,
             ProjectWorkerCounts::of(&workers, Some(own)),
+            false,
         )
         .expect("a project without its own eval worker must stall");
         assert_eq!(target, EvaluationStatus::Waiting);
@@ -1350,6 +1360,7 @@ pub(crate) mod tests {
             EvaluationStatus::Queued,
             false,
             counts(0, 1, 3),
+            false,
         )
         .expect("stall must produce a transition");
         assert_eq!(target, EvaluationStatus::Waiting);
@@ -1359,12 +1370,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_evaluation_whose_eval_job_can_still_finish_stays_without_eval_workers() {
+        let decide = |eval_job_can_finish| {
+            decide_pre_build_target(
+                EvaluationKind::Normal,
+                EvaluationStatus::EvaluatingDerivation,
+                false,
+                counts(0, 0, 0),
+                eval_job_can_finish,
+            )
+        };
+        assert!(decide(true).is_none());
+        let (target, reason) = decide(false).expect("no worker and no eval job parks");
+        assert_eq!(target, EvaluationStatus::Waiting);
+        assert_eq!(
+            eval_workers_view(&reason.expect("park carries a reason")),
+            (EvalCapability::Eval, 0)
+        );
+    }
+
+    #[test]
     fn pre_build_target_fetching_without_network_waits_for_network() {
         let (target, reason) = decide_pre_build_target(
             EvaluationKind::Normal,
             EvaluationStatus::Fetching,
             false,
             counts(2, 0, 2),
+            false,
         )
         .expect("stall must produce a transition");
         assert_eq!(target, EvaluationStatus::Waiting);
@@ -1384,6 +1416,7 @@ pub(crate) mod tests {
             EvaluationStatus::Fetching,
             true,
             workers,
+            false,
         )
         .expect("an ssh repository needs a worker with secrets");
         assert_eq!(
@@ -1396,6 +1429,7 @@ pub(crate) mod tests {
                 EvaluationStatus::Fetching,
                 false,
                 workers,
+                false,
             )
             .is_none(),
             "a public repository needs only network"
@@ -1411,8 +1445,14 @@ pub(crate) mod tests {
             EvaluationStatus::Queued,
         ] {
             assert!(
-                decide_pre_build_target(EvaluationKind::Normal, status, false, counts(1, 1, 1))
-                    .is_none(),
+                decide_pre_build_target(
+                    EvaluationKind::Normal,
+                    status,
+                    false,
+                    counts(1, 1, 1),
+                    false
+                )
+                .is_none(),
                 "{status:?} with capable workers must be left alone"
             );
         }
@@ -1425,7 +1465,8 @@ pub(crate) mod tests {
                 EvaluationKind::Ssh,
                 EvaluationStatus::EvaluatingDerivation,
                 false,
-                counts(0, 0, 0)
+                counts(0, 0, 0),
+                false
             )
             .is_none()
         );
@@ -1438,7 +1479,8 @@ pub(crate) mod tests {
                 EvaluationKind::Normal,
                 EvaluationStatus::Waiting,
                 false,
-                counts(0, 0, 0)
+                counts(0, 0, 0),
+                false
             )
             .is_none()
         );
@@ -1447,7 +1489,8 @@ pub(crate) mod tests {
                 EvaluationKind::Normal,
                 EvaluationStatus::Waiting,
                 false,
-                counts(2, 2, 2)
+                counts(2, 2, 2),
+                false
             )
             .is_none()
         );
