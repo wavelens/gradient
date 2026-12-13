@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
-use gradient_wire::types::{BuildOutput, BuildSpec, Job, JobKind, JobUpdateKind, UploadedNar};
+use gradient_wire::types::{
+    BuildOutput, BuildSpec, BuildStage, Job, JobKind, JobUpdateKind, UploadedNar,
+};
 use gradient_worker_client::nar::{NarSource, read_compress_nar};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -307,6 +309,10 @@ async fn run_build_job(
         build_id: build.build_id.clone(),
     }))
     .await?;
+    peer.send(update(JobUpdateKind::Stage(BuildStage::Prefetch)))
+        .await?;
+    peer.send(update(JobUpdateKind::Stage(BuildStage::Build)))
+        .await?;
     tokio::time::sleep(BUILD_DURATION).await;
     peer.send(update(JobUpdateKind::BuildOutput {
         build_id: build.build_id.clone(),
@@ -319,6 +325,8 @@ async fn run_build_job(
         substituted: false,
     }))
     .await?;
+    peer.send(update(JobUpdateKind::Stage(BuildStage::Upload)))
+        .await?;
     let rejected = peer
         .upload_outputs(
             &assignment.job_id,
