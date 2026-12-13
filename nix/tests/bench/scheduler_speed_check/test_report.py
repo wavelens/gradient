@@ -69,8 +69,9 @@ def passing_run(builds):
     return run
 
 
-def with_statement(run, query, calls, shared_buffer_hits, total_ms=100.0):
-    statement = {"query": query, "calls": calls, "total_ms": total_ms, "row_count": calls,
+def with_statement(run, query, calls, shared_buffer_hits, total_ms=100.0, row_count=None):
+    statement = {"query": query, "calls": calls, "total_ms": total_ms,
+                 "row_count": calls if row_count is None else row_count,
                  "shared_buffer_hits": shared_buffer_hits}
     run["all_statements"].append(statement)
     return run
@@ -191,23 +192,25 @@ class CompareSpeedRunsTest(unittest.TestCase):
         large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=10000)
         code, lines = compare(small, large)
         self.assertEqual(code, 1)
-        self.assertIn("c4 FAIL 10.00 3 q", lines)
+        self.assertIn("2000-20000 c4 FAIL 10.00 2 q", lines)
+        self.assertIn("2000-20000 c4 10.00 per call q", lines)
 
     def test_compare_passes_flat_writer_time(self):
         code, lines = compare(passing_run(2_000), passing_run(20_000))
         self.assertEqual(code, 0, lines)
-        self.assertTrue(any(line.startswith("c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
 
     def test_compare_fails_below_one_hundred_builds_per_second(self):
         large = passing_run(20_000)
         large["phase_measurements"]["wide"]["builds_per_second"] = 28.9
         code, lines = compare(passing_run(2_000), large)
         self.assertEqual(code, 1)
-        self.assertTrue(any(line.startswith("b1 FAIL 28.9 100") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 b1 FAIL 28.9 100") for line in lines), lines)
 
     def test_compare_prints_every_exit_target(self):
         _, lines = compare(passing_run(2_000), passing_run(20_000))
-        self.assertEqual(sorted({line.split()[0] for line in lines}),
+        self.assertTrue(all(line.startswith("2000-20000 ") for line in lines), lines)
+        self.assertEqual(sorted({line.split()[1] for line in lines}),
                          ["a", "b1", "b2", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f"])
 
     def test_per_build_values_divide_phase_sums(self):
@@ -222,18 +225,18 @@ class CompareSpeedRunsTest(unittest.TestCase):
         large = passing_run(20_000)
         large["phase_measurements"]["chain"]["pass_ms_by_part"]["timer"] = metric(400.0, max_value=300.0)
         _, lines = compare(passing_run(2_000), large)
-        self.assertTrue(any(line.startswith("d1 FAIL 300.0 250 timer pass p95") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 d1 FAIL 300.0 250 timer pass p95") for line in lines), lines)
         large["phase_measurements"]["chain"]["pass_ms_by_part"]["timer"]["percentile_95"] = 120.0
         _, lines = compare(passing_run(2_000), large)
-        self.assertTrue(any(line.startswith("d1 PASS 120.0 250 timer pass p95") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 d1 PASS 120.0 250 timer pass p95") for line in lines), lines)
 
     def test_compare_fails_a_timer_pass_p95_that_more_than_doubles(self):
         large = passing_run(20_000)
         large["phase_measurements"]["wide"]["pass_ms_by_part"]["timer"] = metric(240.0)
         code, lines = compare(passing_run(2_000), large)
         self.assertEqual(code, 1)
-        self.assertTrue(any(line.startswith("d1 PASS 240.0 250") for line in lines), lines)
-        self.assertTrue(any(line.startswith("d1 FAIL 2.40 2 timer pass p95 ratio") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 d1 PASS 240.0 250") for line in lines), lines)
+        self.assertTrue(any(line.startswith("2000-20000 d1 FAIL 2.40 2 timer pass p95 ratio") for line in lines), lines)
 
     def test_compare_skips_the_ci_wall_target_outside_the_test_profile(self):
         small, large = passing_run(2_000), passing_run(20_000)
@@ -242,14 +245,15 @@ class CompareSpeedRunsTest(unittest.TestCase):
         large["wall_ms"] = 10**9
         code, lines = compare(small, large)
         self.assertEqual(code, 0, lines)
-        self.assertIn("a SKIP (profile speed-run-test)", lines)
+        self.assertIn("2000-20000 a SKIP (profile speed-run-test)", lines)
 
     def test_compare_fails_a_wide_phase_without_builds(self):
         large = passing_run(20_000)
         large["phase_measurements"]["wide"].update(completed_builds=0, queued_builds=0)
         code, lines = compare(passing_run(2_000), large)
         self.assertEqual(code, 1)
-        for prefix in ["b2 FAIL none 10 ", "b2 FAIL none 5 admission", "c1 FAIL none 1.25", "c3 FAIL none 60"]:
+        for prefix in ["2000-20000 b2 FAIL none 10 ", "2000-20000 b2 FAIL none 5 admission",
+                       "2000-20000 c1 FAIL none 1.25", "2000-20000 c3 FAIL none 60"]:
             self.assertTrue(any(line.startswith(prefix) for line in lines), (prefix, lines))
 
     def test_compare_ignores_a_statement_under_one_percent_of_statement_time(self):
@@ -263,13 +267,66 @@ class CompareSpeedRunsTest(unittest.TestCase):
         large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=20_000)
         code, lines = compare(passing_run(2_000), large)
         self.assertEqual(code, 1)
-        self.assertIn("c4 FAIL new 3 q", lines)
+        self.assertIn("2000-20000 c4 FAIL new 2 q", lines)
 
     def test_compare_skips_a_new_statement_with_few_buffer_hits_per_call(self):
         large = with_statement(passing_run(20_000), "q", calls=10, shared_buffer_hits=5_000)
         code, lines = compare(passing_run(2_000), large)
         self.assertEqual(code, 0, lines)
         self.assertFalse(any(line.endswith(" q") for line in lines), lines)
+
+    def test_c4_is_judged_per_returned_row(self):
+        small = with_statement(passing_run(2_000), "q_linear", calls=10, shared_buffer_hits=1_000, row_count=10)
+        large = with_statement(passing_run(20_000), "q_linear", calls=10, shared_buffer_hits=10_000, row_count=100)
+        with_statement(small, "DO $$ BEGIN ANALYZE derivation; END $$", calls=1, shared_buffer_hits=100,
+                       total_ms=100.0, row_count=0)
+        with_statement(large, "DO $$ BEGIN ANALYZE derivation; END $$", calls=1, shared_buffer_hits=50_000,
+                       total_ms=500.0, row_count=0)
+        code, lines = compare(small, large)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(any(line.startswith("2000-20000 c4 PASS 1.00 2 ") for line in lines), lines)
+        self.assertIn("2000-20000 c4 10.00 per call q_linear", lines)
+        self.assertFalse(any("ANALYZE" in line for line in lines), lines)
+
+        small_bad = with_statement(passing_run(2_000), "q_bad", calls=10, shared_buffer_hits=1_000, row_count=10)
+        large_bad = with_statement(passing_run(20_000), "q_bad", calls=10, shared_buffer_hits=4_000, row_count=10)
+        code, lines = compare(small_bad, large_bad)
+        self.assertEqual(code, 1)
+        self.assertIn("2000-20000 c4 FAIL 4.00 2 q_bad", lines)
+
+        small_zero = with_statement(passing_run(2_000), "UPDATE t SET x = 1", calls=10, shared_buffer_hits=1_000,
+                                    row_count=0)
+        large_zero = with_statement(passing_run(20_000), "UPDATE t SET x = 1", calls=100, shared_buffer_hits=10_000,
+                                    row_count=0)
+        code, lines = compare(small_zero, large_zero)
+        self.assertEqual(code, 0, lines)
+
+    def test_the_100000_pair_prints_its_own_lines(self):
+        small = passing_run(20_000)
+        large = passing_run(100_000)
+        large["phase_measurements"]["wide"]["writer_transaction_ms_by_message_kind"]["record"] = metric(999_999.0)
+        code, lines = compare(small, large)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(all(line.startswith("20000-100000 ") for line in lines), lines)
+        self.assertEqual(sorted({line.split()[1] for line in lines}),
+                         ["b1", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f"])
+        self.assertTrue(any(line.startswith("20000-100000 c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
+
+        slow_wide = passing_run(100_000)
+        slow_wide["phase_measurements"]["wide"]["builds_per_second"] = 100.0
+        code, lines = compare(passing_run(20_000), slow_wide)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(line.startswith("20000-100000 b1 FAIL 0.83 0.85 ") for line in lines), lines)
+
+        small_timer = passing_run(20_000)
+        large_timer = passing_run(100_000)
+        for entry in small_timer["phase_measurements"].values():
+            entry["pass_ms_by_part"]["timer"] = metric(20.0)
+        for entry in large_timer["phase_measurements"].values():
+            entry["pass_ms_by_part"]["timer"] = metric(200.0)
+        code, lines = compare(small_timer, large_timer)
+        self.assertEqual(code, 1)
+        self.assertTrue(any(line.startswith("20000-100000 d1 FAIL 2.00 1.5 timer pass mean") for line in lines), lines)
 
 
 if __name__ == "__main__":

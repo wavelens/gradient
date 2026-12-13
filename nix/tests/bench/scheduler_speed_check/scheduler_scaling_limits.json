@@ -10,7 +10,7 @@
   "median_chain_hop_ratio_max": 1.1,
   "dispatch_ms_per_build_max": 60,
   "dispatch_session_ratio_max": 2.0,
-  "shared_buffer_hits_per_call_max": 3.0,
+  "shared_buffer_hits_per_row_max": 2.0,
   "timer_pass_p95_ms_max": 250,
   "slowest_timer_pass_ms_max": 1000,
   "timer_pass_p95_ms_ratio_max": 2.0,
@@ -19,5 +19,25 @@
   "longest_record_ms_max": 500,
   "chain_hop_p95_during_record_ms_max": 250,
   "chain_efficiency_min": 0.75,
-  "committed_run_wall_ms_max": 300000
+  "committed_run_wall_ms_max": 300000,
+  "at_100000": {
+    "wide_builds_per_second_min": 100,
+    "wide_builds_per_second_share_of_20000_min": 0.85,
+    "graph_writer_ratio_max": 1.25,
+    "admission_ratio_max": 1.25,
+    "sql_statement_ms_per_build_ratio_max": 1.3,
+    "actor_ms_ratio_max": 1.5,
+    "median_chain_hop_ratio_max": 1.1,
+    "dispatch_ms_per_build_max": 60,
+    "dispatch_session_ratio_max": 2.0,
+    "shared_buffer_hits_per_row_max": 2.0,
+    "timer_pass_p95_ms_max": 250,
+    "slowest_timer_pass_ms_max": 1000,
+    "timer_pass_mean_ms_per_derivation_ratio_max": 1.5,
+    "record_ms_per_derivation_max": 1.5,
+    "record_ms_ratio_max": 1.3,
+    "longest_record_ms_max": 500,
+    "chain_hop_p95_during_record_ms_max": 250,
+    "chain_efficiency_min": 0.75
+  }
 }
