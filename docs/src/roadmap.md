@@ -21,6 +21,14 @@ Gradient with easier use and better compatibility with existing tools.
 
     A clearer web interface with fewer steps for everyday tasks. Closer integration with Git hosts, chat and other tools around the CI.
 
+-   :material-server: **Support Larger Nodes**
+
+    Better worker scoring can improve build placement on workers with many cores and large memory. Support clusters with many worker nodes.
+
+-   :material-scale-balance: **Prioritization Controls**
+
+    Admins control which projects get which share of the Gradient workers.
+
 </div>
 
 </div>
