@@ -556,7 +556,7 @@ fn handle_graph_message(
             GraphMsg::UnblockMoreParents => {
                 st.unblock_next_parents_message_is_queued
                     .store(false, Ordering::SeqCst);
-                match unblock_next_parent(st).await {
+                match unblock_blocked_parents(st).await {
                     Ok(true) => send_unblock_more_parents_if_not_queued(
                         &myself,
                         &st.unblock_next_parents_message_is_queued,
@@ -851,24 +851,24 @@ fn queue_unblock_more_parents(myself: &ActorRef<GraphMsg>, st: &GraphState) {
     }
 }
 
-async fn unblock_next_parent(st: &GraphState) -> anyhow::Result<bool> {
+async fn unblock_blocked_parents(st: &GraphState) -> anyhow::Result<bool> {
     let dependencies =
-        gradient_db::graph::can_start::find_dependency_ids_with_blocking_parent(&st.ctx.worker_db)
-            .await?;
-    let Some(&dependency) = dependencies.first() else {
+        gradient_db::graph::can_start::find_unblock_dependency_ids(&st.ctx.worker_db).await?;
+    if dependencies.is_empty() {
         return Ok(false);
-    };
+    }
     let limits = GraphWriterTransactionLimits::for_message_kind("unblock_parents");
+    let dependencies = &dependencies;
     let result = transact(&st.ctx, limits, move |scoped| async move {
         let unblocked =
-            gradient_db::graph::can_start::unblock_parent_builds(&scoped.worker_db, dependency)
+            gradient_db::graph::can_start::unblock_parent_builds(&scoped.worker_db, dependencies)
                 .await?;
         gradient_db::status::emit_transition_effects(&scoped, &unblocked.changes).await?;
-        Ok(unblocked.parents_still_blocked)
+        Ok(())
     })
     .await;
     st.record(&result);
-    Ok(result? || dependencies.len() > 1)
+    result.map(|()| true)
 }
 
 pub(crate) async fn recheck_skipped_builds(

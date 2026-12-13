@@ -125,37 +125,53 @@ crate::sql_fn! {
         params = [DerivationIds(64), DerivationId, DerivationId];
 }
 
-fn build_unblock_next_parents_sql() -> String {
+fn subtract_dependencies_from_parent_counters_sql() -> String {
     build_blocking_deps_subtraction_sql(&format!(
         "dep AS MATERIALIZED (\
            SELECT derivation, last_unblocked_parent_id, unneeded_outputs FROM derivation_build \
-           WHERE derivation = $1::uuid AND last_unblocked_parent_id IS NOT NULL AND fetchable), \
+           WHERE derivation = ANY($1::uuid[]) AND last_unblocked_parent_id IS NOT NULL \
+             AND fetchable \
+           ORDER BY derivation), \
          taken AS MATERIALIZED (\
            SELECT e.dependency, e.derivation, e.kind IN (0, 2) AND NOT {unneeded} AS blocks \
-           FROM derivation_dependency e JOIN dep ON dep.derivation = e.dependency \
-           WHERE e.dependency = $1::uuid \
-             AND e.derivation > (SELECT last_unblocked_parent_id FROM dep) \
-           ORDER BY e.derivation LIMIT $2), \
+           FROM dep CROSS JOIN LATERAL (\
+             SELECT x.dependency, x.derivation, x.kind, x.dependency_outputs \
+             FROM derivation_dependency x \
+             WHERE x.dependency = dep.derivation AND x.derivation > dep.last_unblocked_parent_id \
+             ORDER BY x.derivation LIMIT $2) e \
+           ORDER BY e.dependency, e.derivation LIMIT $2), \
+         last_taken AS (\
+           SELECT dependency, derivation FROM taken \
+           ORDER BY dependency DESC, derivation DESC LIMIT 1), \
          advanced AS (\
            UPDATE derivation_build b SET last_unblocked_parent_id = \
-             CASE WHEN (SELECT count(*) FROM taken) = $2 \
-                  THEN (SELECT derivation FROM taken ORDER BY derivation DESC LIMIT 1) END \
-           FROM dep WHERE b.derivation = dep.derivation)",
+             CASE WHEN (SELECT count(*) FROM taken) = $2 AND b.derivation = l.dependency \
+                  THEN l.derivation END \
+           FROM dep LEFT JOIN last_taken l ON true \
+           WHERE b.derivation = dep.derivation \
+             AND ((SELECT count(*) FROM taken) < $2 OR b.derivation <= l.dependency))",
         unneeded = builds_with_unneeded_output_predicate("e", "dep"),
     ))
 }
 
 crate::sql_fn! {
-    SUBTRACT_DEPENDENCY_FROM_NEXT_PARENT_COUNTERS = build_unblock_next_parents_sql,
-        params = [DerivationId, Int(250)],
+    SUBTRACT_DEPENDENCIES_FROM_PARENT_COUNTERS = subtract_dependencies_from_parent_counters_sql,
+        params = [DerivationIds(64), Int(250)],
         tier = Bulk;
 }
 
 crate::sql! {
-    DEPENDENCIES_WITH_BLOCKING_PARENTS =
-        "SELECT derivation FROM derivation_build WHERE last_unblocked_parent_id IS NOT NULL \
-         ORDER BY derivation LIMIT 2",
-        params = [];
+    FETCHABLE_DEPENDENCIES_WITH_BLOCKED_PARENTS =
+        "SELECT dep.derivation FROM (\
+           SELECT derivation, last_unblocked_parent_id FROM derivation_build \
+           WHERE last_unblocked_parent_id IS NOT NULL AND fetchable \
+           ORDER BY derivation LIMIT $1) dep \
+         LEFT JOIN LATERAL (\
+           SELECT 1 FROM derivation_dependency e \
+           WHERE e.dependency = dep.derivation AND e.derivation > dep.last_unblocked_parent_id \
+           ORDER BY e.derivation LIMIT $1) e ON true \
+         ORDER BY dep.derivation LIMIT $1",
+        params = [Int(250)];
 }
 
 fn parent_build_blocking_dep_count_recount_subquery(alias: &str) -> String {
@@ -392,19 +408,19 @@ where
 
 pub async fn unblock_parent_builds<C>(
     db: &C,
-    dependency: DerivationId,
+    dependencies: &[DerivationId],
 ) -> Result<FetchableStatusChangesAndNewlyMarkedDerivations, DbErr>
 where
     C: ConnectionTrait
         + TransactionTrait<Transaction = DatabaseTransaction>
         + crate::HasOpenTransaction,
 {
-    unblock_parent_builds_with_edge_limit(db, dependency, MAX_PARENT_EDGES_PER_UNBLOCK).await
+    unblock_parent_builds_with_edge_limit(db, dependencies, MAX_PARENT_EDGES_PER_UNBLOCK).await
 }
 
 async fn unblock_parent_builds_with_edge_limit<C>(
     db: &C,
-    dependency: DerivationId,
+    dependencies: &[DerivationId],
     limit: i64,
 ) -> Result<FetchableStatusChangesAndNewlyMarkedDerivations, DbErr>
 where
@@ -413,12 +429,11 @@ where
         + crate::HasOpenTransaction,
 {
     let txn = crate::graph::walks::reuse_or_begin_transaction(db).await?;
-    let lock = lock_shared_builds(&txn, &[dependency]).await?;
+    let lock = lock_shared_builds(&txn, dependencies).await?;
     let batch = read_parent_unblock_rows(
         lock.txn
             .query_all_raw(
-                SUBTRACT_DEPENDENCY_FROM_NEXT_PARENT_COUNTERS
-                    .bind([dependency.into_inner().into(), limit.into()]),
+                SUBTRACT_DEPENDENCIES_FROM_PARENT_COUNTERS.bind([ids(dependencies), limit.into()]),
             )
             .await?,
     )?;
@@ -432,13 +447,22 @@ where
     })
 }
 
-pub async fn find_dependency_ids_with_blocking_parent<C: ConnectionTrait>(
+pub async fn find_unblock_dependency_ids<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Vec<DerivationId>, DbErr> {
-    Ok(returned_derivations(
-        db.query_all_raw(DEPENDENCIES_WITH_BLOCKING_PARENTS.stmt())
+    find_unblock_dependency_ids_with_edge_limit(db, MAX_PARENT_EDGES_PER_UNBLOCK).await
+}
+
+async fn find_unblock_dependency_ids_with_edge_limit<C: ConnectionTrait>(
+    db: &C,
+    limit: i64,
+) -> Result<Vec<DerivationId>, DbErr> {
+    let mut dependencies = returned_derivations(
+        db.query_all_raw(FETCHABLE_DEPENDENCIES_WITH_BLOCKED_PARENTS.bind([limit.into()]))
             .await?,
-    ))
+    );
+    dependencies.dedup();
+    Ok(dependencies)
 }
 
 static QUEUE_BUILDS_FOR_STORED_SOURCES: LazyLock<String> = LazyLock::new(|| {
@@ -624,7 +648,7 @@ pub(crate) mod tests {
         dependency: DerivationId,
         limit: i64,
     ) -> FetchableStatusChangesAndNewlyMarkedDerivations {
-        unblock_parent_builds_with_edge_limit(connection, dependency, limit)
+        unblock_parent_builds_with_edge_limit(connection, &[dependency], limit)
             .await
             .unwrap()
     }
@@ -638,7 +662,7 @@ pub(crate) mod tests {
                          FROM pg_stat_xact_user_tables";
         let txn = connection.begin().await.unwrap();
         let before = crate::test_ctx::count(&txn, rows_read).await;
-        unblock_parent_builds_with_edge_limit(&txn, dependency, limit)
+        unblock_parent_builds_with_edge_limit(&txn, &[dependency], limit)
             .await
             .unwrap();
         let after = crate::test_ctx::count(&txn, rows_read).await;
@@ -938,22 +962,102 @@ pub(crate) mod tests {
         let build_time =
             insert_dependent_parent_builds(&db, dependency, "b0000000", [1, 10, 1], 0).await;
         let connection = db.connection();
-        let mut transactions = 1;
+        let mut positions = vec![Some(DerivationId::nil())];
         let mut still_blocked = mark_dependency_fetchable_once(&connection, &[dependency], 250)
             .await
             .parents_still_blocked;
+        positions.push(dependency_last_unblocked_parent_id(&db, dependency).await);
         while still_blocked {
-            transactions += 1;
             still_blocked = unblock_dependency(&connection, dependency, 250)
                 .await
                 .parents_still_blocked;
+            positions.push(dependency_last_unblocked_parent_id(&db, dependency).await);
+        }
+        let mut edges_per_transaction = Vec::new();
+        for pair in positions.windows(2) {
+            let below = pair[1].map_or(String::new(), |to| format!("AND derivation <= '{to}'"));
+            edges_per_transaction.push(
+                crate::test_ctx::count(&connection, &format!(
+                    "SELECT count(*) FROM derivation_dependency WHERE dependency = '{dependency}' \
+                     AND derivation > '{}' {below}",
+                    pair[0].expect("a step starts after a position"),
+                ))
+                .await,
+            );
         }
         let counts = parent_blocking_deps(&db, dependency).await;
         db.finish().await;
 
-        assert_eq!(transactions, 5);
+        assert_eq!(edges_per_transaction, [250, 250, 250, 250, 10]);
         assert_eq!(counts[1000..], vec![0; build_time.len()]);
         assert!(counts[..1000].iter().all(|n| *n == 0));
+    }
+
+    #[tokio::test]
+    async fn small_dependencies_flipped_together_share_each_step_up_to_the_limit() {
+        let keys = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+        let (db, dependencies) = db_with_unfetchable_cached_derivation(keys).await;
+        for (index, dependency) in dependencies.iter().enumerate() {
+            insert_dependent_parent_builds(
+                &db,
+                *dependency,
+                &format!("a{index}000000"),
+                [1, 3, 1],
+                0,
+            )
+            .await;
+        }
+        let connection = db.connection();
+        let mut transactions = 1;
+        mark_dependency_fetchable_once(&connection, &dependencies, 4).await;
+        loop {
+            let next = find_unblock_dependency_ids_with_edge_limit(&connection, 4)
+                .await
+                .unwrap();
+            if next.is_empty() {
+                break;
+            }
+            transactions += 1;
+            unblock_parent_builds_with_edge_limit(&connection, &next, 4)
+                .await
+                .unwrap();
+        }
+        let mut counts = Vec::new();
+        for dependency in dependencies {
+            counts.extend(parent_blocking_deps(&db, dependency).await);
+        }
+        let positions_left = crate::test_ctx::count(
+            &connection,
+            "SELECT count(*) FROM derivation_build WHERE last_unblocked_parent_id IS NOT NULL",
+        )
+        .await;
+        db.finish().await;
+
+        assert_eq!(transactions, 30_usize.div_ceil(4));
+        assert_eq!(counts, vec![0; 30]);
+        assert_eq!(positions_left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_position_left_on_an_unfetchable_dependency_is_never_selected() {
+        let (db, [dependency]) = db_with_unfetchable_cached_derivation(["1"]).await;
+        insert_dependent_parent_builds(&db, dependency, "a0000000", [1, 7, 1], 0).await;
+        let connection = db.connection();
+        mark_dependency_fetchable_once(&connection, &[dependency], 3).await;
+        let selected_while_fetchable = find_unblock_dependency_ids_with_edge_limit(&connection, 3)
+            .await
+            .unwrap();
+        db.execute(&format!(
+            "UPDATE derivation_build SET fetchable = false WHERE derivation = '{dependency}'"
+        ))
+        .await;
+        let selected_after = find_unblock_dependency_ids_with_edge_limit(&connection, 3)
+            .await
+            .unwrap();
+        db.finish().await;
+
+        assert_eq!(selected_while_fetchable, [dependency]);
+        assert!(selected_after.is_empty(), "{selected_after:?}");
     }
 
     fn gate_path(key: &str) -> String {
