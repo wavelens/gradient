@@ -36,6 +36,13 @@ gradient_db::sql! {
         params = [EvaluationId];
 }
 
+gradient_db::sql! {
+    pub(crate) PARENTS_BLOCKED_SQL = "SELECT EXISTS (SELECT 1 FROM derivation_build b \
+        JOIN derivation d ON d.id = b.derivation \
+        WHERE d.hash = $1 AND b.last_unblocked_parent_id IS NOT NULL) AS blocked",
+        params = [Text("hash")];
+}
+
 pub(crate) struct ReportedEvaluation {
     pub evaluation: EvaluationId,
     pub claimed_at: Instant,
@@ -61,6 +68,9 @@ impl TransactionCountingConnection {
         connection
             .query_one_raw(EVALUATION_STATUS_SQL.bind([EvaluationId::now_v7().into_inner().into()]))
             .await?;
+        connection
+            .query_one_raw(PARENTS_BLOCKED_SQL.bind([String::new().into()]))
+            .await?;
         Ok(Self {
             connection,
             harness_transaction_count: AtomicI64::new(0),
@@ -74,6 +84,14 @@ impl TransactionCountingConnection {
             .scalar(&self.connection, [evaluation.into_inner().into()], "status")
             .await
             .with_context(|| format!("no evaluation {evaluation}"))
+    }
+
+    pub async fn derivation_has_blocked_parents(&self, hash: &str) -> anyhow::Result<bool> {
+        self.harness_transaction_count
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(PARENTS_BLOCKED_SQL
+            .scalar(&self.connection, [hash.into()], "blocked")
+            .await?)
     }
 
     pub fn harness_transaction_count(&self) -> i64 {

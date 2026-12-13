@@ -22,7 +22,9 @@ use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 use serde::Serialize;
 
-use super::evaluation::{EVALUATION_STATUS_SQL, TransactionCountingConnection};
+use super::evaluation::{
+    EVALUATION_STATUS_SQL, PARENTS_BLOCKED_SQL, TransactionCountingConnection,
+};
 use super::server::SpeedTestServer;
 use super::workers::SimulatedBuildWorkers;
 use super::workload::{
@@ -32,6 +34,7 @@ use super::workload::{
 // A backend can flush counts of pending transactions up to 10 seconds after the start of an idle period (PGSTAT_IDLE_INTERVAL).
 const STATISTICS_FLUSH_WAIT: Duration = Duration::from_secs(11);
 const RUN_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const PARENTS_BLOCKED_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const TOP_STATEMENT_LIMIT: usize = 40;
 const SHOWN_QUERY_CHARACTERS: usize = 200;
 const STEADY_RATE_LOWER_MARK: usize = 10;
@@ -50,6 +53,12 @@ gradient_db::sql! {
         FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid \
         WHERE d.datname = $1",
         params = [Text("test")];
+}
+
+gradient_db::sql! {
+    pub(crate) PARENT_STILL_BLOCKED_ROWS_SQL = "SELECT count(*) AS n FROM derivation_build \
+        WHERE last_unblocked_parent_id IS NOT NULL",
+        params = [];
 }
 
 gradient_db::sql! {
@@ -215,6 +224,15 @@ pub(crate) struct RunCounts {
     pub frames_from_server: u64,
 }
 
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub(crate) struct MostParentsMeasurement {
+    pub parent_count: usize,
+    pub unblock_parents_transaction_count: u64,
+    pub unblock_parents_total_ms: f64,
+    pub widest_dependency_position_set_ms: u128,
+    pub parent_still_blocked_rows: i64,
+}
+
 #[derive(Serialize, Default)]
 pub(crate) struct SpeedTestMeasurements {
     pub derivations: usize,
@@ -236,6 +254,7 @@ pub(crate) struct SpeedTestMeasurements {
     pub latency_percentiles: StageLatencyPercentiles,
     pub transaction_measurements: RecordTransactionMeasurements,
     pub max_builds_in_progress: u32,
+    pub unblock_measurements: MostParentsMeasurement,
 }
 
 pub(crate) fn build_graph_measurement(
@@ -366,7 +385,7 @@ fn diff_statement_snapshots(
     let mut changed: Vec<StatementCallTime> = now
         .statement_totals_by_query
         .iter()
-        .filter(|(query, _)| !is_evaluation_status_poll(query))
+        .filter(|(query, _)| !is_harness_query(query))
         .filter_map(|(query, total)| {
             let before = since
                 .statement_totals_by_query
@@ -390,8 +409,10 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_evaluation_status_poll(query: &str) -> bool {
-    collapse_whitespace(&EVALUATION_STATUS_SQL.text()) == collapse_whitespace(query)
+fn is_harness_query(query: &str) -> bool {
+    [EVALUATION_STATUS_SQL.text(), PARENTS_BLOCKED_SQL.text()]
+        .iter()
+        .any(|harness| collapse_whitespace(harness) == collapse_whitespace(query))
 }
 
 fn is_planner_statistics_refresh_query(query: &str) -> bool {
@@ -481,6 +502,55 @@ pub(crate) fn snapshot_deltas_by_label(
             })
         })
         .collect()
+}
+
+pub(crate) fn derivation_with_most_parents(dependencies: &[Vec<usize>]) -> (usize, usize) {
+    let mut parent_counts = vec![0usize; dependencies.len()];
+    for dependency in dependencies.iter().flatten() {
+        parent_counts[*dependency] += 1;
+    }
+    parent_counts
+        .into_iter()
+        .enumerate()
+        .max_by_key(|&(_, count)| count)
+        .unwrap_or_default()
+}
+
+fn unblock_parents_totals() -> SampleCountSumMax {
+    sum_metrics_by_label_per_minute()
+        .get(&(GRAPH_TRANSACTION_MS, "unblock_parents".to_owned()))
+        .copied()
+        .unwrap_or_default()
+}
+
+pub(crate) async fn record_most_parents_unblock(
+    connection: &TransactionCountingConnection,
+    hash: &str,
+    parent_count: usize,
+    run_finished: &AtomicBool,
+) -> anyhow::Result<MostParentsMeasurement> {
+    let mut measurement = MostParentsMeasurement {
+        parent_count,
+        ..MostParentsMeasurement::default()
+    };
+    let mut position_set: Option<(Instant, SampleCountSumMax)> = None;
+    while !run_finished.load(Ordering::Relaxed) {
+        let blocked = connection.derivation_has_blocked_parents(hash).await?;
+        match (blocked, position_set) {
+            (true, None) => position_set = Some((Instant::now(), unblock_parents_totals())),
+            (false, Some((set_at, before))) => {
+                let after = unblock_parents_totals();
+                measurement.unblock_parents_transaction_count =
+                    after.sample_count - before.sample_count;
+                measurement.unblock_parents_total_ms = after.sample_sum - before.sample_sum;
+                measurement.widest_dependency_position_set_ms = set_at.elapsed().as_millis();
+                return Ok(measurement);
+            }
+            _ => {}
+        }
+        tokio::time::sleep(PARENTS_BLOCKED_POLL_INTERVAL).await;
+    }
+    Ok(measurement)
 }
 
 pub(crate) async fn capture_phase_boundary(
@@ -850,7 +920,10 @@ mod tests {
         server_queries.push(collapse_whitespace(
             &gradient_db::planner_statistics::ANALYZE_TABLES.text(),
         ));
-        let harness_queries = [EVALUATION_STATUS_SQL.text().into_owned()];
+        let harness_queries = [
+            EVALUATION_STATUS_SQL.text().into_owned(),
+            PARENTS_BLOCKED_SQL.text().into_owned(),
+        ];
         let since = StatementSnapshot {
             statement_totals_by_query: BTreeMap::from([("SELECT 0".to_owned(), totals(1))]),
             ..StatementSnapshot::default()
@@ -883,6 +956,13 @@ mod tests {
                 .iter()
                 .all(|top| top.query.chars().count() <= 200)
         );
+    }
+
+    #[test]
+    fn derivation_with_most_parents_returns_index_and_parent_count_of_most_depended_on_derivation()
+    {
+        let dependencies = vec![vec![], vec![0], vec![0, 1], vec![1], vec![1, 2]];
+        assert_eq!(derivation_with_most_parents(&dependencies), (1, 3));
     }
 
     #[test]
@@ -922,7 +1002,18 @@ mod tests {
                 "phase_measurements",
                 "latency_percentiles",
                 "transaction_measurements",
-                "max_builds_in_progress"
+                "max_builds_in_progress",
+                "unblock_measurements"
+            ])
+        );
+        assert_eq!(
+            keys(&json["unblock_measurements"]),
+            BTreeSet::from([
+                "parent_count",
+                "unblock_parents_transaction_count",
+                "unblock_parents_total_ms",
+                "widest_dependency_position_set_ms",
+                "parent_still_blocked_rows"
             ])
         );
         assert_eq!(

@@ -14,6 +14,7 @@ mod workload;
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use gradient_util::telemetry::metric::{
@@ -25,14 +26,16 @@ mod tests {
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
     };
     use super::measurement::{
-        DatabaseCounters, PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements,
-        RunCounts, SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
+        DatabaseCounters, MostParentsMeasurement, PARENT_STILL_BLOCKED_ROWS_SQL,
+        PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements, RunCounts,
+        SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
         capture_phase_boundary, chain_completion_gaps, connect_to_stats_database,
-        max_concurrent_builds, measure_statement_diffs, p50_p95_max, phase_timings_from_boundaries,
-        read_counters_now, read_database_counters, read_statement_snapshot,
-        run_future_watch_phases, server_latency_percentiles, snapshot_deltas_by_label,
-        steady_build_rate, sum_analyze_calls, sum_metrics_by_label_per_minute, sum_sample_count,
-        test_binary_profile, top_statements_by_time_and_calls, write_measurements_json,
+        derivation_with_most_parents, max_concurrent_builds, measure_statement_diffs, p50_p95_max,
+        phase_timings_from_boundaries, read_counters_now, read_database_counters,
+        read_statement_snapshot, record_most_parents_unblock, run_future_watch_phases,
+        server_latency_percentiles, snapshot_deltas_by_label, steady_build_rate, sum_analyze_calls,
+        sum_metrics_by_label_per_minute, sum_sample_count, test_binary_profile,
+        top_statements_by_time_and_calls, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
     use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
@@ -235,25 +238,44 @@ mod tests {
         let started = capture_phase_boundary(Instant::now(), &read_counters)
             .await
             .unwrap();
-        let ((eval, finished_at), observation) = run_future_watch_phases(
-            &workers,
-            graph.chain_derivation_count,
-            &read_counters,
+        let (widest, parent_count) = derivation_with_most_parents(&dependencies);
+        let (widest_hash, _) = graph.derivations[widest]
+            .drv_path
+            .trim_start_matches("/nix/store/")
+            .split_once('-')
+            .expect("a store path");
+        let run_finished = AtomicBool::new(false);
+        let (watched, unblock_measurements) = tokio::join!(
             async {
-                let eval = report_evaluation(server, graph, give_up_at).await.unwrap();
-                let finished_at = wait_for_evaluation_finished(
-                    server,
-                    eval.evaluation,
-                    give_up_at,
-                    workers.wait_for_first_failure(),
+                let watched = run_future_watch_phases(
+                    &workers,
+                    graph.chain_derivation_count,
+                    &read_counters,
+                    async {
+                        let eval = report_evaluation(server, graph, give_up_at).await.unwrap();
+                        let finished_at = wait_for_evaluation_finished(
+                            server,
+                            eval.evaluation,
+                            give_up_at,
+                            workers.wait_for_first_failure(),
+                        )
+                        .await
+                        .unwrap();
+                        (eval, finished_at)
+                    },
                 )
-                .await
-                .unwrap();
-                (eval, finished_at)
+                .await;
+                run_finished.store(true, Ordering::Relaxed);
+                watched
             },
-        )
-        .await
-        .unwrap();
+            record_most_parents_unblock(
+                &server.counting_connection,
+                widest_hash,
+                parent_count,
+                &run_finished,
+            ),
+        );
+        let ((eval, finished_at), observation) = watched.unwrap();
         let metrics_at_evaluation_end = sum_metrics_by_label_per_minute();
 
         let counters_after = read_database_counters(server).await.unwrap();
@@ -263,6 +285,10 @@ mod tests {
             database_counters: counters_after,
         };
         let all_statements = measure_statement_diffs(server, &statements_before)
+            .await
+            .unwrap();
+        let parent_still_blocked_rows: i64 = PARENT_STILL_BLOCKED_ROWS_SQL
+            .scalar(&server.db.connection(), [], "n")
             .await
             .unwrap();
         let messages_after = sum_sample_count(GRAPH_WRITER_MESSAGES_RECEIVED);
@@ -367,6 +393,10 @@ mod tests {
                 last_record_finished_ms: since_claim(last_record_finished_at),
             },
             max_builds_in_progress: max_concurrent_builds(&assigned, &completed_at),
+            unblock_measurements: MostParentsMeasurement {
+                parent_still_blocked_rows,
+                ..unblock_measurements.unwrap()
+            },
         }
     }
 }
