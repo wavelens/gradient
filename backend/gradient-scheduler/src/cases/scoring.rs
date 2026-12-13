@@ -2057,3 +2057,47 @@ async fn add_build_depending_on(case: &SchedulerCase, e: EvaluationId, path: &st
         ],
     );
 }
+
+#[tokio::test]
+async fn a_chain_priority_build_is_scored_whatever_the_window() {
+    let e = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().chain(e)).await;
+    case.build_timer_pass(false).await;
+    let chain_key = case.key(B).await;
+    let chain_build = case
+        .pending_build_job(&chain_key)
+        .await
+        .expect("the chain build is pending");
+    assert!(chain_build.chain.priority > 0.0);
+
+    let older_builds: Vec<_> = (0..400_i64)
+        .map(|index| {
+            let shared_build = gradient_entity::ids::DerivationBuildId::now_v7();
+            let mut build = crate::test_jobs::build_job(e, chain_build.project_id, shared_build);
+            build.ready_at = chain_build.ready_at - Duration::milliseconds(401 - index);
+            build.queued_at = build.ready_at;
+            (
+                crate::cluster::Route::Single,
+                crate::jobs::build_job_key(shared_build),
+                crate::jobs::PendingJob::Build(build),
+            )
+        })
+        .collect();
+    case.scheduler
+        .enqueue_many_routed(older_builds)
+        .await
+        .expect("the older builds enqueue");
+
+    case.connect(W1, w_all()).await;
+    let assigned = case
+        .request_job(W1, JobKind::Build)
+        .await
+        .expect("W1 takes the chain-priority build");
+    assert_eq!(assigned.job_id(), chain_key);
+
+    let chain_build_id = chain_build.derivation_build;
+    case.scheduler
+        .prune_pending_builds(move |b| b.derivation_build != chain_build_id)
+        .await;
+    case.finish().await;
+}

@@ -655,7 +655,7 @@ fn build_scoring_job_context_for_pending_job<'a>(
     }
 }
 
-fn sort_scored_candidates_by_total_score_then_job_id(scored: &mut [(String, ScoredCandidate)]) {
+fn sort_scored_candidates_by_total_score_then_job_id(scored: &mut [(&str, ScoredCandidate)]) {
     scored.sort_by(|(id_a, a), (id_b, b)| {
         b.total
             .partial_cmp(&a.total)
@@ -1097,9 +1097,14 @@ pub struct CandidateDetail {
 const DECISION_RING_CAP: usize = 200;
 const CANDIDATES_PER_DECISION: usize = 64;
 pub const MAX_SCORED_JOBS_PER_REQUEST: usize = 512;
+pub const SCORED_JOBS_PER_FREE_SLOT: usize = 64;
 const MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST: usize = 4 * MAX_SCORED_JOBS_PER_REQUEST;
 const CHAIN_PRIORITY_BUILDS_PER_REQUEST: usize = 64;
 const REJECTION_HOLD_DURATION: Duration = Duration::from_secs(30 * 60);
+
+pub fn max_pending_jobs_to_score(remaining_job_slots: usize) -> usize {
+    MAX_SCORED_JOBS_PER_REQUEST.min(SCORED_JOBS_PER_FREE_SLOT.saturating_mul(remaining_job_slots))
+}
 
 /// An idle worker can skip a build when another worker can get a higher score, such as an idle
 /// worker with a free build slot or a busy worker with a slot that can become free within 30
@@ -1117,6 +1122,7 @@ pub struct HigherScoringWorker<'a> {
 pub struct RankedCandidates {
     worker_id: String,
     pub(crate) scored: Vec<(String, ScoredCandidate)>,
+    scored_job_count: usize,
     first_job_id: Option<String>,
     rejected_job_ids: HashSet<String>,
     exec_peers: Vec<ExecPeer>,
@@ -1127,6 +1133,10 @@ pub struct RankedCandidates {
 }
 
 impl RankedCandidates {
+    pub fn scored_pending_jobs(&self) -> usize {
+        self.scored_job_count
+    }
+
     fn take_scored_candidate(&mut self, job_id: &str) -> Option<ScoredCandidate> {
         let position = self.scored.iter().position(|(id, _)| id == job_id)?;
         Some(self.scored.remove(position).1)
@@ -1423,6 +1433,7 @@ impl JobTracker {
         instance: &gradient_pool::score::InstanceContext,
         exec_peers: &[ExecPeer],
         higher_scoring_workers: &[HigherScoringWorker<'_>],
+        remaining_job_slots: usize,
     ) -> RankedCandidates {
         let builds = matches!(kind, JobKind::Build);
         let rejected = self.rejected_job_ids(worker_id, Instant::now());
@@ -1444,6 +1455,15 @@ impl JobTracker {
                 )
             })
             .flatten();
+        let (waiting_id, waiting_candidate) = match waiting {
+            Some((id, sc)) => (Some(id), Some(sc)),
+            None => (None, None),
+        };
+        let waiting_wins = waiting_id
+            .as_ref()
+            .zip(waiting_candidate.as_ref())
+            .filter(|(_, sc)| wins(sc))
+            .map(|(id, _)| id.clone());
         let worker_ctx = self.beside_waiting_build(worker_id, alone);
         let mut scored = self.score_candidates(
             local_store,
@@ -1455,18 +1475,39 @@ impl JobTracker {
             &worker_ctx,
             exec_peers,
             veto_all_builds,
+            remaining_job_slots,
         );
-        let waiting_wins = waiting
-            .as_ref()
-            .filter(|(_, sc)| wins(sc))
-            .map(|(id, _)| id.clone());
-        if let Some((id, alone)) = waiting {
+        let scored_job_count = scored.len();
+        if let (Some(id), Some(alone)) = (waiting_id.as_deref(), waiting_candidate) {
             match scored.iter_mut().find(|(scored_id, _)| *scored_id == id) {
                 Some((_, beside)) => *beside = alone,
                 None => scored.push((id, alone)),
             }
         }
         sort_scored_candidates_by_total_score_then_job_id(&mut scored);
+        let next_waiting_build = builds
+            .then(|| self.select_ram_reservation_build(worker_id, &scored, instance))
+            .flatten();
+        let builds_held_by_transfer_limit = builds.then(|| {
+            scored
+                .iter()
+                .filter(|(_, sc)| {
+                    let breakdown = &sc.rule_score_breakdown;
+                    let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
+                    breakdown.vetoes.iter().any(|veto| veto == rule)
+                        || breakdown
+                            .rules
+                            .get(rule)
+                            .is_some_and(|points| *points < 0.0)
+                })
+                .count()
+        });
+        let scored: Vec<(String, ScoredCandidate)> = scored
+            .into_iter()
+            .enumerate()
+            .filter(|(index, (_, sc))| *index < CANDIDATES_PER_DECISION || wins(sc))
+            .map(|(_, (id, sc))| (id.to_owned(), sc))
+            .collect();
         let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
             &worker_ctx,
             caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
@@ -1475,6 +1516,7 @@ impl JobTracker {
         let mut ranked = RankedCandidates {
             worker_id: worker_id.to_owned(),
             scored,
+            scored_job_count,
             first_job_id: None,
             rejected_job_ids: HashSet::new(),
             exec_peers: exec_peers.to_vec(),
@@ -1491,24 +1533,15 @@ impl JobTracker {
                 instance,
             )
         });
-        if builds {
-            self.choose_waiting_build(worker_id, &ranked.scored, instance);
+        if let Some(waiting_build) = next_waiting_build {
+            self.waiting_builds
+                .insert(worker_id.to_owned(), waiting_build);
+        }
+        if let Some(builds_held_by_transfer_limit) = builds_held_by_transfer_limit {
             self.latest_storage_backlog = StorageBacklogSnapshot {
                 download_secs: instance.storage_backlog.download_secs,
                 upload_secs: instance.storage_backlog.upload_secs,
-                builds_held_by_transfer_limit: ranked
-                    .scored
-                    .iter()
-                    .filter(|(_, sc)| {
-                        let breakdown = &sc.rule_score_breakdown;
-                        let rule = gradient_pool::score::rules::TransferLimitRule::NAME;
-                        breakdown.vetoes.iter().any(|veto| veto == rule)
-                            || breakdown
-                                .rules
-                                .get(rule)
-                                .is_some_and(|points| *points < 0.0)
-                    })
-                    .count(),
+                builds_held_by_transfer_limit,
             };
         }
 
@@ -1685,14 +1718,14 @@ impl JobTracker {
         worker_ctx
     }
 
-    fn choose_waiting_build(
-        &mut self,
+    fn select_ram_reservation_build(
+        &self,
         worker_id: &str,
-        scored: &[(String, ScoredCandidate)],
+        scored: &[(&str, ScoredCandidate)],
         instance: &gradient_pool::score::InstanceContext,
-    ) {
+    ) -> Option<WaitingBuild> {
         if self.waiting_builds.contains_key(worker_id) {
-            return;
+            return None;
         }
 
         let now = gradient_types::now();
@@ -1701,21 +1734,18 @@ impl JobTracker {
             .values()
             .map(|waiting| waiting.job_id.as_str())
             .collect();
-        let longest_held = scored
+        scored
             .iter()
-            .filter(|(id, sc)| sc.held_for_ram && !elsewhere.contains(id.as_str()))
-            .filter_map(|(id, sc)| Some((id, sc, self.pending.get(id)?)))
+            .filter(|(id, sc)| sc.held_for_ram && !elsewhere.contains(*id))
+            .filter_map(|(id, sc)| Some((*id, sc, self.pending.get(id)?)))
             .filter(|(_, _, job)| reserves_ram_while_held(job, now))
             .min_by_key(|(id, _, job)| (!job.prioritized(), job.ready_at(), *id))
             .map(|(id, sc, job)| WaitingBuild {
-                job_id: id.clone(),
+                job_id: id.to_owned(),
                 ram_mb: job
                     .ram_need_with(sc.choice, false)
                     .reserved_mb(instance.unmeasured_build_ram_mb()),
-            });
-        if let Some(waiting) = longest_held {
-            self.waiting_builds.insert(worker_id.to_owned(), waiting);
-        }
+            })
     }
 
     pub fn forget_waiting_build(&mut self, worker_id: &str) {
@@ -1886,12 +1916,12 @@ impl JobTracker {
         first_available_build_job_id
     }
 
-    fn visible_pending_jobs<'a>(
+    fn pending_jobs_with_chain_priority_flag<'a, 'b>(
         &'a self,
-        kind: &'a JobKind,
-        authorized: &'a ProjectAccess,
-        caps: Option<&'a WorkerCaps>,
-    ) -> impl Iterator<Item = (&'a String, &'a PendingJob)> {
+        kind: &'b JobKind,
+        authorized: &'b ProjectAccess,
+        caps: Option<&'b WorkerCaps>,
+    ) -> impl Iterator<Item = (&'a String, &'a PendingJob, bool)> {
         let is_visible_to_worker =
             move |(_, job): &(&String, &PendingJob)| visible_to(job, authorized, caps);
         let chain_priority_builds: Vec<_> = self
@@ -1904,13 +1934,25 @@ impl JobTracker {
             chain_priority_builds.iter().map(|(id, _)| *id).collect();
         chain_priority_builds
             .into_iter()
+            .map(|(id, job)| (id, job, true))
             .chain(
                 self.pending
                     .iter_pending_jobs_for_kind_in_dispatch_order(kind)
                     .filter(is_visible_to_worker)
-                    .filter(move |(id, _)| !yielded_job_ids.contains(id)),
+                    .filter(move |(id, _)| !yielded_job_ids.contains(id))
+                    .map(|(id, job)| (id, job, false)),
             )
             .take(MAX_PENDING_JOBS_VISITED_PER_WORKER_JOB_REQUEST)
+    }
+
+    fn visible_pending_jobs<'a, 'b>(
+        &'a self,
+        kind: &'b JobKind,
+        authorized: &'b ProjectAccess,
+        caps: Option<&'b WorkerCaps>,
+    ) -> impl Iterator<Item = (&'a String, &'a PendingJob)> {
+        self.pending_jobs_with_chain_priority_flag(kind, authorized, caps)
+            .map(|(id, job, _)| (id, job))
     }
 
     pub fn has_non_build_job(
@@ -1958,8 +2000,8 @@ impl JobTracker {
         clippy::too_many_arguments,
         reason = "arg-heavy; refactor tracked in #503"
     )]
-    fn score_candidates(
-        &self,
+    fn score_candidates<'a>(
+        &'a self,
         local_store: Option<&WorkerStorePathBloomFilter>,
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
@@ -1969,29 +2011,41 @@ impl JobTracker {
         worker_ctx: &WorkerContext<'_>,
         exec_peers: &[ExecPeer],
         veto_all_builds: bool,
-    ) -> Vec<(String, ScoredCandidate)> {
+        remaining_job_slots: usize,
+    ) -> Vec<(&'a str, ScoredCandidate)> {
         let shares = self.project_work_shares(policy, instance);
         let now = gradient_types::now();
+        let window = max_pending_jobs_to_score(remaining_job_slots);
 
-        let mut scored = Vec::new();
-        let mut not_vetoed = 0;
+        let mut scored = Vec::with_capacity(window);
+        let mut scored_regular_jobs = 0;
+        let mut scored_job_count = 0;
         let chain_steps_past_limit =
             veto_all_builds && worker_can_take_chain_step_past_limit(worker_ctx, instance);
         let eligible = self
-            .visible_pending_jobs(kind, authorized, caps)
-            .filter(|(_, job)| {
+            .pending_jobs_with_chain_priority_flag(kind, authorized, caps)
+            .filter(|(_, job, _)| {
                 !veto_all_builds
                     || !job.is_derivation_build(outputs_present(local_store, job))
                     || (chain_steps_past_limit && job.is_chain_step())
             });
-        for (id, job) in eligible {
+        for (id, job, from_priority_prefix) in eligible {
+            if !from_priority_prefix && window == 0 {
+                break;
+            }
             let score = score_worker_job_by_missing_inputs(local_store, job);
             let candidate = self.score_job(
                 id, job, &score, &shares, policy, instance, worker_ctx, exec_peers, now,
             );
-            not_vetoed += usize::from(!candidate.vetoed);
-            scored.push((id.clone(), candidate));
-            if not_vetoed == MAX_SCORED_JOBS_PER_REQUEST {
+            let not_vetoed = usize::from(!candidate.vetoed);
+            scored_job_count += not_vetoed;
+            if !from_priority_prefix {
+                scored_regular_jobs += not_vetoed;
+            }
+            scored.push((id.as_str(), candidate));
+            if scored_job_count == MAX_SCORED_JOBS_PER_REQUEST
+                || (!from_priority_prefix && scored_regular_jobs == window)
+            {
                 break;
             }
         }
@@ -3128,6 +3182,7 @@ mod tests {
                 instance,
                 exec_peers,
                 higher_scoring_workers,
+                MAX_SCORED_JOBS_PER_REQUEST / SCORED_JOBS_PER_FREE_SLOT,
             );
             let assignment = self.assign_next_passing_candidate(
                 &mut ranked,
@@ -4519,6 +4574,7 @@ mod tests {
             &inst,
             &[],
             &[],
+            8,
         );
         let assignments: Vec<Assignment> = (0..8)
             .map(|_| {

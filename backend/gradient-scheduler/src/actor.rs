@@ -1105,6 +1105,10 @@ impl SchedulerCore {
         self.latest_instance_snapshot = Arc::new(instance.clone());
         let mut picked = Vec::new();
         for kind in [JobKind::Build, JobKind::Flake, JobKind::Exec] {
+            let remaining_job_slots = MAX_JOBS_PER_WORKER_PER_FILL.saturating_sub(picked.len());
+            if remaining_job_slots == 0 {
+                break;
+            }
             let slot = crate::cluster::SlotKind::from(&kind);
             if self
                 .reservation
@@ -1112,6 +1116,12 @@ impl SchedulerCore {
                 .is_some_and(|r| r.holds(worker, slot))
                 || !self.can_take_job(worker, &kind, &instance)
             {
+                continue;
+            }
+            let max_jobs_to_assign = usize::try_from(self.pool.remaining_capacity(worker, &kind))
+                .unwrap_or(usize::MAX)
+                .min(remaining_job_slots);
+            if max_jobs_to_assign == 0 {
                 continue;
             }
             let (authorized, caps) = self.auth_and_caps(worker);
@@ -1130,6 +1140,7 @@ impl SchedulerCore {
                 &instance,
                 &exec_peers,
                 &higher_scoring_workers,
+                max_jobs_to_assign,
             );
             let first_pick_of_kind = picked.len();
             while picked.len() < MAX_JOBS_PER_WORKER_PER_FILL
@@ -5458,5 +5469,137 @@ mod tests {
             many.as_secs_f64() <= 3.0 * few.as_secs_f64(),
             "16 fills took {few:?} with 8 and {many:?} with 128 running builds per worker"
         );
+    }
+
+    fn uncached_100_mb_input_paths(
+        count: usize,
+    ) -> Arc<[crate::pending_job_input_store_paths::PendingJobInputStorePath]> {
+        vec![
+            crate::pending_job_input_store_paths::PendingJobInputStorePath {
+                store_path_bloom_filter_probe_words: None,
+                nar_size: 100_000_000,
+            };
+            count
+        ]
+        .into()
+    }
+
+    fn make_test_fleet(base_time: chrono::NaiveDateTime) -> SchedulerCore {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.unregister("w1");
+        core.latest_instance_snapshot = Arc::new(InstanceContext {
+            storage_backlog_limit_secs: 120,
+            ..InstanceContext::default()
+        });
+        for index in 0..16 {
+            let worker = format!("w{index:02}");
+            core.pool.register(
+                worker.clone(),
+                build_capabilities(),
+                ProjectAccess::AllProjects,
+                port().0,
+            );
+            core.update_capabilities(
+                &worker,
+                gradient_pool::WorkerProfile {
+                    architectures: vec!["x86_64-linux".into()],
+                    max_concurrent_builds: 8,
+                    ram_total_mb: 128_000,
+                    ..Default::default()
+                },
+            );
+            core.pool.set_job_limit(&worker, &JobKind::Build, 8);
+        }
+        let evaluation = EvaluationId::new(uuid::Uuid::from_u128(1));
+        let project = ProjectId::new(uuid::Uuid::from_u128(1));
+        for index in 0..600_u64 {
+            let shared_build = DerivationBuildId::new(uuid::Uuid::from_u128(u128::from(index + 1)));
+            let mut job = build_job(evaluation, project, shared_build);
+            job.derivation = DerivationId::new(uuid::Uuid::from_u128(u128::from(index + 1)));
+            job.estimate = gradient_pool::score::BuildEstimate::fixed(Some(1_000), None, 1);
+            job.ready_at = base_time
+                + chrono::Duration::milliseconds(i64::try_from(index).expect("small index"));
+            job.queued_at = job.ready_at;
+            job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                uncached_100_mb_input_paths(if index >= 100 && index % 50 == 0 {
+                    0
+                } else {
+                    10
+                });
+            let job_id = crate::jobs::build_job_key(shared_build);
+            core.tracker.add_pending(job_id, PendingJob::Build(job));
+        }
+        core
+    }
+
+    #[test]
+    fn a_full_fill_assigns_what_it_assigned_before() {
+        let base_time = gradient_types::now() - chrono::Duration::minutes(10);
+        let mut core = make_test_fleet(base_time);
+
+        let assigned_ids: Vec<String> = core
+            .assign_pending_jobs("w00", &InstanceContext::default())
+            .into_iter()
+            .map(|assignment| assignment.job_id().to_owned())
+            .collect();
+
+        let base_commit_ids: Vec<String> = (100..=450_u128)
+            .step_by(50)
+            .map(|index| {
+                crate::jobs::build_job_key(DerivationBuildId::new(uuid::Uuid::from_u128(index + 1)))
+            })
+            .collect();
+        assert_eq!(
+            crate::jobs::max_pending_jobs_to_score(MAX_JOBS_PER_WORKER_PER_FILL),
+            crate::jobs::MAX_SCORED_JOBS_PER_REQUEST
+        );
+        assert_eq!(assigned_ids, base_commit_ids);
+    }
+
+    #[test]
+    fn a_single_slot_fill_takes_the_best_of_the_first_window() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.set_job_limit("w1", &JobKind::Build, 1);
+        let project = ProjectId::now_v7();
+        let evaluation = EvaluationId::now_v7();
+        let base_time = gradient_types::now() - chrono::Duration::minutes(5);
+        let mut job_ids = Vec::with_capacity(200);
+        for index in 0..200_usize {
+            let missing_inputs = match index {
+                30 => 5,
+                64 => 2,
+                100 => 0,
+                _ => 10,
+            };
+            let job_id = pending_build(&mut core, 1_000, |job| {
+                job.project_id = project;
+                job.evaluation_id = evaluation;
+                job.ready_at = base_time
+                    + chrono::Duration::milliseconds(i64::try_from(index).expect("small index"));
+                job.queued_at = job.ready_at;
+                job.shared_direct_input_store_paths_with_probe_words_and_nar_sizes =
+                    uncached_100_mb_input_paths(missing_inputs);
+            });
+            job_ids.push(job_id);
+        }
+
+        let first = core.assign_pending_jobs("w1", &InstanceContext::default());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].job_id(), job_ids[30]);
+
+        core.release_job("w1", &job_ids[30]);
+        core.tracker.remove_active(&job_ids[30]);
+
+        let second = core.assign_pending_jobs("w1", &InstanceContext::default());
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].job_id(), job_ids[64]);
+
+        core.release_job("w1", &job_ids[64]);
+        core.tracker.remove_active(&job_ids[64]);
+        core.pool.set_job_limit("w1", &JobKind::Build, 2);
+
+        let third = core.assign_pending_jobs("w1", &InstanceContext::default());
+        assert_eq!(third.len(), 2);
+        assert_eq!(third[0].job_id(), job_ids[100]);
     }
 }

@@ -19,7 +19,7 @@ use gradient_pool::score::{
 use gradient_pool::{ProjectAccess, WorkerCaps};
 use gradient_scheduler::jobs::{
     Assignment, HigherScoringWorker, JobTracker, MAX_SCORED_JOBS_PER_REQUEST, PendingBuildJob,
-    PendingJob, build_job_key,
+    PendingJob, SCORED_JOBS_PER_FREE_SLOT, build_job_key,
 };
 use gradient_scheduler::pending_job_input_store_paths::PendingJobInputStorePath;
 use gradient_types::ids::{DerivationBuildId, DerivationId, EvaluationId, ProjectId};
@@ -261,6 +261,7 @@ fn rank_then_assign_next(
         instance,
         &[],
         higher_scoring_workers,
+        1,
     );
     tracker.assign_next_passing_candidate(
         &mut ranked,
@@ -1022,4 +1023,154 @@ fn the_closure_statement_binds_no_derivation_the_worker_already_holds() {
         writer.stop(None);
         db.finish().await;
     });
+}
+
+fn measure_fill_duration(
+    pending_build_count: usize,
+    pool: &[[u64; 2]],
+    filter: &WorkerStorePathBloomFilter,
+) -> Duration {
+    let mut tracker = create_job_tracker_with_pending_builds(
+        pool,
+        pending_build_count,
+        &["x86_64-linux"],
+        build_estimate_with_history,
+    );
+    let caps = build_worker_caps_with_metrics("x86_64-linux");
+    let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+    let instance = InstanceContext::default();
+    let started = Instant::now();
+    for _ in 0..1_000 {
+        let mut ranked = tracker.rank_jobs_of_kind(
+            "worker-0",
+            &ProjectAccess::AllProjects,
+            Some(&caps),
+            Some(filter),
+            &JobKind::Build,
+            &*policy,
+            &instance,
+            &[],
+            &[],
+            1,
+        );
+        let assigned = tracker.assign_next_passing_candidate(
+            &mut ranked,
+            Some(&caps),
+            Some(filter),
+            &[],
+            &*policy,
+            &instance,
+        );
+        assert!(assigned.is_some(), "a pending build is available to assign");
+    }
+    started.elapsed()
+}
+
+#[test]
+fn a_fill_with_one_free_slot_scores_a_bounded_window() {
+    let _serial = TEST_ALLOCATION_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let pool = build_deterministic_store_path_probe_word_pair_pool();
+    let filter = build_worker_store_path_bloom_filters(&pool).swap_remove(0);
+    let caps = build_worker_caps_with_metrics("x86_64-linux");
+    let policy = policy_for(gradient_types::ScoringPolicy::ResourceAware);
+    let instance = InstanceContext::default();
+
+    let mut plain = create_job_tracker_with_pending_builds(
+        &pool,
+        20_000,
+        &["x86_64-linux"],
+        build_estimate_with_history,
+    );
+    let one_slot_plain = plain.rank_jobs_of_kind(
+        "worker-0",
+        &ProjectAccess::AllProjects,
+        Some(&caps),
+        Some(&filter),
+        &JobKind::Build,
+        &*policy,
+        &instance,
+        &[],
+        &[],
+        1,
+    );
+    assert!(
+        one_slot_plain.scored_pending_jobs() <= SCORED_JOBS_PER_FREE_SLOT,
+        "one free slot scored {} candidates without chain-priority builds",
+        one_slot_plain.scored_pending_jobs()
+    );
+    let eight_slots_plain = plain.rank_jobs_of_kind(
+        "worker-0",
+        &ProjectAccess::AllProjects,
+        Some(&caps),
+        Some(&filter),
+        &JobKind::Build,
+        &*policy,
+        &instance,
+        &[],
+        &[],
+        8,
+    );
+    assert!(
+        eight_slots_plain.scored_pending_jobs() <= MAX_SCORED_JOBS_PER_REQUEST,
+        "eight free slots scored {} candidates",
+        eight_slots_plain.scored_pending_jobs()
+    );
+
+    let chain_priority_builds = 10_usize;
+    let remaining_chain = Cell::new(chain_priority_builds);
+    plain.rerank_pending_builds(|build| {
+        let left = remaining_chain.get();
+        if left > 0 {
+            build.chain = ChainRank::of(600.0, 600.0, 600.0);
+            remaining_chain.set(left - 1);
+        }
+    });
+    let one_slot_with_chain = plain.rank_jobs_of_kind(
+        "worker-0",
+        &ProjectAccess::AllProjects,
+        Some(&caps),
+        Some(&filter),
+        &JobKind::Build,
+        &*policy,
+        &instance,
+        &[],
+        &[],
+        1,
+    );
+    assert!(
+        one_slot_with_chain.scored_pending_jobs()
+            <= SCORED_JOBS_PER_FREE_SLOT + chain_priority_builds,
+        "one free slot scored {} candidates with {chain_priority_builds} chain-priority builds",
+        one_slot_with_chain.scored_pending_jobs()
+    );
+    let eight_slots_with_chain = plain.rank_jobs_of_kind(
+        "worker-0",
+        &ProjectAccess::AllProjects,
+        Some(&caps),
+        Some(&filter),
+        &JobKind::Build,
+        &*policy,
+        &instance,
+        &[],
+        &[],
+        8,
+    );
+    assert!(
+        eight_slots_with_chain.scored_pending_jobs() <= MAX_SCORED_JOBS_PER_REQUEST,
+        "eight free slots scored {} candidates with {chain_priority_builds} chain-priority builds",
+        eight_slots_with_chain.scored_pending_jobs()
+    );
+
+    let mut small = Duration::MAX;
+    let mut large = Duration::MAX;
+    for _ in 0..3 {
+        small = small.min(measure_fill_duration(2_000, &pool, &filter));
+        large = large.min(measure_fill_duration(20_000, &pool, &filter));
+    }
+    assert!(
+        large.as_secs_f64() <= 1.5 * small.as_secs_f64(),
+        "1,000 one-slot fills took {small:?} at 2,000 and {large:?} at 20,000 pending builds"
+    );
 }
