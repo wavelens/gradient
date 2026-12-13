@@ -11,28 +11,36 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use gradient_entity::build::BuildStatus;
 use gradient_entity::evaluation::EvaluationStatus;
-use gradient_entity::{build_job, derivation_build};
 use gradient_scheduler::jobs::eval_job_key;
-use gradient_types::ids::{DerivationBuildId, EvaluationId};
+use gradient_types::ids::EvaluationId;
 use gradient_wire::codec;
 use gradient_wire::messages::{ClientMessage, GradientCapabilities, JobKind};
 use gradient_wire::types::{DiscoveredDerivation, JobUpdateKind};
 use gradient_wire::{MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS, chunk_by_encoded_size};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 use sea_orm::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, SqlxPostgresConnector,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, SqlxPostgresConnector};
 
 use super::server::{EVAL_WORKER_ID, SpeedTestServer};
-use super::workers::WorkerFrameCounts;
+use super::workers::{WorkerFrameCounts, send_heartbeat};
 use super::workload::SyntheticGraph;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 gradient_db::sql! {
     pub(crate) EVALUATION_STATUS_SQL = "SELECT status FROM evaluation WHERE id = $1",
+        params = [EvaluationId];
+}
+
+gradient_db::sql! {
+    COMPLETED_BUILD_COUNT_BY_EVALUATION_SQL = "SELECT count(*) AS count FROM derivation_build b \
+        WHERE b.status = $2 \
+        AND b.id IN (SELECT j.derivation_build FROM build_job j WHERE j.evaluation = $1)",
+        params = [EvaluationId, Int(3)];
+
+    DERIVATION_BUILD_STATUS_COUNT_SQL = "SELECT b.status, count(*) AS count FROM derivation_build b \
+        WHERE b.id IN (SELECT j.derivation_build FROM build_job j WHERE j.evaluation = $1) \
+        GROUP BY b.status",
         params = [EvaluationId];
 }
 
@@ -119,11 +127,19 @@ pub(crate) async fn report_evaluation(
         "the evaluation worker got the job {} instead of {expected}",
         assignment.job_id
     );
-    run_evaluation_job(&peer, &assignment).await?;
-    send_result_batches(&peer, &assignment, graph.derivations.clone()).await?;
-    peer.complete(&assignment).await?;
-    let reported_at = Instant::now();
-    wait_until_completion_applied(server, give_up_at).await?;
+    let reported = async {
+        run_evaluation_job(&peer, &assignment).await?;
+        send_result_batches(&peer, &assignment, graph.derivations.clone()).await?;
+        peer.complete(&assignment).await?;
+        let reported_at = Instant::now();
+        wait_until_completion_applied(server, give_up_at).await?;
+        anyhow::Ok(reported_at)
+    };
+    let worker_liveness_task = send_heartbeat(&peer);
+    let reported_at = tokio::select! {
+        reported_at = reported => reported_at?,
+        () = worker_liveness_task => anyhow::bail!("the evaluation worker connection closed"),
+    };
     let (to_server, from_server) = peer.sent_and_received_frame_counts();
     Ok(ReportedEvaluation {
         evaluation: server.evaluation,
@@ -232,46 +248,76 @@ async fn wait_until_completion_applied(
 }
 
 pub(crate) async fn count_completed_derivation_builds(
-    server: &SpeedTestServer,
+    db: &impl ConnectionTrait,
     evaluation: EvaluationId,
 ) -> anyhow::Result<u64> {
-    let connection = server.db.connection();
-    Ok(derivation_build::Entity::find()
-        .filter(derivation_build::Column::Id.is_in(evaluation_builds(server, evaluation).await?))
-        .filter(derivation_build::Column::Status.eq(BuildStatus::Completed))
-        .count(&connection)
-        .await?)
-}
-
-async fn evaluation_builds(
-    server: &SpeedTestServer,
-    evaluation: EvaluationId,
-) -> anyhow::Result<Vec<DerivationBuildId>> {
-    Ok(build_job::Entity::find()
-        .select_only()
-        .distinct()
-        .column(build_job::Column::DerivationBuild)
-        .filter(build_job::Column::Evaluation.eq(evaluation))
-        .into_tuple()
-        .all(&server.db.connection())
-        .await?)
+    let count: i64 = COMPLETED_BUILD_COUNT_BY_EVALUATION_SQL
+        .scalar(
+            db,
+            [
+                evaluation.into_inner().into(),
+                (BuildStatus::Completed as i32).into(),
+            ],
+            "count",
+        )
+        .await?;
+    Ok(u64::try_from(count)?)
 }
 
 async fn format_evaluation_build_status_counts(
     server: &SpeedTestServer,
     evaluation: EvaluationId,
 ) -> anyhow::Result<String> {
-    let mut counts = BTreeMap::<String, usize>::new();
-    for build in derivation_build::Entity::find()
-        .filter(derivation_build::Column::Id.is_in(evaluation_builds(server, evaluation).await?))
-        .all(&server.db.connection())
+    let mut counts = BTreeMap::<String, i64>::new();
+    for row in server
+        .db
+        .connection()
+        .query_all_raw(DERIVATION_BUILD_STATUS_COUNT_SQL.bind([evaluation.into_inner().into()]))
         .await?
     {
-        *counts.entry(format!("{:?}", build.status)).or_default() += 1;
+        let status = row.try_get::<BuildStatus>("", "status")?;
+        *counts.entry(format!("{status:?}")).or_default() += row.try_get::<i64>("", "count")?;
     }
     Ok(counts
         .iter()
         .map(|(status, count)| format!("{status}: {count}"))
         .collect::<Vec<_>>()
         .join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use gradient_fixtures::shape::shape;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn completed_builds_are_counted_for_an_evaluation_above_the_bind_limit() {
+        let evaluation = EvaluationId::now_v7();
+        let db = shape().evaluation(evaluation).into_database().await;
+        db.execute(&format!(
+            "INSERT INTO derivation (id, hash, name, architecture, walked, created_at) \
+             SELECT uuidv7(), lpad(g::text, 32, '0'), 'd', '', false, now() \
+             FROM generate_series(1, 70000) g; \
+             INSERT INTO derivation_build (id, derivation, status, cache_available, \
+             unneeded_outputs, probed, substituted, fetchable, blocking_deps, \
+             missing_runtime_deps, wanted, prioritized, attempt, created_at, updated_at) \
+             SELECT uuidv7(), d.id, {completed}, false, '{{}}', false, false, false, 0, 0, \
+             true, false, 0, now(), now() FROM derivation d; \
+             INSERT INTO build_job (id, evaluation, derivation, derivation_build, score, \
+             score_breakdown, aborted, created_at) \
+             SELECT uuidv7(), '{evaluation}', b.derivation, b.id, 0, 'null', false, now() \
+             FROM derivation_build b",
+            completed = BuildStatus::Completed as i32,
+        ))
+        .await;
+
+        assert_eq!(
+            count_completed_derivation_builds(&db.connection(), evaluation)
+                .await
+                .unwrap(),
+            70_000
+        );
+        db.finish().await;
+    }
 }

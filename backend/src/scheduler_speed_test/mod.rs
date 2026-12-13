@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(workers.completion_times().len(), 12);
         assert_eq!(workers.first_assigned_times().len(), 12);
         assert_eq!(
-            count_completed_derivation_builds(&server, eval.evaluation)
+            count_completed_derivation_builds(&server.db.connection(), eval.evaluation)
                 .await
                 .unwrap(),
             12
@@ -295,7 +295,7 @@ mod tests {
         let writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_ATTEMPTS);
         let retried_writer_transactions_after = sum_sample_count(GRAPH_TRANSACTION_RETRIES);
         let writer_savepoint_count_after = sum_sample_count(GRAPH_SAVEPOINT_COUNT);
-        let builds = count_completed_derivation_builds(server, eval.evaluation)
+        let builds = count_completed_derivation_builds(&server.db.connection(), eval.evaluation)
             .await
             .unwrap();
         let completions = workers.completion_times();

@@ -74,7 +74,10 @@ impl SimulatedBuildWorkers {
                 limit: slots,
             })
             .await?;
-            message_loops.spawn(send_heartbeat(Arc::clone(&peer)));
+            message_loops.spawn({
+                let peer = Arc::clone(&peer);
+                async move { send_heartbeat(&peer).await }
+            });
             message_loops.spawn(run_worker_message_loop(
                 Arc::clone(&peer),
                 messages,
@@ -157,7 +160,7 @@ impl SimulatedBuildWorkers {
     }
 }
 
-async fn send_heartbeat(peer: Arc<ProtoPeer>) {
+pub(crate) async fn send_heartbeat(peer: &ProtoPeer) {
     let mut ticks = tokio::time::interval(LIVENESS_FRAME_INTERVAL);
     loop {
         ticks.tick().await;
