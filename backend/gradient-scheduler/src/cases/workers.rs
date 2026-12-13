@@ -2550,6 +2550,83 @@ async fn a_build_with_a_reported_end_is_not_rebuilt_after_its_worker_left() {
     case.finish().await;
 }
 
+#[tokio::test]
+async fn a_finished_build_stays_open_when_its_worker_reconnects() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().one(e1, A, A_OUT)).await;
+    case.connect(W1, w_all()).await;
+    let (a, a1) = building_on_w1(&case).await;
+    let unapplied_reports = tokio::sync::watch::Sender::new(1_usize);
+    case.scheduler
+        .set_unapplied_report_count_receiver(W1, unapplied_reports.subscribe());
+
+    let nar_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the NAR commit");
+    nar_pause
+        .execute_unprepared("LOCK TABLE cached_path IN SHARE MODE")
+        .await
+        .expect("cached_path table has a lock");
+    let nar_committed = std::sync::atomic::AtomicBool::new(false);
+    let commit = async {
+        case.commit_nar(output_nar(A, A_OUT)).await;
+        nar_committed.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let worker_reconnects = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        case.scheduler.release_worker_slot(W1, &a, a1, true).await;
+        case.disconnect(W1).await;
+        let reconnected = tokio::time::timeout(Duration::from_secs(3), case.connect(W1, w_all()))
+            .await
+            .is_ok();
+        let seen = if reconnected {
+            let pending = case.pending(&a).await;
+            let assignments = closes(&case.assignments(&a).await);
+            let idle_assignment = case.request_job(W1, JobKind::Build).await;
+            let paused = !nar_committed.load(std::sync::atomic::Ordering::SeqCst);
+            Some((pending, assignments, idle_assignment.is_none(), paused))
+        } else {
+            None
+        };
+        nar_pause.rollback().await.expect("table lock released");
+        unapplied_reports.send_replace(0);
+        seen
+    };
+    let ((), seen) = tokio::join!(commit, worker_reconnects);
+    let (pending, assignments, no_reassignment, paused) =
+        seen.expect("after 1: reconnecting worker did not hang requeuing the finished build");
+    assert!(paused, "after 1: the NAR commit waited for the table lock");
+    assert!(!pending, "after 1: build:A is not requeued");
+    assert_eq!(
+        assignments,
+        vec![(a1, None)],
+        "after 1: dj(build:A) stays open after W1 reconnects"
+    );
+    assert!(
+        no_reassignment,
+        "after 1: reconnected W1 does not get a second assignment"
+    );
+
+    case.complete(W1, &a, a1, Vec::new(), 5).await;
+    assert_eq!(
+        case.sb(A).await.status,
+        BuildStatus::Completed,
+        "after 2: sb(A).status"
+    );
+    assert_eq!(
+        closes(&case.assignments(&a).await),
+        vec![(a1, Some(DispatchedJobOutcome::Completed))],
+        "after 2: dj(build:A)"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
 async fn building_on_w1(case: &SchedulerCase) -> (String, DispatchedJobId) {
     let a = case.key(A).await;
     case.admit_startable_moves().await;

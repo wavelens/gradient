@@ -188,10 +188,24 @@ impl Scheduler {
         reported: &[DispatchedJobId],
         connection: WorkerConnectionId,
     ) {
+        let mut dispatches_to_keep = reported.to_vec();
+        match self
+            .call(|reply| SchedulerMsg::ActiveDispatchIdsForEndedWorker {
+                worker: worker_id.to_owned(),
+                reply,
+            })
+            .await
+        {
+            Ok(ended_worker_dispatch_ids) => dispatches_to_keep.extend(ended_worker_dispatch_ids),
+            Err(e) => {
+                warn!(error = %e, %worker_id, "Failed to look up active dispatches with a reported end for the reconnected worker. Leaving unreported dispatches open so a later sweep can close abandoned ones.");
+                return;
+            }
+        }
         let keys = match abandon_unreported_jobs(
             &self.db.worker_db,
             worker_id,
-            reported,
+            &dispatches_to_keep,
             connection,
         )
         .await

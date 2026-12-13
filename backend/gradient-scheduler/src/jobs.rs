@@ -2327,6 +2327,14 @@ impl JobTracker {
         }
     }
 
+    pub fn dispatches_with_reported_end(&self, worker_id: &str) -> Vec<DispatchedJobId> {
+        self.active
+            .values()
+            .filter(|active| active.worker == worker_id && active.end_reported)
+            .map(|active| active.assignment_id)
+            .collect()
+    }
+
     pub fn is_active_job_on_worker(&self, worker_id: &str, job_id: &str) -> bool {
         self.active
             .get(job_id)
@@ -5761,6 +5769,24 @@ mod tests {
         assert!(gone.requeued.is_empty());
         assert!(tracker.owns_dispatch("w1", "eval:ended", ended));
         assert!(!tracker.owns_dispatch("w1", "eval:running", running));
+    }
+
+    #[test]
+    fn dispatches_with_reported_end_returns_only_active_dispatches() {
+        let peer = ProjectId::now_v7();
+        let mut tracker = JobTracker::new();
+        let ended = held_on_w1(&mut tracker, "eval:ended", eval_job(peer));
+        held_on_w1(&mut tracker, "eval:running", eval_job(peer));
+        let other = DispatchedJobId::now_v7();
+        tracker.restore_active(
+            "w2",
+            Reattached::single("eval:other".into(), other, eval_job(peer)),
+        );
+        tracker.set_end_reported("eval:ended");
+        tracker.set_end_reported("eval:other");
+
+        assert_eq!(tracker.dispatches_with_reported_end("w1"), vec![ended]);
+        assert_eq!(tracker.dispatches_with_reported_end("w2"), vec![other]);
     }
 
     #[test]

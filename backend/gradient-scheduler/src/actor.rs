@@ -207,6 +207,10 @@ pub enum SchedulerMsg {
         listed: HashSet<DispatchedJobId>,
         reply: RpcReplyPort<Vec<(String, AwaitingReclaim)>>,
     },
+    ActiveDispatchIdsForEndedWorker {
+        worker: String,
+        reply: RpcReplyPort<Vec<DispatchedJobId>>,
+    },
     ReturnUnsentAssignments {
         worker: String,
         assignments: HashSet<DispatchedJobId>,
@@ -606,6 +610,7 @@ impl SchedulerMsg {
             Self::Reclaim { .. } => "Reclaim",
             Self::RestoreReclaimed { .. } => "RestoreReclaimed",
             Self::TakeUnlisted { .. } => "TakeUnlisted",
+            Self::ActiveDispatchIdsForEndedWorker { .. } => "ActiveDispatchIdsForEndedWorker",
             Self::ReturnUnsentAssignments { .. } => "ReturnUnsentAssignments",
             Self::IsConnected { .. } => "IsConnected",
             Self::WorkerPort { .. } => "WorkerPort",
@@ -2415,6 +2420,9 @@ impl CoreActor {
                 reply,
             } => {
                 let _ = reply.send(core.tracker.take_unlisted(&worker, &listed));
+            }
+            SchedulerMsg::ActiveDispatchIdsForEndedWorker { worker, reply } => {
+                let _ = reply.send(core.tracker.dispatches_with_reported_end(&worker));
             }
             SchedulerMsg::ReturnUnsentAssignments {
                 worker,
