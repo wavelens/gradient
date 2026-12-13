@@ -278,6 +278,22 @@ async fn export_rows_include_dependency_build_job_phase_path_and_cluster_member_
     assert!(!own.contains(&db.id_of(&c).await.to_string()));
     assert!(!own.contains(&db.id_of(&d).await.to_string()));
 
+    let (a_id, b_id) = (db.id_of(&a).await, db.id_of(&b).await);
+    db.execute(&format!(
+        "UPDATE derivation_build SET last_unblocked_parent_id = '{a_id}' WHERE derivation = '{b_id}'"
+    ))
+    .await;
+    assert_eq!(
+        exported_column(
+            &db,
+            "derivation_build",
+            "last_unblocked_parent_id",
+            evaluation
+        )
+        .await,
+        ids([a_id])
+    );
+
     let jobs = ids([
         db.job(evaluation, &a).await.expect("own job").id,
         db.job(other_evaluation, &a).await.expect("other job").id,
