@@ -166,13 +166,15 @@ async fn write_queued_timelines(
     db: WorkerDb,
 ) {
     let mut receiver = receiver.lock().await;
+    let mut unwritten = receiver.len();
     loop {
         let batch: Vec<QueuedJobTimeline> = std::iter::from_fn(|| receiver.try_recv().ok())
-            .take(MAX_TIMELINES_PER_TRANSACTION)
+            .take(MAX_TIMELINES_PER_TRANSACTION.min(unwritten))
             .collect();
         if batch.is_empty() {
             return;
         }
+        unwritten -= batch.len();
         match write_finished_timelines(&db, &batch).await {
             Ok(closed) => {
                 for row in &closed {
