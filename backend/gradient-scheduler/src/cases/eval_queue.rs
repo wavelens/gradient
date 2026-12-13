@@ -2539,38 +2539,109 @@ async fn worker_reconnect_during_recording() {
 
 #[tokio::test]
 async fn q27_an_evaluation_with_a_completed_dispatch_is_not_parked() {
-    let e1 = EvaluationId::now_v7();
-    let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;
-    let key = evaluating_derivations_on(&case, W1, e1).await;
-    let assignment = case.assignments(&key).await[0].id;
-    let file = drv_file(A, A_OUT);
-    case.eval_result(&key, vec![with_inline_bytes(&file, &file.text)])
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(
+        shape()
+            .evalq(e1)
+            .worker_registration(W1)
+            .evalq(e2)
+            .worker_registration(W2),
+    )
+    .await;
+    let key1 = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment1 = case.assignments(&key1).await[0].id;
+    let key2 = evaluating_derivations_on(&case, W2, e2).await;
+    let assignment2 = case.assignments(&key2).await[0].id;
+    let (file1, file2) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    case.eval_result(&key1, vec![with_inline_bytes(&file1, &file1.text)])
+        .await
+        .unwrap();
+    case.eval_result(&key2, vec![with_inline_bytes(&file2, &file2.text)])
         .await
         .unwrap();
     case.scheduler
-        .release_worker_slot(W1, &key, assignment, true)
+        .release_worker_slot(W1, &key1, assignment1, true)
         .await;
-    case.scheduler.enqueue_job_timeline(
-        assignment,
-        DispatchedJobOutcome::Completed,
-        crate::ReportedTimeline::received(Vec::new(), 5),
-    );
-    case.wait_for_timelines().await;
+    case.scheduler
+        .release_worker_slot(W2, &key2, assignment2, true)
+        .await;
     case.disconnect(W1).await;
+    case.disconnect(W2).await;
 
-    case.refresh_waiting_state().await;
+    let repair_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the graph writer repair chunk");
+    repair_pause
+        .execute_unprepared("LOCK TABLE derivation_build IN SHARE MODE")
+        .await
+        .expect("derivation_build table has a lock");
+    let e1_completed = std::sync::atomic::AtomicBool::new(false);
+    let e2_completed = std::sync::atomic::AtomicBool::new(false);
+    let complete_e2 = async {
+        case.complete(W2, &key2, assignment2, Vec::new(), 5).await;
+        e2_completed.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let complete_e1 = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        case.complete(W1, &key1, assignment1, Vec::new(), 5).await;
+        e1_completed.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let waiting_pass = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut e1_outcome = None;
+        for _ in 0..50 {
+            e1_outcome = case.assignments(&key1).await[0].outcome;
+            if e1_outcome.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        case.refresh_waiting_state().await;
+        let seen = (
+            e1_outcome,
+            waiting_state(&case, e1).await,
+            !e1_completed.load(std::sync::atomic::Ordering::SeqCst),
+            !e2_completed.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        repair_pause.rollback().await.expect("table lock released");
+        seen
+    };
+    let ((), (), (e1_outcome, state, e1_queued, e2_paused)) =
+        tokio::join!(complete_e2, complete_e1, waiting_pass);
+
     assert_eq!(
-        waiting_state(&case, e1).await,
-        (EvaluationStatus::EvaluatingDerivation, None),
-        "after 1: the evaluation whose end is still applied is not parked"
+        e1_outcome,
+        Some(DispatchedJobOutcome::Completed),
+        "after 1: E1 dispatch row closed Completed before EvalStreamCompleted ran"
     );
-    case.check("step 1").await;
+    assert!(
+        e2_paused,
+        "after 1: E2 repair chunk was paused on derivation_build"
+    );
+    assert!(
+        e1_queued,
+        "after 1: E1 EvalStreamCompleted was queued behind E2"
+    );
+    assert_eq!(
+        state,
+        (EvaluationStatus::EvaluatingDerivation, None),
+        "after 1: E1 stays EvaluatingDerivation while its EvalStreamCompleted waits behind E2"
+    );
 
-    case.complete(W1, &key, assignment, Vec::new(), 5).await;
     assert_eq!(
         case.evaluation(e1).await.status,
         EvaluationStatus::Building,
         "after 2: evaluation(E1).status"
+    );
+    assert_eq!(
+        case.evaluation(e2).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E2).status"
     );
     case.check("step 2").await;
 
