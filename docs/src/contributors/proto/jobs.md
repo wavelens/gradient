@@ -224,8 +224,8 @@ A cluster member with the role `split-evaluation-primary` or `split-evaluation-c
     - Workers list their running jobs in `RunningJobs` after the reconnect. The server reattaches each listed assignment, and the job continues.
     - The `unreclaimed-job-sweep` pass checks every 10 s on every server instance. A job can outlast the grace by up to 10 s.
     - Open assignments left by a server restart get the full grace.
-    - Server-side updates to the hold on a closed connection happen every third of the grace. They continue while reports that the worker sent before disconnect still wait for application.
-    - Nodes of multi-node exec jobs wait like single jobs. Other cluster members, server-dialed sessions and a grace of `0` skip the wait.
+    - Server instances set a job hold on the closed worker connection immediately. Reports sent before the disconnect can still wait for application. Server instances renew that hold every third of the configured reclaim grace. Server instances use a 10 s renewal interval and a 30 s hold when the configured reclaim grace is `0`. An expired `maxLifetime` cannot shorten this hold.
+    - Nodes of multi-node exec jobs wait like single jobs. Other cluster members, server-dialed sessions and a grace of `0` skip the reclaim wait.
     - A worker back after the grace receive `AbortJob` for its listed jobs. That loss can increase the lost-worker streak by one at most.
 - **Lost Worker:** A job without a reclaim within the grace has a lost worker. A job missing from `RunningJobs` has one at once. Open assignments close as abandoned.
     - Each build in `Building` return to `Queued`. Its running attempt close as `Aborted` with the reason `WorkerLost`.
