@@ -27,7 +27,7 @@ pub use gradient_wire::session::frame::{
 pub(super) async fn send_job_with_credentials(
     writer: &ProtoWriter,
     db: &DbContext,
-    scheduler: &Scheduler,
+    caps: Option<&gradient_wire::types::GradientCapabilities>,
     worker_id: &str,
     assignment: Assignment,
     assign_job: impl FnOnce(
@@ -37,7 +37,7 @@ pub(super) async fn send_job_with_credentials(
         Vec<HttpsGitCredential>,
     ) -> ServerMessage,
 ) -> Result<bool, String> {
-    let credentials = resolve_job_credentials(db, scheduler, worker_id, &assignment).await?;
+    let credentials = resolve_job_credentials(db, caps, worker_id, &assignment).await?;
     for frame in credentials.frames(|ssh_key, ssh_host_keys, https_git_credentials| {
         assign_job(
             assignment.job,
@@ -81,11 +81,10 @@ impl JobCredentials {
 
 async fn resolve_job_credentials(
     db: &DbContext,
-    scheduler: &Scheduler,
+    caps: Option<&gradient_wire::types::GradientCapabilities>,
     worker_id: &str,
     assignment: &Assignment,
 ) -> Result<JobCredentials, String> {
-    let caps = scheduler.worker_gradient_caps(worker_id).await;
     let allows_project_credentials_and_privileged_actions = assignment
         .pending
         .allows_project_credentials_and_privileged_actions();
@@ -104,14 +103,14 @@ async fn resolve_job_credentials(
                     .to_string(),
             );
         }
-        if !caps.as_ref().is_some_and(|c| c.secrets) {
+        if !caps.is_some_and(|c| c.secrets) {
             return Err(format!("worker {worker_id} lacks the secrets capability"));
         }
     }
 
     let (ssh_key_and_host_keys, https_git_credentials) =
         if should_send_project_git_credentials_to_worker(
-            caps.as_ref(),
+            caps,
             &assignment.job,
             allows_project_credentials_and_privileged_actions,
         ) {
@@ -190,7 +189,7 @@ fn should_send_project_git_credentials_to_worker(
 pub(super) async fn send_input_fetch(
     writer: &ProtoWriter,
     db: &DbContext,
-    scheduler: &gradient_scheduler::Scheduler,
+    scheduler: &Scheduler,
     worker_id: &str,
     fetch: InputFetch,
 ) -> Result<(), gradient_wire::session::frame::SendError> {
@@ -775,7 +774,8 @@ mod tests {
         scheduler: &Scheduler,
         assignment: Assignment,
     ) -> Result<bool, String> {
-        send_job_with_credentials(writer, db, scheduler, "w1", assignment, assign_job).await
+        let caps = scheduler.worker_gradient_caps("w1").await;
+        send_job_with_credentials(writer, db, caps.as_ref(), "w1", assignment, assign_job).await
     }
 
     async fn frames_sent_for(

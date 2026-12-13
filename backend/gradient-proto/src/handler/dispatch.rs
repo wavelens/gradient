@@ -13,7 +13,7 @@ use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, Pe
 use gradient_types::ids::DerivationBuildId;
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
-use gradient_wire::types::Job;
+use gradient_wire::types::{GradientCapabilities, Job};
 use ractor::ActorRef;
 use tokio::sync::mpsc;
 use tracing::{Instrument as _, debug_span, info, warn};
@@ -102,11 +102,26 @@ pub(super) fn record_step_duration_ms(step: &str, started: Instant) {
     );
 }
 
+fn assignment_needs_worker_capabilities(assignment: &Assignment) -> bool {
+    !matches!(
+        assignment.assignment_kind,
+        DispatchAction::EarlyAssignmentInputsCommitted { .. }
+    ) && !matches!(assignment.job, Job::Build(_))
+}
+
 async fn send_claimed_assignments(
     session: &DispatchSession,
     claimed: Vec<Assignment>,
     mut build_probe_words: HashMap<DerivationBuildId, Vec<[u64; 2]>>,
 ) -> bool {
+    let worker_caps = if claimed.iter().any(assignment_needs_worker_capabilities) {
+        session
+            .scheduler
+            .worker_gradient_caps(&session.peer_id)
+            .await
+    } else {
+        None
+    };
     for assignment in claimed {
         let job_id = assignment.job_id().to_owned();
         if matches!(
@@ -125,7 +140,15 @@ async fn send_claimed_assignments(
                 .unwrap_or_default(),
             PendingJob::Eval(_) | PendingJob::Exec(_) => Vec::new(),
         };
-        match send_assign_job(session, assignment, None, drv_probe_words).await {
+        match send_assign_job_with_capabilities(
+            session,
+            assignment,
+            None,
+            drv_probe_words,
+            worker_caps.as_ref(),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 session.session_actor.stop(Some("write failed".into()));
@@ -180,6 +203,31 @@ pub(super) async fn send_assign_job(
     cluster: Option<ClusterMembership>,
     drv_probe_words: Vec<[u64; 2]>,
 ) -> Result<bool, String> {
+    let worker_caps = if assignment_needs_worker_capabilities(&assignment) {
+        session
+            .scheduler
+            .worker_gradient_caps(&session.peer_id)
+            .await
+    } else {
+        None
+    };
+    send_assign_job_with_capabilities(
+        session,
+        assignment,
+        cluster,
+        drv_probe_words,
+        worker_caps.as_ref(),
+    )
+    .await
+}
+
+async fn send_assign_job_with_capabilities(
+    session: &DispatchSession,
+    assignment: Assignment,
+    cluster: Option<ClusterMembership>,
+    drv_probe_words: Vec<[u64; 2]>,
+    worker_caps: Option<&GradientCapabilities>,
+) -> Result<bool, String> {
     let job_id = assignment.job_id().to_owned();
     if let Some(wait) = session.active.stop_takeover_wait(&job_id) {
         refuse_waiting_requests(
@@ -208,7 +256,7 @@ pub(super) async fn send_assign_job(
     send_job_with_credentials(
         &session.writer,
         &session.handles.db,
-        &session.scheduler,
+        worker_caps,
         &session.peer_id,
         assignment,
         |job, ssh_key, ssh_host_keys, https_git_credentials| {
