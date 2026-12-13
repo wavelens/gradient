@@ -234,15 +234,19 @@ impl TransactionSkippedBuilds {
 #[derive(Clone, Debug, Default)]
 pub struct TransactionBlockedParents {
     staged: Option<Arc<AtomicBool>>,
-    committed: Arc<AtomicBool>,
+    unblock_needed: Arc<Notify>,
 }
 
 impl TransactionBlockedParents {
     pub fn mark_unblock_needed(&self) {
-        self.staged
-            .as_ref()
-            .unwrap_or(&self.committed)
-            .store(true, Ordering::SeqCst);
+        match &self.staged {
+            Some(staged) => staged.store(true, Ordering::SeqCst),
+            None => self.unblock_needed.notify_one(),
+        }
+    }
+
+    pub async fn wait_for_unblock_needed(&self) {
+        self.unblock_needed.notified().await;
     }
 
     pub fn staged(&self) -> Self {
@@ -277,12 +281,8 @@ impl TransactionBlockedParents {
             .as_ref()
             .is_some_and(|staged| staged.swap(false, Ordering::SeqCst))
         {
-            self.committed.store(true, Ordering::SeqCst);
+            self.unblock_needed.notify_one();
         }
-    }
-
-    pub fn take_committed(&self) -> bool {
-        self.committed.swap(false, Ordering::SeqCst)
     }
 }
 

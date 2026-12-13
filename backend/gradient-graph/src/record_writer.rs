@@ -7,7 +7,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -126,7 +126,6 @@ pub(crate) struct EvaluationRecordWriterArgs {
     pub(crate) health: Option<Arc<SupervisorHealth>>,
     pub(crate) graph_writer: ActorRef<GraphMsg>,
     pub(crate) pending_work: PendingWork,
-    pub(crate) unblock_next_parents_message_is_queued: Arc<AtomicBool>,
 }
 
 pub(crate) struct RecordWriterState {
@@ -140,7 +139,6 @@ pub(crate) struct RecordWriterState {
     hits_before_queue: Vec<(HashMap<String, UpstreamHit>, Reply<()>)>,
     row_budget: usize,
     write_next_queued: bool,
-    unblock_next_parents_message_is_queued: Arc<AtomicBool>,
 }
 
 impl RecordWriterState {
@@ -179,7 +177,6 @@ impl Actor for EvaluationRecordWriter {
             hits_before_queue: Vec::new(),
             row_budget: INITIAL_ROW_BUDGET,
             write_next_queued: false,
-            unblock_next_parents_message_is_queued: args.unblock_next_parents_message_is_queued,
         })
     }
 
@@ -215,7 +212,6 @@ fn handle_record_writer_message(
             }
         }
         send_skipped_builds_to_graph_writer(st)?;
-        send_unblock_more_parents_if_committed(st);
         if st.has_records_to_write() {
             if !st.write_next_queued {
                 myself.send_message(RecordWriterMsg::WriteNext)?;
@@ -294,15 +290,6 @@ fn send_skipped_builds_to_graph_writer(st: &RecordWriterState) -> Result<(), Act
             .send_message(GraphMsg::RecheckWantedFromSkipped(skipped))?;
     }
     Ok(())
-}
-
-fn send_unblock_more_parents_if_committed(st: &RecordWriterState) {
-    if st.ctx.memory.parents_still_blocked.take_committed() {
-        crate::writer::send_unblock_more_parents_if_not_queued(
-            &st.graph_writer,
-            &st.unblock_next_parents_message_is_queued,
-        );
-    }
 }
 
 async fn write_next_turn(st: &mut RecordWriterState) {

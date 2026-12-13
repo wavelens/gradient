@@ -27,8 +27,8 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTra
 
 use super::two_writers::{pause_before_commit, until_paused};
 use super::writer::{
-    TEST_PARENT_DERIVATIONS_WAITING, count_queued_parent_builds, parent_derivation_ids,
-    parents_waiting_on_building_d, wait_for_unblocked_parents,
+    TEST_PARENT_DERIVATIONS_WAITING, add_parent_derivations, count_queued_parent_builds,
+    parent_derivation_ids, parents_waiting_on_building_d, wait_for_unblocked_parents,
 };
 use super::{
     A, A_OUT, B, B_OUT, B_OUT2, C, C_OUT, Case, D, D_OUT, F_OUT, F1, F2, M, M_OUT,
@@ -1241,6 +1241,36 @@ async fn a_locally_built_output_held_upstream_completes() {
     let b = case.sb(B).await;
     assert_eq!((b.status, b.fetchable), (Completed, true), "after 2: sb(B)");
     case.zero_drift("step 2").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn external_never_copy_hold_unblocks_600_parents() {
+    let (e1, never_copy) = (
+        EvaluationId::now_v7(),
+        gradient_entity::ids::CacheUpstreamId::now_v7(),
+    );
+    let case = Case::start(add_parent_derivations(
+        never_copy_upstream_graph(e1, never_copy),
+        A,
+    ))
+    .await;
+    assert_eq!(count_queued_parent_builds(&case).await, 0, "before");
+
+    gradient_db::caches::upstream::write_never_copy_outputs(
+        &case.ctx,
+        &[build_verified_upstream_nar_info(never_copy, B_OUT, &[])],
+    )
+    .await
+    .expect("the hold is written");
+    wait_for_unblocked_parents(&case).await;
+
+    assert_eq!(
+        count_queued_parent_builds(&case).await,
+        TEST_PARENT_DERIVATIONS_WAITING as i64
+    );
+    assert_eq!(case.sb(A).await.last_unblocked_parent_id, None, "sb(A)");
+    case.zero_drift("after the hold").await;
     case.finish().await;
 }
 

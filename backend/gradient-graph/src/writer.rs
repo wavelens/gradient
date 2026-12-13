@@ -12,6 +12,7 @@ use anyhow::{Context as _, anyhow};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
+use gradient_db::context::TransactionBlockedParents;
 use gradient_db::graph::can_start::{ParentWithPendingInput, find_startable_parent_builds};
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
 use gradient_db::graph::repair::{
@@ -34,6 +35,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use crate::messages::{
@@ -272,7 +274,8 @@ pub struct GraphState {
     self_message_queued: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
-    unblock_next_parents_message_is_queued: Arc<AtomicBool>,
+    unblock_more_parents_message_is_queued: Arc<AtomicBool>,
+    _unblock_forward_task: AbortOnDropHandle<()>,
 }
 
 enum QueuedMaintenanceWork {
@@ -336,8 +339,17 @@ impl Actor for GraphWriter {
         let mut record_writer_ctx = ctx.clone();
         record_writer_ctx.memory.skipped_builds = record_writer_skips;
         let pending_work = PendingWork::default();
-        let unblock_next_parents_message_is_queued = Arc::new(AtomicBool::new(false));
-        send_unblock_more_parents_if_not_queued(&myself, &unblock_next_parents_message_is_queued);
+        let unblock_more_parents_message_is_queued = Arc::new(AtomicBool::new(false));
+        send_unblock_more_parents_if_not_queued(&myself, &unblock_more_parents_message_is_queued)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the state of the graph writer can keep this task in an AbortOnDropHandle and abort it on actor stop, so shutdown tracking isn't needed"
+        )]
+        let unblock_forward_task = AbortOnDropHandle::new(tokio::spawn(forward_unblock_requests(
+            ctx.memory.parents_still_blocked.clone(),
+            myself.clone(),
+            Arc::clone(&unblock_more_parents_message_is_queued),
+        )));
         let (evaluation_record_writer, _) = Actor::spawn_linked(
             None,
             EvaluationRecordWriter,
@@ -346,9 +358,6 @@ impl Actor for GraphWriter {
                 health: args.health.clone(),
                 graph_writer: myself.clone(),
                 pending_work: pending_work.clone(),
-                unblock_next_parents_message_is_queued: Arc::clone(
-                    &unblock_next_parents_message_is_queued,
-                ),
             },
             myself.get_cell(),
         )
@@ -369,7 +378,8 @@ impl Actor for GraphWriter {
             self_message_queued: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
-            unblock_next_parents_message_is_queued,
+            unblock_more_parents_message_is_queued,
+            _unblock_forward_task: unblock_forward_task,
         })
     }
 
@@ -554,13 +564,13 @@ fn handle_graph_message(
                 }
             }
             GraphMsg::UnblockMoreParents => {
-                st.unblock_next_parents_message_is_queued
+                st.unblock_more_parents_message_is_queued
                     .store(false, Ordering::SeqCst);
                 match unblock_blocked_parents(st).await {
                     Ok(true) => send_unblock_more_parents_if_not_queued(
                         &myself,
-                        &st.unblock_next_parents_message_is_queued,
-                    ),
+                        &st.unblock_more_parents_message_is_queued,
+                    )?,
                     Ok(false) => {}
                     Err(e) => warn!(
                         error = format!("{e:#}"),
@@ -570,7 +580,6 @@ fn handle_graph_message(
             }
         }
         queue_skipped_builds_for_recheck(st)?;
-        queue_unblock_more_parents(&myself, st);
 
         Ok(())
     }
@@ -832,22 +841,31 @@ fn queue_skipped_builds_for_recheck(st: &GraphState) -> Result<(), ActorProcessi
     send_pending_work(st, RecordWriteJob::RecheckWantedFromSkipped(skipped))
 }
 
-pub(crate) fn send_unblock_more_parents_if_not_queued(
+fn send_unblock_more_parents_if_not_queued(
     graph_writer: &ActorRef<GraphMsg>,
     queued: &AtomicBool,
-) {
-    if !queued.swap(true, Ordering::SeqCst)
-        && graph_writer
-            .send_message(GraphMsg::UnblockMoreParents)
-            .is_err()
-    {
-        queued.store(false, Ordering::SeqCst);
+) -> Result<(), ActorProcessingErr> {
+    if queued.swap(true, Ordering::SeqCst) {
+        return Ok(());
     }
+    graph_writer
+        .send_message(GraphMsg::UnblockMoreParents)
+        .map_err(|error| {
+            queued.store(false, Ordering::SeqCst);
+            error.into()
+        })
 }
 
-fn queue_unblock_more_parents(myself: &ActorRef<GraphMsg>, st: &GraphState) {
-    if st.ctx.memory.parents_still_blocked.take_committed() {
-        send_unblock_more_parents_if_not_queued(myself, &st.unblock_next_parents_message_is_queued);
+async fn forward_unblock_requests(
+    parents_still_blocked: TransactionBlockedParents,
+    graph_writer: ActorRef<GraphMsg>,
+    queued: Arc<AtomicBool>,
+) {
+    loop {
+        parents_still_blocked.wait_for_unblock_needed().await;
+        if send_unblock_more_parents_if_not_queued(&graph_writer, &queued).is_err() {
+            return;
+        }
     }
 }
 

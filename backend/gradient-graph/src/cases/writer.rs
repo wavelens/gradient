@@ -1854,7 +1854,7 @@ pub(super) fn parent_drv_path(index: usize) -> String {
     format!("q{index:031}-p{index}.drv")
 }
 
-pub(super) fn add_parent_derivations(shape: Shape) -> Shape {
+pub(super) fn add_parent_derivations(shape: Shape, dependency_derivation: &str) -> Shape {
     (0..TEST_PARENT_DERIVATIONS_WAITING).fold(shape, |shape, index| {
         shape
             .derivation(&parent_drv_path(index))
@@ -1864,16 +1864,15 @@ pub(super) fn add_parent_derivations(shape: Shape) -> Shape {
             .probed()
             .drv_cached()
             .output(&format!("r{index:031}"))
-            .depends_on(D)
+            .depends_on(dependency_derivation)
     })
 }
 
 pub(super) fn parents_waiting_on_building_d(evaluation: EvaluationId) -> Shape {
-    add_parent_derivations(building_with_open_dispatch(
-        shape().evaluation(evaluation),
+    add_parent_derivations(
+        building_with_open_dispatch(shape().evaluation(evaluation), D, D_OUT),
         D,
-        D_OUT,
-    ))
+    )
 }
 
 pub(super) async fn parent_derivation_ids(case: &Case) -> BTreeSet<DerivationId> {
@@ -1952,7 +1951,7 @@ async fn w_another_message_runs_between_two_steps() {
 async fn w_a_flip_in_a_record_group_over_the_limit_is_continued_by_the_graph_writer() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(
-        add_parent_derivations(shape().evaluation(e1))
+        add_parent_derivations(shape().evaluation(e1), D)
             .derivation(D)
             .output(D_OUT)
             .cached_output(D),

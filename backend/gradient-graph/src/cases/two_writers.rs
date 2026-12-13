@@ -34,7 +34,7 @@ use crate::messages::{
 use crate::test_ctx::Batch;
 use crate::writer::{
     CLAIM_TRANSACTION_KIND, GraphMsg, GraphWriterTransactionLimits, MAX_SKIPPED_BUILDS_PER_RECHECK,
-    RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds,
+    RECORD_ROW_BUDGET_OVERRIDE, WAIT_AFTER_LAST_STATEMENT, recheck_skipped_builds, transact,
 };
 
 const REPLY_WAIT: Duration = Duration::from_secs(2);
@@ -278,6 +278,7 @@ fn unfetchable_completed_dependency_with_waiting_parents(evaluation: EvaluationI
             .drv_cached()
             .output(D_OUT)
             .build_status(BuildStatus::Completed),
+        D,
     )
 }
 
@@ -293,7 +294,12 @@ async fn commit_nar_outside_writer(case: &Case, evaluation: EvaluationId) {
         std::slice::from_ref(&commit),
     )
     .await;
-    case.run_in_transaction_with_limits(
+    let mut context_with_fresh_parents_blocked_notification = case.ctx.clone();
+    context_with_fresh_parents_blocked_notification
+        .memory
+        .parents_still_blocked = Default::default();
+    transact(
+        &context_with_fresh_parents_blocked_notification,
         GraphWriterTransactionLimits::for_message_kind("commit_nar"),
         |scoped| {
             let (commit, existing_object_keys) = (&commit, &existing_object_keys);
@@ -319,7 +325,6 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
     ))
     .await;
     commit_nar_outside_writer(&case, e1).await;
-    case.ctx.memory.parents_still_blocked.take_committed();
     let unblocked_up_to = case
         .sb(D)
         .await
@@ -432,7 +437,6 @@ async fn w_a_started_writer_continues_parents_left_blocked() {
         .await
         .expect("the graph writer stops");
     commit_nar_outside_writer(&case, e1).await;
-    case.ctx.memory.parents_still_blocked.take_committed();
     assert_eq!(
         count_queued_parent_builds(&case).await,
         250,
