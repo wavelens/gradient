@@ -50,9 +50,12 @@ use crate::messages::{
 };
 use crate::test_ctx::{Batch, BatchReport};
 use crate::writer::{
-    DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS, GraphMsg,
-    GraphWriterTransactionLimits, MAX_REPAIR_STEP_RETRIES, RECORD_ROW_BUDGET_OVERRIDE,
+    CLAIM_TRANSACTION_KIND, DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, GRAPH_TX_ATTEMPTS,
+    GraphMsg, GraphWriterTransactionLimits, MAX_REPAIR_STEP_RETRIES, RECORD_ROW_BUDGET_OVERRIDE,
     REPAIR_STEP_FAIL_COUNT, postgres_sqlstate_from_error_chain,
+};
+use gradient_util::telemetry::metric::{
+    GRAPH_SAVEPOINT_COUNT, GRAPH_TRANSACTION_MS, GRAPH_TRANSACTION_RETRIES,
 };
 
 const DERIVATION_UPDATE_TRANSACTION_ID_TRIGGER_SQL: &str = "
@@ -292,15 +295,45 @@ async fn m03_a_malformed_nar_among_queued_commits_fails_alone_and_the_good_paths
     };
     let of_source = nar(SOURCE, "source");
 
-    let (first, (second, third)) = together(
-        case.commit_nar_result(of_b),
-        together(
-            case.commit_nar_result(of_malformed),
-            case.commit_nar_result(of_source),
-        ),
-    )
-    .await;
+    let mut results = None;
+    let mut committed_kinds = Vec::new();
+    let metrics = case
+        .record_writer_metrics(async {
+            committed_kinds = case
+                .record_writer_order(async {
+                    results = Some(
+                        together(
+                            case.commit_nar_result(of_b),
+                            together(
+                                case.commit_nar_result(of_malformed),
+                                case.commit_nar_result(of_source),
+                            ),
+                        )
+                        .await,
+                    );
+                })
+                .await;
+        })
+        .await;
+    let (first, (second, third)) = results.expect("the commits reply");
 
+    assert!(
+        savepoint_labels(&metrics).contains(&"commit_nar"),
+        "the failed attempt runs again with savepoints: {metrics:?}"
+    );
+    assert_eq!(
+        sample_count(&metrics, GRAPH_TRANSACTION_MS, "commit_nar"),
+        committed_kinds
+            .iter()
+            .filter(|kind| **kind == "commit_nar")
+            .count(),
+        "one sample per committed transaction: {metrics:?}"
+    );
+    assert_eq!(
+        sample_count(&metrics, GRAPH_TRANSACTION_RETRIES, "commit_nar"),
+        0,
+        "{metrics:?}"
+    );
     assert!(first.is_ok(), "after 1: first result ok: {first:?}");
     assert!(third.is_ok(), "after 1: third result ok: {third:?}");
     let error = second.expect_err("after 1: second result error");
@@ -2024,11 +2057,34 @@ async fn failing_claim_batch_keeps_output_reports() {
     );
     case.sql(NOTE_TRANSACTIONS).await;
 
-    let (first_good, failing, second_good, reported) = tokio::join!(
-        case.graph.claim_build_batch("w1", w1, vec![first_good]),
-        case.graph.claim_build_batch("w2", w2, vec![failing]),
-        case.graph.claim_build_batch("w3", w3, vec![second_good]),
-        case.graph.queue_build_output(report),
+    let mut results = None;
+    let metrics = case
+        .record_writer_metrics(async {
+            results = Some(tokio::join!(
+                case.graph.claim_build_batch("w1", w1, vec![first_good]),
+                case.graph.claim_build_batch("w2", w2, vec![failing]),
+                case.graph.claim_build_batch("w3", w3, vec![second_good]),
+                case.graph.queue_build_output(report),
+            ));
+        })
+        .await;
+    let (first_good, failing, second_good, reported) = results.expect("the messages reply");
+
+    assert!(
+        savepoint_labels(&metrics).contains(&"claim_build_batch_of_one_worker"),
+        "the failed attempt runs again with savepoints: {metrics:?}"
+    );
+    for step_kind in ["claim_build_batch", CLAIM_TRANSACTION_KIND] {
+        assert_eq!(
+            sample_count(&metrics, GRAPH_TRANSACTION_MS, step_kind),
+            1,
+            "{step_kind}: {metrics:?}"
+        );
+    }
+    assert_eq!(
+        sample_count(&metrics, GRAPH_TRANSACTION_RETRIES, CLAIM_TRANSACTION_KIND),
+        0,
+        "{metrics:?}"
     );
 
     for (worker, result) in [("w1", first_good), ("w3", second_good)] {
@@ -2050,6 +2106,87 @@ async fn failing_claim_batch_keeps_output_reports() {
     assert_eq!(case.status(C).await, BuildStatus::Building, "sb(C)");
     assert_eq!(case.status(D).await, BuildStatus::Queued, "sb(D)");
     assert_eq!(case.status(Z).await, BuildStatus::Building, "sb(Z)");
+    case.finish().await;
+}
+
+fn savepoint_labels(metrics: &[(&'static str, &'static str)]) -> Vec<&'static str> {
+    metrics
+        .iter()
+        .filter(|(metric, _)| *metric == GRAPH_SAVEPOINT_COUNT)
+        .map(|(_, label)| *label)
+        .collect()
+}
+
+fn sample_count(metrics: &[(&'static str, &'static str)], metric: &str, label: &str) -> usize {
+    metrics
+        .iter()
+        .filter(|(recorded, recorded_label)| *recorded == metric && *recorded_label == label)
+        .count()
+}
+
+#[tokio::test]
+async fn a_flush_without_a_failing_step_opens_no_savepoint() {
+    let e1 = EvaluationId::now_v7();
+    let seed = queued_build(
+        queued_build(
+            chain(e1).derivation(B).build_status(BuildStatus::Completed),
+            C,
+            C_OUT,
+        ),
+        D,
+        D_OUT,
+    );
+    let case = Case::start_with_unstored_outputs(seed, 1).await;
+    let (w1, w2) = (
+        case.db.ensure_open_worker_connection_id("w1").await,
+        case.db.ensure_open_worker_connection_id("w2").await,
+    );
+    let (claim_of_c, claim_of_d) = (
+        case.make_build_claim(e1, C, None).await,
+        case.make_build_claim(e1, D, None).await,
+    );
+    let ready = case.sb_ids(&[C]).await;
+
+    let metrics = case
+        .record_writer_metrics(async {
+            case.graph.queue_ready_stamp(ready, Vec::new());
+            let (of_c, of_d, of_b, of_source) = tokio::join!(
+                case.graph.claim_build_batch("w1", w1, vec![claim_of_c]),
+                case.graph.claim_build_batch("w2", w2, vec![claim_of_d]),
+                case.commit_nar_result(with_references(nar(B_OUT, "b"), &[(B_OUT, "b")])),
+                case.commit_nar_result(nar(SOURCE, "source")),
+            );
+            for (worker, claimed) in [("w1", of_c), ("w2", of_d)] {
+                let results = claimed.expect("the claims are written").results;
+                assert_eq!(results, [BuildClaimResult::Claimed], "claims of {worker}");
+            }
+            of_b.expect("the NAR of B is committed");
+            of_source.expect("the NAR of the source is committed");
+            let dispatched_job = case.open_assignment(C).await.expect("a dispatch of C").id;
+            case.graph.queue_build_context(crate::messages::BuildStart {
+                dispatched_job,
+                substitute: false,
+                build_context: serde_json::json!({}),
+            });
+            case.built_outputs(C, vec![reported_output(C_OUT, "c")], false)
+                .await;
+            case.build_completed(C).await;
+        })
+        .await;
+
+    assert_eq!(savepoint_labels(&metrics), Vec::<&str>::new());
+    for step_kind in ["ready_stamp_write", "claim_build_batch", "build_context"] {
+        assert_eq!(
+            sample_count(&metrics, GRAPH_TRANSACTION_MS, step_kind),
+            1,
+            "{step_kind}: {metrics:?}"
+        );
+    }
+    assert!(case.sb(B).await.fetchable, "sb(B).fetchable");
+    assert!(case.sb(C).await.ready_at.is_some(), "sb(C).ready_at set");
+    assert_eq!(case.status(A).await, BuildStatus::Queued, "sb(A)");
+    assert_eq!(case.status(D).await, BuildStatus::Building, "sb(D)");
+    case.zero_drift("after the flush").await;
     case.finish().await;
 }
 

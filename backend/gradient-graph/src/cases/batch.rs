@@ -25,7 +25,10 @@ use super::{
     with_output,
 };
 use crate::test_ctx::{Batch, BatchReport};
-use crate::writer::{DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, in_savepoint};
+use crate::writer::{
+    DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS, in_savepoint,
+    run_transaction_with_savepoint_retry,
+};
 
 #[derive(Debug, Default, PartialEq)]
 struct SharedBuild {
@@ -1401,7 +1404,7 @@ async fn a_rolled_back_savepoint_publishes_none_of_its_startable_moves_or_probe_
         move |scoped| async move {
             scoped.memory.startable_set.enter([kept]);
             scoped.memory.probe_requests.send(vec![kept]);
-            let outcome = in_savepoint(&scoped, |inner| async move {
+            let outcome = in_savepoint(&scoped, "rolled_back_step", |inner| async move {
                 inner.memory.startable_set.enter([rolled_back]);
                 inner
                     .memory
@@ -1430,6 +1433,49 @@ async fn a_rolled_back_savepoint_publishes_none_of_its_startable_moves_or_probe_
 }
 
 #[tokio::test]
+async fn a_failed_flush_attempt_publishes_none_of_its_staged_memory() {
+    let case = Case::start(shape().evaluation(EvaluationId::now_v7())).await;
+    case.ctx.memory.startable_set.take();
+    case.probe_requests();
+    let (first_attempt, second_attempt) = (DerivationId::now_v7(), DerivationId::now_v7());
+    let attempts = &std::sync::atomic::AtomicU32::new(0);
+
+    run_transaction_with_savepoint_retry(
+        &case.ctx,
+        DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
+        move |scoped| async move {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let staged = if attempt == 0 {
+                first_attempt
+            } else {
+                second_attempt
+            };
+            scoped.memory.startable_set.enter([staged]);
+            scoped.memory.probe_requests.send(vec![staged]);
+            in_savepoint(&scoped, "failing_step", |_| async move {
+                if attempt == 0 {
+                    Err(anyhow::anyhow!("the step fails in the first attempt"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+        },
+    )
+    .await
+    .expect("the attempt with savepoints commits");
+
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let moves = case.ctx.memory.startable_set.take();
+    assert_eq!(
+        moves.entered,
+        std::collections::HashSet::from([second_attempt])
+    );
+    assert_eq!(case.probe_requests(), BTreeSet::from([second_attempt]));
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a_rolled_back_record_feeds_nothing_and_its_retry_feeds_once() {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(shape().evaluation(e1)).await;
@@ -1439,7 +1485,7 @@ async fn a_rolled_back_record_feeds_nothing_and_its_retry_feeds_once() {
     case.run_in_transaction_with_limits(
         DEFAULT_GRAPH_WRITER_MESSAGE_TRANSACTION_LIMITS,
         move |scoped| async move {
-            let rolled_back = in_savepoint(&scoped, |inner| async move {
+            let rolled_back = in_savepoint(&scoped, "rolled_back_step", |inner| async move {
                 Case::walk_in(&inner, batch).await?;
                 Err::<(), _>(anyhow::anyhow!("the savepoint rolls back"))
             })

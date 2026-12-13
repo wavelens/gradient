@@ -4,14 +4,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use gradient_db::DbContext;
 use gradient_db::connection::find_sessions_with_transaction_older_than;
 use gradient_db::graph::can_start::{ParentWithPendingInput, find_startable_parent_builds};
 use gradient_db::graph::consistency::BuildGraphConsistencyCheckStep;
@@ -24,6 +22,7 @@ use gradient_db::status::{
     CompletionCheckBuildSet, building_derivations_for_output_path_hashes, complete_builds,
     find_needed_output_paths_missing_from_store_by_build,
 };
+use gradient_db::{DbContext, StepIsolation};
 use gradient_entity::StorePath;
 use gradient_types::ids::WorkerConnectionId;
 use gradient_types::{DerivationBuildId, DerivationId, EvaluationId};
@@ -86,9 +85,36 @@ pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME:
 
 pub(crate) type Reply<T> = RpcReplyPort<anyhow::Result<T>>;
 
+#[derive(Debug)]
+struct FlushStepFailed {
+    step_kind: &'static str,
+}
+
+impl std::fmt::Display for FlushStepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Flush step {} failed without its own savepoint. Retries of the transaction use one savepoint for each step.",
+            self.step_kind
+        )
+    }
+}
+
+fn record_metric(metric: &'static str, label: &'static str, value: f64) {
+    STATS.record(metric, label, value);
+    #[cfg(test)]
+    RECORDED_METRICS.with_borrow_mut(|recorded| {
+        if let Some(recorded) = recorded {
+            recorded.push((metric, label));
+        }
+    });
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static COMMITTED_MESSAGE_KINDS: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static RECORDED_METRICS: std::cell::RefCell<Option<Vec<(&'static str, &'static str)>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static REPAIR_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static RECORD_ROW_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
@@ -961,12 +987,12 @@ impl TransactionBuildWork {
     async fn run_flush_steps(
         &self,
         scoped: &DbContext,
-        flush_steps_time_ns: &AtomicU64,
+        flush_step_durations: &Mutex<Vec<(&'static str, Duration)>>,
     ) -> anyhow::Result<TransactionStepResults> {
         let build_contexts = run_flush_step_in_savepoint(
             scoped,
             "build_context",
-            flush_steps_time_ns,
+            flush_step_durations,
             !self.build_starts.is_empty(),
             |inner| async move { flush_queued_build_contexts(&inner, &self.build_starts).await },
         )
@@ -974,7 +1000,7 @@ impl TransactionBuildWork {
         let ready_stamps = run_flush_step_in_savepoint(
             scoped,
             "ready_stamp_write",
-            flush_steps_time_ns,
+            flush_step_durations,
             self.has_ready_stamps_or_closure_sizes(),
             |inner| async move {
                 transition::ready(
@@ -989,7 +1015,7 @@ impl TransactionBuildWork {
         let claims = run_flush_step_in_savepoint(
             scoped,
             "claim_build_batch",
-            flush_steps_time_ns,
+            flush_step_durations,
             !self.claims.is_empty(),
             |inner| async move { claim_worker_build_batches(&inner, &self.claims).await },
         )
@@ -1007,7 +1033,7 @@ impl TransactionBuildWork {
 async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphState) {
     let (work, claim_replies) = TransactionBuildWork::take_build_work(st);
     let step_has_work = work.flush_step_queue_flags();
-    let Some(outcome) = run_flush_with_savepoints(st, &work, &step_has_work).await else {
+    let Some(outcome) = run_flush_with_savepoint_retry(st, &work, &step_has_work).await else {
         return;
     };
     let results = match outcome {
@@ -1035,7 +1061,7 @@ async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphStat
     }
 }
 
-async fn run_flush_with_savepoints(
+async fn run_flush_with_savepoint_retry(
     st: &GraphState,
     work: &TransactionBuildWork,
     step_has_work: &[(&'static str, bool)],
@@ -1046,13 +1072,30 @@ async fn run_flush_with_savepoints(
 
     let started = Instant::now();
     let limits = GraphWriterTransactionLimits::for_message_kind(CLAIM_TRANSACTION_KIND);
-    let flush_steps_time_ns = &AtomicU64::new(0);
-    let outcome = transact(&st.ctx, limits, |scoped| async move {
-        work.run_flush_steps(&scoped, flush_steps_time_ns).await
+    let flush_step_durations = &Mutex::new(Vec::new());
+    let outcome = run_transaction_with_savepoint_retry(&st.ctx, limits, |scoped| async move {
+        flush_step_durations
+            .lock()
+            .expect("the flush step durations")
+            .clear();
+        work.run_flush_steps(&scoped, flush_step_durations).await
     })
     .await;
-    let steps_time = Duration::from_nanos(flush_steps_time_ns.load(Ordering::Relaxed));
-    STATS.record(
+    let flush_step_durations = std::mem::take(
+        &mut *flush_step_durations
+            .lock()
+            .expect("the flush step durations"),
+    );
+    let mut steps_time = Duration::ZERO;
+    for (step_kind, elapsed) in flush_step_durations {
+        record_metric(
+            metric::GRAPH_TRANSACTION_MS,
+            step_kind,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+        steps_time += elapsed;
+    }
+    record_metric(
         metric::GRAPH_TRANSACTION_MS,
         CLAIM_TRANSACTION_KIND,
         started.elapsed().saturating_sub(steps_time).as_secs_f64() * 1000.0,
@@ -1077,7 +1120,7 @@ async fn run_flush_with_savepoints(
 async fn run_flush_step_in_savepoint<T, F, Fut>(
     scoped: &DbContext,
     step_kind: &'static str,
-    flush_steps_time_ns: &AtomicU64,
+    flush_step_durations: &Mutex<Vec<(&'static str, Duration)>>,
     has_work: bool,
     work: F,
 ) -> anyhow::Result<anyhow::Result<T>>
@@ -1091,17 +1134,11 @@ where
     }
 
     let started = Instant::now();
-    let outcome = in_savepoint(scoped, work).await;
-    let elapsed = started.elapsed();
-    STATS.record(
-        metric::GRAPH_TRANSACTION_MS,
-        step_kind,
-        elapsed.as_secs_f64() * 1000.0,
-    );
-    flush_steps_time_ns.fetch_add(
-        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
+    let outcome = in_savepoint(scoped, step_kind, work).await;
+    flush_step_durations
+        .lock()
+        .expect("the flush step durations")
+        .push((step_kind, started.elapsed()));
     escalate_retryable(outcome)
 }
 
@@ -1118,9 +1155,11 @@ async fn claim_worker_build_batches(
         })
         .collect();
     let workers_ref = &workers;
-    let together = in_savepoint(scoped, |inner| async move {
-        Ok(claim_builds_for_workers(&inner, workers_ref).await?)
-    })
+    let together = in_savepoint(
+        scoped,
+        "claim_build_batch_of_all_workers",
+        |inner| async move { Ok(claim_builds_for_workers(&inner, workers_ref).await?) },
+    )
     .await;
     match escalate_retryable(together)? {
         Ok(results) => return Ok(results.into_iter().map(Ok).collect()),
@@ -1131,13 +1170,17 @@ async fn claim_worker_build_batches(
 
     let mut results = Vec::with_capacity(workers.len());
     for worker in &workers {
-        let one = in_savepoint(scoped, |inner| async move {
-            let mut claimed =
-                claim_builds_for_workers(&inner, std::slice::from_ref(worker)).await?;
-            claimed
-                .pop()
-                .context("A claim for one worker returns exactly one result.")
-        })
+        let one = in_savepoint(
+            scoped,
+            "claim_build_batch_of_one_worker",
+            |inner| async move {
+                let mut claimed =
+                    claim_builds_for_workers(&inner, std::slice::from_ref(worker)).await?;
+                claimed
+                    .pop()
+                    .context("A claim for one worker returns exactly one result.")
+            },
+        )
         .await;
         results.push(escalate_retryable(one)?);
     }
@@ -1398,7 +1441,7 @@ pub(crate) async fn commit_queued_nar_uploads(
         &nar::find_object_keys_in_storage_at_batch_start(ctx, &commits).await;
     let commits_ref = &commits;
     let limits = GraphWriterTransactionLimits::for_message_kind("commit_nar");
-    let committed = transact(ctx, limits, move |scoped| async move {
+    let committed = run_transaction_with_savepoint_retry(ctx, limits, move |scoped| async move {
         let committed = commit_nars(&scoped, commits_ref, existing_object_keys).await?;
         let substitute_logs = claim_landed_paths(&scoped, commits_ref, &committed).await?;
         Ok((committed, substitute_logs))
@@ -1446,7 +1489,7 @@ pub fn derivation_save_failure_user_message(err: &anyhow::Error) -> String {
 
 fn escalate_retryable<T>(outcome: anyhow::Result<T>) -> anyhow::Result<anyhow::Result<T>> {
     match outcome {
-        Err(e) if is_retryable(&e) => Err(e),
+        Err(e) if must_abort_transaction(&e) => Err(e),
         outcome => Ok(outcome),
     }
 }
@@ -1460,13 +1503,13 @@ async fn commit_nars(
     if commits.is_empty() {
         return Ok(Vec::new());
     }
-    match in_savepoint(scoped, |inner| async move {
+    match in_savepoint(scoped, "commit_nar", |inner| async move {
         nar::commit_batch(&inner, commits, existing_object_keys).await
     })
     .await
     {
         Ok(done) => return Ok(done.into_iter().map(Ok).collect()),
-        Err(e) if is_retryable(&e) => return Err(e),
+        Err(e) if must_abort_transaction(&e) => return Err(e),
         Err(e) => {
             warn!(error = %e, nars = commits.len(), "NAR batch failed; committing one by one")
         }
@@ -1506,7 +1549,7 @@ async fn claim_landed_paths(
     }
 
     let hashes = &hashes;
-    let claimed = in_savepoint(scoped, |inner| async move {
+    let claimed = in_savepoint(scoped, "claim_landed_paths", |inner| async move {
         claims::claim_committed_paths(&inner, hashes).await
     })
     .await;
@@ -1568,12 +1611,17 @@ pub(crate) async fn queue_builds_for_stored_inputs(
     scoped: &DbContext,
     hashes: &[String],
 ) -> anyhow::Result<()> {
-    let promoted_builds = in_savepoint(scoped, |inner| async move {
-        let changes =
-            gradient_db::graph::can_start::queue_builds_for_stored_sources(&inner, hashes).await?;
-        gradient_db::status::emit_transition_effects(&inner, &changes).await?;
-        Ok(())
-    })
+    let promoted_builds = in_savepoint(
+        scoped,
+        "queue_builds_for_stored_inputs",
+        |inner| async move {
+            let changes =
+                gradient_db::graph::can_start::queue_builds_for_stored_sources(&inner, hashes)
+                    .await?;
+            gradient_db::status::emit_transition_effects(&inner, &changes).await?;
+            Ok(())
+        },
+    )
     .await;
     if let Err(e) = escalate_retryable(promoted_builds)? {
         warn!(error = %e, paths = hashes.len(), "Builds that wait for these input sources stay Created until the next repair of the start gate");
@@ -1588,19 +1636,40 @@ async fn commit_one(
     commit: &NarCommit,
     existing_object_keys: &HashSet<String>,
 ) -> anyhow::Result<NarCommitted> {
-    in_savepoint(scoped, |inner| async move {
+    in_savepoint(scoped, "commit_one_nar", |inner| async move {
         nar::commit(&inner, commit, existing_object_keys).await
     })
     .await
 }
 
-pub(crate) async fn in_savepoint<T, F, Fut>(scoped: &DbContext, work: F) -> anyhow::Result<T>
+pub(crate) async fn in_savepoint<T, F, Fut>(
+    scoped: &DbContext,
+    step_kind: &'static str,
+    work: F,
+) -> anyhow::Result<T>
 where
     F: FnOnce(DbContext) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
+    if scoped.step_isolation == StepIsolation::OnTransaction {
+        return work(scoped.clone()).await.map_err(|e| {
+            if is_retryable(&e) {
+                e
+            } else {
+                e.context(FlushStepFailed { step_kind })
+            }
+        });
+    }
+
     let memory_before_savepoint = scoped.memory.staged_memory_copy();
-    let savepoint = Arc::new(scoped.worker_db.begin().await.context("savepoint")?);
+    let savepoint = match scoped.worker_db.as_transaction() {
+        Some(transaction) => {
+            record_metric(metric::GRAPH_SAVEPOINT_COUNT, step_kind, 1.0);
+            transaction.begin().await
+        }
+        None => scoped.worker_db.begin().await,
+    };
+    let savepoint = Arc::new(savepoint.context("savepoint")?);
     let outcome = work(scoped.in_transaction(Arc::clone(&savepoint))).await;
     let savepoint =
         Arc::try_unwrap(savepoint).map_err(|_| anyhow!("a savepoint handle escaped its batch"))?;
@@ -1614,6 +1683,32 @@ where
             scoped.memory.restore_staged_memory(memory_before_savepoint);
             Err(e)
         }
+    }
+}
+
+pub(crate) async fn run_transaction_with_savepoint_retry<T, F, Fut>(
+    ctx: &DbContext,
+    limits: GraphWriterTransactionLimits,
+    work: F,
+) -> anyhow::Result<T>
+where
+    F: Fn(DbContext) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let on_transaction = DbContext {
+        step_isolation: StepIsolation::OnTransaction,
+        ..ctx.clone()
+    };
+    match transact(&on_transaction, limits, &work).await {
+        Err(e) if e.downcast_ref::<FlushStepFailed>().is_some() => {
+            debug!(error = %e, message_kind = limits.message_kind, "A flush step failed without savepoints. Retry the transaction with a savepoint on each step.");
+            let per_step_savepoint = DbContext {
+                step_isolation: StepIsolation::PerStepSavepoint,
+                ..ctx.clone()
+            };
+            transact(&per_step_savepoint, limits, work).await
+        }
+        outcome => outcome,
     }
 }
 
@@ -1635,7 +1730,7 @@ where
         let started = Instant::now();
         match transact_once(ctx, limits, &work).await {
             Err(e) if attempt < limits.max_transaction_attempts && is_retryable(&e) => {
-                STATS.record(metric::GRAPH_TRANSACTION_RETRIES, limits.message_kind, 1.0);
+                record_metric(metric::GRAPH_TRANSACTION_RETRIES, limits.message_kind, 1.0);
                 warn!(
                     message_kind = limits.message_kind,
                     attempt,
@@ -1680,6 +1775,10 @@ pub(crate) fn postgres_sqlstate_from_error_chain(err: &anyhow::Error) -> Option<
     gradient_db::database_error_kind_text_and_sqlstate_for_warning_log(err).1
 }
 
+fn must_abort_transaction(err: &anyhow::Error) -> bool {
+    is_retryable(err) || err.downcast_ref::<FlushStepFailed>().is_some()
+}
+
 fn is_retryable(err: &anyhow::Error) -> bool {
     postgres_sqlstate_from_error_chain(err)
         .is_some_and(|code| ["40P01", "40001", "25P02", "55P03"].contains(&code.as_str()))
@@ -1699,8 +1798,11 @@ where
     let outcome = write_graph_in_transaction_once(ctx, limits, work).await;
     STATS.record(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
     let is_flush = limits.message_kind == CLAIM_TRANSACTION_KIND;
-    if !is_flush {
-        STATS.record(
+    let failed_without_savepoint = outcome
+        .as_ref()
+        .is_err_and(|e| e.downcast_ref::<FlushStepFailed>().is_some());
+    if !is_flush && !failed_without_savepoint {
+        record_metric(
             metric::GRAPH_TRANSACTION_MS,
             limits.message_kind,
             started.elapsed().as_secs_f64() * 1000.0,

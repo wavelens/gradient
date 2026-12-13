@@ -120,6 +120,7 @@ pub(crate) async fn ctx_at(db: DatabaseConnection, dir: &std::path::Path) -> (Db
 
     let worker_db = WorkerDb::new(db);
     let ctx = DbContext {
+        step_isolation: crate::StepIsolation::PerStepSavepoint,
         worker_db: worker_db.clone(),
         web_db: WebDb::new(empty_db()),
         config: Arc::new(RuntimeConfig::from_cli(&cli).expect("test config")),

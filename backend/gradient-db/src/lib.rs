@@ -101,7 +101,7 @@ pub use self::chunked::{IN_CHUNK_SIZE, fetch_in_chunks, for_each_chunk};
 pub use self::context::{
     AlreadyStoredPushCacheQueryStorePathHashesByProject, DbContext, DbMemory,
     DependencyOutputPublishRequests, DependencyOutputSigningRequest, HeldEvaluations, Hold,
-    ProbeRequests, Wakeups,
+    ProbeRequests, StepIsolation, Wakeups,
 };
 pub use self::error::{MissingRow, database_error_kind_text_and_sqlstate_for_warning_log};
 pub use self::graph::walks::HasOpenTransaction;

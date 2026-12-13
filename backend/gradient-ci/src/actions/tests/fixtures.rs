@@ -183,6 +183,7 @@ pub fn make_ci_context_from_worker_and_web_databases(
     let config = std::sync::Arc::new(RuntimeConfig::from_cli(&cli).expect("valid test config"));
     let nar_storage = NarStore::local(&config.server.base_dir).expect("nar store");
     let db = DbContext {
+        step_isolation: gradient_db::StepIsolation::PerStepSavepoint,
         worker_db: WorkerDb::new(worker),
         web_db: WebDb::new(web),
         config,

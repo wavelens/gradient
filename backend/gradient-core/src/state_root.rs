@@ -129,6 +129,7 @@ impl AppState {
 
     pub fn db(&self) -> DbContext {
         DbContext {
+            step_isolation: gradient_db::StepIsolation::PerStepSavepoint,
             worker_db: self.worker_db.clone(),
             web_db: self.web_db.clone(),
             config: self.config.clone(),

@@ -586,6 +586,13 @@ pub struct SavepointStagedMemory {
     changed_graph_evaluations: std::collections::BTreeSet<EvaluationId>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepIsolation {
+    OnTransaction,
+    #[default]
+    PerStepSavepoint,
+}
+
 #[derive(Clone, Debug)]
 pub struct DbContext {
     pub worker_db: WorkerDb,
@@ -599,6 +606,7 @@ pub struct DbContext {
     pub memory: DbMemory,
     pub store_path_mapping: Arc<dyn StorePathMapping>,
     pub user_supplied_url_http_client: gradient_util::http::HttpClientForUserSuppliedUrls,
+    pub step_isolation: StepIsolation,
 }
 
 impl DbContext {
@@ -625,6 +633,7 @@ impl DbContext {
         DbContext {
             worker_db: self.worker_db.detached(),
             memory: self.memory.unstaged(),
+            step_isolation: StepIsolation::PerStepSavepoint,
             ..self.clone()
         }
     }

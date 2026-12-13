@@ -36,6 +36,7 @@ pub async fn ctx_with_crypt_file(db: DatabaseConnection, crypt_file: &str) -> Db
     .expect("test cli");
     let config = Arc::new(RuntimeConfig::from_cli(&cli).expect("test config"));
     DbContext {
+        step_isolation: gradient_db::StepIsolation::PerStepSavepoint,
         worker_db: WorkerDb::new(db.clone()),
         web_db: WebDb::new(db),
         config,

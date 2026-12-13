@@ -67,7 +67,9 @@ use crate::messages::{
 use crate::test_ctx::{
     Batch, BatchReport, apply_in, ctx_with_crypt_file, secret_file, send, signing_key, worker_loss,
 };
-use crate::writer::{COMMITTED_MESSAGE_KINDS, GraphMsg, GraphWriterTransactionLimits, transact};
+use crate::writer::{
+    COMMITTED_MESSAGE_KINDS, GraphMsg, GraphWriterTransactionLimits, RECORDED_METRICS, transact,
+};
 use crate::{Graph, testing};
 
 pub(crate) use shared::*;
@@ -681,6 +683,15 @@ impl Case {
     pub async fn stream_completed(&self, evaluation: EvaluationId) {
         self.transition(Transition::EvalStreamCompleted { evaluation })
             .await;
+    }
+
+    pub async fn record_writer_metrics(
+        &self,
+        future: impl Future,
+    ) -> Vec<(&'static str, &'static str)> {
+        RECORDED_METRICS.set(Some(Vec::new()));
+        future.await;
+        RECORDED_METRICS.take().unwrap_or_default()
     }
 
     pub async fn record_writer_order(&self, future: impl Future) -> Vec<&'static str> {
