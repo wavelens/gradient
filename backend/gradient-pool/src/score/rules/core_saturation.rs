@@ -6,6 +6,7 @@
 
 use crate::estimate::MILLISECONDS_PER_SECOND;
 use crate::estimate::cores::{MIN_RESERVED_MILLICORES, expected_millicores};
+use crate::estimate::phase_capacity::{OverlapPeaks, candidate_peak_cpu_ram_builds};
 use crate::score::context::{InstanceContext, ScoredBuild, WorkerMetricsView};
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::weights::{
@@ -36,6 +37,43 @@ impl CoreSaturationRule {
     pub const NAME: &'static str = "CoreSaturationRule";
 }
 
+fn has_phased_running_builds(worker: &WorkerContext<'_>) -> bool {
+    worker
+        .running_build_phases
+        .iter()
+        .any(|timeline| !timeline.usage_phases.is_empty())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped positive build duration in milliseconds"
+)]
+fn candidate_phase_overlap(
+    metrics: &WorkerMetricsView,
+    job: &JobContext<'_>,
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+    estimate: &CandidateEstimate,
+) -> Option<OverlapPeaks> {
+    if !has_phased_running_builds(worker) {
+        return None;
+    }
+    let build_estimate = job.build_estimate();
+    let expected_cpu = expected_millicores(build_estimate, instance, metrics.full_cores());
+    let expected_ram = estimate.core_choice.map_or(0, |choice| {
+        choice.need.reserved_mb(instance.unmeasured_build_ram_mb())
+    });
+    let duration_ms = ((estimate.time.build_secs * MILLISECONDS_PER_SECOND).round() as u64).max(1);
+    Some(candidate_peak_cpu_ram_builds(
+        worker.running_build_phases,
+        duration_ms,
+        &build_estimate.usage_phases,
+        expected_cpu,
+        expected_ram,
+    ))
+}
+
 fn exceeds_cpu_capacity(metrics: &WorkerMetricsView, extra_millicores: u32) -> bool {
     let capacity = u64::from(metrics.cpu_count) * 1000;
     u64::from(metrics.running_build_millicores) + u64::from(extra_millicores) > capacity
@@ -54,12 +92,14 @@ fn smallest_build_exceeds_cpu_capacity(metrics: &WorkerMetricsView) -> bool {
     metrics.running_build_millicores > 0 && exceeds_cpu_capacity(metrics, MIN_RESERVED_MILLICORES)
 }
 
-fn extra_build_gains_too_little(
-    metrics: &WorkerMetricsView,
+fn extra_build_gains_too_little_at(
+    running_builds: u32,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
 ) -> bool {
-    let running_builds = metrics.assigned_build_job_count;
+    if running_builds == 0 {
+        return false;
+    }
     if let Some(curve) = instance.build_time_curve(worker.worker_id) {
         return extra_build_marginal_throughput(running_builds, |c| curve.relative_build_time(c))
             < MIN_MARGINAL_THROUGHPUT;
@@ -67,6 +107,14 @@ fn extra_build_gains_too_little(
     instance
         .learned_slowdown_per_extra_build(worker.worker_id)
         .is_some_and(|k| extra_build_throughput_share(running_builds, k) < MIN_MARGINAL_THROUGHPUT)
+}
+
+fn extra_build_gains_too_little(
+    metrics: &WorkerMetricsView,
+    worker: &WorkerContext<'_>,
+    instance: &InstanceContext,
+) -> bool {
+    extra_build_gains_too_little_at(metrics.assigned_build_job_count, worker, instance)
 }
 
 fn parallel_slowdown_seconds(
@@ -100,10 +148,21 @@ pub fn chain_step_skips_throughput_limit(
     instance: &InstanceContext,
 ) -> bool {
     worker.metrics.as_ref().is_some_and(|metrics| {
+        let fits_cpu = if has_phased_running_builds(worker) {
+            let estimate = CandidateEstimate::new(job, worker, instance);
+            candidate_phase_overlap(metrics, job, worker, instance, &estimate).is_none_or(
+                |overlap| {
+                    let capacity = u64::from(metrics.cpu_count) * 1000;
+                    capacity == 0 || overlap.peak_cpu_millicores <= capacity
+                },
+            )
+        } else {
+            !job_exceeds_cpu_capacity(metrics, job, instance)
+        };
         job.job.build().is_some_and(ScoredBuild::is_chain_step)
             && job.missing_count == 0
             && worker_can_take_chain_step_past_limit(worker, instance)
-            && !job_exceeds_cpu_capacity(metrics, job, instance)
+            && fits_cpu
             && parallel_slowdown_seconds(job, metrics, worker, instance)
                 .is_some_and(|seconds| seconds <= MAX_CHAIN_STEP_EXTRA_SECONDS)
     })
@@ -128,23 +187,60 @@ impl ScoreRule for CoreSaturationRule {
         job: &JobContext<'_>,
         worker: &WorkerContext<'_>,
         instance: &InstanceContext,
-        _estimate: &CandidateEstimate,
+        estimate: &CandidateEstimate,
     ) -> bool {
         let Some(metrics) = worker.metrics.as_ref() else {
             return false;
         };
-        job.is_derivation_build()
-            && metrics.assigned_build_job_count > 0
-            && (job_exceeds_cpu_capacity(metrics, job, instance)
-                || (extra_build_gains_too_little(metrics, worker, instance)
-                    && !chain_step_skips_throughput_limit(job, worker, instance)))
+        if !job.is_derivation_build() || metrics.assigned_build_job_count == 0 {
+            return false;
+        }
+        if let Some(overlap) = candidate_phase_overlap(metrics, job, worker, instance, estimate) {
+            let cpu_capacity = u64::from(metrics.cpu_count) * 1000;
+            let cpu_full = cpu_capacity > 0 && overlap.peak_cpu_millicores > cpu_capacity;
+            let ram_full = metrics.ram_total_mb > 0 && overlap.peak_ram_mb > metrics.ram_total_mb;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "non-negative effective parallel build count"
+            )]
+            let effective_running = overlap.effective_parallel_builds.round().max(0.0) as u32;
+            let throughput_full =
+                extra_build_gains_too_little_at(effective_running, worker, instance)
+                    && !chain_step_skips_throughput_limit(job, worker, instance);
+            return cpu_full || ram_full || throughput_full;
+        }
+        job_exceeds_cpu_capacity(metrics, job, instance)
+            || (extra_build_gains_too_little(metrics, worker, instance)
+                && !chain_step_skips_throughput_limit(job, worker, instance))
     }
 
     fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
         worker.metrics.as_ref().is_some_and(|metrics| {
-            metrics.assigned_build_job_count > 0
-                && (smallest_build_exceeds_cpu_capacity(metrics)
-                    || extra_build_gains_too_little(metrics, worker, instance))
+            if metrics.assigned_build_job_count == 0 {
+                return false;
+            }
+            if has_phased_running_builds(worker) {
+                let probe = candidate_peak_cpu_ram_builds(
+                    worker.running_build_phases,
+                    1_000,
+                    &[],
+                    MIN_RESERVED_MILLICORES,
+                    0,
+                );
+                let cpu_capacity = u64::from(metrics.cpu_count) * 1000;
+                let cpu_full = cpu_capacity > 0 && probe.peak_cpu_millicores > cpu_capacity;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "non-negative effective parallel build count"
+                )]
+                let effective_running = probe.effective_parallel_builds.round().max(0.0) as u32;
+                return cpu_full
+                    || extra_build_gains_too_little_at(effective_running, worker, instance);
+            }
+            smallest_build_exceeds_cpu_capacity(metrics)
+                || extra_build_gains_too_little(metrics, worker, instance)
         })
     }
 
@@ -571,5 +667,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn phased_running_build_admits_short_build_during_low_cpu_phase_and_blocks_burst_overlap() {
+        use crate::estimate::BuildResourceTimeline;
+        use gradient_wire::types::ResourceUsageSegment;
+
+        let phases = vec![
+            ResourceUsageSegment {
+                duration_ms: 600_000,
+                avg_millicores: 8_000,
+                peak_ram_mb: 25_000,
+            },
+            ResourceUsageSegment {
+                duration_ms: 900_000,
+                avg_millicores: 1_000,
+                peak_ram_mb: 38_000,
+            },
+            ResourceUsageSegment {
+                duration_ms: 60_000,
+                avg_millicores: 120_000,
+                peak_ram_mb: 16_000,
+            },
+        ];
+        let running = [BuildResourceTimeline {
+            elapsed_ms: 700_000,
+            remaining_ms: Some(860_000),
+            usage_phases: phases,
+            flat_cpu_millicores: 128_000,
+            flat_ram_mb: 38_000,
+            observed_peak_ram_mb: 36_000,
+            observed_current_ram_mb: Some(36_000),
+            observed_cpu_millicores: Some(1_000),
+        }];
+        let metrics = WorkerMetricsView {
+            cpu_count: 128,
+            ram_total_mb: 512_000,
+            assigned_build_job_count: 1,
+            running_build_millicores: 128_000,
+            ..Default::default()
+        };
+        let worker = WorkerContext {
+            metrics: Some(metrics),
+            running_build_phases: &running,
+            ..Default::default()
+        };
+        let instance = InstanceContext {
+            fallback_slowdown_per_extra_build: Some(0.5),
+            ..Default::default()
+        };
+        assert!(!CoreSaturationRule.vetoes_all_builds(&worker, &instance));
+
+        let short_est = BuildEstimate {
+            avg_cores: Some(4.0),
+            ..BuildEstimate::fixed(Some(2_000), Some(10_000), 3)
+        };
+        let short_job = ScoredJob::new_build(
+            "short",
+            ProjectId::now_v7(),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(short_est)),
+                ..Default::default()
+            },
+        );
+        let short_ctx = JobContext {
+            job: &short_job,
+            ..Default::default()
+        };
+        let short_ce = CandidateEstimate::new(&short_ctx, &worker, &instance);
+        assert!(!CoreSaturationRule.veto(&short_ctx, &worker, &instance, &short_ce));
+
+        let long_est = BuildEstimate {
+            avg_cores: Some(32.0),
+            ..BuildEstimate::fixed(Some(2_000), Some(900_000), 3)
+        };
+        let long_job = ScoredJob::new_build(
+            "long",
+            ProjectId::now_v7(),
+            ScoredBuild {
+                architecture: "x86_64-linux",
+                estimate: Box::leak(Box::new(long_est)),
+                ..Default::default()
+            },
+        );
+        let long_ctx = JobContext {
+            job: &long_job,
+            ..Default::default()
+        };
+        let long_ce = CandidateEstimate::new(&long_ctx, &worker, &instance);
+        assert!(CoreSaturationRule.veto(&long_ctx, &worker, &instance, &long_ce));
     }
 }

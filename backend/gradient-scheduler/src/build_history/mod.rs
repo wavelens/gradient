@@ -141,6 +141,7 @@ impl BuildHistory {
                 lower_bound: true,
                 created_at: gradient_types::now(),
                 traits: key.traits,
+                usage_phases: Vec::new(),
             },
         }]);
         history

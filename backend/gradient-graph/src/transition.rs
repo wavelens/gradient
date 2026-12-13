@@ -1261,6 +1261,9 @@ pub(crate) async fn write_derivation_metric_history_row_for_build_attempt(
         output_nar_bytes: None,
         upload_ms: None,
         completed_at: None,
+        cpu_ram_phases: (!metrics.usage_phases.is_empty())
+            .then(|| serde_json::to_value(&metrics.usage_phases).ok())
+            .flatten(),
         dispatched_job: build_report_sender_worker
             .as_ref()
             .map(|sender| sender.dispatched_job),

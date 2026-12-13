@@ -284,6 +284,7 @@ mod tests {
                 lower_bound: oom,
                 created_at: gradient_types::now(),
                 traits: Default::default(),
+                usage_phases: Vec::new(),
             },
         }
     }

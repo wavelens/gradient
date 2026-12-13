@@ -1233,11 +1233,14 @@ fn send_live_metrics(
             (
                 crate::metrics::host_dynamic(),
                 crate::executor::peak_ram_of_running_builds(daemon_cgroup.as_deref()),
+                crate::executor::running_build_samples(daemon_cgroup.as_deref()),
             )
         });
-        let (m, build_peak_ram_mb) = match sampled.await {
-            Ok((Some(m), build_peak_ram_mb)) => (m, build_peak_ram_mb),
-            Ok((None, _)) => return,
+        let (m, build_peak_ram_mb, running_build_cpu_ram_samples) = match sampled.await {
+            Ok((Some(m), build_peak_ram_mb, running_build_cpu_ram_samples)) => {
+                (m, build_peak_ram_mb, running_build_cpu_ram_samples)
+            }
+            Ok((None, _, _)) => return,
             Err(e) => {
                 debug!(error = %e, "host_dynamic sampling task failed");
                 return;
@@ -1255,6 +1258,7 @@ fn send_live_metrics(
                     .lifetime_left(&limits, Instant::now())
                     .map(|left| left.as_secs()),
                 exec: exec.map(Box::new),
+                running_build_cpu_ram_samples,
             })
             .await
         {

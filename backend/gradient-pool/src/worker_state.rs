@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
-    GuestSize, JobKind,
+    GuestSize, JobKind, ResourceUsageSegment,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
+
+use crate::estimate::BuildResourceTimeline;
 
 use crate::worker_caps::{effective_free, effective_free_amount};
 
@@ -46,13 +48,47 @@ pub struct AssignedJob {
     pub runs_build: bool,
     pub stage: Option<BuildStage>,
     pub reserved_ram_mb: u64,
+    pub initial_reserved_ram_mb: u64,
     pub reserved_cpu_millicores: u32,
     pub expected_end: Option<Instant>,
+    pub build_started_at: Option<Instant>,
+    pub usage_phases: Vec<ResourceUsageSegment>,
     pub observed_ram_mb: u64,
+    pub observed_current_ram_mb: Option<u64>,
+    pub observed_cpu_millicores: Option<u32>,
     pub devices: Vec<DeviceRequest>,
     pub guest: GuestSize,
     pub allowed_over_limit: bool,
     pub waiting_for_input: bool,
+}
+
+impl AssignedJob {
+    pub fn live_ram_mb(&self) -> u64 {
+        if !self.usage_phases.is_empty() {
+            self.observed_current_ram_mb.unwrap_or(self.observed_ram_mb)
+        } else {
+            self.observed_ram_mb
+        }
+    }
+
+    pub fn phase_timeline(&self, now: Instant) -> BuildResourceTimeline {
+        let elapsed_ms = self.build_started_at.map_or(0, |started| {
+            u64::try_from(now.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
+        });
+        let remaining_ms = self.expected_end.map(|end| {
+            u64::try_from(end.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+        });
+        BuildResourceTimeline {
+            elapsed_ms,
+            remaining_ms,
+            usage_phases: self.usage_phases.clone(),
+            flat_cpu_millicores: self.reserved_cpu_millicores,
+            flat_ram_mb: self.initial_reserved_ram_mb.max(self.reserved_ram_mb),
+            observed_peak_ram_mb: self.observed_ram_mb,
+            observed_current_ram_mb: self.observed_current_ram_mb,
+            observed_cpu_millicores: self.observed_cpu_millicores,
+        }
+    }
 }
 
 pub fn stage_reserves_cpu_cores(job: &AssignedJob) -> bool {

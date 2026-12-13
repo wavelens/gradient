@@ -6,7 +6,9 @@
 
 use std::sync::LazyLock;
 
-use crate::estimate::{BuildEstimate, CoreChoice, NO_ESTIMATE, choose_cores};
+use crate::estimate::{
+    BuildEstimate, BuildResourceTimeline, CoreChoice, NO_ESTIMATE, choose_cores,
+};
 use crate::score::context::{InstanceContext, RamNeed, ScoredJob, WorkerMetricsView};
 use crate::score::rules::estimated_time::TimeEstimate;
 
@@ -135,6 +137,7 @@ pub struct WorkerContext<'a> {
     pub worker_id: Option<&'a str>,
     pub exec: Option<&'a gradient_wire::types::ExecInventory>,
     pub rejected_job_ids: Option<&'a std::collections::HashSet<String>>,
+    pub running_build_phases: &'a [BuildResourceTimeline],
 }
 
 pub trait ScoreRule: Send + Sync + std::fmt::Debug {

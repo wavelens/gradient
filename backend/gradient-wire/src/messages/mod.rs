@@ -9,16 +9,16 @@ pub mod server;
 
 pub use crate::types::{
     AssignmentId, BuildFailureKind, BuildJob, BuildMetrics, BuildOutput, BuildProduct,
-    BuildProgressPhase, BuildRequirement, BuildSpec, BuildSpecKind, BuildStage, BumpedInputWire,
-    CacheInfo, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer, CompressedNar,
-    CredentialKind, DerivationOutput, DiscoveredDerivation, EvalAttrCost, EvalCachePullOutcome,
-    EvalMessageLevel, EvalProgress, EvalSetCost, EvalShard, EvalShardOutcome, EvalShardSpec,
-    EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeInputOverride, FlakeInputSourceWire,
-    FlakeJob, FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey,
+    BuildProgressPhase, BuildRequirement, BuildSpec, BuildSpecKind, BuildStage, BuildUsageSample,
+    BumpedInputWire, CacheInfo, CachedPath, ClusterAddress, ClusterMembership, ClusterPeer,
+    CompressedNar, CredentialKind, DerivationOutput, DiscoveredDerivation, EvalAttrCost,
+    EvalCachePullOutcome, EvalMessageLevel, EvalProgress, EvalSetCost, EvalShard, EvalShardOutcome,
+    EvalShardSpec, EvalStatsReport, EvalSubtreeCost, FinishedShard, FlakeInputOverride,
+    FlakeInputSourceWire, FlakeJob, FlakeOutputNode, FlakeSource, FlakeStep, GitServerSshHostKey,
     GitSshHostKeyObservation, GradientCapabilities, GuestChannelKind, HttpsGitCredential,
     InputFetch, InputFetchState, InputUpdateSpec, Job, JobKind, JobPhase, JobPhaseSpan,
     JobUpdateKind, NixChannelInput, NixChannelInputPinned, NixChannelPin, QueryMode, Realisation,
-    RequiredPath, RunningAssignment, VmStateKind, WorkerReportAssignment,
+    RequiredPath, ResourceUsageSegment, RunningAssignment, VmStateKind, WorkerReportAssignment,
 };
 pub use crate::types::{
     CompletedMultipart, GrantTarget, NarUploadMetadata, PresignedMultipart, SegmentFetch,

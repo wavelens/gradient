@@ -149,6 +149,7 @@ fn worker_metrics_from_an_older_peer_carry_no_lifetime() {
         build_peak_ram_mb: None,
         lifetime_left_secs,
         exec: None,
+        running_build_cpu_ram_samples: None,
     };
     let old = 41;
     let decoded =
@@ -1493,7 +1494,55 @@ fn proto_versions_end_at_job_limits_since() {
     use crate::{JOB_LIMITS_SINCE, PROTO_VERSIONS};
 
     assert_eq!(JOB_LIMITS_SINCE, 75);
-    assert_eq!(*PROTO_VERSIONS.end(), JOB_LIMITS_SINCE);
+    assert!(*PROTO_VERSIONS.end() >= JOB_LIMITS_SINCE);
+}
+
+#[test]
+fn resource_usage_phases_and_samples_round_trip_at_v76_and_default_at_v75() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::{BuildMetrics, BuildUsageSample, ClientMessage, ResourceUsageSegment};
+
+    let sample = BuildUsageSample {
+        job_id: "job-1".to_owned(),
+        current_ram_mb: 1_024,
+        peak_ram_mb: 4_096,
+        recent_cpu_millicores: 2_500,
+    };
+    let msg = ClientMessage::WorkerMetrics {
+        cpu_usage_pct: 12.0,
+        ram_free_mb: 64_000,
+        disk_speed_mbps: None,
+        upload_speed_mbps: None,
+        download_speed_mbps: None,
+        build_peak_ram_mb: Some(vec![("job-1".to_owned(), 4_096)]),
+        lifetime_left_secs: None,
+        exec: None,
+        running_build_cpu_ram_samples: Some(vec![sample]),
+    };
+    let decoded_76 = from_bytes::<ClientMessage>(to_bytes(&msg, 76).unwrap(), 76).unwrap();
+    assert_eq!(decoded_76, msg);
+    let decoded_75 = from_bytes::<ClientMessage>(to_bytes(&msg, 75).unwrap(), 75).unwrap();
+    assert!(matches!(
+        decoded_75,
+        ClientMessage::WorkerMetrics {
+            running_build_cpu_ram_samples: None,
+            ..
+        }
+    ));
+
+    let metrics = BuildMetrics {
+        peak_ram_mb: Some(8_000),
+        usage_phases: vec![ResourceUsageSegment {
+            duration_ms: 90_000,
+            avg_millicores: 1_000,
+            peak_ram_mb: 8_000,
+        }],
+        ..Default::default()
+    };
+    let m76 = from_bytes::<BuildMetrics>(to_bytes(&metrics, 76).unwrap(), 76).unwrap();
+    assert_eq!(m76, metrics);
+    let m75 = from_bytes::<BuildMetrics>(to_bytes(&metrics, 75).unwrap(), 75).unwrap();
+    assert!(m75.usage_phases.is_empty());
 }
 
 #[test]

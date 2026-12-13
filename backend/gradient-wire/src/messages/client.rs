@@ -10,11 +10,11 @@ use gradient_secret::SecretString;
 use crate::codec::Proto;
 use crate::exec::ExecMetrics;
 use crate::types::{
-    BuildFailureKind, BuildMetrics, BuildProgressPhase, ClusterAddress, EvalMessageLevel,
-    EvalProgress, EvalShardSpec, ExecInventory, FinishedShard, GitSshHostKeyObservation,
-    GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan, JobUpdateKind, QueryMode,
-    RunningAssignment, UploadMetadata, UploadObject, UploadedNar, VmStateKind,
-    WorkerReportAssignment,
+    BuildFailureKind, BuildMetrics, BuildProgressPhase, BuildUsageSample, ClusterAddress,
+    EvalMessageLevel, EvalProgress, EvalShardSpec, ExecInventory, FinishedShard,
+    GitSshHostKeyObservation, GradientCapabilities, InputOutcome, JobKind, JobPhaseSpan,
+    JobUpdateKind, QueryMode, RunningAssignment, UploadMetadata, UploadObject, UploadedNar,
+    VmStateKind, WorkerReportAssignment,
 };
 
 #[derive(Proto, Debug, Clone, PartialEq)]
@@ -61,6 +61,8 @@ pub enum ClientMessage {
         lifetime_left_secs: Option<u64>,
         #[proto(43, default)]
         exec: Option<Box<ExecInventory>>,
+        #[proto(76, default)]
+        running_build_cpu_ram_samples: Option<Vec<BuildUsageSample>>,
     },
 
     AssignJobResponse {

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use gradient_types::ids::DerivationId;
+use gradient_wire::types::ResourceUsageSegment;
 use serde::Serialize;
 
 use super::{BuildEstimate, LogCurve, OwnUploadTime, log_cores};
@@ -59,6 +60,7 @@ pub struct Sample {
     pub lower_bound: bool,
     pub created_at: NaiveDateTime,
     pub traits: DerivationTraits,
+    pub usage_phases: Vec<ResourceUsageSegment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -361,11 +363,19 @@ impl Model {
         };
         let curve = |target: Target| blended(target, prior(target));
         let build_time_prior = prior(Target::BuildTime);
+        let ram = curve(Target::Ram);
+        let build_time = blended(Target::BuildTime, build_time_prior);
+        let avg_cores = curve(Target::AverageCores).map(|c| c.median(REFERENCE_CORES));
+        let usage_phases = scale_recent_phase_profile(
+            own,
+            build_time.map(|c| c.median(REFERENCE_CORES)),
+            ram.map(|c| c.upper(REFERENCE_CORES)),
+        );
         BuildEstimate {
-            ram: curve(Target::Ram),
-            build_time: blended(Target::BuildTime, build_time_prior),
+            ram,
+            build_time,
             build_time_prior: build_time_prior.map(|(source, _)| source),
-            avg_cores: curve(Target::AverageCores).map(|c| c.median(REFERENCE_CORES)),
+            avg_cores,
             output_nar_bytes: curve(Target::OutputNar)
                 .map(|c| c.median(REFERENCE_CORES).round() as u64),
             output_nar_bytes_known: false,
@@ -383,8 +393,56 @@ impl Model {
                 .iter()
                 .map(|(overlap, s)| (s.pname.clone(), *overlap))
                 .collect(),
+            usage_phases,
         }
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped positive scaled durations and RAM values"
+)]
+fn scale_recent_phase_profile(
+    own: &[(f64, &Sample)],
+    predicted_build_ms: Option<f64>,
+    predicted_ram_mb: Option<f64>,
+) -> Vec<ResourceUsageSegment> {
+    let Some((_, latest)) = own
+        .iter()
+        .filter(|(_, sample)| !sample.lower_bound && sample.usage_phases.len() >= 2)
+        .max_by_key(|(_, sample)| sample.created_at)
+    else {
+        return Vec::new();
+    };
+    let raw_total_ms: u64 = latest
+        .usage_phases
+        .iter()
+        .map(|segment| segment.duration_ms)
+        .sum();
+    let raw_peak_ram: u64 = latest
+        .usage_phases
+        .iter()
+        .map(|segment| segment.peak_ram_mb)
+        .max()
+        .unwrap_or(0);
+    let time_scale = match predicted_build_ms {
+        Some(ms) if ms > 0.0 && raw_total_ms > 0 => (ms / raw_total_ms as f64).clamp(0.25, 4.0),
+        _ => 1.0,
+    };
+    let ram_scale = match predicted_ram_mb {
+        Some(mb) if mb > 0.0 && raw_peak_ram > 0 => (mb / raw_peak_ram as f64).clamp(0.5, 4.0),
+        _ => 1.0,
+    };
+    latest
+        .usage_phases
+        .iter()
+        .map(|segment| ResourceUsageSegment {
+            duration_ms: ((segment.duration_ms as f64 * time_scale).round() as u64).max(1),
+            avg_millicores: segment.avg_millicores,
+            peak_ram_mb: (segment.peak_ram_mb as f64 * ram_scale).round() as u64,
+        })
+        .collect()
 }
 
 /// Own builds count at the cores they ran with. The core term only shapes the estimate from
@@ -500,6 +558,7 @@ mod tests {
             lower_bound: false,
             created_at: now(),
             traits: DerivationTraits::default(),
+            usage_phases: Vec::new(),
         }
     }
 

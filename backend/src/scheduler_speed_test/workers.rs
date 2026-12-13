@@ -174,6 +174,7 @@ pub(crate) async fn send_heartbeat(peer: &ProtoPeer) {
                 build_peak_ram_mb: None,
                 lifetime_left_secs: None,
                 exec: None,
+                running_build_cpu_ram_samples: None,
             })
             .await;
         if sent.is_err() {

@@ -9,6 +9,7 @@ use gradient_pool::estimate::{DerivationTraits, Sample};
 use gradient_pool::score::contention_factor;
 use gradient_pool::score::weights::REFERENCE_CORE_SCORE;
 use gradient_types::ids::{DerivationId, ProjectId, TeamWorkerId, WorkerRegistrationId};
+use gradient_wire::types::ResourceUsageSegment;
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
 
 use super::store::{BuildTimeInputs, LoadedSample};
@@ -21,7 +22,8 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
        coalesce(m.input_pnames, '{}') AS input_pnames, m.build_cores, m.peak_ram_mb,
        m.build_time_ms, m.cpu_time_ms, m.concurrent_builds, m.cpu_core_score, m.oom_killed,
        m.worker_registration, m.team_worker, m.project,
-       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.upload_ms
+       m.required_features, m.prefer_local_build, m.output_count, m.output_nar_bytes, m.upload_ms,
+       m.cpu_ram_phases
 FROM derivation_metric m
 WHERE coalesce(m.completed_at, m.created_at) >= $1 AND m.output_count > 0
 ORDER BY m.created_at
@@ -52,6 +54,7 @@ struct SampleRow {
     prefer_local_build: bool,
     required_features: Vec<String>,
     upload_ms: Option<i64>,
+    cpu_ram_phases: Option<serde_json::Value>,
 }
 
 pub(crate) async fn load_since(
@@ -113,6 +116,10 @@ impl SampleRow {
                     prefer_local_build: self.prefer_local_build,
                     outputs: u32::try_from(self.output_count).unwrap_or_default(),
                 },
+                usage_phases: self
+                    .cpu_ram_phases
+                    .and_then(|json| serde_json::from_value::<Vec<ResourceUsageSegment>>(json).ok())
+                    .unwrap_or_default(),
             },
         }
     }
@@ -467,7 +474,8 @@ SELECT m.id, m.created_at, m.derivation, m.architecture, coalesce(m.pname, '') A
             ORDER BY j.dispatched_at DESC LIMIT 1
         ) job
         JOIN dispatched_job_phase p ON p.dispatched_job = job.id
-        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms
+        WHERE b.derivation = m.derivation AND p.phase = $2 AND p.parent_seq IS NULL) AS upload_ms,
+       m.cpu_ram_phases
 FROM derivation_metric m
 JOIN derivation d ON d.id = m.derivation
 CROSS JOIN LATERAL (

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use gradient_wire::types::{
-    BuildMetrics, BuildStage, DeviceRequest, ExecInventory, GradientCapabilities, GuestSize,
-    JobKind,
+    BuildMetrics, BuildStage, BuildUsageSample, DeviceRequest, ExecInventory, GradientCapabilities,
+    GuestSize, JobKind, ResourceUsageSegment,
 };
 use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
@@ -81,13 +81,14 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
     } else {
         f64::from(freed_millicores) / (f64::from(metrics.cpu_count) * 10.0)
     };
+    let live_ram = build.live_ram_mb();
     WorkerMetricsView {
         cpu_usage_pct: metrics
             .cpu_usage_pct
             .map(|pct| (f64::from(pct) - freed_cpu_pct).max(0.0) as f32),
         ram_free_mb: metrics
             .ram_free_mb
-            .map(|free| free.saturating_add(build.observed_ram_mb)),
+            .map(|free| free.saturating_add(live_ram)),
         running_builds: metrics
             .running_builds
             .saturating_sub(u32::from(build.stage == Some(BuildStage::Build))),
@@ -102,10 +103,10 @@ fn remove_build_from_metrics(metrics: WorkerMetricsView, build: &AssignedJob) ->
             .saturating_sub(freed_millicores),
         ram_reserved_mb: metrics
             .ram_reserved_mb
-            .saturating_sub(build.reserved_ram_mb.max(build.observed_ram_mb)),
-        ram_reserved_unused_mb: metrics.ram_reserved_unused_mb.map(|unused| {
-            unused.saturating_sub(build.reserved_ram_mb.saturating_sub(build.observed_ram_mb))
-        }),
+            .saturating_sub(build.reserved_ram_mb.max(live_ram)),
+        ram_reserved_unused_mb: metrics
+            .ram_reserved_unused_mb
+            .map(|unused| unused.saturating_sub(build.reserved_ram_mb.saturating_sub(live_ram))),
         ..metrics
     }
 }
@@ -253,6 +254,7 @@ impl WorkerPool {
                 exec: s.exec_inventory(),
                 allowed_jobs: AllowedJobs::of(id, &self.job_policy),
                 protocol_version: s.protocol_version,
+                running_build_phases: self.running_build_phase_timelines(id, Instant::now()),
             }
         })
     }
@@ -349,6 +351,81 @@ impl WorkerPool {
             s.disk_speed_mbps = disk_speed_mbps;
             s.upload_speed_mbps = upload_speed_mbps;
             s.download_speed_mbps = download_speed_mbps;
+        }
+    }
+
+    pub fn update_running_build_usage(
+        &mut self,
+        id: &str,
+        samples: Option<Vec<BuildUsageSample>>,
+        now: Instant,
+    ) {
+        let Some(slot) = self.workers.get_mut(id) else {
+            return;
+        };
+        let s = slot.shared_mut();
+        let Some(samples) = samples else {
+            return;
+        };
+        s.observes_build_ram = true;
+        let ram_total_mb = s.ram_total_mb;
+        let max_millicores = s.cpu_count.saturating_mul(1_000);
+        for sample in samples {
+            s.assigned_jobs.update_job(&sample.job_id, |job| {
+                let peak = if ram_total_mb > 0 {
+                    sample.peak_ram_mb.min(ram_total_mb)
+                } else {
+                    sample.peak_ram_mb
+                };
+                let current = if ram_total_mb > 0 {
+                    sample.current_ram_mb.min(ram_total_mb)
+                } else {
+                    sample.current_ram_mb
+                };
+                job.observed_ram_mb = job.observed_ram_mb.max(peak);
+                job.observed_current_ram_mb = Some(current);
+                job.observed_cpu_millicores = Some(if max_millicores > 0 {
+                    sample.recent_cpu_millicores.min(max_millicores)
+                } else {
+                    sample.recent_cpu_millicores
+                });
+                if !job.usage_phases.is_empty() {
+                    let timeline = job.phase_timeline(now);
+                    let gated = crate::estimate::observed_ram_reservation(&timeline, 0);
+                    job.reserved_ram_mb = gated.min(job.initial_reserved_ram_mb);
+                }
+            });
+        }
+    }
+
+    pub fn running_build_phase_timelines(
+        &self,
+        worker_id: &str,
+        now: Instant,
+    ) -> Vec<crate::estimate::BuildResourceTimeline> {
+        let Some(worker) = self.workers.get(worker_id).map(WorkerSlot::shared) else {
+            return Vec::new();
+        };
+        worker
+            .assigned_jobs
+            .values()
+            .filter(|job| job.runs_build && crate::worker_state::stage_reserves_cpu_cores(job))
+            .map(|job| job.phase_timeline(now))
+            .collect()
+    }
+
+    pub fn set_job_predicted_resource_usage(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        usage_phases: Vec<ResourceUsageSegment>,
+    ) {
+        if let Some(slot) = self.workers.get_mut(worker_id) {
+            slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
+                if job.runs_build {
+                    job.usage_phases = usage_phases;
+                }
+            });
         }
     }
 
@@ -522,8 +599,15 @@ impl WorkerPool {
         if total_millicores == 0 {
             return u32::MAX;
         }
-        let unreserved_millicores =
-            total_millicores.saturating_sub(worker.cpu_reserved_millicores());
+        let timelines = self.running_build_phase_timelines(worker_id, Instant::now());
+        let reserved_millicores = if timelines.iter().any(|t| !t.usage_phases.is_empty()) {
+            let probe =
+                crate::estimate::candidate_peak_cpu_ram_builds(&timelines, 1_000, &[], 0, 0);
+            u32::try_from(probe.peak_cpu_millicores).unwrap_or(u32::MAX)
+        } else {
+            worker.cpu_reserved_millicores()
+        };
+        let unreserved_millicores = total_millicores.saturating_sub(reserved_millicores);
         let builds_fit = unreserved_millicores / millicores_per_build.max(1);
         if worker.assigned_cpu_build_jobs() == 0 {
             builds_fit.max(1)
@@ -579,9 +663,14 @@ impl WorkerPool {
                 runs_build,
                 stage: None,
                 reserved_ram_mb,
+                initial_reserved_ram_mb: reserved_ram_mb,
                 reserved_cpu_millicores,
                 expected_end,
+                build_started_at: Some(Instant::now()),
+                usage_phases: Vec::new(),
                 observed_ram_mb: 0,
+                observed_current_ram_mb: None,
+                observed_cpu_millicores: None,
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
@@ -599,9 +688,14 @@ impl WorkerPool {
                 runs_build: true,
                 stage: None,
                 reserved_ram_mb: 0,
+                initial_reserved_ram_mb: 0,
                 reserved_cpu_millicores: 0,
                 expected_end: None,
+                build_started_at: None,
+                usage_phases: Vec::new(),
                 observed_ram_mb: 0,
+                observed_current_ram_mb: None,
+                observed_cpu_millicores: None,
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
@@ -634,8 +728,10 @@ impl WorkerPool {
                     }
                     job.waiting_for_input = false;
                     job.reserved_ram_mb = reserved_ram_mb;
+                    job.initial_reserved_ram_mb = reserved_ram_mb;
                     job.reserved_cpu_millicores = reserved_cpu_millicores;
                     job.expected_end = expected_end;
+                    job.build_started_at = Some(Instant::now());
                     true
                 })
             })
@@ -657,9 +753,14 @@ impl WorkerPool {
                 runs_build: false,
                 stage: None,
                 reserved_ram_mb,
+                initial_reserved_ram_mb: reserved_ram_mb,
                 reserved_cpu_millicores: 0,
                 expected_end,
+                build_started_at: None,
+                usage_phases: Vec::new(),
                 observed_ram_mb: 0,
+                observed_current_ram_mb: None,
+                observed_cpu_millicores: None,
                 devices: Vec::new(),
                 guest: GuestSize::default(),
                 allowed_over_limit: false,
@@ -705,9 +806,14 @@ impl WorkerPool {
                     runs_build: false,
                     stage: None,
                     reserved_ram_mb: 0,
+                    initial_reserved_ram_mb: 0,
                     reserved_cpu_millicores: 0,
                     expected_end: None,
+                    build_started_at: None,
+                    usage_phases: Vec::new(),
                     observed_ram_mb: 0,
+                    observed_current_ram_mb: None,
+                    observed_cpu_millicores: None,
                     devices: Vec::new(),
                     guest: GuestSize::default(),
                     allowed_over_limit: false,
@@ -748,9 +854,12 @@ impl WorkerPool {
         self.workers
             .get_mut(worker_id)
             .and_then(|slot| {
-                slot.shared_mut()
-                    .assigned_jobs
-                    .update_job(job_id, |job| job.stage = Some(stage))
+                slot.shared_mut().assigned_jobs.update_job(job_id, |job| {
+                    job.stage = Some(stage);
+                    if stage == BuildStage::Build {
+                        job.build_started_at = Some(Instant::now());
+                    }
+                })
             })
             .is_some()
     }
@@ -2153,5 +2262,100 @@ mod tests {
                 "devices": [{ "name": "kvm", "total": 1, "free": 1 }],
             })
         );
+    }
+
+    #[test]
+    fn update_running_build_usage_releases_passed_ram_peak_only_after_observation() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 8,
+                cpu_count: 64,
+                ram_total_mb: 128_000,
+                ..WorkerProfile::default()
+            },
+        );
+        let t0 = Instant::now();
+        pool.assign_job("w1", "job-1", JobKind::Build, 40_000, 16_000, None);
+        pool.set_job_predicted_resource_usage(
+            "w1",
+            "job-1",
+            vec![
+                ResourceUsageSegment {
+                    duration_ms: 60_000,
+                    avg_millicores: 8_000,
+                    peak_ram_mb: 40_000,
+                },
+                ResourceUsageSegment {
+                    duration_ms: 60_000,
+                    avg_millicores: 2_000,
+                    peak_ram_mb: 12_000,
+                },
+            ],
+        );
+
+        let after_peak_phase = t0 + Duration::from_secs(70);
+        pool.update_running_build_usage(
+            "w1",
+            Some(vec![BuildUsageSample {
+                job_id: "job-1".into(),
+                current_ram_mb: 10_000,
+                peak_ram_mb: 10_000,
+                recent_cpu_millicores: 2_000,
+            }]),
+            after_peak_phase,
+        );
+        assert_eq!(pool.metrics_for("w1").unwrap().ram_reserved_mb, 40_000);
+
+        pool.update_running_build_usage(
+            "w1",
+            Some(vec![BuildUsageSample {
+                job_id: "job-1".into(),
+                current_ram_mb: 10_000,
+                peak_ram_mb: 38_000,
+                recent_cpu_millicores: 2_000,
+            }]),
+            after_peak_phase,
+        );
+        assert_eq!(pool.metrics_for("w1").unwrap().ram_reserved_mb, 12_000);
+    }
+
+    #[test]
+    fn free_build_slots_uses_phase_cpu_during_low_cpu_phase() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                architectures: vec!["x86_64-linux".into()],
+                max_concurrent_builds: 32,
+                cpu_count: 64,
+                ram_total_mb: 128_000,
+                ..WorkerProfile::default()
+            },
+        );
+        pool.assign_job("w1", "job-1", JobKind::Build, 8_000, 64_000, None);
+        assert_eq!(pool.free_build_slots("w1", 2_000), 0);
+
+        pool.set_job_predicted_resource_usage(
+            "w1",
+            "job-1",
+            vec![
+                ResourceUsageSegment {
+                    duration_ms: 600_000,
+                    avg_millicores: 2_000,
+                    peak_ram_mb: 8_000,
+                },
+                ResourceUsageSegment {
+                    duration_ms: 60_000,
+                    avg_millicores: 64_000,
+                    peak_ram_mb: 8_000,
+                },
+            ],
+        );
+        assert_eq!(pool.free_build_slots("w1", 2_000), 31);
     }
 }

@@ -2292,6 +2292,7 @@ async fn q30_worker_leaves_lifetime_reports_still_applying() {
                 upload_speed_mbps: None,
                 download_speed_mbps: None,
                 build_peak_ram_mb: None,
+                running_build_cpu_ram_samples: None,
                 exits_at: Some(std::time::Instant::now() - Duration::from_secs(1)),
                 exec: None,
             },

@@ -79,7 +79,7 @@ pub(crate) struct WaitingJob {
 }
 
 pub(crate) enum TakeOverWaitOffer {
-    NotWaiting(ClientMessage),
+    NotWaiting(Box<ClientMessage>),
     StoredForReplay,
     ByteBudgetExceeded {
         job_id: String,
@@ -139,14 +139,14 @@ impl ActiveJobs {
         frame_size: usize,
     ) -> TakeOverWaitOffer {
         let Some(job_id) = msg.job_id().map(str::to_owned) else {
-            return TakeOverWaitOffer::NotWaiting(msg);
+            return TakeOverWaitOffer::NotWaiting(Box::new(msg));
         };
         let mut waiting = self.2.lock();
         let Some(wait) = waiting
             .get_mut(&job_id)
             .filter(|wait| !wait.messages_over_budget)
         else {
-            return TakeOverWaitOffer::NotWaiting(msg);
+            return TakeOverWaitOffer::NotWaiting(Box::new(msg));
         };
         wait.messages.push(msg);
         wait.total_message_bytes += frame_size + size_of::<ClientMessage>();
@@ -413,7 +413,7 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         match self.active.offer_message_to_takeover(msg, frame_size) {
-            TakeOverWaitOffer::NotWaiting(msg) => self.handle(msg, uploads).await,
+            TakeOverWaitOffer::NotWaiting(msg) => self.handle(*msg, uploads).await,
             TakeOverWaitOffer::StoredForReplay => true,
             TakeOverWaitOffer::ByteBudgetExceeded {
                 job_id,
@@ -485,6 +485,7 @@ impl<'a> InboundContext<'a> {
                 build_peak_ram_mb,
                 lifetime_left_secs,
                 exec,
+                running_build_cpu_ram_samples,
             } => {
                 self.spawn_worker_metrics(WorkerMetrics {
                     cpu_usage_pct,
@@ -493,6 +494,7 @@ impl<'a> InboundContext<'a> {
                     upload_speed_mbps,
                     download_speed_mbps,
                     build_peak_ram_mb,
+                    running_build_cpu_ram_samples,
                     exits_at: lifetime_left_secs
                         .map(|secs| Instant::now() + std::time::Duration::from_secs(secs)),
                     exec: exec.map(|inventory| *inventory),

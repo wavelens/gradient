@@ -47,14 +47,15 @@ impl AssignedJobTotals {
             0
         };
         step(&mut self.cpu_reserved_millicores, reserved_millicores, add);
+        let live_ram = job.live_ram_mb();
         step(
             &mut self.ram_reserved_mb,
-            job.reserved_ram_mb.max(job.observed_ram_mb),
+            job.reserved_ram_mb.max(live_ram),
             add,
         );
         step(
             &mut self.ram_reserved_unused_mb,
-            job.reserved_ram_mb.saturating_sub(job.observed_ram_mb),
+            job.reserved_ram_mb.saturating_sub(live_ram),
             add,
         );
         if let Some(stage) = job.stage {
@@ -252,10 +253,15 @@ mod tests {
             stage: [None, Some(BuildStage::Prefetch), Some(BuildStage::Build)]
                 [(index % 3) as usize],
             reserved_ram_mb: index * 100,
+            initial_reserved_ram_mb: index * 100,
             reserved_cpu_millicores: u32::try_from(index).unwrap() * 250,
             expected_end: (!index.is_multiple_of(5))
                 .then(|| now + Duration::from_secs(index * 7 % 11)),
+            build_started_at: None,
+            usage_phases: Vec::new(),
             observed_ram_mb: index * 70 % 500,
+            observed_current_ram_mb: None,
+            observed_cpu_millicores: None,
             devices: Vec::new(),
             guest: GuestSize::default(),
             allowed_over_limit: index.is_multiple_of(2),

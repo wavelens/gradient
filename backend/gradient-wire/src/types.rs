@@ -610,6 +610,21 @@ pub struct BuildOutput {
     pub products: Vec<BuildProduct>,
 }
 
+#[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceUsageSegment {
+    pub duration_ms: u64,
+    pub avg_millicores: u32,
+    pub peak_ram_mb: u64,
+}
+
+#[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuildUsageSample {
+    pub job_id: String,
+    pub current_ram_mb: u64,
+    pub peak_ram_mb: u64,
+    pub recent_cpu_millicores: u32,
+}
+
 #[derive(Proto, Debug, Clone, PartialEq, Default)]
 pub struct BuildMetrics {
     pub peak_ram_mb: Option<u64>,
@@ -622,6 +637,8 @@ pub struct BuildMetrics {
     pub concurrent_builds: Option<u32>,
     pub build_cores: Option<u32>,
     pub cpu_core_score: Option<u32>,
+    #[proto(76, default)]
+    pub usage_phases: Vec<ResourceUsageSegment>,
 }
 
 #[derive(Proto, SerdeSerialize, SerdeDeserialize, Debug, Clone, PartialEq, Default)]

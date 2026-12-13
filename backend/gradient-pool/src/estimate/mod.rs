@@ -6,11 +6,16 @@
 
 pub mod cores;
 pub mod model;
+pub mod phase_capacity;
 
 pub use cores::{CoreChoice, choose_cores, core_steps, expected_millicores, fewer_cores};
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
+pub use phase_capacity::{
+    BuildResourceTimeline, OverlapPeaks, candidate_peak_cpu_ram_builds, observed_ram_reservation,
+};
 
 use crate::score::weights::{RAM_FLOOR_MARGIN, RAM_UPPER_Z, REFERENCE_CORES};
+use gradient_wire::types::ResourceUsageSegment;
 use serde::Serialize;
 
 pub const MILLISECONDS_PER_SECOND: f64 = 1000.0;
@@ -67,6 +72,7 @@ pub struct BuildEstimate {
     pub ram_floor: Vec<(u32, u64)>,
     pub max_cores: Option<u32>,
     pub similar_builds: Vec<(String, f64)>,
+    pub usage_phases: Vec<ResourceUsageSegment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -98,6 +104,7 @@ pub static NO_ESTIMATE: BuildEstimate = BuildEstimate {
     ram_floor: Vec::new(),
     max_cores: None,
     similar_builds: Vec::new(),
+    usage_phases: Vec::new(),
 };
 
 impl BuildEstimate {

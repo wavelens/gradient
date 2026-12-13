@@ -478,6 +478,13 @@ impl PendingJob {
         }
     }
 
+    pub fn usage_phases(&self) -> Vec<gradient_wire::types::ResourceUsageSegment> {
+        match self {
+            PendingJob::Build(j) => j.estimate.usage_phases.clone(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) => Vec::new(),
+        }
+    }
+
     pub fn is_derivation_build(&self, outputs_present: bool) -> bool {
         matches!(self, PendingJob::Build(j)
             if gradient_pool::score::is_derivation_build(j.job.build.kind, outputs_present))
@@ -797,6 +804,7 @@ fn worker_context_of<'a>(
             worker_id,
             exec: c.exec.as_ref(),
             rejected_job_ids: None,
+            running_build_phases: &c.running_build_phases,
         },
         None => WorkerContext {
             worker_id,

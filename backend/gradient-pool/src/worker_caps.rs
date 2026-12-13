@@ -58,6 +58,7 @@ pub struct WorkerCaps {
     pub exec: Option<ExecInventory>,
     pub allowed_jobs: crate::AllowedJobs,
     pub protocol_version: u16,
+    pub running_build_phases: Vec<crate::estimate::BuildResourceTimeline>,
 }
 
 impl WorkerCaps {

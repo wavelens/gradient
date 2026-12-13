@@ -111,6 +111,7 @@ pub struct WorkerMetrics {
     pub upload_speed_mbps: Option<f32>,
     pub download_speed_mbps: Option<f32>,
     pub build_peak_ram_mb: Option<Vec<(String, u64)>>,
+    pub running_build_cpu_ram_samples: Option<Vec<gradient_wire::types::BuildUsageSample>>,
     pub exits_at: Option<Instant>,
     pub exec: Option<gradient_wire::types::ExecInventory>,
 }
@@ -1073,10 +1074,15 @@ impl SchedulerCore {
         self.pool.signal(worker, SessionSignal::DrainCancelled)
     }
 
-    fn build_worker_score_input<'a>(&'a self, worker: &'a str) -> WorkerContext<'a> {
+    fn build_worker_score_input<'a>(
+        &'a self,
+        worker: &'a str,
+        running_build_phases: &'a [gradient_pool::estimate::BuildResourceTimeline],
+    ) -> WorkerContext<'a> {
         WorkerContext {
             worker_id: Some(worker),
             metrics: self.pool.metrics_for(worker),
+            running_build_phases,
             ..WorkerContext::default()
         }
     }
@@ -1087,10 +1093,13 @@ impl SchedulerCore {
         job: &PendingJob,
         instance: &InstanceContext,
     ) -> bool {
+        let phases = self
+            .pool
+            .running_build_phase_timelines(worker, Instant::now());
         self.tracker.job_fits_worker(
             job,
             self.pool.worker_local_store_bloom_filter(worker),
-            &self.build_worker_score_input(worker),
+            &self.build_worker_score_input(worker, &phases),
             &*self.policy,
             instance,
         )
@@ -1211,7 +1220,10 @@ impl SchedulerCore {
     }
 
     fn can_take_chain_step_past_limit(&self, worker: &str, instance: &InstanceContext) -> bool {
-        let worker_ctx = self.build_worker_score_input(worker);
+        let phases = self
+            .pool
+            .running_build_phase_timelines(worker, Instant::now());
+        let worker_ctx = self.build_worker_score_input(worker, &phases);
         if !worker_can_take_chain_step_past_limit(&worker_ctx, instance) {
             return false;
         }
@@ -1226,10 +1238,14 @@ impl SchedulerCore {
     }
 
     fn vetoes_all_builds(&self, worker: &str, kind: &JobKind, instance: &InstanceContext) -> bool {
-        matches!(kind, JobKind::Build)
-            && self
-                .policy
-                .vetoes_all_builds(&self.build_worker_score_input(worker), instance)
+        if !matches!(kind, JobKind::Build) {
+            return false;
+        }
+        let phases = self
+            .pool
+            .running_build_phase_timelines(worker, Instant::now());
+        self.policy
+            .vetoes_all_builds(&self.build_worker_score_input(worker, &phases), instance)
     }
 
     fn has_non_build_job(&self, worker: &str) -> bool {
@@ -1284,6 +1300,11 @@ impl SchedulerCore {
             reserved_cpu_millicores,
             expected_end,
         );
+        let usage_phases = job.usage_phases();
+        if !usage_phases.is_empty() {
+            self.pool
+                .set_job_predicted_resource_usage(worker, job_id, usage_phases);
+        }
     }
 
     fn would_exceed_throughput_limit(
@@ -1293,13 +1314,19 @@ impl SchedulerCore {
         outputs_present: bool,
         instance: &InstanceContext,
     ) -> bool {
-        job.is_chain_step()
-            && job.is_derivation_build(outputs_present)
-            && self.vetoes_all_builds(worker, &job.job_kind(), instance)
-            && worker_can_take_chain_step_past_limit(
-                &self.build_worker_score_input(worker),
-                instance,
-            )
+        if !job.is_chain_step()
+            || !job.is_derivation_build(outputs_present)
+            || !self.vetoes_all_builds(worker, &job.job_kind(), instance)
+        {
+            return false;
+        }
+        let phases = self
+            .pool
+            .running_build_phase_timelines(worker, Instant::now());
+        worker_can_take_chain_step_past_limit(
+            &self.build_worker_score_input(worker, &phases),
+            instance,
+        )
     }
 
     fn expected_millicores_on(&self, worker: &str, job: &PendingJob) -> u32 {
@@ -1604,6 +1631,11 @@ impl SchedulerCore {
             estimated_end_instant(record.slot_busy_seconds),
         ) {
             return Err(INSUFFICIENT_CAPACITY_REASON);
+        }
+        let usage_phases = job.usage_phases();
+        if !usage_phases.is_empty() {
+            self.pool
+                .set_job_predicted_resource_usage(worker, &waiting.job_id, usage_phases);
         }
         let assignment = Assignment {
             job: worker_job,
@@ -2010,11 +2042,15 @@ impl SchedulerCore {
                         .reservation
                         .as_ref()
                         .is_some_and(|r| r.holds(other, SlotKind::Build))
-                    && (!self.vetoes_all_builds(other, kind, instance)
-                        || worker_can_take_chain_step_past_limit(
-                            &self.build_worker_score_input(other),
+                    && (!self.vetoes_all_builds(other, kind, instance) || {
+                        let phases = self
+                            .pool
+                            .running_build_phase_timelines(other, Instant::now());
+                        worker_can_take_chain_step_past_limit(
+                            &self.build_worker_score_input(other, &phases),
                             instance,
-                        ))
+                        )
+                    })
             })
             .collect()
     }
@@ -2565,6 +2601,20 @@ impl CoreActor {
                 );
                 core.pool
                     .observe_build_ram(&worker, metrics.build_peak_ram_mb);
+                let now = Instant::now();
+                core.pool.update_running_build_usage(
+                    &worker,
+                    metrics.running_build_cpu_ram_samples,
+                    now,
+                );
+                if core
+                    .pool
+                    .running_build_phase_timelines(&worker, now)
+                    .iter()
+                    .any(|timeline| !timeline.usage_phases.is_empty())
+                {
+                    core.request_one_worker_fill(&worker);
+                }
                 if metrics.exec.is_some() {
                     core.pool.update_exec_inventory(&worker, metrics.exec);
                 }
@@ -4980,6 +5030,7 @@ mod tests {
                 upload_speed_mbps: None,
                 download_speed_mbps: None,
                 build_peak_ram_mb: None,
+                running_build_cpu_ram_samples: None,
                 exits_at: None,
                 exec: None,
             },

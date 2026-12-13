@@ -45,6 +45,7 @@ pub struct Model {
     pub dispatched_job: Option<DispatchedJobId>,
     pub upload_ms: Option<i64>,
     pub completed_at: Option<NaiveDateTime>,
+    pub cpu_ram_phases: Option<Json>,
     pub created_at: NaiveDateTime,
 }
 
