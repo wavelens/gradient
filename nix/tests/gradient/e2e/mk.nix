@@ -1550,12 +1550,12 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
 
     banner("Phase 10b: the completed build job has worker phase spans")
     job_id, build_status = sql(
-        f"SELECT dj.id, db.status FROM dispatched_job dj "
-        f"JOIN build_job bj ON dj.job_id = 'build:' || bj.derivation_build::text "
-        f"JOIN derivation_build db ON db.id = bj.derivation_build "
-        f"WHERE dj.kind = 1 AND dj.finished_at IS NOT NULL "
-        f"AND db.status = 3 "
-        f"ORDER BY dj.dispatched_at DESC LIMIT 1;"
+        "SELECT dj.id, db.status FROM dispatched_job dj "
+        "JOIN build_job bj ON dj.job_id = 'build:' || bj.derivation_build::text "
+        "JOIN derivation_build db ON db.id = bj.derivation_build "
+        "WHERE dj.kind = 1 AND dj.finished_at IS NOT NULL "
+        "AND db.status = 3 "
+        "ORDER BY dj.dispatched_at DESC LIMIT 1;"
     ).partition("|")[::2]
     assert job_id, "no finished locally built job was recorded"
 
