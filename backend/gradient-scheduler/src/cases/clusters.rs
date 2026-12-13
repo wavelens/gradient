@@ -647,6 +647,55 @@ async fn k12_member_transitions_wait_for_the_complete_verdict_then_apply() {
 }
 
 #[tokio::test]
+async fn k12b_the_last_member_report_keeps_its_outcome_while_its_timeline_waits() {
+    let (c, e1, e2) = cluster_ids();
+    let given = shape()
+        .evalq(e1)
+        .evaluation_member_of(c, "head", false, None)
+        .one(e2, A, A_OUT)
+        .build_member_of(c, "node", false, None)
+        .cluster(c, false, 2, ClusterJobStatus::Queued, 0, ago(0));
+    let case = SchedulerCase::start(given).await;
+    let (eval, build) = (eval_key(e1), case.key(A).await);
+    let started = start(&case, c, e1).await;
+    case.report_status(W1, &eval, EvaluationStatus::EvaluatingFlake)
+        .await;
+    case.report_status(W1, &eval, EvaluationStatus::EvaluatingDerivation)
+        .await;
+    case.complete(W1, &eval, started.eval.assignment_id, Vec::new(), 10)
+        .await;
+    case.report_building(W2, &build).await;
+    case.commit_nar(output_nar(A, A_OUT)).await;
+
+    case.pause_timeline_writer().await;
+    let resume_later = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        case.resume_timeline_writer();
+    };
+    tokio::join!(
+        case.complete(W2, &build, started.build.assignment_id, Vec::new(), 20),
+        resume_later
+    );
+    case.wait_for_timelines().await;
+
+    assert_eq!(
+        case.assignment_outcomes(&build).await,
+        vec![(
+            started.build.assignment_id,
+            Some(DispatchedJobOutcome::Completed)
+        )],
+        "after 1: dj(build:A)"
+    );
+    assert_eq!(
+        case.cluster(c).await.status,
+        ClusterJobStatus::Completed,
+        "after 1: cluster_job(C).status"
+    );
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn k14_a_transient_member_failure_with_budget_left_requeues_the_cluster() {
     let (c, e1, e2) = cluster_ids();
     let case = SchedulerCase::start(shape().cl2(c, e1, e2, A, A_OUT)).await;

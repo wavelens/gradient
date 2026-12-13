@@ -71,6 +71,7 @@ impl Scheduler {
         let Some(cluster) = self.cluster.book.begin_resolving(attempt).await else {
             return Ok(());
         };
+        self.write_queued_job_timelines().await;
         let resolved = gradient_db::scheduling::cluster::resolve_cluster_attempt(
             &self.db.worker_db,
             cluster,

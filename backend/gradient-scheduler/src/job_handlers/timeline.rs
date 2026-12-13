@@ -150,6 +150,14 @@ impl Scheduler {
             ));
         }
     }
+
+    pub(crate) async fn write_queued_job_timelines(&self) {
+        write_queued_timelines(
+            Arc::clone(&self.timeline_batch_writer.receiver),
+            self.db.worker_db.clone(),
+        )
+        .await;
+    }
 }
 
 // Enqueue calls create one task each. Tasks hold the receiver lock during the write. Tasks that find an empty queue have nothing left to do.
