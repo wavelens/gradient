@@ -310,6 +310,33 @@ async fn commit_nar_outside_writer(case: &Case, evaluation: EvaluationId) {
     .expect("the output of D is committed");
 }
 
+async fn run_parent_unblock_transaction(case: &Case) {
+    case.run_in_transaction_with_limits(
+        GraphWriterTransactionLimits::for_message_kind("unblock_parents"),
+        |scoped| async move {
+            let dependencies =
+                gradient_db::graph::can_start::find_unblock_dependency_ids(&scoped.worker_db)
+                    .await?;
+            let unblocked = gradient_db::graph::can_start::unblock_parent_builds(
+                &scoped.worker_db,
+                &dependencies,
+            )
+            .await?;
+            gradient_db::status::emit_transition_effects(&scoped, &unblocked.changes).await?;
+            Ok(())
+        },
+    )
+    .await
+    .expect("the step outside the graph writer commits");
+}
+
+async fn count_sessions_waiting_on_lock(case: &Case) -> i64 {
+    case.count(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .await
+}
+
 async fn record_two_parents_with_commit_order(record_commits_first: bool) {
     let e1 = EvaluationId::now_v7();
     let below = DerivationId::now_v7();
@@ -366,22 +393,32 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
                 answer(recorded, "the batch").await;
             } else {
                 let release = pause_before_commit("unblock_parents");
+                let step = run_parent_unblock_transaction(&case);
+                let commit_blocked_by_lock = async {
+                    until_paused().await;
+                    let mut recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
+                    assert!(
+                        still_open(&mut recorded).await,
+                        "the batch waits for the key of D"
+                    );
+                    assert_eq!(
+                        count_sessions_waiting_on_lock(&case).await,
+                        1,
+                        "the seed of the batch waits on the row of D"
+                    );
+                    release.notify_one();
+                    answer(recorded, "the batch").await;
+                };
+                tokio::join!(step, commit_blocked_by_lock);
                 case.writer
                     .send_message(GraphMsg::UnblockMoreParents)
                     .expect("the graph writer takes the message");
-                until_paused().await;
-                let mut recorded = ask(&case, |reply| GraphMsg::Record(walk, reply));
-                assert!(
-                    still_open(&mut recorded).await,
-                    "the batch waits for the key of D"
-                );
-                release.notify_one();
-                answer(recorded, "the batch").await;
             }
             wait_for_unblocked_parents(&case).await;
         })
         .await;
     case.upstream_probed(&[P, X]).await;
+    let entered = case.ctx.memory.startable_set.take().entered;
 
     assert_eq!(case.db.id_of(P).await, below, "P keeps the id of its stub");
     assert!(
@@ -399,6 +436,7 @@ async fn record_two_parents_with_commit_order(record_commits_first: bool) {
             (0, BuildStatus::Queued),
             "sb({path})"
         );
+        assert!(entered.contains(&parent.derivation), "{path} is startable");
     }
     assert_eq!(
         case.count("SELECT count(*) FROM derivation_build WHERE blocking_deps < 0")
