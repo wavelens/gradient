@@ -2533,8 +2533,12 @@ impl CoreActor {
                 stage,
                 held_drv_probe_words,
             } => {
-                core.pool
-                    .add_drv_probe_words_to_worker_sent_drv_filter(&worker, held_drv_probe_words);
+                if !matches!(stage, BuildStage::Prefetch) {
+                    core.pool.add_drv_probe_words_to_worker_sent_drv_filter(
+                        &worker,
+                        held_drv_probe_words,
+                    );
+                }
                 core.enter_stage(&worker, &job_id, stage);
             }
             SchedulerMsg::Enqueue { job_id, job, reply } => {
@@ -4461,7 +4465,7 @@ mod tests {
             &stats,
             assigned.job_id(),
             gradient_wire::types::BuildStage::Prefetch,
-            &[],
+            &sent,
         )
         .await;
         let finished = SchedulerMsg::JobFinished {

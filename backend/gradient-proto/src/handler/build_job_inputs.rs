@@ -609,8 +609,9 @@ mod tests {
         (job, words)
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_job_of_a_worker_past_prefetch_looks_up_only_new_drv_files() {
+    async fn fill_jobs_and_count_drv_hashes(
+        stage_of_first_job: Option<gradient_wire::types::BuildStage>,
+    ) -> (BuildJob, BuildJob, String, Vec<usize>) {
         let shared: Vec<_> = (0..50)
             .map(|at| derivation_file(&format!("shared{at}"), &[]))
             .collect();
@@ -673,30 +674,52 @@ mod tests {
 
         let (job_a, words_a) =
             fill_one_job_for_worker(&scheduler, &handles, project, &a, targets[0], &rows).await;
-        scheduler
-            .enter_build_stage(
-                "w1",
-                "job-a",
-                gradient_wire::types::BuildStage::Build,
-                words_a,
-            )
-            .await;
+        if let Some(stage) = stage_of_first_job {
+            scheduler
+                .enter_build_stage("w1", "job-a", stage, words_a)
+                .await;
+        }
         lookup_hash_counts.lock().unwrap().clear();
         let (job_b, _) =
             fill_one_job_for_worker(&scheduler, &handles, project, &b, targets[1], &rows).await;
+        let lookups = lookup_hash_counts.lock().unwrap().clone();
+        db.finish().await;
+        (job_a, job_b, only_b.derivation.drv_path.clone(), lookups)
+    }
+
+    fn missing_drv_paths(job: &BuildJob) -> Vec<String> {
+        job.build
+            .missing_drv_files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_job_of_a_worker_past_prefetch_looks_up_only_new_drv_files() {
+        let (job_a, job_b, only_b, lookups) =
+            fill_jobs_and_count_drv_hashes(Some(gradient_wire::types::BuildStage::Build)).await;
 
         assert_eq!(job_a.build.missing_drv_files.len(), 50);
-        assert_eq!(
-            job_b
-                .build
-                .missing_drv_files
-                .iter()
-                .map(|file| file.path.clone())
-                .collect::<Vec<_>>(),
-            vec![only_b.derivation.drv_path.clone()]
-        );
-        assert_eq!(*lookup_hash_counts.lock().unwrap(), vec![2]);
-        db.finish().await;
+        assert_eq!(missing_drv_paths(&job_b), vec![only_b]);
+        assert_eq!(lookups, vec![2]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_job_of_a_worker_before_its_stage_report_gets_every_drv_file() {
+        for stage in [None, Some(gradient_wire::types::BuildStage::Prefetch)] {
+            let (job_a, job_b, only_b, lookups) = fill_jobs_and_count_drv_hashes(stage).await;
+
+            assert_eq!(job_b.build.missing_drv_files.len(), 51, "{stage:?}");
+            assert!(missing_drv_paths(&job_b).contains(&only_b), "{stage:?}");
+            assert!(
+                missing_drv_paths(&job_a)
+                    .iter()
+                    .all(|path| missing_drv_paths(&job_b).contains(path)),
+                "{stage:?}"
+            );
+            assert_eq!(lookups, vec![52], "{stage:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
