@@ -1011,6 +1011,7 @@ mod tests {
                 ),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1043,6 +1044,7 @@ mod tests {
                 ),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1170,6 +1172,7 @@ mod tests {
                 ),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1300,6 +1303,7 @@ mod tests {
                 ),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, uploads) = session.split();
@@ -1374,6 +1378,7 @@ mod tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         (key, job)
@@ -1610,6 +1615,7 @@ mod tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, uploads) = session.split();

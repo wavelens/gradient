@@ -266,6 +266,7 @@ pub enum SchedulerMsg {
         worker: String,
         job_id: String,
         stage: BuildStage,
+        held_drv_probe_words: Vec<[u64; 2]>,
     },
     Enqueue {
         job_id: String,
@@ -2486,11 +2487,14 @@ impl CoreActor {
                 probe_words,
                 reply,
             } => {
-                let filter = core.pool.worker_local_store_bloom_filter(&worker);
+                let store = core.pool.worker_local_store_bloom_filter(&worker);
+                let sent = core.pool.worker_sent_drv_filter(&worker);
                 let missing = probe_words
                     .into_iter()
                     .filter(|words| {
-                        filter.is_none_or(|filter| !filter.probably_contains_probe_words(*words))
+                        !store.is_some_and(|filter| filter.probably_contains_probe_words(*words))
+                            && !sent
+                                .is_some_and(|filter| filter.probably_contains_probe_words(*words))
                     })
                     .collect();
                 let _ = reply.send(missing);
@@ -2527,7 +2531,12 @@ impl CoreActor {
                 worker,
                 job_id,
                 stage,
-            } => core.enter_stage(&worker, &job_id, stage),
+                held_drv_probe_words,
+            } => {
+                core.pool
+                    .add_drv_probe_words_to_worker_sent_drv_filter(&worker, held_drv_probe_words);
+                core.enter_stage(&worker, &job_id, stage);
+            }
             SchedulerMsg::Enqueue { job_id, job, reply } => {
                 core.tracker.add_pending(job_id, job);
                 core.request_worker_fill();
@@ -4375,6 +4384,129 @@ mod tests {
         let (mut core, assigned) = core_with_an_assigned_build();
         release(&mut core, &stats, assigned.job_id()).await;
         assert!(!holds_output(&core));
+    }
+
+    fn drv_words(at: u64) -> [u64; 2] {
+        [at.wrapping_mul(0x9E37_79B9_7F4A_7C15), !at]
+    }
+
+    async fn missing_rows(
+        core: &mut SchedulerCore,
+        stats: &MinuteStats,
+        probe_words: &[[u64; 2]],
+    ) -> HashSet<[u64; 2]> {
+        let (reply, missing) = ractor::concurrency::oneshot();
+        let msg = SchedulerMsg::MissingInputClosureRows {
+            worker: "w1".into(),
+            probe_words: probe_words.to_vec(),
+            reply: reply.into(),
+        };
+        handle_message(core, msg, stats).await.unwrap();
+        missing.await.expect("the lookup replies")
+    }
+
+    async fn enter_stage_with_held_drvs(
+        core: &mut SchedulerCore,
+        stats: &MinuteStats,
+        job_id: &str,
+        stage: gradient_wire::types::BuildStage,
+        held: &[[u64; 2]],
+    ) {
+        let msg = SchedulerMsg::EnterStage {
+            worker: "w1".into(),
+            job_id: job_id.to_owned(),
+            stage,
+            held_drv_probe_words: held.to_vec(),
+        };
+        handle_message(core, msg, stats).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_drv_file_sent_in_a_job_past_prefetch_is_not_missing_for_the_next_job() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let (_assignments, assigned) = one_slot_worker_with_an_assigned_build(&mut core, false);
+        let sent: Vec<[u64; 2]> = (1..=3).map(drv_words).collect();
+        let other: Vec<[u64; 2]> = (10..=11).map(drv_words).collect();
+        assert_eq!(
+            missing_rows(&mut core, &stats, &sent).await,
+            sent.iter().copied().collect()
+        );
+
+        enter_stage_with_held_drvs(
+            &mut core,
+            &stats,
+            assigned.job_id(),
+            gradient_wire::types::BuildStage::Build,
+            &sent,
+        )
+        .await;
+
+        assert!(missing_rows(&mut core, &stats, &sent).await.is_empty());
+        assert_eq!(
+            missing_rows(&mut core, &stats, &other).await,
+            other.iter().copied().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_in_prefetch_leaves_its_drv_files_missing() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let (_assignments, assigned) = one_slot_worker_with_an_assigned_build(&mut core, false);
+        let sent: Vec<[u64; 2]> = (1..=3).map(drv_words).collect();
+
+        enter_stage_with_held_drvs(
+            &mut core,
+            &stats,
+            assigned.job_id(),
+            gradient_wire::types::BuildStage::Prefetch,
+            &[],
+        )
+        .await;
+        let finished = SchedulerMsg::JobFinished {
+            worker: "w1".into(),
+            job_id: assigned.job_id().to_owned(),
+            assignment_id: assigned.assignment_id(),
+            job_succeeded: false,
+        };
+        handle_message(&mut core, finished, &stats).await.unwrap();
+
+        assert_eq!(
+            missing_rows(&mut core, &stats, &sent).await,
+            sent.iter().copied().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_store_filter_of_the_worker_forgets_the_sent_drv_files() {
+        let stats = MinuteStats::default();
+        let mut core = core_with_a_128_gb_worker();
+        let (_assignments, assigned) = one_slot_worker_with_an_assigned_build(&mut core, false);
+        let sent: Vec<[u64; 2]> = (1..=3).map(drv_words).collect();
+        enter_stage_with_held_drvs(
+            &mut core,
+            &stats,
+            assigned.job_id(),
+            gradient_wire::types::BuildStage::Build,
+            &sent,
+        )
+        .await;
+        assert!(missing_rows(&mut core, &stats, &sent).await.is_empty());
+
+        let (reply, replaced) = ractor::concurrency::oneshot();
+        let msg = SchedulerMsg::UpdateWorkerLocalStoreBloomFilter {
+            worker: "w1".into(),
+            filter: WorkerStorePathBloomFilter::new_for_store_path_count(16),
+            reply: reply.into(),
+        };
+        handle_message(&mut core, msg, &stats).await.unwrap();
+        replaced.await.expect("the replace replies");
+
+        assert_eq!(
+            missing_rows(&mut core, &stats, &sent).await,
+            sent.iter().copied().collect()
+        );
     }
 
     #[test]

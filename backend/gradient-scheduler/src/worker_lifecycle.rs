@@ -452,12 +452,19 @@ impl Scheduler {
             .await;
     }
 
-    pub async fn enter_build_stage(&self, worker_id: &str, job_id: &str, stage: BuildStage) {
+    pub async fn enter_build_stage(
+        &self,
+        worker_id: &str,
+        job_id: &str,
+        stage: BuildStage,
+        held_drv_probe_words: Vec<[u64; 2]>,
+    ) {
         let _ = self
             .cast(SchedulerMsg::EnterStage {
                 worker: worker_id.to_owned(),
                 job_id: job_id.to_owned(),
                 stage,
+                held_drv_probe_words,
             })
             .await;
     }

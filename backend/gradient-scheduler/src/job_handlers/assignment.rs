@@ -295,7 +295,10 @@ impl Scheduler {
         };
         rows.into_iter()
             .filter(|(_, words)| words.is_none_or(|words| missing.contains(&words)))
-            .map(|(row, _)| row)
+            .map(|(row, words)| ClosureQueryRow {
+                bloom_probe_words: words,
+                ..row
+            })
             .collect()
     }
 

@@ -218,6 +218,7 @@ impl Actor for SessionActor {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: peer_id.clone(),
+                active: active.clone(),
             },
         );
 

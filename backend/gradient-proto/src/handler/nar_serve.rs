@@ -667,6 +667,7 @@ mod serve_nar_tests {
                 pending: PendingJob::Build(build_job),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
         let reader = active
@@ -889,6 +890,7 @@ mod serve_nar_tests {
                             pending: PendingJob::Build(build_job),
                             cluster: None,
                             input_closure_set: Default::default(),
+                            drv_probe_words: Vec::new(),
                         },
                     )
                 })
@@ -1094,6 +1096,7 @@ mod serve_nar_tests {
                 pending: PendingJob::Exec(exec_job),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
         let reader = running_jobs_by_job_id

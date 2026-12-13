@@ -62,6 +62,7 @@ pub(crate) struct ActiveJob {
     pub pending: PendingJob,
     pub cluster: Option<gradient_types::ids::ClusterAttemptId>,
     pub input_closure_set: StorePathInputClosureHashes,
+    pub drv_probe_words: Vec<[u64; 2]>,
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
@@ -279,6 +280,14 @@ impl ActiveJobs {
         Some((reader, self.session_project(job_id)))
     }
 
+    pub(crate) fn take_drv_probe_words(&self, job_id: &str) -> Vec<[u64; 2]> {
+        self.0
+            .lock()
+            .get_mut(job_id)
+            .map(|active| std::mem::take(&mut active.drv_probe_words))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn clear_cached_input_closure_set(&self, job_id: &str) {
         if let Some(active) = self.0.lock().get_mut(job_id) {
             active.input_closure_set = StorePathInputClosureHashes::default();
@@ -339,6 +348,7 @@ impl ActiveJobs {
                     pending: job.job.clone(),
                     cluster: job.cluster,
                     input_closure_set: Default::default(),
+                    drv_probe_words: Vec::new(),
                 },
             );
         }
@@ -1227,7 +1237,7 @@ impl<'a> InboundContext<'a> {
         uploads: &mut UploadSession,
     ) -> bool {
         let job_id = assignment.job_id().to_owned();
-        match send_assign_job(session, assignment, cluster).await {
+        match send_assign_job(session, assignment, cluster, Vec::new()).await {
             Ok(sent) => sent,
             Err(message) => {
                 self.fail_dispatch(&job_id, message, uploads).await;
@@ -1890,6 +1900,7 @@ pub(in crate::handler) mod fixture {
             pending: pending_eval(),
             cluster,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member".to_owned(), job(Some(attempt))),
@@ -1910,6 +1921,7 @@ pub(in crate::handler) mod fixture {
             pending,
             cluster: None,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let active = ActiveJobs::from(HashMap::from([
             ("build".to_owned(), job(pending_build(shared_build))),
@@ -1931,6 +1943,7 @@ pub(in crate::handler) mod fixture {
             pending: pending_build(shared_build),
             cluster,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let input_closure_set_for_job_id = |active: &ActiveJobs, job_id: &str| match active
             .store_path_content_variant_reader_for_job(job_id)
@@ -1978,6 +1991,7 @@ pub(in crate::handler) mod fixture {
             pending: pending_eval(),
             cluster: None,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let active = ActiveJobs::from(HashMap::from([
             (JOB.to_owned(), job()),
@@ -2063,6 +2077,7 @@ pub(in crate::handler) mod fixture {
             pending,
             cluster: None,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let project = ProjectId::now_v7();
         let active = ActiveJobs::from(HashMap::from([
@@ -2286,6 +2301,7 @@ pub(in crate::handler) mod fixture {
                 SchedulerJobEvents {
                     scheduler: Arc::clone(&scheduler),
                     peer_id: "w1".into(),
+                    active: ActiveJobs::default(),
                 },
             );
             let active = ActiveJobs::from(HashMap::from([(
@@ -2295,6 +2311,7 @@ pub(in crate::handler) mod fixture {
                     pending: pending_eval(),
                     cluster: None,
                     input_closure_set: Default::default(),
+                    drv_probe_words: Vec::new(),
                 },
             )]));
             let (uploads, admitted) = make_empty_upload_session_for_test(state);
@@ -2376,6 +2393,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let assignment_id = DispatchedJobId::now_v7();
@@ -2386,6 +2404,7 @@ mod assignment_response_tests {
                 pending: pending_eval(),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
 
@@ -2441,6 +2460,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let active = ActiveJobs::from(HashMap::from([(
@@ -2450,6 +2470,7 @@ mod assignment_response_tests {
                 pending: pending_eval(),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
 
@@ -2488,6 +2509,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let active = ActiveJobs::from(HashMap::new());
@@ -2548,6 +2570,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let shared_build = DerivationBuildId::now_v7();
@@ -2558,6 +2581,7 @@ mod assignment_response_tests {
                 pending: super::fixture::pending_build(shared_build),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
         let mut events = state.events.subscribe();
@@ -2617,6 +2641,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let pending = pending_eval();
@@ -2631,6 +2656,7 @@ mod assignment_response_tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
         let mut events = state.events.subscribe();
@@ -2682,6 +2708,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let pending = pending_eval();
@@ -2695,6 +2722,7 @@ mod assignment_response_tests {
             pending,
             cluster: attempt,
             input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member-a".to_owned(), member(pending.clone())),
@@ -2748,6 +2776,7 @@ mod assignment_response_tests {
             SchedulerJobEvents {
                 scheduler: Arc::clone(&scheduler),
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
         let active = ActiveJobs::from(HashMap::from([(
@@ -2757,6 +2786,7 @@ mod assignment_response_tests {
                 pending: pending_eval(),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
 
@@ -3331,6 +3361,7 @@ mod exec_report_tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let recorded = Recorded::default();
@@ -3957,6 +3988,7 @@ mod eval_cache_pull_tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, _uploads) = session.split();
@@ -3985,6 +4017,7 @@ mod eval_cache_pull_tests {
                 pending,
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         );
         let (mut ctx, _uploads) = session.split();

@@ -11,6 +11,7 @@ pub mod guest_channels;
 pub mod input_request;
 pub mod job_policy;
 pub mod project_access;
+pub mod resetting_drv_bloom_filter;
 pub mod score;
 pub mod session_port;
 pub mod worker_caps;

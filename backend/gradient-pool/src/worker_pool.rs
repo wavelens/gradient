@@ -17,6 +17,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 
 use crate::job_policy::{AllowedJobs, EveryJobAllowed, WorkerJobPolicy};
 use crate::project_access::ProjectAccess;
+use crate::resetting_drv_bloom_filter::{ResettingDrvBloomFilter, SENT_DRV_FILTER_CAPACITY};
 use crate::score::WorkerMetricsView;
 use crate::session_port::{SessionPort, SessionSignal};
 use crate::worker_state::{
@@ -268,7 +269,38 @@ impl WorkerPool {
         filter: WorkerStorePathBloomFilter,
     ) {
         if let Some(slot) = self.workers.get_mut(id) {
-            slot.shared_mut().local_store_bloom_filter = Some(filter);
+            let shared = slot.shared_mut();
+            shared.local_store_bloom_filter = Some(filter);
+            shared.sent_drv_bloom_filter = None;
+        }
+    }
+
+    pub fn worker_sent_drv_filter(&self, id: &str) -> Option<&ResettingDrvBloomFilter> {
+        self.workers
+            .get(id)
+            .and_then(|slot| slot.shared().sent_drv_bloom_filter.as_ref())
+    }
+
+    pub fn add_drv_probe_words_to_worker_sent_drv_filter(
+        &mut self,
+        id: &str,
+        probe_words: impl IntoIterator<Item = [u64; 2]>,
+    ) {
+        let mut probe_words = probe_words.into_iter().peekable();
+        if probe_words.peek().is_none() {
+            return;
+        }
+        let Some(slot) = self.workers.get_mut(id) else {
+            return;
+        };
+        let filter = slot
+            .shared_mut()
+            .sent_drv_bloom_filter
+            .get_or_insert_with(|| {
+                ResettingDrvBloomFilter::with_capacity(SENT_DRV_FILTER_CAPACITY)
+            });
+        for words in probe_words {
+            filter.insert(words);
         }
     }
 

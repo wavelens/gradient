@@ -593,7 +593,9 @@ impl SchedulerCase {
     }
 
     pub async fn enter_stage(&self, worker: &str, key: &str, stage: BuildStage) {
-        self.scheduler.enter_build_stage(worker, key, stage).await;
+        self.scheduler
+            .enter_build_stage(worker, key, stage, Vec::new())
+            .await;
         self.scheduler
             .counts()
             .await

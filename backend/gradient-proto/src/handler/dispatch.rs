@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gradient_scheduler::Scheduler;
 use gradient_scheduler::jobs::{Assignment, AssignmentMessage, DispatchAction, PendingJob};
+use gradient_types::ids::DerivationBuildId;
 use gradient_util::telemetry::{STATS, metric};
 use gradient_wire::messages::{BuildFailureKind, ClusterMembership, ServerMessage};
 use gradient_wire::types::Job;
@@ -79,11 +81,15 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
         .claim_assignments_for_worker(&session.peer_id, picked)
         .await;
     record_step_duration_ms("claim", started);
-    if let Err(error) = cache_present_closures(&session.handles, &mut claimed).await {
-        warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
-    }
+    let build_probe_words = match cache_present_closures(&session.handles, &mut claimed).await {
+        Ok(carried) => carried,
+        Err(error) => {
+            warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
+            HashMap::new()
+        }
+    };
     let started = Instant::now();
-    let sent = send_claimed_assignments(session, claimed).await;
+    let sent = send_claimed_assignments(session, claimed, build_probe_words).await;
     record_step_duration_ms("send", started);
     sent
 }
@@ -96,7 +102,11 @@ pub(super) fn record_step_duration_ms(step: &str, started: Instant) {
     );
 }
 
-async fn send_claimed_assignments(session: &DispatchSession, claimed: Vec<Assignment>) -> bool {
+async fn send_claimed_assignments(
+    session: &DispatchSession,
+    claimed: Vec<Assignment>,
+    mut build_probe_words: HashMap<DerivationBuildId, Vec<[u64; 2]>>,
+) -> bool {
     for assignment in claimed {
         let job_id = assignment.job_id().to_owned();
         if matches!(
@@ -109,7 +119,13 @@ async fn send_claimed_assignments(session: &DispatchSession, claimed: Vec<Assign
             }
             continue;
         }
-        match send_assign_job(session, assignment, None).await {
+        let drv_probe_words = match &assignment.pending {
+            PendingJob::Build(build) => build_probe_words
+                .remove(&build.derivation_build)
+                .unwrap_or_default(),
+            PendingJob::Eval(_) | PendingJob::Exec(_) => Vec::new(),
+        };
+        match send_assign_job(session, assignment, None, drv_probe_words).await {
             Ok(true) => {}
             Ok(false) => {
                 session.session_actor.stop(Some("write failed".into()));
@@ -128,7 +144,7 @@ async fn send_claimed_assignments(session: &DispatchSession, claimed: Vec<Assign
 async fn cache_present_closures(
     handles: &SessionHandles,
     claimed: &mut [Assignment],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashMap<DerivationBuildId, Vec<[u64; 2]>>> {
     let jobs = claimed.iter_mut().filter_map(build_job_to_fill).collect();
     fill_build_jobs_from_closures(handles, jobs).await
 }
@@ -162,6 +178,7 @@ pub(super) async fn send_assign_job(
     session: &DispatchSession,
     assignment: Assignment,
     cluster: Option<ClusterMembership>,
+    drv_probe_words: Vec<[u64; 2]>,
 ) -> Result<bool, String> {
     let job_id = assignment.job_id().to_owned();
     if let Some(wait) = session.active.stop_takeover_wait(&job_id) {
@@ -183,6 +200,7 @@ pub(super) async fn send_assign_job(
             pending: assignment.pending.clone(),
             cluster: cluster.as_ref().and_then(|m| m.attempt.parse().ok()),
             input_closure_set: Default::default(),
+            drv_probe_words,
         },
     );
     let assignment_id = assignment.assignment_id().to_string();
@@ -341,6 +359,7 @@ mod tests {
                 pending: pending_build(DerivationBuildId::now_v7()),
                 cluster: None,
                 input_closure_set: Default::default(),
+                drv_probe_words: Vec::new(),
             },
         )]));
         let (session, mut sent) = make_dispatch_session(&TestState::new().build(), active).await;

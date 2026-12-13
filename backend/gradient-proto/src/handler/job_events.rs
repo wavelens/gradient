@@ -24,6 +24,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, debug_span, error, info, warn};
 
 use gradient_wire::messages::JobUpdateKind;
+use gradient_wire::types::BuildStage;
+
+use super::inbound::ActiveJobs;
 
 const JOB_EVENT_QUEUE: usize = 64;
 const SLOW_JOB_EVENT: Duration = Duration::from_secs(5);
@@ -337,6 +340,7 @@ fn apply_terminal_event(
 pub(super) struct SchedulerJobEvents {
     pub scheduler: Arc<Scheduler>,
     pub peer_id: String,
+    pub active: ActiveJobs,
 }
 
 impl ApplyJobEvent for SchedulerJobEvents {
@@ -500,7 +504,15 @@ impl SchedulerJobEvents {
                     .await;
             }
             JobUpdateKind::Stage(stage) => {
-                scheduler.enter_build_stage(peer_id, &job_id, stage).await;
+                let held_drv_probe_words = match stage {
+                    BuildStage::Prefetch => Vec::new(),
+                    BuildStage::Build | BuildStage::Upload => {
+                        self.active.take_drv_probe_words(&job_id)
+                    }
+                };
+                scheduler
+                    .enter_build_stage(peer_id, &job_id, stage, held_drv_probe_words)
+                    .await;
             }
             JobUpdateKind::EvalStats(report) => {
                 if let Err(e) = scheduler
@@ -881,6 +893,7 @@ mod tests {
             SchedulerJobEvents {
                 scheduler,
                 peer_id: "w1".into(),
+                active: ActiveJobs::default(),
             },
         );
 

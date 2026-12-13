@@ -19,6 +19,7 @@ use gradient_wire::worker_store_path_bloom_filter::WorkerStorePathBloomFilter;
 use crate::worker_caps::{effective_free, effective_free_amount};
 
 use crate::project_access::ProjectAccess;
+use crate::resetting_drv_bloom_filter::ResettingDrvBloomFilter;
 use crate::session_port::SessionPort;
 use crate::worker_jobs::JobsWithTotals;
 
@@ -108,6 +109,7 @@ pub struct WorkerShared {
     pub protocol_version: u16,
     pub project_access: ProjectAccess,
     pub local_store_bloom_filter: Option<WorkerStorePathBloomFilter>,
+    pub sent_drv_bloom_filter: Option<ResettingDrvBloomFilter>,
     pub session: Arc<dyn SessionPort>,
     /// The session loop is bumping this lock-free on every inbound frame. The liveness watchdog is
     /// reading it to detect a worker that died without a clean TCP close.
@@ -290,6 +292,7 @@ impl TypedWorker<Active> {
                 protocol_version: 0,
                 project_access,
                 local_store_bloom_filter: None,
+                sent_drv_bloom_filter: None,
                 session,
                 last_seen: Arc::new(AtomicI64::new(
                     gradient_types::now().and_utc().timestamp_millis(),
