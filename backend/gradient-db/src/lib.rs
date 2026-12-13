@@ -104,4 +104,5 @@ pub use self::context::{
     ProbeRequests, Wakeups,
 };
 pub use self::error::{MissingRow, database_error_kind_text_and_sqlstate_for_warning_log};
+pub use self::graph::walks::HasOpenTransaction;
 pub use self::pool::{CacheDb, WebDb, WorkerDb};

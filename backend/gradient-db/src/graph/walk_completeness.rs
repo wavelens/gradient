@@ -189,7 +189,7 @@ async fn ripple(
 
 pub async fn recount_walk_completeness<C>(db: &C) -> Result<u64, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + crate::HasOpenTransaction,
 {
     crate::graph::walks::recount_if_drifted(
         db,

@@ -51,6 +51,7 @@ pub mod metric {
     pub const GRAPH_WRITER_MESSAGES_RECEIVED: &str = "graph.writer_messages_received";
     pub const GRAPH_TRANSACTION_ATTEMPTS: &str = "graph.transaction_attempts";
     pub const GRAPH_TRANSACTION_RETRIES: &str = "graph.transaction_retries";
+    pub const GRAPH_SAVEPOINT_COUNT: &str = "graph.savepoints";
     pub const GRAPH_LOCK_TIMEOUTS: &str = "graph.lock_timeouts";
     pub const SCHEDULER_MESSAGE_MS: &str = "scheduler.message_ms";
     pub const SCHEDULER_DISPATCH_PASS_MS: &str = "scheduler.dispatch_pass_ms";

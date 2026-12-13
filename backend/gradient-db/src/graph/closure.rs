@@ -73,7 +73,9 @@ pub async fn transitive_closure_reachable<C>(
     roots: &[DerivationId],
 ) -> Result<HashSet<DerivationId>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if roots.is_empty() {
         return Ok(HashSet::new());
@@ -210,7 +212,9 @@ pub async fn transitive_closure_sizes<C>(
     roots: &[DerivationId],
 ) -> Result<HashMap<DerivationId, i64>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if roots.is_empty() {
         return Ok(HashMap::new());
@@ -272,7 +276,9 @@ async fn find_closure_edges<C>(
     roots: &[DerivationId],
 ) -> Result<Vec<(DerivationId, DerivationId)>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -281,7 +287,7 @@ where
     let ids: Vec<uuid::Uuid> = roots.iter().map(|d| d.into_inner()).collect();
     let walk = crate::graph::walks::begin_walk(db, &TRANSITIVE_CLOSURE_EDGES).await?;
     let edges = EdgeRow::find_by_statement(TRANSITIVE_CLOSURE_EDGES.bind([ids.into()]))
-        .all(&walk)
+        .all(&*walk)
         .await?;
     walk.commit().await?;
 

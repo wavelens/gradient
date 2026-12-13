@@ -61,7 +61,9 @@ pub async fn cascade_dependency_failed<C>(
     failed_derivation: DerivationId,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     // The unbounded upward walk is the widest frontier in the system.
     // It is getting the raised `work_mem`.
@@ -84,7 +86,9 @@ pub async fn repair_dependency_failed<C>(
     evaluation: gradient_types::EvaluationId,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let walk = crate::graph::walks::begin_walk(db, &DEPENDENCY_FAILED_REPAIR).await?;
     let rows = walk

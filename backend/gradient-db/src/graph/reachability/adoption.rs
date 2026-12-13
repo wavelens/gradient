@@ -286,7 +286,9 @@ pub async fn read_open_build_window_without_build_job<C: ConnectionTrait>(
 /// The conflict clause is absorbing a concurrent record naming the same pair.
 pub async fn adopt_pending_closures<C>(db: &C) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     adopt(db, &ADOPT_LIVE_QUERY, []).await
 }
@@ -294,7 +296,9 @@ where
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn adopt_pending_closure<C>(db: &C, evaluation: EvaluationId) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     adopt(
         db,
@@ -306,7 +310,9 @@ where
 
 pub async fn adopt_below_named<C>(db: &C, derivations: &[DerivationId]) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok(Adopted::default());
@@ -321,7 +327,9 @@ pub async fn adopt_unnamed_below_for_live_evaluations<C>(
     derivations: &[DerivationId],
 ) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok(Adopted::default());
@@ -338,7 +346,9 @@ where
 
 pub async fn adopt_unnamed_below<C>(db: &C, derivations: &[DerivationId]) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok(Adopted::default());
@@ -350,7 +360,9 @@ where
 
 async fn adopt<C, V>(db: &C, query: &crate::sql::Query, values: V) -> Result<Adopted, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
     V: IntoIterator<Item = Value>,
 {
     let walk = crate::graph::walks::begin_walk(db, query).await?;

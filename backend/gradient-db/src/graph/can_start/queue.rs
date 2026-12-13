@@ -133,7 +133,9 @@ pub async fn promote_closure<C>(
     evaluation: EvaluationId,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let walk = crate::graph::walks::begin_walk(db, &PROMOTE_CLOSURE_QUERY).await?;
     let rows = walk

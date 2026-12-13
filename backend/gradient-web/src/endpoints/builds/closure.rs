@@ -68,7 +68,8 @@ pub async fn derivation_closure_reachable<C>(
 ) -> WebResult<HashSet<DerivationId>>
 where
     C: sea_orm::ConnectionTrait
-        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
+        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + gradient_db::HasOpenTransaction,
 {
     Ok(gradient_db::graph::closure::transitive_closure_reachable(db, &seed_drv_ids).await?)
 }
@@ -90,7 +91,8 @@ pub async fn build_closure_graph<C>(
 ) -> WebResult<ClosureGraph>
 where
     C: sea_orm::ConnectionTrait
-        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
+        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + gradient_db::HasOpenTransaction,
 {
     let closure = derivation_closure_reachable(db, roots.clone()).await?;
     let all_ids: Vec<DerivationId> = closure.iter().cloned().collect();
@@ -314,7 +316,8 @@ pub async fn build_runtime_closure_graph<C>(
 ) -> WebResult<ClosureGraph>
 where
     C: sea_orm::ConnectionTrait
-        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>,
+        + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + gradient_db::HasOpenTransaction,
 {
     let reached =
         gradient_db::graph::runtime_closure::runtime_closure_reachable(db, reader, &seed_hashes)

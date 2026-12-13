@@ -282,7 +282,14 @@ impl TransactionTrait for WorkerDb {
     async fn begin(&self) -> Result<DatabaseTransaction, DbErr> {
         match &self.0 {
             WorkerConn::Pool(pool) => pool.begin().await,
-            WorkerConn::Transaction { tx, .. } => tx.begin().await,
+            WorkerConn::Transaction { tx, .. } => {
+                gradient_util::telemetry::STATS.record(
+                    gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT,
+                    "nested",
+                    1.0,
+                );
+                tx.begin().await
+            }
         }
     }
 

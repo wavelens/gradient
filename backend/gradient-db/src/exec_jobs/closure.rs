@@ -46,7 +46,9 @@ crate::sql_fn! {
 
 pub async fn program_closure<C>(db: &C, roots: &[String]) -> Result<Vec<RequiredPath>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let hashes = store_path_hash_parts(roots.iter().map(String::as_str));
     if hashes.is_empty() {
@@ -55,7 +57,7 @@ where
 
     let walk = begin_walk(db, &EXEC_PROGRAM_CLOSURE).await?;
     let rows = ClosurePath::find_by_statement(EXEC_PROGRAM_CLOSURE.bind([hashes.into()]))
-        .all(&walk)
+        .all(&*walk)
         .await?;
     walk.commit().await?;
     Ok(required_paths(roots, rows))

@@ -40,7 +40,9 @@ pub async fn requeue_failed_shared_builds<C>(
     derivations: &[DerivationId],
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let mut changes = Vec::new();
     for chunk in derivations.chunks(crate::IN_CHUNK_SIZE) {
@@ -105,7 +107,9 @@ pub async fn requeue_failed_closure<C>(
     scope: RepairScope,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let query = match scope {
         RepairScope::Eval(_) => &REQUEUE_FAILED_CLOSURE_FRESH,
@@ -254,7 +258,9 @@ pub async fn retry_build_closure<C>(
     derivation: DerivationId,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let walk = crate::graph::walks::begin_walk(db, &RETRY_BUILD_CLOSURE).await?;
     let rows = walk
@@ -281,7 +287,9 @@ pub async fn requeue_failed_import_closure<C>(
     derivations: &[DerivationId],
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let mut changes = Vec::new();
     for chunk in derivations.chunks(crate::IN_CHUNK_SIZE) {

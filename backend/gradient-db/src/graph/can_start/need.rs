@@ -178,7 +178,7 @@ crate::sql_lazy! {
 
 pub async fn recount_wanted<C>(db: &C) -> Result<u64, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + crate::HasOpenTransaction,
 {
     let walk = crate::graph::walks::begin_walk(db, &RECOUNT_WANTED).await?;
     let rows = walk.query_all_raw(RECOUNT_WANTED.stmt()).await?;
@@ -373,14 +373,18 @@ async fn load_roots_with_open_dependency(
 
 pub(crate) async fn update_need<C>(db: &C, roots: &[DerivationId]) -> Result<NeedMoved, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     walk_need(db, &UPDATE_NEED, roots).await
 }
 
 pub(crate) async fn gain_need<C>(db: &C, roots: &[DerivationId]) -> Result<NeedMoved, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     walk_need(db, &GAIN_NEED, roots).await
 }
@@ -392,13 +396,15 @@ async fn walk_need<C>(
     roots: &[DerivationId],
 ) -> Result<NeedMoved, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if roots.is_empty() {
         return Ok(NeedMoved::default());
     }
 
-    let txn = db.begin().await?;
+    let txn = crate::graph::walks::reuse_or_begin_transaction(db).await?;
     let _lock = lock_shared_builds(&txn, roots).await?;
     let (walked, unwalked): (Vec<_>, Vec<_>) = load_roots_with_open_dependency(&txn, roots)
         .await?
@@ -449,7 +455,9 @@ pub(crate) async fn settle_need<C>(
     moved: &NeedMoved,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     Ok(settle_need_with_limit(db, moved, usize::MAX).await?.changes)
 }
@@ -464,7 +472,9 @@ async fn settle_need_with_limit<C>(
     derivation_revisit_limit: usize,
 ) -> Result<BudgetedNeedUpdate, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let mut changes = Vec::new();
     for gained in moved.gained.chunks(crate::IN_CHUNK_SIZE) {
@@ -514,7 +524,9 @@ async fn ask_again_about_earlier_misses<C>(
     gained: &[DerivationId],
 ) -> Result<NeedMoved, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let forgotten = forget_misses_recorded_before_first_evaluation(db, gained).await?;
     update_need(db, &forgotten).await
@@ -522,7 +534,9 @@ where
 
 async fn name_below_named<C>(db: &C, gained: &[DerivationId]) -> Result<(), DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let mut evaluations = Vec::new();
     loop {
@@ -558,7 +572,9 @@ pub(crate) async fn settle_batch_need<C>(
     moved: &NeedMoved,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let mut changes = thaw_wanted(db, &moved.gained).await?;
     let mut below = roots.to_vec();
@@ -597,7 +613,9 @@ pub struct SettledNeed {
 
 pub async fn update_and_settle_need<C>(db: &C, roots: &[DerivationId]) -> Result<SettledNeed, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let moved = update_need(db, roots).await?;
     let changes = settle_need(db, &moved).await?;
@@ -628,7 +646,9 @@ pub async fn settle_need_with_open_dependency(
 
 pub async fn gain_and_settle_need<C>(db: &C, roots: &[DerivationId]) -> Result<SettledNeed, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let moved = gain_need(db, roots).await?;
     let changes = settle_batch_need(db, roots, &moved).await?;
@@ -642,7 +662,9 @@ pub async fn gain_and_update_and_settle_need<C>(
     hits: &[DerivationId],
 ) -> Result<SettledNeed, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let updated = update_need(db, hits).await?;
     let gained = gain_need(db, misses).await?;
@@ -685,7 +707,9 @@ pub async fn update_and_settle_need_with_advisory_key_limit<C>(
     max_advisory_keys: usize,
 ) -> Result<BudgetedNeedUpdate, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let moved = update_need(db, roots).await?;
     settle_need_with_limit(db, &moved, max_advisory_keys.saturating_sub(roots.len())).await
@@ -696,7 +720,9 @@ pub async fn recheck_forgotten_need<C>(
     forgotten: &[DerivationId],
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let asked_again = update_need(db, forgotten).await?;
     settle_lost(db, &asked_again.lost).await

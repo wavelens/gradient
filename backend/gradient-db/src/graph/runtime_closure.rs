@@ -99,7 +99,9 @@ pub async fn runtime_closure_reachable<C>(
     seed_hashes: &[String],
 ) -> Result<HashMap<String, gradient_entity::cached_path::Model>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if seed_hashes.is_empty() {
         return Ok(HashMap::new());
@@ -109,7 +111,7 @@ where
     let reached_hashes: Vec<String> = RuntimeClosureStorePathHash::find_by_statement(
         RUNTIME_CLOSURE_REACHABLE.bind([seed_hashes.to_vec().into()]),
     )
-    .all(&walk)
+    .all(&*walk)
     .await?
     .into_iter()
     .map(|row| row.hash)
@@ -154,7 +156,9 @@ pub async fn runtime_closure_size<C>(
     seed_hashes: &[String],
 ) -> Result<i64, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let reached = runtime_closure_reachable(db, reader, seed_hashes).await?;
     Ok(reached.values().map(|r| r.nar_size).sum())

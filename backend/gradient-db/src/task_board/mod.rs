@@ -241,7 +241,9 @@ pub async fn entry_point_dep_counts<C>(
     seeds: &[(EntryPointId, Uuid)],
 ) -> Result<HashMap<EntryPointId, HashMap<BuildStatus, i64>>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if seeds.is_empty() {
         return Ok(HashMap::new());
@@ -257,7 +259,7 @@ where
         drvs.into(),
         evaluation.into_inner().into(),
     ]))
-    .all(&walk)
+    .all(&*walk)
     .await?;
     walk.commit().await?;
 

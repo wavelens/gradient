@@ -160,17 +160,19 @@ pub async fn load_derivation_dependencies<C>(
     root: DerivationId,
 ) -> Result<ReachableDerivationGraph, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let walk = begin_walk(db, &BUILD_CLOSURE_OUTPUTS).await?;
     let outputs =
         ClosureOutputRow::find_by_statement(BUILD_CLOSURE_OUTPUTS.bind([root.into_inner().into()]))
-            .all(&walk)
+            .all(&*walk)
             .await?;
     let dependencies = DependencyRow::find_by_statement(
         BUILD_CLOSURE_DEPENDENCIES.bind([root.into_inner().into()]),
     )
-    .all(&walk)
+    .all(&*walk)
     .await?;
     walk.commit().await?;
 

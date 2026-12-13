@@ -99,7 +99,9 @@ pub async fn cached_entry_point_dep_counts<C>(
     entry_points: &[MEntryPoint],
 ) -> Result<DepCounts, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let version = evaluation.graph_version;
     let now = gradient_types::now();
@@ -291,7 +293,7 @@ pub async fn find_failed_dependency<C>(
     blocked: &[DerivationId],
 ) -> Result<HashMap<DerivationId, FailedDependency>, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + crate::HasOpenTransaction,
 {
     if blocked.is_empty() {
         return Ok(HashMap::new());
@@ -302,7 +304,7 @@ where
     let rows = FailedDependencyRow::find_by_statement(
         FAILED_DEPENDENCY_NAMES.bind([ids.into(), evaluation.into_inner().into()]),
     )
-    .all(&walk)
+    .all(&*walk)
     .await?;
     walk.commit().await?;
 

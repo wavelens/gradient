@@ -130,7 +130,9 @@ pub async fn ask_again_for_missing_outputs<C>(
     derivations: &[DerivationId],
 ) -> Result<(Vec<DerivationId>, Vec<TransitionChange>), DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -150,7 +152,9 @@ pub async fn forget_unneeded_outputs<C>(
     derivations: &[DerivationId],
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok(Vec::new());

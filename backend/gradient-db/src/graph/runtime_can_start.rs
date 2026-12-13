@@ -629,7 +629,7 @@ where
 
 pub async fn recount_missing_runtime_deps<C>(db: &C) -> Result<u64, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + crate::HasOpenTransaction,
 {
     crate::graph::walks::recount_if_drifted(
         db,

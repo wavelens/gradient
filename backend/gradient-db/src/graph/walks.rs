@@ -13,7 +13,8 @@
 
 use super::predicates::{builder_predicate, open_predicate};
 use crate::sql::{Flag, Query};
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, TransactionTrait};
+use std::ops::Deref;
 
 pub const WALK_WORK_MEM: &str = "SET LOCAL work_mem = '64MB'";
 pub const DEFAULT_WORK_MEM: &str = "SET LOCAL work_mem = '4MB'";
@@ -30,18 +31,87 @@ pub fn work_mem(statement: &Query) -> &'static str {
     }
 }
 
-pub async fn begin_walk<C>(db: &C, statement: &Query) -> Result<DatabaseTransaction, DbErr>
+pub trait HasOpenTransaction {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction>;
+}
+
+impl HasOpenTransaction for DatabaseConnection {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction> {
+        None
+    }
+}
+
+impl HasOpenTransaction for DatabaseTransaction {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction> {
+        Some(self)
+    }
+}
+
+impl HasOpenTransaction for crate::WebDb {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction> {
+        None
+    }
+}
+
+impl HasOpenTransaction for crate::CacheDb {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction> {
+        None
+    }
+}
+
+impl HasOpenTransaction for crate::WorkerDb {
+    fn open_transaction(&self) -> Option<&DatabaseTransaction> {
+        self.as_transaction()
+    }
+}
+
+pub enum WalkTransaction<'a> {
+    InCallerTransaction(&'a DatabaseTransaction),
+    OwnTransaction(DatabaseTransaction),
+}
+
+impl WalkTransaction<'_> {
+    pub async fn commit(self) -> Result<(), DbErr> {
+        match self {
+            Self::InCallerTransaction(_) => Ok(()),
+            Self::OwnTransaction(txn) => txn.commit().await,
+        }
+    }
+}
+
+impl Deref for WalkTransaction<'_> {
+    type Target = DatabaseTransaction;
+
+    fn deref(&self) -> &DatabaseTransaction {
+        match self {
+            Self::InCallerTransaction(txn) => txn,
+            Self::OwnTransaction(txn) => txn,
+        }
+    }
+}
+
+pub async fn reuse_or_begin_transaction<C>(db: &C) -> Result<WalkTransaction<'_>, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + HasOpenTransaction,
 {
-    let txn = db.begin().await?;
-    txn.execute_unprepared(work_mem(statement)).await?;
-    Ok(txn)
+    Ok(match db.open_transaction() {
+        Some(txn) => WalkTransaction::InCallerTransaction(txn),
+        None => WalkTransaction::OwnTransaction(db.begin().await?),
+    })
+}
+
+pub async fn begin_walk<'a, C>(db: &'a C, statement: &Query) -> Result<WalkTransaction<'a>, DbErr>
+where
+    C: TransactionTrait<Transaction = DatabaseTransaction> + HasOpenTransaction,
+{
+    let walk = reuse_or_begin_transaction(db).await?;
+    walk.execute_unprepared(work_mem(statement)).await?;
+    Ok(walk)
 }
 
 pub async fn recount_if_drifted<C>(db: &C, drifted: &Query, recount: &Query) -> Result<u64, DbErr>
 where
-    C: TransactionTrait<Transaction = DatabaseTransaction>,
+    C: TransactionTrait<Transaction = DatabaseTransaction> + HasOpenTransaction,
 {
     let walk = begin_walk(db, recount).await?;
     let changed = if walk.query_one_raw(drifted.stmt()).await?.is_some() {
@@ -384,6 +454,60 @@ mod tests {
         );
         assert!(log[0].contains("SET LOCAL work_mem"), "{log:?}");
         assert!(log[0].contains("64MB"), "{log:?}");
+    }
+
+    crate::sql! {
+        SHOW_WORK_MEM = "SHOW work_mem", params = [], tier = Hot, flags = [];
+    }
+
+    fn nested_savepoint_count() -> i64 {
+        gradient_util::telemetry::STATS
+            .snapshot()
+            .into_iter()
+            .filter(|(key, _)| {
+                key.metric == gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT
+                    && key.label == "nested"
+            })
+            .map(|(_, agg)| agg.count)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn a_walk_inside_a_transaction_opens_no_savepoint() {
+        let database = gradient_fixtures::database::TestDatabase::create().await;
+        let pool = crate::WorkerDb::new(database.connection());
+        let outer = std::sync::Arc::new(pool.begin().await.expect("the caller's transaction"));
+        let scoped = pool.in_transaction(std::sync::Arc::clone(&outer));
+        let savepoints_before = nested_savepoint_count();
+
+        let walk = begin_walk(&scoped, &RAISED_PROBE)
+            .await
+            .expect("the walk opens");
+        let walk_transaction: &DatabaseTransaction = &walk;
+        assert!(
+            std::ptr::eq(walk_transaction, outer.as_ref()),
+            "a walk inside a transaction runs on that transaction"
+        );
+        walk.commit().await.expect("the walk closes");
+
+        assert_eq!(nested_savepoint_count(), savepoints_before);
+        let work_mem: String = outer
+            .query_one_raw(SHOW_WORK_MEM.stmt())
+            .await
+            .expect("work_mem is shown")
+            .expect("one row")
+            .try_get("", "work_mem")
+            .expect("a text value");
+        assert_eq!(work_mem, "64MB");
+
+        drop(scoped);
+        std::sync::Arc::try_unwrap(outer)
+            .expect("the test holds the last handle")
+            .rollback()
+            .await
+            .expect("the caller's transaction ends");
+        drop(pool);
+        database.finish().await;
     }
 
     #[tokio::test]

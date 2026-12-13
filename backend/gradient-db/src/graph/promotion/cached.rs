@@ -108,7 +108,9 @@ pub async fn repair_cached_shared_builds_for_eval<C>(
     evaluation: gradient_types::EvaluationId,
 ) -> Result<Vec<TransitionChange>, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     let walk = crate::graph::walks::begin_walk(db, &REPAIR_CACHED_SHARED_BUILDS_FOR_EVAL).await?;
     let rows = walk

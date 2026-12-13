@@ -97,6 +97,7 @@ pub async fn scan_deletable_path_hashes<C>(
 where
     C: ConnectionTrait
         + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + crate::HasOpenTransaction
         + Sync,
 {
     let walk = crate::graph::walks::begin_walk(db, &SCAN_DELETABLE_PATH_HASHES).await?;
@@ -332,6 +333,7 @@ pub async fn orphan_derivation_candidates<C>(
 where
     C: ConnectionTrait
         + sea_orm::TransactionTrait<Transaction = sea_orm::DatabaseTransaction>
+        + crate::HasOpenTransaction
         + Sync,
 {
     let cutoff = gradient_types::now() - ChronoDuration::hours(grace_hours.max(0));

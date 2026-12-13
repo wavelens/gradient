@@ -269,13 +269,15 @@ pub async fn advance_fetchable<C>(
     derivations: &[DerivationId],
 ) -> Result<FetchableStatusChangesAndNewlyMarkedDerivations, DbErr>
 where
-    C: ConnectionTrait + TransactionTrait<Transaction = DatabaseTransaction>,
+    C: ConnectionTrait
+        + TransactionTrait<Transaction = DatabaseTransaction>
+        + crate::HasOpenTransaction,
 {
     if derivations.is_empty() {
         return Ok(FetchableStatusChangesAndNewlyMarkedDerivations::default());
     }
 
-    let txn = db.begin().await?;
+    let txn = crate::graph::walks::reuse_or_begin_transaction(db).await?;
     let lock = lock_shared_builds(&txn, derivations).await?;
     let fetchable = became_fetchable(&lock).await?;
     txn.commit().await?;
@@ -305,7 +307,7 @@ pub async fn queue_builds_for_stored_sources(
         return Ok(Vec::new());
     }
 
-    let txn = ctx.worker_db.begin().await?;
+    let txn = crate::graph::walks::reuse_or_begin_transaction(&ctx.worker_db).await?;
     let rows = txn
         .query_all_raw(QUEUE_BUILDS_FOR_STORED_SOURCES_QUERY.bind([landed_hashes.to_vec().into()]))
         .await?;
