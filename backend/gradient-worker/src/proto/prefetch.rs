@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::stream::{FuturesUnordered, StreamExt as _, TryStreamExt as _};
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use gradient_derivation::parse_drv;
 use gradient_util::store_path::nix_store_path;
 use gradient_wire::messages::{BuildSpec, CachedPath, CompressedNar, QueryMode, Realisation};
@@ -359,19 +359,24 @@ impl<'a> InputPrefetcher<'a> {
             })
             .cloned()
             .collect();
-        let mut prefetched = Prefetched::default();
-        if !missing_cache_entries.is_empty() || !unlisted_missing_paths.is_empty() {
-            prefetched = self
-                .fetch_closure_with_cached_paths(
-                    missing_cache_entries,
-                    unlisted_missing_paths,
-                    spec_store_paths,
-                    progress,
-                )
-                .await?;
+        let missing_drv_files: Vec<(String, Vec<String>)> = inline_drv_store_paths
+            .into_iter()
+            .filter(|(path, _)| !self.valid_paths.contains(path))
+            .collect();
+        if missing_cache_entries.is_empty()
+            && unlisted_missing_paths.is_empty()
+            && missing_drv_files.is_empty()
+        {
+            return Ok(Prefetched::default());
         }
-        self.write_missing_drvs(inline_drv_store_paths).await?;
-        Ok(prefetched)
+        self.fetch_closure_with_cached_paths(
+            missing_cache_entries,
+            unlisted_missing_paths,
+            spec_store_paths,
+            missing_drv_files,
+            progress,
+        )
+        .await
     }
 
     fn drv_file_references(&self) -> Result<Vec<(String, Vec<String>)>> {
@@ -383,43 +388,6 @@ impl<'a> InputPrefetcher<'a> {
                 Ok((path.clone(), referenced_store_paths(&drv)))
             })
             .collect()
-    }
-
-    async fn write_missing_drvs(
-        &mut self,
-        inline_drv_store_paths: Vec<(String, Vec<String>)>,
-    ) -> Result<()> {
-        let mut unwritten_drvs: Vec<(String, Vec<String>)> = inline_drv_store_paths
-            .into_iter()
-            .filter(|(path, _)| !self.valid_paths.contains(path))
-            .collect();
-        loop {
-            let (writable_drvs, waiting_drvs): (Vec<_>, Vec<_>) =
-                unwritten_drvs.into_iter().partition(|(_, references)| {
-                    references.iter().all(|r| self.valid_paths.contains(r))
-                });
-            if writable_drvs.is_empty() {
-                if !waiting_drvs.is_empty() {
-                    debug!(
-                        build_id = %self.build_id,
-                        drvs = waiting_drvs.len(),
-                        "inline drvs wait on missing references; the fallback prefetch fetches them"
-                    );
-                }
-                return Ok(());
-            }
-            let writes: Vec<_> = writable_drvs
-                .iter()
-                .map(|(path, _)| self.store.write_derivation(path, self.drv_files[path]))
-                .collect();
-            futures::stream::iter(writes)
-                .buffer_unordered(PREFETCH_CONCURRENCY)
-                .try_collect::<Vec<()>>()
-                .await?;
-            self.valid_paths
-                .extend(writable_drvs.into_iter().map(|(path, _)| path));
-            unwritten_drvs = waiting_drvs;
-        }
     }
 
     async fn read_drv(&self, drv_path: &str) -> Result<gradient_derivation::Derivation> {
@@ -552,26 +520,40 @@ impl<'a> InputPrefetcher<'a> {
     async fn import_all(
         &self,
         results: Vec<(String, NarPayload, CachedPath)>,
+        mut referenced_paths_by_drv: HashMap<String, Vec<String>>,
+        missing_drv_files: Vec<(String, Vec<String>)>,
     ) -> Result<Vec<String>> {
         let store = self.store;
         let downloads = self.updater.nar_recv.shared_downloads();
-        if results.is_empty() {
+
+        let mut references: HashMap<String, Vec<String>> = HashMap::new();
+        let mut payload: HashMap<String, ImportOrigin> = HashMap::new();
+        for (path, nar, meta) in results {
+            let mut refs = meta.references.clone().unwrap_or_default();
+            refs.extend(referenced_paths_by_drv.remove(&path).unwrap_or_default());
+            references.insert(path.clone(), refs);
+            payload.insert(path, ImportOrigin::Nar(nar, Box::new(meta)));
+        }
+        for (path, refs) in
+            prune_unimportable_inline_drvs(missing_drv_files, &self.valid_paths, &payload)
+        {
+            references.entry(path.clone()).or_insert(refs);
+            let drv_bytes = self.drv_files[&path];
+            payload
+                .entry(path)
+                .or_insert(ImportOrigin::InlineDrv(drv_bytes));
+        }
+        if payload.is_empty() {
             return Ok(Vec::new());
         }
-
-        let download_paths: HashSet<String> = results.iter().map(|(p, _, _)| p.clone()).collect();
-
-        let mut payload: HashMap<String, (NarPayload, CachedPath)> =
-            results.into_iter().map(|(p, n, m)| (p, (n, m))).collect();
 
         let mut pending_deps: HashMap<String, HashSet<String>> = HashMap::new();
         let mut wanted_by: HashMap<String, Vec<String>> = HashMap::new();
 
-        for (path, (_, meta)) in &payload {
-            let refs = meta.references.clone().unwrap_or_default();
+        for (path, refs) in references {
             let restricted: HashSet<String> = refs
                 .into_iter()
-                .filter(|r| r != path && download_paths.contains(r))
+                .filter(|r| *r != path && payload.contains_key(r))
                 .collect();
             for r in &restricted {
                 wanted_by.entry(r.clone()).or_default().push(path.clone());
@@ -591,14 +573,20 @@ impl<'a> InputPrefetcher<'a> {
         loop {
             while !ready.is_empty() && imports.len() < PREFETCH_CONCURRENCY {
                 let path = ready.pop().expect("ready is non-empty");
-                let (nar, meta) = payload
+                let origin = payload
                     .remove(&path)
                     .expect("payload present for ready path");
                 pending_deps.remove(&path);
                 imports.push(async move {
-                    let result = import_missing_nar(store, downloads, &path, nar, &meta)
-                        .await
-                        .with_context(|| format!("import {} into local store", path));
+                    let result = match origin {
+                        ImportOrigin::Nar(nar, meta) => {
+                            import_missing_nar(store, downloads, &path, nar, &meta).await
+                        }
+                        ImportOrigin::InlineDrv(drv_bytes) => {
+                            store.write_derivation(&path, drv_bytes).await
+                        }
+                    }
+                    .with_context(|| format!("import {} into local store", path));
                     (path, result)
                 });
             }
@@ -679,8 +667,14 @@ impl<'a> InputPrefetcher<'a> {
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Prefetched> {
         let queried = initial_missing.iter().cloned().collect();
-        self.fetch_closure_with_cached_paths(Vec::new(), initial_missing, queried, progress)
-            .await
+        self.fetch_closure_with_cached_paths(
+            Vec::new(),
+            initial_missing,
+            queried,
+            Vec::new(),
+            progress,
+        )
+        .await
     }
 
     async fn fetch_closure_with_cached_paths(
@@ -688,6 +682,7 @@ impl<'a> InputPrefetcher<'a> {
         cached_paths: Vec<CachedPath>,
         initial_missing: Vec<String>,
         mut queried: HashSet<String>,
+        missing_drv_files: Vec<(String, Vec<String>)>,
         progress: &mut Progress<impl ProgressSink>,
     ) -> Result<Prefetched> {
         const MAX_ITERATIONS: usize = 1024;
@@ -710,6 +705,7 @@ impl<'a> InputPrefetcher<'a> {
         let mut to_query: Vec<String> = initial_missing;
         to_query.extend(uncached);
         let mut iterations = 0usize;
+        let mut referenced_paths_by_drv: HashMap<String, Vec<String>> = HashMap::new();
 
         while !to_query.is_empty() || !by_url.is_empty() || !by_request.is_empty() {
             iterations += 1;
@@ -773,16 +769,18 @@ impl<'a> InputPrefetcher<'a> {
                         .as_ref()
                         .map(UrlWithSecretQuery::as_full_url_with_access_credential_query),
                 );
-                for seed in drv_closure_seeds_from_compressed_nar(&bytes, compression, path).await {
-                    if !queried.contains(&seed) {
+                let seeds = drv_closure_seeds_from_compressed_nar(&bytes, compression, path).await;
+                for seed in &seeds {
+                    if !queried.contains(seed) {
                         tracing::trace!(
                             drv = %path,
                             seed = %seed,
                             "closure walk: discovered drv-content seed"
                         );
-                        refs.insert(seed);
+                        refs.insert(seed.clone());
                     }
                 }
+                referenced_paths_by_drv.insert(path.clone(), seeds);
             }
 
             all_results.extend(batch);
@@ -791,6 +789,7 @@ impl<'a> InputPrefetcher<'a> {
             let present = self.store.query_valid_paths(&refs).await?;
             queried.extend(refs.iter().cloned());
             to_query = refs.into_iter().filter(|r| !present.contains(r)).collect();
+            self.valid_paths.extend(present);
             tracing::trace!(
                 missing = to_query.len(),
                 "closure walk: refs missing locally"
@@ -806,7 +805,9 @@ impl<'a> InputPrefetcher<'a> {
         );
 
         let mut import = self.updater.phase(JobPhase::NarImport);
-        let imported = self.import_all(all_results).await?;
+        let imported = self
+            .import_all(all_results, referenced_paths_by_drv, missing_drv_files)
+            .await?;
         let imported_count = clamp_to_u32(imported.len());
         self.valid_paths.extend(imported);
         import.record(imported_count, fetched_bytes);
@@ -893,6 +894,30 @@ impl<'a> InputPrefetcher<'a> {
 }
 
 type FetchedNars = Vec<(String, NarPayload, CachedPath)>;
+
+enum ImportOrigin<'a> {
+    Nar(NarPayload, Box<CachedPath>),
+    InlineDrv(&'a [u8]),
+}
+
+fn prune_unimportable_inline_drvs(
+    mut drvs: Vec<(String, Vec<String>)>,
+    valid: &HashSet<String>,
+    downloaded: &HashMap<String, ImportOrigin<'_>>,
+) -> Vec<(String, Vec<String>)> {
+    loop {
+        let inline: HashSet<String> = drvs.iter().map(|(path, _)| path.clone()).collect();
+        let before = drvs.len();
+        drvs.retain(|(path, refs)| {
+            refs.iter().all(|r| {
+                r == path || valid.contains(r) || downloaded.contains_key(r) || inline.contains(r)
+            })
+        });
+        if drvs.len() == before {
+            return drvs;
+        }
+    }
+}
 
 fn split_cached_paths_for_multi_nar(
     entries: Vec<CachedPath>,
@@ -1059,6 +1084,7 @@ pub async fn fetch_missing_paths(
             missing,
             Vec::new(),
             paths.into_iter().collect(),
+            Vec::new(),
             &mut Progress::silent(),
         )
         .await
@@ -1525,6 +1551,7 @@ pub(crate) mod multi_nar_tests {
     struct FakeDaemon {
         valid: Mutex<HashSet<String>>,
         ops: Mutex<Vec<&'static str>>,
+        invalid_reference_adds: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeDaemon {
@@ -1592,6 +1619,20 @@ pub(crate) mod multi_nar_tests {
             'i: 'r,
         {
             self.0.record("add_to_store_nar");
+            {
+                let valid = self.0.valid.lock();
+                let path = info.path.to_string();
+                let missing = info
+                    .info
+                    .references
+                    .iter()
+                    .map(ToString::to_string)
+                    .filter(|reference| *reference != path && !valid.contains(reference));
+                self.0
+                    .invalid_reference_adds
+                    .lock()
+                    .extend(missing.map(|reference| (reference, path.clone())));
+            }
             let daemon = Arc::clone(&self.0);
             async move {
                 let mut nar = Vec::new();
@@ -1767,7 +1808,14 @@ pub(crate) mod multi_nar_tests {
         path: &str,
         contents: usize,
     ) -> (CachedPath, Vec<u8>) {
-        let nar = gradient_util::nar::single_file_nar(&vec![7u8; contents], false);
+        make_nar_with_cache_metadata_for_contents(path, &vec![7u8; contents])
+    }
+
+    pub(crate) fn make_nar_with_cache_metadata_for_contents(
+        path: &str,
+        contents: &[u8],
+    ) -> (CachedPath, Vec<u8>) {
+        let nar = gradient_util::nar::single_file_nar(contents, false);
         let compressed = zstd::encode_all(nar.as_slice(), 0).unwrap();
         let cp = CachedPath {
             path: path.to_owned(),
@@ -1996,6 +2044,31 @@ pub(crate) mod multi_nar_tests {
 
         assert_eq!(fixture.server.cache_query_paths(), vec![C_OUT.to_owned()]);
         assert!(fixture.store.has_path(C_OUT).await.unwrap());
+        assert!(fixture.store.has_path(&task.drv_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn fetched_drv_after_inline_drv() {
+        let inline = drv_file("inline", C_OUT, &[], &[]);
+        let fetched = drv_file("fetched", B_OUT, &[&inline.path], &[]);
+        let (mut fetched_entry, fetched_nar) =
+            make_nar_with_cache_metadata_for_contents(&fetched.path, &fetched.drv_bytes);
+        fetched_entry.references = Some(vec![inline.path.clone()]);
+        let target = drv_file("target", &store_path('9', "target"), &[&fetched.path], &[]);
+        let task = assignment(&target, Vec::new(), vec![inline]);
+        let fixture =
+            start_fake_daemon_and_updater(JOB_LIMITS_SINCE, vec![(fetched_entry, fetched_nar)])
+                .await;
+
+        InputPrefetcher::new(&fixture.store, &task, &fixture.updater, &[])
+            .fetch_assignment_inputs(&task, &mut Progress::silent())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *fixture.daemon.invalid_reference_adds.lock(),
+            Vec::<(String, String)>::new()
+        );
         assert!(fixture.store.has_path(&task.drv_path).await.unwrap());
     }
 
