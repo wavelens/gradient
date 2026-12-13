@@ -117,6 +117,7 @@ thread_local! {
     pub(crate) static RECORDED_METRICS: std::cell::RefCell<Option<Vec<(&'static str, &'static str)>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static REPAIR_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static QUEUE_BUILDS_STEP_FAIL_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(crate) static RECORD_ROW_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     pub(crate) static WAIT_AFTER_LAST_STATEMENT: std::cell::RefCell<Option<(&'static str, Arc<tokio::sync::Notify>)>> =
@@ -1615,6 +1616,13 @@ pub(crate) async fn queue_builds_for_stored_inputs(
         scoped,
         "queue_builds_for_stored_inputs",
         |inner| async move {
+            #[cfg(test)]
+            if QUEUE_BUILDS_STEP_FAIL_COUNT
+                .replace(QUEUE_BUILDS_STEP_FAIL_COUNT.get().saturating_sub(1))
+                > 0
+            {
+                anyhow::bail!("injected stored input queue failure");
+            }
             let changes =
                 gradient_db::graph::can_start::queue_builds_for_stored_sources(&inner, hashes)
                     .await?;
@@ -1796,7 +1804,7 @@ where
 {
     let started = Instant::now();
     let outcome = write_graph_in_transaction_once(ctx, limits, work).await;
-    STATS.record(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
+    record_metric(metric::GRAPH_TRANSACTION_ATTEMPTS, limits.message_kind, 1.0);
     let is_flush = limits.message_kind == CLAIM_TRANSACTION_KIND;
     let failed_without_savepoint = outcome
         .as_ref()

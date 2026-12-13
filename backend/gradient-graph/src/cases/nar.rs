@@ -1379,8 +1379,7 @@ async fn a_build_waits_for_its_input_sources_to_be_stored() {
     case.finish().await;
 }
 
-#[tokio::test]
-async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_lands_inline() {
+async fn record_inline_drv_while_build_waits() -> (Case, Vec<(&'static str, &'static str)>) {
     let e1 = EvaluationId::now_v7();
     let case = Case::start(
         shape()
@@ -1416,18 +1415,75 @@ async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_land
             ..batch_of_a
         }))
         .await;
+    (case, metrics)
+}
+
+fn metric_labels(
+    metrics: &[(&'static str, &'static str)],
+    wanted_metric: &str,
+) -> Vec<&'static str> {
+    metrics
+        .iter()
+        .filter(|(metric, _)| *metric == wanted_metric)
+        .map(|(_, label)| *label)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_build_waiting_for_a_drv_file_source_is_queued_when_that_drv_file_lands_inline() {
+    let (case, metrics) = record_inline_drv_while_build_waits().await;
 
     assert_eq!(case.status(B).await, Queued, "after 1: sb(B)");
-    let savepoints: Vec<&str> = metrics
-        .iter()
-        .filter(|(metric, _)| *metric == gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT)
-        .map(|(_, label)| *label)
-        .collect();
+    let savepoints = metric_labels(
+        &metrics,
+        gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT,
+    );
     assert!(
         savepoints.is_empty(),
         "the record transaction queues B without a savepoint: {savepoints:?}"
     );
     case.zero_drift("step 1").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_record_step_repeats_the_record_once_with_savepoints() {
+    crate::writer::QUEUE_BUILDS_STEP_FAIL_COUNT.set(1);
+
+    let (case, metrics) = record_inline_drv_while_build_waits().await;
+
+    assert_eq!(crate::writer::QUEUE_BUILDS_STEP_FAIL_COUNT.get(), 0);
+    assert_eq!(case.status(B).await, Queued, "after 1: sb(B)");
+    let record_attempts: Vec<&str> = metric_labels(
+        &metrics,
+        gradient_util::telemetry::metric::GRAPH_TRANSACTION_ATTEMPTS,
+    )
+    .into_iter()
+    .filter(|label| *label == "record")
+    .collect();
+    assert_eq!(
+        record_attempts.len(),
+        2,
+        "one attempt without savepoints, one with: {metrics:?}"
+    );
+    let savepoints = metric_labels(
+        &metrics,
+        gradient_util::telemetry::metric::GRAPH_SAVEPOINT_COUNT,
+    );
+    assert_eq!(
+        savepoints,
+        vec!["queue_builds_for_stored_inputs"],
+        "only the repeated record opens a savepoint"
+    );
+    assert!(
+        metric_labels(
+            &metrics,
+            gradient_util::telemetry::metric::GRAPH_TRANSACTION_RETRIES
+        )
+        .is_empty(),
+        "a failed step is no deadlock retry: {metrics:?}"
+    );
+    case.zero_drift("the repeated record").await;
     case.finish().await;
 }
 
