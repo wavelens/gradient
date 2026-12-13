@@ -25,7 +25,7 @@ use gradient_util::nix_hash::is_nix32_hash;
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockType};
 use sea_orm::{
     ActiveEnum, ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tracing::{debug, trace, warn};
@@ -1136,12 +1136,11 @@ pub(crate) async fn insert_signatures(
         return upsert_cached_path_signatures(db, rows).await;
     }
 
-    let tx = db
-        .begin()
+    let tx = gradient_db::graph::walks::reuse_or_begin_transaction(db)
         .await
         .context("Start a transaction to write the reference closure mark.")?;
     let deletion_counts_by_cache_id = lock_cache_deletion_counts_for_share_in_cache_id_order(
-        &tx,
+        &*tx,
         &caches_with_reference_closure_marks,
     )
     .await
@@ -1153,7 +1152,7 @@ pub(crate) async fn insert_signatures(
             row.reference_closure_established_at_cache_deletion_count = None;
         }
     }
-    upsert_cached_path_signatures(&tx, rows).await?;
+    upsert_cached_path_signatures(&*tx, rows).await?;
     tx.commit()
         .await
         .context("Commit the transaction to write the mark for the reference closure.")?;

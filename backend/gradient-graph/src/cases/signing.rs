@@ -3736,6 +3736,52 @@ async fn key_rotation_during_open_insert_transaction_leaves_no_retired_key_signa
 }
 
 #[tokio::test]
+async fn a_path_claim_inside_a_transaction_writes_its_signatures_without_a_savepoint() {
+    let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
+    let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
+    let commit = commit_of_b(case.make_worker_producer_for_evaluation_project(e1).await);
+    crate::testing::write_commit_compressed_object_to_object_storage(&case.ctx, &commit).await;
+    let existing_object_keys = crate::nar::find_object_keys_in_storage_at_batch_start(
+        &case.ctx,
+        std::slice::from_ref(&commit),
+    )
+    .await;
+    let commit_transaction = Arc::new(case.ctx.worker_db.begin().await.expect("begin"));
+    let scoped = case.ctx.in_transaction(Arc::clone(&commit_transaction));
+    crate::nar::commit(&scoped, &commit, &existing_object_keys)
+        .await
+        .expect("the NAR is committed inside the open transaction");
+    crate::claims::claim_committed_paths(&scoped, &[B_OUT.to_owned()])
+        .await
+        .expect("the committed path is claimed inside the open transaction");
+    drop(scoped);
+    Arc::try_unwrap(commit_transaction)
+        .expect("no other handle of the commit transaction is left")
+        .commit()
+        .await
+        .expect("the upload commit transaction commits");
+
+    assert!(
+        case.signature(B_OUT, c1).await.is_some(),
+        "the claim stored a signature row of B_OUT in cache C1"
+    );
+    let writing_transactions = case
+        .db
+        .texts(&format!(
+            "SELECT DISTINCT p.xmin::text FROM cached_path p WHERE p.hash = '{B_OUT}' \
+             UNION SELECT DISTINCT s.xmin::text FROM cached_path_signature s \
+             JOIN cached_path p ON p.id = s.cached_path WHERE p.hash = '{B_OUT}'"
+        ))
+        .await;
+    assert_eq!(
+        writing_transactions.len(),
+        1,
+        "the cached path and its signatures share one transaction id, without a subtransaction of a savepoint: {writing_transactions:?}"
+    );
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn key_rotation_during_open_upload_commit_transaction_leaves_no_retired_key_signature() {
     let (e1, c1) = (EvaluationId::now_v7(), CacheId::now_v7());
     let case = Case::start(chain(e1).into_cache(c1).keyed(Case::key())).await;
