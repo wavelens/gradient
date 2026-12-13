@@ -2191,6 +2191,82 @@ async fn q26_an_evaluation_whose_worker_left_after_its_end_records_every_batch()
 }
 
 #[tokio::test]
+async fn q29_reports_applied_past_the_hold_keep_the_dispatch_and_evaluation() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with(shape().evalq(e1).worker_registration(W1), |c| {
+        c.proto.assignment_reclaim_grace_secs = 1
+    })
+    .await;
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+    let assignment = case.assignments(&key).await[0].id;
+    let (first, second) = (drv_file(A, A_OUT), drv_file(B, B_OUT));
+    let (first, second) = (
+        with_inline_bytes(&first, &first.text),
+        with_inline_bytes(&second, &second.text),
+    );
+    case.eval_result(&key, vec![first]).await.unwrap();
+    let unapplied_reports = tokio::sync::watch::Sender::new(1_usize);
+    case.scheduler
+        .set_unapplied_report_count_receiver(W1, unapplied_reports.subscribe());
+
+    let record_pause = case
+        .db
+        .connection()
+        .begin()
+        .await
+        .expect("start transaction to pause the record");
+    record_pause
+        .execute_unprepared("LOCK TABLE derivation IN SHARE MODE")
+        .await
+        .expect("derivation table has a lock");
+    let second_batch = case.eval_result(&key, vec![second]);
+    let worker_leaves = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        case.scheduler
+            .release_worker_slot(W1, &key, assignment, true)
+            .await;
+        case.disconnect(W1).await;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            case.run_closed_worker_job_pass().await;
+            case.requeue_unreclaimed_after(Duration::ZERO).await;
+            case.refresh_waiting_state().await;
+            seen.push((
+                waiting_state(&case, e1).await,
+                case.assignments(&key).await[0].outcome,
+            ));
+        }
+        record_pause.rollback().await.expect("table lock released");
+        seen
+    };
+    let (recorded, seen) = tokio::join!(second_batch, worker_leaves);
+    recorded.unwrap();
+    assert_eq!(
+        seen,
+        vec![((EvaluationStatus::EvaluatingDerivation, None), None); 2],
+        "after 1: each sweep keeps the dispatch open and the evaluation evaluating"
+    );
+
+    case.complete(W1, &key, assignment, Vec::new(), 5).await;
+    unapplied_reports.send_replace(0);
+    assert_eq!(
+        case.evaluation(e1).await.status,
+        EvaluationStatus::Building,
+        "after 2: evaluation(E1).status"
+    );
+    assert_eq!(
+        case.assignments(&key).await[0].outcome,
+        Some(DispatchedJobOutcome::Completed),
+        "after 2: dj(eval:E1).outcome"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn q27_an_evaluation_with_a_completed_dispatch_is_not_parked() {
     let e1 = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().evalq(e1).worker_registration(W1)).await;

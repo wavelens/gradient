@@ -221,6 +221,10 @@ impl Actor for SessionActor {
                 active: active.clone(),
             },
         );
+        scheduler.set_unapplied_report_count_receiver(
+            &peer_id,
+            job_events.unapplied_report_count_receiver(),
+        );
 
         let logs = LogLane::to_storage(&handles.db);
 

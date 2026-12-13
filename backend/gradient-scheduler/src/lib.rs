@@ -110,6 +110,11 @@ pub struct Scheduler {
         trigger_firing::PathFilterSkippedComparisonsByTriggerId,
     pub(crate) worker_connection_ids:
         Arc<gradient_util::sync::Mutex<std::collections::HashMap<String, WorkerConnectionId>>>,
+    pub(crate) worker_unapplied_report_watches: Arc<
+        gradient_util::sync::Mutex<
+            std::collections::HashMap<String, tokio::sync::watch::Receiver<usize>>,
+        >,
+    >,
     pub guest_channels: Arc<GuestChannels>,
     pub(crate) allowed_uri_prefixes: Arc<[String]>,
     pub(crate) critical_path_cache: Arc<build_time_longest_chain::EvaluationCriticalPathCache>,
@@ -163,6 +168,7 @@ impl Scheduler {
             last_path_filter_skipped_comparison_by_trigger_id: Default::default(),
             guest_channels: GuestChannels::new(),
             worker_connection_ids: Arc::default(),
+            worker_unapplied_report_watches: Arc::default(),
             allowed_uri_prefixes: state.config.eval.allowed_uri_prefixes.clone().into(),
             critical_path_cache: Arc::default(),
             admitted_evaluations: Arc::default(),

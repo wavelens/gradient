@@ -57,6 +57,29 @@ pub async fn close_connection_and_hold_jobs<C: ConnectionTrait>(
     Ok(closed == 1)
 }
 
+crate::sql! {
+    EXTEND_JOBS_HELD_UNTIL = r#"
+UPDATE worker_connection
+SET jobs_held_until = GREATEST(jobs_held_until, $2::timestamp)
+WHERE id = $1
+"#,
+        params = [NewUuid, Now],
+        tier = Sweep;
+}
+
+pub async fn set_jobs_held_until<C: ConnectionTrait>(
+    db: &C,
+    connection: WorkerConnectionId,
+    jobs_held_until: NaiveDateTime,
+) -> Result<(), DbErr> {
+    db.execute_raw(EXTEND_JOBS_HELD_UNTIL.bind([
+        Value::Uuid(Some(connection.into_inner())),
+        jobs_held_until.into(),
+    ]))
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn close_open_connections<C: ConnectionTrait>(
     db: &C,
     scope: Expr,

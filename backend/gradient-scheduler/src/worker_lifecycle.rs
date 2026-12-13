@@ -31,6 +31,7 @@ use gradient_db::scheduling::assignment_record::{
 };
 use gradient_db::worker_connection::{
     close_connection_and_hold_jobs, has_open_connection, replace_worker_connection,
+    set_jobs_held_until,
 };
 use gradient_entity::ids::{DispatchedJobId, WorkerConnectionId};
 use gradient_entity::worker_connection::ConnectionCloseReason;
@@ -307,6 +308,16 @@ impl Scheduler {
         Ok(connection)
     }
 
+    pub fn set_unapplied_report_count_receiver(
+        &self,
+        worker_id: &str,
+        unapplied_reports: tokio::sync::watch::Receiver<usize>,
+    ) {
+        self.worker_unapplied_report_watches
+            .lock()
+            .insert(worker_id.to_owned(), unapplied_reports);
+    }
+
     async fn hold_worker_jobs_on_disconnect(
         &self,
         worker_id: &str,
@@ -472,10 +483,22 @@ impl Scheduler {
     pub async fn unregister_worker(&self, worker_id: &str) {
         let grace = self.reclaim_grace_of(worker_id);
         let connection = self.worker_connection_ids.lock().remove(worker_id);
+        let unapplied_reports = self
+            .worker_unapplied_report_watches
+            .lock()
+            .remove(worker_id);
         self.workers.forget(worker_id);
         self.pre_warm.forget(worker_id);
         self.hold_worker_jobs_on_disconnect(worker_id, connection, grace)
             .await;
+        if let (Some(connection), Some(unapplied_reports)) = (connection, unapplied_reports) {
+            self.db.shutdown.spawn(extend_jobs_held_until(
+                self.db.clone(),
+                connection,
+                unapplied_reports,
+                Duration::from_secs(self.db.config.proto.assignment_reclaim_grace_secs),
+            ));
+        }
         let worker = worker_id.to_owned();
         let held_attempts = self.cluster.book.unsettled_multi_node_attempts().await;
         match self
@@ -756,6 +779,28 @@ async fn retry_close_connection(
                 debug!(error = %e, %worker_id, "closing the worker connection failed again");
                 delay = (delay * 2).min(MAX_RETRY_CLOSE_CONNECTION_DELAY);
             }
+        }
+    }
+}
+
+async fn extend_jobs_held_until(
+    db: gradient_db::DbContext,
+    connection: WorkerConnectionId,
+    mut unapplied_reports: tokio::sync::watch::Receiver<usize>,
+    grace: Duration,
+) {
+    if grace.is_zero() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            () = db.shutdown.cancelled() => return,
+            _ = unapplied_reports.wait_for(|count| *count == 0) => return,
+            () = tokio::time::sleep(grace / 3) => {}
+        }
+        if let Err(e) = set_jobs_held_until(&db.worker_db, connection, jobs_held_until(grace)).await
+        {
+            debug!(error = %e, %connection, "extending the job hold of the closed connection failed");
         }
     }
 }

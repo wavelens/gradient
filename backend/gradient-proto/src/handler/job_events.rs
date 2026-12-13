@@ -19,7 +19,7 @@ use gradient_util::sync::Mutex;
 use gradient_wire::types::{
     BuildFailureKind, BuildMetrics, ExecMetrics, FinishedShard, InputOutcome,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{Instrument as _, debug, debug_span, error, info, warn};
 
@@ -155,7 +155,12 @@ pub(super) trait ApplyJobEvent: Send + Sync + 'static {
     fn apply(&self, event: JobEvent) -> impl Future<Output = ()> + Send;
 }
 
-type QueuedEvent = (Instant, JobEvent, Option<oneshot::Sender<()>>);
+type QueuedEvent = (
+    Instant,
+    JobEvent,
+    Option<oneshot::Sender<()>>,
+    UnappliedReportGuard,
+);
 
 /// Finish messages wait in the lane behind the eval results that the worker sent before them. Shards become Done only at the commit of that eval result. Takes of that job count the shard as held until then.
 #[derive(Clone, Default)]
@@ -179,10 +184,26 @@ impl Drop for PendingShardFinishRegistration {
     }
 }
 
+struct UnappliedReportGuard(watch::Sender<usize>);
+
+impl UnappliedReportGuard {
+    fn new(count: &watch::Sender<usize>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for UnappliedReportGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 pub(super) struct JobEvents {
     tx: Option<mpsc::Sender<QueuedEvent>>,
     drained: Option<JoinHandle<()>>,
     queued_finishes: QueuedFinishedShardReportRegistry,
+    unapplied_report_count_tx: watch::Sender<usize>,
 }
 
 impl JobEvents {
@@ -197,7 +218,17 @@ impl JobEvents {
             tx: Some(tx),
             drained: Some(drained),
             queued_finishes: QueuedFinishedShardReportRegistry::default(),
+            unapplied_report_count_tx: watch::Sender::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unapplied_report_count(&self) -> usize {
+        *self.unapplied_report_count_tx.borrow()
+    }
+
+    pub(super) fn unapplied_report_count_receiver(&self) -> watch::Receiver<usize> {
+        self.unapplied_report_count_tx.subscribe()
     }
 
     pub(super) async fn push(&self, event: JobEvent) {
@@ -256,7 +287,8 @@ impl JobEvents {
             );
             return;
         };
-        if let Err(lost) = tx.send((Instant::now(), event, applied)).await {
+        let guard = UnappliedReportGuard::new(&self.unapplied_report_count_tx);
+        if let Err(lost) = tx.send((Instant::now(), event, applied, guard)).await {
             error!(
                 job_id = (lost.0).1.job_id(),
                 "job event lane closed; report dropped"
@@ -284,20 +316,22 @@ async fn drain(
             Some(next) => Some(next),
             None => rx.recv().await,
         };
-        let Some((received, mut event, applied)) = next else {
+        let Some((received, mut event, applied, guard)) = next else {
             break;
         };
         let mut combined_report_awaited_senders: Vec<_> = applied.into_iter().collect();
+        let mut combined_report_guards = vec![guard];
         let mut combined_report_count: u32 = 1;
-        while let Ok((arrived, following, following_applied)) = rx.try_recv() {
+        while let Ok((arrived, following, following_applied, following_guard)) = rx.try_recv() {
             match event.absorb(following) {
                 Some(following) => {
-                    held = Some((arrived, following, following_applied));
+                    held = Some((arrived, following, following_applied, following_guard));
                     break;
                 }
                 None => {
                     combined_report_count += 1;
                     combined_report_awaited_senders.extend(following_applied);
+                    combined_report_guards.push(following_guard);
                 }
             }
         }
@@ -312,9 +346,12 @@ async fn drain(
         );
         let started = Instant::now();
         if matches!(event, JobEvent::Completed { .. } | JobEvent::Failed { .. }) {
-            span.in_scope(|| apply_terminal_event(&mut tasks, handler.clone(), event));
+            span.in_scope(|| {
+                apply_terminal_event(&mut tasks, handler.clone(), event, combined_report_guards)
+            });
         } else {
             handler.apply(event).instrument(span).await;
+            drop(combined_report_guards);
         }
         for applied in combined_report_awaited_senders {
             let _ = applied.send(());
@@ -331,9 +368,16 @@ fn apply_terminal_event(
     tasks: &mut JoinSet<()>,
     handler: impl ApplyJobEvent + Clone,
     event: JobEvent,
+    guards: Vec<UnappliedReportGuard>,
 ) {
     while tasks.try_join_next().is_some() {}
-    tasks.spawn(async move { handler.apply(event).await }.in_current_span());
+    tasks.spawn(
+        async move {
+            handler.apply(event).await;
+            drop(guards);
+        }
+        .in_current_span(),
+    );
 }
 
 #[derive(Clone)]
@@ -686,8 +730,10 @@ mod tests {
 
     async fn drained(events: Vec<JobEvent>) -> Vec<String> {
         let (tx, rx) = mpsc::channel(JOB_EVENT_QUEUE);
+        let unapplied_report_count = watch::Sender::new(0);
         for event in events {
-            tx.send((Instant::now(), event, None)).await.unwrap();
+            let guard = UnappliedReportGuard::new(&unapplied_report_count);
+            tx.send((Instant::now(), event, None, guard)).await.unwrap();
         }
         drop(tx);
         let (labels, mut applied) = mpsc::unbounded_channel();
@@ -815,6 +861,36 @@ mod tests {
             }
             let _ = self.applied.send(event.kind());
         }
+    }
+
+    #[tokio::test]
+    async fn a_lane_reports_unapplied_reports_until_the_last_one_is_applied() {
+        let (applied, mut kinds) = mpsc::unbounded_channel();
+        let gate = Arc::new(Notify::new());
+        let mut events = JobEvents::spawn(
+            &Shutdown::new(),
+            "w1",
+            GatedRecordingApplyJobEvent {
+                applied,
+                gate: Arc::clone(&gate),
+            },
+        );
+        let mut count = events.unapplied_report_count_receiver();
+        for job_id in ["a", "b", "c"] {
+            events.push(eval_result(job_id, 1)).await;
+        }
+        assert_eq!(events.unapplied_report_count(), 3);
+
+        for left in [2, 1, 0] {
+            gate.notify_one();
+            assert_eq!(kinds.recv().await, Some("eval_result"));
+            tokio::time::timeout(Duration::from_secs(1), count.wait_for(|c| *c == left))
+                .await
+                .expect("the count drops after the apply")
+                .expect("the lane keeps its count");
+            assert_eq!(events.unapplied_report_count(), left);
+        }
+        events.finish().await;
     }
 
     fn finished(id: &str) -> FinishedShard {
