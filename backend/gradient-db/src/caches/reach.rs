@@ -157,16 +157,7 @@ mod tests {
                     mode: CacheSubscriptionMode::ReadOnly,
                     kind: CacheUpstreamKind::Internal,
                     upstream_cache: Some(b),
-                    url: None,
-                    public_key: None,
-                    remote_cache_name: None,
-                    encrypted_credential: None,
-                    credential_scheme: None,
-                    http1_only: false,
-                    never_copy_to_cache: false,
-                    active: true,
-                    want_mass_query: false,
-                    nix_cache_info_fetched_at: None,
+                    ..Default::default()
                 },
                 MCacheUpstream {
                     id: CacheUpstreamId::now_v7(),
@@ -175,16 +166,7 @@ mod tests {
                     mode: CacheSubscriptionMode::ReadOnly,
                     kind: CacheUpstreamKind::Internal,
                     upstream_cache: Some(c),
-                    url: None,
-                    public_key: None,
-                    remote_cache_name: None,
-                    encrypted_credential: None,
-                    credential_scheme: None,
-                    http1_only: false,
-                    never_copy_to_cache: false,
-                    active: true,
-                    want_mass_query: false,
-                    nix_cache_info_fetched_at: None,
+                    ..Default::default()
                 },
             ];
             let writer_rows = vec![project_cache(
@@ -225,16 +207,7 @@ mod tests {
                     mode: CacheSubscriptionMode::ReadOnly,
                     kind: CacheUpstreamKind::Internal,
                     upstream_cache: Some(b),
-                    url: None,
-                    public_key: None,
-                    remote_cache_name: None,
-                    encrypted_credential: None,
-                    credential_scheme: None,
-                    http1_only: false,
-                    never_copy_to_cache: false,
-                    active: true,
-                    want_mass_query: false,
-                    nix_cache_info_fetched_at: None,
+                    ..Default::default()
                 },
                 MCacheUpstream {
                     id: CacheUpstreamId::now_v7(),
@@ -243,16 +216,7 @@ mod tests {
                     mode: CacheSubscriptionMode::ReadOnly,
                     kind: CacheUpstreamKind::Internal,
                     upstream_cache: Some(a),
-                    url: None,
-                    public_key: None,
-                    remote_cache_name: None,
-                    encrypted_credential: None,
-                    credential_scheme: None,
-                    http1_only: false,
-                    never_copy_to_cache: false,
-                    active: true,
-                    want_mass_query: false,
-                    nix_cache_info_fetched_at: None,
+                    ..Default::default()
                 },
             ];
             let writer_rows = vec![
