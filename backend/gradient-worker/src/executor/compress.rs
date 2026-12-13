@@ -10,6 +10,7 @@
 //! The server is requesting a substitute's runtime references itself.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use anyhow::Result;
 use gradient_util::store_path::nix_store_path;
@@ -17,9 +18,10 @@ use gradient_wire::messages::{
     BuildProgressPhase, BuildStage, CachedPath, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES,
     chunk_by_encoded_size,
 };
-use gradient_wire::types::UploadedNar as BundledNar;
+use gradient_wire::types::{JobPhase, UploadedNar as BundledNar};
 
 use super::NarUpload;
+use crate::count::clamp_to_u32;
 use crate::proto::job::JobUpdater;
 use crate::proto::progress::{BuildProgressSink, Progress, Tally, report_during};
 use gradient_worker_client::nar::{
@@ -77,9 +79,11 @@ async fn upload_job_outputs(
     abort: &super::AbortSignal,
 ) -> Result<UploadedNar> {
     let (small, single) = split_small_uploads(updater, uploads, resolved);
+    let small_output_upload = updater.concurrent();
+    let single_path_upload = updater.concurrent();
     let (mut uploaded, large) = futures::try_join!(
-        upload_small_outputs(updater, small, abort),
-        super::upload_all(updater, single, Some(abort)),
+        upload_small_outputs(&small_output_upload, small, abort),
+        super::upload_all(&single_path_upload, single, Some(abort)),
     )?;
     uploaded += large;
     Ok(uploaded)
@@ -96,7 +100,10 @@ async fn upload_small_outputs(
         usize::try_from(*nar_size).unwrap_or(usize::MAX)
     })
     .into_iter()
-    .map(|bundle| upload_bundle_then_per_path(updater, bundle, abort))
+    .map(|bundle| {
+        let bundle_update = updater.concurrent();
+        async move { upload_bundle_then_per_path(&bundle_update, bundle, abort).await }
+    })
     .collect();
     let mut running = futures::stream::iter(bundles).buffer_unordered(MAX_IN_FLIGHT_BUNDLES);
     let mut total = UploadedNar::default();
@@ -207,12 +214,17 @@ pub(crate) async fn upload_small_outputs_together<'a>(
             .iter()
             .map(|output| output.nar_upload.clone())
             .collect();
+        let mut nar_push_guard = updater.phase(JobPhase::NarPush);
+        let started = Instant::now();
         let rejected: HashMap<String, String> = updater
             .uploads
             .upload_outputs(&updater.job_id, nars)
             .await?
             .into_iter()
             .collect();
+        let mut accepted_outputs = 0usize;
+        let mut total_uncompressed_nar_bytes = 0u64;
+        let mut accepted_compressed_bytes = 0u64;
         for output in group {
             let nar = &output.nar_upload;
             match rejected.get(&nar.store_path) {
@@ -220,11 +232,21 @@ pub(crate) async fn upload_small_outputs_together<'a>(
                     tracing::warn!(store_path = %nar.store_path, %reason, "The server does not store the bundled output. The worker can upload that output on its own.");
                     rest.push(output);
                 }
-                None => output
-                    .fallback_upload
-                    .tally
-                    .count_transfer(nar.metadata.nar_size),
+                None => {
+                    accepted_outputs += 1;
+                    total_uncompressed_nar_bytes += nar.metadata.nar_size;
+                    accepted_compressed_bytes += nar.metadata.file_size;
+                    output
+                        .fallback_upload
+                        .tally
+                        .count_transfer(nar.metadata.nar_size);
+                }
             }
+        }
+        if accepted_outputs > 0 {
+            gradient_worker_client::throughput::UPLOAD
+                .observe_transfer(total_uncompressed_nar_bytes, started.elapsed());
+            nar_push_guard.record(clamp_to_u32(accepted_outputs), accepted_compressed_bytes);
         }
     }
     Ok(rest)
@@ -1246,6 +1268,84 @@ mod tests {
         bundled.sort_unstable();
         assert_eq!(bundled, vec![kept, refused.clone()]);
         assert_eq!(*granted.lock(), vec![refused]);
+    }
+
+    #[tokio::test]
+    async fn a_bundled_output_records_a_nar_push_span() {
+        let path = |name: &str| format!("/nix/store/{}-{name}", "e".repeat(32));
+        let (first, second) = (path("first"), path("second"));
+
+        let server = MockProtoServer::bind().await;
+        let url = server.url().to_owned();
+        let server_task = tokio::spawn(async move {
+            let mut sc = server.accept().await;
+            loop {
+                match sc.recv().await.unwrap() {
+                    ClientMessage::CacheQuery {
+                        query_id, paths, ..
+                    } => {
+                        let cached = paths.iter().map(|p| uncached(p)).collect();
+                        sc.send(ServerMessage::CacheStatus { query_id, cached })
+                            .await
+                            .unwrap();
+                    }
+                    ClientMessage::UploadOutputs { request_id, .. } => {
+                        sc.send(ServerMessage::UploadPathResults {
+                            request_id,
+                            rejected: Vec::new(),
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let conn = ProtoConnection::open(&url).await.unwrap();
+        let (writer, reader, _flush) = conn.split();
+        let uploads = UploadClient::new(ReconnectingWriter::attached_to(writer.clone()), 8);
+        let cache_waiters: CacheWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let mut updater = updater(
+            "job-bundle-span",
+            writer,
+            cache_waiters.clone(),
+            uploads.clone(),
+        );
+        let pump = pump(reader, cache_waiters, uploads);
+        let (_tx, abort) = crate::executor::AbortSignal::channel();
+        let raw = |store_path: &str| OutputNar {
+            build_id: "b1".to_owned(),
+            store_path: store_path.to_owned(),
+            source: NarSource::Raw {
+                nar: vec![3u8; 64],
+                references: vec![],
+                deriver: None,
+                ca: None,
+            },
+        };
+
+        {
+            let _compress = updater.phase(super::JobPhase::Compress);
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                push_outputs(&mut updater, vec![raw(&first), raw(&second)], &abort),
+            )
+            .await
+            .expect("The push finishes.")
+            .unwrap();
+        }
+
+        server_task.abort();
+        pump.abort();
+        let spans = updater.timeline.snapshot().spans;
+        let nar_push = spans
+            .iter()
+            .find(|span| span.phase == super::JobPhase::NarPush)
+            .expect("bundled upload records a NarPush span");
+        assert_eq!(nar_push.parent, Some(0));
+        assert_eq!(nar_push.paths, 2);
+        assert!(nar_push.bytes > 0);
     }
 
     #[tokio::test]
