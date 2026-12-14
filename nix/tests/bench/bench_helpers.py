@@ -54,7 +54,7 @@ def wait_for_status(token, eval_id, wanted, timeout, poll=0.2):
     status = status.strip()
     if rc != 0:
         raise Exception(f"evaluation {eval_id} did not reach {wanted} within {timeout} s")
-    if status in FAILED:
+    if status not in wanted:
         raise Exception(f"evaluation {eval_id} {status}:\n"
                         + server.succeed("journalctl -u gradient-server --no-pager -n 100"))
     return status

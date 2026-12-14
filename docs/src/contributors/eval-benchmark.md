@@ -64,7 +64,7 @@ cat result/summary.txt
 - Server spans for each measured evaluation go into `spans-<task>-<N>.jsonl`. Worker spans go into `spans-<task>-<N>-<worker>.jsonl` for each active worker, including the eval subprocess. The log can print a table of span totals per process, ordered by total time.
 - Names for all job phases appear in the log, for example `eval_flake` and `nar_push`.
 - Measured rounds commit a changed comment, wipe the worker eval caches, collect garbage, then stop the surplus workers.
-- End to end is the span from evaluation creation to the first post-evaluation status (`Building`, `Waiting` or `Completed`). Both timestamps come from the server in `evaluation.created_at` and the matching `phase_event` row, at microsecond precision.
+- End-to-end spans go from evaluation creation to the first status after evaluation (`Completed` or `Failed`). Benchmark tasks set `only_evaluate` and schedule no builds. Both timestamps come from the server database, from `evaluation.created_at` and the corresponding `phase_event` rows. Both have microsecond precision.
 - The worker phase is the span from the first start to the last end of the `eval_flake` and `eval_derivations` phases across all jobs. `summary.txt`, `summary.json` and the HTML page show this second number next to end-to-end time, but the verdict does not use it.
 - Statements come from `pg_stat_statements` calls of the `gradient` role, reset before each evaluation.
 
