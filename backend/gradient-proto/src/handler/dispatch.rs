@@ -81,12 +81,16 @@ async fn claim_and_send_assignments(session: &DispatchSession, picked: Vec<Assig
         .claim_assignments_for_worker(&session.peer_id, picked)
         .await;
     record_step_duration_ms("claim", started);
-    let build_probe_words = match cache_present_closures(&session.handles, &mut claimed).await {
-        Ok(carried) => carried,
-        Err(error) => {
-            warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
-            HashMap::new()
+    let build_probe_words = if session.writer.version() >= gradient_wire::JOB_LIMITS_SINCE {
+        match cache_present_closures(&session.handles, &mut claimed).await {
+            Ok(carried) => carried,
+            Err(error) => {
+                warn!(peer_id = %session.peer_id, error = format!("{error:#}"), "The server failed to add the input closure to the requested jobs. The jobs go out without the input closure. The worker can fetch its inputs on its own.");
+                HashMap::new()
+            }
         }
+    } else {
+        HashMap::new()
     };
     let started = Instant::now();
     let sent = send_claimed_assignments(session, claimed, build_probe_words).await;
@@ -278,6 +282,9 @@ async fn send_assign_job_with_capabilities(
 }
 
 async fn send_inputs_committed(session: &DispatchSession, assignment: Assignment) -> bool {
+    if session.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
+        return true;
+    }
     let job_id = assignment.job_id().to_owned();
     let (
         DispatchAction::EarlyAssignmentInputsCommitted {

@@ -652,8 +652,8 @@ mod authority_tests {
     }
 
     #[tokio::test]
-    async fn a_worker_below_job_limits_since_is_refused_by_accept_worker_and_dial_worker() {
-        use gradient_wire::JOB_LIMITS_SINCE;
+    async fn a_worker_at_min_supported_version_is_accepted_by_accept_worker_and_dial_worker() {
+        use gradient_wire::MIN_WORKER_PROTO_VERSION;
         use gradient_wire::messages::{ClientMessage, ServerMessage};
         use gradient_wire::session::handshake::DialerCredentials;
         use gradient_wire::testing::{dial_version_limited_worker, old_worker_dials_server};
@@ -674,11 +674,10 @@ mod authority_tests {
             capabilities: GradientCapabilities::default(),
             id: "w1".into(),
         };
-        let too_old = Rejection::ProtocolVersionTooOld.code();
 
-        let (socket, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE - 1).await;
+        let (socket, mut worker) = old_worker_dials_server(MIN_WORKER_PROTO_VERSION).await;
         let mut accepting = session(socket);
-        let (outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (_outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(accepting.accept_worker(), async {
                 worker.send(greeting()).await;
                 worker.recv().await
@@ -686,13 +685,9 @@ mod authority_tests {
         })
         .await
         .expect("accept_worker answers the old worker");
-        let rejected = outcome
-            .expect_err("accept_worker refuses")
-            .downcast::<Rejected>();
-        assert_eq!(rejected.expect("a Rejected error").code, too_old);
-        assert!(matches!(answer, ServerMessage::Reject { code, .. } if code == too_old));
+        assert!(matches!(answer, ServerMessage::AuthChallenge { .. }));
 
-        let (socket, mut worker) = dial_version_limited_worker(JOB_LIMITS_SINCE - 1).await;
+        let (socket, mut worker) = dial_version_limited_worker(MIN_WORKER_PROTO_VERSION).await;
         let target = DialTarget {
             url: DIAL_URL.to_owned(),
             credentials: DialerCredentials {
@@ -712,10 +707,16 @@ mod authority_tests {
         })
         .await
         .expect("dial_worker answers the old worker");
-        let rejected = outcome
-            .expect_err("dial_worker refuses")
-            .downcast::<Rejected>();
-        assert_eq!(rejected.expect("a Rejected error").code, too_old);
-        assert!(matches!(answer, ServerMessage::Reject { code, .. } if code == too_old));
+        assert!(
+            !matches!(answer, ServerMessage::Reject { code: 426, .. }),
+            "dial_worker must not reject the minimum supported worker protocol: {answer:?}"
+        );
+        if let Err(err) = outcome {
+            assert!(
+                err.downcast_ref::<Rejected>()
+                    .is_none_or(|rejected| rejected.code != 426),
+                "dial_worker must not reject with 426: {err:#}"
+            );
+        }
     }
 }

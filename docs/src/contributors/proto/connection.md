@@ -47,7 +47,6 @@ Handshake messages can be at most `MAX_HANDSHAKE_MESSAGE_SIZE` (64 KiB) in size.
 | `400` | An unexpected message during the handshake |
 | `401` | `unknown worker id or wrong token`: the same answer for an unknown worker ID, a deactivated worker and a wrong token, so a client can't tell them apart before it proves a token |
 | `403` | `worker is deactivated` (sent to an already connected worker after its last registration is deactivated), `no project grants this team's workers`, or the server is not accepting connections |
-| `426` | `worker protocol too old, update worker to a release with protocol 75 support`: the worker offered no protocol version of 75 or newer. The server sent this right after `InitConnection`, before any challenge |
 | `495` | `project has no cache subscribed`: every authorized project is lacking a cache |
 | `496` | `worker already connected` |
 
@@ -77,7 +76,6 @@ A side that refuses the handshake can reply with these codes.
 | `400` | A first message other than `InitConnection` |
 | `401` | An unknown worker ID or a wrong token |
 | `403` | `the link is disabled`, `the upstream is not allowed to run` |
-| `426` | The worker offered no protocol version of 75 or newer |
 | `503` | `the upstream is unreadable right now`, `the allowance is not checked yet` |
 
 - Server connections use only `wss://` URLs. Connections to `ws://` URLs work only for loopback hosts, so tokens never travel over the network unencrypted.

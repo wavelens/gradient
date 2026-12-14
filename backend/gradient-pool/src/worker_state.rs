@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
+pub const OLD_WORKER_REQUEST_JOB_TIMEOUT: Duration = Duration::from_secs(25);
+
 use gradient_wire::types::{
     BuildStage, DeviceClass, DeviceRequest, ExecInventory, GradientCapabilities, GuestCapacity,
     GuestSize, JobKind, ResourceUsageSegment,
@@ -140,6 +142,7 @@ pub struct WorkerShared {
     pub download_speed_mbps: Option<f32>,
     pub assigned_jobs: JobsWithTotals,
     pub job_kind_limits: HashMap<JobKind, u32>,
+    pub job_kind_requested_at: HashMap<JobKind, Instant>,
     pub observes_build_ram: bool,
     pub reclaims_jobs: bool,
     pub protocol_version: u16,
@@ -323,6 +326,7 @@ impl TypedWorker<Active> {
                 download_speed_mbps: None,
                 assigned_jobs: JobsWithTotals::default(),
                 job_kind_limits: HashMap::new(),
+                job_kind_requested_at: HashMap::new(),
                 observes_build_ram: false,
                 reclaims_jobs: false,
                 protocol_version: 0,
@@ -339,18 +343,35 @@ impl TypedWorker<Active> {
     }
 
     pub fn remaining_capacity(&self, kind: &JobKind) -> u32 {
-        let limit = self.job_kind_limits.get(kind).copied().unwrap_or(0);
+        self.remaining_capacity_at(kind, Instant::now())
+    }
+
+    pub fn remaining_capacity_at(&self, kind: &JobKind, now: Instant) -> u32 {
+        if let Some(&limit) = self.job_kind_limits.get(kind) {
+            return match kind {
+                JobKind::Build => limit
+                    .min(self.max_concurrent_builds)
+                    .saturating_sub(self.build_jobs()),
+                JobKind::Flake => limit.saturating_sub(self.count_jobs_of_kind(kind)),
+                JobKind::Exec if self.exec.is_none() => 0,
+                JobKind::Exec => limit.saturating_sub(self.count_jobs_of_kind(kind)),
+            };
+        }
+        let Some(&requested_at) = self.job_kind_requested_at.get(kind) else {
+            return 0;
+        };
+        if now.saturating_duration_since(requested_at) > OLD_WORKER_REQUEST_JOB_TIMEOUT {
+            return 0;
+        }
         match kind {
-            JobKind::Build => limit
-                .min(self.max_concurrent_builds)
-                .saturating_sub(self.build_jobs()),
-            JobKind::Flake => limit.saturating_sub(self.count_jobs_of_kind(kind)),
-            JobKind::Exec if self.exec.is_none() => 0,
-            JobKind::Exec => limit.saturating_sub(self.count_jobs_of_kind(kind)),
+            JobKind::Build => u32::from(self.build_jobs() < self.max_concurrent_builds),
+            JobKind::Flake => 1,
+            JobKind::Exec => u32::from(self.exec.is_some()),
         }
     }
 
-    pub fn into_draining(self) -> TypedWorker<Draining> {
+    pub fn into_draining(mut self) -> TypedWorker<Draining> {
+        self.shared.job_kind_requested_at.clear();
         TypedWorker {
             shared: self.shared,
             _state: PhantomData,

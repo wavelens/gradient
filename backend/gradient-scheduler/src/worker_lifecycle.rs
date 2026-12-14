@@ -450,6 +450,15 @@ impl Scheduler {
             .await;
     }
 
+    pub async fn record_legacy_request_job(&self, worker_id: &str, kind: JobKind) {
+        let _ = self
+            .cast(SchedulerMsg::RequestJobFromOldWorker {
+                worker: worker_id.to_owned(),
+                kind,
+            })
+            .await;
+    }
+
     pub async fn update_worker_metrics(&self, worker_id: &str, metrics: WorkerMetrics) {
         self.workers
             .update(worker_id, |r| r.metrics = Some(metrics.clone()));

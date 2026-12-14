@@ -599,6 +599,10 @@ pub enum SchedulerMsg {
         kind: JobKind,
         limit: u32,
     },
+    RequestJobFromOldWorker {
+        worker: String,
+        kind: JobKind,
+    },
     AssignPendingWork,
     AssignPendingJobs,
 }
@@ -713,6 +717,7 @@ impl SchedulerMsg {
             Self::ReOffer => "ReOffer",
             Self::UpdateInstanceContext(..) => "UpdateInstanceContext",
             Self::UpdateJobLimit { .. } => "UpdateJobLimit",
+            Self::RequestJobFromOldWorker { .. } => "RequestJobFromOldWorker",
             Self::AssignPendingWork => "AssignPendingWork",
             Self::AssignPendingJobs => "AssignPendingJobs",
         }
@@ -852,7 +857,15 @@ impl SchedulerCore {
         );
     }
 
+    fn worker_supports_v75(&self, worker: &str) -> bool {
+        let version = self.pool.worker_protocol_version(worker);
+        version == 0 || version >= gradient_wire::JOB_LIMITS_SINCE
+    }
+
     fn update_worker_job_demand(&mut self, worker: &str) {
+        if !self.worker_supports_v75(worker) {
+            return;
+        }
         let (authorized, Some(caps)) = self.auth_and_caps(worker) else {
             return;
         };
@@ -1452,6 +1465,7 @@ impl SchedulerCore {
             .into_iter()
             .filter(|worker| {
                 !worker.draining
+                    && self.worker_supports_v75(&worker.id)
                     && self.assignment_senders.contains_key(&worker.id)
                     && self.pool.remaining_capacity(&worker.id, &JobKind::Build) > 0
                     && !self
@@ -2777,8 +2791,15 @@ impl CoreActor {
                 reply,
             } => {
                 let exec_attempt = core.tracker.active_exec_attempt(&worker, &job_id);
+                let job_kind = core.tracker.active_job(&job_id).map(PendingJob::job_kind);
                 core.discard_waiting_assignment(&worker, &job_id);
                 core.release_job_without_fill(&worker, &job_id);
+                if !core.worker_supports_v75(&worker)
+                    && let Some(kind) = job_kind
+                {
+                    core.pool
+                        .record_old_worker_request(&worker, kind, Instant::now());
+                }
                 if core.tracker.is_active_job_on_worker(&worker, &job_id) {
                     match reason {
                         UnclaimedReason::ClaimLost => {
@@ -3209,6 +3230,14 @@ impl CoreActor {
             } => {
                 core.pool.set_job_limit(&worker, &kind, limit);
                 core.request_one_worker_fill(&worker);
+            }
+            SchedulerMsg::RequestJobFromOldWorker { worker, kind } => {
+                if core
+                    .pool
+                    .record_old_worker_request(&worker, kind, Instant::now())
+                {
+                    core.request_one_worker_fill(&worker);
+                }
             }
         }
         Ok(())
@@ -5656,5 +5685,100 @@ mod tests {
         let third = core.assign_pending_jobs("w1", &InstanceContext::default());
         assert_eq!(third.len(), 2);
         assert_eq!(third[0].job_id(), job_ids[100]);
+    }
+
+    #[test]
+    fn an_old_protocol_worker_gets_one_job_per_request_and_no_demand_or_early_assignment() {
+        let mut core = core_with_a_128_gb_worker();
+        core.pool.mark_draining("w1");
+        let mut received = worker_with_signals(
+            &mut core,
+            "w2",
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            x86_profile(),
+        );
+        core.pool
+            .set_worker_protocol_version("w2", gradient_wire::MIN_WORKER_PROTO_VERSION);
+        let mut assignments = assignment_channel(&mut core, "w2");
+
+        let project = ProjectId::now_v7();
+        pending_builds_of(&mut core, project, 2);
+
+        // No JobLimit and no RequestJob yet: nothing assigned and no JobDemand sent.
+        fill(&mut core);
+        assert!(received_assignments(&mut assignments).is_empty());
+        assert!(signals(&mut received).is_empty());
+
+        // One RequestJob grants exactly one build assignment, even with 2 pending.
+        assert!(
+            core.pool
+                .record_old_worker_request("w2", JobKind::Build, Instant::now())
+        );
+        fill(&mut core);
+        assert_eq!(received_assignments(&mut assignments).len(), 1);
+        assert_eq!(core.pool.remaining_capacity("w2", &JobKind::Build), 0);
+        assert!(signals(&mut received).is_empty());
+
+        // Another RequestJob grants the second build, and early assignment skips pre-v75 workers.
+        assert!(
+            core.pool
+                .record_old_worker_request("w2", JobKind::Build, Instant::now())
+        );
+        let early_build = PendingJob::Build(build_job(
+            EvaluationId::now_v7(),
+            project,
+            DerivationBuildId::now_v7(),
+        ));
+        assert!(
+            core.pick_worker_for_uploading_input("w2", "early-job", &early_build)
+                .is_none(),
+            "pre-v75 workers must not receive early assignments"
+        );
+        fill(&mut core);
+        assert_eq!(received_assignments(&mut assignments).len(), 1);
+        assert!(signals(&mut received).is_empty());
+    }
+
+    #[test]
+    fn an_old_protocol_worker_request_expires_after_the_timeout() {
+        let mut worker = gradient_pool::TypedWorker::new(
+            build_capabilities(),
+            ProjectAccess::AllProjects,
+            Arc::new(NoopSession),
+        );
+        worker.max_concurrent_builds = 4;
+        worker.protocol_version = gradient_wire::MIN_WORKER_PROTO_VERSION;
+        let start = Instant::now();
+        worker.job_kind_requested_at.insert(JobKind::Build, start);
+
+        assert_eq!(worker.remaining_capacity_at(&JobKind::Build, start), 1);
+        assert_eq!(
+            worker.remaining_capacity_at(
+                &JobKind::Build,
+                start + gradient_pool::OLD_WORKER_REQUEST_JOB_TIMEOUT,
+            ),
+            1
+        );
+        assert_eq!(
+            worker.remaining_capacity_at(
+                &JobKind::Build,
+                start
+                    + gradient_pool::OLD_WORKER_REQUEST_JOB_TIMEOUT
+                    + std::time::Duration::from_secs(1),
+            ),
+            0
+        );
+    }
+
+    fn received_assignments(
+        rx: &mut mpsc::UnboundedReceiver<AssignmentMessage>,
+    ) -> Vec<Assignment> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                AssignmentMessage::JobAssignment(assignment) => Some(assignment),
+                AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
+            })
+            .collect()
     }
 }

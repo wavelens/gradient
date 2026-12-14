@@ -190,6 +190,16 @@
   },
   {
     "group": "",
+    "field": "max_protocol_version",
+    "flag": "max-protocol-version",
+    "env": "GRADIENT_WORKER_MAX_PROTOCOL_VERSION",
+    "type": "Option<u16>",
+    "description": "Cap the highest version of the wire protocol that the worker offers during the handshake.\nInternal use only, for tests of protocol skew.",
+    "default": null,
+    "values": []
+  },
+  {
+    "group": "",
     "field": "guest_supervisor",
     "flag": "guest-supervisor",
     "env": "GRADIENT_WORKER_GUEST_SUPERVISOR",

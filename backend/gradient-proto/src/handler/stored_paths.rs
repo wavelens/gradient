@@ -51,7 +51,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::SessionHandles;
 use super::session_actor::SessionArgs;
-use super::session_actor::tests::connected_pair;
+use super::session_actor::tests::capped_protocol_pair;
 use super::session_authorization::HandshakeProof;
 use super::sessions::{Sessions, SessionsArgs, SessionsMsg};
 
@@ -126,6 +126,7 @@ fn store_path(hash: &str, name: &str) -> String {
 
 pub(super) struct Worker {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    version: u16,
     received: Vec<ServerMessage>,
 }
 
@@ -137,7 +138,7 @@ struct Claimed {
 
 impl Worker {
     pub(super) async fn send(&mut self, msg: ClientMessage) {
-        let bytes = to_bytes(&msg, *PROTO_VERSIONS.end()).unwrap();
+        let bytes = to_bytes(&msg, self.version).unwrap();
         self.socket.send(Message::Binary(bytes)).await.unwrap();
     }
 
@@ -154,7 +155,7 @@ impl Worker {
                 let Message::Binary(bytes) = frame else {
                     continue;
                 };
-                let msg = from_bytes::<ServerMessage>(bytes, *PROTO_VERSIONS.end()).unwrap();
+                let msg = from_bytes::<ServerMessage>(bytes, self.version).unwrap();
                 let picked = pick(&msg);
                 self.received.push(msg);
                 if let Some(picked) = picked {
@@ -399,6 +400,21 @@ pub(super) async fn start_worker_session_with_capabilities_for_test_database(
     evaluations: &[EvaluationId],
     secret_path: String,
 ) -> RunningWorkerSessionTestSetup {
+    start_worker_session_with_max_protocol_version(
+        db,
+        evaluations,
+        secret_path,
+        *PROTO_VERSIONS.end(),
+    )
+    .await
+}
+
+pub(super) async fn start_worker_session_with_max_protocol_version(
+    db: TestDatabase,
+    evaluations: &[EvaluationId],
+    secret_path: String,
+    protocol_version: u16,
+) -> RunningWorkerSessionTestSetup {
     let mut projects = Vec::new();
     for evaluation in evaluations {
         projects.push(db.project_of(*evaluation).await);
@@ -435,7 +451,7 @@ pub(super) async fn start_worker_session_with_capabilities_for_test_database(
     )
     .await
     .unwrap();
-    let (socket, client) = connected_pair().await;
+    let (socket, client) = capped_protocol_pair(protocol_version).await;
     let capabilities = GradientCapabilities {
         eval: true,
         build: true,
@@ -466,6 +482,7 @@ pub(super) async fn start_worker_session_with_capabilities_for_test_database(
     };
     let mut worker = Worker {
         socket: client,
+        version: protocol_version,
         received: Vec::new(),
     };
     worker

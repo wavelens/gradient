@@ -26,16 +26,30 @@ pub struct ProtoConnection {
 impl ProtoConnection {
     #[instrument(skip_all, fields(%url))]
     pub async fn open(url: &str) -> Result<Self> {
-        tokio::time::timeout(OPEN_TIMEOUT, Self::connect_and_agree(url))
-            .await
-            .map_err(|_| Unresponsive)
-            .with_context(|| format!("connect to {url}"))?
+        Self::open_with_max_protocol_version(url, None).await
     }
 
-    async fn connect_and_agree(url: &str) -> Result<Self> {
+    #[instrument(skip_all, fields(%url))]
+    pub async fn open_with_max_protocol_version(
+        url: &str,
+        max_protocol_version: Option<u16>,
+    ) -> Result<Self> {
+        tokio::time::timeout(
+            OPEN_TIMEOUT,
+            Self::connect_and_agree(url, max_protocol_version),
+        )
+        .await
+        .map_err(|_| Unresponsive)
+        .with_context(|| format!("connect to {url}"))?
+    }
+
+    async fn connect_and_agree(url: &str, max_protocol_version: Option<u16>) -> Result<Self> {
         let mut socket = gradient_wire::client::dial(url)
             .await
             .with_context(|| format!("connect to {url}"))?;
+        if let Some(max) = max_protocol_version {
+            socket = socket.with_max_protocol_version(max)?;
+        }
 
         if socket.agree_version().await.is_none() {
             let reason = socket
@@ -51,6 +65,13 @@ impl ProtoConnection {
         Self {
             socket: accept_tungstenite(socket),
         }
+    }
+
+    pub fn with_max_protocol_version(mut self, max_protocol_version: Option<u16>) -> Result<Self> {
+        if let Some(max) = max_protocol_version {
+            self.socket = self.socket.with_max_protocol_version(max)?;
+        }
+        Ok(self)
     }
 
     pub fn socket_mut(&mut self) -> &mut ProtoSocket {

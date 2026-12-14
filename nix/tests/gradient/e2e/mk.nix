@@ -2697,6 +2697,77 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
                 f"journalctl -u {unit} --no-pager | grep -qF '{searched_password_form}'"
             )[0] != 0, f"password for git credentials over HTTPS can appear in journal of {node.name}"
 
+    if requires("Phase 10p", "distinct-upstream-workers"):
+        banner("Phase 10p: Worker protocol skew check (minimum supported protocol 67)")
+        min_worker_protocol_version = 67
+
+        def restart_worker_with_skew_env(node, env):
+            since = node.succeed("date +%s").strip()
+            dropin = "/run/systemd/system/gradient-worker.service.d"
+            if env:
+                lines = "".join(f"Environment={k}={v}\n" for k, v in env.items())
+                node.succeed(f"mkdir -p {dropin} && cat > {dropin}/skew.conf <<'SKEW'\n[Service]\n{lines}SKEW")
+            else:
+                node.succeed(f"rm -f {dropin}/skew.conf")
+            node.succeed("systemctl daemon-reload && systemctl restart gradient-worker.service")
+            return since
+
+        builder2.succeed(
+            f"GRADIENT_WORKER_MAX_PROTOCOL_VERSION={min_worker_protocol_version} "
+            "${pkgs.gradient}/bin/gradient-worker --validate"
+        )
+        builder2.fail(
+            f"GRADIENT_WORKER_MAX_PROTOCOL_VERSION={min_worker_protocol_version - 1} "
+            "${pkgs.gradient}/bin/gradient-worker --validate"
+        )
+
+        builder.succeed("systemctl stop gradient-worker.service")
+        skew_since = restart_worker_with_skew_env(
+            builder2,
+            {"GRADIENT_WORKER_MAX_PROTOCOL_VERSION": str(min_worker_protocol_version)},
+        )
+        builder2.wait_until_succeeds(
+            f"journalctl -u gradient-worker --no-pager --since=@{skew_since} "
+            f"| grep -qE 'handshake successful.*version={min_worker_protocol_version}\\b|version={min_worker_protocol_version}\\b.*handshake successful'",
+            timeout=timedelta(seconds=180),
+        )
+
+        known = sql("SELECT string_agg(id::text, ',') FROM evaluation;")
+        skew_evals = f"FROM evaluation WHERE NOT (id = ANY(string_to_array('{known}', ',')::uuid[]))"
+        server.succeed(
+            "sed -i 's/echo ok/echo protocol-skew-67/' /var/lib/git/test/flake.nix"
+            f" && {GIT} -C /var/lib/git/test commit -am 'protocol-skew-check'"
+            " && chown git:git -R /var/lib/git/test"
+        )
+        server.succeed(
+            f'{CURL} -sf -X POST -H "Authorization: Bearer {token}" '
+            f'-H "Content-Type: application/json" -d \'{{}}\' {API}/tasks/project/task/evaluate'
+        )
+        poll(f"SELECT count(*) {skew_evals};", "1", "skew check evaluation did not start")
+        poll(
+            f"SELECT string_agg(DISTINCT status::text, ',') {skew_evals};",
+            "5",
+            "skew check evaluation did not complete on the protocol-67 worker",
+            timeout=600,
+        )
+        builder2.fail(
+            f"journalctl -u gradient-worker --no-pager --since=@{skew_since} "
+            "| grep -qE 'worker protocol too old|no shared protocol version'"
+        )
+        assert_no_server_panic()
+
+        restore_since = restart_worker_with_skew_env(builder2, {})
+        builder2.wait_until_succeeds(
+            f"journalctl -u gradient-worker --no-pager --since=@{restore_since} | grep -q 'handshake successful'",
+            timeout=timedelta(seconds=180),
+        )
+        builder_since = builder.succeed("date +%s").strip()
+        builder.succeed("systemctl start gradient-worker.service")
+        builder.wait_until_succeeds(
+            f"journalctl -u gradient-worker --no-pager --since=@{builder_since} | grep -q 'handshake successful'",
+            timeout=timedelta(seconds=180),
+        )
+
     banner("Phase 11: every supervised loop is running; SIGTERM stops the server")
     health = json.loads(api_get(token, "board/health"))["message"]
     names = sorted(l["name"] for l in health["supervised"])
