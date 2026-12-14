@@ -659,8 +659,10 @@ mod authority_tests {
         use gradient_wire::testing::{dial_version_limited_worker, old_worker_dials_server};
         use std::time::Duration;
 
+        let db = database_with_a_cached_project().await;
+        insert_registration(&db, None).await;
         let state = gradient_test_support::state::TestState::new()
-            .worker_db(mock_db().into_connection())
+            .worker_db(db.connection())
             .config(|config| config.proto.discoverable = true)
             .build();
         let session = |socket| {
@@ -672,51 +674,82 @@ mod authority_tests {
         };
         let greeting = || ClientMessage::InitConnection {
             capabilities: GradientCapabilities::default(),
-            id: "w1".into(),
+            id: WORKER_ID.into(),
         };
 
         let (socket, mut worker) = old_worker_dials_server(MIN_WORKER_PROTO_VERSION).await;
         let mut accepting = session(socket);
-        let (_outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(accepting.accept_worker(), async {
+        let project_id = rows::project().id.to_string();
+        let (outcome, (challenge, ack)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(accepting.accept_worker(), async move {
                 worker.send(greeting()).await;
-                worker.recv().await
+                let challenge = worker.recv().await;
+                worker
+                    .send(ClientMessage::AuthResponse {
+                        tokens: vec![(project_id, "t1".into())],
+                    })
+                    .await;
+                let ack = worker.recv().await;
+                (challenge, ack)
             })
         })
         .await
-        .expect("accept_worker answers the old worker");
-        assert!(matches!(answer, ServerMessage::AuthChallenge { .. }));
+        .expect("accept_worker completes the handshake with a protocol-67 worker");
+        assert!(matches!(challenge, ServerMessage::AuthChallenge { .. }));
+        assert!(matches!(ack, ServerMessage::InitAck { .. }));
+        let (result, _) = outcome.expect("accept_worker accepts the minimum supported version");
+        assert_eq!(result.version, MIN_WORKER_PROTO_VERSION);
+        db.finish().await;
 
+        let dial_db = database_with_a_cached_project().await;
+        insert::<worker_registration::Entity>(
+            &dial_db,
+            worker_registration::Model {
+                peer_id: rows::project().id,
+                worker_id: WORKER_ID.into(),
+                token_hash: SHA256_OF_T1.into(),
+                url: Some(DIAL_URL.into()),
+                token_encrypted: Some("enc".into()),
+                gradient_ci: true,
+                created_by: None,
+                ..rows::worker_registration(true, true)
+            },
+        )
+        .await;
+        let dial_state = gradient_test_support::state::TestState::new()
+            .worker_db(dial_db.connection())
+            .config(|config| config.proto.discoverable = true)
+            .build();
         let (socket, mut worker) = dial_version_limited_worker(MIN_WORKER_PROTO_VERSION).await;
         let target = DialTarget {
             url: DIAL_URL.to_owned(),
             credentials: DialerCredentials {
-                worker_id: "w1".into(),
-                tokens: vec![],
+                worker_id: WORKER_ID.into(),
+                tokens: vec![(rows::project().id.to_string(), "t1".into())],
             },
-            token_projects: vec![],
+            token_projects: vec![rows::project().id.to_string()],
             team_worker: false,
         };
-        let mut dialling = session(socket);
-        let (outcome, answer) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(dialling.dial_worker(&target), async {
-                worker.recv().await;
+        let mut dialling = ProtoSession::new(
+            socket,
+            SessionHandles::from_state(&dial_state),
+            Arc::new(Scheduler::new(Arc::clone(&dial_state))),
+        );
+        let (outcome, (authenticate, ack)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(dialling.dial_worker(&target), async move {
+                let authenticate = worker.recv().await;
                 worker.send(greeting()).await;
-                worker.recv().await
+                let ack = worker.recv().await;
+                (authenticate, ack)
             })
         })
         .await
-        .expect("dial_worker answers the old worker");
-        assert!(
-            !matches!(answer, ServerMessage::Reject { code: 426, .. }),
-            "dial_worker must not reject the minimum supported worker protocol: {answer:?}"
-        );
-        if let Err(err) = outcome {
-            assert!(
-                err.downcast_ref::<Rejected>()
-                    .is_none_or(|rejected| rejected.code != 426),
-                "dial_worker must not reject with 426: {err:#}"
-            );
-        }
+        .expect("dial_worker completes the handshake with a protocol-67 worker");
+        assert!(matches!(authenticate, ServerMessage::Authenticate { .. }));
+        assert!(matches!(ack, ServerMessage::InitAck { .. }));
+        let (result, _) = outcome.expect("dial_worker accepts the minimum supported version");
+        assert_eq!(result.version, MIN_WORKER_PROTO_VERSION);
+
+        dial_db.finish().await;
     }
 }

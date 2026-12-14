@@ -612,6 +612,19 @@ impl WorkerPool {
         self.remaining_capacity(worker_id, kind) > 0
     }
 
+    pub fn has_free_build_slot(&self, worker_id: &str) -> bool {
+        match self.workers.get(worker_id) {
+            Some(WorkerSlot::Active(worker)) => {
+                if worker.job_kind_limits.contains_key(&JobKind::Build) {
+                    worker.remaining_capacity(&JobKind::Build) > 0
+                } else {
+                    worker.build_jobs() < worker.max_concurrent_builds
+                }
+            }
+            Some(WorkerSlot::Draining(_)) | None => false,
+        }
+    }
+
     pub fn free_build_slots(&self, worker_id: &str, millicores_per_build: u32) -> u32 {
         let Some(worker) = self.workers.get(worker_id).map(WorkerSlot::shared) else {
             return 0;
@@ -697,6 +710,7 @@ impl WorkerPool {
                 allowed_over_limit: false,
                 waiting_for_input: false,
             },
+            true,
         );
     }
 
@@ -722,6 +736,7 @@ impl WorkerPool {
                 allowed_over_limit: false,
                 waiting_for_input: true,
             },
+            true,
         );
     }
 
@@ -787,13 +802,48 @@ impl WorkerPool {
                 allowed_over_limit: false,
                 waiting_for_input: false,
             },
+            true,
         );
     }
 
-    fn insert_assigned_job(&mut self, worker_id: &str, job_id: &str, job: AssignedJob) {
+    pub fn assign_input_fetch_job(&mut self, worker_id: &str, job_id: &str) {
+        self.insert_assigned_job(
+            worker_id,
+            job_id,
+            AssignedJob {
+                kind: JobKind::Build,
+                runs_build: false,
+                stage: None,
+                reserved_ram_mb: 0,
+                initial_reserved_ram_mb: 0,
+                reserved_cpu_millicores: 0,
+                expected_end: None,
+                build_started_at: None,
+                usage_phases: Vec::new(),
+                observed_ram_mb: 0,
+                observed_current_ram_mb: None,
+                observed_cpu_millicores: None,
+                devices: Vec::new(),
+                guest: GuestSize::default(),
+                allowed_over_limit: false,
+                waiting_for_input: false,
+            },
+            false,
+        );
+    }
+
+    fn insert_assigned_job(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        job: AssignedJob,
+        consume_job_request: bool,
+    ) {
         if let Some(slot) = self.workers.get_mut(worker_id) {
             let shared = slot.shared_mut();
-            shared.job_kind_requested_at.remove(&job.kind);
+            if consume_job_request {
+                shared.job_kind_requested_at.remove(&job.kind);
+            }
             let jobs = &mut shared.assigned_jobs;
             let (devices, guest) = jobs
                 .remove(job_id)
