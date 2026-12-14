@@ -271,6 +271,9 @@ crate::sql_fn! {
     FAILED_DEPENDENCY_NAMES = failed_dependency_names_sql,
         params = [DerivationIds(64), EvaluationId],
         tier = Bulk,
+        budget = crate::sql::Budget::bulk().buffers(450_000).because(
+            "The planner can estimate an unanalyzed evaluation of 98,000 build_job rows at one row. The planner can probe derivation_build per job in a nested loop and touch up to four buffers each."
+        ),
         flags = [Walk];
 }
 

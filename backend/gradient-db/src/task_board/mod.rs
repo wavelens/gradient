@@ -228,10 +228,9 @@ crate::sql! {
             EvaluationId,
         ],
         tier = Bulk,
-        budget = crate::sql::Budget::bulk().buffers(400_000)
-            .because("the fixture's largest evaluation names ~98k jobs; the planner estimates \
-                      a new evaluation at one job and probes derivation_build per job, up to \
-                      three buffers each"),
+        budget = crate::sql::Budget::bulk().buffers(800_000).because(
+            "The planner can estimate an unanalyzed evaluation of 98,000 `build_job` rows at one row. Jobs then probe `derivation_build` and walk `derivation_dependency` edges. Jobs touch up to 7 buffers each."
+        ),
         flags = [Walk];
 }
 
