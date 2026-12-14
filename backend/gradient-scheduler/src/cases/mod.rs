@@ -144,7 +144,22 @@ impl SchedulerCase {
     }
 
     pub async fn start_with_job_policy(shape: Shape, job_policy: Arc<dyn WorkerJobPolicy>) -> Self {
-        let case = Self::start_seeded_with(shape, |_| {}, job_policy).await;
+        let case = Self::start_seeded_with(shape, |_| {}, job_policy, None).await;
+        case.assert_drift("the seed").await;
+        case
+    }
+
+    pub async fn start_with_store_path_mapping(
+        shape: Shape,
+        store_path_mapping: Arc<dyn gradient_types::StorePathMapping>,
+    ) -> Self {
+        let case = Self::start_seeded_with(
+            shape,
+            |_| {},
+            Arc::new(EveryJobAllowed),
+            Some(store_path_mapping),
+        )
+        .await;
         case.assert_drift("the seed").await;
         case
     }
@@ -181,13 +196,14 @@ impl SchedulerCase {
     }
 
     async fn start_seeded(shape: Shape, config: impl FnOnce(&mut RuntimeConfig) + 'static) -> Self {
-        Self::start_seeded_with(shape, config, Arc::new(EveryJobAllowed)).await
+        Self::start_seeded_with(shape, config, Arc::new(EveryJobAllowed), None).await
     }
 
     async fn start_seeded_with(
         shape: Shape,
         config: impl FnOnce(&mut RuntimeConfig) + 'static,
         job_policy: Arc<dyn WorkerJobPolicy>,
+        store_path_mapping: Option<Arc<dyn gradient_types::StorePathMapping>>,
     ) -> Self {
         let started_at = Utc::now();
         let declared = shape.declared_statuses();
@@ -195,7 +211,15 @@ impl SchedulerCase {
         let (secret, _) = testing::secret_file();
         let secret = Arc::new(secret);
         let graph = Graph::new();
-        let instance = instance(&db, &graph, started_at, &secret, config, job_policy);
+        let instance = instance(
+            &db,
+            &graph,
+            started_at,
+            &secret,
+            config,
+            job_policy,
+            store_path_mapping,
+        );
 
         testing::settle_seed(&instance.ctx, &db, declared).await;
         enter_queued_builds(&instance.ctx, &db, None).await;
@@ -215,6 +239,7 @@ impl SchedulerCase {
                 *c = config;
             },
             Arc::clone(&self.scheduler.job_policy),
+            Some(Arc::clone(&self.ctx.store_path_mapping)),
         );
         Self::spawn(
             Arc::clone(&self.db),
@@ -743,9 +768,10 @@ fn instance(
     secret: &NamedTempFile,
     config: impl FnOnce(&mut RuntimeConfig) + 'static,
     job_policy: Arc<dyn WorkerJobPolicy>,
+    store_path_mapping: Option<Arc<dyn gradient_types::StorePathMapping>>,
 ) -> Instance {
     let crypt_file = secret.path().to_string_lossy().into_owned();
-    let state = TestState::new()
+    let mut state = TestState::new()
         .worker_db(db.connection())
         .web_db(db.connection())
         .cache_db(db.connection())
@@ -756,8 +782,11 @@ fn instance(
         .graph(Arc::clone(graph))
         .started_at(started_at)
         .config(config)
-        .worker_job_policy(job_policy)
-        .build();
+        .worker_job_policy(job_policy);
+    if let Some(mapping) = store_path_mapping {
+        state = state.store_path_mapping(mapping);
+    }
+    let state = state.build();
 
     Instance {
         ctx: state.db(),
