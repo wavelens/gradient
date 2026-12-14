@@ -2714,11 +2714,14 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
 
         builder2.succeed(
             f"GRADIENT_WORKER_MAX_PROTOCOL_VERSION={min_worker_protocol_version} "
-            "${pkgs.gradient}/bin/gradient-worker --validate"
+            "${pkgs.gradient}/bin/gradient-worker --discoverable --validate"
         )
-        builder2.fail(
+        validate_rc, validate_out = builder2.execute(
             f"GRADIENT_WORKER_MAX_PROTOCOL_VERSION={min_worker_protocol_version - 1} "
-            "${pkgs.gradient}/bin/gradient-worker --validate"
+            "${pkgs.gradient}/bin/gradient-worker --discoverable --validate 2>&1"
+        )
+        assert validate_rc != 0 and "older than the oldest supported protocol version" in validate_out, (
+            f"expected protocol version validation failure, got rc={validate_rc}: {validate_out}"
         )
 
         builder.succeed("systemctl stop gradient-worker.service")

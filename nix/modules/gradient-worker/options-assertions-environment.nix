@@ -36,7 +36,7 @@
       log.traceDir = "/var/lib/gradient-worker/trace";
     };
 
-    withoutEnvironment = [ [ "peers" ] [ "sshBin" ] [ "evalSubprocess" ] [ "evalDriver" ] [ "guestSupervisor" ] [ "exec" "sops" "files" ] ]
+    withoutEnvironment = [ [ "peers" ] [ "sshBin" ] [ "evalSubprocess" ] [ "evalDriver" ] [ "maxProtocolVersion" ] [ "guestSupervisor" ] [ "exec" "sops" "files" ] ]
       ++ linuxOnlyWorkerOptionPaths;
 
     writtenByHand = linuxOnlyWorkerOptionPaths ++ [
@@ -46,6 +46,7 @@
       [ "sshBin" ]
       [ "evalSubprocess" ]
       [ "evalDriver" ]
+      [ "maxProtocolVersion" ]
       [ "guestSupervisor" ]
       [ "system" "architectures" ]
       [ "system" "features" ]

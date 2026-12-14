@@ -2759,10 +2759,14 @@ impl CoreActor {
                 signal,
                 reply,
             } => {
-                let claimed = core.pool.has_capacity(&worker, &JobKind::Build);
+                let claimed = if core.worker_supports_v75(&worker) {
+                    core.pool.has_capacity(&worker, &JobKind::Build)
+                } else {
+                    core.pool.has_free_build_slot(&worker)
+                };
                 if claimed {
                     let key = crate::input_waits::input_fetch_key(&fetch_id);
-                    core.pool.assign_non_build_job(&worker, &key, 0, None);
+                    core.pool.assign_input_fetch_job(&worker, &key);
                     core.pool.signal(&worker, signal);
                 }
                 let _ = reply.send(claimed);
@@ -2794,13 +2798,13 @@ impl CoreActor {
                 let job_kind = core.tracker.active_job(&job_id).map(PendingJob::job_kind);
                 core.discard_waiting_assignment(&worker, &job_id);
                 core.release_job_without_fill(&worker, &job_id);
-                if !core.worker_supports_v75(&worker)
-                    && let Some(kind) = job_kind
-                {
-                    core.pool
-                        .record_old_worker_request(&worker, kind, Instant::now());
-                }
                 if core.tracker.is_active_job_on_worker(&worker, &job_id) {
+                    if !core.worker_supports_v75(&worker)
+                        && let Some(kind) = job_kind
+                    {
+                        core.pool
+                            .record_old_worker_request(&worker, kind, Instant::now());
+                    }
                     match reason {
                         UnclaimedReason::ClaimLost => {
                             core.tracker.remove_active(&job_id);
@@ -5691,13 +5695,14 @@ mod tests {
     fn an_old_protocol_worker_gets_one_job_per_request_and_no_demand_or_early_assignment() {
         let mut core = core_with_a_128_gb_worker();
         core.pool.mark_draining("w1");
-        let mut received = worker_with_signals(
-            &mut core,
-            "w2",
+        let (tx, mut received_signals) = tokio::sync::mpsc::unbounded_channel();
+        core.pool.register(
+            "w2".to_owned(),
             build_capabilities(),
             ProjectAccess::AllProjects,
-            x86_profile(),
+            Arc::new(tx),
         );
+        core.update_capabilities("w2", x86_profile());
         core.pool
             .set_worker_protocol_version("w2", gradient_wire::MIN_WORKER_PROTO_VERSION);
         let mut assignments = assignment_channel(&mut core, "w2");
@@ -5707,18 +5712,26 @@ mod tests {
 
         // No JobLimit and no RequestJob yet: nothing assigned and no JobDemand sent.
         fill(&mut core);
-        assert!(received_assignments(&mut assignments).is_empty());
-        assert!(signals(&mut received).is_empty());
+        assert!(received(&mut assignments).is_empty());
+        assert!(signals(&mut received_signals).is_empty());
+
+        // Input fetches work on pre-v75 workers without a pending RequestJob(Build).
+        assert!(core.pool.has_free_build_slot("w2"));
 
         // One RequestJob grants exactly one build assignment, even with 2 pending.
         assert!(
             core.pool
                 .record_old_worker_request("w2", JobKind::Build, Instant::now())
         );
+        // Assigning an input fetch does not consume the worker's open RequestJob(Build).
+        core.pool.assign_input_fetch_job("w2", "input-fetch:1");
+        assert_eq!(core.pool.remaining_capacity("w2", &JobKind::Build), 1);
+        core.pool.release_job("w2", "input-fetch:1");
+
         fill(&mut core);
-        assert_eq!(received_assignments(&mut assignments).len(), 1);
+        assert_eq!(received(&mut assignments).len(), 1);
         assert_eq!(core.pool.remaining_capacity("w2", &JobKind::Build), 0);
-        assert!(signals(&mut received).is_empty());
+        assert!(signals(&mut received_signals).is_empty());
 
         // Another RequestJob grants the second build, and early assignment skips pre-v75 workers.
         assert!(
@@ -5736,16 +5749,17 @@ mod tests {
             "pre-v75 workers must not receive early assignments"
         );
         fill(&mut core);
-        assert_eq!(received_assignments(&mut assignments).len(), 1);
-        assert!(signals(&mut received).is_empty());
+        assert_eq!(received(&mut assignments).len(), 1);
+        assert!(signals(&mut received_signals).is_empty());
     }
 
     #[test]
     fn an_old_protocol_worker_request_expires_after_the_timeout() {
-        let mut worker = gradient_pool::TypedWorker::new(
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut worker = gradient_pool::worker_state::TypedWorker::new(
             build_capabilities(),
             ProjectAccess::AllProjects,
-            Arc::new(NoopSession),
+            Arc::new(tx),
         );
         worker.max_concurrent_builds = 4;
         worker.protocol_version = gradient_wire::MIN_WORKER_PROTO_VERSION;
@@ -5756,7 +5770,7 @@ mod tests {
         assert_eq!(
             worker.remaining_capacity_at(
                 &JobKind::Build,
-                start + gradient_pool::OLD_WORKER_REQUEST_JOB_TIMEOUT,
+                start + gradient_pool::worker_state::OLD_WORKER_REQUEST_JOB_TIMEOUT,
             ),
             1
         );
@@ -5764,21 +5778,10 @@ mod tests {
             worker.remaining_capacity_at(
                 &JobKind::Build,
                 start
-                    + gradient_pool::OLD_WORKER_REQUEST_JOB_TIMEOUT
+                    + gradient_pool::worker_state::OLD_WORKER_REQUEST_JOB_TIMEOUT
                     + std::time::Duration::from_secs(1),
             ),
             0
         );
-    }
-
-    fn received_assignments(
-        rx: &mut mpsc::UnboundedReceiver<AssignmentMessage>,
-    ) -> Vec<Assignment> {
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|msg| match msg {
-                AssignmentMessage::JobAssignment(assignment) => Some(assignment),
-                AssignmentMessage::CancelAssignmentAwaitingUpload { .. } => None,
-            })
-            .collect()
     }
 }
