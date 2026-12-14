@@ -6,8 +6,8 @@
 
 from datetime import timedelta
 
-EVALUATED = {"Building", "Waiting", "Completed"}
-EVALUATION_STATUS_NAME_TO_DATABASE_VALUE = {"Building": 3, "Waiting": 4, "Completed": 5}
+EVALUATED = {"Completed", "Failed"}
+EVALUATION_STATUS_NAME_TO_DATABASE_VALUE = {"Building": 3, "Waiting": 4, "Completed": 5, "Failed": 6}
 EVAL_TIMEOUT = 900
 # Eval cache segment uploads add one compaction delivery to the queue, due after 15 minutes. Waiting for that delivery can leave each phase idle. Leased rows move next_attempt_at forward, so a filter on due time can skip deliveries that are still in progress.
 EVAL_CACHE_COMPACT_PENDING_DELIVERY_KIND = 7
@@ -345,30 +345,26 @@ def save_eval_costs(label):
     return costs
 
 
-def active_statements():
-    return psql(
-        "SELECT to_char(now(), 'HH24:MI:SS') || ' ' || coalesce(wait_event_type || '/' || wait_event, 'running')"
-        " || ' ' || to_char(now() - xact_start, 'MI:SS') || ' into its transaction: '"
-        " || left(regexp_replace(query, '\\s+', ' ', 'g'), 200)"
-        " FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid()"
+def assert_clean_evaluation(eval_id):
+    evaluation_job_count = int(psql(
+        f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{eval_id}' AND kind = 0"
+    ))
+    assert evaluation_job_count > 0, f"evaluation {eval_id} ran no evaluation jobs"
+    unfinished_job_count = int(psql(
+        f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{eval_id}' AND kind = 0 AND outcome IS DISTINCT FROM 0"
+    ))
+    assert unfinished_job_count == 0, f"evaluation {eval_id} had {unfinished_job_count} evaluation job(s) that did not complete cleanly"
+    dispatched_build_job_count = int(psql(
+        f"SELECT count(*) FROM dispatched_job WHERE evaluation_id = '{eval_id}' AND kind = 1"
+    ))
+    assert dispatched_build_job_count == 0, f"only-evaluate evaluation {eval_id} dispatched {dispatched_build_job_count} build job(s)"
+    entry_point_count = int(psql(f"SELECT count(*) FROM entry_point WHERE evaluation = '{eval_id}'"))
+    assert entry_point_count > 0, f"evaluation {eval_id} recorded no entry points"
+    evaluation_error_messages = psql(
+        "SELECT coalesce(source, '<none>') || ': ' || message FROM evaluation_message"
+        f" WHERE evaluation = '{eval_id}' AND level = 0 AND (source IS NULL OR source NOT LIKE 'nix-eval:%')"
     )
-
-
-def wait_until_settled(eval_id):
-    psql("ANALYZE build_job, derivation_build;")
-    deadline = time.monotonic() + EVAL_TIMEOUT
-    samples = []
-    while int(psql(
-        "SELECT count(*) FROM build_job bj JOIN derivation_build db ON db.id = bj.derivation_build"
-        f" WHERE bj.evaluation = '{eval_id}' AND db.status IN (1, 2)"
-    )):
-        samples.append(active_statements())
-        assert time.monotonic() < deadline, (
-            f"evaluation {eval_id} still has queued or building shared builds after its abort\n"
-            "active statements while waiting:\n" + "\n".join(samples) + "\n"
-            + server.succeed("journalctl -u gradient-server --no-pager -n 50 | grep -v 'job failed' || true")
-        )
-        time.sleep(2)
+    assert not evaluation_error_messages, f"evaluation {eval_id} recorded evaluation-wide errors:\n{evaluation_error_messages}"
 
 
 def wait_until_delivered():
@@ -392,8 +388,9 @@ def measure(token, task):
     eval_id = api("POST", f"tasks/project/{task}/evaluate", token, body={})["id"]
     label = f"{task}-{workers}"
     captured = {}
+    accepted_final_statuses = {"Completed"} if task == "small" else EVALUATED
     try:
-        status = wait_for_status(token, eval_id, EVALUATED, timeout=EVAL_TIMEOUT, poll=2)
+        status = wait_for_status(token, eval_id, accepted_final_statuses, timeout=EVAL_TIMEOUT, poll=2)
         wait_until_delivered()
     finally:
         captured["load"] = save_vm_load(label, load_before)
@@ -405,6 +402,7 @@ def measure(token, task):
         captured["costs"] = save_eval_costs(label)
         save_job_phases(label, eval_id)
         save_shards(label, eval_id)
+    assert_clean_evaluation(eval_id)
     statements = int(psql(
         "SELECT coalesce(sum(s.calls), 0) FROM pg_stat_statements s"
         " JOIN pg_roles r ON r.oid = s.userid WHERE r.rolname = 'gradient'"
@@ -428,15 +426,6 @@ def measure(token, task):
         "status": status,
         **captured,
     }
-    if status != "Completed":
-        span_sizes[server.name] = get_span_trace_file_sizes(server)
-        psql("SELECT pg_stat_statements_reset();")
-        api("POST", f"evals/{eval_id}", token, body={"method": "abort"})
-        try:
-            wait_until_settled(eval_id)
-        finally:
-            result["abort_statements"] = save_slow_statements(f"{label}-abort")
-            save_slow_spans(f"{label}-abort", span_sizes[server.name])
     return result
 
 

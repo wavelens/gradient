@@ -79,6 +79,7 @@
     repository = "git://server/${name}";
     created_by = "admin";
     multi_node_evaluation = true;
+    only_evaluate = true;
     triggers = [{
       type = "time";
       config.cron = "0 0 3 1 1 *";

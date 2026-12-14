@@ -189,11 +189,10 @@ def worker_speedup_target_card(runs):
 
 def run_section(title, run, out_dir):
     shards = run.get("shard_timings", [])
-    aborted = run.get("status", "Completed") != "Completed"
     parts = [
         f"<h2 id=\"{anchor(title)}\">{escape(title)}</h2><p class=\"muted\">{seconds(report.get_evaluation_duration_milliseconds(run))} end to end,"
         f" {seconds(run[report.WORKERS_EVALUATION_PHASE_SPAN_MS_KEY])} worker phases on {report.jobs_text(run['jobs'])},"
-        f" shards: {shard_states(shards) or 'none'}" + (f", <b>ended {escape(run['status'])} and was aborted</b>" if aborted else "") + "</p>",
+        f" shards: {shard_states(shards) or 'none'}</p>",
         f"<h3>Shards per Member</h3><div class=\"card\">{shard_chart(shards)}</div>",
         f"<h3>Predicted and Actual Shard Time</h3><div class=\"card\">{prediction_chart(shards)}"
         "<span class=\"key\"><i style=\"background:#b8b8c0\"></i>predicted</span>"
@@ -205,8 +204,6 @@ def run_section(title, run, out_dir):
         parts.append(f"<h3>CPU per VM</h3><div class=\"card\">{load_chart(run['load'])}</div>")
     if run.get("top_statements"):
         parts.append(f"<h3>Heaviest Statements</h3><div class=\"card\">{statements_table(run['top_statements'])}</div>")
-    if run.get("abort_statements"):
-        parts.append(f"<h3>Statements during the Abort</h3><div class=\"card\">{statements_table(run['abort_statements'])}</div>")
     parts.append(span_section(load_spans(out_dir, run.get("spans_file")), "Server Spans"))
     for worker, name in sorted(run.get("worker_vm_name_to_spans_file_name", {}).items()):
         parts.append(span_section(load_spans(out_dir, name, worker), f"{worker} Spans"))
