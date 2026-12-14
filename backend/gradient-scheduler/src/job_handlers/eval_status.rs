@@ -484,24 +484,31 @@ impl Scheduler {
             verify_inline_derivation_nar_against_store_path(mapper, drv_path, drv_bytes)?;
         let stored = StorePath::parse_stored(drv_path)?;
         let derivation = record.to_discovered_derivation();
-        let references = derivation
+        let stored_reference_paths = derivation
             .dependencies
             .iter()
             .chain(&derivation.input_sources)
-            .map(|path| StorePath::parse_stored(path).map(|path| path.base()))
+            .map(|path| StorePath::parse_stored(path))
             .collect::<Result<Vec<_>, _>>()?;
+        let mapped_stored_reference_basenames: Vec<String> =
+            stored_reference_paths.iter().map(StorePath::base).collect();
+        let client_ref_basenames: Vec<String> = stored_reference_paths
+            .iter()
+            .map(|path| mapper.outbound(path).base())
+            .collect();
         let content_address = record.text_content_address();
         let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
             &nar,
-            &references,
+            &client_ref_basenames,
             UploadedStorePathAndContentAddress {
-                store_path: drv_path,
+                store_path: record.original_client_derivation_store_path(),
                 content_address: Some(content_address),
             },
         )
         .await?;
         let ca = content_address.to_string();
-        let references_text = join_sorted_deduplicated_references_with_spaces(&references);
+        let references_text =
+            join_sorted_deduplicated_references_with_spaces(&mapped_stored_reference_basenames);
         let verified_cached_path = verified_cached_paths_by_store_path_hash
             .get(stored.hash())
             .into_iter()
@@ -532,7 +539,7 @@ impl Scheduler {
         let commit = NarCommit {
             store_path: stored.full(),
             content,
-            references,
+            references: mapped_stored_reference_basenames,
             deriver: None,
             ca: Some(ca),
             producer: evaluation_worker.clone(),

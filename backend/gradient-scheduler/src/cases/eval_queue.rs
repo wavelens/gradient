@@ -2882,3 +2882,75 @@ async fn an_oversized_drv_without_drv_bytes_still_needs_the_uploaded_file() {
 
     case.finish().await;
 }
+
+#[tokio::test]
+async fn an_inline_drv_batch_is_recorded_when_project_store_paths_are_mapped() {
+    use gradient_entity::RotatedHashMapping;
+    use std::sync::Arc;
+
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start_with_store_path_mapping(
+        shape().evalq(e1).worker_registration(W1),
+        Arc::new(RotatedHashMapping),
+    )
+    .await;
+    let project = case.db.project_of(e1).await;
+    let mapper = case.ctx.project_mapper(project).await.unwrap();
+    let key = evaluating_derivations_on(&case, W1, e1).await;
+
+    let leaf = drv_file(B, B_OUT);
+    let (leaf_client_base, _) = base_and_hash(&leaf.derivation);
+    let parent = DerivationFileFromReportedFacts::from_reported_derivation_facts(&with_attr(
+        with_output(drv(A, &[&leaf_client_base]), A_OUT),
+        &attr_of(A),
+    ));
+
+    let map_reported = |file: &DerivationFileFromReportedFacts| {
+        let mut reported = with_inline_bytes(file, &file.text);
+        reported.drv_path = mapper
+            .inbound_text_if_exact_store_path(&reported.drv_path)
+            .unwrap();
+        for output in &mut reported.outputs {
+            output.path = mapper
+                .inbound_text_if_exact_store_path(&output.path)
+                .unwrap();
+        }
+        for dep in &mut reported.dependencies {
+            *dep = mapper.inbound_text_if_exact_store_path(dep).unwrap();
+        }
+        for src in &mut reported.input_sources {
+            *src = mapper.inbound_text_if_exact_store_path(src).unwrap();
+        }
+        reported
+    };
+
+    let mapped_leaf = map_reported(&leaf);
+    let mapped_parent = map_reported(&parent);
+    let (leaf_base, leaf_hash) = base_and_hash(&mapped_leaf);
+    let (_, parent_hash) = base_and_hash(&mapped_parent);
+    assert_ne!(
+        leaf.derivation.drv_path, mapped_leaf.drv_path,
+        "rotated mapping changes the stored path hash"
+    );
+
+    case.eval_result(&key, vec![mapped_leaf, mapped_parent])
+        .await
+        .unwrap();
+
+    let stored_leaf = case
+        .cached_path(&leaf_hash)
+        .await
+        .expect("mapped leaf drv is stored");
+    assert!(stored_leaf.server_computed_store_path);
+    let stored_parent = case
+        .cached_path(&parent_hash)
+        .await
+        .expect("mapped parent drv is stored");
+    assert!(stored_parent.server_computed_store_path);
+    assert_eq!(
+        stored_parent.references.as_deref(),
+        Some(leaf_base.as_str())
+    );
+
+    case.finish().await;
+}
