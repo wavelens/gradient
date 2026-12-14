@@ -38,6 +38,11 @@ pub const PROTO_VERSIONS: std::ops::RangeInclusive<u16> =
     max(ClientMessage::OLDEST, ServerMessage::OLDEST)
         ..=max(ClientMessage::NEWEST, ServerMessage::NEWEST);
 
+// Keep support through Gradient 2.2 for the oldest protocol version of Gradient 2.1 workers.
+pub const MIN_WORKER_PROTO_VERSION: u16 = 67;
+
+const _: () = assert!(*PROTO_VERSIONS.start() <= MIN_WORKER_PROTO_VERSION);
+
 pub const GUEST_CHANNEL_CHUNK: usize = 32 * 1024;
 
 pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);

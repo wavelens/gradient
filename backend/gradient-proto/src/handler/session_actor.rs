@@ -495,6 +495,9 @@ impl Actor for SessionActor {
                 }
             }
             SessionMsg::Signal(SessionSignal::SendJobDemand { kind, ready }) => {
+                if st.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
+                    return Ok(());
+                }
                 if send_server_msg(&st.writer, &ServerMessage::JobDemand { kind, ready })
                     .await
                     .is_err()
@@ -1148,6 +1151,12 @@ pub(in crate::handler) mod tests {
 
     pub(in crate::handler) async fn connected_pair()
     -> (ProtoSocket, WebSocketStream<MaybeTlsStream<TcpStream>>) {
+        capped_protocol_pair(*PROTO_VERSIONS.end()).await
+    }
+
+    pub(in crate::handler) async fn capped_protocol_pair(
+        version: u16,
+    ) -> (ProtoSocket, WebSocketStream<MaybeTlsStream<TcpStream>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let dial = tokio_tungstenite::connect_async(format!("ws://{addr}/proto"));
@@ -1160,7 +1169,7 @@ pub(in crate::handler) mod tests {
         let (client, server) = tokio::join!(dial, accept);
 
         (
-            ProtoSocket::tungstenite(server).with_version(*PROTO_VERSIONS.end()),
+            ProtoSocket::tungstenite(server).with_version(version),
             client.unwrap().0,
         )
     }

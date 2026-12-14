@@ -182,6 +182,12 @@ impl WorkerPool {
         }
     }
 
+    pub fn worker_protocol_version(&self, id: &str) -> u16 {
+        self.workers
+            .get(id)
+            .map_or(0, |slot| slot.shared().protocol_version)
+    }
+
     pub fn reclaims_jobs(&self, id: &str) -> bool {
         self.workers
             .get(id)
@@ -574,6 +580,21 @@ impl WorkerPool {
         })
     }
 
+    pub fn record_old_worker_request(
+        &mut self,
+        worker_id: &str,
+        kind: JobKind,
+        now: Instant,
+    ) -> bool {
+        match self.workers.get_mut(worker_id) {
+            Some(WorkerSlot::Active(worker)) => {
+                worker.job_kind_requested_at.insert(kind, now);
+                true
+            }
+            Some(WorkerSlot::Draining(_)) | None => false,
+        }
+    }
+
     pub fn remaining_capacity(&self, worker_id: &str, kind: &JobKind) -> u32 {
         match self.workers.get(worker_id) {
             Some(WorkerSlot::Active(w)) => w.remaining_capacity(kind),
@@ -771,7 +792,9 @@ impl WorkerPool {
 
     fn insert_assigned_job(&mut self, worker_id: &str, job_id: &str, job: AssignedJob) {
         if let Some(slot) = self.workers.get_mut(worker_id) {
-            let jobs = &mut slot.shared_mut().assigned_jobs;
+            let shared = slot.shared_mut();
+            shared.job_kind_requested_at.remove(&job.kind);
+            let jobs = &mut shared.assigned_jobs;
             let (devices, guest) = jobs
                 .remove(job_id)
                 .map(|held| (held.devices, held.guest))
@@ -797,7 +820,9 @@ impl WorkerPool {
         let Some(slot) = self.workers.get_mut(worker_id) else {
             return;
         };
-        let jobs = &mut slot.shared_mut().assigned_jobs;
+        let shared = slot.shared_mut();
+        shared.job_kind_requested_at.remove(&JobKind::Exec);
+        let jobs = &mut shared.assigned_jobs;
         if !jobs.contains_key(job_id) {
             jobs.insert(
                 job_id.to_owned(),

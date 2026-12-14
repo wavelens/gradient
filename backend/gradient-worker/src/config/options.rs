@@ -120,6 +120,11 @@ pub struct WorkerConfig {
     #[arg(hide = true)]
     pub eval_driver: Option<String>,
 
+    /// Cap the highest version of the wire protocol that the worker offers during the handshake.
+    /// Internal use only, for tests of protocol skew.
+    #[arg(hide = true)]
+    pub max_protocol_version: Option<u16>,
+
     #[cfg(feature = "exec")]
     /// Run as the root supervisor of the guest in this directory (internal - do not set manually).
     #[arg(hide = true)]
@@ -170,6 +175,7 @@ impl Default for WorkerConfig {
             validate: false,
             eval_subprocess: false,
             eval_driver: None,
+            max_protocol_version: None,
             #[cfg(feature = "exec")]
             guest_supervisor: None,
             #[cfg(feature = "exec")]

@@ -501,7 +501,14 @@ impl<'a> InboundContext<'a> {
                 });
                 true
             }
-            ClientMessage::RequestJob { .. } => true,
+            ClientMessage::RequestJob { kind } => {
+                if self.writer.version() < gradient_wire::JOB_LIMITS_SINCE {
+                    self.scheduler
+                        .record_legacy_request_job(self.peer_id, kind)
+                        .await;
+                }
+                true
+            }
             ClientMessage::ClusterSignal {
                 attempt,
                 to,
@@ -4061,6 +4068,7 @@ mod job_limit_tests {
     use crate::handler::stored_paths::{
         RunningWorkerSessionTestSetup, WAIT, Worker, eventually, hash_part_from_store_path, rotate,
         start_worker_session_with_capabilities_for_test_database,
+        start_worker_session_with_max_protocol_version,
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database,
         test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker,
     };
@@ -4168,6 +4176,39 @@ mod job_limit_tests {
         let (job_id, _) = assigned(&mut setup.worker, WAIT)
             .await
             .expect("the pending evaluation job goes out on JobLimit");
+        assert_eq!(job_id, eval_job_key(e1, 0));
+        stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_protocol_worker_receives_a_job_on_request_job() {
+        let e1 = EvaluationId::now_v7();
+        let (secret, _) = testing::secret_file();
+        let secret_path = secret.path().to_string_lossy().into_owned();
+        let cache = CacheId::now_v7();
+        let shape = test_database_shape_with_queued_evaluation_repository_signing_cache_and_worker(
+            e1,
+            cache,
+            &secret_path,
+        );
+        let mut setup = start_worker_session_with_max_protocol_version(
+            shape.into_database().await,
+            &[e1],
+            secret_path,
+            gradient_wire::MIN_WORKER_PROTO_VERSION,
+        )
+        .await;
+
+        setup
+            .worker
+            .send(ClientMessage::RequestJob {
+                kind: JobKind::Flake,
+            })
+            .await;
+
+        let (job_id, _) = assigned(&mut setup.worker, WAIT)
+            .await
+            .expect("the pending evaluation job goes out on RequestJob for a pre-v75 worker");
         assert_eq!(job_id, eval_job_key(e1, 0));
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }

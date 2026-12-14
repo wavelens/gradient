@@ -247,6 +247,14 @@ fn main() -> Result<()> {
 
 fn collect_worker_config_errors(config: &WorkerConfig) -> Vec<String> {
     let mut errors = Vec::new();
+    if let Some(max) = config.max_protocol_version {
+        let oldest = *gradient_wire::PROTO_VERSIONS.start();
+        if max < oldest {
+            errors.push(format!(
+                "Maximum protocol version {max} is older than the oldest supported protocol version {oldest}."
+            ));
+        }
+    }
     #[cfg(feature = "exec")]
     {
         #[expect(

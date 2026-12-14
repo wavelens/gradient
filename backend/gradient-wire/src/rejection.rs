@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::messages::{ClientMessage, JOB_LIMITS_SINCE, ServerMessage};
+use crate::messages::{ClientMessage, ServerMessage};
 
 /// Codes and texts are protocol. Keep `docs/src/contributors/proto/connection.md` in step with
 /// every new variant.
@@ -46,10 +46,6 @@ pub enum Rejection {
     UpstreamUnreadable,
     #[error("the allowance is not checked yet")]
     AllowanceUnknown,
-    #[error(
-        "worker protocol too old, update worker to a release with protocol {JOB_LIMITS_SINCE} support"
-    )]
-    ProtocolVersionTooOld,
 }
 
 impl Rejection {
@@ -68,7 +64,6 @@ impl Rejection {
             | Self::NoStoredToken
             | Self::LinkDisabled
             | Self::UpstreamNotAllowed => 403,
-            Self::ProtocolVersionTooOld => 426,
             Self::NoCacheSubscribed => 495,
             Self::AlreadyConnected => 496,
             Self::SchedulerUnavailable | Self::UpstreamUnreadable | Self::AllowanceUnknown => 503,

@@ -8,9 +8,7 @@ use anyhow::Context;
 use gradient_secret::SecretString;
 
 use crate::error::HandshakeError;
-use crate::messages::{
-    ClientMessage, FailedPeer, GradientCapabilities, JOB_LIMITS_SINCE, ServerMessage,
-};
+use crate::messages::{ClientMessage, FailedPeer, GradientCapabilities, ServerMessage};
 use crate::rejection::Rejection;
 use crate::session::frame::{ProtoSocket, recv_server_msg, send_client_msg};
 use crate::traits::{
@@ -234,10 +232,6 @@ where
         }
         Err(intent) => anyhow::bail!(HandshakeError::UnexpectedIntentDuringInit { intent }),
     };
-    if agreed_version(socket) < JOB_LIMITS_SINCE {
-        let claimed = Some(greeted.peer_id);
-        return Err(reject_peer(socket, Rejection::ProtocolVersionTooOld, claimed).await);
-    }
 
     let (challenge, challenge_peers) = authority
         .challenge(&greeted.peer_id)
@@ -397,10 +391,6 @@ async fn greet_dialed_worker(socket: &mut ProtoSocket, worker_id: &str) -> anyho
         }
         Err(intent) => anyhow::bail!(HandshakeError::UnexpectedIntentDuringInit { intent }),
     };
-    if agreed_version(socket) < JOB_LIMITS_SINCE {
-        let claimed = Some(greeted.peer_id);
-        return Err(reject_peer(socket, Rejection::ProtocolVersionTooOld, claimed).await);
-    }
     if greeted.peer_id != worker_id {
         let reason = format!("dialed worker answered as {}", greeted.peer_id);
         let _ = socket
@@ -795,24 +785,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_below_job_limits_since_is_refused_after_its_greeting() {
-        let (mut server, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE - 1).await;
+    async fn a_worker_at_min_supported_version_passes_the_handshake() {
+        use crate::messages::MIN_WORKER_PROTO_VERSION;
+
+        let (mut server, mut worker) = old_worker_dials_server(MIN_WORKER_PROTO_VERSION).await;
         let worker = async move {
             worker.send(init_connection()).await;
             worker.recv().await
         };
 
-        let (outcome, answer) =
-            tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
-        let rejected = rejection(outcome);
-        assert_eq!(rejected.code, 426);
-        assert_eq!(rejected.claimed.as_deref(), Some("w1"));
-        assert!(matches!(answer, ServerMessage::Reject { code: 426, .. }));
+        let (_, answer) = tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
+        assert!(matches!(answer, ServerMessage::AuthChallenge { peers } if peers.is_empty()));
+        assert_eq!(server.version(), Some(MIN_WORKER_PROTO_VERSION));
     }
 
     #[tokio::test]
-    async fn a_dialed_worker_below_job_limits_since_is_refused() {
-        let (mut server, mut worker) = dial_version_limited_worker(JOB_LIMITS_SINCE - 1).await;
+    async fn a_dialed_worker_at_min_supported_version_passes_the_handshake() {
+        use crate::messages::MIN_WORKER_PROTO_VERSION;
+
+        let (mut server, mut worker) = dial_version_limited_worker(MIN_WORKER_PROTO_VERSION).await;
         let worker = async move {
             let authenticate = worker.recv().await;
             worker.send(init_connection()).await;
@@ -823,13 +814,16 @@ mod tests {
         let (outcome, (authenticate, answer)) =
             tokio::join!(as_dialer(&mut server, &credentials, &authority), worker);
         assert!(matches!(authenticate, ServerMessage::Authenticate { .. }));
-        assert_eq!(rejection(outcome).code, 426);
-        assert!(matches!(answer, ServerMessage::Reject { code: 426, .. }));
+        let result = outcome.expect("a worker at the minimum supported version is accepted");
+        assert_eq!(result.version, MIN_WORKER_PROTO_VERSION);
+        assert!(matches!(answer, ServerMessage::InitAck { .. }));
     }
 
     #[tokio::test]
-    async fn a_worker_at_job_limits_since_passes_the_version_check() {
-        let (mut server, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE).await;
+    async fn a_worker_below_job_limits_since_passes_the_handshake() {
+        use crate::messages::JOB_LIMITS_SINCE;
+
+        let (mut server, mut worker) = old_worker_dials_server(JOB_LIMITS_SINCE - 1).await;
         let worker = async move {
             worker.send(init_connection()).await;
             worker.recv().await
@@ -837,5 +831,6 @@ mod tests {
 
         let (_, answer) = tokio::join!(as_authority(&mut server, &NoPeerTestAuthority), worker);
         assert!(matches!(answer, ServerMessage::AuthChallenge { peers } if peers.is_empty()));
+        assert_eq!(server.version(), Some(JOB_LIMITS_SINCE - 1));
     }
 }

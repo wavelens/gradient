@@ -64,7 +64,8 @@ impl Worker<Connected> {
         executor: JobExecutor,
         slot_counts: Arc<JobSlotCounts>,
     ) -> Result<Self> {
-        let mut conn = ProtoConnection::from_accepted(ws);
+        let mut conn = ProtoConnection::from_accepted(ws)
+            .with_max_protocol_version(config.max_protocol_version)?;
         let http_client_for_git_urls_limited_to_allowed_destinations = perform_setup(
             &mut conn,
             &config,
@@ -114,7 +115,11 @@ impl Worker<Disconnected> {
     }
 
     pub async fn connect(&self, server_url: &str) -> Result<Connected> {
-        let mut conn = ProtoConnection::open(server_url).await?;
+        let mut conn = ProtoConnection::open_with_max_protocol_version(
+            server_url,
+            self.config.max_protocol_version,
+        )
+        .await?;
         let http_client_for_git_urls_limited_to_allowed_destinations = perform_setup(
             &mut conn,
             &self.config,

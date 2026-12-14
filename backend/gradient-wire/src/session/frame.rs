@@ -161,6 +161,7 @@ impl WireMessage for ServerMessage {
 pub struct ProtoSocket {
     transport: Transport,
     agreement: Option<Result<u16, String>>,
+    offered_version_range: std::ops::RangeInclusive<u16>,
 }
 
 enum Transport {
@@ -252,6 +253,7 @@ impl ProtoSocket {
         Self {
             transport: Transport::Axum(Box::new(ws)),
             agreement: None,
+            offered_version_range: PROTO_VERSIONS,
         }
     }
 
@@ -259,7 +261,18 @@ impl ProtoSocket {
         Self {
             transport: Transport::Tungstenite(Box::new(ws)),
             agreement: None,
+            offered_version_range: PROTO_VERSIONS,
         }
+    }
+
+    pub fn with_max_protocol_version(mut self, max: u16) -> anyhow::Result<Self> {
+        let oldest = *PROTO_VERSIONS.start();
+        anyhow::ensure!(
+            max >= oldest,
+            "Maximum protocol version {max} is older than the oldest supported protocol version {oldest}."
+        );
+        self.offered_version_range = oldest..=max.min(*PROTO_VERSIONS.end());
+        Ok(self)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -300,12 +313,12 @@ impl ProtoSocket {
 
     async fn agree(&mut self) -> Option<Result<u16, String>> {
         self.transport
-            .send_bytes(version_frame(&PROTO_VERSIONS))
+            .send_bytes(version_frame(&self.offered_version_range))
             .await
             .ok()?;
 
         let frame = self.transport.recv_bytes().await?;
-        let agreement = agree(&PROTO_VERSIONS, &frame);
+        let agreement = agree(&self.offered_version_range, &frame);
         match &agreement {
             Ok(version) => debug!(version, "agreed on the /proto version"),
             Err(reason) => {
@@ -1466,5 +1479,26 @@ mod agreement_tests {
 
         assert_eq!(server.recv_msg().await, None);
         assert_eq!(close_frame(&mut client).await.code, CloseCode::Protocol);
+    }
+
+    #[tokio::test]
+    async fn with_max_protocol_version_caps_agreement_and_rejects_versions_below_oldest() {
+        let oldest = *PROTO_VERSIONS.start();
+        let (server, client) = raw_peer().await;
+        assert!(
+            ProtoSocket::tungstenite(client)
+                .with_max_protocol_version(oldest - 1)
+                .is_err()
+        );
+
+        let (mut server2, client2) = raw_peer().await;
+        let mut client2 = ProtoSocket::tungstenite(client2)
+            .with_max_protocol_version(crate::MIN_WORKER_PROTO_VERSION)
+            .expect("minimum worker protocol version is supported");
+        let (server_ver, client_ver) =
+            tokio::join!(server2.agree_version(), client2.agree_version());
+        assert_eq!(server_ver, Some(crate::MIN_WORKER_PROTO_VERSION));
+        assert_eq!(client_ver, Some(crate::MIN_WORKER_PROTO_VERSION));
+        drop(server);
     }
 }
