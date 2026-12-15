@@ -1303,6 +1303,10 @@ impl JobTracker {
         );
     }
 
+    pub fn schedulable_workers(&self) -> &[(String, ProjectAccess, WorkerCaps)] {
+        &self.connected_non_draining_workers_with_project_access_and_capabilities
+    }
+
     pub fn count_eligible_queued_jobs(&self, worker_id: &str, kind: &JobKind) -> u32 {
         self.worker_eligible_job_counts
             .eligible_queued_job_count(worker_id, kind)

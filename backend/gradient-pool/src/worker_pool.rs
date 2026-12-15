@@ -248,6 +248,14 @@ impl WorkerPool {
     }
 
     pub fn worker_caps(&self, id: &str) -> Option<crate::WorkerCaps> {
+        self.capabilities_without_timelines(id)
+            .map(|caps| crate::WorkerCaps {
+                running_build_phases: self.running_build_phase_timelines(id, Instant::now()),
+                ..caps
+            })
+    }
+
+    pub fn capabilities_without_timelines(&self, id: &str) -> Option<crate::WorkerCaps> {
         self.workers.get(id).map(|slot| {
             let s = slot.shared();
             crate::WorkerCaps {
@@ -260,7 +268,7 @@ impl WorkerPool {
                 exec: s.exec_inventory(),
                 allowed_jobs: AllowedJobs::of(id, &self.job_policy),
                 protocol_version: s.protocol_version,
-                running_build_phases: self.running_build_phase_timelines(id, Instant::now()),
+                running_build_phases: Vec::new(),
             }
         })
     }
