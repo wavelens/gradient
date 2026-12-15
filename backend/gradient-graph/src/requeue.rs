@@ -21,14 +21,14 @@ use crate::messages::RequeueScope;
 
 fn find_transient_failed_shared_builds_sql() -> String {
     format!(
-        "SELECT * FROM derivation_build WHERE status = {failed_transient}",
+        "SELECT * FROM derivation_build WHERE status = {failed_transient} AND updated_at <= $1",
         failed_transient = gradient_db::sql::status::build(BuildStatus::FailedTransient),
     )
 }
 
 gradient_db::sql_fn! {
     FIND_TRANSIENT_FAILED_SHARED_BUILDS = find_transient_failed_shared_builds_sql,
-        params = [];
+        params = [Now];
 }
 
 pub(crate) async fn apply(ctx: &DbContext, scope: RequeueScope) -> anyhow::Result<u64> {
@@ -53,8 +53,15 @@ async fn needed_outputs(ctx: &DbContext) -> anyhow::Result<u64> {
 async fn transient_retries(ctx: &DbContext) -> anyhow::Result<u64> {
     let base = ctx.config.build.retry_backoff_secs;
     let now = gradient_types::now();
+    let shortest_backoff = chrono::Duration::seconds(i64::try_from(base).unwrap_or(i64::MAX));
+    let failed_before = now
+        .checked_sub_signed(shortest_backoff)
+        .unwrap_or(chrono::NaiveDateTime::MIN);
     let transient = EDerivationBuild::find()
-        .from_raw_sql(FIND_TRANSIENT_FAILED_SHARED_BUILDS.stmt())
+        .from_raw_sql(
+            FIND_TRANSIENT_FAILED_SHARED_BUILDS
+                .bind([sea_orm::Value::ChronoDateTime(Some(failed_before))]),
+        )
         .all(&ctx.worker_db)
         .await?;
     let mut requeued = Vec::new();

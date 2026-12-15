@@ -51,6 +51,7 @@ mod m20270218_000000_add_cache_upstream_want_mass_query;
 mod m20270219_000000_add_outputs_reported_at_to_build_attempt;
 mod m20270220_000000_add_last_unblocked_parent_id_to_derivation_build;
 mod m20270221_000000_add_cpu_ram_phases_to_derivation_metric;
+mod m20270222_000000_add_transient_failed_updated_at_index_to_derivation_build;
 pub mod sql_on_one_connection;
 
 pub struct UpgradeFloor {
@@ -173,6 +174,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270219_000000_add_outputs_reported_at_to_build_attempt::Migration),
             Box::new(m20270220_000000_add_last_unblocked_parent_id_to_derivation_build::Migration),
             Box::new(m20270221_000000_add_cpu_ram_phases_to_derivation_metric::Migration),
+            Box::new(m20270222_000000_add_transient_failed_updated_at_index_to_derivation_build::Migration),
         ]
     }
 }
