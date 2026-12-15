@@ -5,7 +5,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # Shared Builds
 
-The system builds each derivation once, globally. That build lives in a single `derivation_build` row, the *shared build*. Every evaluation of the derivation points at this one row. All writes to shared builds and the surrounding graph must pass through the single graph writer (`backend/gradient-graph`).
+The system builds each derivation once, globally. That build lives in a single `derivation_build` row, the *shared build*. Every evaluation of the derivation points at this one row. Route all writes to shared builds and to the surrounding graph through the graph writer (`backend/gradient-graph`). Server instances each get their own graph writer. See [Multiple Server Instances](#multiple-server-instances).
 
 ```mermaid
 flowchart LR
@@ -73,6 +73,24 @@ All other messages of the graph writer first write queued build work. Four types
 `Gc`, `Demote`, `Requeue`, and the consistency check steps wait in the maintenance queue behind foreground messages. The writer can run one maintenance transaction per mailbox turn. Callers keep each `Gc` request small. Cache expiry and shard repair send at most 64 cached path hashes per request.
 
 `Graph::known_derivations` bypass the message path. The call read straight from the pool to find which `drv_hashes` hold a recorded subtree (`walked` and `unwalked_inputs = 0`). The next wave of a walk can then start before the writer record the previous batch. A recorded subtree only ever gain its record. A read that skip a queued write skip less, never wrongly.
+
+## Multiple Server Instances
+
+Each server instance can start its own graph writer and record writer. All writers commit to the shared database at the same time. There is no lock for a single active writer.
+
+| Protection | Where |
+|---|---|
+| Row locks (`FOR NO KEY UPDATE`) and `ON CONFLICT` inserts | Graph transactions on the same rows |
+| Advisory lock per shared build, exclusive on the build and shared on its counted dependencies | `gradient-db/src/graph/shared_build_guard.rs` |
+| Retry after a deadlock, a serialization failure or a lock timeout | `transact` in `writer.rs` |
+
+All instances also hold graph state in memory. Writes from the same instance are the only input to that state.
+
+| Memory | Writes of other instances |
+|---|---|
+| Startable set | Other instances publish their moves through `instance_event_batch`. A missed batch or the timer pass every 60 seconds reloads the set from the database. |
+| Dependency graph | Every maintenance pass (at most every 60 seconds) loads the evaluations in `Building` or `Waiting` that the graph does not hold yet. Builds of an evaluation outside the graph read their closure from the database. |
+| Output sizes in the dependency graph | Sizes written or cleared by another instance can stay stale until the evaluation leaves the graph. They only feed scoring estimates. |
 
 ## Batching
 

@@ -16,6 +16,7 @@ use crate::count::clamp_to_u32;
 use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_db::scheduling::dependency_graph_load::{
     load_finished_or_deleted_evaluation_ids, load_in_flight_evaluations,
+    load_missing_in_flight_evaluations,
 };
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
@@ -152,11 +153,14 @@ fn refresh_evaluation_graph(scheduler: &Scheduler) {
         scheduler.db.memory.derivation_dependencies.clone(),
     );
     scheduler.db.shutdown.spawn(async move {
-        if !state.evaluations_loaded {
-            match load_in_flight_evaluations(&db, &graph).await {
-                Ok(()) => state.evaluations_loaded = true,
-                Err(e) => warn!(error = %e, "Failed to load running evaluations into the in-memory dependency graph. The next maintenance run is due in 60 seconds and can retry then. Builds for these evaluations use the database walk in the meantime."),
-            }
+        let loaded = if state.evaluations_loaded {
+            load_missing_in_flight_evaluations(&db, &graph).await
+        } else {
+            load_in_flight_evaluations(&db, &graph).await
+        };
+        match loaded {
+            Ok(()) => state.evaluations_loaded = true,
+            Err(e) => warn!(error = %e, "Failed to load running evaluations into the in-memory dependency graph. The next maintenance run is due in 60 seconds and can retry then. Builds for these evaluations use the database walk in the meantime."),
         }
         match load_finished_or_deleted_evaluation_ids(&db, &graph).await {
             Ok(finished) => {
