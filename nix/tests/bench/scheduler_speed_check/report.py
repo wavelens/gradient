@@ -125,6 +125,14 @@ def heap_memory_lines(measurements):
             f"{memory['heap_bytes_per_derivation']} bytes per derivation from the start of the run"]
 
 
+def upstream_cache_lines(measurements):
+    upstream = measurements.get("upstream_cache")
+    if not upstream:
+        return []
+    return ["upstream cache {requests} requests, {slow} waited 2 s".format(
+        requests=upstream["request_count"], slow=upstream["two_second_delay_count"])]
+
+
 def speed_check_failures(measurements, baseline):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
@@ -159,5 +167,6 @@ def format_speed_summary(measurements, baseline, failures):
     lines += speed_run_table_lines(measurements)
     lines += cache_query_lines(measurements)
     lines += heap_memory_lines(measurements)
+    lines += upstream_cache_lines(measurements)
     lines.append("verdict: " + ("fail: " + "; ".join(failures) if failures else "pass"))
     return "\n".join(lines) + "\n"

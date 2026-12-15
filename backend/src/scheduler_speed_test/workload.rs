@@ -42,10 +42,14 @@ pub(crate) struct ClosureSizeSummary {
     pub max: usize,
 }
 
-struct SeededRandom(u64);
+pub(super) struct SeededRandom(u64);
 
 impl SeededRandom {
-    fn next_below_bound(&mut self, bound: usize) -> usize {
+    pub(super) fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub(super) fn next_below_bound(&mut self, bound: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -122,7 +126,7 @@ fn build_reported_derivation_facts(
 }
 
 pub(crate) fn make_synthetic_derivation_graph(seed: u64, shape: &TestGraphShape) -> SyntheticGraph {
-    let mut random = SeededRandom(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut random = SeededRandom::new(seed);
     let layers = wide_layer_ranges(shape);
     let count = shape.derivation_count;
     let mut derivations: Vec<DiscoveredDerivation> = Vec::with_capacity(count);
