@@ -690,7 +690,7 @@ mod tests {
         let tripped = log_upstream(Some("stale\n")).await;
         let healthy = log_upstream(Some("building\n")).await;
         let id = 25;
-        for _ in 0..3 {
+        for _ in 0..crate::upstream::TRIP_AFTER {
             breakers().record(
                 CacheUpstreamId::new(uuid::Uuid::from_u128(id)),
                 SampleKind::Error,

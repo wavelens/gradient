@@ -412,18 +412,13 @@ async fn pull_upstream_nar_urls(
             .filter(|(h, p)| held_hashes.contains(h.as_str()) && !answered_paths.contains(p))
             .cloned()
             .collect();
-        let targets = parse_requested_store_paths(&unanswered_queries);
-        let outbound_hash_by_local: HashMap<String, String> = targets
-            .iter()
-            .map(|target| {
-                (
-                    target.hash().to_owned(),
-                    mapper.outbound(target).hash().to_string(),
-                )
-            })
-            .collect();
-        let batch =
-            probe_upstreams_and_record_metrics(handles, vec![endpoint], mapper, targets).await;
+        let batch = probe_upstreams_and_record_metrics(
+            handles,
+            vec![endpoint],
+            mapper,
+            parse_requested_store_paths(&unanswered_queries),
+        )
+        .await;
         result.extend(batch.found.into_iter().map(|(hash, found)| {
             restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
         }));
@@ -432,13 +427,6 @@ async fn pull_upstream_nar_urls(
         if missed.is_empty() {
             continue;
         }
-        let outbound_missed: Vec<String> = missed
-            .iter()
-            .filter_map(|hash| outbound_hash_by_local.get(hash).cloned())
-            .collect();
-        handles
-            .upstream_query
-            .invalidate_narinfo_cache(upstream, &outbound_missed);
         if let Err(e) =
             gradient_db::caches::demotion::end_upstream_hold(&handles.db, upstream, Some(&missed))
                 .await
