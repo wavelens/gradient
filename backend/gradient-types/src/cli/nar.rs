@@ -46,12 +46,12 @@ pub struct NarArgs {
 
     /// NAR serving tasks that can run at once per worker connection, bounding memory and
     /// storage fan-out for large batches.
-    #[arg(default_value = "8")]
+    #[arg(default_value = "32")]
     pub max_concurrent_serves: NonZeroUsize,
 
     /// NAR downloads from storage that can run at once across all connections, keeping the
     /// storage near its best total throughput.
-    #[arg(default_value = "16")]
+    #[arg(default_value = "64")]
     pub max_concurrent_downloads: NonZeroUsize,
 
     /// Maximum age in seconds for unfinished uploads. Use the last write as the start of the age.

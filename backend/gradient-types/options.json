@@ -716,7 +716,7 @@
     "env": "GRADIENT_NAR_MAX_CONCURRENT_SERVES",
     "type": "NonZeroUsize",
     "description": "NAR serving tasks that can run at once per worker connection, bounding memory and\nstorage fan-out for large batches.",
-    "default": "8",
+    "default": "32",
     "values": []
   },
   {
@@ -726,7 +726,7 @@
     "env": "GRADIENT_NAR_MAX_CONCURRENT_DOWNLOADS",
     "type": "NonZeroUsize",
     "description": "NAR downloads from storage that can run at once across all connections, keeping the\nstorage near its best total throughput.",
-    "default": "16",
+    "default": "64",
     "values": []
   },
   {
