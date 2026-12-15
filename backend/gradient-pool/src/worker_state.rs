@@ -94,9 +94,6 @@ impl AssignedJob {
 }
 
 pub fn stage_reserves_cpu_cores(job: &AssignedJob) -> bool {
-    if job.waiting_for_input {
-        return false;
-    }
     match job.stage {
         None | Some(BuildStage::Build) => true,
         Some(BuildStage::Prefetch | BuildStage::Upload) => false,

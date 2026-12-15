@@ -409,15 +409,44 @@ impl WorkerPool {
         worker_id: &str,
         now: Instant,
     ) -> Vec<crate::estimate::BuildResourceTimeline> {
+        self.running_build_phase_timelines_except_job(worker_id, now, None)
+    }
+
+    pub fn running_build_phase_timelines_except_job(
+        &self,
+        worker_id: &str,
+        now: Instant,
+        excluded_job_id: Option<&str>,
+    ) -> Vec<crate::estimate::BuildResourceTimeline> {
         let Some(worker) = self.workers.get(worker_id).map(WorkerSlot::shared) else {
             return Vec::new();
         };
         worker
             .assigned_jobs
-            .values()
-            .filter(|job| job.runs_build && crate::worker_state::stage_reserves_cpu_cores(job))
-            .map(|job| job.phase_timeline(now))
+            .iter()
+            .filter(|(id, job)| {
+                excluded_job_id != Some(id.as_str())
+                    && job.runs_build
+                    && crate::worker_state::stage_reserves_cpu_cores(job)
+            })
+            .map(|(_, job)| job.phase_timeline(now))
             .collect()
+    }
+
+    pub fn metrics_without_job(&self, worker_id: &str, job_id: &str) -> Option<WorkerMetricsView> {
+        let metrics = self.metrics_for(worker_id)?;
+        let Some(job) = self
+            .workers
+            .get(worker_id)
+            .and_then(|slot| slot.shared().assigned_jobs.get(job_id))
+        else {
+            return Some(metrics);
+        };
+        let observed_cpu_usage_pct = metrics.cpu_usage_pct;
+        Some(WorkerMetricsView {
+            cpu_usage_pct: observed_cpu_usage_pct,
+            ..remove_build_from_metrics(metrics, job)
+        })
     }
 
     pub fn set_job_predicted_resource_usage(
@@ -714,7 +743,13 @@ impl WorkerPool {
         );
     }
 
-    pub fn assign_slot_only_job(&mut self, worker_id: &str, job_id: &str) {
+    pub fn assign_slot_only_job(
+        &mut self,
+        worker_id: &str,
+        job_id: &str,
+        reserved_ram_mb: u64,
+        reserved_cpu_millicores: u32,
+    ) {
         self.insert_assigned_job(
             worker_id,
             job_id,
@@ -722,9 +757,9 @@ impl WorkerPool {
                 kind: JobKind::Build,
                 runs_build: true,
                 stage: None,
-                reserved_ram_mb: 0,
-                initial_reserved_ram_mb: 0,
-                reserved_cpu_millicores: 0,
+                reserved_ram_mb,
+                initial_reserved_ram_mb: reserved_ram_mb,
+                reserved_cpu_millicores,
                 expected_end: None,
                 build_started_at: None,
                 usage_phases: Vec::new(),
@@ -1927,27 +1962,45 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_job_holds_a_slot_and_reserves_no_cores_and_no_ram() {
+    fn uploading_job_holds_slot_and_reserves_cores_and_ram() {
         let mut pool = pool_with_sixteen_core_worker(32);
         pool.set_job_limit("w1", &JobKind::Build, 128);
         let slots = pool.remaining_capacity("w1", &JobKind::Build);
         let cores = pool.free_build_slots("w1", 1_000);
 
-        pool.assign_slot_only_job("w1", "a");
+        pool.assign_slot_only_job("w1", "a", 2048, 4000);
 
         let worker = pool.workers.get("w1").unwrap().shared();
         assert_eq!(worker.jobs_waiting_for_input(), 1);
         assert_eq!(
             (worker.ram_reserved_mb(), worker.cpu_reserved_millicores()),
-            (0, 0)
+            (2048, 4000)
         );
         assert_eq!(pool.remaining_capacity("w1", &JobKind::Build), slots - 1);
-        assert_eq!(pool.free_build_slots("w1", 1_000), cores);
+        assert_eq!(pool.free_build_slots("w1", 1_000), cores - 4);
+        let without_a = pool.metrics_without_job("w1", "a").unwrap();
+        assert_eq!(
+            (
+                without_a.running_build_millicores,
+                without_a.ram_reserved_mb,
+                without_a.assigned_build_job_count
+            ),
+            (0, 0, 0)
+        );
+        let now = Instant::now();
+        assert_eq!(pool.running_build_phase_timelines("w1", now).len(), 1);
+        assert!(
+            pool.running_build_phase_timelines_except_job("w1", now, Some("a"))
+                .is_empty()
+        );
 
-        assert!(pool.start_waiting_job("w1", "a", 2048, 4000, None));
-        assert!(!pool.start_waiting_job("w1", "a", 2048, 4000, None));
+        assert!(pool.start_waiting_job("w1", "a", 3072, 6000, None));
+        assert!(!pool.start_waiting_job("w1", "a", 3072, 6000, None));
         let worker = pool.workers.get("w1").unwrap().shared();
-        assert_eq!(worker.ram_reserved_mb(), 2048);
+        assert_eq!(
+            (worker.ram_reserved_mb(), worker.cpu_reserved_millicores()),
+            (3072, 6000)
+        );
         assert_eq!(worker.jobs_waiting_for_input(), 0);
     }
 

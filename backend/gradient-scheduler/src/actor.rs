@@ -1100,6 +1100,50 @@ impl SchedulerCore {
         }
     }
 
+    fn worker_can_take_build_ignoring_own_reservation(
+        &self,
+        worker: &str,
+        job_id: &str,
+        job: &PendingJob,
+        instance: &InstanceContext,
+    ) -> bool {
+        let phases = self.pool.running_build_phase_timelines_except_job(
+            worker,
+            Instant::now(),
+            Some(job_id),
+        );
+        let worker_ctx = WorkerContext {
+            metrics: self.pool.metrics_without_job(worker, job_id),
+            ..self.build_worker_score_input(worker, &phases)
+        };
+        self.tracker.job_fits_worker(
+            job,
+            self.pool.worker_local_store_bloom_filter(worker),
+            &worker_ctx,
+            &*self.policy,
+            instance,
+        )
+    }
+
+    fn reserved_ram_and_cpu(
+        &self,
+        worker: &str,
+        job: &PendingJob,
+        ram_need: &gradient_pool::score::RamNeed,
+        outputs_present: bool,
+        instance: &InstanceContext,
+    ) -> (u64, u32) {
+        let reserved_cpu_millicores = if job.is_derivation_build(outputs_present) {
+            self.expected_millicores_on(worker, job)
+        } else {
+            0
+        };
+        (
+            ram_need.reserved_mb(instance.unmeasured_build_ram_mb()),
+            reserved_cpu_millicores,
+        )
+    }
+
     fn worker_can_take_build(
         &self,
         worker: &str,
@@ -1437,8 +1481,20 @@ impl SchedulerCore {
                     uncommitted_input_paths: uncommitted_input_paths.to_vec(),
                 },
             };
+            let (reserved_ram_mb, reserved_cpu_millicores) = self.reserved_ram_and_cpu(
+                &worker,
+                &assignment.pending,
+                &assignment.ram_need,
+                assignment.outputs_present,
+                &self.latest_instance_snapshot,
+            );
             self.transfers.remove_job(&worker, &job_id);
-            self.pool.assign_slot_only_job(&worker, &job_id);
+            self.pool.assign_slot_only_job(
+                &worker,
+                &job_id,
+                reserved_ram_mb,
+                reserved_cpu_millicores,
+            );
             self.uncommitted_assignments.insert(
                 job_id,
                 worker.clone(),
@@ -1477,7 +1533,10 @@ impl SchedulerCore {
             .collect();
         let score_on = |worker: &String| {
             let (authorized, caps) = self.auth_and_caps(worker);
-            if !visible_to(job, &authorized, caps.as_ref()) {
+            if !visible_to(job, &authorized, caps.as_ref())
+                || !self
+                    .worker_can_take_build_ignoring_own_reservation(worker, job_id, job, &instance)
+            {
                 return None;
             }
             let (record, score) = self.tracker.score_job_without_reservation(
@@ -1612,7 +1671,12 @@ impl SchedulerCore {
             return Err(PROJECT_ACCESS_LOST_REASON);
         }
         let instance = Arc::clone(&self.latest_instance_snapshot);
-        if !self.worker_can_take_build(worker, job, &instance) {
+        if !self.worker_can_take_build_ignoring_own_reservation(
+            worker,
+            &waiting.job_id,
+            job,
+            &instance,
+        ) {
             return Err(INSUFFICIENT_CAPACITY_REASON);
         }
         let (mut record, score) = self
@@ -1632,15 +1696,12 @@ impl SchedulerCore {
             .assigned_job(caps.as_ref(), &mut record, None)
             .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
         let ram_need = job.ram_need_with(record.choice, score.outputs_present);
-        let reserved_cpu_millicores = if job.is_derivation_build(score.outputs_present) {
-            self.expected_millicores_on(worker, job)
-        } else {
-            0
-        };
+        let (reserved_ram_mb, reserved_cpu_millicores) =
+            self.reserved_ram_and_cpu(worker, job, &ram_need, score.outputs_present, &instance);
         if !self.pool.start_waiting_job(
             worker,
             &waiting.job_id,
-            ram_need.reserved_mb(instance.unmeasured_build_ram_mb()),
+            reserved_ram_mb,
             reserved_cpu_millicores,
             estimated_end_instant(record.slot_busy_seconds),
         ) {

@@ -2814,6 +2814,13 @@ async fn chain_with_b_building_on(builder: &str, slots: u32) -> UploadingChain {
 }
 
 async fn chain_with_b_building_on_worker_with_three_core_snapshot(builder: &str) -> UploadingChain {
+    chain_with_b_building_with_three_core_snapshot(builder, 2).await
+}
+
+async fn chain_with_b_building_with_three_core_snapshot(
+    builder: &str,
+    slots: u32,
+) -> UploadingChain {
     let evaluation = EvaluationId::now_v7();
     let case = SchedulerCase::start(shape().chain(evaluation)).await;
     let instance = Arc::new(three_core_fleet_average_context());
@@ -2822,7 +2829,14 @@ async fn chain_with_b_building_on_worker_with_three_core_snapshot(builder: &str)
         .cast(crate::actor::SchedulerMsg::UpdateInstanceContext(instance))
         .await
         .expect("the instance context reaches the scheduler");
-    start_b_building_on_worker(case, evaluation, builder, w_all().slots(2).cpus(8), 2).await
+    start_b_building_on_worker(
+        case,
+        evaluation,
+        builder,
+        w_all().slots(slots).cpus(8),
+        slots,
+    )
+    .await
 }
 
 fn three_core_fleet_average_context() -> gradient_pool::score::InstanceContext {
@@ -3179,6 +3193,50 @@ async fn c56_a_commit_without_core_headroom_cancels_it_and_queues_the_build() {
     assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
     assert_eq!(case.dispatched_jobs_of(A).await, vec![]);
     case.check("after the cancel").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c65_an_upload_assigns_no_job_to_a_worker_without_free_cores() {
+    let chain = chain_with_b_building_with_three_core_snapshot(W1, 3).await;
+    let case = &chain.case;
+    case.fill_cores(W1).await;
+    report_b_output(&chain, W1).await;
+
+    assert!(case.process_queued_dispatch(W1).await.is_empty());
+    assert_eq!(case.job_waits_for_input_commit(W1, &chain.a).await, None);
+
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+    assert!(case.pending(&chain.a).await, "A waits in the normal queue");
+    case.check("after the commit").await;
+    chain.case.finish().await;
+}
+
+#[tokio::test]
+async fn c66_commit_succeeds_when_other_work_cannot_take_reserved_cores() {
+    let chain = chain_with_b_building_on_worker_with_three_core_snapshot(W1).await;
+    let case = &chain.case;
+    report_b_output(&chain, W1).await;
+    assert_eq!(case.last_assign_job(W1).await.job_id, chain.a);
+    assert_eq!(
+        case.pool_reserved_cores(W1).await,
+        6,
+        "B builds on 3 cores and A holds 3 more while its input uploads"
+    );
+
+    complete_input_build(&chain, W1).await;
+    case.admit_startable_moves().await;
+
+    assert_eq!(case.last_abort_job_with_reason(W1).await, None);
+    assert_eq!(
+        case.last_inputs_committed(W1)
+            .await
+            .map(|committed| committed.job_id),
+        Some(chain.a.clone())
+    );
+    assert_eq!(case.pool_reserved_cores(W1).await, 3);
+    case.check("after the commit").await;
     chain.case.finish().await;
 }
 
