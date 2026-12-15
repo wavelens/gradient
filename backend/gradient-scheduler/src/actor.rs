@@ -817,9 +817,7 @@ impl SchedulerCore {
         non_draining_workers.sort_unstable();
         self.rebuild_worker_list();
         timer.lap("worker list");
-        for worker in &non_draining_workers {
-            self.update_worker_job_demand(worker);
-        }
+        self.update_worker_job_demand();
         timer.lap("demand");
         if !self.tracker.has_pending() {
             return false;
@@ -862,31 +860,34 @@ impl SchedulerCore {
         version == 0 || version >= gradient_wire::JOB_LIMITS_SINCE
     }
 
-    fn update_worker_job_demand(&mut self, worker: &str) {
-        if !self.worker_supports_v75(worker) {
-            return;
-        }
-        let (authorized, Some(caps)) = self.auth_and_caps(worker) else {
-            return;
-        };
-        let ready_by_kind: Vec<(JobKind, u32)> = [JobKind::Build, JobKind::Flake, JobKind::Exec]
-            .into_iter()
-            .filter(|kind| caps.takes_jobs_of(kind))
-            .map(|kind| {
-                let ready = self.jobs_worker_can_take(worker, &authorized, &caps, &kind);
-                (kind, ready)
+    fn update_worker_job_demand(&mut self) {
+        let core = &*self;
+        let ready_counts: Vec<(String, JobKind, u32)> = core
+            .tracker
+            .schedulable_workers()
+            .iter()
+            .filter(|(worker, _, _)| core.worker_supports_v75(worker))
+            .flat_map(|(worker, authorized, caps)| {
+                [JobKind::Build, JobKind::Flake, JobKind::Exec]
+                    .into_iter()
+                    .filter(|kind| caps.takes_jobs_of(kind))
+                    .map(move |kind| {
+                        let ready = core.jobs_worker_can_take(worker, authorized, caps, &kind);
+                        (worker.clone(), kind, ready)
+                    })
             })
             .collect();
-        let last_sent_by_kind = self
-            .last_sent_ready_counts_by_worker
-            .entry(worker.to_owned())
-            .or_default();
-        for (kind, ready) in ready_by_kind {
-            let last_sent = last_sent_by_kind.entry(kind.clone()).or_default();
+        for (worker, kind, ready) in ready_counts {
+            let last_sent = self
+                .last_sent_ready_counts_by_worker
+                .entry(worker.clone())
+                .or_default()
+                .entry(kind.clone())
+                .or_default();
             if should_send_demand(*last_sent, ready) {
                 *last_sent = ready;
                 self.pool
-                    .signal(worker, SessionSignal::SendJobDemand { kind, ready });
+                    .signal(&worker, SessionSignal::SendJobDemand { kind, ready });
             }
         }
     }
@@ -906,6 +907,7 @@ impl SchedulerCore {
                     .count_ready_cluster_job_members_for_worker(worker, authorized, caps, kind),
             );
         match kind {
+            JobKind::Build if ready == 0 => 0,
             JobKind::Build => {
                 let millicores_per_build =
                     self.default_build_reserved_millicores(worker, &self.latest_instance_snapshot);
@@ -1141,24 +1143,6 @@ impl SchedulerCore {
         (
             ram_need.reserved_mb(instance.unmeasured_build_ram_mb()),
             reserved_cpu_millicores,
-        )
-    }
-
-    fn worker_can_take_build(
-        &self,
-        worker: &str,
-        job: &PendingJob,
-        instance: &InstanceContext,
-    ) -> bool {
-        let phases = self
-            .pool
-            .running_build_phase_timelines(worker, Instant::now());
-        self.tracker.job_fits_worker(
-            job,
-            self.pool.worker_local_store_bloom_filter(worker),
-            &self.build_worker_score_input(worker, &phases),
-            &*self.policy,
-            instance,
         )
     }
 
@@ -2034,12 +2018,15 @@ impl SchedulerCore {
         &self,
     ) -> Vec<(String, ProjectAccess, WorkerCaps)> {
         self.pool
-            .all_workers()
-            .into_iter()
-            .filter(|w| !w.draining)
-            .filter_map(|w| {
-                let (authorized, caps) = self.auth_and_caps(&w.id);
-                caps.map(|caps| (w.id, authorized, caps))
+            .non_draining_worker_ids()
+            .filter_map(|id| {
+                let caps = self.pool.capabilities_without_timelines(id)?;
+                let authorized = self
+                    .pool
+                    .project_access_for_worker_id(id)
+                    .cloned()
+                    .unwrap_or_else(ProjectAccess::no_project_access);
+                Some((id.to_owned(), authorized, caps))
             })
             .collect()
     }
@@ -4767,7 +4754,7 @@ mod tests {
         let instance = InstanceContext::default();
         let can_take = |core: &SchedulerCore, job_id: &str, instance: &InstanceContext| {
             let job = core.tracker.pending_job(job_id).expect("pending");
-            core.worker_can_take_build("w1", job, instance)
+            core.worker_can_take_build_ignoring_own_reservation("w1", job_id, job, instance)
         };
         let small = pending_heavy_build(&mut core, 1_000);
         assert!(can_take(&core, &small, &instance));
