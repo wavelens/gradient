@@ -21,6 +21,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::DbContext;
+use crate::caches::upstream::{UpstreamAccum, upsert_upstream_metrics};
 use crate::store_path_content_variant_trust::reading_subscription;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub struct Traffic {
 pub struct CacheTraffic {
     buckets: Mutex<HashMap<(CacheId, NaiveDateTime), Traffic>>,
     worker_downloads: Mutex<HashMap<(NaiveDateTime, ProjectId, CachedPathId), Traffic>>,
+    upstream_metrics: Mutex<HashMap<(NaiveDateTime, String), UpstreamAccum>>,
 }
 
 impl Traffic {
@@ -73,6 +75,20 @@ impl CacheTraffic {
             .add(bytes);
     }
 
+    pub fn record_upstream_accum(
+        &self,
+        bucket: NaiveDateTime,
+        by_url: HashMap<String, UpstreamAccum>,
+    ) {
+        let mut metrics = self.upstream_metrics.lock();
+        for (url, accum) in by_url {
+            if accum.request_count == 0 {
+                continue;
+            }
+            metrics.entry((bucket, url)).or_default().merge(&accum);
+        }
+    }
+
     pub fn take(&self) -> Vec<(CacheId, NaiveDateTime, Traffic)> {
         let mut buckets = self.buckets.lock();
         buckets
@@ -90,6 +106,14 @@ impl CacheTraffic {
                 .entry(bucket)
                 .or_default()
                 .push((project, content_variant, traffic));
+        }
+        by_bucket
+    }
+
+    pub fn drain_minute_metrics(&self) -> HashMap<NaiveDateTime, HashMap<String, UpstreamAccum>> {
+        let mut by_bucket: HashMap<NaiveDateTime, HashMap<String, UpstreamAccum>> = HashMap::new();
+        for ((bucket, url), accum) in self.upstream_metrics.lock().drain() {
+            by_bucket.entry(bucket).or_default().insert(url, accum);
         }
         by_bucket
     }
@@ -118,6 +142,11 @@ pub async fn flush(ctx: &DbContext, traffic: &CacheTraffic) {
             .await
         {
             warn!(error = %e, "cache metric flush of worker downloads failed");
+        }
+    }
+    for (bucket, by_url) in traffic.drain_minute_metrics() {
+        if let Err(e) = upsert_upstream_metrics(&ctx.worker_db, bucket, &by_url).await {
+            warn!(error = %e, "Failed to flush buffered upstream cache metrics to the database.");
         }
     }
 }

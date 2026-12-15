@@ -442,6 +442,8 @@ pub async fn write_never_copy_outputs(
         .map_err(|e| DbErr::Custom(format!("serialize never-copy narinfo: {e}")))?;
 
     let txn = ctx.worker_db.begin().await?;
+    txn.execute_unprepared("SET LOCAL lock_timeout = '5s'")
+        .await?;
     let mut producers = crate::graph::reachability::lock_producers_of_hashes(&txn, &hashes).await?;
     producers.sort_unstable();
     producers.dedup();
@@ -590,7 +592,9 @@ pub async fn upsert_upstream_metrics<C: ConnectionTrait>(
     accum: &std::collections::HashMap<String, UpstreamAccum>,
 ) -> Result<()> {
     let to_column = |count: i64| i32::try_from(count).unwrap_or(i32::MAX);
-    for (url, a) in accum {
+    let mut ordered: Vec<(&String, &UpstreamAccum)> = accum.iter().collect();
+    ordered.sort_unstable_by_key(|(url, _)| *url);
+    for (url, a) in ordered {
         if a.request_count == 0 {
             continue;
         }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gradient_util::sync::Mutex;
 use sea_orm::ConnectionTrait;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use gradient_db::caches::upstream::{UpstreamAccum, UpstreamEndpoint};
 use gradient_db::caches::upstream_narinfo::{
@@ -53,7 +53,7 @@ pub struct ProbeSample {
     pub kind: SampleKind,
 }
 
-const TRIP_AFTER: u32 = 3;
+const TRIP_AFTER: u32 = 8;
 
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -249,10 +249,14 @@ const PROBE_TIMEOUT_SECS: u64 = 2;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT_SECS);
 const BATCH_WINDOW: usize = 256;
 const PERMIT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_UPSTREAM_NARINFO_CACHE_ENTRIES: usize = 131_072;
+const IN_MEMORY_NARINFO_TTL: Duration = Duration::from_secs(300);
+const NARINFO_FLUSH_BATCH_SIZE: usize = 64;
 
 pub struct ProbeResult {
     pub best: Option<VerifiedPath>,
     pub samples: Vec<ProbeSample>,
+    pub missed_upstreams: Vec<CacheUpstreamId>,
     pub unanswered: Vec<CacheUpstreamId>,
 }
 
@@ -262,6 +266,7 @@ impl ProbeResult {
     fn settle(
         best: Option<VerifiedPath>,
         samples: Vec<ProbeSample>,
+        missed_upstreams: Vec<CacheUpstreamId>,
         tripped: Vec<CacheUpstreamId>,
     ) -> Self {
         let unanswered = if best.is_some() {
@@ -280,7 +285,49 @@ impl ProbeResult {
         Self {
             best,
             samples,
+            missed_upstreams,
             unanswered,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum UpstreamLookup {
+    Hit {
+        store_path: String,
+        cached_path: Box<CachedPath>,
+        narinfo: String,
+    },
+    Miss,
+}
+
+type PendingNarinfoRequests =
+    HashMap<(CacheUpstreamId, String), watch::Receiver<Option<SharedProbeOutcome>>>;
+
+#[derive(Debug, Clone)]
+struct NarInfoCacheEntry {
+    checked_at: Instant,
+    endpoint_url: String,
+    public_key: Option<String>,
+    lookup: UpstreamLookup,
+}
+
+#[derive(Debug, Clone)]
+struct SharedProbeOutcome {
+    latency_ms: f64,
+    kind: SampleKind,
+    hit: Option<(CachedPath, String)>,
+}
+
+struct InFlightSlotGuard {
+    limits: Arc<UpstreamQueryLimits>,
+    key: Option<(CacheUpstreamId, String)>,
+}
+
+impl Drop for InFlightSlotGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.limits.in_flight.lock().remove(&key);
         }
     }
 }
@@ -290,6 +337,9 @@ pub struct UpstreamQueryLimits {
     shared: Arc<Semaphore>,
     mass_query_permits: usize,
     per_upstream: Mutex<HashMap<CacheUpstreamId, Arc<Semaphore>>>,
+    // TODO(#1332): Remove this process-local cache or propagate invalidations from end_cache_hold across server instances before multi-instance HA.
+    narinfo_cache: Mutex<HashMap<(CacheUpstreamId, String), NarInfoCacheEntry>>,
+    in_flight: Mutex<PendingNarinfoRequests>,
 }
 
 impl UpstreamQueryLimits {
@@ -298,6 +348,8 @@ impl UpstreamQueryLimits {
             shared: Arc::new(Semaphore::new(shared_permits)),
             mass_query_permits,
             per_upstream: Mutex::default(),
+            narinfo_cache: Mutex::default(),
+            in_flight: Mutex::default(),
         }
     }
 
@@ -312,16 +364,75 @@ impl UpstreamQueryLimits {
                 .or_insert_with(|| Arc::new(Semaphore::new(self.mass_query_permits))),
         )
     }
+
+    pub fn invalidate_narinfo_cache(&self, upstream: CacheUpstreamId, store_hashes: &[String]) {
+        let mut cache = self.narinfo_cache.lock();
+        for hash in store_hashes {
+            cache.remove(&(upstream, hash.clone()));
+        }
+    }
+
+    fn lookup_cached_narinfo(
+        &self,
+        ep: &UpstreamEndpoint,
+        hash: &str,
+        store_path: &str,
+    ) -> Option<Option<(CachedPath, String)>> {
+        let key = (ep.id, hash.to_owned());
+        let mut cache = self.narinfo_cache.lock();
+        let entry = cache.get(&key)?;
+        let valid = entry.checked_at.elapsed() < IN_MEMORY_NARINFO_TTL
+            && entry.endpoint_url == ep.url.as_str()
+            && entry.public_key == ep.public_key;
+        if !valid {
+            cache.remove(&key);
+            return None;
+        }
+        match &entry.lookup {
+            UpstreamLookup::Hit {
+                store_path: cached_path_name,
+                cached_path,
+                narinfo,
+            } if cached_path_name == store_path => {
+                Some(Some(((**cached_path).clone(), narinfo.clone())))
+            }
+            UpstreamLookup::Hit { .. } => None,
+            UpstreamLookup::Miss => Some(None),
+        }
+    }
+
+    fn store_cached_narinfo(&self, ep: &UpstreamEndpoint, hash: String, lookup: UpstreamLookup) {
+        let mut cache = self.narinfo_cache.lock();
+        if cache.len() >= MAX_UPSTREAM_NARINFO_CACHE_ENTRIES {
+            cache.retain(|_, entry| entry.checked_at.elapsed() < IN_MEMORY_NARINFO_TTL);
+            if cache.len() >= MAX_UPSTREAM_NARINFO_CACHE_ENTRIES {
+                let target = MAX_UPSTREAM_NARINFO_CACHE_ENTRIES * 3 / 4;
+                let drop_count = cache.len().saturating_sub(target);
+                let keys: Vec<_> = cache.keys().take(drop_count).cloned().collect();
+                for key in keys {
+                    cache.remove(&key);
+                }
+            }
+        }
+        cache.insert(
+            (ep.id, hash),
+            NarInfoCacheEntry {
+                checked_at: Instant::now(),
+                endpoint_url: ep.url.as_str().to_owned(),
+                public_key: ep.public_key.clone(),
+                lookup,
+            },
+        );
+    }
 }
 
-async fn probe_one(
+async fn fetch_and_verify_upstream_narinfo(
     http: &HttpClientForUserSuppliedUrls,
     upstream_query_limits: &UpstreamQueryLimits,
     ep: &UpstreamEndpoint,
-    mapper: &StorePathMapper,
     hash: &str,
     store_path: &str,
-) -> (f64, SampleKind, Option<VerifiedPath>) {
+) -> SharedProbeOutcome {
     let permit_wait = Instant::now();
     let _permit = match tokio::time::timeout(
         PERMIT_ACQUIRE_TIMEOUT,
@@ -331,11 +442,11 @@ async fn probe_one(
     {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) | Err(_) => {
-            return (
-                permit_wait.elapsed().as_secs_f64() * 1000.0,
-                SampleKind::Error,
-                None,
-            );
+            return SharedProbeOutcome {
+                latency_ms: permit_wait.elapsed().as_secs_f64() * 1000.0,
+                kind: SampleKind::Error,
+                hit: None,
+            };
         }
     };
     let narinfo_url = ep
@@ -361,31 +472,158 @@ async fn probe_one(
     };
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let out = match resp {
+    let outcome = match resp {
         Some(r) if r.status().is_success() => match read_upstream_narinfo_body(r).await {
-            Some(body) => match verified_narinfo(ep, hash, store_path, &body)
-                .and_then(|cp| inbound_cached_path(mapper, cp).ok())
-            {
-                Some(path) => (
+            Some(body) => match verified_narinfo(ep, hash, store_path, &body) {
+                Some(path) => SharedProbeOutcome {
                     latency_ms,
+                    kind: SampleKind::Hit,
+                    hit: Some((path, body)),
+                },
+                None => SharedProbeOutcome {
+                    latency_ms,
+                    kind: SampleKind::Miss,
+                    hit: None,
+                },
+            },
+            None => SharedProbeOutcome {
+                latency_ms,
+                kind: SampleKind::Error,
+                hit: None,
+            },
+        },
+        Some(r) if r.status() == reqwest::StatusCode::NOT_FOUND => SharedProbeOutcome {
+            latency_ms,
+            kind: SampleKind::Miss,
+            hit: None,
+        },
+        Some(_) | None => SharedProbeOutcome {
+            latency_ms,
+            kind: SampleKind::Error,
+            hit: None,
+        },
+    };
+    breakers().record(ep.id, outcome.kind);
+    outcome
+}
+
+async fn probe_one(
+    http: &HttpClientForUserSuppliedUrls,
+    upstream_query_limits: &Arc<UpstreamQueryLimits>,
+    ep: &UpstreamEndpoint,
+    mapper: &StorePathMapper,
+    hash: &str,
+    store_path: &str,
+) -> (f64, SampleKind, Option<VerifiedPath>, bool) {
+    enum StartOrWait {
+        Start(watch::Sender<Option<SharedProbeOutcome>>),
+        Wait(watch::Receiver<Option<SharedProbeOutcome>>),
+    }
+
+    let key = (ep.id, hash.to_owned());
+    let (outcome, from_cache) = loop {
+        if let Some(cached) = upstream_query_limits.lookup_cached_narinfo(ep, hash, store_path) {
+            return match cached {
+                Some((cp, narinfo)) => match inbound_cached_path(mapper, cp) {
+                    Ok(path) => (
+                        0.0,
+                        SampleKind::Hit,
+                        Some(VerifiedPath {
+                            verified_by: ep.id,
+                            path,
+                            narinfo,
+                        }),
+                        true,
+                    ),
+                    Err(_) => (0.0, SampleKind::Miss, None, true),
+                },
+                None => (0.0, SampleKind::Miss, None, true),
+            };
+        }
+
+        let action = {
+            let mut in_flight = upstream_query_limits.in_flight.lock();
+            if let Some(existing) = in_flight.get(&key) {
+                StartOrWait::Wait(existing.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                in_flight.insert(key.clone(), rx);
+                StartOrWait::Start(tx)
+            }
+        };
+
+        match action {
+            StartOrWait::Start(tx) => {
+                let mut guard = InFlightSlotGuard {
+                    limits: Arc::clone(upstream_query_limits),
+                    key: Some(key.clone()),
+                };
+                let outcome = fetch_and_verify_upstream_narinfo(
+                    http,
+                    upstream_query_limits,
+                    ep,
+                    hash,
+                    store_path,
+                )
+                .await;
+                match outcome.kind {
+                    SampleKind::Hit => {
+                        if let Some((cp, narinfo)) = &outcome.hit {
+                            upstream_query_limits.store_cached_narinfo(
+                                ep,
+                                hash.to_owned(),
+                                UpstreamLookup::Hit {
+                                    store_path: store_path.to_owned(),
+                                    cached_path: Box::new(cp.clone()),
+                                    narinfo: narinfo.clone(),
+                                },
+                            );
+                        }
+                    }
+                    SampleKind::Miss => {
+                        upstream_query_limits.store_cached_narinfo(
+                            ep,
+                            hash.to_owned(),
+                            UpstreamLookup::Miss,
+                        );
+                    }
+                    SampleKind::Error => {}
+                }
+                if let Some(k) = guard.key.take() {
+                    upstream_query_limits.in_flight.lock().remove(&k);
+                }
+                let _ = tx.send(Some(outcome.clone()));
+                break (outcome, false);
+            }
+            StartOrWait::Wait(mut rx) => {
+                if let Ok(guard) = rx.wait_for(Option::is_some).await
+                    && let Some(outcome) = guard.as_ref().cloned()
+                {
+                    break (outcome, true);
+                }
+            }
+        }
+    };
+    match outcome.kind {
+        SampleKind::Hit => match outcome.hit {
+            Some((cp, narinfo)) if cp.path == store_path => match inbound_cached_path(mapper, cp) {
+                Ok(path) => (
+                    outcome.latency_ms,
                     SampleKind::Hit,
                     Some(VerifiedPath {
                         verified_by: ep.id,
                         path,
-                        narinfo: body,
+                        narinfo,
                     }),
+                    from_cache,
                 ),
-                None => (latency_ms, SampleKind::Miss, None),
+                Err(_) => (outcome.latency_ms, SampleKind::Miss, None, from_cache),
             },
-            None => (latency_ms, SampleKind::Error, None),
+            _ => (outcome.latency_ms, SampleKind::Miss, None, from_cache),
         },
-        Some(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
-            (latency_ms, SampleKind::Miss, None)
-        }
-        Some(_) | None => (latency_ms, SampleKind::Error, None),
-    };
-    breakers().record(ep.id, out.1);
-    out
+        SampleKind::Miss => (outcome.latency_ms, SampleKind::Miss, None, from_cache),
+        SampleKind::Error => (outcome.latency_ms, SampleKind::Error, None, from_cache),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -553,6 +791,7 @@ pub async fn lookup_upstream_narinfo(
     let hash = original.hash().to_string();
     let store_path = original.full();
     let mut samples = Vec::new();
+    let mut missed_upstreams = Vec::new();
 
     // A tripped upstream is skipped rather than probed and recorded. Folding a sample never taken
     // would poison the hit rate that the ordering is built on.
@@ -575,34 +814,54 @@ pub async fn lookup_upstream_narinfo(
 
     if should_race(endpoints.len()) {
         use futures::stream::{FuturesUnordered, StreamExt as _};
+        let mut remaining_never_copy = endpoints.iter().filter(|e| e.never_copy_to_cache).count();
         let mut futs: FuturesUnordered<_> = endpoints
             .iter()
             .map(|ep| {
                 let (upstream_query_limits, mapper, hash, path) =
                     (&upstream_query_limits, &mapper, &hash, &store_path);
                 async move {
-                    let (latency, kind, hit) =
+                    let (latency, kind, hit, from_cache) =
                         probe_one(http, upstream_query_limits, ep, mapper, hash, path).await;
-                    (ep, latency, kind, hit)
+                    (ep, latency, kind, hit, from_cache)
                 }
             })
             .collect();
 
         let mut results = Vec::new();
-        while let Some((ep, latency, kind, hit)) = futs.next().await {
-            samples.push(ProbeSample {
-                upstream: ep.id,
-                latency_ms: latency,
-                kind,
-            });
+        let mut have_hit = false;
+        let mut have_never_copy_hit = false;
+        while let Some((ep, latency, kind, hit, from_cache)) = futs.next().await {
+            if ep.never_copy_to_cache {
+                remaining_never_copy = remaining_never_copy.saturating_sub(1);
+            }
+            if !from_cache {
+                samples.push(ProbeSample {
+                    upstream: ep.id,
+                    latency_ms: latency,
+                    kind,
+                });
+            }
+            if kind == SampleKind::Miss {
+                missed_upstreams.push(ep.id);
+            }
+            if hit.is_some() {
+                have_hit = true;
+                if ep.never_copy_to_cache {
+                    have_never_copy_hit = true;
+                }
+            }
             results.push((ep, latency, hit));
+            if have_never_copy_hit || (have_hit && remaining_never_copy == 0) {
+                break;
+            }
         }
 
-        return ProbeResult::settle(select_best_hit(results), samples, tripped);
+        return ProbeResult::settle(select_best_hit(results), samples, missed_upstreams, tripped);
     }
 
     for ep in endpoints.iter() {
-        let (latency, kind, hit) = probe_one(
+        let (latency, kind, hit, from_cache) = probe_one(
             http,
             &upstream_query_limits,
             ep,
@@ -611,17 +870,22 @@ pub async fn lookup_upstream_narinfo(
             &store_path,
         )
         .await;
-        samples.push(ProbeSample {
-            upstream: ep.id,
-            latency_ms: latency,
-            kind,
-        });
+        if !from_cache {
+            samples.push(ProbeSample {
+                upstream: ep.id,
+                latency_ms: latency,
+                kind,
+            });
+        }
+        if kind == SampleKind::Miss {
+            missed_upstreams.push(ep.id);
+        }
         if hit.is_some() {
-            return ProbeResult::settle(hit, samples, tripped);
+            return ProbeResult::settle(hit, samples, missed_upstreams, tripped);
         }
     }
 
-    ProbeResult::settle(None, samples, tripped)
+    ProbeResult::settle(None, samples, missed_upstreams, tripped)
 }
 
 #[derive(Debug, Clone)]
@@ -640,37 +904,35 @@ pub struct BatchProbe {
     pub stats: HashMap<CacheUpstreamId, UpstreamAccum>,
 }
 
-async fn probe_batch(
+async fn probe_window_with_flush<C: ConnectionTrait>(
+    narinfo_save_target: Option<(&C, &HashMap<String, String>)>,
     http: &HttpClientForUserSuppliedUrls,
     mut endpoints: Vec<UpstreamEndpoint>,
     upstream_query_limits: Arc<UpstreamQueryLimits>,
     mapper: StorePathMapper,
     targets: Vec<StorePath>,
-) -> BatchProbe {
+    batch: &mut BatchProbe,
+) {
     use futures::stream::{FuturesUnordered, StreamExt as _};
 
-    let mut batch = BatchProbe::default();
     if targets.is_empty() || endpoints.is_empty() {
-        return batch;
+        return;
     }
 
     order_endpoints(&mut endpoints);
     let endpoints = Arc::new(endpoints);
-
     let mut futs = FuturesUnordered::new();
     let mut iter = targets.into_iter();
     let push = |futs: &mut FuturesUnordered<_>, target: StorePath| {
         let eps = Arc::clone(&endpoints);
-        let upstream_query_limits = Arc::clone(&upstream_query_limits);
+        let limits = Arc::clone(&upstream_query_limits);
         let mapper = mapper.clone();
         futs.push(async move {
             let hash = target.hash().to_owned();
-            let res =
-                lookup_upstream_narinfo(http, eps, upstream_query_limits, mapper, target).await;
+            let res = lookup_upstream_narinfo(http, eps, limits, mapper, target).await;
             (hash, res)
         });
     };
-
     for _ in 0..BATCH_WINDOW {
         match iter.next() {
             Some(target) => push(&mut futs, target),
@@ -678,19 +940,36 @@ async fn probe_batch(
         }
     }
 
+    let mut pending_answers: Vec<StoredNarinfoAnswer> =
+        Vec::with_capacity(NARINFO_FLUSH_BATCH_SIZE);
     while let Some((hash, res)) = futs.next().await {
         fold_samples(&res.samples, &mut batch.stats);
-        let upstream_misses: Vec<CacheUpstreamId> = res
-            .samples
-            .iter()
-            .filter(|s| s.kind == SampleKind::Miss)
-            .map(|s| s.upstream)
-            .collect();
-        if !upstream_misses.is_empty() {
-            batch.upstream_misses.insert(hash.clone(), upstream_misses);
+        let sent_hash = narinfo_save_target.and_then(|(_, hashes)| hashes.get(&hash));
+        if let Some(sent_hash) = sent_hash {
+            for sample in &res.samples {
+                if sample.kind == SampleKind::Miss {
+                    pending_answers.push(StoredNarinfoAnswer {
+                        upstream: sample.upstream,
+                        store_hash: sent_hash.clone(),
+                        narinfo: None,
+                    });
+                }
+            }
+        }
+        if !res.missed_upstreams.is_empty() {
+            batch
+                .upstream_misses
+                .insert(hash.clone(), res.missed_upstreams);
         }
         match res.best {
             Some(found) => {
+                if let Some(sent_hash) = sent_hash {
+                    pending_answers.push(StoredNarinfoAnswer {
+                        upstream: found.verified_by,
+                        store_hash: sent_hash.clone(),
+                        narinfo: Some(found.narinfo.clone()),
+                    });
+                }
                 batch.found.insert(hash, found);
             }
             None if res.unanswered.is_empty() => {
@@ -701,11 +980,42 @@ async fn probe_batch(
             }
         }
 
+        if let Some((db, _)) = narinfo_save_target
+            && pending_answers.len() >= NARINFO_FLUSH_BATCH_SIZE
+        {
+            let flush = std::mem::take(&mut pending_answers);
+            save_narinfo_answers_best_effort(db, &flush).await;
+        }
         if let Some(target) = iter.next() {
             push(&mut futs, target);
         }
     }
+    if let Some((db, _)) = narinfo_save_target
+        && !pending_answers.is_empty()
+    {
+        save_narinfo_answers_best_effort(db, &pending_answers).await;
+    }
+}
 
+#[cfg(test)]
+async fn probe_batch(
+    http: &HttpClientForUserSuppliedUrls,
+    endpoints: Vec<UpstreamEndpoint>,
+    upstream_query_limits: Arc<UpstreamQueryLimits>,
+    mapper: StorePathMapper,
+    targets: Vec<StorePath>,
+) -> BatchProbe {
+    let mut batch = BatchProbe::default();
+    probe_window_with_flush(
+        None::<(&sea_orm::DatabaseConnection, &HashMap<String, String>)>,
+        http,
+        endpoints,
+        upstream_query_limits,
+        mapper,
+        targets,
+        &mut batch,
+    )
+    .await;
     batch
 }
 
@@ -724,14 +1034,37 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
 
     order_endpoints(&mut endpoints);
     let ids: Vec<CacheUpstreamId> = endpoints.iter().map(|e| e.id).collect();
-    let upstream_path_pairs: Vec<(StorePath, OriginalStorePath)> = targets
-        .into_iter()
-        .map(|target| {
-            let original = mapper.outbound(&target);
-            (target, original)
-        })
-        .collect();
-    let sent_hashes: Vec<String> = upstream_path_pairs
+    let mut seen_hashes: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut mem_missed_pairs: Vec<(StorePath, OriginalStorePath)> = Vec::new();
+    for target in targets {
+        if !seen_hashes.insert(target.hash().to_owned()) {
+            continue;
+        }
+        let original = mapper.outbound(&target);
+        if let Some(found) =
+            first_memory_cached_narinfo(&upstream_query_limits, &endpoints, &mapper, &original)
+        {
+            batch.found.insert(target.hash().to_owned(), found);
+        } else if endpoints.iter().all(|ep| {
+            matches!(
+                upstream_query_limits.lookup_cached_narinfo(
+                    ep,
+                    original.hash().as_str(),
+                    &original.full(),
+                ),
+                Some(None)
+            )
+        }) {
+            batch.missed.insert(target.hash().to_owned());
+        } else {
+            mem_missed_pairs.push((target, original));
+        }
+    }
+    if mem_missed_pairs.is_empty() {
+        return batch;
+    }
+
+    let sent_hashes: Vec<String> = mem_missed_pairs
         .iter()
         .map(|(_, original)| original.hash().to_string())
         .collect();
@@ -744,9 +1077,24 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
 
     let mut sent_hash_by_target_hash = HashMap::new();
     let mut uncached_store_paths = Vec::new();
-    for (target, original) in upstream_path_pairs {
+    for (target, original) in mem_missed_pairs {
         let sent_hash = original.hash().to_string();
-        if let Some(found) = first_verified_narinfo(&endpoints, &stored, &mapper, &original) {
+        for ep in &endpoints {
+            if let Some(None) = stored.get(&(ep.id, sent_hash.clone())) {
+                upstream_query_limits.store_cached_narinfo(
+                    ep,
+                    sent_hash.clone(),
+                    UpstreamLookup::Miss,
+                );
+            }
+        }
+        if let Some(found) = first_verified_narinfo(
+            &upstream_query_limits,
+            &endpoints,
+            &stored,
+            &mapper,
+            &original,
+        ) {
             batch.found.insert(target.hash().to_owned(), found);
         } else if ids
             .iter()
@@ -758,44 +1106,52 @@ pub async fn probe_batch_cached<C: ConnectionTrait>(
             uncached_store_paths.push(target);
         }
     }
-
-    let probe_result = probe_batch(
+    probe_window_with_flush(
+        Some((db, &sent_hash_by_target_hash)),
         http,
         endpoints,
         upstream_query_limits,
         mapper,
         uncached_store_paths,
+        &mut batch,
     )
     .await;
-    let hits = probe_result.found.iter().filter_map(|(hash, found)| {
-        Some(StoredNarinfoAnswer {
-            upstream: found.verified_by,
-            store_hash: sent_hash_by_target_hash.get(hash)?.clone(),
-            narinfo: Some(found.narinfo.clone()),
-        })
-    });
-    let misses = probe_result
-        .upstream_misses
-        .iter()
-        .filter_map(|(hash, upstreams)| Some((sent_hash_by_target_hash.get(hash)?, upstreams)))
-        .flat_map(|(sent_hash, upstreams)| {
-            upstreams.iter().map(|&upstream| StoredNarinfoAnswer {
-                upstream,
-                store_hash: sent_hash.clone(),
-                narinfo: None,
-            })
-        });
-    save_narinfo_answers_best_effort(db, &hits.chain(misses).collect::<Vec<_>>()).await;
-
-    batch.found.extend(probe_result.found);
-    batch.missed.extend(probe_result.missed);
-    batch.unanswered = probe_result.unanswered;
-    batch.upstream_misses = probe_result.upstream_misses;
-    batch.stats = probe_result.stats;
     batch
 }
 
+fn first_memory_cached_narinfo(
+    limits: &UpstreamQueryLimits,
+    endpoints: &[UpstreamEndpoint],
+    mapper: &StorePathMapper,
+    original: &OriginalStorePath,
+) -> Option<VerifiedPath> {
+    let hash = original.hash().as_str();
+    let store_path = original.full();
+    for ep in endpoints {
+        match limits.lookup_cached_narinfo(ep, hash, &store_path) {
+            Some(Some((cp, narinfo))) => {
+                if let Ok(path) = inbound_cached_path(mapper, cp) {
+                    return Some(VerifiedPath {
+                        verified_by: ep.id,
+                        path,
+                        narinfo,
+                    });
+                }
+            }
+            Some(None) => continue,
+            None => {
+                if ep.never_copy_to_cache {
+                    return None;
+                }
+                continue;
+            }
+        }
+    }
+    None
+}
+
 fn first_verified_narinfo(
+    limits: &UpstreamQueryLimits,
     endpoints: &[UpstreamEndpoint],
     stored: &HashMap<(CacheUpstreamId, String), Option<String>>,
     mapper: &StorePathMapper,
@@ -813,14 +1169,23 @@ fn first_verified_narinfo(
         let Some(body) = answer.as_deref() else {
             continue;
         };
-        if let Some(path) = verified_narinfo(ep, &hash, &store_path, body)
-            .and_then(|cp| inbound_cached_path(mapper, cp).ok())
-        {
-            return Some(VerifiedPath {
-                verified_by: ep.id,
-                path,
-                narinfo: body.to_owned(),
-            });
+        if let Some(unmapped) = verified_narinfo(ep, &hash, &store_path, body) {
+            limits.store_cached_narinfo(
+                ep,
+                hash.clone(),
+                UpstreamLookup::Hit {
+                    store_path: store_path.clone(),
+                    cached_path: Box::new(unmapped.clone()),
+                    narinfo: body.to_owned(),
+                },
+            );
+            if let Ok(path) = inbound_cached_path(mapper, unmapped) {
+                return Some(VerifiedPath {
+                    verified_by: ep.id,
+                    path,
+                    narinfo: body.to_owned(),
+                });
+            }
         }
     }
     None
@@ -2116,5 +2481,86 @@ mod tests {
         assert_eq!(acc.narinfo_hits, 1);
         assert_eq!(acc.narinfo_misses, 1);
         assert_eq!(acc.latency_ms_sum, 5030.0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_probes_for_same_path_share_one_upstream_request() {
+        let (body, key) = signed_narinfo(SIGNED_PATH);
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(body)
+                    .set_delay(Duration::from_millis(50)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = UpstreamEndpoint {
+            url: server.uri().parse().unwrap(),
+            public_key: Some(key),
+            ..ep(None, None)
+        };
+        let http = http_client_for_user_supplied_urls_allowing_loopback();
+        let limits = Arc::new(UpstreamQueryLimits::new(16, 16));
+        let mapper = StorePathMapper::for_cache(
+            Arc::new(gradient_types::IdentityMapping),
+            gradient_types::ids::CacheId::nil(),
+        );
+        let target = StorePath::parse_stored(SIGNED_PATH).expect("path");
+        let endpoints = Arc::new(vec![endpoint]);
+
+        let results = futures::future::join_all((0..10).map(|_| {
+            lookup_upstream_narinfo(
+                &http,
+                Arc::clone(&endpoints),
+                Arc::clone(&limits),
+                mapper.clone(),
+                target.clone(),
+            )
+        }))
+        .await;
+
+        assert!(results.iter().all(|res| res.best.is_some()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn racing_upstreams_returns_on_first_hit_without_waiting_for_slow_peer() {
+        let (body, key) = signed_narinfo(SIGNED_PATH);
+        let fast_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&fast_server)
+            .await;
+        let slow_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(body)
+                    .set_delay(Duration::from_millis(1200)),
+            )
+            .mount(&slow_server)
+            .await;
+        let fast = UpstreamEndpoint {
+            url: fast_server.uri().parse().unwrap(),
+            public_key: Some(key.clone()),
+            ..ep(None, None)
+        };
+        let slow = UpstreamEndpoint {
+            url: slow_server.uri().parse().unwrap(),
+            public_key: Some(key),
+            ..ep(None, None)
+        };
+
+        let started = Instant::now();
+        let res = lookup(vec![fast.clone(), slow]).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.best.expect("fast hit").verified_by, fast.id);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "raced lookup waited for slow upstream: {elapsed:?}"
+        );
     }
 }
