@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gradient_secret::SecretString;
@@ -33,16 +34,19 @@ pub fn init_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-fn rustls_root_store() -> rustls::RootCertStore {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    roots
+fn rustls_root_store() -> &'static Arc<rustls::RootCertStore> {
+    static ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+    ROOT_STORE.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        Arc::new(roots)
+    })
 }
 
 fn rustls_config(alpn: &[&[u8]]) -> rustls::ClientConfig {
     init_crypto_provider();
     let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls_root_store())
+        .with_root_certificates(Arc::clone(rustls_root_store()))
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
 
@@ -215,6 +219,28 @@ impl std::fmt::Debug for HttpUpstreamCredential {
     }
 }
 
+const HTTP_CLIENT_COUNT: usize = 4;
+
+#[derive(Clone)]
+struct ClientPool {
+    clients: Arc<[reqwest::Client]>,
+    next: Arc<AtomicUsize>,
+}
+
+impl ClientPool {
+    fn new(clients: Vec<reqwest::Client>) -> Self {
+        Self {
+            clients: Arc::from(clients),
+            next: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn next(&self) -> &reqwest::Client {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+        &self.clients[index]
+    }
+}
+
 /// All connections to URLs from project members go through the admin allowlist. Host names pass
 /// through a filter in the resolver. Checks at request time and at redirect time target IP
 /// literals. reqwest doesn't resolve an IP literal.
@@ -222,9 +248,9 @@ impl std::fmt::Debug for HttpUpstreamCredential {
 pub struct HttpClientForUserSuppliedUrls {
     allowlist: Arc<UserUrlDestinationAllowlist>,
     api: reqwest::Client,
-    negotiated_download: reqwest::Client,
+    negotiated_download: ClientPool,
     http1_download: reqwest::Client,
-    http2_download: reqwest::Client,
+    http2_download: ClientPool,
     git_smart_http_client: reqwest::Client,
 }
 
@@ -244,47 +270,62 @@ impl HttpClientForUserSuppliedUrls {
                 .dns_resolver(DestinationRuleDnsResolver(Arc::clone(&allowlist)))
                 .no_proxy()
         };
-        let download =
-            |protocol: HttpProtocolSelection, idle: Duration, redirect_hosts: RedirectHostScope| {
-                let builder = filtered(idle_timed_download_builder(idle)).redirect(
-                    download_redirect_policy_refusing_long_downgrade_or_disallowed_hops(
-                        Arc::clone(&allowlist),
-                        redirect_hosts,
-                    ),
-                );
-                match protocol {
-                    HttpProtocolSelection::Negotiated => builder,
-                    HttpProtocolSelection::Http1Only => builder
-                        .use_preconfigured_tls(rustls_config(&[b"http/1.1"]))
-                        .http1_only(),
-                    HttpProtocolSelection::Http2PriorKnowledge => builder
-                        .use_preconfigured_tls(rustls_config(&[b"h2"]))
-                        .http2_prior_knowledge(),
-                }
-                .build()
+        let download = |protocol: HttpProtocolSelection,
+                        tls: Option<rustls::ClientConfig>,
+                        idle: Duration,
+                        redirect_hosts: RedirectHostScope| {
+            let builder = filtered(idle_timed_download_builder(idle)).redirect(
+                download_redirect_policy_refusing_long_downgrade_or_disallowed_hops(
+                    Arc::clone(&allowlist),
+                    redirect_hosts,
+                ),
+            );
+            let builder = match tls {
+                Some(tls) => builder.use_preconfigured_tls(tls),
+                None => builder,
             };
+            match protocol {
+                HttpProtocolSelection::Negotiated => builder,
+                HttpProtocolSelection::Http1Only => builder.http1_only(),
+                HttpProtocolSelection::Http2PriorKnowledge => builder.http2_prior_knowledge(),
+            }
+            .build()
+        };
+        let download_pool = |protocol: HttpProtocolSelection, tls: rustls::ClientConfig| {
+            let clients = (0..HTTP_CLIENT_COUNT)
+                .map(|_| {
+                    download(
+                        protocol,
+                        Some(tls.clone()),
+                        DEFAULT_TIMEOUT,
+                        RedirectHostScope::AnyHostInAllowlist,
+                    )
+                })
+                .collect::<reqwest::Result<Vec<_>>>()?;
+            Ok::<_, reqwest::Error>(ClientPool::new(clients))
+        };
 
         Ok(Self {
             api: filtered(client_builder())
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
-            negotiated_download: download(
+            negotiated_download: download_pool(
                 HttpProtocolSelection::Negotiated,
-                DEFAULT_TIMEOUT,
-                RedirectHostScope::AnyHostInAllowlist,
+                rustls_config(NEGOTIATED),
             )?,
             http1_download: download(
                 HttpProtocolSelection::Http1Only,
+                Some(rustls_config(&[b"http/1.1"])),
                 DEFAULT_TIMEOUT,
                 RedirectHostScope::AnyHostInAllowlist,
             )?,
-            http2_download: download(
+            http2_download: download_pool(
                 HttpProtocolSelection::Http2PriorKnowledge,
-                DEFAULT_TIMEOUT,
-                RedirectHostScope::AnyHostInAllowlist,
+                rustls_config(&[b"h2"]),
             )?,
             git_smart_http_client: download(
                 HttpProtocolSelection::Negotiated,
+                None,
                 GIT_SERVER_CONNECT_AND_READ_IDLE_TIMEOUT,
                 RedirectHostScope::StayOnFirstRequestedHost,
             )?,
@@ -315,9 +356,9 @@ impl HttpClientForUserSuppliedUrls {
         credential: Option<&HttpUpstreamCredential>,
     ) -> Result<reqwest::RequestBuilder, DestinationUrlRejectedError> {
         let client = match protocol {
-            HttpProtocolSelection::Negotiated => &self.negotiated_download,
+            HttpProtocolSelection::Negotiated => self.negotiated_download.next(),
             HttpProtocolSelection::Http1Only => &self.http1_download,
-            HttpProtocolSelection::Http2PriorKnowledge => &self.http2_download,
+            HttpProtocolSelection::Http2PriorKnowledge => self.http2_download.next(),
         };
         self.check_url_against_allowlist_and_build_request_with_optional_credential(
             client,
@@ -332,7 +373,7 @@ impl HttpClientForUserSuppliedUrls {
         url: &str,
     ) -> Result<reqwest::RequestBuilder, DestinationUrlRejectedError> {
         self.check_url_against_allowlist_and_build_request_with_optional_credential(
-            &self.negotiated_download,
+            self.negotiated_download.next(),
             reqwest::Method::HEAD,
             url,
             None,

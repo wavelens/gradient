@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gradient_types::{CacheUpstreamId, now};
@@ -76,9 +76,9 @@ pub async fn store_upstream_narinfo_answers<C: ConnectionTrait>(
     db: &C,
     answers: &[StoredNarinfoAnswer],
 ) -> Result<(), DbErr> {
-    let latest: HashMap<(CacheUpstreamId, &str), &Option<String>> = answers
+    let latest: BTreeMap<(uuid::Uuid, &str), &Option<String>> = answers
         .iter()
-        .map(|a| ((a.upstream, a.store_hash.as_str()), &a.narinfo))
+        .map(|a| ((a.upstream.into_inner(), a.store_hash.as_str()), &a.narinfo))
         .collect();
     if latest.is_empty() {
         return Ok(());
@@ -88,7 +88,7 @@ pub async fn store_upstream_narinfo_answers<C: ConnectionTrait>(
     let mut hashes = Vec::with_capacity(latest.len());
     let mut bodies = Vec::with_capacity(latest.len());
     for ((upstream, hash), narinfo) in latest {
-        upstreams.push(upstream.into_inner());
+        upstreams.push(upstream);
         hashes.push(hash.to_owned());
         bodies.push(narinfo.clone().unwrap_or_default());
     }

@@ -339,9 +339,11 @@ pub async fn end_upstream_hold(
     upstream: gradient_types::CacheUpstreamId,
     store_hashes: Option<&[String]>,
 ) -> Result<(), sea_orm::DbErr> {
-    use sea_orm::TransactionTrait;
+    use sea_orm::{ConnectionTrait as _, TransactionTrait};
 
     let txn = ctx.worker_db.begin().await?;
+    txn.execute_unprepared("SET LOCAL lock_timeout = '5s'")
+        .await?;
     let transitions = end_cache_hold(&txn, upstream, store_hashes).await?;
     txn.commit().await?;
     crate::status::emit_transition_effects(ctx, &transitions).await
