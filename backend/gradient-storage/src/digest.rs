@@ -159,21 +159,28 @@ impl ServerComputedNarAndCompressedFileHashesAndSizes {
     }
 }
 
-pub async fn compress_nar_and_compute_hashes_and_sizes(
+pub fn compress_nar_and_compute_hashes_and_sizes(
     nar: &[u8],
     claimed_store_path_references: &[String],
     uploaded: UploadedStorePathAndContentAddress<'_>,
 ) -> Result<(Vec<u8>, ServerComputedNarAndCompressedFileHashesAndSizes), VerifyError> {
+    let mut verifier = NarDigestVerifier::new(claimed_store_path_references, Some(uploaded))?;
+    verifier.feed(nar);
+    let (nar_hash, nar_size, server_computed_store_path) = verifier.verify_nar(None)?;
     let compressed =
         zstd::encode_all(nar, NAR_ZSTD_LEVEL).map_err(|e| VerifyError::Store(e.into()))?;
-    let hashes = verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
-        nar,
-        &compressed,
-        claimed_store_path_references,
-        Some(uploaded),
-    )
-    .await?;
-    Ok((compressed, hashes))
+    let file_hash = normalize_nar_hash(&file_hash_sri(&compressed));
+    let file_size = compressed.len() as u64;
+    Ok((
+        compressed,
+        ServerComputedNarAndCompressedFileHashesAndSizes {
+            file_hash,
+            file_size,
+            nar_hash,
+            nar_size,
+            server_computed_store_path,
+        },
+    ))
 }
 
 #[cfg(feature = "testing")]
@@ -213,6 +220,7 @@ pub fn compress_nar_bytes_as_two_zstd_frames_and_verify_hashes_and_sizes(
     .expect("Honest claims pass the verifier")
 }
 
+#[cfg(feature = "testing")]
 async fn verify_server_hashes_and_sizes_for_in_memory_nar_and_compressed_bytes(
     nar: &[u8],
     compressed: &[u8],
@@ -583,29 +591,107 @@ fn normalize_client_hash_or_reject_if_not_sha256(claimed: &str) -> Result<String
     Ok(normalized)
 }
 
+struct NarDigestVerifier<'a> {
+    nar_hash: Context,
+    nar_size: u64,
+    claimed_store_path_references: &'a [String],
+    reference_scanner: NarReferenceHashPartScanner<'a>,
+    content_address_check: Option<(
+        UploadedStorePathAndContentAddress<'a>,
+        ContentAddressMethodAlgorithm,
+        ContentAddressHashInput,
+    )>,
+}
+
+impl<'a> NarDigestVerifier<'a> {
+    fn new(
+        claimed_store_path_references: &'a [String],
+        uploaded: Option<UploadedStorePathAndContentAddress<'a>>,
+    ) -> Result<Self, VerifyError> {
+        let reference_scanner = NarReferenceHashPartScanner::new(claimed_store_path_references)?;
+        let content_address_check = match uploaded {
+            Some(uploaded) => uploaded
+                .content_address_method_and_hash_algorithm_to_check()?
+                .map(|method_algorithm| {
+                    (
+                        uploaded,
+                        method_algorithm,
+                        ContentAddressHashInput::from_content_address_method_and_hash_algorithm(
+                            method_algorithm,
+                        ),
+                    )
+                }),
+            None => None,
+        };
+        Ok(Self {
+            nar_hash: Context::new(Algorithm::SHA256),
+            nar_size: 0,
+            claimed_store_path_references,
+            reference_scanner,
+            content_address_check,
+        })
+    }
+
+    fn nar_size(&self) -> u64 {
+        self.nar_size
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        self.nar_size += chunk.len() as u64;
+        self.nar_hash.update(chunk);
+        self.reference_scanner
+            .feed_next_decoded_nar_bytes_chunk(chunk);
+        if let Some((_, _, hash_input)) = &mut self.content_address_check {
+            hash_input.feed(chunk);
+        }
+    }
+
+    fn verify_nar(
+        self,
+        claimed_nar: Option<(&str, u64)>,
+    ) -> Result<(String, u64, bool), VerifyError> {
+        if let Some((_, expected_nar_size)) = claimed_nar
+            && self.nar_size != expected_nar_size
+        {
+            return Err(VerifyError::DecodedNarSizeDiffersFromClaimedNarSize {
+                expected: expected_nar_size,
+                actual: self.nar_size,
+            });
+        }
+        let nar_hash = finish_sha256_context_to_nix32_string(self.nar_hash)?;
+        if let Some((expected_nar_hash, _)) = claimed_nar
+            && nar_hash != expected_nar_hash
+        {
+            return Err(VerifyError::DecodedNarHashMismatch {
+                expected: expected_nar_hash.to_owned(),
+                computed: nar_hash,
+            });
+        }
+        self.reference_scanner
+            .finish_scan_and_error_on_first_unseen_reference_hash_part()?;
+        let server_computed_store_path = self.content_address_check.is_some();
+        if let Some((uploaded, method_algorithm, hash_input)) = self.content_address_check {
+            verify_content_address_and_uploaded_store_path(
+                &uploaded,
+                method_algorithm,
+                hash_input.finish(),
+                self.claimed_store_path_references,
+            )?;
+        }
+        Ok((nar_hash, self.nar_size, server_computed_store_path))
+    }
+}
+
 pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead + Unpin>(
     compressed: R,
     claimed: &ClientClaimedNarUploadHashesAndSizes<'_>,
 ) -> Result<ServerComputedNarAndCompressedFileHashesAndSizes, VerifyError> {
     let claimed_file_hash = normalize_client_hash_or_reject_if_not_sha256(claimed.file_hash)?;
     let claimed_nar_hash = normalize_client_hash_or_reject_if_not_sha256(claimed.nar_hash)?;
-    let mut reference_scanner =
-        NarReferenceHashPartScanner::new(claimed.claimed_store_path_references)?;
-    let mut content_address_check = match claimed.uploaded_nar_with_stated_content_address_to_check
-    {
-        Some(uploaded) => uploaded
-            .content_address_method_and_hash_algorithm_to_check()?
-            .map(|method_algorithm| {
-                (
-                    uploaded,
-                    method_algorithm,
-                    ContentAddressHashInput::from_content_address_method_and_hash_algorithm(
-                        method_algorithm,
-                    ),
-                )
-            }),
-        None => None,
-    };
+    let mut verifier = NarDigestVerifier::new(
+        claimed.claimed_store_path_references,
+        claimed.uploaded_nar_with_stated_content_address_to_check,
+    )?;
 
     let mut decoder = ZstdDecoder::new(BufReader::new(
         Sha256AndByteCountReaderWithClaimedSizeLimit {
@@ -617,8 +703,6 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         },
     ));
     decoder.multiple_members(true);
-    let mut nar_hash = Context::new(Algorithm::SHA256);
-    let mut nar_size: u64 = 0;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = match decoder.read(&mut buf).await {
@@ -639,17 +723,12 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
         if n == 0 {
             break;
         }
-        nar_size += n as u64;
-        if nar_size > claimed.nar_size {
+        if verifier.nar_size().saturating_add(n as u64) > claimed.nar_size {
             return Err(VerifyError::DecodedNarLargerThanClaimedNarSize {
                 limit: claimed.nar_size,
             });
         }
-        nar_hash.update(&buf[..n]);
-        reference_scanner.feed_next_decoded_nar_bytes_chunk(&buf[..n]);
-        if let Some((_, _, hash_input)) = &mut content_address_check {
-            hash_input.feed(&buf[..n]);
-        }
+        verifier.feed(&buf[..n]);
     }
 
     let compressed = decoder.into_inner().into_inner();
@@ -666,29 +745,8 @@ pub async fn verify_zstd_nar_stream_sha256_and_sizes_against_claims<R: AsyncRead
             computed: file_hash,
         });
     }
-    if nar_size != claimed.nar_size {
-        return Err(VerifyError::DecodedNarSizeDiffersFromClaimedNarSize {
-            expected: claimed.nar_size,
-            actual: nar_size,
-        });
-    }
-    let nar_hash = finish_sha256_context_to_nix32_string(nar_hash)?;
-    if nar_hash != claimed_nar_hash {
-        return Err(VerifyError::DecodedNarHashMismatch {
-            expected: claimed_nar_hash,
-            computed: nar_hash,
-        });
-    }
-    reference_scanner.finish_scan_and_error_on_first_unseen_reference_hash_part()?;
-    let server_computed_store_path = content_address_check.is_some();
-    if let Some((uploaded, method_algorithm, hash_input)) = content_address_check {
-        verify_content_address_and_uploaded_store_path(
-            &uploaded,
-            method_algorithm,
-            hash_input.finish(),
-            claimed.claimed_store_path_references,
-        )?;
-    }
+    let (nar_hash, nar_size, server_computed_store_path) =
+        verifier.verify_nar(Some((&claimed_nar_hash, claimed.nar_size)))?;
 
     Ok(ServerComputedNarAndCompressedFileHashesAndSizes {
         file_hash,
@@ -1036,7 +1094,6 @@ mod tests {
                 content_address: Some(ca),
             },
         )
-        .await
         .unwrap();
 
         assert_eq!(

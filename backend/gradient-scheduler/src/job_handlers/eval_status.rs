@@ -5,6 +5,7 @@
  */
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use futures::StreamExt as _;
@@ -14,8 +15,10 @@ use gradient_db::store_path_content_variant_trust::find_worker_credentials_for_p
 use gradient_entity::cached_path::join_sorted_deduplicated_references_with_spaces;
 use gradient_entity::evaluation::EvaluationStatus;
 use gradient_storage::{
-    UploadedStorePathAndContentAddress, compress_nar_and_compute_hashes_and_sizes,
+    ServerComputedNarAndCompressedFileHashesAndSizes, UploadedStorePathAndContentAddress,
+    compress_nar_and_compute_hashes_and_sizes, file_hash_sri,
 };
+use gradient_util::nix_hash::normalize_nar_hash;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::{debug, warn};
 
@@ -40,6 +43,80 @@ use crate::actor::SchedulerMsg;
 use crate::jobs::{PendingEvalJob, PendingJob};
 
 const MAX_CONCURRENT_INLINE_DRV_STORES: usize = 16;
+
+enum InlineCommitSource {
+    Existing(CachedPathId),
+    Compressed {
+        compressed: Vec<u8>,
+        hashes: ServerComputedNarAndCompressedFileHashesAndSizes,
+    },
+}
+
+fn verify_and_compress_drv_bytes(
+    mapper: &StorePathMapper,
+    verified_cached_paths_by_store_path_hash: &HashMap<String, Vec<MCachedPath>>,
+    drv_path: &str,
+    drv_bytes: &[u8],
+) -> Result<(
+    StorePathVerifiedDerivationRecord,
+    StorePath,
+    Vec<String>,
+    String,
+    InlineCommitSource,
+)> {
+    let (record, nar) =
+        verify_inline_derivation_nar_against_store_path(mapper, drv_path, drv_bytes)?;
+    let stored = StorePath::parse_stored(drv_path)?;
+    let derivation = record.to_discovered_derivation();
+    let stored_reference_paths = derivation
+        .dependencies
+        .iter()
+        .chain(&derivation.input_sources)
+        .map(|path| StorePath::parse_stored(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mapped_stored_reference_basenames: Vec<String> =
+        stored_reference_paths.iter().map(StorePath::base).collect();
+    let content_address = record.text_content_address();
+    let ca = content_address.to_string();
+    let references_text =
+        join_sorted_deduplicated_references_with_spaces(&mapped_stored_reference_basenames);
+    let nar_hash = normalize_nar_hash(&file_hash_sri(&nar));
+    let source = match verified_cached_paths_by_store_path_hash
+        .get(stored.hash())
+        .into_iter()
+        .flatten()
+        .find(|cached_path| {
+            cached_path.is_server_verified_and_matches_nar_hash_references_text_and_content_address(
+                &nar_hash,
+                &references_text,
+                Some(&ca),
+            )
+        }) {
+        Some(cached_path) => InlineCommitSource::Existing(cached_path.id),
+        None => {
+            let client_ref_basenames: Vec<String> = stored_reference_paths
+                .iter()
+                .map(|path| mapper.outbound(path).base())
+                .collect();
+            let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
+                &nar,
+                &client_ref_basenames,
+                UploadedStorePathAndContentAddress {
+                    store_path: record.original_client_derivation_store_path(),
+                    content_address: Some(content_address),
+                },
+            )?;
+            InlineCommitSource::Compressed { compressed, hashes }
+        }
+    };
+    Ok((
+        record,
+        stored,
+        mapped_stored_reference_basenames,
+        ca,
+        source,
+    ))
+}
 
 fn not_uploaded_or_mismatching(path: &str) -> String {
     format!("derivation file {path} was not uploaded or does not match its path")
@@ -397,40 +474,46 @@ impl Scheduler {
                         .to_owned()
                 })?;
             let evaluation_worker = &evaluation_worker;
-            let verified_cached_paths_by_store_path_hash = &self
-                .load_cached_paths_by_hash(&inline_drv_derivations)
-                .await
-                .map_err(|error| {
-                    warn!(%project, error = format!("{error:#}"), "Failed to look up the stored copies of the derivation files sent inside the evaluation result");
-                    "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
-                })?;
+            let verified_cached_paths_by_store_path_hash = Arc::new(
+                self.load_cached_paths_by_hash(&inline_drv_derivations)
+                    .await
+                    .map_err(|error| {
+                        warn!(%project, error = format!("{error:#}"), "Failed to look up the stored copies of the derivation files sent inside the evaluation result");
+                        "The server can't look up the stored derivation files in the database. The server log records the cause. Run the evaluation again.".to_owned()
+                    })?,
+            );
             let verified_inline_drv_nar_commits = futures::stream::iter(inline_drv_derivations)
-                .map(|reported| async move {
-                    let drv_bytes = reported.drv_bytes.as_deref().unwrap_or_default();
-                    match self
-                        .verify_derivation_and_store_nar(
-                            mapper,
-                            evaluation_worker,
-                            verified_cached_paths_by_store_path_hash,
-                            &reported.drv_path,
-                            drv_bytes,
-                        )
-                        .await
-                    {
-                        Ok((record, commit)) => Ok((
-                            EvaluationBatchDerivation {
-                                store_path_verified_derivation_record: record,
-                                attr: reported.attr,
-                                ifd: reported.ifd,
-                                licenses: reported.licenses,
-                                exec: reported.exec,
-                                closure_checked_hash_modulo: None,
-                            },
-                            commit,
-                        )),
-                        Err(error) => {
-                            warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify or store the derivation file sent inside the evaluation result");
-                            Err(not_uploaded_or_mismatching(&reported.drv_path))
+                .map(|mut reported| {
+                    let mapper = mapper.clone();
+                    let verified_cached_paths_by_store_path_hash =
+                        Arc::clone(&verified_cached_paths_by_store_path_hash);
+                    async move {
+                        let drv_bytes = reported.drv_bytes.take().unwrap_or_default();
+                        match self
+                            .verify_derivation_and_store_nar(
+                                mapper,
+                                evaluation_worker,
+                                verified_cached_paths_by_store_path_hash,
+                                reported.drv_path.clone(),
+                                drv_bytes,
+                            )
+                            .await
+                        {
+                            Ok((record, commit)) => Ok((
+                                EvaluationBatchDerivation {
+                                    store_path_verified_derivation_record: record,
+                                    attr: reported.attr,
+                                    ifd: reported.ifd,
+                                    licenses: reported.licenses,
+                                    exec: reported.exec,
+                                    closure_checked_hash_modulo: None,
+                                },
+                                commit,
+                            )),
+                            Err(error) => {
+                                warn!(%project, drv_path = %reported.drv_path, error = format!("{error:#}"), "Failed to verify or store the derivation file sent inside the evaluation result");
+                                Err(not_uploaded_or_mismatching(&reported.drv_path))
+                            }
                         }
                     }
                 })
@@ -474,58 +557,30 @@ impl Scheduler {
 
     async fn verify_derivation_and_store_nar(
         &self,
-        mapper: &StorePathMapper,
+        mapper: StorePathMapper,
         evaluation_worker: &StoredContentProducer,
-        verified_cached_paths_by_store_path_hash: &HashMap<String, Vec<MCachedPath>>,
-        drv_path: &str,
-        drv_bytes: &[u8],
+        verified_cached_paths_by_store_path_hash: Arc<HashMap<String, Vec<MCachedPath>>>,
+        drv_path: String,
+        drv_bytes: Vec<u8>,
     ) -> Result<(StorePathVerifiedDerivationRecord, NarCommit)> {
-        let (record, nar) =
-            verify_inline_derivation_nar_against_store_path(mapper, drv_path, drv_bytes)?;
-        let stored = StorePath::parse_stored(drv_path)?;
-        let derivation = record.to_discovered_derivation();
-        let stored_reference_paths = derivation
-            .dependencies
-            .iter()
-            .chain(&derivation.input_sources)
-            .map(|path| StorePath::parse_stored(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mapped_stored_reference_basenames: Vec<String> =
-            stored_reference_paths.iter().map(StorePath::base).collect();
-        let client_ref_basenames: Vec<String> = stored_reference_paths
-            .iter()
-            .map(|path| mapper.outbound(path).base())
-            .collect();
-        let content_address = record.text_content_address();
-        let (compressed, hashes) = compress_nar_and_compute_hashes_and_sizes(
-            &nar,
-            &client_ref_basenames,
-            UploadedStorePathAndContentAddress {
-                store_path: record.original_client_derivation_store_path(),
-                content_address: Some(content_address),
-            },
-        )
-        .await?;
-        let ca = content_address.to_string();
-        let references_text =
-            join_sorted_deduplicated_references_with_spaces(&mapped_stored_reference_basenames);
-        let verified_cached_path = verified_cached_paths_by_store_path_hash
-            .get(stored.hash())
-            .into_iter()
-            .flatten()
-            .find(|cached_path| {
-                cached_path
-                    .is_server_verified_and_matches_nar_hash_references_text_and_content_address(
-                        hashes.nar_hash(),
-                        &references_text,
-                        Some(&ca),
-                    )
-            });
-        let content = match verified_cached_path {
-            Some(cached_path) => {
-                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path.id)
+        let (record, stored, mapped_stored_reference_basenames, ca, source) =
+            tokio::task::spawn_blocking(move || {
+                verify_and_compress_drv_bytes(
+                    &mapper,
+                    &verified_cached_paths_by_store_path_hash,
+                    &drv_path,
+                    &drv_bytes,
+                )
+            })
+            .await
+            .context(
+                "A background task failed before it returned a result. The failure happened during verification and compression of a derivation file that came inline.",
+            )??;
+        let content = match source {
+            InlineCommitSource::Existing(cached_path_id) => {
+                NarCommitContent::ExistingServerVerifiedCachedPathId(cached_path_id)
             }
-            None => {
+            InlineCommitSource::Compressed { compressed, hashes } => {
                 let key = hashes.object_storage_key_for_store_path_hash_and_compressed_file_sha256(
                     stored.hash(),
                 );
