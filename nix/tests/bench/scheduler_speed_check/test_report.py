@@ -66,7 +66,8 @@ def measurements(wall_ms=1000, builds=20_000):
             "max_cache_queries_in_flight": 640,
             "heap_memory": {"heap_bytes_before_run": 512 * 1048576,
                                 "peak_server_heap_bytes": 512 * 1048576 + 2048 * builds,
-                                "heap_bytes_per_derivation": 2048}}
+                                "heap_bytes_per_derivation": 2048},
+            "upstream_cache": {"request_count": 900, "two_second_delay_count": 9}}
 
 
 def cache_query_summary(queries, paths, found, failed=0, answered=None):
@@ -240,6 +241,11 @@ class ReportTest(unittest.TestCase):
         self.assertIn("peak of the server heap 551 MiB, 2048 bytes per derivation from the start of the run",
                       format_speed_summary(run, baseline(), []))
         self.assertIn("2048 bytes per", page.render_speed_check_page(run, baseline(), []))
+
+    def test_summary_and_page_show_upstream_cache_requests(self):
+        run = measurements()
+        self.assertIn("upstream cache 900 requests, 9 waited 2 s", format_speed_summary(run, baseline(), []))
+        self.assertIn("handled 900 requests", page.render_speed_check_page(run, baseline(), []))
 
 
 class CompareSpeedRunsTest(unittest.TestCase):

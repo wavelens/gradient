@@ -323,6 +323,13 @@ pub(crate) struct SpeedTestMeasurements {
     pub cache_queries: BTreeMap<QueryPathSet, CacheQueryKindSummary>,
     pub max_cache_queries_in_flight: usize,
     pub heap_memory: HeapMeasurement,
+    pub upstream_cache: FakeUpstreamCacheCounts,
+}
+
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub(crate) struct FakeUpstreamCacheCounts {
+    pub request_count: u64,
+    pub two_second_delay_count: u64,
 }
 
 pub(crate) fn build_graph_measurement(
@@ -1089,8 +1096,13 @@ mod tests {
                 "unblock_measurements",
                 "cache_queries",
                 "max_cache_queries_in_flight",
-                "heap_memory"
+                "heap_memory",
+                "upstream_cache"
             ])
+        );
+        assert_eq!(
+            keys(&json["upstream_cache"]),
+            BTreeSet::from(["request_count", "two_second_delay_count"])
         );
         assert_eq!(
             keys(&json["heap_memory"]),

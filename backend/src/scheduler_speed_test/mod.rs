@@ -5,6 +5,7 @@
  */
 
 mod evaluation;
+mod fake_binary_cache;
 mod measurement;
 mod server;
 mod server_heap_allocator;
@@ -131,6 +132,7 @@ mod tests {
         let direct = &cache_queries[&QueryPathSet::DirectInputs];
         assert_eq!(direct.failed_queries, 0);
         assert_eq!(direct.found_paths, direct.paths);
+        assert!(server.upstream_cache.counts().request_count > 0);
         assert_eq!(
             count_completed_derivation_builds(&server.db.connection(), eval.evaluation)
                 .await
@@ -433,6 +435,7 @@ mod tests {
                 peak_server_heap_bytes,
                 graph.derivations.len(),
             ),
+            upstream_cache: server.upstream_cache.counts(),
         }
     }
 }

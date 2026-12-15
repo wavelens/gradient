@@ -122,6 +122,17 @@ def heap_memory_paragraph(measurements):
     return f"<p>{escape(text)}</p>"
 
 
+def upstream_cache_paragraph(measurements):
+    upstream = measurements.get("upstream_cache")
+    if not upstream:
+        return ""
+    text = ("The upstream cache handled {requests} requests. {slow} of these requests waited 2 seconds. All requests "
+            "get a 404 from the fake upstream after 100-200 ms. Requests wait 2 seconds in about 1 case out of 100. "
+            "That wait equals the server's probe timeout.").format(
+                requests=upstream["request_count"], slow=upstream["two_second_delay_count"])
+    return f"<p>{escape(text)}</p>"
+
+
 def render_speed_check_page(measurements, baseline, failures):
     verdict = "Failed: " + escape("; ".join(failures)) if failures else "Passed"
     top = measurements["top_statements"]
@@ -134,6 +145,7 @@ def render_speed_check_page(measurements, baseline, failures):
         f"{measurements['steady_builds_per_second']:.1f} builds per second in the steady phase.</p>"
         f"<p>{graph_statistics_paragraph(measurements)}</p>"
         f"{heap_memory_paragraph(measurements)}"
+        f"{upstream_cache_paragraph(measurements)}"
         f'<h2>Distance from optimal</h2><div class="card">{phase_speed_distance_table(measurements)}</div>'
         f'<h2>Counts</h2><div class="card">{counts_table(measurements, baseline)}</div>'
         f"{cache_query_section(measurements)}"

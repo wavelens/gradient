@@ -11,14 +11,16 @@ use std::time::Duration;
 
 use anyhow::Context;
 use gradient_core::ServerState;
+use gradient_entity::cache_upstream::CacheUpstreamKind;
 use gradient_entity::evaluation::EvaluationStatus;
+use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_entity::worker_registration;
 use gradient_fixtures::database::TestDatabase;
 use gradient_fixtures::shape::shape;
 use gradient_graph::{Graph, testing};
 use gradient_scheduler::Scheduler;
 use gradient_test_support::state::TestState;
-use gradient_types::ids::{CacheId, EvaluationId, ProjectId};
+use gradient_types::ids::{CacheId, CacheUpstreamId, EvaluationId, ProjectId};
 use gradient_types::secret::SecretString;
 use gradient_wire::messages::GradientCapabilities;
 use gradient_worker_client::testing::PeerSpec;
@@ -28,6 +30,7 @@ use sha2::Digest;
 use tempfile::{NamedTempFile, TempDir};
 
 use super::evaluation::TransactionCountingConnection;
+use super::fake_binary_cache::FakeCacheServer;
 use super::server_heap_allocator::{ServerRuntime, build_counted_runtime};
 
 pub(crate) const SIMULATED_WORKER_COUNT: usize = 16;
@@ -48,23 +51,26 @@ pub(crate) struct SpeedTestServer {
     cache_signing_key_secret_file: NamedTempFile,
     nar_upload_dir: TempDir,
     runtime: ServerRuntime,
+    pub upstream_cache: FakeCacheServer,
 }
 
 impl SpeedTestServer {
     pub async fn start() -> anyhow::Result<Self> {
+        let upstream_cache = FakeCacheServer::start().await?;
         let runtime = build_counted_runtime()?;
         let mut server = runtime
             .handle()
-            .spawn(Self::start_on_current_runtime())
+            .spawn(Self::start_on_current_runtime(upstream_cache))
             .await??;
         server.runtime = runtime;
         Ok(server)
     }
 
-    async fn start_on_current_runtime() -> anyhow::Result<Self> {
+    async fn start_on_current_runtime(upstream_cache: FakeCacheServer) -> anyhow::Result<Self> {
         let (cache_signing_key_secret_file, secret_path) = testing::secret_file();
         let evaluation = EvaluationId::now_v7();
-        let db = seed_scheduler_test_database(evaluation, &secret_path).await?;
+        let db =
+            seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url).await?;
         let project = db.project_of(evaluation).await;
         let nar_upload_dir = TempDir::new()?;
         let state = TestState::new()
@@ -76,7 +82,10 @@ impl SpeedTestServer {
                 cli.proto.max_connections =
                     NonZeroUsize::new(4 * SIMULATED_WORKER_COUNT).expect("non-zero");
             })
-            .config(|config| config.proto.discoverable = true)
+            .config(|config| {
+                config.proto.discoverable = true;
+                config.outbound.allowed_non_public_network_targets = vec!["127.0.0.0/8".into()];
+            })
             .nar_storage(gradient_storage::NarStore::local(nar_upload_dir.path())?)
             .graph(Graph::new())
             .build();
@@ -92,6 +101,7 @@ impl SpeedTestServer {
             cache_signing_key_secret_file,
             nar_upload_dir,
             runtime: ServerRuntime::default(),
+            upstream_cache,
         })
     }
 
@@ -128,6 +138,7 @@ impl SpeedTestServer {
 async fn seed_scheduler_test_database(
     evaluation: EvaluationId,
     secret_path: &str,
+    upstream_cache_url: &str,
 ) -> anyhow::Result<TestDatabase> {
     let mut seeded = shape()
         .evaluation(evaluation)
@@ -135,6 +146,14 @@ async fn seed_scheduler_test_database(
         .repository("https://example.invalid/repo")
         .into_cache(CacheId::now_v7())
         .keyed(testing::signing_key(secret_path))
+        .upstream(
+            CacheUpstreamId::now_v7(),
+            upstream_cache_url,
+            "fake-upstream-1:key",
+            CacheUpstreamKind::Http,
+            CacheSubscriptionMode::ReadOnly,
+            true,
+        )
         .worker_registration(EVAL_WORKER_ID);
     for index in 0..SIMULATED_WORKER_COUNT {
         seeded = seeded.worker_registration(&build_worker_id(index));
