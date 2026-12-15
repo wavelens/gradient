@@ -17,6 +17,7 @@ pub const GRADIENT_CI_URL: &str = "https://servers.gradient.ci";
 pub const GRADIENT_CI_PROTO_URL: &str = "wss://servers.gradient.ci/proto";
 
 pub const NAR_CHUNK_BYTES_RANGE: RangeInclusive<u64> = 4 * 1024..=4 * 1024 * 1024;
+pub const EVAL_CHUNK_BYTES_RANGE: RangeInclusive<u64> = 4 * 1024..=4 * 1024 * 1024;
 
 /// `builtin:*` derivations like `builtin:fetchurl` are fetching rather than building. Any
 /// worker can run them.

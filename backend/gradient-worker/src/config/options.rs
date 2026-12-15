@@ -296,6 +296,13 @@ pub struct EvalArgs {
     /// Subprocesses leave the pool largest first while the total exceeds the ceiling.
     /// Conflicts with {option}`services.gradient.worker.system.minFreeRamMb`.
     pub max_memory: Option<NonZeroU64>,
+
+    /// Maximum encoded size in bytes for each outbound batch of EvalResult messages, from 4 KiB to 4 MiB. EvalResult batches carry discovered derivations and inline .drv files up to this limit. Derivations with a .drv file larger than this limit use the normal path for NAR uploads instead of inline in EvalResult. Smaller chunks can prevent a bulk evaluation report from delaying control traffic on slow or high-latency links.
+    #[arg(
+        value_parser = clap::value_parser!(u64).range(gradient_types::EVAL_CHUNK_BYTES_RANGE),
+        default_value_t = 512 * 1024,
+    )]
+    pub chunk_bytes: u64,
 }
 
 #[config_group("build", env = "worker_build")]

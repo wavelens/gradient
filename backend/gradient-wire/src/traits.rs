@@ -83,6 +83,10 @@ pub trait JobReporter: Send + Sync {
 
     fn should_push_drv_files(&self) -> bool;
 
+    fn eval_result_batch_byte_limit(&self) -> usize {
+        crate::constants::BULK_CHUNK_SIZE
+    }
+
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()>;
 
     async fn pull_paths(&self, paths: Vec<String>) -> Result<()>;

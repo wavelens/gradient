@@ -131,6 +131,14 @@ impl WireMessage for ClientMessage {
                 | ClientMessage::LogChunk { .. }
                 | ClientMessage::JobCompleted { .. }
                 | ClientMessage::JobFailed { .. }
+                | ClientMessage::JobUpdate {
+                    update: crate::types::JobUpdateKind::EvalResult { .. },
+                    ..
+                }
+                | ClientMessage::EvalShardRequest {
+                    finished: Some(_),
+                    ..
+                }
         )
     }
 }
@@ -1001,6 +1009,51 @@ mod tests {
                 spans: Vec::new(),
                 elapsed_ms: 0,
                 metrics: None,
+            }
+            .is_bulk()
+        );
+    }
+
+    #[test]
+    fn eval_result_and_finished_shard_request_ride_bulk_lane() {
+        assert!(
+            ClientMessage::JobUpdate {
+                job_id: "eval:1".into(),
+                assignment_id: "dispatch-1".into(),
+                update: crate::types::JobUpdateKind::EvalResult {
+                    derivations: Vec::new(),
+                    warnings: Vec::new(),
+                    errors: Vec::new(),
+                },
+            }
+            .is_bulk()
+        );
+        assert!(
+            !ClientMessage::JobUpdate {
+                job_id: "eval:1".into(),
+                assignment_id: "dispatch-1".into(),
+                update: crate::types::JobUpdateKind::EvaluatingDerivations,
+            }
+            .is_bulk()
+        );
+        assert!(
+            ClientMessage::EvalShardRequest {
+                job_id: "eval:1".into(),
+                have_source: true,
+                finished: Some(crate::types::FinishedShard {
+                    id: "shard:1".into(),
+                    deferred: Vec::new(),
+                }),
+                held: Vec::new(),
+            }
+            .is_bulk()
+        );
+        assert!(
+            !ClientMessage::EvalShardRequest {
+                job_id: "eval:1".into(),
+                have_source: true,
+                finished: None,
+                held: Vec::new(),
             }
             .is_bulk()
         );

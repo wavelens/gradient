@@ -9,26 +9,47 @@ use std::mem;
 use std::time::Duration;
 
 use gradient_wire::codec;
-use gradient_wire::messages::{DiscoveredDerivation, MAX_PROTO_BATCH_BYTES, PROTO_VERSIONS};
+use gradient_wire::constants::BULK_CHUNK_SIZE;
+use gradient_wire::messages::{DiscoveredDerivation, PROTO_VERSIONS};
+use gradient_wire::session::frame::MAX_PROTO_MESSAGE_SIZE;
 use tokio::time::Instant;
 
 pub(super) const EVAL_BATCH_SIZE: usize = 500;
-pub(super) const EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE: usize = MAX_PROTO_BATCH_BYTES;
+pub(super) const DEFAULT_MAX_BATCH_BYTES: usize = BULK_CHUNK_SIZE;
 pub(super) const EVAL_RESULT_BATCH_MAX_AGE: Duration = Duration::from_secs(5);
+
+const _: () =
+    assert!(*gradient_types::EVAL_CHUNK_BYTES_RANGE.end() * 2 <= MAX_PROTO_MESSAGE_SIZE as u64);
 
 pub(super) fn discovered_derivation_encoded_size(derivation: &DiscoveredDerivation) -> usize {
     codec::to_bytes(derivation, *PROTO_VERSIONS.end()).map_or(0, |bytes| bytes.len())
 }
 
-#[derive(Default)]
 struct ReportBatchCutter {
     report_batches_ready_to_send: Vec<Vec<DiscoveredDerivation>>,
     report_batch_being_filled: Vec<DiscoveredDerivation>,
     encoded_byte_size_of_batch_being_filled: usize,
+    max_batch_bytes: usize,
     batch_being_filled_opened_at: Option<Instant>,
 }
 
+impl Default for ReportBatchCutter {
+    fn default() -> Self {
+        Self::with_eval_result_byte_limit(DEFAULT_MAX_BATCH_BYTES)
+    }
+}
+
 impl ReportBatchCutter {
+    fn with_eval_result_byte_limit(max_batch_bytes: usize) -> Self {
+        Self {
+            report_batches_ready_to_send: Vec::new(),
+            report_batch_being_filled: Vec::new(),
+            encoded_byte_size_of_batch_being_filled: 0,
+            max_batch_bytes,
+            batch_being_filled_opened_at: None,
+        }
+    }
+
     fn send_time_of_batch_being_filled(&self) -> Option<Instant> {
         self.batch_being_filled_opened_at
             .map(|opened_at| opened_at + EVAL_RESULT_BATCH_MAX_AGE)
@@ -41,7 +62,7 @@ impl ReportBatchCutter {
         let encoded_record_size = discovered_derivation_encoded_size(&record);
         if !self.report_batch_being_filled.is_empty()
             && self.encoded_byte_size_of_batch_being_filled + encoded_record_size
-                > EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE
+                > self.max_batch_bytes
         {
             self.move_current_report_batch_to_ready_batches();
         }
@@ -50,8 +71,7 @@ impl ReportBatchCutter {
         self.report_batch_being_filled.push(record);
         self.encoded_byte_size_of_batch_being_filled += encoded_record_size;
         if self.report_batch_being_filled.len() >= EVAL_BATCH_SIZE
-            || self.encoded_byte_size_of_batch_being_filled
-                >= EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE
+            || self.encoded_byte_size_of_batch_being_filled >= self.max_batch_bytes
         {
             self.move_current_report_batch_to_ready_batches();
         }
@@ -98,6 +118,15 @@ pub(super) struct DerivationRecordsWaitingForInputs {
 }
 
 impl DerivationRecordsWaitingForInputs {
+    pub(super) fn with_eval_result_byte_limit(max_batch_bytes: usize) -> Self {
+        Self {
+            released_record_batch_cutter: ReportBatchCutter::with_eval_result_byte_limit(
+                max_batch_bytes,
+            ),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn add_derivation_record_or_hold_until_inputs_reported(
         &mut self,
         record: DiscoveredDerivation,
@@ -569,6 +598,35 @@ mod tests {
                 derivation_paths_of_report_batch_records_in_order(&by_age.batches),
                 derivation_paths_of_report_batch_records_in_order(&by_size.batches),
                 "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_eval_result_byte_limit_splits_batches_below_default() {
+        let byte_limit = 4 * 1024;
+        let mut waiting =
+            DerivationRecordsWaitingForInputs::with_eval_result_byte_limit(byte_limit);
+        for n in 0..100 {
+            let mut record = make_discovered_derivation_with_drv_path_and_input_derivation_paths(
+                &format!("/nix/store/{n:032}-pkg.drv"),
+                &[],
+            );
+            record.drv_bytes = Some(vec![b'a'; 1024]);
+            waiting.add_derivation_record_or_hold_until_inputs_reported(record);
+        }
+        let mut batches = waiting.take_report_batches_ready_to_send();
+        batches.extend(waiting.take_remaining_report_batches());
+        assert!(batches.len() > 20);
+        for pair in batches.windows(2) {
+            let size: usize = pair[0].iter().map(discovered_derivation_encoded_size).sum();
+            assert!(
+                size <= byte_limit,
+                "batch size {size} exceeded {byte_limit}"
+            );
+            assert!(
+                size + discovered_derivation_encoded_size(&pair[1][0]) > byte_limit,
+                "batch closed early at {size} bytes"
             );
         }
     }
