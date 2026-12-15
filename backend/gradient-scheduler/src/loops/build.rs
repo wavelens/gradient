@@ -72,31 +72,58 @@ pub(crate) async fn build_kick_pass(scheduler: &Scheduler) {
     settle_import_waits(scheduler).await;
 }
 
+async fn measure_pass_part<T>(stats: &MinuteStats, part: &str, work: impl Future<Output = T>) -> T {
+    let started = Instant::now();
+    let output = work.await;
+    record_pass_duration(stats, part, started);
+    output
+}
+
 pub(crate) async fn build_timer_pass(scheduler: &Arc<Scheduler>, resync: bool) {
+    let stats = scheduler.minute_stats;
     // `rescore_count` is an anti-starvation timeout measured in dispatch intervals. Only the timer
     // may advance it, since kicks can fire many times per interval.
-    let _ = scheduler
-        .call(|reply| SchedulerMsg::BumpRescore { reply })
-        .await;
+    let _ = measure_pass_part(
+        stats,
+        "timer.bump_rescore",
+        scheduler.call(|reply| SchedulerMsg::BumpRescore { reply }),
+    )
+    .await;
 
-    if let Err(e) = admit_startable_moves(scheduler).await {
+    if let Err(e) = measure_pass_part(stats, "timer.admit", admit_startable_moves(scheduler)).await
+    {
         error!(error = %e, "startable-set admission error");
     }
-    if resync && let Err(e) = resync_startable_set(scheduler).await {
+    if resync
+        && let Err(e) =
+            measure_pass_part(stats, "timer.resync", resync_startable_set(scheduler)).await
+    {
         error!(error = %e, "startable-set resync error");
     }
     refresh_evaluation_graph(scheduler);
     if scheduler.scoring.policy.uses_history() {
-        reestimate_pending(scheduler).await;
+        measure_pass_part(stats, "timer.reestimate", reestimate_pending(scheduler)).await;
     }
-    rerank_changed_evaluations(scheduler).await;
+    measure_pass_part(stats, "timer.rerank", rerank_changed_evaluations(scheduler)).await;
     spawn_critical_path_refresh(scheduler, resync);
-    settle_input_waits(scheduler).await;
-    if let Err(e) = scheduler.refresh_waiting_state().await {
+    measure_pass_part(stats, "timer.input_waits", settle_input_waits(scheduler)).await;
+    if let Err(e) = measure_pass_part(
+        stats,
+        "timer.waiting_state",
+        scheduler.refresh_waiting_state(),
+    )
+    .await
+    {
         error!(error = %e, "refresh_waiting_state in dispatch loop failed");
     }
-    settle_import_waits(scheduler).await;
-    if let Err(e) = crate::waiting_state::recover_drv_stuck_evals(scheduler).await {
+    measure_pass_part(stats, "timer.import_waits", settle_import_waits(scheduler)).await;
+    if let Err(e) = measure_pass_part(
+        stats,
+        "timer.stuck_evaluations",
+        crate::waiting_state::recover_drv_stuck_evals(scheduler),
+    )
+    .await
+    {
         error!(error = %e, "recover_drv_stuck_evals in dispatch loop failed");
     }
 
