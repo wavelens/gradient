@@ -15,12 +15,15 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use gradient_wire::Rejection;
-use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
+use gradient_wire::messages::{
+    CACHE_QUERY_BUDGET, ClientMessage, GradientCapabilities, ServerMessage,
+};
 use gradient_wire::session::frame::ProtoReader;
 use gradient_wire::session::handshake as handshake_fsm;
 
 use super::SessionHandles;
 use super::cache::{path_in_cache, query_for_cache};
+use super::inbound::CACHE_REPLY_SEND_RESERVE;
 use super::nar_serve::{ServeSlot, serve_nar_request};
 use super::socket::{
     HANDSHAKE_TIMEOUT, ProtoSocket, ProtoWriter, recv_client_msg, send_server_msg,
@@ -100,11 +103,41 @@ impl CacheSession {
                 mode,
                 ..
             } => {
-                let cached = query_for_cache(&self.handles, cache_id, &paths, mode).await;
-                let status = ServerMessage::CacheStatus { query_id, cached };
-                send_server_msg(&self.writer, &outbound_message(status, &self.mapper))
-                    .await
-                    .is_ok()
+                let total_deadline = tokio::time::Instant::now() + CACHE_QUERY_BUDGET;
+                let work_deadline = total_deadline
+                    .checked_sub(CACHE_REPLY_SEND_RESERVE)
+                    .unwrap_or(total_deadline);
+                let reply = match tokio::time::timeout_at(work_deadline, async {
+                    let _permit = Arc::clone(&self.handles.cache_query_tasks)
+                        .acquire_owned()
+                        .await
+                        .ok()?;
+                    Some(query_for_cache(&self.handles, cache_id, &paths, mode).await)
+                })
+                .await
+                {
+                    Ok(Some(cached)) => ServerMessage::CacheStatus { query_id, cached },
+                    _ => {
+                        warn!(
+                            %cache_id,
+                            %query_id,
+                            budget_secs = CACHE_QUERY_BUDGET.as_secs(),
+                            "CacheQuery exceeded the server budget on the cache session. Reply with CacheError."
+                        );
+                        ServerMessage::CacheError {
+                            query_id,
+                            message: "cache query exceeded server budget".to_owned(),
+                        }
+                    }
+                };
+                matches!(
+                    tokio::time::timeout_at(
+                        total_deadline,
+                        send_server_msg(&self.writer, &outbound_message(reply, &self.mapper)),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
             }
             ClientMessage::NarRequest { job_id, paths } => self.serve_nars(job_id, paths).await,
             _ => true,

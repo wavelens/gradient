@@ -702,6 +702,7 @@ mod serve_nar_tests {
             CacheQueryJob {
                 project: readers.project_a,
                 content_variant_reader: reader,
+                mapper: None,
             },
             std::slice::from_ref(&store_path),
             &[],
@@ -944,6 +945,7 @@ mod serve_nar_tests {
                 CacheQueryJob {
                     project: fixture.project_without_signing_cache_id_with_job_on_shared_build,
                     content_variant_reader: reader,
+                    mapper: None,
                 },
                 &requested_store_paths,
                 &[],

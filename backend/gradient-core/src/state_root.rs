@@ -53,6 +53,7 @@ pub struct InstanceMemory {
     pub manifest_state: ManifestStateStore,
     pub pending_credentials: PendingCredentialsStore,
     pub upstream_query: Arc<UpstreamQueryLimits>,
+    pub cache_query_tasks: Arc<Semaphore>,
     pub nar_downloads: Arc<Semaphore>,
     pub upload_admission: Arc<gradient_storage::admission::UploadAdmission>,
     pub verified_drv_cache: Arc<VerifiedDerivationCache>,
