@@ -59,7 +59,20 @@ def measurements(wall_ms=1000, builds=20_000):
                                                                                 "max_value": 200.0}},
             "transaction_measurements": {"writer_ms": builds * 1.0, "record_transaction_count": 1,
                                          "max_transaction_ms": 300.0, "last_record_finished_ms": 400},
-            "max_builds_in_progress": 2048}
+            "max_builds_in_progress": 2048,
+            "cache_queries": {"direct_inputs": cache_query_summary(builds, 5 * builds, 5 * builds),
+                              "input_closure": cache_query_summary(builds // 16, 900 * (builds // 16),
+                                                                    900 * (builds // 16))},
+            "max_cache_queries_in_flight": 640,
+            "heap_memory": {"heap_bytes_before_run": 512 * 1048576,
+                                "peak_server_heap_bytes": 512 * 1048576 + 2048 * builds,
+                                "heap_bytes_per_derivation": 2048}}
+
+
+def cache_query_summary(queries, paths, found, failed=0, answered=None):
+    return {"queries": queries, "paths": paths, "answered_paths": paths if answered is None else answered,
+            "found_paths": found, "failed_queries": failed,
+            "latency_ms": {"median": 4.0, "percentile_95": 12.5, "max_value": 80.0}}
 
 
 def passing_run(builds):
@@ -185,6 +198,49 @@ class ReportTest(unittest.TestCase):
         self.assertRegex(summary, r"startup +1000 +0 +0\.0 +- +- +- +- +-")
         self.assertIn("admission ms per admitted build", summary)
 
+    def test_an_answered_query_missing_a_path_fails(self):
+        run = measurements()
+        run["cache_queries"]["direct_inputs"] = cache_query_summary(10, 50, 39, failed=2, answered=40)
+        failures = speed_check_failures(run, baseline())
+        self.assertEqual(len(failures), 1)
+        self.assertIn("39 of 40 paths", failures[0])
+
+    def test_failed_queries_alone_do_not_fail(self):
+        run = measurements()
+        run["cache_queries"]["direct_inputs"] = cache_query_summary(10, 50, 40, failed=2, answered=40)
+        self.assertEqual(speed_check_failures(run, baseline()), [])
+
+    def test_a_run_without_cache_queries_still_reports(self):
+        run = measurements()
+        del run["cache_queries"], run["max_cache_queries_in_flight"]
+        self.assertEqual(speed_check_failures(run, baseline()), [])
+        self.assertNotIn("Cache queries during the run", page.render_speed_check_page(run, baseline(), []))
+
+    def test_summary_and_page_show_cache_query_latency(self):
+        run = measurements()
+        summary = format_speed_summary(run, baseline(), [])
+        self.assertIn("cache queries direct_inputs: 20000 queries, 100000 paths, 100000 found, 0 failed, "
+                      "p50 4.0 ms, p95 12.5 ms, max 80.0 ms", summary)
+        self.assertIn("cache queries in flight at most: 640", summary)
+        html = page.render_speed_check_page(run, baseline(), [])
+        for expected in ["Cache queries during the run", "input_closure", "900.0", "12.5", "At most 640"]:
+            self.assertIn(expected, html)
+
+    def test_page_lists_the_slowest_timer_step_first(self):
+        run = measurements()
+        parts = run["phase_measurements"]["wide"]["pass_ms_by_part"]
+        parts["timer.admit"] = metric(30.0, max_value=20.0)
+        parts["timer.rerank"] = metric(90.0, max_value=70.0)
+        html = page.render_speed_check_page(run, baseline(), [])
+        self.assertIn("Timer pass steps", html)
+        self.assertLess(html.index("timer.rerank"), html.index("timer.admit"))
+
+    def test_summary_and_page_show_server_heap_per_derivation(self):
+        run = measurements()
+        self.assertIn("peak of the server heap 551 MiB, 2048 bytes per derivation from the start of the run",
+                      format_speed_summary(run, baseline(), []))
+        self.assertIn("2048 bytes per", page.render_speed_check_page(run, baseline(), []))
+
 
 class CompareSpeedRunsTest(unittest.TestCase):
     def test_compare_flags_a_statement_whose_buffers_per_call_grow_tenfold(self):
@@ -200,6 +256,16 @@ class CompareSpeedRunsTest(unittest.TestCase):
         self.assertEqual(code, 0, lines)
         self.assertTrue(any(line.startswith("2000-20000 c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
 
+    def test_compare_fails_more_than_three_kilobytes_of_memory_per_derivation(self):
+        large = passing_run(20_000)
+        large["heap_memory"]["heap_bytes_per_derivation"] = 3073
+        code, lines = compare(passing_run(2_000), large)
+        self.assertEqual(code, 1)
+        self.assertIn("2000-20000 g FAIL 3073 3072 server heap bytes per derivation", lines)
+        del large["heap_memory"]
+        _, lines = compare(passing_run(2_000), large)
+        self.assertIn("2000-20000 g FAIL none 3072 server heap bytes per derivation", lines)
+
     def test_compare_fails_below_one_hundred_builds_per_second(self):
         large = passing_run(20_000)
         large["phase_measurements"]["wide"]["builds_per_second"] = 28.9
@@ -211,7 +277,7 @@ class CompareSpeedRunsTest(unittest.TestCase):
         _, lines = compare(passing_run(2_000), passing_run(20_000))
         self.assertTrue(all(line.startswith("2000-20000 ") for line in lines), lines)
         self.assertEqual(sorted({line.split()[1] for line in lines}),
-                         ["a", "b1", "b2", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f"])
+                         ["a", "b1", "b2", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f", "g"])
 
     def test_per_build_values_divide_phase_sums(self):
         wide = phase(100, writer_ms_per_build=8.0)
@@ -309,7 +375,7 @@ class CompareSpeedRunsTest(unittest.TestCase):
         self.assertEqual(code, 0, lines)
         self.assertTrue(all(line.startswith("20000-100000 ") for line in lines), lines)
         self.assertEqual(sorted({line.split()[1] for line in lines}),
-                         ["b1", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f"])
+                         ["b1", "c1", "c2", "c3", "c4", "d1", "e1", "e2", "f", "g"])
         self.assertTrue(any(line.startswith("20000-100000 c1 PASS 1.00 1.25 graph writer") for line in lines), lines)
 
         slow_wide = passing_run(100_000)

@@ -28,6 +28,7 @@ use sha2::Digest;
 use tempfile::{NamedTempFile, TempDir};
 
 use super::evaluation::TransactionCountingConnection;
+use super::server_heap_allocator::{ServerRuntime, build_counted_runtime};
 
 pub(crate) const SIMULATED_WORKER_COUNT: usize = 16;
 const TEST_WORKER_TOKEN: &str = "scheduler-speed-test-worker-token";
@@ -46,10 +47,21 @@ pub(crate) struct SpeedTestServer {
     project: ProjectId,
     cache_signing_key_secret_file: NamedTempFile,
     nar_upload_dir: TempDir,
+    runtime: ServerRuntime,
 }
 
 impl SpeedTestServer {
     pub async fn start() -> anyhow::Result<Self> {
+        let runtime = build_counted_runtime()?;
+        let mut server = runtime
+            .handle()
+            .spawn(Self::start_on_current_runtime())
+            .await??;
+        server.runtime = runtime;
+        Ok(server)
+    }
+
+    async fn start_on_current_runtime() -> anyhow::Result<Self> {
         let (cache_signing_key_secret_file, secret_path) = testing::secret_file();
         let evaluation = EvaluationId::now_v7();
         let db = seed_scheduler_test_database(evaluation, &secret_path).await?;
@@ -79,6 +91,7 @@ impl SpeedTestServer {
             project,
             cache_signing_key_secret_file,
             nar_upload_dir,
+            runtime: ServerRuntime::default(),
         })
     }
 

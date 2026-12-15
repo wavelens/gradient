@@ -100,6 +100,9 @@ Test runs write `measurements.json` to `SPEED_TEST_JSON_DIR`. These groups also 
 | `unblock_measurements` | Parent count of the derivation with the most parents, the unblock transactions and the time until its last parent could start and rows with `last_unblocked_parent_id` still set at the end |
 | `top_statements`, `all_statements` | Calls, time, rows and buffer hits per statement from `pg_stat_statements` |
 | `max_builds_in_progress` | Peak count of builds in progress at the same time |
+| `cache_queries` | The fields for each query type (`direct_inputs`, `input_closure`) are query count, path count, paths in answered queries, detected paths, failed queries and latency percentiles. Simulated builds send these cache queries during a scheduler run. A build can request outputs of direct inputs. One build in 16 can also request outputs for the whole input closure, up to 1,000 paths. Failed queries appear in the report, but they don't fail the check. Missed paths in answered queries cause the check to fail. |
+| `max_cache_queries_in_flight` | Peak count of cache queries that waited for an answer at the same time |
+| `heap_memory` | Heap bytes of the server before the run, sampled peak during the run and the increase per derivation. The count allocator can count allocations on server threads only, so simulated workers and the test harness fall outside that number |
 
 ### Size Comparison
 
@@ -111,9 +114,10 @@ Run `compare_speed_runs.py` to compare a 2,000-derivation run against a 20,000-d
   - `b1`, `b2`: build count per second in the wide phase and milliseconds per build for the graph writer, admission pass and scheduler actor
   - `c1` to `c3`: increase in these values from 2,000 to 20,000 derivations and time for a dispatch session per build
   - `c4`: increase in buffer hits in Postgres per call for a statement at 1% or more of statement time. Statements that exist only in the 20,000 run fail above 1,000 hits per call.
-  - `d1`: duration of the timer pass
+  - `d1`: duration of the timer pass. Use `pass_ms_by_part` with the `timer.<step>` label to time each step in the pass. The report page can list them from slowest to fastest.
   - `e1`, `e2`: recording of evaluation results
   - `f`: chain efficiency
+  - `g`: Increase in server heap per derivation in the larger run, up to 3 KB
 - **Ratio Limit:** the value for the 20,000 run divided by the value for the 2,000 run. Ratios closer to 1 point to a flat cost per build across evaluation sizes.
 - **Run Noise:** wide builds per second can differ by 6% between runs of one size. The longest record transaction can differ by 50%. Compare the median of three runs per size for a value close to its limit.
 - **Cargo Profile `speed-run-test`:** a test profile with `opt-level = 2`. Local size comparison: an extra `--cargo-profile speed-run-test`. CI check with the test profile. SQL time: the same in both profiles. CPU time in Rust: different.

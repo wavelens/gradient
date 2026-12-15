@@ -94,6 +94,37 @@ def speed_run_table_lines(measurements):
     return lines
 
 
+def cache_query_failures(measurements):
+    failures = []
+    for kind, summary in measurements.get("cache_queries", {}).items():
+        found, answered = summary["found_paths"], summary["answered_paths"]
+        if found < answered:
+            failures.append(f"Cache queries {kind}: the server found {found} of {answered} paths in answered "
+                            "queries. Previous builds generated all of them.")
+    return failures
+
+
+def cache_query_lines(measurements):
+    lines = []
+    for kind, summary in measurements.get("cache_queries", {}).items():
+        latency = summary["latency_ms"]
+        lines.append(f"cache queries {kind}: {summary['queries']} queries, {summary['paths']} paths, "
+                     f"{summary['found_paths']} found, {summary['failed_queries']} failed, "
+                     f"p50 {latency['median']:.1f} ms, p95 {latency['percentile_95']:.1f} ms, "
+                     f"max {latency['max_value']:.1f} ms")
+    if "max_cache_queries_in_flight" in measurements:
+        lines.append(f"cache queries in flight at most: {measurements['max_cache_queries_in_flight']}")
+    return lines
+
+
+def heap_memory_lines(measurements):
+    memory = measurements.get("heap_memory")
+    if not memory:
+        return []
+    return [f"peak of the server heap {memory['peak_server_heap_bytes'] / 1048576:.0f} MiB, "
+            f"{memory['heap_bytes_per_derivation']} bytes per derivation from the start of the run"]
+
+
 def speed_check_failures(measurements, baseline):
     per_build = divide_counts_by_builds(measurements)
     limits = baseline["limits_per_build"]
@@ -104,6 +135,7 @@ def speed_check_failures(measurements, baseline):
         for name, value in per_build.items()
         if name in limits and value > limits[name]
     ]
+    failures += cache_query_failures(measurements)
     wall_limit = wall_time_limit_ms(baseline)
     if wall_limit is not None and measurements["wall_ms"] > wall_limit:
         failures.append(f"wall time: {measurements['wall_ms']} ms over {wall_limit} ms")
@@ -125,5 +157,7 @@ def format_speed_summary(measurements, baseline, failures):
         lines.append(f"wall time {measurements['wall_ms']} ms, reference {reference} ms")
     lines += phase_speed_gap_lines(compute_speed_report(measurements))
     lines += speed_run_table_lines(measurements)
+    lines += cache_query_lines(measurements)
+    lines += heap_memory_lines(measurements)
     lines.append("verdict: " + ("fail: " + "; ".join(failures) if failures else "pass"))
     return "\n".join(lines) + "\n"
