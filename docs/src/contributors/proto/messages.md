@@ -66,7 +66,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `JobLimit` | Set how many jobs of this kind the worker can receive concurrently (since 75). | `kind`, `limit` |
 | `AssignJobResponse` | Accepts or declines an `AssignJob` | `job_id`, `accepted`, `reason`, `job_limit_exceeded` (since 75) |
 | `ClusterSignal` | Sends a control message to a single member (`to` set) or to all other members (`to` unset) of a started attempt | `attempt`, `to`, `payload` |
-| `JobUpdate` | Reports job progress | `job_id`, `assignment_id`, `update` |
+| `JobUpdate` | Report the progress of a job. `EvalResult` can ride the bulk lane and process derivations in batches up to `worker.eval.chunkBytes` (default 512 KiB). All other variants go on the control lane. | `job_id`, `assignment_id`, `update` |
 | `JobCompleted` | Marks a job done and carries the phase timeline | `job_id`, `assignment_id`, `spans` |
 | `JobFailed` | Marks a job failed and carries the metrics of the failed build | `job_id`, `assignment_id`, `error`, `kind`, `missing_paths`, `spans`, `metrics` |
 | `BuildProgress` | Reports bytes and paths for a build's prefetch, download or upload | `job_id`, `assignment_id`, `build_id`, `phase`, `bytes_done`, `bytes_total`, `paths_done`, `paths_total` |
@@ -91,7 +91,7 @@ The message definitions live in `backend/gradient-wire/src/messages` and cover e
 | `InputFetched` | Reply to `FetchInput` after the push: the fetch answer or the download error. `Unplaced` answers return the fetch to the server for another worker | `fetch_id`, `outcome` |
 | `EvalSourceReady` | Names the fetched source of a split evaluation, sent by the primary member (since 40) | `job_id`, `store_path`, `fingerprint` |
 | `EvalShardsPlanned` | Carries the shard plan of a split evaluation, sent by the primary member (since 40) | `job_id`, `shards` |
-| `EvalShardRequest` | Request for the next shard of a split evaluation. `finished` holds the last completed shard, `held` the shard that is still in progress (40 onward, `held` is 55 onward). | `job_id`, `have_source`, `finished`, `held` |
+| `EvalShardRequest` | Request for the next shard of a split evaluation. `finished`: the last completed shard. `held`: the shard still in progress (40 onward, `held` is 55 onward). Requests with `finished` set travel on the bulk lane behind the shard's `EvalResult` batches. | `job_id`, `have_source`, `finished`, `held` |
 | `GuestChannelData` | Output bytes of a guest channel, at most 32 KiB (since 44) | `channel_id`, `data` |
 | `CloseGuestChannel` | Close of a guest channel by the worker, with the shell exit code or a refusal text (since 44) | `channel_id`, `exit_code`, `message` |
 

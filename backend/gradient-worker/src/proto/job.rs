@@ -64,6 +64,7 @@ pub struct JobUpdater {
     pub(crate) timeline: Arc<JobTimeline>,
     pub(crate) uploads: UploadClient,
     pub(crate) log: JobLog,
+    pub(crate) eval_result_batch_byte_limit: usize,
 }
 
 async fn passthrough_blob(
@@ -278,7 +279,13 @@ impl JobUpdater {
             timeline,
             uploads,
             log,
+            eval_result_batch_byte_limit: gradient_wire::constants::BULK_CHUNK_SIZE,
         }
+    }
+
+    pub fn with_eval_result_batch_byte_limit(mut self, bytes: usize) -> Self {
+        self.eval_result_batch_byte_limit = bytes;
+        self
     }
 
     pub fn phase(&self, phase: JobPhase) -> PhaseGuard {
@@ -301,6 +308,7 @@ impl JobUpdater {
             timeline: self.timeline.concurrent(),
             uploads: self.uploads.clone(),
             log: self.log.clone(),
+            eval_result_batch_byte_limit: self.eval_result_batch_byte_limit,
         }
     }
 
@@ -918,6 +926,10 @@ impl JobReporter for JobUpdater {
         self.writer
             .current_protocol_version()
             .is_none_or(|version| version < JOB_LIMITS_SINCE)
+    }
+
+    fn eval_result_batch_byte_limit(&self) -> usize {
+        self.eval_result_batch_byte_limit
     }
 
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()> {

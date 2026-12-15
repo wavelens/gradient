@@ -385,6 +385,7 @@ pub(crate) struct WorkerJobs {
     pub(super) eval_cache_recv: EvalCacheReceiver,
     pub(super) eval_shard_replies: EvalShardReplies,
     pub(super) uploads: UploadClient,
+    eval_result_batch_byte_limit: usize,
     pub(super) writer: ReconnectingWriter,
     slot_usage: SessionSlotUsage,
     reporting: Mutex<HashMap<String, JobKind>>,
@@ -459,6 +460,8 @@ impl WorkerJobs {
             eval_cache_recv: EvalCacheReceiver::new(),
             eval_shard_replies: EvalShardReplies::default(),
             uploads,
+            eval_result_batch_byte_limit: usize::try_from(config.eval.chunk_bytes)
+                .unwrap_or(usize::MAX),
             writer,
             slot_usage,
             reporting: Mutex::default(),
@@ -584,6 +587,7 @@ impl WorkerJobs {
             self.uploads.clone(),
             log,
         )
+        .with_eval_result_batch_byte_limit(self.eval_result_batch_byte_limit)
     }
 
     pub(super) fn log(&self, job_id: &str) -> JobLog {

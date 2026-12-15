@@ -30,7 +30,6 @@ use gradient_types::fetch_source_allowlist_and_request_validation::{
 };
 use gradient_wire::messages::{
     DiscoveredDerivation, EvalAttrCost, EvalStatsReport, FlakeJob, FlakeOutputNode, FlakeSource,
-    MAX_PROTO_BATCH_BYTES,
 };
 use gradient_wire::types::{
     EvalMessageLevel, ExecSpec, License, attr_eval_source, exec_image_attr,
@@ -518,10 +517,6 @@ async fn report(reporter: &dyn JobReporter, flush: Flush) -> Result<()> {
         .await
 }
 
-fn drv_nar_size(len: usize) -> u64 {
-    (112 + len.div_ceil(8) * 8) as u64
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Root {
     pub(super) drv_path: String,
@@ -669,17 +664,21 @@ struct ClosureWalker<'a> {
     paths: Vec<(String, Option<u64>)>,
     concurrent_paths: Vec<(String, Option<u64>)>,
     push_drv_files: bool,
+    chunk_bytes: usize,
     flushes: mpsc::Sender<Flush>,
 }
 
 impl<'a> ClosureWalker<'a> {
     fn new(imports: Imports<'a>, flushes: mpsc::Sender<Flush>) -> Self {
+        let chunk_bytes = imports.reporter.eval_result_batch_byte_limit();
         Self {
             push_drv_files: imports.reporter.should_push_drv_files(),
+            chunk_bytes,
             concurrent_paths: Vec::new(),
             imports,
             known_queries: FuturesOrdered::new(),
-            derivation_records_waiting_for_inputs: DerivationRecordsWaitingForInputs::default(),
+            derivation_records_waiting_for_inputs:
+                DerivationRecordsWaitingForInputs::with_eval_result_byte_limit(chunk_bytes),
             visited: HashSet::new(),
             rooted: HashSet::new(),
             pending: VecDeque::new(),
@@ -935,10 +934,13 @@ impl<'a> ClosureWalker<'a> {
         drv: &gradient_derivation::Derivation,
         drv_bytes: Vec<u8>,
     ) {
-        if self.push_drv_files || drv_bytes.len() > MAX_PROTO_BATCH_BYTES {
+        if self.push_drv_files || drv_bytes.len() > self.chunk_bytes {
             self.paths.push((
                 discovered.drv_path.clone(),
-                Some(drv_nar_size(drv_bytes.len())),
+                Some(gradient_util::nar::single_file_nar_len(
+                    drv_bytes.len() as u64,
+                    false,
+                )),
             ));
         } else {
             discovered.drv_bytes = Some(drv_bytes);
@@ -1333,8 +1335,7 @@ async fn report_rest(
 mod tests {
     use super::*;
     use crate::executor::eval_derivation_report_batches::{
-        EVAL_RESULT_BATCH_MAX_AGE, EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE,
-        discovered_derivation_encoded_size,
+        DEFAULT_MAX_BATCH_BYTES, EVAL_RESULT_BATCH_MAX_AGE, discovered_derivation_encoded_size,
     };
     use gradient_test_support::fakes::derivation_resolver::FakeDerivationResolver;
     use gradient_test_support::prelude::*;
@@ -1955,7 +1956,11 @@ mod tests {
                 .sum::<usize>()
                 + framed(len)
                 + framed(")".len());
-            assert_eq!(drv_nar_size(len), frame as u64, "len {len}");
+            assert_eq!(
+                gradient_util::nar::single_file_nar_len(len as u64, false),
+                frame as u64,
+                "len {len}"
+            );
         }
     }
 
@@ -2535,7 +2540,7 @@ mod tests {
         assert!(reports.concat().iter().all(|d| d.drv_bytes.is_some()));
         assert!(reports.len() > 1);
         assert!(reports.iter().all(|batch| {
-            to_bytes(batch, JOB_LIMITS_SINCE).unwrap().len() <= MAX_PROTO_BATCH_BYTES
+            to_bytes(batch, JOB_LIMITS_SINCE).unwrap().len() <= DEFAULT_MAX_BATCH_BYTES
         }));
     }
 
@@ -2546,7 +2551,7 @@ mod tests {
         let drvs = std::collections::HashMap::from([
             (
                 big_drv_path.clone(),
-                drv_padded_to_len(MAX_PROTO_BATCH_BYTES + 1),
+                drv_padded_to_len(DEFAULT_MAX_BATCH_BYTES + 1),
             ),
             (small_drv_path.clone(), drv_needing(&[])),
         ]);
@@ -2570,6 +2575,53 @@ mod tests {
         assert!(reporter.push_finished_before_report(&big_drv_path));
         assert_eq!(reporter.reported(&big_drv_path).drv_bytes, None);
         assert!(reporter.reported(&small_drv_path).drv_bytes.is_some());
+    }
+
+    #[tokio::test]
+    async fn custom_eval_chunk_bytes_bounds_batches_and_inline_drv_cutoff() {
+        use gradient_wire::JOB_LIMITS_SINCE;
+        use gradient_wire::codec::to_bytes;
+
+        const CUSTOM_LIMIT: usize = 16 * 1024;
+        let big_drv_path = numbered_drv(1);
+        let inline_drvs: Vec<String> = (2..=11).map(numbered_drv).collect();
+        let mut drvs: std::collections::HashMap<String, Vec<u8>> = inline_drvs
+            .iter()
+            .map(|path| (path.clone(), drv_padded_to_len(6 * 1024)))
+            .collect();
+        drvs.insert(big_drv_path.clone(), drv_padded_to_len(CUSTOM_LIMIT + 1));
+        let roots: Vec<&str> = std::iter::once(big_drv_path.as_str())
+            .chain(inline_drvs.iter().map(String::as_str))
+            .collect();
+        let reporter = RecordingJobReporter::new().with_eval_result_batch_byte_limit(CUSTOM_LIMIT);
+
+        walk_and_publish_fake_raw_derivations_from_entry_paths_as_attribute_names_to_recording_reporter(
+            &reporter,
+            drvs,
+            &roots,
+        )
+        .await;
+
+        assert_eq!(
+            reporter
+                .all_pushed_paths()
+                .iter()
+                .filter(|p| p.ends_with(".drv"))
+                .collect::<Vec<_>>(),
+            vec![&big_drv_path]
+        );
+        assert!(reporter.push_finished_before_report(&big_drv_path));
+        assert_eq!(reporter.reported(&big_drv_path).drv_bytes, None);
+        for path in &inline_drvs {
+            assert!(reporter.reported(path).drv_bytes.is_some());
+        }
+        let reports = reported_eval_result_derivations_per_batch(&reporter);
+        assert!(reports.len() > 2);
+        assert!(
+            reports
+                .iter()
+                .all(|batch| { to_bytes(batch, JOB_LIMITS_SINCE).unwrap().len() <= CUSTOM_LIMIT })
+        );
     }
 
     #[tokio::test]
@@ -2859,13 +2911,13 @@ mod tests {
                 .map(discovered_derivation_encoded_size)
                 .sum();
             assert!(
-                reported_batch_encoded_byte_size_sum <= EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE,
+                reported_batch_encoded_byte_size_sum <= DEFAULT_MAX_BATCH_BYTES,
                 "Batch of {reported_batch_encoded_byte_size_sum} bytes is above the byte limit"
             );
             assert!(
                 reported_batch_encoded_byte_size_sum
                     + discovered_derivation_encoded_size(&two_consecutive_reported_batches[1][0])
-                    > EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE,
+                    > DEFAULT_MAX_BATCH_BYTES,
                 "The code sent a batch of {reported_batch_encoded_byte_size_sum} bytes even though the next record still had room."
             );
         }
@@ -2874,7 +2926,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_record_stays_in_own_batch() {
         let known_derivation_paths_used_only_as_unwalked_dependencies: Vec<String> = (1
-            ..=EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE / 40)
+            ..=DEFAULT_MAX_BATCH_BYTES / 40)
             .map(numbered_drv)
             .collect();
         let small_entry_derivation_path_before_oversized = numbered_drv(1_000_000);
@@ -2918,7 +2970,7 @@ mod tests {
         );
         assert!(
             discovered_derivation_encoded_size(&reported_batch_with_oversized_derivation_record[0])
-                > EVAL_RESULT_BATCH_MAX_ENCODED_BYTE_SIZE
+                > DEFAULT_MAX_BATCH_BYTES
         );
     }
 

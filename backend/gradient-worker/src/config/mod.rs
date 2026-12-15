@@ -445,4 +445,19 @@ mod tests {
         config.capabilities.build = false;
         assert_eq!(config.nix_daemon_max_connections().get(), 40);
     }
+
+    #[test]
+    fn eval_chunk_bytes_defaults_to_512_kib_and_validates_range() {
+        let default = parse(&[]).expect("defaults");
+        assert_eq!(default.eval.chunk_bytes, 512 * 1024);
+
+        let min = parse(&["--eval-chunk-bytes", "4096"]).expect("min allowed");
+        assert_eq!(min.eval.chunk_bytes, 4096);
+
+        let max = parse(&["--eval-chunk-bytes", "4194304"]).expect("max allowed");
+        assert_eq!(max.eval.chunk_bytes, 4 * 1024 * 1024);
+
+        assert!(parse(&["--eval-chunk-bytes", "4095"]).is_err());
+        assert!(parse(&["--eval-chunk-bytes", "4194305"]).is_err());
+    }
 }

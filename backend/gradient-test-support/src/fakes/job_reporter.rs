@@ -89,6 +89,7 @@ pub struct RecordingJobReporter {
     pub input_outcomes: Vec<(String, InputOutcome)>,
     pub input_progress: Vec<(u64, Option<u64>)>,
     pub push_drv_files: bool,
+    pub eval_result_batch_byte_limit: Option<usize>,
 }
 
 impl RecordingJobReporter {
@@ -108,6 +109,11 @@ impl RecordingJobReporter {
 
     pub fn with_required_drv_uploads(mut self) -> Self {
         self.push_drv_files = true;
+        self
+    }
+
+    pub fn with_eval_result_batch_byte_limit(mut self, bytes: usize) -> Self {
+        self.eval_result_batch_byte_limit = Some(bytes);
         self
     }
 
@@ -338,6 +344,11 @@ impl JobReporter for RecordingJobReporter {
 
     fn should_push_drv_files(&self) -> bool {
         self.push_drv_files
+    }
+
+    fn eval_result_batch_byte_limit(&self) -> usize {
+        self.eval_result_batch_byte_limit
+            .unwrap_or(gradient_wire::constants::BULK_CHUNK_SIZE)
     }
 
     async fn push_paths(&self, paths: &[(String, Option<u64>)]) -> Result<()> {

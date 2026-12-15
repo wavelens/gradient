@@ -423,6 +423,16 @@
     "values": []
   },
   {
+    "group": "eval",
+    "field": "chunk_bytes",
+    "flag": "eval-chunk-bytes",
+    "env": "GRADIENT_WORKER_EVAL_CHUNK_BYTES",
+    "type": "u64",
+    "description": "Maximum encoded size in bytes for each outbound batch of EvalResult messages, from 4 KiB to 4 MiB. EvalResult batches carry discovered derivations and inline .drv files up to this limit. Derivations with a .drv file larger than this limit use the normal path for NAR uploads instead of inline in EvalResult. Smaller chunks can prevent a bulk evaluation report from delaying control traffic on slow or high-latency links.",
+    "default": "524288",
+    "values": []
+  },
+  {
     "group": "build",
     "field": "max_concurrent",
     "flag": "build-max-concurrent",

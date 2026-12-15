@@ -50,6 +50,7 @@
       [ "guestSupervisor" ]
       [ "system" "architectures" ]
       [ "system" "features" ]
+      [ "eval" "chunkBytes" ]
       [ "nar" "chunkBytes" ]
       [ "log" "level" "default" ]
       [ "log" "level" "eval" ]
@@ -188,6 +189,14 @@ in {
           `recursive-nix`.
         '';
       };
+    };
+
+    eval.chunkBytes = lib.mkOption {
+      type = lib.types.ints.between 4096 4194304;
+      default = 524288;
+      description = ''
+        Maximum encoded size in bytes for each outbound batch of EvalResult messages, from 4 KiB to 4 MiB. EvalResult batches carry discovered derivations and inline .drv files up to this limit. Derivations with a .drv file larger than this limit use the normal path for NAR uploads instead of inline in EvalResult. Smaller chunks can prevent a bulk evaluation report from delaying control traffic on slow or high-latency links.
+      '';
     };
 
     nar.chunkBytes = lib.mkOption {
