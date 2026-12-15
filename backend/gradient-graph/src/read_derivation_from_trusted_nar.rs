@@ -9,7 +9,7 @@ use gradient_db::store_path_content_variant_reader_choice::trusted_content_varia
 use gradient_derivation::{Derivation, discovered_derivation, parse_drv};
 use gradient_storage::NarStore;
 use gradient_types::*;
-use gradient_util::nar::{single_file_nar, single_file_nar_frame};
+use gradient_util::nar::{single_file_nar, single_file_nar_frame, single_file_nar_len};
 use gradient_util::sync::Mutex;
 use gradient_wire::content_addressed_store_path_from_name_address_references::path_for;
 use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
@@ -468,9 +468,13 @@ pub fn verify_inline_derivation_nar_against_store_path(
         stored.is_derivation(),
         "{drv_path} is not a derivation file"
     );
-    let nar = single_file_nar(drv_bytes, false);
-    let record = verify_derivation_nar_against_store_path(mapper, &stored, drv_path, &nar)?;
-    Ok((record, nar))
+    anyhow::ensure!(
+        single_file_nar_len(drv_bytes.len() as u64, false) <= MAX_DRV_FILE_BYTES_READ_INTO_MEMORY,
+        "The stored NAR for {drv_path} is larger than {limit} bytes",
+        limit = MAX_DRV_FILE_BYTES_READ_INTO_MEMORY
+    );
+    let record = verified_derivation_from_bytes(mapper, &stored, drv_path, drv_bytes)?;
+    Ok((record, single_file_nar(drv_bytes, false)))
 }
 
 fn verify_derivation_nar_against_store_path(
@@ -487,7 +491,15 @@ fn verify_derivation_nar_against_store_path(
     let contents = read_single_regular_file_contents_from_nar(nar).ok_or_else(|| {
         anyhow::anyhow!("The NAR for {drv_path} doesn't contain exactly one regular file.")
     })?;
+    verified_derivation_from_bytes(mapper, stored, drv_path, contents)
+}
 
+fn verified_derivation_from_bytes(
+    mapper: &StorePathMapper,
+    stored: &StorePath,
+    drv_path: &str,
+    contents: &[u8],
+) -> anyhow::Result<StorePathVerifiedDerivationRecord> {
     let drv = parse_drv(contents)?;
     let original = mapper.outbound(stored);
     let references = drv

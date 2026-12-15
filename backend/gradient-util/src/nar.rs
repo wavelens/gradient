@@ -27,9 +27,33 @@ pub fn single_file_nar_frame(len: u64, executable: bool) -> (Vec<u8>, Vec<u8>) {
     (head, tail)
 }
 
+pub fn single_file_nar_len(len: u64, executable: bool) -> u64 {
+    let framing = if executable { 144 } else { 112 };
+    framing + len + (8 - len % 8) % 8
+}
+
 pub fn single_file_nar(contents: &[u8], executable: bool) -> Vec<u8> {
     let (mut out, tail) = single_file_nar_frame(contents.len() as u64, executable);
     out.extend_from_slice(contents);
     out.extend(tail);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_file_nar_len_matches_encoded_nar_length() {
+        for executable in [false, true] {
+            for len in 0..=16usize {
+                let nar = single_file_nar(&vec![0u8; len], executable);
+                assert_eq!(
+                    single_file_nar_len(len as u64, executable),
+                    nar.len() as u64,
+                    "len={len} executable={executable}"
+                );
+            }
+        }
+    }
 }

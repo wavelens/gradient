@@ -676,7 +676,6 @@ async fn a_server_computed_commit_of_a_stored_unverified_variant_marks_its_store
             content_address: Some(content_address),
         },
     )
-    .await
     .unwrap();
     assert!(facts.server_computed_store_path());
 
