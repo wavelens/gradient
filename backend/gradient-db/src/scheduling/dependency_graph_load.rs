@@ -49,6 +49,16 @@ fn non_terminal_evaluation_ids_sql() -> String {
     )
 }
 
+const DERIVATION_RECORDED_STATUSES: [EvaluationStatus; 2] =
+    [EvaluationStatus::Building, EvaluationStatus::Waiting];
+
+fn recorded_evaluation_ids_sql() -> String {
+    format!(
+        "SELECT id FROM evaluation WHERE status IN ({})",
+        crate::sql::status::eval_in(&DERIVATION_RECORDED_STATUSES)
+    )
+}
+
 fn unfinished_evaluation_ids_sql() -> String {
     format!(
         "SELECT id FROM evaluation WHERE id = ANY($1::uuid[]) AND status NOT IN ({})",
@@ -58,6 +68,10 @@ fn unfinished_evaluation_ids_sql() -> String {
 
 crate::sql_fn! {
     NON_TERMINAL_EVALUATION_IDS_QUERY = non_terminal_evaluation_ids_sql,
+        params = [],
+        tier = Sweep;
+
+    RECORDED_EVALUATION_IDS_QUERY = recorded_evaluation_ids_sql,
         params = [],
         tier = Sweep;
 
@@ -72,6 +86,23 @@ pub async fn load_in_flight_evaluations(
 ) -> Result<(), DbErr> {
     for evaluation in unfinished_evaluation_ids(db).await? {
         load_evaluation_derivations(db, graph, evaluation).await?;
+    }
+    Ok(())
+}
+
+pub async fn load_missing_in_flight_evaluations(
+    db: &impl ConnectionTrait,
+    graph: &DependencyGraph,
+) -> Result<(), DbErr> {
+    let held = graph.evaluation_ids();
+    for row in db
+        .query_all_raw(RECORDED_EVALUATION_IDS_QUERY.bind([]))
+        .await?
+    {
+        let evaluation = EvaluationId::new(row.try_get("", "id")?);
+        if !held.contains(&evaluation) {
+            load_evaluation_derivations(db, graph, evaluation).await?;
+        }
     }
     Ok(())
 }
@@ -350,6 +381,44 @@ mod tests {
 
         assert_eq!(graph.evaluation_ids(), HashSet::from([running]));
         assert_eq!(graph.len(), 1);
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_later_pass_loads_recorded_evaluations_of_other_servers() {
+        let [held, recorded_elsewhere, still_recording] = [(); 3].map(|()| EvaluationId::now_v7());
+        let db = shape()
+            .evaluation(held)
+            .evaluation_status(EvaluationStatus::Building)
+            .derivation(&drv(1))
+            .walked()
+            .job()
+            .evaluation(recorded_elsewhere)
+            .evaluation_status(EvaluationStatus::Waiting)
+            .derivation(&drv(2))
+            .walked()
+            .job()
+            .evaluation(still_recording)
+            .evaluation_status(EvaluationStatus::EvaluatingDerivation)
+            .derivation(&drv(3))
+            .walked()
+            .job()
+            .into_database()
+            .await;
+        let graph = DependencyGraph::default();
+        load_evaluation_derivations(&db.connection(), &graph, held)
+            .await
+            .unwrap();
+
+        load_missing_in_flight_evaluations(&db.connection(), &graph)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            graph.evaluation_ids(),
+            HashSet::from([held, recorded_elsewhere])
+        );
+        assert_eq!(graph.len(), 2);
         db.finish().await;
     }
 
