@@ -204,6 +204,8 @@ def exit_target_checks_20000_100000(small, large, limits):
                                f"chain efficiency at {small['derivations']} derivations"),
         make_exit_target_check("f", chain_efficiency(large), limits, "chain_efficiency_min",
                                f"chain efficiency at {large['derivations']} derivations"),
+        make_exit_target_check("g", large.get("heap_memory", {}).get("heap_bytes_per_derivation"), limits,
+                               "max_heap_growth_bytes_per_derivation", "server heap bytes per derivation", 0),
     ]
 
 
@@ -263,6 +265,8 @@ def get_exit_target_checks(small, large, limits, pair=None):
                                f"chain efficiency at {small['derivations']} derivations"),
         make_exit_target_check("f", chain_efficiency(large), limits, "chain_efficiency_min",
                                f"chain efficiency at {large['derivations']} derivations"),
+        make_exit_target_check("g", large.get("heap_memory", {}).get("heap_bytes_per_derivation"), limits,
+                               "max_heap_growth_bytes_per_derivation", "server heap bytes per derivation", 0),
     ]
     return [(status, f"{pair} {line}") for status, line in checks]
 

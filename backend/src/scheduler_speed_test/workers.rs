@@ -5,23 +5,165 @@
  */
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use gradient_wire::messages::{ClientMessage, GradientCapabilities, ServerMessage};
+use gradient_util::nar::single_file_nar;
+use gradient_wire::messages::{
+    CACHE_QUERY_TIMEOUT, ClientMessage, GradientCapabilities, ServerMessage,
+};
 use gradient_wire::types::{
-    BuildOutput, BuildSpec, BuildStage, Job, JobKind, JobUpdateKind, UploadedNar,
+    BuildOutput, BuildSpec, BuildStage, Job, JobKind, JobUpdateKind, QueryMode, UploadedNar,
 };
 use gradient_worker_client::nar::{NarSource, read_compress_nar};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::server::{SpeedTestServer, build_worker_id};
+use super::workload::DependencyOutputs;
 
 const LIVENESS_FRAME_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BUILD_DURATION: Duration = Duration::from_millis(100);
+const LARGE_CACHE_QUERY_EVERY_N_BUILDS: usize = 16;
+const MAX_STORE_PATHS_PER_CLOSURE_QUERY: usize = 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueryPathSet {
+    DirectInputs,
+    InputClosure,
+}
+
+pub(crate) struct CacheQueryRecord {
+    pub kind: QueryPathSet,
+    pub paths: usize,
+    pub found: usize,
+    pub failed: bool,
+    pub latency_ms: f64,
+}
+
+type QueryReplySenders = HashMap<String, oneshot::Sender<Option<usize>>>;
+
+pub(crate) struct CacheQueryRecorder {
+    dependency_outputs: DependencyOutputs,
+    records: Mutex<Vec<CacheQueryRecord>>,
+    reply_senders: Mutex<QueryReplySenders>,
+    started_builds: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl CacheQueryRecorder {
+    pub fn new(dependency_outputs: DependencyOutputs) -> Self {
+        Self {
+            dependency_outputs,
+            records: Mutex::default(),
+            reply_senders: Mutex::default(),
+            started_builds: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn take_records(&self) -> Vec<CacheQueryRecord> {
+        std::mem::take(&mut *self.records.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::Relaxed)
+    }
+
+    async fn ask_direct_inputs(&self, peer: &ProtoPeer, job_id: &str, drv_path: &str) {
+        let paths = self.dependency_outputs.direct(drv_path);
+        self.ask(peer, job_id, QueryPathSet::DirectInputs, paths)
+            .await;
+    }
+
+    async fn ask_input_closure_on_every_nth_build(
+        &self,
+        peer: &ProtoPeer,
+        job_id: &str,
+        drv_path: &str,
+    ) {
+        if !self
+            .started_builds
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(LARGE_CACHE_QUERY_EVERY_N_BUILDS)
+        {
+            return;
+        }
+        let paths = self
+            .dependency_outputs
+            .closure(drv_path, MAX_STORE_PATHS_PER_CLOSURE_QUERY);
+        self.ask(peer, job_id, QueryPathSet::InputClosure, paths)
+            .await;
+    }
+
+    async fn ask(&self, peer: &ProtoPeer, job_id: &str, kind: QueryPathSet, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let query_id = format!("{job_id}:{kind:?}");
+        let (reply, replied) = oneshot::channel();
+        self.reply_senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(query_id.clone(), reply);
+        let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.max_in_flight.fetch_max(in_flight, Ordering::Relaxed);
+        let asked = paths.len();
+        let started = Instant::now();
+        let sent = peer
+            .send(ClientMessage::CacheQuery {
+                job_id: job_id.to_owned(),
+                query_id: query_id.clone(),
+                nar_sizes: vec![None; asked],
+                paths,
+                mode: QueryMode::Pull,
+                external: false,
+            })
+            .await;
+        let found = match sent {
+            Ok(()) => tokio::time::timeout(CACHE_QUERY_TIMEOUT, replied)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten(),
+            Err(_) => None,
+        };
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.reply_senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&query_id);
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(CacheQueryRecord {
+                kind,
+                paths: asked,
+                found: found.unwrap_or(0),
+                failed: found.is_none(),
+                latency_ms,
+            });
+    }
+
+    fn deliver(&self, query_id: &str, found: Option<usize>) {
+        let sender = self
+            .reply_senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(query_id);
+        if let Some(sender) = sender {
+            let _ = sender.send(found);
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WorkerFrameCounts {
@@ -36,12 +178,18 @@ struct JobTimestamps {
 }
 
 type JobWakeSenders = HashMap<String, oneshot::Sender<()>>;
+type NarForOutput = fn(&str) -> Option<Vec<u8>>;
+
+pub(crate) fn output_path_nar(path: &str) -> Option<Vec<u8>> {
+    Some(single_file_nar(path.as_bytes(), false))
+}
 
 pub(crate) struct SimulatedBuildWorkers {
     worker_connections: Vec<Arc<ProtoPeer>>,
     timestamps: Arc<JobTimestamps>,
     message_loops: JoinSet<()>,
     first_failure: Arc<watch::Sender<Option<String>>>,
+    cache_queries: Arc<CacheQueryRecorder>,
 }
 
 impl SimulatedBuildWorkers {
@@ -49,7 +197,8 @@ impl SimulatedBuildWorkers {
         server: &SpeedTestServer,
         workers: usize,
         slots: u32,
-        nars: Arc<HashMap<String, Vec<u8>>>,
+        nar_for_output: NarForOutput,
+        cache_queries: Arc<CacheQueryRecorder>,
     ) -> anyhow::Result<Self> {
         let timestamps = Arc::new(JobTimestamps::default());
         let first_failure = Arc::new(watch::Sender::new(None));
@@ -81,10 +230,11 @@ impl SimulatedBuildWorkers {
             message_loops.spawn(run_worker_message_loop(
                 Arc::clone(&peer),
                 messages,
-                Arc::clone(&nars),
+                nar_for_output,
                 Arc::clone(&timestamps),
                 id,
                 Arc::clone(&first_failure),
+                Arc::clone(&cache_queries),
             ));
             worker_connections.push(peer);
         }
@@ -93,6 +243,7 @@ impl SimulatedBuildWorkers {
             timestamps,
             message_loops,
             first_failure,
+            cache_queries,
         })
     }
 
@@ -134,6 +285,10 @@ impl SimulatedBuildWorkers {
 
     pub fn first_assignment(&self) -> Option<Instant> {
         self.first_assigned_times().into_values().min()
+    }
+
+    pub fn cache_queries(&self) -> &CacheQueryRecorder {
+        &self.cache_queries
     }
 
     pub fn wait_for_first_failure(&self) -> impl Future<Output = anyhow::Error> + use<> {
@@ -186,10 +341,11 @@ pub(crate) async fn send_heartbeat(peer: &ProtoPeer) {
 async fn run_worker_message_loop(
     peer: Arc<ProtoPeer>,
     mut messages: mpsc::UnboundedReceiver<ServerMessage>,
-    nars: Arc<HashMap<String, Vec<u8>>>,
+    nar_for_output: NarForOutput,
     timestamps: Arc<JobTimestamps>,
     worker_id: String,
     first_failure: Arc<watch::Sender<Option<String>>>,
+    cache_queries: Arc<CacheQueryRecorder>,
 ) {
     let mut job_wake_senders_by_id = JobWakeSenders::new();
     let mut jobs = JoinSet::new();
@@ -220,17 +376,23 @@ async fn run_worker_message_loop(
                     assignment_id,
                     job,
                 };
-                let (peer, nars, timestamps, first_failure) = (
+                let (peer, timestamps, first_failure, cache_queries) = (
                     Arc::clone(&peer),
-                    Arc::clone(&nars),
                     Arc::clone(&timestamps),
                     Arc::clone(&first_failure),
+                    Arc::clone(&cache_queries),
                 );
                 jobs.spawn(async move {
                     let job_id = assignment.job_id.clone();
-                    if let Err(error) =
-                        run_build_job(&peer, assignment, inputs_committed_rx, &nars, &timestamps)
-                            .await
+                    if let Err(error) = run_build_job(
+                        &peer,
+                        assignment,
+                        inputs_committed_rx,
+                        nar_for_output,
+                        &timestamps,
+                        &cache_queries,
+                    )
+                    .await
                     {
                         record_first_failure(
                             &first_failure,
@@ -246,6 +408,12 @@ async fn run_worker_message_loop(
             }
             ServerMessage::AbortJob { job_id, .. } => {
                 job_wake_senders_by_id.remove(&job_id);
+            }
+            ServerMessage::CacheStatus { query_id, cached } => {
+                cache_queries.deliver(&query_id, Some(cached.len()));
+            }
+            ServerMessage::CacheError { query_id, .. } => {
+                cache_queries.deliver(&query_id, None);
             }
             _ => {}
         }
@@ -281,8 +449,9 @@ async fn run_build_job(
     peer: &ProtoPeer,
     assignment: Assignment,
     inputs_committed_rx: Option<oneshot::Receiver<()>>,
-    nars: &HashMap<String, Vec<u8>>,
+    nar_for_output: NarForOutput,
     timestamps: &JobTimestamps,
+    cache_queries: &CacheQueryRecorder,
 ) -> anyhow::Result<()> {
     let Job::Build(job) = &assignment.job else {
         anyhow::bail!(
@@ -315,9 +484,19 @@ async fn run_build_job(
     .await?;
     peer.send(update(JobUpdateKind::Stage(BuildStage::Prefetch)))
         .await?;
+    cache_queries
+        .ask_direct_inputs(peer, &assignment.job_id, &build.drv_path)
+        .await;
     peer.send(update(JobUpdateKind::Stage(BuildStage::Build)))
         .await?;
-    tokio::time::sleep(BUILD_DURATION).await;
+    tokio::join!(
+        tokio::time::sleep(BUILD_DURATION),
+        cache_queries.ask_input_closure_on_every_nth_build(
+            peer,
+            &assignment.job_id,
+            &build.drv_path
+        ),
+    );
     peer.send(update(JobUpdateKind::BuildOutput {
         build_id: build.build_id.clone(),
         outputs: build
@@ -334,7 +513,7 @@ async fn run_build_job(
     let rejected = peer
         .upload_outputs(
             &assignment.job_id,
-            compress_outputs_for_upload(build, nars).await?,
+            compress_outputs_for_upload(build, nar_for_output).await?,
         )
         .await?;
     anyhow::ensure!(
@@ -371,16 +550,15 @@ fn build_output_from_derivation_output(
 
 async fn compress_outputs_for_upload(
     build: &BuildSpec,
-    nars: &HashMap<String, Vec<u8>>,
+    nar_for_output: NarForOutput,
 ) -> anyhow::Result<Vec<UploadedNar>> {
     let mut compressed = Vec::with_capacity(build.outputs.len());
     for output in &build.outputs {
         let path = &output.path;
-        let nar = nars
-            .get(path)
+        let nar = nar_for_output(path)
             .with_context(|| format!("the workload has no NAR for the output {path}"))?;
         let source = NarSource::Raw {
-            nar: nar.clone(),
+            nar,
             references: Vec::new(),
             deriver: Some(build.drv_path.clone()),
             ca: None,

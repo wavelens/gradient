@@ -129,7 +129,7 @@ pub(crate) async fn report_evaluation(
     );
     let reported = async {
         run_evaluation_job(&peer, &assignment).await?;
-        send_result_batches(&peer, &assignment, graph.derivations.clone()).await?;
+        send_result_batches(&peer, &assignment, &graph.derivations).await?;
         peer.complete(&assignment).await?;
         let reported_at = Instant::now();
         wait_until_completion_applied(server, give_up_at).await?;
@@ -207,12 +207,17 @@ async fn run_evaluation_job(peer: &ProtoPeer, assignment: &Assignment) -> anyhow
 async fn send_result_batches(
     peer: &ProtoPeer,
     assignment: &Assignment,
-    derivations: Vec<DiscoveredDerivation>,
+    derivations: &[DiscoveredDerivation],
 ) -> anyhow::Result<()> {
-    let batches = chunk_by_encoded_size(derivations, MAX_PROTO_BATCH_BYTES, |derivation| {
-        codec::to_bytes(derivation, *PROTO_VERSIONS.end()).map_or(0, |bytes| bytes.len())
-    });
-    for derivations in batches {
+    let batches = chunk_by_encoded_size(
+        derivations.iter().collect(),
+        MAX_PROTO_BATCH_BYTES,
+        |derivation| {
+            codec::to_bytes(*derivation, *PROTO_VERSIONS.end()).map_or(0, |bytes| bytes.len())
+        },
+    );
+    for batch in batches {
+        let derivations = batch.into_iter().cloned().collect();
         peer.send(ClientMessage::JobUpdate {
             job_id: assignment.job_id.clone(),
             assignment_id: assignment.assignment_id.clone(),

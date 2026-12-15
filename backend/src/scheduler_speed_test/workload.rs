@@ -4,12 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::time::Duration;
 
 use gradient_test_support::derivation_file_from_reported_facts::DerivationFileFromReportedFacts;
-use gradient_util::nar::single_file_nar;
 use gradient_wire::types::{DerivationOutput, DiscoveredDerivation};
 use serde::Serialize;
 
@@ -33,7 +32,6 @@ pub(crate) const SPEED_CHECK_GRAPH_PARAMETERS: TestGraphShape = TestGraphShape {
 
 pub(crate) struct SyntheticGraph {
     pub derivations: Vec<DiscoveredDerivation>,
-    pub output_nars: HashMap<String, Vec<u8>>,
     pub chain_derivation_count: usize,
 }
 
@@ -128,7 +126,6 @@ pub(crate) fn make_synthetic_derivation_graph(seed: u64, shape: &TestGraphShape)
     let layers = wide_layer_ranges(shape);
     let count = shape.derivation_count;
     let mut derivations: Vec<DiscoveredDerivation> = Vec::with_capacity(count);
-    let mut output_nars = HashMap::with_capacity(count);
     for index in 0..count {
         let dependencies = choose_dependencies(&mut random, shape, &layers, index)
             .into_iter()
@@ -139,17 +136,10 @@ pub(crate) fn make_synthetic_derivation_graph(seed: u64, shape: &TestGraphShape)
         );
         let mut derivation = file.derivation;
         derivation.drv_bytes = Some(file.text);
-        for output in &derivation.outputs {
-            output_nars.insert(
-                output.path.clone(),
-                single_file_nar(output.path.as_bytes(), false),
-            );
-        }
         derivations.push(derivation);
     }
     SyntheticGraph {
         derivations,
-        output_nars,
         chain_derivation_count: shape.chain_derivation_count.min(count),
     }
 }
@@ -171,6 +161,64 @@ impl SyntheticGraph {
                     .map(|dependency| index_of[dependency.as_str()])
                     .collect()
             })
+            .collect()
+    }
+}
+
+pub(crate) struct DependencyOutputs {
+    index_by_drv_path: HashMap<String, usize>,
+    output_paths: Vec<Vec<String>>,
+    dependencies: Vec<Vec<usize>>,
+}
+
+impl DependencyOutputs {
+    pub fn from_graph(graph: &SyntheticGraph, dependencies: Vec<Vec<usize>>) -> Self {
+        Self {
+            index_by_drv_path: graph
+                .derivations
+                .iter()
+                .enumerate()
+                .map(|(index, derivation)| (derivation.drv_path.clone(), index))
+                .collect(),
+            output_paths: graph
+                .derivations
+                .iter()
+                .map(|derivation| derivation.outputs.iter().map(|o| o.path.clone()).collect())
+                .collect(),
+            dependencies,
+        }
+    }
+
+    pub fn direct(&self, drv_path: &str) -> Vec<String> {
+        self.index_by_drv_path
+            .get(drv_path)
+            .map(|index| self.outputs_of(&self.dependencies[*index]))
+            .unwrap_or_default()
+    }
+
+    pub fn closure(&self, drv_path: &str, max_paths: usize) -> Vec<String> {
+        let Some(start) = self.index_by_drv_path.get(drv_path) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut pending = self.dependencies[*start].clone();
+        let mut closure = Vec::new();
+        while let Some(index) = pending.pop() {
+            if closure.len() >= max_paths {
+                break;
+            }
+            if seen.insert(index) {
+                closure.push(index);
+                pending.extend(&self.dependencies[index]);
+            }
+        }
+        self.outputs_of(&closure)
+    }
+
+    fn outputs_of(&self, indexes: &[usize]) -> Vec<String> {
+        indexes
+            .iter()
+            .flat_map(|index| self.output_paths[*index].iter().cloned())
             .collect()
     }
 }
@@ -355,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn every_output_has_a_nar_and_every_derivation_has_its_file() {
+    fn every_derivation_has_its_file() {
         let shape = TestGraphShape {
             derivation_count: 250,
             ..SPEED_CHECK_GRAPH_PARAMETERS
@@ -363,7 +411,6 @@ mod tests {
         let graph = make_synthetic_derivation_graph(1, &shape);
         for derivation in &graph.derivations {
             assert!(derivation.drv_bytes.is_some());
-            assert!(graph.output_nars.contains_key(&derivation.outputs[0].path));
         }
     }
 }

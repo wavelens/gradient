@@ -7,12 +7,12 @@
 mod evaluation;
 mod measurement;
 mod server;
+mod server_heap_allocator;
 mod workers;
 mod workload;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ mod tests {
         count_completed_derivation_builds, report_evaluation, wait_for_evaluation_finished,
     };
     use super::measurement::{
-        DatabaseCounters, MostParentsMeasurement, PARENT_STILL_BLOCKED_ROWS_SQL,
+        DatabaseCounters, HeapMeasurement, MostParentsMeasurement, PARENT_STILL_BLOCKED_ROWS_SQL,
         PhaseBoundarySnapshot, PhaseOffsets, RecordTransactionMeasurements, RunCounts,
         SpeedTestMeasurements, StageLatencyPercentiles, build_graph_measurement,
         capture_phase_boundary, chain_completion_gaps, connect_to_stats_database,
@@ -34,13 +34,16 @@ mod tests {
         phase_timings_from_boundaries, read_counters_now, read_database_counters,
         read_statement_snapshot, record_most_parents_unblock, run_future_watch_phases,
         server_latency_percentiles, snapshot_deltas_by_label, steady_build_rate, sum_analyze_calls,
-        sum_metrics_by_label_per_minute, sum_sample_count, test_binary_profile,
-        top_statements_by_time_and_calls, write_measurements_json,
+        sum_metrics_by_label_per_minute, sum_sample_count, summarize_cache_queries,
+        test_binary_profile, top_statements_by_time_and_calls, write_measurements_json,
     };
     use super::server::{SIMULATED_WORKER_COUNT, SpeedTestServer};
-    use super::workers::{BUILD_DURATION, SimulatedBuildWorkers};
+    use super::server_heap_allocator::{HeapPeakSampler, net_heap_bytes};
+    use super::workers::{
+        BUILD_DURATION, CacheQueryRecorder, QueryPathSet, SimulatedBuildWorkers, output_path_nar,
+    };
     use super::workload::{
-        SPEED_CHECK_GRAPH_PARAMETERS, SyntheticGraph, TestGraphShape,
+        DependencyOutputs, SPEED_CHECK_GRAPH_PARAMETERS, SyntheticGraph, TestGraphShape,
         make_synthetic_derivation_graph, optimal_phase_wall_time,
     };
 
@@ -69,10 +72,15 @@ mod tests {
     async fn tiny_graph_speed_run_completes() {
         let server = SpeedTestServer::start().await.unwrap();
         let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
-        let workers =
-            SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(graph.output_nars.clone()))
-                .await
-                .unwrap();
+        let workers = SimulatedBuildWorkers::connect(
+            &server,
+            1,
+            4,
+            output_path_nar,
+            cache_queries_for(&graph),
+        )
+        .await
+        .unwrap();
         let give_up_at = Instant::now() + Duration::from_secs(60);
         let without_database_counters = async || Ok(DatabaseCounters::default());
         let started = capture_phase_boundary(Instant::now(), &without_database_counters)
@@ -119,6 +127,10 @@ mod tests {
         assert!(phases.wide.pass_ms_by_part.contains_key("kick"));
         assert_eq!(workers.completion_times().len(), 12);
         assert_eq!(workers.first_assigned_times().len(), 12);
+        let cache_queries = summarize_cache_queries(&workers.cache_queries().take_records());
+        let direct = &cache_queries[&QueryPathSet::DirectInputs];
+        assert_eq!(direct.failed_queries, 0);
+        assert_eq!(direct.found_paths, direct.paths);
         assert_eq!(
             count_completed_derivation_builds(&server.db.connection(), eval.evaluation)
                 .await
@@ -157,9 +169,10 @@ mod tests {
     async fn a_failed_build_job_fails_the_run_at_once_and_names_the_job() {
         let server = SpeedTestServer::start().await.unwrap();
         let graph = make_synthetic_derivation_graph(1, &TINY_TEST_GRAPH_SHAPE);
-        let workers = SimulatedBuildWorkers::connect(&server, 1, 4, Arc::new(HashMap::new()))
-            .await
-            .unwrap();
+        let workers =
+            SimulatedBuildWorkers::connect(&server, 1, 4, |_| None, cache_queries_for(&graph))
+                .await
+                .unwrap();
         let give_up_at = Instant::now() + Duration::from_secs(60);
         let eval = report_evaluation(&server, &graph, give_up_at)
             .await
@@ -202,6 +215,13 @@ mod tests {
         server.stop().await;
     }
 
+    fn cache_queries_for(graph: &SyntheticGraph) -> Arc<CacheQueryRecorder> {
+        Arc::new(CacheQueryRecorder::new(DependencyOutputs::from_graph(
+            graph,
+            graph.dependency_indexes(),
+        )))
+    }
+
     async fn run_speed_test(
         server: &SpeedTestServer,
         graph: &SyntheticGraph,
@@ -220,7 +240,11 @@ mod tests {
             server,
             SIMULATED_WORKER_COUNT,
             slots_per_worker,
-            Arc::new(graph.output_nars.clone()),
+            output_path_nar,
+            Arc::new(CacheQueryRecorder::new(DependencyOutputs::from_graph(
+                graph,
+                dependencies.clone(),
+            ))),
         )
         .await
         .unwrap();
@@ -234,6 +258,8 @@ mod tests {
         let retried_writer_transactions_before = sum_sample_count(GRAPH_TRANSACTION_RETRIES);
         let writer_savepoint_count_before = sum_sample_count(GRAPH_SAVEPOINT_COUNT);
 
+        let heap_bytes_before_run = net_heap_bytes();
+        let heap_peak_sampler = HeapPeakSampler::start();
         let give_up_at = Instant::now() + deadline;
         let started = capture_phase_boundary(Instant::now(), &read_counters)
             .await
@@ -276,6 +302,7 @@ mod tests {
             ),
         );
         let ((eval, finished_at), observation) = watched.unwrap();
+        let peak_server_heap_bytes = heap_peak_sampler.stop();
         let metrics_at_evaluation_end = sum_metrics_by_label_per_minute();
 
         let counters_after = read_database_counters(server).await.unwrap();
@@ -309,6 +336,8 @@ mod tests {
             .copied()
             .expect("a wide-phase build was assigned");
         let last_completion = *completions.iter().max().expect("a build completed");
+        let cache_query_records = workers.cache_queries().take_records();
+        let max_cache_queries_in_flight = workers.cache_queries().max_in_flight();
         let frames = workers.stop().await;
 
         let started = PhaseBoundarySnapshot {
@@ -397,6 +426,13 @@ mod tests {
                 parent_still_blocked_rows,
                 ..unblock_measurements.unwrap()
             },
+            cache_queries: summarize_cache_queries(&cache_query_records),
+            max_cache_queries_in_flight,
+            heap_memory: HeapMeasurement::new(
+                heap_bytes_before_run,
+                peak_server_heap_bytes,
+                graph.derivations.len(),
+            ),
         }
     }
 }

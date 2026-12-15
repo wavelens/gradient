@@ -68,6 +68,60 @@ def statements_table(rows):
     return table(["Statement", "Calls", "Total ms"], [[r["query"], r["calls"], f"{r['total_ms']:.1f}"] for r in rows])
 
 
+def cache_query_section(measurements):
+    summaries = measurements.get("cache_queries")
+    if not summaries:
+        return ""
+    rows = []
+    for kind, summary in summaries.items():
+        latency = summary["latency_ms"]
+        per_query = summary["paths"] / summary["queries"] if summary["queries"] else 0.0
+        rows.append([kind, summary["queries"], f"{per_query:.1f}", f"{summary['found_paths']} of {summary['paths']}",
+                     summary["failed_queries"], f"{latency['median']:.1f}", f"{latency['percentile_95']:.1f}",
+                     f"{latency['max_value']:.1f}"])
+    note = ("Simulated builds ask the server cache for the outputs of direct dependencies before they start. Workers "
+            "ask the same way before they fetch inputs. Builds also send an extra query for up to 1,000 outputs "
+            "across the dependency closure in one of 16 cases. The server can answer these queries from PostgreSQL "
+            "while the scheduler is active. At most {max_in_flight} queries waited for a response at the same "
+            "time.").format(max_in_flight=measurements.get("max_cache_queries_in_flight", 0))
+    return (f'<h2>Cache queries during the run</h2><div class="card">'
+            + table(["Query", "Queries", "Paths per query", "Found", "Failed", "p50 ms", "p95 ms", "Max ms"], rows)
+            + f"<p>{escape(note)}</p></div>")
+
+
+def render_timer_parts_table(measurements):
+    rows = []
+    for phase_name, phase in measurements["phase_measurements"].items():
+        for label, entry in phase["pass_ms_by_part"].items():
+            if label != "timer" and not label.startswith("timer."):
+                continue
+            count = entry.get("sample_count", 0)
+            mean = entry.get("sample_sum", 0.0) / count if count else 0.0
+            rows.append((entry["max_value"], [label, phase_name, count, f"{mean:.1f}", f"{entry['max_value']:.1f}"]))
+    if not rows:
+        return ""
+    rows.sort(key=lambda row: row[0], reverse=True)
+    note = ("Each row is one step of the scheduler's periodic timer pass in one phase of a run. The row named timer "
+            "is the whole pass. Rows list the slowest step first.")
+    return (f'<h2>Timer pass steps</h2><div class="card">'
+            + table(["Step", "Phase", "Passes", "Mean ms", "Max ms"], [row for _, row in rows])
+            + f"<p>{escape(note)}</p></div>")
+
+
+def heap_memory_paragraph(measurements):
+    memory = measurements.get("heap_memory")
+    if not memory:
+        return ""
+    text = ("Server memory: heap peak for this run was {peak_mib:.0f} MiB. That is {per_derivation} bytes per "
+            "derivation above the {before_mib:.0f} MiB before the run. Allocations on the server's own threads make "
+            "up the count. Simulated workers and the test harness run on separate threads. Their allocations add "
+            "nothing to the count. Peak sampling interval: 1 ms.").format(
+                peak_mib=memory["peak_server_heap_bytes"] / 1048576,
+                before_mib=memory["heap_bytes_before_run"] / 1048576,
+                per_derivation=memory["heap_bytes_per_derivation"])
+    return f"<p>{escape(text)}</p>"
+
+
 def render_speed_check_page(measurements, baseline, failures):
     verdict = "Failed: " + escape("; ".join(failures)) if failures else "Passed"
     top = measurements["top_statements"]
@@ -79,8 +133,11 @@ def render_speed_check_page(measurements, baseline, failures):
         f"{measurements['slots_per_worker']} slots, wall time {measurements['wall_ms']} ms, "
         f"{measurements['steady_builds_per_second']:.1f} builds per second in the steady phase.</p>"
         f"<p>{graph_statistics_paragraph(measurements)}</p>"
+        f"{heap_memory_paragraph(measurements)}"
         f'<h2>Distance from optimal</h2><div class="card">{phase_speed_distance_table(measurements)}</div>'
         f'<h2>Counts</h2><div class="card">{counts_table(measurements, baseline)}</div>'
+        f"{cache_query_section(measurements)}"
+        f"{render_timer_parts_table(measurements)}"
         f'<h2>Phases</h2><div class="card">{phase_timeline(measurements["phases_ms"])}</div>'
         f'<h2>Top statements by total time</h2><div class="card">{statements_table(top["by_total_time"])}</div>'
         f'<h2>Top statements by calls</h2><div class="card">{statements_table(top["by_calls"])}</div>'

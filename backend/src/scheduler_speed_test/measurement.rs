@@ -26,7 +26,7 @@ use super::evaluation::{
     EVALUATION_STATUS_SQL, PARENTS_BLOCKED_SQL, TransactionCountingConnection,
 };
 use super::server::SpeedTestServer;
-use super::workers::SimulatedBuildWorkers;
+use super::workers::{CacheQueryRecord, QueryPathSet, SimulatedBuildWorkers};
 use super::workload::{
     ClosureSizeSummary, SyntheticGraph, compute_derivation_levels, summarize_input_closure_sizes,
 };
@@ -188,6 +188,64 @@ pub(crate) struct StageLatencyPercentiles {
     pub ready_to_dispatched_percentiles_ms: LatencyPercentiles,
 }
 
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub(crate) struct CacheQueryKindSummary {
+    pub queries: usize,
+    pub paths: usize,
+    pub answered_paths: usize,
+    pub found_paths: usize,
+    pub failed_queries: usize,
+    pub latency_ms: LatencyPercentiles,
+}
+
+pub(crate) fn summarize_cache_queries(
+    records: &[CacheQueryRecord],
+) -> BTreeMap<QueryPathSet, CacheQueryKindSummary> {
+    let mut latencies: BTreeMap<QueryPathSet, Vec<f64>> = BTreeMap::new();
+    let mut summaries: BTreeMap<QueryPathSet, CacheQueryKindSummary> = BTreeMap::new();
+    for record in records {
+        let summary = summaries.entry(record.kind).or_default();
+        summary.queries += 1;
+        summary.paths += record.paths;
+        if !record.failed {
+            summary.answered_paths += record.paths;
+        }
+        summary.found_paths += record.found;
+        summary.failed_queries += usize::from(record.failed);
+        latencies
+            .entry(record.kind)
+            .or_default()
+            .push(record.latency_ms);
+    }
+    for (kind, summary) in &mut summaries {
+        summary.latency_ms = p50_p95_max(&latencies[kind]);
+    }
+    summaries
+}
+
+#[derive(Serialize, Default, Debug, PartialEq, Eq)]
+pub(crate) struct HeapMeasurement {
+    pub heap_bytes_before_run: isize,
+    pub peak_server_heap_bytes: isize,
+    pub heap_bytes_per_derivation: isize,
+}
+
+impl HeapMeasurement {
+    pub fn new(
+        heap_bytes_before_run: isize,
+        peak_server_heap_bytes: isize,
+        derivations: usize,
+    ) -> Self {
+        let derivations = isize::try_from(derivations.max(1)).unwrap_or(isize::MAX);
+        Self {
+            heap_bytes_before_run,
+            peak_server_heap_bytes,
+            heap_bytes_per_derivation: (peak_server_heap_bytes - heap_bytes_before_run).max(0)
+                / derivations,
+        }
+    }
+}
+
 #[derive(Serialize, Default)]
 pub(crate) struct RecordTransactionMeasurements {
     pub writer_ms: f64,
@@ -262,6 +320,9 @@ pub(crate) struct SpeedTestMeasurements {
     pub transaction_measurements: RecordTransactionMeasurements,
     pub max_builds_in_progress: u32,
     pub unblock_measurements: MostParentsMeasurement,
+    pub cache_queries: BTreeMap<QueryPathSet, CacheQueryKindSummary>,
+    pub max_cache_queries_in_flight: usize,
+    pub heap_memory: HeapMeasurement,
 }
 
 pub(crate) fn build_graph_measurement(
@@ -903,6 +964,18 @@ mod tests {
     }
 
     #[test]
+    fn heap_growth_is_divided_per_derivation() {
+        assert_eq!(
+            HeapMeasurement::new(1000, 5000, 4).heap_bytes_per_derivation,
+            1000
+        );
+        assert_eq!(
+            HeapMeasurement::new(5000, 1000, 4).heap_bytes_per_derivation,
+            0
+        );
+    }
+
+    #[test]
     fn evicted_statement_entries_fail_the_measurement() {
         let since = StatementSnapshot::default();
         let now = StatementSnapshot {
@@ -1013,7 +1086,18 @@ mod tests {
                 "latency_percentiles",
                 "transaction_measurements",
                 "max_builds_in_progress",
-                "unblock_measurements"
+                "unblock_measurements",
+                "cache_queries",
+                "max_cache_queries_in_flight",
+                "heap_memory"
+            ])
+        );
+        assert_eq!(
+            keys(&json["heap_memory"]),
+            BTreeSet::from([
+                "heap_bytes_before_run",
+                "peak_server_heap_bytes",
+                "heap_bytes_per_derivation"
             ])
         );
         assert_eq!(
