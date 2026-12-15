@@ -180,6 +180,7 @@ impl TestState {
                 upstream_query: Arc::new(gradient_core::upstream::UpstreamQueryLimits::new(
                     32, 128,
                 )),
+                cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(64)),
                 nar_downloads: Arc::new(tokio::sync::Semaphore::new(16)),
                 upload_admission: gradient_storage::admission::UploadAdmission::new(
                     gradient_storage::admission::Limits {

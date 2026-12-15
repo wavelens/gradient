@@ -15,10 +15,12 @@ use gradient_types::ids::{
 use gradient_types::{
     BuildProgress, BuildProgressPhase, EvaluationProgress, StorePath, StorePathMapper,
 };
+use ractor::ActorRef;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
+use gradient_pool::session_port::SessionSignal;
 use gradient_scheduler::actor::{WorkerCapabilities, WorkerMetrics};
 use gradient_scheduler::jobs::{Assignment, PendingJob, Reattached};
 use gradient_scheduler::reclaim::JobWaitingForNodes;
@@ -47,9 +49,12 @@ use super::eval_split::{
 use super::job_events::{JobEvent, JobEvents};
 use super::log_lane::{LogLane, LogTarget};
 use super::nar_serve::{NarStreamResume, ServeSlot, serve_nar_batch_request, serve_nar_request};
-use super::refusal::{refuse, refuse_waiting_requests};
+use super::refusal::{refusal, refuse, refuse_waiting_requests};
+use super::session_actor::SessionMsg;
 use super::socket::{ProtoWriter, send_error, send_server_msg};
-use super::store_paths::{inbound_or_refuse, outbound_message, project_mapper, unmapped_project};
+use super::store_paths::{
+    inbound_message, inbound_or_refuse, outbound_message, project_mapper, unmapped_project,
+};
 use super::upload::{UploadSession, UploadedStorePathDeriverChoice};
 use gradient_db::cache_paths::project_read_caches;
 use gradient_db::store_path_content_variant_reader_choice::{
@@ -1143,6 +1148,7 @@ impl<'a> InboundContext<'a> {
             writer: self.writer.clone(),
             peer_id: self.peer_id.to_owned(),
             active: self.active.clone(),
+            session: None,
         }
     }
 
@@ -1624,6 +1630,8 @@ impl<'a> InboundContext<'a> {
     }
 }
 
+pub(super) const CACHE_REPLY_SEND_RESERVE: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub(super) struct RpcContext {
     handles: SessionHandles,
@@ -1631,6 +1639,7 @@ pub(super) struct RpcContext {
     writer: ProtoWriter,
     peer_id: String,
     active: ActiveJobs,
+    session: Option<ActorRef<SessionMsg>>,
 }
 
 impl RpcContext {
@@ -1640,6 +1649,7 @@ impl RpcContext {
         writer: ProtoWriter,
         peer_id: String,
         active: ActiveJobs,
+        session: Option<ActorRef<SessionMsg>>,
     ) -> Self {
         Self {
             handles,
@@ -1647,6 +1657,7 @@ impl RpcContext {
             writer,
             peer_id,
             active,
+            session,
         }
     }
 
@@ -1674,20 +1685,128 @@ impl RpcContext {
             .spawn(async move { rpc.answer(msg).await });
     }
 
+    async fn send_reply_or_close(&self, reply: &ServerMessage, deadline: tokio::time::Instant) {
+        let variant = reply.variant_name();
+        let sent = tokio::time::timeout_at(deadline, send_server_msg(&self.writer, reply)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            warn!(
+                peer_id = %self.peer_id,
+                variant,
+                "Failed to send the CacheQuery response within the server budget. Close the session so the worker can reconnect."
+            );
+            if let Some(session) = &self.session {
+                let _ = session.send_message(SessionMsg::Signal(SessionSignal::Close {
+                    reason: "CacheQuery reply send timed out or failed within server budget"
+                        .to_owned(),
+                }));
+            }
+        }
+    }
+
+    async fn reply_budget_exceeded(
+        &self,
+        msg: &ClientMessage,
+        total_deadline: tokio::time::Instant,
+    ) {
+        let reply = match msg {
+            ClientMessage::CacheQuery {
+                job_id, query_id, ..
+            } => {
+                warn!(
+                    peer_id = %self.peer_id,
+                    %job_id,
+                    %query_id,
+                    budget_secs = CACHE_QUERY_BUDGET.as_secs(),
+                    "CacheQuery exceeded server budget; replying CacheError"
+                );
+                ServerMessage::CacheError {
+                    query_id: query_id.clone(),
+                    message: "cache query exceeded server budget".to_owned(),
+                }
+            }
+            ClientMessage::QueryKnownDerivations {
+                job_id, query_id, ..
+            } => {
+                warn!(
+                    peer_id = %self.peer_id,
+                    %job_id,
+                    %query_id,
+                    budget_secs = CACHE_QUERY_BUDGET.as_secs(),
+                    "QueryKnownDerivations exceeded server budget; pruning nothing"
+                );
+                ServerMessage::KnownDerivations {
+                    query_id: query_id.clone(),
+                    known: Vec::new(),
+                }
+            }
+            _ => return,
+        };
+        self.send_reply_or_close(&reply, total_deadline).await;
+    }
+
+    async fn refuse_or_close(
+        &self,
+        msg: &ClientMessage,
+        reason: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        warn!(
+            peer_id = %self.peer_id,
+            variant = msg.variant_name(),
+            job_id = msg.job_id(),
+            %reason,
+            "message refused"
+        );
+        for reply in refusal(msg, reason) {
+            self.send_reply_or_close(&reply, deadline).await;
+        }
+    }
+
     async fn answer(&self, msg: ClientMessage) {
+        let total_deadline = tokio::time::Instant::now() + CACHE_QUERY_BUDGET;
+        let work_deadline = total_deadline
+            .checked_sub(CACHE_REPLY_SEND_RESERVE)
+            .unwrap_or(total_deadline);
         let job_id = msg.job_id().unwrap_or_default();
         let (Some(project_id), Some(content_variant_reader)) = (
             self.active.session_project(job_id),
             self.active
                 .store_path_content_variant_reader_for_job(job_id),
         ) else {
-            refuse(&self.writer, &msg, "the job does not resolve to a project").await;
+            self.refuse_or_close(
+                &msg,
+                "the job does not resolve to a project",
+                total_deadline,
+            )
+            .await;
             return;
         };
-        let mapper = match self.handles.db.project_mapper(project_id).await {
-            Ok(mapper) => mapper,
-            Err(e) => {
-                refuse(&self.writer, &msg, &unmapped_project(&e)).await;
+        let _permit = match tokio::time::timeout_at(
+            work_deadline,
+            Arc::clone(&self.handles.cache_query_tasks).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                self.reply_budget_exceeded(&msg, total_deadline).await;
+                return;
+            }
+        };
+        let mapper = match tokio::time::timeout_at(
+            work_deadline,
+            self.handles.db.project_mapper(project_id),
+        )
+        .await
+        {
+            Ok(Ok(mapper)) => mapper,
+            Ok(Err(e)) => {
+                self.refuse_or_close(&msg, &unmapped_project(&e), total_deadline)
+                    .await;
+                return;
+            }
+            Err(_) => {
+                self.reply_budget_exceeded(&msg, total_deadline).await;
                 return;
             }
         };
@@ -1695,8 +1814,13 @@ impl RpcContext {
             ClientMessage::QueryKnownDerivations { drv_paths, .. } => drv_paths.clone(),
             _ => Vec::new(),
         };
-        let Some(msg) = inbound_or_refuse(&self.writer, &mapper, msg).await else {
-            return;
+        let msg = match inbound_message(msg.clone(), &mapper) {
+            Ok(mapped) => mapped,
+            Err(e) => {
+                self.refuse_or_close(&msg, &e.to_string(), total_deadline)
+                    .await;
+                return;
+            }
         };
         let reply = match msg {
             ClientMessage::CacheQuery {
@@ -1710,6 +1834,7 @@ impl RpcContext {
                 let querying_job = CacheQueryJob {
                     project: project_id,
                     content_variant_reader,
+                    mapper: Some(mapper.clone()),
                 };
                 self.on_cache_query(
                     querying_job,
@@ -1719,6 +1844,7 @@ impl RpcContext {
                     nar_sizes,
                     mode,
                     external,
+                    work_deadline,
                 )
                 .await
             }
@@ -1731,18 +1857,13 @@ impl RpcContext {
                     &derivation_store_paths_from_worker_before_mapping,
                     drv_paths,
                 );
-                self.on_query_known_derivations(job_id, query_id, drv_paths)
+                self.on_query_known_derivations(job_id, query_id, drv_paths, work_deadline)
                     .await
             }
             _ => return,
         };
-        let variant = reply.variant_name();
-        if send_server_msg(&self.writer, &outbound_message(reply, &mapper))
-            .await
-            .is_err()
-        {
-            debug!(peer_id = %self.peer_id, variant, "reply send failed; connection closing");
-        }
+        self.send_reply_or_close(&outbound_message(reply, &mapper), total_deadline)
+            .await;
     }
 
     #[allow(
@@ -1758,6 +1879,7 @@ impl RpcContext {
         nar_sizes: Vec<Option<u64>>,
         mode: gradient_wire::types::QueryMode,
         external: bool,
+        work_deadline: tokio::time::Instant,
     ) -> ServerMessage {
         trace!(peer_id = %self.peer_id, %job_id, %query_id, count = paths.len(), ?mode, external, "CacheQuery");
         let answer = handle_cache_query(
@@ -1772,7 +1894,7 @@ impl RpcContext {
 
         // A DB error or an over-budget handler is indeterminate, never "absent". `CacheError` is
         // making the worker retry instead of failing the eval with `InputsUnavailable`.
-        match tokio::time::timeout(CACHE_QUERY_BUDGET, answer).await {
+        match tokio::time::timeout_at(work_deadline, answer).await {
             Ok(Ok(cached)) => {
                 trace!(peer_id = %self.peer_id, %job_id, %query_id, entries = cached.len(), "CacheStatus");
                 ServerMessage::CacheStatus { query_id, cached }
@@ -1799,6 +1921,7 @@ impl RpcContext {
         job_id: String,
         query_id: String,
         drv_paths: Vec<String>,
+        work_deadline: tokio::time::Instant,
     ) -> ServerMessage {
         trace!(peer_id = %self.peer_id, %job_id, %query_id, count = drv_paths.len(), "QueryKnownDerivations");
         let hashes: Vec<String> = drv_paths
@@ -1809,19 +1932,28 @@ impl RpcContext {
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
-        let known = match self.scheduler.active_job(&job_id).await {
-            Some(job) if job.prunes_walk() => {
-                match self.handles.graph.known_derivations(hashes).await {
-                    Ok(known) => known,
-                    Err(e) => {
-                        warn!(peer_id = %self.peer_id, %job_id, error = %e, "QueryKnownDerivations degraded; pruning nothing");
-                        vec![]
+        let lookup = async {
+            match self.scheduler.active_job(&job_id).await {
+                Some(job) if job.prunes_walk() => {
+                    match self.handles.graph.known_derivations(hashes).await {
+                        Ok(known) => known,
+                        Err(e) => {
+                            warn!(peer_id = %self.peer_id, %job_id, error = %e, "QueryKnownDerivations degraded; pruning nothing");
+                            vec![]
+                        }
                     }
                 }
+                Some(_) => vec![],
+                None => {
+                    warn!(peer_id = %self.peer_id, %job_id, "QueryKnownDerivations: no active job");
+                    vec![]
+                }
             }
-            Some(_) => vec![],
-            None => {
-                warn!(peer_id = %self.peer_id, %job_id, "QueryKnownDerivations: no active job");
+        };
+        let known = match tokio::time::timeout_at(work_deadline, lookup).await {
+            Ok(known) => known,
+            Err(_) => {
+                warn!(peer_id = %self.peer_id, %job_id, %query_id, budget_secs = CACHE_QUERY_BUDGET.as_secs(), "QueryKnownDerivations exceeded server budget; pruning nothing");
                 vec![]
             }
         };

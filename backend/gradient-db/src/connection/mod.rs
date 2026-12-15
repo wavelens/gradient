@@ -46,6 +46,7 @@ fn make_connect_options(
     cli: &Cli,
     max_connections: u32,
     min_connections: u32,
+    statement_timeout: Option<Duration>,
 ) -> Result<ConnectOptions> {
     let mut opt = ConnectOptions::new(db_url(cli)?);
 
@@ -64,13 +65,19 @@ fn make_connect_options(
         .max_lifetime(Duration::from_secs(1800));
 
     let isolate_projects = cli.trust.isolate_projects;
+    let statement_timeout_ms = statement_timeout.map(|d| d.as_millis().to_string());
     opt.map_sqlx_postgres_opts(move |pg| {
-        pg.options([(
-            crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME,
-            isolate_projects,
-        )])
-        // JIT can spend seconds compiling recursive graph walks, because cost estimates hit millions, but actual execution time is milliseconds.
-        .options([("jit", "off")])
+        let pg = pg
+            .options([(
+                crate::store_path_content_variant_trust::ISOLATE_PROJECTS_SETTING_NAME,
+                isolate_projects,
+            )])
+            // JIT can spend seconds compiling recursive graph walks, because cost estimates hit millions, but actual execution time is milliseconds.
+            .options([("jit", "off")]);
+        match &statement_timeout_ms {
+            Some(ms) => pg.options([("statement_timeout", ms.as_str())]),
+            None => pg,
+        }
     });
 
     Ok(opt)
@@ -148,6 +155,7 @@ pub async fn connect_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli,
         cli.database.max_connections.get(),
         cli.database.min_connections,
+        None,
     )?)
     .await
     .context("connect to database")?;
@@ -258,6 +266,7 @@ pub async fn connect_web_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli,
         cli.database.web_max_connections.get(),
         cli.database.web_min_connections,
+        None,
     )?)
     .await
     .context("connect web database pool")
@@ -268,6 +277,7 @@ pub async fn connect_cache_db(cli: &Cli) -> Result<DatabaseConnection> {
         cli,
         cli.database.cache_max_connections.get(),
         cli.database.cache_min_connections,
+        Some(gradient_wire::messages::CACHE_QUERY_BUDGET),
     )?)
     .await
     .context("connect cache database pool")

@@ -29,6 +29,7 @@ type ContentVariantByStoreHash = HashMap<String, gradient_entity::cached_path::M
 pub(super) struct CacheQueryJob {
     pub(super) project: ProjectId,
     pub(super) content_variant_reader: StorePathContentVariantReader,
+    pub(super) mapper: Option<StorePathMapper>,
 }
 
 impl CacheQueryJob {
@@ -37,6 +38,7 @@ impl CacheQueryJob {
         Self {
             project,
             content_variant_reader: StorePathContentVariantReader::Project(project),
+            mapper: None,
         }
     }
 }
@@ -342,17 +344,9 @@ async fn probe_upstreams_and_record_metrics(
         }
     }
 
-    let bucket = {
-        use chrono::Timelike as _;
-        let now = gradient_types::now();
-        now.with_second(0)
-            .and_then(|t: chrono::NaiveDateTime| t.with_nanosecond(0))
-            .unwrap_or(now)
-    };
-    if let Err(e) =
-        gradient_db::caches::upstream::upsert_upstream_metrics(db, bucket, &by_url).await
-    {
-        warn!(error = %e, "failed to flush upstream metrics");
+    if !by_url.is_empty() {
+        let bucket = gradient_db::metrics::cache_traffic::minute_bucket(gradient_types::now());
+        handles.cache_traffic.record_upstream_accum(bucket, by_url);
     }
 
     batch
@@ -418,13 +412,18 @@ async fn pull_upstream_nar_urls(
             .filter(|(h, p)| held_hashes.contains(h.as_str()) && !answered_paths.contains(p))
             .cloned()
             .collect();
-        let batch = probe_upstreams_and_record_metrics(
-            handles,
-            vec![endpoint],
-            mapper,
-            parse_requested_store_paths(&unanswered_queries),
-        )
-        .await;
+        let targets = parse_requested_store_paths(&unanswered_queries);
+        let outbound_hash_by_local: HashMap<String, String> = targets
+            .iter()
+            .map(|target| {
+                (
+                    target.hash().to_owned(),
+                    mapper.outbound(target).hash().to_string(),
+                )
+            })
+            .collect();
+        let batch =
+            probe_upstreams_and_record_metrics(handles, vec![endpoint], mapper, targets).await;
         result.extend(batch.found.into_iter().map(|(hash, found)| {
             restore_requested_path(&requested_store_paths_by_hash, &hash, found.path)
         }));
@@ -433,6 +432,13 @@ async fn pull_upstream_nar_urls(
         if missed.is_empty() {
             continue;
         }
+        let outbound_missed: Vec<String> = missed
+            .iter()
+            .filter_map(|hash| outbound_hash_by_local.get(hash).cloned())
+            .collect();
+        handles
+            .upstream_query
+            .invalidate_narinfo_cache(upstream, &outbound_missed);
         if let Err(e) =
             gradient_db::caches::demotion::end_upstream_hold(&handles.db, upstream, Some(&missed))
                 .await
@@ -738,9 +744,13 @@ async fn query(
         worker,
         policy: &*handles.worker_job_policy,
     };
+    let mapper = match job.mapper {
+        Some(mapper) => Some(mapper),
+        None => project_mapper(&handles.db, project_id).await,
+    };
     if !may_consult_upstream_caches(mode, external) {
         if matches!(mode, QueryMode::Pull | QueryMode::Push)
-            && let Some(mapper) = project_mapper(&handles.db, project_id).await
+            && let Some(mapper) = mapper
         {
             extend_with_upstream_cache_hits(
                 handles,
@@ -756,7 +766,7 @@ async fn query(
         return Ok(result);
     }
 
-    if let Some(mapper) = project_mapper(&handles.db, project_id).await {
+    if let Some(mapper) = mapper {
         extend_with_upstream_results(
             handles,
             allowed,

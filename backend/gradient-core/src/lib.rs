@@ -494,6 +494,9 @@ pub async fn init_state(
         config.cache.upstream_query_concurrency.get(),
         config.cache.upstream_http2_query_concurrency.get(),
     ));
+    let cache_query_tasks = usize::try_from(config.database.cache_max_connections.get())
+        .unwrap_or(32)
+        .saturating_mul(2);
     let nar_downloads = config.nar.max_concurrent_downloads.get();
     let upload_limits = gradient_storage::admission::Limits {
         concurrency: config.upload.concurrency.get(),
@@ -535,6 +538,7 @@ pub async fn init_state(
             manifest_state: Default::default(),
             pending_credentials: Default::default(),
             upstream_query,
+            cache_query_tasks: Arc::new(tokio::sync::Semaphore::new(cache_query_tasks)),
             nar_downloads: Arc::new(tokio::sync::Semaphore::new(nar_downloads)),
             upload_admission: gradient_storage::admission::UploadAdmission::new(upload_limits),
             verified_drv_cache: Default::default(),

@@ -192,6 +192,7 @@ impl Actor for SessionActor {
             writer.clone(),
             peer_id.clone(),
             active.clone(),
+            Some(myself.clone()),
         );
         let dispatch_session = DispatchSession {
             scheduler: Arc::clone(&scheduler),
