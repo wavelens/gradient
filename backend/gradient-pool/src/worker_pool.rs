@@ -361,6 +361,7 @@ impl WorkerPool {
         if let Some(slot) = self.workers.get_mut(id) {
             let s = slot.shared_mut();
             s.cpu_usage_pct = Some(cpu_usage_pct);
+            s.assigned_cpu_build_jobs_at_report = s.assigned_cpu_build_jobs();
             s.ram_free_mb = Some(ram_free_mb);
             s.disk_speed_mbps = disk_speed_mbps;
             s.upload_speed_mbps = upload_speed_mbps;
@@ -548,7 +549,7 @@ impl WorkerPool {
                 cpu_core_score: s.cpu_core_score,
                 ram_total_mb: s.ram_total_mb,
                 ram_free_mb: s.ram_free_mb,
-                cpu_usage_pct: s.cpu_usage_pct,
+                cpu_usage_pct: s.scaled_cpu_percent(),
                 disk_speed_mbps: s.disk_speed_mbps,
                 upload_speed_mbps: s.upload_speed_mbps,
                 download_speed_mbps: s.download_speed_mbps,
@@ -1655,6 +1656,41 @@ mod tests {
             next(&pool, now + Duration::from_secs(25)),
             Some((Duration::from_secs(15), 4_000))
         );
+    }
+
+    #[test]
+    fn a_cpu_report_counts_only_the_builds_still_assigned_until_the_next_report() {
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_capabilities(
+            "w1",
+            WorkerProfile {
+                cpu_count: 8,
+                ram_total_mb: 64_000,
+                max_concurrent_builds: 4,
+                ..Default::default()
+            },
+        );
+        let cpu = |pool: &WorkerPool| pool.metrics_for("w1").unwrap().cpu_usage_pct;
+        pool.update_metrics("w1", 40.0, 20_000, None, None, None);
+        pool.assign_job("w1", "a", JobKind::Build, 1_000, 4_000, None);
+        pool.assign_job("w1", "b", JobKind::Build, 1_000, 4_000, None);
+        assert_eq!(cpu(&pool), Some(40.0));
+
+        pool.update_metrics("w1", 100.0, 20_000, None, None, None);
+        pool.release_job("w1", "a");
+        assert_eq!(cpu(&pool), Some(50.0));
+
+        pool.assign_job("w1", "c", JobKind::Build, 1_000, 4_000, None);
+        pool.assign_job("w1", "d", JobKind::Build, 1_000, 4_000, None);
+        assert_eq!(cpu(&pool), Some(100.0));
+
+        pool.update_metrics("w1", 60.0, 20_000, None, None, None);
+        pool.release_job("w1", "c");
+        assert_eq!(cpu(&pool), Some(40.0));
+        pool.assign_job("w1", "e", JobKind::Build, 1_000, 4_000, None);
+        pool.assign_job("w1", "f", JobKind::Build, 1_000, 4_000, None);
+        assert_eq!(cpu(&pool), Some(80.0));
     }
 
     #[test]

@@ -133,6 +133,7 @@ pub struct WorkerShared {
     pub build_cores: Option<u32>,
     pub exec: Option<ExecInventory>,
     pub cpu_usage_pct: Option<f32>,
+    pub assigned_cpu_build_jobs_at_report: u32,
     pub ram_free_mb: Option<u64>,
     pub disk_speed_mbps: Option<f32>,
     pub upload_speed_mbps: Option<f32>,
@@ -163,6 +164,15 @@ impl WorkerShared {
 
     pub fn assigned_cpu_build_jobs(&self) -> u32 {
         self.assigned_jobs.cpu_build_jobs()
+    }
+
+    pub fn scaled_cpu_percent(&self) -> Option<f32> {
+        let at_report = self.assigned_cpu_build_jobs_at_report;
+        let now = self.assigned_cpu_build_jobs();
+        self.cpu_usage_pct.map(|pct| match at_report {
+            0 => pct,
+            _ => (pct * now as f32 / at_report as f32).min(100.0),
+        })
     }
 
     pub fn assigned_over_limit_jobs(&self) -> u32 {
@@ -317,6 +327,7 @@ impl TypedWorker<Active> {
                 build_cores: None,
                 exec: None,
                 cpu_usage_pct: None,
+                assigned_cpu_build_jobs_at_report: 0,
                 ram_free_mb: None,
                 disk_speed_mbps: None,
                 upload_speed_mbps: None,
