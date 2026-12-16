@@ -25490,6 +25490,11 @@ components:
         linked_account_can_grant:
           type: boolean
           default: false
+        missing_allowed_host:
+          type:
+          - string
+          - 'null'
+          description: An SSH repository host outside the allowed repository hosts of the connection. Add that host to the list and the repository can fit. Populate this field only for a caller who can change the connection, and only when the repository host and the connection host share a parent domain, such as ssh.example.com and git.example.com.
     RepositoryGrantResponse:
       type: object
       required:
@@ -26575,6 +26580,20 @@ components:
             type: string
             enum:
             - install_github_app
+      - type: object
+        required:
+        - connection
+        - host
+        - type
+        properties:
+          connection:
+            $ref: '#/components/schemas/GitHostConnectionId'
+          host:
+            type: string
+          type:
+            type: string
+            enum:
+            - add_allowed_repository_host
       - type: object
         required:
         - type

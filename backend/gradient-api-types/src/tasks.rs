@@ -584,6 +584,10 @@ pub enum TaskGitHostChainStepAction {
     InstallGithubApp {
         account: String,
     },
+    AddAllowedRepositoryHost {
+        connection: GitHostConnectionId,
+        host: String,
+    },
     InstallWebhook,
     AddWebhookOnHost {
         webhook_url: String,

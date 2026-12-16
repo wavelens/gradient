@@ -234,6 +234,10 @@ pub struct RepositoryFit {
     #[serde(default)]
     #[schema(required = false, default = false)]
     pub linked_account_can_grant: bool,
+    /// An SSH repository host outside the allowed repository hosts of the connection. Add that host to the list and the repository can fit. Populate this field only for a caller who can change the connection, and only when the repository host and the connection host share a parent domain, such as ssh.example.com and git.example.com.
+    #[serde(default)]
+    #[schema(required = false)]
+    pub missing_allowed_host: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]

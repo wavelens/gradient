@@ -247,6 +247,9 @@ pub(crate) async fn summaries(
                 let mut fit = repository_fit_for_git_host_connection(repository, &connection);
                 fit.linked_account_can_grant =
                     linked_account_can_grant(&connection, has_github_login, repository, &fit);
+                fit.missing_allowed_host = fit
+                    .missing_allowed_host
+                    .filter(|_| can_manage && !connection.managed);
                 fit
             }),
             auto_add_project: connection

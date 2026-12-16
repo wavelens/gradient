@@ -45,7 +45,7 @@ use gradient_types::events::audit::Action;
 use gradient_types::git_host::{
     AutoAddedTaskDefaults, GitHostConnectionCapabilities, GitHostConnectionOwner,
     MissingGitHostConnectionSetting, check_auto_added_task_defaults,
-    normalize_allowed_repository_hosts,
+    normalize_allowed_repository_hosts, shared_parent_domain_host,
 };
 use gradient_types::*;
 use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
@@ -61,12 +61,14 @@ pub(crate) fn repository_fit_for_git_host_connection(
             can_be_selected: false,
             reason: Some(reason),
             linked_account_can_grant: false,
+            missing_allowed_host: shared_parent_domain_host(repository, connection),
         },
         Ok(()) => RepositoryFit {
             fits: true,
             can_be_selected: true,
             reason: None,
             linked_account_can_grant: false,
+            missing_allowed_host: None,
         },
     }
 }
@@ -1003,6 +1005,15 @@ mod tests {
             &connection(GitHostType::Gitea, Some("https://git.example.com")),
         );
         assert!(!other_host.fits && !other_host.can_be_selected);
+        assert_eq!(other_host.missing_allowed_host, None);
+        let sibling_host = repository_fit_for_git_host_connection(
+            "git@ssh.example.com:acme/infra.git",
+            &connection(GitHostType::Gitea, Some("https://git.example.com")),
+        );
+        assert_eq!(
+            sibling_host.missing_allowed_host.as_deref(),
+            Some("ssh.example.com")
+        );
     }
 
     #[test]

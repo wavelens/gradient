@@ -208,11 +208,26 @@ fn connection_step(
             TaskGitHostChainStepState::Attention,
             format!("No connection to {}", repository.host),
             input
-                .can_create_connection
-                .then(|| TaskGitHostChainStepAction::CreateConnection {
-                    git_host_type: guess_git_host_type(&repository.host)
-                        .map(|t| t.as_path_segment().to_owned()),
-                    base_url: format!("https://{}", repository.host),
+                .available_connections
+                .iter()
+                .find_map(|connection| {
+                    Some(TaskGitHostChainStepAction::AddAllowedRepositoryHost {
+                        connection: connection.id,
+                        host: connection
+                            .repository_fit
+                            .as_ref()?
+                            .missing_allowed_host
+                            .clone()?,
+                    })
+                })
+                .or_else(|| {
+                    input.can_create_connection.then(|| {
+                        TaskGitHostChainStepAction::CreateConnection {
+                            git_host_type: guess_git_host_type(&repository.host)
+                                .map(|t| t.as_path_segment().to_owned()),
+                            base_url: format!("https://{}", repository.host),
+                        }
+                    })
                 }),
         ),
     }
@@ -472,6 +487,7 @@ mod tests {
                 can_be_selected: fits,
                 reason: (!fits).then(|| "Different host".to_owned()),
                 linked_account_can_grant: false,
+                missing_allowed_host: None,
             }),
             auto_add_project: None,
             auto_add_task_defaults: None,
@@ -640,6 +656,29 @@ mod tests {
             Some(TaskGitHostChainStepAction::CreateConnection {
                 git_host_type: None,
                 base_url: "https://git.example.com".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn connection_with_a_missing_allowed_host_asks_to_add_the_host_to_it() {
+        let mut sibling = connection(false);
+        sibling
+            .repository_fit
+            .as_mut()
+            .unwrap()
+            .missing_allowed_host = Some("ssh.example.com".to_owned());
+        let available = [connection(false), sibling.clone()];
+        let chain = check_task_repository_readable_git_host_webhook_and_commit_status(&input(
+            "ssh://git@ssh.example.com:2222/acme/app.git",
+            None,
+            &available,
+        ));
+        assert_eq!(
+            chain.connection.action,
+            Some(TaskGitHostChainStepAction::AddAllowedRepositoryHost {
+                connection: sibling.id,
+                host: "ssh.example.com".to_owned(),
             })
         );
     }

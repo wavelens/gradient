@@ -116,6 +116,9 @@
           } @else {
             <p class="gr-form-aside" data-testid="no-connection">
               <span>No connection for {{ repositoryHostName() }}</span>
+              @if (missingAllowedHostConnection(); as missing) {
+                <app-add-repository-host-button size="small" [connection]="missing.connection" [host]="missing.host" (added)="loadConnections($event.id)" />
+              }
               @if (canManageIntegrations()) {
                 <button grButton severity="secondary" size="small" label="New connection" icon="add" (click)="openCreateConnection()" data-testid="new-connection"></button>
               }

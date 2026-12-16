@@ -363,6 +363,40 @@ describe('ConnectRepositoryComponent', () => {
     expect((forgejo.nativeElement as HTMLElement).querySelector('[data-testid="new-connection"]')).not.toBeNull();
   });
 
+  it('offers to allow an SSH host on the connection of a sibling host next to a new connection', () => {
+    const gitea: GitHostConnectionSummary = {
+      id: 'c1',
+      owner: { type: 'project', name: 'acme' },
+      name: 'gitea',
+      display_name: 'Gitea',
+      git_host_type: 'gitea',
+      base_url: 'https://git.example.com',
+      allowed_repository_hosts: ['ssh2.example.com'],
+      receives_events: true,
+      reports_status: true,
+      can_manage: true,
+      access_token_refreshes_automatically: false,
+      refused_signature_count: 0,
+      task_count: 0,
+      repository_fit: { fits: false, can_be_selected: false, reason: 'Other host', missing_allowed_host: 'ssh.example.com' },
+    };
+    const list = vi.fn(() => of([gitea]));
+    const fixture = render(WIZARD, {}, {}, ['createTask', 'manageIntegrations'], undefined, [], list);
+    const patch = vi.fn(() => of({ ...gitea, allowed_repository_hosts: ['ssh.example.com', 'ssh2.example.com'] }));
+    Object.assign(TestBed.inject(GitHostConnectionsApi), { patch });
+    fixture.componentInstance.repositoryChanged('ssh://git@ssh.example.com:2222/acme/app.git');
+    fixture.componentInstance.continueFromRepository();
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="new-connection"]')).not.toBeNull();
+    const add = el.querySelector<HTMLButtonElement>('[data-testid="add-repository-host"]');
+    expect(add?.textContent).toContain('Allow ssh.example.com on Gitea');
+    add!.click();
+    expect(patch).toHaveBeenCalledWith(gitea.owner, 'c1', { allowed_repository_hosts: ['ssh2.example.com', 'ssh.example.com'] });
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(fixture.componentInstance.selectedConnectionId()).toBe('c1');
+  });
+
   describe('for a GitHub repository with no installation', () => {
     const installUrl = 'https://github.com/apps/gradient-ci/installations/new';
 
