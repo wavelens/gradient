@@ -103,6 +103,15 @@ impl UpstreamBreakers {
         }
     }
 
+    pub fn cooldown_ends_at(&self, id: CacheUpstreamId) -> Option<Instant> {
+        let now = Instant::now();
+        self.inner
+            .lock()
+            .get(&id)
+            .and_then(|b| b.open_until)
+            .filter(|until| now < *until)
+    }
+
     pub fn record_at(&self, id: CacheUpstreamId, kind: SampleKind, sent_at: Instant, now: Instant) {
         let mut guard = self.inner.lock();
         let b = guard.entry(id).or_default();
@@ -271,19 +280,12 @@ impl ProbeResult {
         samples: Vec<ProbeSample>,
         missed_upstreams: Vec<CacheUpstreamId>,
         tripped: Vec<CacheUpstreamId>,
+        failed_upstreams: Vec<CacheUpstreamId>,
     ) -> Self {
         let unanswered = if best.is_some() {
             Vec::new()
         } else {
-            tripped
-                .into_iter()
-                .chain(
-                    samples
-                        .iter()
-                        .filter(|s| s.kind == SampleKind::Error)
-                        .map(|s| s.upstream),
-                )
-                .collect()
+            tripped.into_iter().chain(failed_upstreams).collect()
         };
         Self {
             best,
@@ -678,6 +680,7 @@ pub async fn lookup_upstream_narinfo(
     let store_path = original.full();
     let mut samples = Vec::new();
     let mut missed_upstreams = Vec::new();
+    let mut failed_upstreams = Vec::new();
 
     // A tripped upstream is skipped rather than probed and recorded. Folding a sample never taken
     // would poison the hit rate that the ordering is built on.
@@ -728,8 +731,10 @@ pub async fn lookup_upstream_narinfo(
                     kind,
                 });
             }
-            if kind == SampleKind::Miss {
-                missed_upstreams.push(ep.id);
+            match kind {
+                SampleKind::Miss => missed_upstreams.push(ep.id),
+                SampleKind::Error => failed_upstreams.push(ep.id),
+                SampleKind::Hit => {}
             }
             if hit.is_some() {
                 have_hit = true;
@@ -743,7 +748,13 @@ pub async fn lookup_upstream_narinfo(
             }
         }
 
-        return ProbeResult::settle(select_best_hit(results), samples, missed_upstreams, tripped);
+        return ProbeResult::settle(
+            select_best_hit(results),
+            samples,
+            missed_upstreams,
+            tripped,
+            failed_upstreams,
+        );
     }
 
     for ep in endpoints.iter() {
@@ -763,15 +774,17 @@ pub async fn lookup_upstream_narinfo(
                 kind,
             });
         }
-        if kind == SampleKind::Miss {
-            missed_upstreams.push(ep.id);
+        match kind {
+            SampleKind::Miss => missed_upstreams.push(ep.id),
+            SampleKind::Error => failed_upstreams.push(ep.id),
+            SampleKind::Hit => {}
         }
         if hit.is_some() {
-            return ProbeResult::settle(hit, samples, missed_upstreams, tripped);
+            return ProbeResult::settle(hit, samples, missed_upstreams, tripped, failed_upstreams);
         }
     }
 
-    ProbeResult::settle(None, samples, missed_upstreams, tripped)
+    ProbeResult::settle(None, samples, missed_upstreams, tripped, failed_upstreams)
 }
 
 #[derive(Debug, Clone)]
@@ -2358,6 +2371,47 @@ mod tests {
         .await;
 
         assert!(results.iter().all(|res| res.best.is_some()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_path_upstream_error_is_unanswered() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500).set_delay(Duration::from_millis(50)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let endpoint = UpstreamEndpoint {
+            url: server.uri().parse().unwrap(),
+            ..ep(None, None)
+        };
+        let failing_id = endpoint.id;
+        let http = http_client_for_user_supplied_urls_allowing_loopback();
+        let limits = Arc::new(UpstreamQueryLimits::new(16, 16));
+        let mapper = StorePathMapper::for_cache(
+            Arc::new(gradient_types::IdentityMapping),
+            gradient_types::ids::CacheId::nil(),
+        );
+        let target = StorePath::parse_stored(SIGNED_PATH).expect("path");
+        let endpoints = Arc::new(vec![endpoint]);
+
+        let results = futures::future::join_all((0..2).map(|_| {
+            lookup_upstream_narinfo(
+                &http,
+                Arc::clone(&endpoints),
+                Arc::clone(&limits),
+                mapper.clone(),
+                target.clone(),
+            )
+        }))
+        .await;
+
+        for res in &results {
+            assert!(res.best.is_none());
+            assert!(res.missed_upstreams.is_empty());
+            assert_eq!(res.unanswered, vec![failing_id]);
+        }
         server.verify().await;
     }
 
