@@ -108,7 +108,7 @@ pub async fn run(
         handle,
         id: channel.id(),
     };
-    let user = session.user.id;
+    let identity = session.owner.identity();
     let status = match command {
         Command::Daemon => {
             let backend = Arc::new(SshBackend::new(session));
@@ -123,11 +123,11 @@ pub async fn run(
         }
         Command::MakeTempDir { pattern } => {
             output
-                .stdout(roots.make_dir(user, &pattern).display().to_string())
+                .stdout(roots.make_dir(identity, &pattern).display().to_string())
                 .await;
             0
         }
-        Command::ResolveLink { path } => match roots.resolve(user, Path::new(&path)) {
+        Command::ResolveLink { path } => match roots.resolve(identity, Path::new(&path)) {
             Some(target) => {
                 output.stdout(target).await;
                 0
@@ -138,7 +138,7 @@ pub async fn run(
             }
         },
         Command::RemoveDir { path } => {
-            roots.remove_dir(user, Path::new(&path));
+            roots.remove_dir(identity, Path::new(&path));
             0
         }
         Command::Realise {
@@ -258,7 +258,7 @@ async fn realise(
     match add_root {
         Some(root) => {
             let first = paths.first().cloned().unwrap_or_default();
-            if !roots.add(session.user.id, Path::new(&root), first) {
+            if !roots.add(session.owner.identity(), Path::new(&root), first) {
                 output
                     .stderr(format!("error: {root} is not inside a mktemp directory"))
                     .await;

@@ -5,7 +5,7 @@
  */
 
 use crate::build_wait::{BuildOutcome, wait};
-use crate::session::Session;
+use crate::session::{Session, SessionIdentity};
 use gradient_db::Hold;
 use gradient_db::build_request_task::{acquire_task_lock, ensure_build_request_task};
 use gradient_db::lookup::by_id;
@@ -191,22 +191,26 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
     let task = ensure_build_request_task(
         &handles.db.web_db,
         session.project.id,
-        session.user.id,
+        session
+            .owner
+            .user_id()
+            .unwrap_or(session.project.created_by),
         handles.db.config.eval.default_keep_evaluations(),
     )
     .await?;
 
+    let identity = session.owner.identity();
     let tx = handles.db.web_db.inner().begin().await?;
     acquire_task_lock(
         &tx,
         task.id,
-        session.user.id,
+        identity.uuid(),
         session.allows_project_credentials_and_privileged_actions,
     )
     .await?;
     let running = running_evaluation(
         task.id,
-        session.user.id,
+        identity,
         session.allows_project_credentials_and_privileged_actions,
     )
     .one(&tx)
@@ -227,13 +231,17 @@ async fn evaluation_for(session: &Session, drv_paths: &[String]) -> anyhow::Resu
 
 fn running_evaluation(
     task: TaskId,
-    user: UserId,
+    identity: SessionIdentity,
     allows_project_credentials_and_privileged_actions: bool,
 ) -> Select<EEvaluation> {
+    let started_by = match identity {
+        SessionIdentity::User(user) => CEvaluation::StartedBy.eq(user),
+        SessionIdentity::ProjectSshKey(key) => CEvaluation::StartedBySshKeyId.eq(key),
+    };
     EEvaluation::find()
         .filter(CEvaluation::Task.eq(task))
         .filter(CEvaluation::Kind.eq(EvaluationKind::Ssh))
-        .filter(CEvaluation::StartedBy.eq(user))
+        .filter(started_by)
         .filter(
             CEvaluation::AllowsProjectCredentialsAndPrivilegedActions
                 .eq(allows_project_credentials_and_privileged_actions),
@@ -253,8 +261,8 @@ async fn create_evaluation(
         id: CommitId::now_v7(),
         message: format!("SSH build of {}", names.join(" ")),
         hash: vec![0; 20],
-        author: Some(session.user.id),
-        author_name: session.user.name.clone(),
+        author: session.owner.user_id(),
+        author_name: session.owner.author_name().to_owned(),
         ..Default::default()
     }
     .into_active_model()
@@ -270,7 +278,8 @@ async fn create_evaluation(
         wildcard: names.join(" "),
         status: EvaluationStatus::EvaluatingDerivation,
         kind: EvaluationKind::Ssh,
-        started_by: Some(session.user.id),
+        started_by: session.owner.user_id(),
+        started_by_ssh_key_id: session.owner.project_ssh_key_id(),
         concurrent: true,
         branch: gradient_types::branch_key::NO_BRANCH.to_owned(),
         created_at: created,
@@ -1214,10 +1223,14 @@ mod tests {
             .expect("lookalike");
         }
 
-        let found = running_evaluation(test_db.task_of(target).await, user.id, true)
-            .all(&db)
-            .await
-            .expect("lookup");
+        let found = running_evaluation(
+            test_db.task_of(target).await,
+            SessionIdentity::User(user.id),
+            true,
+        )
+        .all(&db)
+        .await
+        .expect("lookup");
 
         let mut expected: Vec<_> = other_joinable
             .iter()
@@ -1273,6 +1286,65 @@ mod tests {
             .expect("count");
         assert_eq!(ssh_evaluations, 1);
         drop((a, b));
+        test_db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_build_request_by_a_project_ssh_key_records_the_key_and_no_user() {
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let db = test_db.connection();
+        let project = test_db.rows::<gradient_types::EProject>().await.remove(0);
+        let key = gradient_db::rows::insert::<ESshKey, _>(
+            &db,
+            MSshKey {
+                id: SshKeyId::now_v7(),
+                owned_by: None,
+                owned_by_project: Some(project.id),
+                name: "deploy".into(),
+                public_key: "ssh-ed25519 AAAA deploy".into(),
+                fingerprint: "SHA256:deploy".into(),
+                permission: Some(i64::MAX),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("project ssh key");
+        let session = Session::open(
+            SshHandles::for_tests(&TestState::new().web_db(db.clone()).worker_db(db).build()),
+            crate::session::SessionOwner::ProjectSshKey(key.clone()),
+            project,
+            i64::MAX,
+            vec![],
+            true,
+        )
+        .await
+        .unwrap();
+
+        let target = evaluation_for(&session, &[path("a")])
+            .await
+            .expect("evaluation");
+        let joined = evaluation_for(&session, &[path("b")])
+            .await
+            .expect("joined evaluation");
+
+        assert_eq!(target.evaluation, joined.evaluation);
+        let evaluation = test_db
+            .find::<EEvaluation>(target.evaluation)
+            .await
+            .expect("evaluation row");
+        assert_eq!(evaluation.started_by, None);
+        assert_eq!(evaluation.started_by_ssh_key_id, Some(key.id));
+        let commit = test_db
+            .find::<ECommit>(evaluation.commit)
+            .await
+            .expect("commit row");
+        assert_eq!(commit.author, None);
+        assert_eq!(commit.author_name, key.name);
+        drop((target, joined));
         test_db.finish().await;
     }
 

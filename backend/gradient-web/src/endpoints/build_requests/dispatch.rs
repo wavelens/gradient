@@ -220,7 +220,7 @@ pub(super) async fn finalize_build_request(
             ca: None,
             producer: StoredContentProducer::ProjectUserContentUpload {
                 project,
-                user: user.id,
+                user: Some(user.id),
                 channel: CacheUploadChannel::RestHttpApiUpload,
             },
         })

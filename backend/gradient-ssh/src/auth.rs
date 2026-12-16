@@ -5,13 +5,14 @@
  */
 
 use crate::gateway_user::parse_login;
-use crate::session::{Session, SshHandles};
+use crate::session::{Session, SessionIdentity, SessionOwner, SshHandles};
 use crate::store::SshBackend;
 use gradient_db::lookup::by_id;
 use gradient_types::permissions::{Permission, PermissionMask, mask_grants};
 use gradient_types::*;
 use russh::keys::{HashAlg, PublicKey};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,8 +40,7 @@ pub async fn authorize(
 }
 
 struct SshKeyProjectLoginRecord {
-    key: MUserSshKey,
-    user: MUser,
+    owner: SessionOwner,
     project: MProject,
     permissions: PermissionMask,
     caches: Vec<CacheId>,
@@ -51,24 +51,15 @@ async fn load_session(
     project_name: &str,
     fingerprint: &str,
 ) -> anyhow::Result<Option<Session>> {
-    let Some(login) =
-        find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and_project(
-            handles,
-            project_name,
-            fingerprint,
-        )
-        .await?
-    else {
+    let Some(login) = find_ssh_key_project_login(handles, project_name, fingerprint).await? else {
         return Ok(None);
     };
-    let mut used = login.key.into_active_model();
-    used.last_used_at = Set(Some(now()));
-    used.update(&handles.db.web_db).await?;
+    set_key_last_used_at(handles, fingerprint).await?;
 
     Ok(Some(
         Session::open(
             handles.clone(),
-            login.user,
+            login.owner,
             login.project,
             login.permissions,
             login.caches,
@@ -82,15 +73,11 @@ pub async fn check_session_access_still_matches_login(
     session: &Session,
     fingerprint: &str,
 ) -> anyhow::Result<bool> {
-    let login = find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and_project(
-        &session.handles,
-        &session.project.name,
-        fingerprint,
-    )
-    .await?;
+    let login =
+        find_ssh_key_project_login(&session.handles, &session.project.name, fingerprint).await?;
     Ok(login.is_some_and(|login| {
-        session.matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
-            login.user.id,
+        session.still_matches_access(
+            login.owner.identity(),
             login.project.id,
             login.permissions,
             &login.caches,
@@ -98,20 +85,42 @@ pub async fn check_session_access_still_matches_login(
     }))
 }
 
-async fn find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and_project(
+async fn set_key_last_used_at(handles: &SshHandles, fingerprint: &str) -> Result<(), DbErr> {
+    ESshKey::update_many()
+        .col_expr(CSshKey::LastUsedAt, Expr::value(now()))
+        .filter(CSshKey::Fingerprint.eq(fingerprint))
+        .exec(&handles.db.web_db)
+        .await?;
+    Ok(())
+}
+
+async fn find_ssh_key_project_login(
     handles: &SshHandles,
     project_name: &str,
     fingerprint: &str,
 ) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
-    let Some(key) = EUserSshKey::find()
-        .filter(CUserSshKey::Fingerprint.eq(fingerprint))
+    let Some(key) = ESshKey::find()
+        .filter(CSshKey::Fingerprint.eq(fingerprint))
         .one(&handles.db.web_db)
         .await?
     else {
         return Ok(None);
     };
+    match (key.owned_by, key.owned_by_project, key.permission) {
+        (Some(user), None, None) => find_ssh_key_user_login(handles, user, project_name).await,
+        (None, Some(project), Some(permission)) => {
+            find_project_ssh_key_login(handles, key, project, permission, project_name).await
+        }
+        _ => Ok(None),
+    }
+}
 
-    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, key.user)
+async fn find_ssh_key_user_login(
+    handles: &SshHandles,
+    user: UserId,
+    project_name: &str,
+) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
+    let Some(user) = by_id::<EUser, _>(&handles.db.web_db, user)
         .await?
         .filter(|u| u.active)
     else {
@@ -135,10 +144,33 @@ async fn find_user_project_permission_mask_and_caches_by_ssh_key_fingerprint_and
     let caches =
         gradient_db::cache_paths::project_read_caches(&handles.db.web_db, project.id).await?;
     Ok(Some(SshKeyProjectLoginRecord {
-        key,
-        user,
+        owner: SessionOwner::User(user),
         project,
         permissions,
+        caches,
+    }))
+}
+
+async fn find_project_ssh_key_login(
+    handles: &SshHandles,
+    key: MSshKey,
+    project: ProjectId,
+    permission: PermissionMask,
+    project_name: &str,
+) -> anyhow::Result<Option<SshKeyProjectLoginRecord>> {
+    let db = &handles.db.web_db;
+    let Some(project) = by_id::<EProject, _>(db, project)
+        .await?
+        .filter(|project| project.name == project_name)
+    else {
+        return Ok(None);
+    };
+
+    let caches = gradient_db::cache_paths::project_read_caches(db, project.id).await?;
+    Ok(Some(SshKeyProjectLoginRecord {
+        permissions: permission,
+        owner: SessionOwner::ProjectSshKey(key),
+        project,
         caches,
     }))
 }
@@ -173,16 +205,19 @@ pub async fn check_session_access_still_matches_api_key(
     key_project_mask: PermissionMask,
 ) -> anyhow::Result<bool> {
     let session = backend.session();
+    let Some(user) = session.owner.user_id() else {
+        return Ok(false);
+    };
     let access = load_project_store_backend_record_for_api_key(
         &session.handles,
-        session.user.id,
+        user,
         session.project.id,
         key_project_mask,
     )
     .await?;
     Ok(access.is_some_and(|access| {
-        session.matches_user_project_permissions_and_readable_cache_ids_if_not_closed(
-            access.user.id,
+        session.still_matches_access(
+            SessionIdentity::User(access.user.id),
             access.project.id,
             access.permissions,
             &access.caches,
@@ -258,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_key_is_rejected() {
         let db = mock_db()
-            .append_query_results([Vec::<MUserSshKey>::new()])
+            .append_query_results([Vec::<MSshKey>::new()])
             .into_connection();
         let state = TestState::new().web_db(db).build();
 
@@ -269,8 +304,8 @@ mod tests {
     #[tokio::test]
     async fn a_project_the_user_is_not_in_is_rejected_like_an_unknown_key() {
         let user = gradient_fixtures::rows::user();
-        let key = MUserSshKey {
-            user: user.id,
+        let key = MSshKey {
+            owned_by: Some(user.id),
             ..Default::default()
         };
         let db = mock_db()
@@ -295,8 +330,8 @@ mod tests {
     #[tokio::test]
     async fn open_session_loses_access_when_user_is_deactivated() {
         let user = gradient_fixtures::rows::user();
-        let key = MUserSshKey {
-            user: user.id,
+        let key = MSshKey {
+            owned_by: Some(user.id),
             ..Default::default()
         };
         let deactivated = MUser {
@@ -431,8 +466,8 @@ mod tests {
             active: false,
             ..gradient_fixtures::rows::user()
         };
-        let key = MUserSshKey {
-            user: user.id,
+        let key = MSshKey {
+            owned_by: Some(user.id),
             ..Default::default()
         };
         let db = mock_db()
@@ -448,5 +483,62 @@ mod tests {
         );
         let log = format!("{:?}", db.into_transaction_log());
         assert!(!log.contains("project_user"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_project_ssh_key_logs_in_only_to_its_own_project_with_its_stored_permissions() {
+        use gradient_types::permissions::mask_from;
+
+        let test_db = gradient_fixtures::shape::shape()
+            .evaluation(EvaluationId::now_v7())
+            .into_database()
+            .await;
+        let db = test_db.connection();
+        let project = test_db.rows::<EProject>().await.remove(0);
+        let other = gradient_db::rows::insert::<EProject, _>(
+            &db,
+            MProject {
+                id: ProjectId::now_v7(),
+                name: "other-project".into(),
+                ..project.clone()
+            },
+        )
+        .await
+        .expect("other project");
+        let permission = mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]);
+        let key = gradient_db::rows::insert::<ESshKey, _>(
+            &db,
+            MSshKey {
+                id: SshKeyId::now_v7(),
+                owned_by: None,
+                owned_by_project: Some(project.id),
+                name: "deploy".into(),
+                public_key: KEY.into(),
+                fingerprint: "SHA256:deploy".into(),
+                permission: Some(permission),
+                created_at: now(),
+                last_used_at: None,
+            },
+        )
+        .await
+        .expect("project ssh key");
+        let handles =
+            SshHandles::for_tests(&TestState::new().web_db(db.clone()).worker_db(db).build());
+
+        let session = authorize(&handles, &project.name, &key.fingerprint)
+            .await
+            .expect("own project");
+        let refused = authorize(&handles, &other.name, &key.fingerprint).await;
+
+        assert_eq!(
+            session.owner.identity(),
+            SessionIdentity::ProjectSshKey(key.id)
+        );
+        assert_eq!(session.project.id, project.id);
+        assert_eq!(session.permissions, permission);
+        assert!(refused.is_err());
+        let stamped = test_db.find::<ESshKey>(key.id).await.expect("key row");
+        assert!(stamped.last_used_at.is_some());
+        test_db.finish().await;
     }
 }

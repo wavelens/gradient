@@ -403,8 +403,8 @@ pub async fn revoke_previous_account_holder_access<C: ConnectionTrait>(
         .filter(CApi::Managed.eq(false))
         .exec(db)
         .await?;
-    EUserSshKey::delete_many()
-        .filter(CUserSshKey::User.eq(user))
+    ESshKey::delete_many()
+        .filter(CSshKey::OwnedBy.eq(user))
         .exec(db)
         .await?;
     Ok(())
@@ -682,9 +682,9 @@ mod tests {
         let db = gradient_fixtures::database::TestDatabase::create().await;
         let connection = db.connection();
         let (owner, _, deleted) = create_account_with_live_and_deleted_session(&db).await;
-        let ssh_key = MUserSshKey {
-            id: UserSshKeyId::now_v7(),
-            user: owner,
+        let ssh_key = MSshKey {
+            id: SshKeyId::now_v7(),
+            owned_by: Some(owner),
             name: "laptop".into(),
             public_key: "ssh-ed25519 AAAA".into(),
             fingerprint: "SHA256:laptop".into(),
@@ -695,7 +695,7 @@ mod tests {
             &connection,
             owner,
             VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(deleted),
-            |tx| Box::pin(async move { crate::rows::insert::<EUserSshKey, _>(tx, ssh_key).await }),
+            |tx| Box::pin(async move { crate::rows::insert::<ESshKey, _>(tx, ssh_key).await }),
         )
         .await;
 
@@ -703,7 +703,7 @@ mod tests {
             refused,
             Err(InsertWithAuthorisingSessionError::AuthorisationNoLongerHoldsUnderUserRowLock)
         ));
-        assert!(db.rows::<EUserSshKey>().await.is_empty());
+        assert!(db.rows::<ESshKey>().await.is_empty());
         db.finish().await;
     }
 

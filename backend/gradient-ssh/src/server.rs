@@ -122,7 +122,7 @@ async fn recheck_connection_access_and_disconnect_if_changed(
 ) {
     let access_lost = wait_until_access_check_fails(
         session.handles.db.events.subscribe(),
-        Some(session.user.id),
+        session.owner.user_id(),
         || {
             let session = Arc::clone(&session);
             let fingerprint = fingerprint.clone();

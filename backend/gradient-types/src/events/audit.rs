@@ -81,6 +81,8 @@ actions! {
     ProjectSecretCreatedOrReplaced => "project.secret.put",
     ProjectSecretDeleted => "project.secret.delete",
     ProjectSshKeyRegenerated => "project.ssh_key.regenerate",
+    ProjectSshAccessKeyCreate => "project.ssh_access_key.create",
+    ProjectSshAccessKeyDelete => "project.ssh_access_key.delete",
     ProjectGitServerSshHostKeyConfirmedOrReplaced => "project.ssh_host_key.put",
     ProjectGitServerSshHostKeyDeleted => "project.ssh_host_key.delete",
     ProjectGitHttpsCredentialCreatedOrReplaced => "project.git_https_credential.put",

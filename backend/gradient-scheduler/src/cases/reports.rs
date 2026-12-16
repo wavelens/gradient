@@ -1600,7 +1600,7 @@ async fn test_active_read_write_subscription_with_sign_outputs_off_project_user_
     case.commit_nar(NarCommit {
         producer: StoredContentProducer::ProjectUserContentUpload {
             project: case.db.project_of(e1).await,
-            user: gradient_fixtures::rows::user().id,
+            user: Some(gradient_fixtures::rows::user().id),
             channel: CacheUploadChannel::SshNixStoreUpload,
         },
         ..output_nar(B, B_OUT)

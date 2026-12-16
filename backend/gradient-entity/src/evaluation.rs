@@ -10,7 +10,7 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ApiId, CommitId, EvaluationId, ExecJobId, ProjectSshKeyId, TaskId, TaskTriggerId, UserId,
+    ApiId, CommitId, EvaluationId, ExecJobId, SshKeyId, TaskId, TaskTriggerId, UserId,
 };
 
 pub use gradient_api_types::{AbortReason, EvaluationStatus, RunOptions};
@@ -216,7 +216,7 @@ pub struct Model {
     pub trigger: Option<TaskTriggerId>,
     pub started_by: Option<UserId>,
     pub started_by_api_key_id: Option<ApiId>,
-    pub started_by_ssh_key_id: Option<ProjectSshKeyId>,
+    pub started_by_ssh_key_id: Option<SshKeyId>,
     pub concurrent: bool,
     #[sea_orm(column_type = "Text")]
     pub branch: String,

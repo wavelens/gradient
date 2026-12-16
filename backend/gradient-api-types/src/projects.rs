@@ -272,3 +272,20 @@ pub struct Commit {
     pub project: Option<ProjectId>,
     pub fetched_at: Option<chrono::NaiveDateTime>,
 }
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct ProjectSshKey {
+    pub id: SshKeyId,
+    pub name: String,
+    pub fingerprint: String,
+    pub permissions: Vec<String>,
+    pub created_at: chrono::NaiveDateTime,
+    pub last_used_at: Option<chrono::NaiveDateTime>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct CreateProjectSshKeyRequest {
+    pub name: String,
+    pub public_key: String,
+    pub permissions: Vec<String>,
+}

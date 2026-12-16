@@ -10,6 +10,7 @@ pub mod nix_channels;
 pub(crate) mod project_creation;
 pub mod project_git_https_credentials;
 pub mod project_git_ssh_host_keys;
+pub mod project_ssh_keys;
 pub mod published_channels;
 pub mod readiness;
 pub(crate) mod refusal;

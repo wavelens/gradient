@@ -45,18 +45,29 @@ const UP_STATEMENTS: &[&str] = &[
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_cache_id_name ON public.api (cache_id, name) WHERE cache_id IS NOT NULL",
     "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_api_key_id uuid REFERENCES public.api(id) ON UPDATE CASCADE ON DELETE SET NULL",
     "CREATE INDEX IF NOT EXISTS idx_evaluation_started_by_api_key_id ON public.evaluation (started_by_api_key_id) WHERE started_by_api_key_id IS NOT NULL",
-    "CREATE TABLE IF NOT EXISTS public.project_ssh_key (
-        id uuid NOT NULL PRIMARY KEY,
-        project uuid NOT NULL REFERENCES public.project(id) ON UPDATE CASCADE ON DELETE CASCADE,
-        name text NOT NULL,
-        public_key text NOT NULL,
-        fingerprint text NOT NULL UNIQUE,
-        permission bigint NOT NULL,
-        created_at timestamp without time zone NOT NULL,
-        last_used_at timestamp without time zone
-    )",
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_project_ssh_key_project_name ON public.project_ssh_key (project, name)",
-    "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_ssh_key_id uuid REFERENCES public.project_ssh_key(id) ON UPDATE CASCADE ON DELETE SET NULL",
+    r#"DO $$
+    BEGIN
+        IF to_regclass('public.user_ssh_key') IS NOT NULL THEN
+            ALTER TABLE public.user_ssh_key RENAME TO ssh_key;
+            ALTER TABLE public.ssh_key RENAME COLUMN "user" TO owned_by;
+            ALTER TABLE public.ssh_key RENAME CONSTRAINT user_ssh_key_pkey TO ssh_key_pkey;
+            ALTER TABLE public.ssh_key RENAME CONSTRAINT user_ssh_key_fingerprint_key TO ssh_key_fingerprint_key;
+            ALTER TABLE public.ssh_key RENAME CONSTRAINT "fk-user_ssh_key-user" TO ssh_key_owned_by_fkey;
+            ALTER INDEX public."idx-user_ssh_key-user" RENAME TO idx_ssh_key_owned_by;
+        END IF;
+    END $$"#,
+    "ALTER TABLE public.ssh_key
+        ALTER COLUMN owned_by DROP NOT NULL,
+        ADD COLUMN IF NOT EXISTS owned_by_project uuid REFERENCES public.project(id) ON UPDATE CASCADE ON DELETE CASCADE,
+        ADD COLUMN IF NOT EXISTS permission bigint",
+    "ALTER TABLE public.ssh_key
+        DROP CONSTRAINT IF EXISTS ssh_key_one_owner,
+        DROP CONSTRAINT IF EXISTS ssh_key_permission_matches_owner",
+    "ALTER TABLE public.ssh_key
+        ADD CONSTRAINT ssh_key_one_owner CHECK (num_nonnulls(owned_by, owned_by_project) = 1),
+        ADD CONSTRAINT ssh_key_permission_matches_owner CHECK ((owned_by_project IS NULL) = (permission IS NULL))",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ssh_key_owned_by_project_name ON public.ssh_key (owned_by_project, name) WHERE owned_by_project IS NOT NULL",
+    "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_ssh_key_id uuid REFERENCES public.ssh_key(id) ON UPDATE CASCADE ON DELETE SET NULL",
     "CREATE INDEX IF NOT EXISTS idx_evaluation_started_by_ssh_key_id ON public.evaluation (started_by_ssh_key_id) WHERE started_by_ssh_key_id IS NOT NULL",
     "UPDATE public.role SET permission = permission | (1::bigint << 20) WHERE permission & (1::bigint << 9) <> 0",
 ];
@@ -65,7 +76,19 @@ const DOWN_STATEMENTS: &[&str] = &[
     "SET LOCAL lock_timeout = '5s'",
     "UPDATE public.role SET permission = permission & ~(1::bigint << 20)",
     "ALTER TABLE public.evaluation DROP COLUMN started_by_api_key_id, DROP COLUMN started_by_ssh_key_id",
-    "DROP TABLE public.project_ssh_key",
+    "DELETE FROM public.ssh_key WHERE owned_by_project IS NOT NULL",
+    "ALTER TABLE public.ssh_key
+        DROP CONSTRAINT ssh_key_one_owner,
+        DROP CONSTRAINT ssh_key_permission_matches_owner,
+        DROP COLUMN owned_by_project,
+        DROP COLUMN permission,
+        ALTER COLUMN owned_by SET NOT NULL",
+    r#"ALTER TABLE public.ssh_key RENAME COLUMN owned_by TO "user""#,
+    "ALTER TABLE public.ssh_key RENAME CONSTRAINT ssh_key_pkey TO user_ssh_key_pkey",
+    "ALTER TABLE public.ssh_key RENAME CONSTRAINT ssh_key_fingerprint_key TO user_ssh_key_fingerprint_key",
+    r#"ALTER TABLE public.ssh_key RENAME CONSTRAINT ssh_key_owned_by_fkey TO "fk-user_ssh_key-user""#,
+    r#"ALTER INDEX public.idx_ssh_key_owned_by RENAME TO "idx-user_ssh_key-user""#,
+    "ALTER TABLE public.ssh_key RENAME TO user_ssh_key",
     "DELETE FROM public.api WHERE owned_by IS NULL",
     "ALTER TABLE public.api
         DROP CONSTRAINT api_one_owner,

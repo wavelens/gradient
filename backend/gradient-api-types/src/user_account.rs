@@ -159,7 +159,7 @@ pub struct ConnectedLoginProvider {
 
 #[derive(Deserialize, Serialize, utoipa::ToSchema)]
 pub struct SshKeyInfo {
-    pub id: UserSshKeyId,
+    pub id: SshKeyId,
     pub name: String,
     pub fingerprint: String,
     pub created_at: NaiveDateTime,
