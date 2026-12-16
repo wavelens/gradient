@@ -942,3 +942,63 @@ async fn concurrent_state_apply_is_idempotent() {
     assert_eq!(test_db.rows::<EProject>().await.len(), 1);
     test_db.finish().await;
 }
+
+#[tokio::test]
+async fn a_state_project_key_gets_no_cache_permission_the_project_lacks_on_that_cache() {
+    let test_db = TestDatabase::create().await;
+    let db = test_db.connection();
+    let robert =
+        insert_publicly_registered_account_with_password_hash(&db, "robert", "robert@self.io")
+            .await;
+    for role in [rows::admin_role(), rows::write_role(), rows::view_role()] {
+        role.into_active_model().insert(&db).await.unwrap();
+    }
+    let state = TemporaryCredentialsDirectoryAndCryptSecretWithStateApply::new();
+    state.write_project_private_key("acme");
+    state.write("cache", "store", "signing_key", &"A".repeat(88));
+    state.write("api", "ci", "key", &"ab".repeat(32));
+    let state_with_key_cache_permissions = |permissions: &str| {
+        format!(
+            r#"{{
+                "users": {{ "robert": {{
+                    "username": "robert", "name": "Robert", "email": "robert@self.io",
+                    "existing_account_id": "{}"
+                }} }},
+                "projects": {{ "acme": {{
+                    "name": "acme", "display_name": "ACME", "private_key_file": "k",
+                    "public": false, "created_by": "robert"
+                }} }},
+                "caches": {{ "store": {{
+                    "name": "store", "display_name": "Store", "signing_key_file": "k",
+                    "public": false, "created_by": "robert",
+                    "projects": [{{ "name": "acme", "mode": "WriteOnly" }}]
+                }} }},
+                "api_keys": {{ "ci": {{
+                    "name": "ci", "key_file": "k", "owned_by": "project:acme",
+                    "caches": {{ "store": {permissions} }}
+                }} }}
+            }}"#,
+            robert.id
+        )
+    };
+
+    let refused = state
+        .apply(
+            &db,
+            &state_with_key_cache_permissions(r#"["readStore"]"#),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("store"), "{refused}");
+    state
+        .apply(
+            &db,
+            &state_with_key_cache_permissions(r#"["writeStore"]"#),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_db.rows::<EApi>().await.len(), 1);
+    test_db.finish().await;
+}

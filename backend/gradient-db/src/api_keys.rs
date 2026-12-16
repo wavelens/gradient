@@ -6,7 +6,7 @@
 
 use chrono::NaiveDateTime;
 use gradient_types::ids::ApiKeyProjectCachePermissionId;
-use gradient_types::permissions::PermissionMask;
+use gradient_types::permissions::{CachePermission, PermissionMask};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
@@ -38,37 +38,51 @@ impl ApiKeyTargetMasks {
         }
     }
 
-    pub fn retain_project_and_cache_ids(&mut self, allowed: &AllowedProjectCacheIds) {
+    pub fn retain_project_and_cache_ids(&mut self, allowed: &AllowedProjectCachePermissions) {
         self.projects
             .retain(|project, _| allowed.projects.contains(project));
-        self.caches
-            .retain(|cache, _| allowed.caches.contains(cache));
+        self.caches.retain(|cache, mask| {
+            *mask &= !allowed.excess_cache_permissions(*cache, *mask);
+            allowed.caches.contains_key(cache)
+        });
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AllowedProjectCacheIds {
+pub struct AllowedProjectCachePermissions {
     pub projects: BTreeSet<ProjectId>,
-    pub caches: BTreeSet<CacheId>,
+    pub caches: BTreeMap<CacheId, PermissionMask>,
+}
+
+impl AllowedProjectCachePermissions {
+    pub fn excess_cache_permissions(&self, cache: CacheId, mask: PermissionMask) -> PermissionMask {
+        mask & !self.caches.get(&cache).copied().unwrap_or(0)
+    }
 }
 
 pub async fn get_owner_projects_and_caches<C: ConnectionTrait>(
     db: &C,
     owner: ApiKeyOwner,
-) -> Result<Option<AllowedProjectCacheIds>, DbErr> {
+) -> Result<Option<AllowedProjectCachePermissions>, DbErr> {
     Ok(match owner {
         ApiKeyOwner::User(_) => None,
-        ApiKeyOwner::Project(project) => Some(AllowedProjectCacheIds {
-            projects: BTreeSet::from([project]),
-            caches: crate::projects::caches::subscriptions_of(db, project)
-                .await?
-                .into_iter()
-                .map(|link| link.cache)
-                .collect(),
-        }),
-        ApiKeyOwner::Cache(cache) => Some(AllowedProjectCacheIds {
+        ApiKeyOwner::Project(project) => {
+            let view = CachePermission::ViewCache.bit();
+            let mut caches: BTreeMap<CacheId, PermissionMask> = BTreeMap::new();
+            for cache in crate::cache_paths::project_read_caches(db, project).await? {
+                *caches.entry(cache).or_default() |= view | CachePermission::ReadStore.bit();
+            }
+            for cache in crate::cache_paths::project_write_caches(db, project).await? {
+                *caches.entry(cache).or_default() |= view | CachePermission::WriteStore.bit();
+            }
+            Some(AllowedProjectCachePermissions {
+                projects: BTreeSet::from([project]),
+                caches,
+            })
+        }
+        ApiKeyOwner::Cache(cache) => Some(AllowedProjectCachePermissions {
             projects: BTreeSet::new(),
-            caches: BTreeSet::from([cache]),
+            caches: BTreeMap::from([(cache, PermissionMask::MAX)]),
         }),
     })
 }

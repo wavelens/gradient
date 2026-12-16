@@ -52,6 +52,7 @@ impl<'a> StateApplicator<'a> {
                 state_api_key,
                 owner,
                 mask | cache_mask,
+                &targets,
                 &project_lookup,
                 &cache_lookup,
             )
@@ -120,6 +121,7 @@ impl<'a> StateApplicator<'a> {
         state_api_key: &StateApiKey,
         owner: ApiKeyOwner,
         all_scope_mask: PermissionMask,
+        targets: &ApiKeyTargetMasks,
         project_lookup: &HashMap<String, ProjectId>,
         cache_lookup: &HashMap<String, CacheId>,
     ) -> Result<(), DynError> {
@@ -145,14 +147,18 @@ impl<'a> StateApplicator<'a> {
             })
             .or_else(|| {
                 state_api_key.caches.keys().find(|name| {
-                    cache_lookup
-                        .get(*name)
-                        .is_none_or(|id| !allowed.caches.contains(id))
+                    cache_lookup.get(*name).is_none_or(|id| {
+                        !allowed.caches.contains_key(id)
+                            || allowed.excess_cache_permissions(
+                                *id,
+                                targets.caches.get(id).copied().unwrap_or(0),
+                            ) != 0
+                    })
                 })
             });
         match outside {
             Some(name) => Err(format!(
-                "API key '{}' can reach only its own project, the caches linked to that project, or its own cache. Remove '{}' from the key.",
+                "API key \"{}\" can access only its own project, the caches linked to that project, or its own caches. The key can hold `readStore` on a linked cache only for projects with read access to that cache. The key can hold `writeStore` only for projects with write access. Remove \"{}\" from the key or lower the permissions on that key.",
                 state_api_key.name, name
             )
             .into()),

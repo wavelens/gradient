@@ -26,6 +26,7 @@ use gradient_api_types::{
     ApiKeyCachePermission, ApiKeyInfo, CreateApiKeyRequest, PatchApiKeyRequest, ProjectPermissions,
 };
 use gradient_core::ServerState;
+use gradient_db::api_keys::AllowedProjectCachePermissions;
 use gradient_db::lookup::{by_ids, get_any_project_by_name};
 use gradient_db::{DbContext, WebDb};
 use gradient_types::consts::NULL_TIME;
@@ -63,6 +64,10 @@ pub(crate) enum ApiKeyRequestRefusal {
     )]
     NameNotAllowedForKey { name: String },
     #[error(
+        "The project can grant fewer permissions on cache `{name}` than the key can request. A project key can have `readStore` only on caches that the project can read. The key can have `writeStore` only on caches that the project can write."
+    )]
+    ProjectLacksCachePermission { name: String },
+    #[error(
         "Only user keys can have `permissions` or `cache_permissions` for all projects and caches. Give a project key or cache key its permissions in `projects` and `caches`."
     )]
     AllScopePermissionsNotAllowed,
@@ -81,6 +86,7 @@ impl Refusal for ApiKeyRequestRefusal {
             | Self::ServerWidePermissionOnScopedKey
             | Self::DuplicateProjectOrCache { .. }
             | Self::NameNotAllowedForKey { .. }
+            | Self::ProjectLacksCachePermission { .. }
             | Self::AllScopePermissionsNotAllowed => RefusalStatus::BadRequest,
         }
     }
@@ -182,13 +188,19 @@ async fn resolve_readable_cache_id(db: &DbContext, user: &MUser, name: &str) -> 
 async fn resolve_project_and_cache_ids(
     db: &WebDb,
     owner: ApiKeyOwner,
-) -> WebResult<Option<(HashMap<String, ProjectId>, HashMap<String, CacheId>)>> {
+) -> WebResult<
+    Option<(
+        HashMap<String, ProjectId>,
+        HashMap<String, CacheId>,
+        AllowedProjectCachePermissions,
+    )>,
+> {
     let Some(allowed) = gradient_db::api_keys::get_owner_projects_and_caches(db, owner).await?
     else {
         return Ok(None);
     };
-    let project_ids: Vec<ProjectId> = allowed.projects.into_iter().collect();
-    let cache_ids: Vec<CacheId> = allowed.caches.into_iter().collect();
+    let project_ids: Vec<ProjectId> = allowed.projects.iter().copied().collect();
+    let cache_ids: Vec<CacheId> = allowed.caches.keys().copied().collect();
     Ok(Some((
         by_ids::<EProject, _>(db, &project_ids)
             .await?
@@ -200,6 +212,7 @@ async fn resolve_project_and_cache_ids(
             .into_iter()
             .map(|(id, cache)| (cache.name, id))
             .collect(),
+        allowed,
     )))
 }
 
@@ -358,7 +371,7 @@ async fn check_key_permissions(
     let mut targets = ApiKeyTargetMasks::default();
     for entry in projects {
         let project = match &owner_targets {
-            Some((allowed, _)) => *allowed
+            Some((allowed, _, _)) => *allowed
                 .get(entry.project.trim())
                 .ok_or_else(|| name_not_allowed_for_key(&entry.project))?,
             None => resolve_project_for_api_key(&db, editor.id, &entry.project).await?,
@@ -380,12 +393,20 @@ async fn check_key_permissions(
     }
     for entry in caches {
         let cache = match &owner_targets {
-            Some((_, allowed)) => *allowed
+            Some((_, allowed, _)) => *allowed
                 .get(entry.cache.trim())
                 .ok_or_else(|| name_not_allowed_for_key(&entry.cache))?,
             None => resolve_readable_cache_id(&db, editor, &entry.cache).await?,
         };
         let mask = held_cache_permissions(&db.web_db, editor, cache, &entry.permissions).await?;
+        if let Some((_, _, allowed)) = &owner_targets
+            && allowed.excess_cache_permissions(cache, mask) != 0
+        {
+            return Err(ApiKeyRequestRefusal::ProjectLacksCachePermission {
+                name: entry.cache.trim().to_string(),
+            }
+            .into());
+        }
         if targets.caches.insert(cache, mask).is_some() {
             return Err(ApiKeyRequestRefusal::DuplicateProjectOrCache {
                 name: entry.cache.clone(),
