@@ -40,7 +40,7 @@ const every: UrlTree[] = [
   links.projects(),
   links.createProject(),
   links.project('p'),
-  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
+  ...(['settings', 'members', 'workers', 'git-host-connections', 'secrets', 'keys', 'nix-channels', 'webhooks', 'notices', 'caches'] as const)
     .map((page) => links.projectPage('p', page)),
   links.workerMetrics('p', 'w'),
   links.connectRepositoryPath('p', 42),
@@ -59,7 +59,7 @@ const every: UrlTree[] = [
   links.closure('p', 'build', 'b'),
   links.caches(),
   links.cache('c'),
-  ...(['settings', 'members', 'upstream-caches', 'nars', 'subscriptions', 'webhooks', 'notices'] as const)
+  ...(['settings', 'members', 'upstream-caches', 'api-keys', 'nars', 'subscriptions', 'webhooks', 'notices'] as const)
     .map((page) => links.cachePage('c', page)),
   links.teams(),
   links.team('t'),

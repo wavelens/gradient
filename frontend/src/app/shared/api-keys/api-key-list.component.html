@@ -42,15 +42,17 @@
         </div>
         <div slot="actions" class="phone-icon-buttons">
           @if (!key.revoked_at && !expired) {
-            <button
-              grButton
-              icon="info"
-              severity="secondary"
-              size="small"
-              grTooltip="Access and usage"
-              [attr.aria-label]="'Access and usage of ' + key.name"
-              (click)="openApiKeyAccessDialog(key)"
-            ></button>
+            @if (requests().reach) {
+              <button
+                grButton
+                icon="info"
+                severity="secondary"
+                size="small"
+                grTooltip="Access and usage"
+                [attr.aria-label]="'Access and usage of ' + key.name"
+                (click)="openApiKeyAccessDialog(key)"
+              ></button>
+            }
             <app-item-settings-button
               [access]="{ managed: key.managed, canEdit: true, canTrigger: true }"
               size="small"
@@ -110,7 +112,7 @@
       </gr-form-field>
     </div>
     <gr-divider />
-    @let keyCannotExceedOwnerPermissionsHint = "A key can never have more permissions than its owner's account.";
+    @let keyCannotExceedOwnerPermissionsHint = "A key can't exceed permissions of the account that can create or edit it.";
     @let projectsShown = !!projects();
     <div class="key-access">
       @if (projectsShown) {

@@ -25,6 +25,7 @@ export class BinaryCacheSettingsNavigationComponent {
 
   private authService = inject(AuthService);
   private cacheAccess = injectCacheAccessData();
+  private manageCacheKeysAccess = injectCacheAccessTo('manageCacheKeys');
   private manageCacheSubscriptionsAccess = injectCacheAccessTo('manageCacheSubscriptions');
   private webhooksAccess = injectCacheAccessTo('manageCacheWebhooks');
   private noticesAccess = injectCacheAccessTo('manageCacheNotices');
@@ -39,6 +40,7 @@ export class BinaryCacheSettingsNavigationComponent {
         ? [{ label: 'Members', icon: 'group', link: links.cachePage(cache, 'members') }]
         : []),
       { label: 'Upstream caches', icon: 'cloud_download', link: links.cachePage(cache, 'upstream-caches') },
+      ...(this.manageCacheKeysAccess().canEdit ? [{ label: 'API Keys', icon: 'vpn_key', link: links.cachePage(cache, 'api-keys') }] : []),
       ...(this.manageCacheSubscriptionsAccess().canEdit
         ? [{ label: 'Subscriptions', icon: 'hub', link: links.cachePage(cache, 'subscriptions'), badge: pending ? `${pending} Pending` : undefined }]
         : []),

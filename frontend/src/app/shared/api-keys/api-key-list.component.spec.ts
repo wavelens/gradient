@@ -50,9 +50,10 @@ interface Setup {
   projects?: PermissionTargetOption[] | null;
   caches?: PermissionTargetOption[] | null;
   preselectedCacheName?: string | null;
+  allowAllProjectsAndCaches?: boolean;
 }
 
-function setup({ keys = [], requests = {}, permissions = {}, projects = [], caches = [], preselectedCacheName = null }: Setup = {}): ComponentFixture<ApiKeyListComponent> {
+function setup({ keys = [], requests = {}, permissions = {}, projects = [], caches = [], preselectedCacheName = null, allowAllProjectsAndCaches = true }: Setup = {}): ComponentFixture<ApiKeyListComponent> {
   notify = { success: vi.fn(), failure: vi.fn() };
   confirm.mockReset().mockImplementation((request: ConfirmRequest) => request.action());
   TestBed.configureTestingModule({
@@ -69,12 +70,14 @@ function setup({ keys = [], requests = {}, permissions = {}, projects = [], cach
   const fixture = TestBed.createComponent(ApiKeyListComponent);
   fixture.componentRef.setInput('requests', {
     list: () => of(keys),
+    reach: () => of({ projects: [], caches: [], create_project: false }),
     permissions: () => of({ available_permissions: [entry('viewProject'), entry('editTask', true)], availableCache: [entry('viewCache'), entry('readStore'), entry('writeStore', true)], server_wide_permissions: [], ...permissions }),
     ...requests,
   });
   fixture.componentRef.setInput('projects', projects);
   fixture.componentRef.setInput('caches', caches);
   fixture.componentRef.setInput('preselectedCacheName', preselectedCacheName);
+  fixture.componentRef.setInput('allowAllProjectsAndCaches', allowAllProjectsAndCaches);
   fixture.detectChanges();
   return fixture;
 }
@@ -249,6 +252,19 @@ describe('ApiKeyListComponent - create', () => {
     expect(block('key-projects')).toContain('View project');
     expect(block('key-server-permissions')).toContain('Create project');
     expect(block('key-caches')).toContain('Specific');
+  });
+
+  it('offers no whole-server permissions to keys bound to named projects and caches', () => {
+    const { component, create, block } = openCreate({
+      allowAllProjectsAndCaches: false,
+      projects: [{ name: 'web', label: 'Web Shop', grantablePermissionIds: null }],
+      permissions: { server_wide_permissions: [entry('createProject', true)] },
+    });
+    component.formProjects.set(toPermissionsSelection([], [{ name: 'web', permissions: ['viewProject'] }]));
+    component.formServerPermissions = { createProject: true };
+    expect(block('key-server-permissions')).toBe('');
+    component.saveKey();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ permissions: [] }));
   });
 
   it('offers whole-server permissions only without specific projects or caches', () => {
@@ -469,7 +485,7 @@ describe('ApiKeyListComponent - row actions', () => {
   it.each([
     { action: 'revoke', title: 'Revoke API key', method: 'revoke', sent: 'k1', toast: 'API key revoked' },
     { action: 'regenerate', title: 'Regenerate API key', method: 'regenerate', sent: 'k1', toast: 'API key regenerated' },
-    { action: 'delete', title: 'Delete API key', method: 'delete', sent: 'CI key', toast: 'API key deleted' },
+    { action: 'delete', title: 'Delete API key', method: 'delete', sent: unmanagedKey, toast: 'API key deleted' },
   ])('asks before the $action, naming the key', ({ action, title, method, sent, toast }) => {
     const request = vi.fn(() => of('ok'));
     const fixture = setup({ keys: [unmanagedKey], requests: { [method]: request } });
@@ -582,7 +598,7 @@ describe('ApiKeyListComponent - key access', () => {
     const fixture = setup({ keys: [unmanagedKey], requests: { reach: reachRequest } });
     buttonsByText(fixture.nativeElement, 'access')[0].click();
     fixture.detectChanges();
-    expect(reachRequest).toHaveBeenCalledWith('k1');
+    expect(reachRequest).toHaveBeenCalledWith(unmanagedKey);
     const dialog = document.querySelector('.gr-dialog')!;
     const text = dialog.textContent?.replace(/\s+/g, ' ') ?? '';
     expect(dialog.querySelector('[data-testid="key-reach-projects"]')?.textContent).toContain('Web Shop');
@@ -592,6 +608,11 @@ describe('ApiKeyListComponent - key access', () => {
     const values = Array.from(dialog.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')).map((field) => field.value);
     expect(values).toContain('https://ci.example.com/api/v1');
     expect(values).toContain('curl -H "Authorization: Bearer $GRADIENT_TOKEN" https://ci.example.com/api/v1/projects');
+  });
+
+  it('offers no access dialog when the key owner has no access lookup', () => {
+    const fixture = setup({ keys: [unmanagedKey], requests: { reach: undefined } });
+    expect(buttonsByText(fixture.nativeElement, 'access')).toEqual([]);
   });
 
   it('points the curl example at the only named project or cache', () => {

@@ -1,0 +1,63 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<gr-load-state
+  [loading]="loading()"
+  [error]="loadError()"
+  [empty]="keys().length === 0"
+  loadingMessage="Loading SSH keys..."
+  errorTitle="Failed to load SSH keys"
+  emptyIcon="terminal"
+  emptyTitle="No SSH keys"
+  (retry)="loadKeys()"
+>
+  <button slot="empty-action" grButton label="Add SSH Key" icon="add" (click)="openDialog()"></button>
+  <gr-row-list>
+    @for (key of keys(); track key.id) {
+      <gr-row icon="terminal">
+        {{ key.name }}
+        <div slot="meta">
+          <div>{{ key.fingerprint }}</div>
+          @if (key.permissions) {
+            <div>{{ summarizePermissions(key.permissions) }}</div>
+          }
+          <div>Last used {{ key.last_used_at ? (key.last_used_at | serverDate) : 'never' }}</div>
+        </div>
+        <div slot="actions">
+          <button grButton label="Delete" icon="delete" severity="danger" [attr.aria-label]="'Delete ' + key.name" (click)="deleteKey(key)"></button>
+        </div>
+      </gr-row>
+    }
+  </gr-row-list>
+</gr-load-state>
+
+<gr-dialog [(visible)]="showDialog" [width]="permissions() ? '640px' : '520px'" header="Add SSH Key" [error]="errorMessage()" [busy]="saving()">
+  <gr-form-field label="Name" for="ssh-key-name" [invalid]="!!nameError()" [error]="nameError() ?? ''">
+    <input grInput id="ssh-key-name" [(ngModel)]="formName" placeholder="e.g. Laptop" (keyup.enter)="addKey()" />
+  </gr-form-field>
+
+  <gr-form-field label="Public key" for="ssh-key-public" [invalid]="!!publicKeyError()" [error]="publicKeyError() ?? ''">
+    <textarea
+      grInput
+      id="ssh-key-public"
+      rows="4"
+      [ngModel]="formPublicKey"
+      (ngModelChange)="onPublicKeyChange($event)"
+      placeholder="ssh-ed25519 AAAA... user@host"
+    ></textarea>
+  </gr-form-field>
+
+  @if (permissions(); as permissions) {
+    <gr-form-field label="Permissions" data-testid="ssh-key-permissions" [invalid]="!!permissionsError()" [error]="permissionsError() ?? ''">
+      <app-permission-picker [permissions]="permissions" [selectablePermissionIds]="selectablePermissionIds()" [(selection)]="formPermissions" />
+    </gr-form-field>
+  }
+
+  <div grDialogFooter>
+    <button grButton label="Cancel" severity="secondary" (click)="showDialog.set(false)" [disabled]="saving()"></button>
+    <button grButton label="Add" icon="add" (click)="addKey()" [loading]="saving()"></button>
+  </div>
+</gr-dialog>

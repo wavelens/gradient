@@ -291,6 +291,15 @@ export const routes: Routes = [
           ),
       },
       {
+        path: 'api-keys',
+        title: 'Cache API Keys',
+        canActivate: [authGuard],
+        loadComponent: () =>
+          import('./features/caches/cache-api-keys/cache-api-keys.component').then(
+            (m) => m.CacheApiKeysComponent,
+          ),
+      },
+      {
         path: 'nars',
         title: 'Cache packages',
         loadComponent: () =>
@@ -475,6 +484,14 @@ export const routes: Routes = [
         resolve: { projectAccess: projectAccessResolver },
         loadComponent: () =>
           import('./features/projects/secrets/secrets.component').then((m) => m.SecretsComponent),
+      },
+
+      {
+        path: 'project/:project/keys',
+        title: 'API Keys and SSH Keys',
+        resolve: { projectAccess: projectAccessResolver },
+        loadComponent: () =>
+          import('./features/projects/project-keys/project-keys.component').then((m) => m.ProjectKeysComponent),
       },
 
       {

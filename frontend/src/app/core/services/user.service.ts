@@ -7,10 +7,10 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
-import { ApiKeyRequests, createApiClient } from './api-key-requests';
+import { ApiKeyRequests, createUserApiKeyRequests } from './api-key-requests';
+import { SshKeyRequests, createSshKeyRequests } from './ssh-key-requests';
 import {
   GetUserSettingsResponse,
-  SshKeyInfo,
   SessionInfo,
   Paginated,
   AuditLogEntry,
@@ -24,7 +24,8 @@ import {
 @Injectable({ providedIn: 'root' })
 export class UserService {
   private api = inject(ApiService);
-  readonly apiKeys: ApiKeyRequests = createApiClient(this.api, 'user/keys');
+  readonly apiKeys: ApiKeyRequests = createUserApiKeyRequests(this.api);
+  readonly sshKeys: SshKeyRequests = createSshKeyRequests(this.api, 'user/ssh-keys');
 
   getUserSettings(): Observable<GetUserSettingsResponse> {
     return this.api.get<GetUserSettingsResponse>('user/settings');
@@ -40,18 +41,6 @@ export class UserService {
 
   disconnectLoginProvider(id: string): Observable<string> {
     return this.api.delete<string>(`user/identities/${encodeURIComponent(id)}`);
-  }
-
-  getSshKeys(): Observable<SshKeyInfo[]> {
-    return this.api.get<SshKeyInfo[]>('user/ssh-keys');
-  }
-
-  addSshKey(name: string, publicKey: string): Observable<SshKeyInfo> {
-    return this.api.post<SshKeyInfo>('user/ssh-keys', { name, public_key: publicKey });
-  }
-
-  deleteSshKey(id: string): Observable<string> {
-    return this.api.delete<string>(`user/ssh-keys/${id}`);
   }
 
   getRequestsAwaitingUserDecision(): Observable<PendingUserDecisionsResponse> {

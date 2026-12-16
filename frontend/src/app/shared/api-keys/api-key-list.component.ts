@@ -221,7 +221,7 @@ export class ApiKeyListComponent implements OnInit {
         next: (response) => {
           this.availablePermissions.set(response.available_permissions);
           this.availableCachePermissions.set(response.availableCache);
-          this.serverWidePermissions.set(response.server_wide_permissions ?? []);
+          this.serverWidePermissions.set(this.allowAllProjectsAndCaches() ? (response.server_wide_permissions ?? []) : []);
         },
         error: () => {},
       });
@@ -454,7 +454,7 @@ export class ApiKeyListComponent implements OnInit {
     this.apiKeyReachLoadError.set(null);
     this.isApiKeyAccessDialogVisible.set(true);
     this.requests()
-      .reach(key.id)
+      .reach?.(key)
       .subscribe({
         next: (reach) => this.apiKeyVisibleProjectsAndCachesWithPermissionsResponse.set(reach),
         error: (error: unknown) => this.apiKeyReachLoadError.set(error),
@@ -539,7 +539,7 @@ export class ApiKeyListComponent implements OnInit {
         consequence: 'It stops working and the list no longer shows it. Scripts and pipelines that use this key lose access.',
         confirmLabel: 'Delete',
         failure: 'Deleting the API key failed.',
-        action: () => this.requests().delete(key.name),
+        action: () => this.requests().delete(key),
       })
       .subscribe(() => {
         this.notify.success('API key deleted');

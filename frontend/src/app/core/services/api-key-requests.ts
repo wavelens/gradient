@@ -19,21 +19,37 @@ export interface ApiKeyRequests {
   create(body: CreateApiKeyRequest): Observable<string>;
   update(id: string, body: PatchApiKeyRequest): Observable<ApiKeyInfo>;
   permissions(): Observable<ApiKeyPermissionsResponse>;
-  reach(id: string): Observable<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>;
-  delete(name: string): Observable<string>;
+  reach?(key: ApiKeyInfo): Observable<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>;
+  delete(key: ApiKeyInfo): Observable<string>;
   revoke(id: string): Observable<string>;
   regenerate(id: string): Observable<string>;
 }
 
-export function createApiClient(api: ApiService, basePath: string): ApiKeyRequests {
+const userKeysPath = 'user/keys';
+
+function sharedRequests(api: ApiService, basePath: string): Pick<ApiKeyRequests, 'list' | 'create' | 'update' | 'revoke' | 'regenerate'> {
   return {
     list: () => api.get<ApiKeyInfo[]>(basePath),
     create: (body) => api.post<string>(basePath, body),
     update: (id, body) => api.patch<ApiKeyInfo>(`${basePath}/${id}`, body),
-    permissions: () => api.get<ApiKeyPermissionsResponse>(`${basePath}/permissions`),
-    reach: (id) => api.get<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>(`${basePath}/${id}/reach`),
-    delete: (name) => api.delete<string>(basePath, { name }),
     revoke: (id) => api.post<string>(`${basePath}/${id}/revoke`, {}),
     regenerate: (id) => api.post<string>(`${basePath}/${id}/regenerate`, {}),
+  };
+}
+
+export function createUserApiKeyRequests(api: ApiService): ApiKeyRequests {
+  return {
+    ...sharedRequests(api, userKeysPath),
+    permissions: () => api.get<ApiKeyPermissionsResponse>(`${userKeysPath}/permissions`),
+    reach: (key) => api.get<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>(`${userKeysPath}/${key.id}/reach`),
+    delete: (key) => api.delete<string>(userKeysPath, { name: key.name }),
+  };
+}
+
+export function createApiKeyRequests(api: ApiService, basePath: string): ApiKeyRequests {
+  return {
+    ...sharedRequests(api, basePath),
+    permissions: () => api.get<ApiKeyPermissionsResponse>(`${userKeysPath}/permissions`),
+    delete: (key) => api.delete<string>(`${basePath}/${key.id}`),
   };
 }

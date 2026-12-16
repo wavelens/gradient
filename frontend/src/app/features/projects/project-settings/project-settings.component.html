@@ -111,7 +111,7 @@
     @if (sshLoading() || sshError()) {
       <gr-load-state flat [loading]="sshLoading()" [error]="sshError()" empty loadingMessage="Loading SSH key..." errorTitle="Failed to load SSH key" (retry)="loadSSHKey()" />
     } @else {
-      <p class="text-secondary">Three roles in Gradient depend on this OpenSSH key. The key can fetch private repositories as a deploy key, decrypt secrets encrypted in the repository as a recipient and log in to servers for remote builds as a login key.</p>
+      <p class="text-secondary">Three roles in Gradient depend on this OpenSSH key. The key can fetch private repositories as a deploy key, decrypt secrets encrypted in the repository as a recipient and log in to servers for remote builds as a login key. This key is the identity of Gradient towards other servers, not a key to log in to Gradient. Add login keys for tools under API Keys and SSH Keys.</p>
       @if (sshKey()) {
         <gr-form-field label="Public Key">
           <gr-label-help slot="label" doc="concepts/projects-and-tasks/#project" title="Project SSH key" />

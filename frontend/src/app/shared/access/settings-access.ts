@@ -16,6 +16,7 @@ const projectSettingsChangePermissions: readonly Permission[] = [
   'manageWorkers',
   'manageSubscriptions',
   'manageSshKey',
+  'manageProjectApiKeys',
   'manageWebhooks',
   'manageNotices',
 ];
