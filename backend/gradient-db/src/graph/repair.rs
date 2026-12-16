@@ -242,7 +242,7 @@ mod tests {
         );
         assert!(
             log[..adopt].iter().any(|s| {
-                s.contains("db.status IN (4, 5, 6, 9)") && !s.contains("deterministic_blocked")
+                s.contains("db.status IN (4, 5, 6, 9)") && !s.contains("requeue_skipped_rows")
             }),
             "a fresh intent's thaw runs before the adoption and blocks nothing: {log:?}"
         );
@@ -304,7 +304,7 @@ mod tests {
             .expect("the unstick thaws");
         assert!(
             thaw.contains(
-                "NOT EXISTS (SELECT 1 FROM deterministic_blocked x WHERE x.derivation = db.derivation)"
+                "NOT EXISTS (SELECT 1 FROM requeue_skipped_rows x WHERE x.derivation = db.derivation)"
             ),
             "{thaw}"
         );

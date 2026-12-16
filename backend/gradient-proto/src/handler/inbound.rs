@@ -68,6 +68,7 @@ pub(crate) struct ActiveJob {
     pub cluster: Option<gradient_types::ids::ClusterAttemptId>,
     pub input_closure_set: StorePathInputClosureHashes,
     pub drv_probe_words: Vec<[u64; 2]>,
+    pub cache_full_refusal: bool,
 }
 
 const MAX_HELD_WORKER_MESSAGE_BYTES_PER_JOB: usize = 8 * 1024 * 1024;
@@ -196,6 +197,14 @@ impl ActiveJobs {
 
     pub(crate) fn remove(&self, job_id: &str) -> Option<ActiveJob> {
         self.0.lock().remove(job_id)
+    }
+
+    pub(crate) fn mark_cache_full(&self, job_id: &str, assignment_id: DispatchedJobId) {
+        if let Some(job) = self.0.lock().get_mut(job_id)
+            && job.assignment_id == assignment_id
+        {
+            job.cache_full_refusal = true;
+        }
     }
 
     pub(crate) fn contains(&self, job_id: &str) -> bool {
@@ -354,6 +363,7 @@ impl ActiveJobs {
                     cluster: job.cluster,
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
+                    cache_full_refusal: false,
                 },
             );
         }
@@ -626,7 +636,11 @@ impl<'a> InboundContext<'a> {
                 let Some(assignment_id) = self.owned(&job_id, &assignment_id).await else {
                     return true;
                 };
-                self.active.remove(&job_id);
+                let cache_full_refusal = self
+                    .active
+                    .remove(&job_id)
+                    .is_some_and(|job| job.cache_full_refusal);
+                let kind = failure_kind_to_act_on(kind, cache_full_refusal, self.writer.version());
                 if self.scheduler.cluster_member_released(&job_id).await {
                     info!(peer_id = %self.peer_id, %job_id, %error, "waiting cluster member released before its start");
                 } else {
@@ -2030,6 +2044,95 @@ fn evaluation_progress(progress: WireEvalProgress) -> EvaluationProgress {
     }
 }
 
+/// Workers released before Protocol v74 report an upload rejection from a full cache as a Transient failure.
+/// The server retried the build on each report. The server sent that rejection itself and can identify the true cause.
+fn failure_kind_to_act_on(
+    kind: gradient_wire::types::BuildFailureKind,
+    cache_full_refusal: bool,
+    worker_version: u16,
+) -> gradient_wire::types::BuildFailureKind {
+    use gradient_wire::types::BuildFailureKind;
+    match kind {
+        BuildFailureKind::Transient
+            if cache_full_refusal && worker_version < gradient_wire::CACHE_FULL_REPORT_SINCE =>
+        {
+            BuildFailureKind::CacheFull
+        }
+        kind => kind,
+    }
+}
+
+#[cfg(test)]
+mod full_cache_refusal_tests {
+    use super::fixture::pending_eval;
+    use super::*;
+    use gradient_wire::types::BuildFailureKind;
+
+    fn active_job() -> ActiveJob {
+        ActiveJob {
+            assignment_id: DispatchedJobId::now_v7(),
+            pending: pending_eval(),
+            cluster: None,
+            input_closure_set: Default::default(),
+            drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
+        }
+    }
+
+    const OLD_WORKER: u16 = gradient_wire::CACHE_FULL_REPORT_SINCE - 1;
+
+    #[test]
+    fn a_transient_failure_after_a_full_cache_refusal_is_cache_full() {
+        assert_eq!(
+            failure_kind_to_act_on(BuildFailureKind::Transient, true, OLD_WORKER),
+            BuildFailureKind::CacheFull
+        );
+        assert_eq!(
+            failure_kind_to_act_on(BuildFailureKind::Transient, false, OLD_WORKER),
+            BuildFailureKind::Transient
+        );
+        assert_eq!(
+            failure_kind_to_act_on(
+                BuildFailureKind::Transient,
+                true,
+                gradient_wire::CACHE_FULL_REPORT_SINCE
+            ),
+            BuildFailureKind::Transient,
+            "current workers report the full cache themselves"
+        );
+        for kind in [
+            BuildFailureKind::Permanent,
+            BuildFailureKind::Timeout,
+            BuildFailureKind::Aborted,
+            BuildFailureKind::Canceled,
+            BuildFailureKind::CacheFull,
+        ] {
+            assert_eq!(failure_kind_to_act_on(kind, true, OLD_WORKER), kind);
+        }
+    }
+
+    #[test]
+    fn a_full_cache_refusal_is_kept_on_its_active_job() {
+        let job = active_job();
+        let current = job.assignment_id;
+        let active = ActiveJobs::from(HashMap::from([("build:1".to_owned(), job)]));
+        active.mark_cache_full("build:2", current);
+        assert!(active.remove("build:2").is_none(), "unknown job");
+
+        active.mark_cache_full("build:1", DispatchedJobId::now_v7());
+        assert!(
+            !active.0.lock()["build:1"].cache_full_refusal,
+            "an upload of an earlier assignment"
+        );
+        active.mark_cache_full("build:1", current);
+        assert!(
+            active
+                .remove("build:1")
+                .is_some_and(|job| job.cache_full_refusal)
+        );
+    }
+}
+
 #[cfg(test)]
 pub(in crate::handler) mod fixture {
     use super::*;
@@ -2055,6 +2158,7 @@ pub(in crate::handler) mod fixture {
             cluster,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member".to_owned(), job(Some(attempt))),
@@ -2076,6 +2180,7 @@ pub(in crate::handler) mod fixture {
             cluster: None,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("build".to_owned(), job(pending_build(shared_build))),
@@ -2098,6 +2203,7 @@ pub(in crate::handler) mod fixture {
             cluster,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let input_closure_set_for_job_id = |active: &ActiveJobs, job_id: &str| match active
             .store_path_content_variant_reader_for_job(job_id)
@@ -2146,6 +2252,7 @@ pub(in crate::handler) mod fixture {
             cluster: None,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let active = ActiveJobs::from(HashMap::from([
             (JOB.to_owned(), job()),
@@ -2232,6 +2339,7 @@ pub(in crate::handler) mod fixture {
             cluster: None,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let project = ProjectId::now_v7();
         let active = ActiveJobs::from(HashMap::from([
@@ -2466,6 +2574,7 @@ pub(in crate::handler) mod fixture {
                     cluster: None,
                     input_closure_set: Default::default(),
                     drv_probe_words: Vec::new(),
+                    cache_full_refusal: false,
                 },
             )]));
             let (uploads, admitted) = make_empty_upload_session_for_test(state);
@@ -2559,6 +2668,7 @@ mod assignment_response_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
 
@@ -2625,6 +2735,7 @@ mod assignment_response_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
 
@@ -2736,6 +2847,7 @@ mod assignment_response_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -2811,6 +2923,7 @@ mod assignment_response_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
         let mut events = state.events.subscribe();
@@ -2877,6 +2990,7 @@ mod assignment_response_tests {
             cluster: attempt,
             input_closure_set: Default::default(),
             drv_probe_words: Vec::new(),
+            cache_full_refusal: false,
         };
         let active = ActiveJobs::from(HashMap::from([
             ("member-a".to_owned(), member(pending.clone())),
@@ -2941,6 +3055,7 @@ mod assignment_response_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         )]));
 
@@ -3517,6 +3632,7 @@ mod exec_report_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let recorded = Recorded::default();
@@ -4144,6 +4260,7 @@ mod eval_cache_pull_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, _uploads) = session.split();
@@ -4173,6 +4290,7 @@ mod eval_cache_pull_tests {
                 cluster: None,
                 input_closure_set: Default::default(),
                 drv_probe_words: Vec::new(),
+                cache_full_refusal: false,
             },
         );
         let (mut ctx, _uploads) = session.split();
