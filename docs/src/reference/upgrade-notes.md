@@ -9,6 +9,13 @@ The sections for each release cover only the work that admins do after an upgrad
 
 ## 2.2
 
+### API Key Permissions per Project and Cache
+
+- Database migrations move the project or cache that an API key was restricted to into new lists for each key. The scope of each existing key does not change.
+- Use `projects.<name> = [ <permissions> ];` in place of `project = "<name>";` in `services.gradient.state.api_keys`. Add `caches.<name> = [ <cache permissions> ];` for caches. Option `project` is absent.
+- CLI flags `--api-key-project` and `--cache` for `gradient logged-in-user api-keys create` and `gradient logged-in-user api-keys edit` no longer exist. Use `--project-permission <NAME:PERMISSIONS>` and `--named-cache-permission <NAME:PERMISSIONS>` instead.
+- The REST API replaced the fields `project` and `cache` of an API key with the lists `projects` and `caches`. Each entry can hold a name and its own permissions. Requests that still send `project` or `cache` fail with status 400.
+
 ### Multiple Server Instances
 
 - Multiple server instances can share one database. Refer to [Run Multiple Server Instances](../guides/multiple-server-instances.md).
