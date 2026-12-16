@@ -202,7 +202,7 @@ pub mod can {
             ManageWebhooks,
             OpenJobTerminal,
             ManageNotices,
-            ManageProjectApiKeys,
+            ManageProjectApiAndLoginKeys,
             CreateProject,
             ReadSuperuser,
             WriteSuperuser,

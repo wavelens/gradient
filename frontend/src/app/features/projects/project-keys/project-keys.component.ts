@@ -6,7 +6,7 @@
 
 import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal, viewChild } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
-import { accessTo, PermissionEntry } from '@core/models';
+import { accessTo, type CacheSubscriptionMode, PermissionEntry } from '@core/models';
 import { injectProject } from '@core/resolvers/project-access.resolver';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { ConfigService } from '@core/services/config.service';
@@ -17,6 +17,12 @@ import { ApiKeyListComponent } from '@shared/api-keys/api-key-list.component';
 import { SshKeyListComponent } from '@shared/ssh-keys/ssh-key-list.component';
 import { type PermissionTargetOption } from '@shared/ui';
 import { ProjectSettingsNavigationComponent } from '../project-settings-navigation/project-settings-navigation.component';
+
+const cacheModePermissionIds: Record<CacheSubscriptionMode, string[]> = {
+  ReadWrite: ['viewCache', 'readStore', 'writeStore'],
+  ReadOnly: ['viewCache', 'readStore'],
+  WriteOnly: ['viewCache', 'writeStore'],
+};
 
 @Component({
   selector: 'app-project-keys',
@@ -44,10 +50,10 @@ export class ProjectKeysComponent implements OnInit {
   protected readonly sshKeyRequests = this.projectsService.getSshKeyRequests(this.projectName);
   protected readonly fixedProjectNames = [this.projectName];
 
-  canManageApiKeys = computed(() => accessTo(this.project(), 'manageProjectApiKeys').canEdit);
-  canManageSshKeys = computed(() => this.config.sshEnabled && accessTo(this.project(), 'manageSshKey').canEdit);
+  canManageApiKeys = computed(() => accessTo(this.project(), 'manageProjectApiAndLoginKeys').canEdit);
+  canManageSshKeys = computed(() => this.config.sshEnabled && this.canManageApiKeys());
   missingPermission = computed(() =>
-    createMissingPermissionLoadStateError('project', isViewerProjectMember(this.project()), 'manageProjectApiKeys'),
+    createMissingPermissionLoadStateError('project', isViewerProjectMember(this.project()), 'manageProjectApiAndLoginKeys'),
   );
   breadcrumb = computed(() => this.crumbs.projectSettings(this.projectName));
   projectOptions = computed<PermissionTargetOption[]>(() => {
@@ -67,7 +73,11 @@ export class ProjectKeysComponent implements OnInit {
           this.linkedCacheOptions.set(
             caches
               .filter((cache) => cache.status === 'active')
-              .map((cache) => ({ name: cache.name, label: cache.display_name || cache.name, grantablePermissionIds: null })),
+              .map((cache) => ({
+                name: cache.name,
+                label: cache.display_name || cache.name,
+                grantablePermissionIds: cacheModePermissionIds[cache.mode],
+              })),
           ),
         error: () => {},
       });

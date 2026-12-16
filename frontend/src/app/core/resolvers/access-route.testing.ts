@@ -26,7 +26,7 @@ export const EVERY_PERMISSION: Permission[] = [
   'manageWebhooks',
   'manageNotices',
   'openJobTerminal',
-  'manageProjectApiKeys',
+  'manageProjectApiAndLoginKeys',
 ];
 
 export const EVERY_CACHE_PERMISSION: CachePermission[] = [

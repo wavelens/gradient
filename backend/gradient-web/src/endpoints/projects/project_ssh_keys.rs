@@ -60,12 +60,12 @@ fn project_ssh_key(key: MSshKey) -> ProjectSshKey {
     operation_id = "getProjectSshKeys",
     tag = "projects",
     summary = "List project SSH keys",
-    description = "Return the SSH keys of a project. Each key logs in to the Nix daemon over SSH (`ssh-ng://<project>@<host>`) without a user. It has its own permissions and works only for this project. The caller needs `manageSshKey` permission on the project. The response is `404` if SSH is disabled.",
+    description = "Return the SSH keys of a project. Each key logs in to the Nix daemon over SSH (`ssh-ng://<project>@<host>`) without a user. It has its own permissions and works only for this project. The caller needs `manageProjectApiAndLoginKeys` permission on the project. The response is `404` if SSH is disabled.",
     params(ProjectPath),
     responses((status = OK, description = "List of project SSH keys", body = Vec<ProjectSshKey>), WebError)
 )]
 pub async fn get_project_ssh_keys(
-    ProjectScope { project, db, .. }: ProjectScope<Requires<can::ManageSshKey>>,
+    ProjectScope { project, db, .. }: ProjectScope<Requires<can::ManageProjectApiAndLoginKeys>>,
     state: State<Arc<ServerState>>,
 ) -> WebResult<Json<BaseResponse<Vec<ProjectSshKey>>>> {
     require_ssh(&state.config)?;
@@ -80,7 +80,7 @@ pub async fn get_project_ssh_keys(
     operation_id = "createProjectSshKey",
     tag = "projects",
     summary = "Add project SSH key",
-    description = "Add an OpenSSH public key to a project. The wire names of project permissions go in `permissions`. These names can cover only the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Otherwise the response is `409`. Call this endpoint from a browser session with the `manageSshKey` permission.",
+    description = "Add an OpenSSH public key to a project. The wire names of project permissions go in `permissions`. These names can cover only the permissions of the caller on the project. A fingerprint can belong to one user key or one project key only. Otherwise the response is `409`. Call this endpoint from a browser session with the `manageProjectApiAndLoginKeys` permission.",
     params(ProjectPath),
     request_body = CreateProjectSshKeyRequest,
     responses((status = OK, description = "Key added", body = ProjectSshKey), WebError)
@@ -92,7 +92,7 @@ pub async fn add_project_ssh_key(
         api_key,
         db,
         ..
-    }: ProjectScope<Requires<can::ManageSshKey>>,
+    }: ProjectScope<Requires<can::ManageProjectApiAndLoginKeys>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
     JsonBody(body): JsonBody<CreateProjectSshKeyRequest>,
@@ -156,7 +156,7 @@ pub async fn add_project_ssh_key(
     operation_id = "deleteProjectSshKey",
     tag = "projects",
     summary = "Delete project SSH key",
-    description = "Delete a project SSH key. Open SSH sessions for that key disconnect. A browser session and `manageSshKey` permission allow the request.",
+    description = "Delete a project SSH key. Open SSH sessions for that key disconnect. A browser session and `manageProjectApiAndLoginKeys` permission allow the request.",
     params(ProjectSshKeyPathParameters),
     responses((status = OK, description = "Key deleted", body = String, content_type = "application/json"), WebError)
 )]
@@ -166,7 +166,7 @@ pub async fn delete_project_ssh_key(
         db,
         params,
         ..
-    }: ProjectScope<Requires<can::ManageSshKey>>,
+    }: ProjectScope<Requires<can::ManageProjectApiAndLoginKeys>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
 ) -> WebResult<Json<BaseResponse<String>>> {

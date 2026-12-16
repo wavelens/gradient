@@ -15,7 +15,7 @@ describe('permissionLabel', () => {
   it('keeps an acronym together and in upper case', () => {
     expect(permissionLabel('ManageSSHKeys')).toBe('manage SSH keys');
     expect(permissionLabel('manageSshKey')).toBe('manage SSH key');
-    expect(permissionLabel('manageProjectApiKeys')).toBe('manage project API keys');
+    expect(permissionLabel('manageProjectApiAndLoginKeys')).toBe('manage project API and login keys');
   });
 
   it('reads snake case the same way', () => {
