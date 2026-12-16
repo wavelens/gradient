@@ -18,7 +18,7 @@ use gradient_entity::ids::{CacheId, CacheUpstreamId, EvaluationId};
 use gradient_entity::project_cache::CacheSubscriptionMode;
 use gradient_fixtures::shape::{Shape, shape};
 
-use crate::probe::PROBE_IN_FLIGHT;
+use crate::probe::{PROBE_IN_FLIGHT, PROBE_RETRY_DELAY};
 
 use super::{
     A, A_DEV, A_OUT, A1, A1_OUT, A2, A2_OUT, A3, A3_OUT, B, B_OUT, C, C_OUT, CacheRequestCounts, D,
@@ -1080,6 +1080,36 @@ async fn p21_a_timed_out_path_stays_unprobed() {
         "after 1: sb(A).probed, sb(B).probed"
     );
     case.check("step 1").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn p21b_an_unanswered_build_is_asked_again_after_the_retry_delay_without_a_sweep() {
+    let e1 = EvaluationId::now_v7();
+    let u1 = UpstreamServer::start().await;
+    u1.error(A_OUT).await;
+    let given = shape()
+        .evaluation(e1)
+        .evaluation_status(EvaluationStatus::Building)
+        .unprobed(A, A_OUT)
+        .into_cache(CacheId::now_v7())
+        .http_upstream(&u1, CacheSubscriptionMode::ReadWrite, true);
+    let case = SchedulerCase::start(given).await;
+
+    case.probe_pass_requesting(&[A]).await;
+    assert_eq!(u1.tally().await.narinfo_lookups, 1, "after 1: one lookup");
+    assert!(!case.sb(A).await.probed, "after 1: sb(A).probed");
+    case.check("step 1").await;
+
+    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+    case.probe.probe_pass().await.expect("the probe pass runs");
+    assert_eq!(
+        u1.tally().await.narinfo_lookups,
+        2,
+        "after 2: asked again without a new request or a sweep"
+    );
+    case.check("step 2").await;
 
     case.finish().await;
 }

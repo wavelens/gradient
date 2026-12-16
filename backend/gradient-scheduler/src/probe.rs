@@ -37,6 +37,7 @@ pub(crate) const PROBE_IN_FLIGHT: usize = 4;
 
 const PROBE_SWEEP: Duration = Duration::from_secs(60);
 const PROBE_DESCENT: Duration = Duration::from_secs(60);
+pub(crate) const PROBE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 type Inbox = Mutex<Option<UnboundedReceiver<Vec<DerivationId>>>>;
 
@@ -50,6 +51,7 @@ pub(crate) struct UpstreamProbe {
     inbox: Inbox,
     swept: Mutex<Instant>,
     unprobed_build_ids: Mutex<HashSet<DerivationId>>,
+    unanswered_build_ids: Mutex<BuildRetryQueue>,
 }
 
 impl UpstreamProbe {
@@ -68,6 +70,7 @@ impl UpstreamProbe {
             inbox: Mutex::new(db.memory.probe_requests.take_inbox()),
             swept: Mutex::new(Instant::now()),
             unprobed_build_ids: Mutex::default(),
+            unanswered_build_ids: Mutex::default(),
         }
     }
 
@@ -76,6 +79,7 @@ impl UpstreamProbe {
         let mut requested: Vec<DerivationId> =
             drain_requests(&self.inbox).await.into_iter().collect();
         requested.extend(self.unprobed_build_ids.lock().await.drain());
+        requested.extend(self.unanswered_build_ids.lock().await.take_retry_ready());
         if requested.is_empty() && sweep_due(&self.swept).await {
             requested = all_unanswered_need_ids(&self.db).await?;
         }
@@ -111,16 +115,22 @@ impl UpstreamProbe {
                     }
                 }
                 in_flight.push(async move {
-                    let all_hit = self.probe_chunk(&chunk).await;
-                    (chunk, all_hit)
+                    let result = self.probe_chunk(&chunk).await;
+                    (chunk, result)
                 });
             }
 
-            let Some((chunk, all_hit)) = in_flight.next().await else {
+            let Some((chunk, result)) = in_flight.next().await else {
                 break;
             };
-            match all_hit {
-                Ok(hits) => queue.record_hits(hits),
+            match result {
+                Ok(result) => {
+                    queue.record_hits(result.all_hit);
+                    self.unanswered_build_ids
+                        .lock()
+                        .await
+                        .schedule_retry(result.unanswered);
+                }
                 Err(e) => {
                     self.unprobed_build_ids.lock().await.extend(chunk);
                     first_error.get_or_insert(e);
@@ -135,7 +145,7 @@ impl UpstreamProbe {
         first_error.map_or(Ok(()), Err)
     }
 
-    async fn probe_chunk(&self, shared_builds: &[DerivationId]) -> Result<Vec<DerivationId>> {
+    async fn probe_chunk(&self, shared_builds: &[DerivationId]) -> Result<ChunkProbeResult> {
         let mut plan = plan_probes(&self.db, shared_builds).await?;
         plan.upstream_cache_queries
             .sort_unstable_by_key(|(a, _)| std::cmp::Reverse(a.id));
@@ -187,7 +197,36 @@ impl UpstreamProbe {
                 .context("record the shared builds the upstream caches answered for")?;
         }
 
-        Ok(all_hit)
+        Ok(ChunkProbeResult {
+            all_hit,
+            unanswered: progress.take_unanswered_builds(),
+        })
+    }
+}
+
+struct ChunkProbeResult {
+    all_hit: Vec<DerivationId>,
+    unanswered: Vec<DerivationId>,
+}
+
+#[derive(Debug, Default)]
+struct BuildRetryQueue(VecDeque<(Instant, Vec<DerivationId>)>);
+
+impl BuildRetryQueue {
+    fn schedule_retry(&mut self, builds: Vec<DerivationId>) {
+        if !builds.is_empty() {
+            self.0
+                .push_back((Instant::now() + PROBE_RETRY_DELAY, builds));
+        }
+    }
+
+    fn take_retry_ready(&mut self) -> Vec<DerivationId> {
+        let now = Instant::now();
+        let ready = self.0.partition_point(|(due, _)| *due <= now);
+        self.0
+            .drain(..ready)
+            .flat_map(|(_, builds)| builds)
+            .collect()
     }
 }
 
@@ -438,6 +477,10 @@ impl ProbeProgress {
         }
 
         answered
+    }
+
+    fn take_unanswered_builds(self) -> Vec<DerivationId> {
+        self.unmarked_outputs_by_build.into_keys().collect()
     }
 }
 
