@@ -88,7 +88,7 @@ impl ScoreRule for ResourceSaturationRule {
         _instance: &InstanceContext,
         estimate: &CandidateEstimate,
     ) -> f64 {
-        self.penalties(job, worker, estimate.core_choice.map(|c| c.fit))
+        self.penalties(job, worker, estimate.core_choice.as_ref().map(|c| c.fit))
     }
 
     /// Vetoes need reserved RAM that the worker can free, or a larger worker that the project can
@@ -100,7 +100,7 @@ impl ScoreRule for ResourceSaturationRule {
         _instance: &InstanceContext,
         estimate: &CandidateEstimate,
     ) -> bool {
-        estimate.core_choice.is_some_and(|c| {
+        estimate.core_choice.as_ref().is_some_and(|c| {
             matches!(
                 c.fit,
                 RamFit::FitsOnceRamIsReleased | RamFit::WaitsForLargerWorker

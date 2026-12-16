@@ -903,8 +903,10 @@ describe('BoardJobDetailComponent - #636', () => {
       },
     });
     const el = setup().nativeElement as HTMLElement;
-    const names = Array.from(el.querySelectorAll('button.help')).map((b) => b.getAttribute('aria-label'));
-    expect(names).toEqual(['Explain Wait time', 'Explain Service quality']);
+    const names = (selector: string) =>
+      Array.from(el.querySelectorAll(selector)).map((b) => b.getAttribute('aria-label'));
+    expect(names('.rules button.help')).toEqual(['Explain Wait time', 'Explain Service quality']);
+    expect(names('.job button.help')).toEqual(['Explain cores', 'Explain peak RAM', 'Explain build time']);
   });
 
   it('names the pending job by what it works on', () => {

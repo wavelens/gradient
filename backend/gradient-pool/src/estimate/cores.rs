@@ -50,11 +50,26 @@ pub fn core_steps(full: u32) -> Vec<u32> {
     steps
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The reason that the build has this core count. The job board shows this reason next to the
+/// estimate. A custom policy for scoring can return `CustomPolicy` with its own text.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreCountReason {
+    AllCores,
+    CappedForOutOfMemory,
+    PredictedRamTooHigh,
+    FitsFreeRam,
+    WaitsForFreeRam,
+    WaitsForLargerWorker,
+    CustomPolicy(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreChoice {
     pub cores: u32,
     pub need: RamNeed,
     pub fit: RamFit,
+    pub reason: CoreCountReason,
 }
 
 /// Builds keep the largest core step that can fit in the total RAM of this worker or in the total
@@ -74,52 +89,93 @@ pub fn choose_cores(
     largest_usable_worker_ram_mb: Option<u64>,
     need_at: impl Fn(u32) -> RamNeed,
 ) -> CoreChoice {
-    let full = max_cores.map_or(worker.full_cores(), |cap| cap.min(worker.full_cores()));
+    let worker_cores = worker.full_cores();
+    let (full, full_core_count_reason) = match max_cores {
+        Some(cap) if cap < worker_cores => (cap, CoreCountReason::CappedForOutOfMemory),
+        _ => (worker_cores, CoreCountReason::AllCores),
+    };
+    choose_cores_for_ram(
+        worker,
+        full,
+        &full_core_count_reason,
+        unmeasured_mb,
+        largest_usable_worker_ram_mb,
+        need_at,
+    )
+}
+
+fn ram_ceiling_mb(worker: &WorkerMetricsView, largest_usable_worker_ram_mb: Option<u64>) -> u64 {
+    worker
+        .ram_total_mb
+        .max(largest_usable_worker_ram_mb.unwrap_or(0))
+}
+
+fn choose_cores_for_ram(
+    worker: &WorkerMetricsView,
+    full: u32,
+    full_core_count_reason: &CoreCountReason,
+    unmeasured_mb: u64,
+    largest_usable_worker_ram_mb: Option<u64>,
+    need_at: impl Fn(u32) -> RamNeed,
+) -> CoreChoice {
     let steps = core_steps(full);
-    let core_choice_for_core_count = |cores: u32| {
+    let smallest_step = *steps.last().expect("core_steps is never empty");
+    let core_choice_for_core_count = |cores: u32, reason: CoreCountReason| {
         let need = need_at(cores);
         CoreChoice {
             cores,
             need,
             fit: worker.ram_fit(need.reserved_mb(unmeasured_mb)),
+            reason,
         }
     };
-    let ceiling_mb = worker
-        .ram_total_mb
-        .max(largest_usable_worker_ram_mb.unwrap_or(0));
+    let ceiling_mb = ram_ceiling_mb(worker, largest_usable_worker_ram_mb);
     let target = steps.iter().position(|&cores| {
         ceiling_mb == 0 || need_at(cores).reserved_mb(unmeasured_mb) <= ceiling_mb
     });
     if let Some(target) = target {
-        let choice = core_choice_for_core_count(steps[target]);
+        let reason = if target == 0 {
+            full_core_count_reason.clone()
+        } else {
+            CoreCountReason::PredictedRamTooHigh
+        };
+        let choice = core_choice_for_core_count(steps[target], reason);
         if worker.ram_total_mb > 0 && choice.need.reserved_mb(unmeasured_mb) > worker.ram_total_mb {
             return CoreChoice {
                 fit: RamFit::WaitsForLargerWorker,
+                reason: CoreCountReason::WaitsForLargerWorker,
                 ..choice
             };
         }
         if choice.fit != RamFit::DoesNotFit {
             return choice;
         }
-        let smaller: Vec<CoreChoice> = steps[target + 1..]
+        return steps[target + 1..]
             .iter()
-            .map(|&cores| core_choice_for_core_count(cores))
-            .collect();
-        return smaller
-            .iter()
+            .map(|&cores| core_choice_for_core_count(cores, CoreCountReason::FitsFreeRam))
             .find(|c| c.fit == RamFit::Fits)
-            .or(smaller.last())
-            .copied()
-            .unwrap_or(choice);
+            .unwrap_or_else(|| {
+                core_choice_for_core_count(smallest_step, CoreCountReason::WaitsForFreeRam)
+            });
     }
-    let estimated = largest_fitting(worker, &steps, unmeasured_mb, &need_at);
+    let estimated = largest_fitting(
+        worker,
+        &steps,
+        full_core_count_reason,
+        unmeasured_mb,
+        &need_at,
+    );
     let RamNeed::Predicted(at_full) = need_at(full) else {
         return estimated;
     };
     let proportional = |at_full: u64| {
-        largest_fitting(worker, &steps, unmeasured_mb, |cores| {
-            RamNeed::Predicted((at_full * u64::from(cores)).div_ceil(u64::from(full)))
-        })
+        largest_fitting(
+            worker,
+            &steps,
+            full_core_count_reason,
+            unmeasured_mb,
+            |cores| RamNeed::Predicted((at_full * u64::from(cores)).div_ceil(u64::from(full))),
+        )
     };
     let scaled = proportional(at_full);
     match largest_usable_worker_ram_mb {
@@ -129,6 +185,7 @@ pub fn choose_cores(
         }
         Some(_) => CoreChoice {
             fit: RamFit::WaitsForLargerWorker,
+            reason: CoreCountReason::WaitsForLargerWorker,
             ..scaled
         },
         None => scaled,
@@ -138,26 +195,35 @@ pub fn choose_cores(
 fn largest_fitting(
     worker: &WorkerMetricsView,
     steps: &[u32],
+    full_core_count_reason: &CoreCountReason,
     unmeasured_mb: u64,
     need_at: impl Fn(u32) -> RamNeed,
 ) -> CoreChoice {
     let choices: Vec<CoreChoice> = steps
         .iter()
-        .map(|&cores| {
+        .enumerate()
+        .map(|(step, &cores)| {
             let need = need_at(cores);
             CoreChoice {
                 cores,
                 need,
                 fit: worker.ram_fit(need.reserved_mb(unmeasured_mb)),
+                reason: if step == 0 {
+                    full_core_count_reason.clone()
+                } else {
+                    CoreCountReason::PredictedRamTooHigh
+                },
             }
         })
         .collect();
     [RamFit::Fits, RamFit::FitsOnceRamIsReleased]
         .into_iter()
         .find_map(|fit| choices.iter().find(|c| c.fit == fit))
-        .or(choices.last())
-        .copied()
-        .expect("core_steps is never empty")
+        .cloned()
+        .unwrap_or_else(|| CoreChoice {
+            reason: CoreCountReason::WaitsForFreeRam,
+            ..choices.last().cloned().expect("core_steps is never empty")
+        })
 }
 
 #[cfg(test)]
@@ -289,6 +355,70 @@ mod tests {
     fn the_cap_after_an_out_of_memory_kill_bounds_the_steps() {
         let choice = choose_cores(&worker(128_000, 128_000, 0), Some(29), 0, None, linear(10));
         assert_eq!(choice.cores, 29);
+    }
+
+    #[test]
+    fn each_core_choice_names_what_limited_the_core_count() {
+        let choice = |worker: WorkerMetricsView,
+                      max_cores,
+                      largest_usable_worker_ram_mb,
+                      need_at: &dyn Fn(u32) -> RamNeed| {
+            let choice = choose_cores(&worker, max_cores, 0, largest_usable_worker_ram_mb, need_at);
+            (choice.cores, choice.fit, choice.reason)
+        };
+        let idle = || worker(128_000, 128_000, 0);
+        assert_eq!(
+            [
+                choice(idle(), None, None, &linear(10)),
+                choice(idle(), Some(29), None, &linear(10)),
+                choice(idle(), None, Some(128_000), &linear(4_000)),
+                choice(worker(128_000, 50_000, 0), None, None, &linear(1_000)),
+                choice(worker(128_000, 500, 0), None, Some(128_000), &linear(1_000)),
+                choice(worker(32_000, 32_000, 0), None, Some(64_000), &linear(800)),
+                choice(worker(60_000, 60_000, 0), None, None, &|_| {
+                    RamNeed::Predicted(100_000)
+                }),
+                choice(worker(1_000, 1_000, 0), None, Some(2_000), &|_| {
+                    RamNeed::Predicted(128_000)
+                }),
+                choice(worker(1_000, 1_000, 0), None, None, &|_| {
+                    RamNeed::Predicted(128_000)
+                }),
+            ],
+            [
+                (64, RamFit::Fits, CoreCountReason::AllCores),
+                (29, RamFit::Fits, CoreCountReason::CappedForOutOfMemory),
+                (29, RamFit::Fits, CoreCountReason::PredictedRamTooHigh),
+                (43, RamFit::Fits, CoreCountReason::FitsFreeRam),
+                (1, RamFit::DoesNotFit, CoreCountReason::WaitsForFreeRam),
+                (
+                    64,
+                    RamFit::WaitsForLargerWorker,
+                    CoreCountReason::WaitsForLargerWorker
+                ),
+                (29, RamFit::Fits, CoreCountReason::PredictedRamTooHigh),
+                (
+                    1,
+                    RamFit::WaitsForLargerWorker,
+                    CoreCountReason::WaitsForLargerWorker
+                ),
+                (1, RamFit::DoesNotFit, CoreCountReason::WaitsForFreeRam),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_custom_policy_reason_carries_text_built_at_run_time() {
+        let cores = 3;
+        let reason = CoreCountReason::CustomPolicy(format!("Licence allows {cores} cores."));
+        assert_eq!(
+            serde_json::to_value(&reason).unwrap(),
+            serde_json::json!({ "custom_policy": "Licence allows 3 cores." })
+        );
+        assert_eq!(
+            serde_json::to_value(CoreCountReason::WaitsForFreeRam).unwrap(),
+            serde_json::json!("waits_for_free_ram")
+        );
     }
 
     #[test]

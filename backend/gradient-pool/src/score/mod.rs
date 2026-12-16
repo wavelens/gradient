@@ -12,7 +12,7 @@ pub mod rule;
 pub mod rules;
 pub mod weights;
 
-pub use crate::estimate::{BuildEstimate, CoreChoice};
+pub use crate::estimate::{BuildEstimate, CoreChoice, CoreCountReason};
 pub use breakdown::ScoreBreakdown;
 pub use context::{
     BuildTimeEffect, ChainRank, DerivationRef, EvalContext, ExpectedUpload, InstanceContext,

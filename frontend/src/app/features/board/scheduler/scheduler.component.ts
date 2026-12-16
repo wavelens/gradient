@@ -60,7 +60,7 @@ const WHOLE_NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }
               <td>
                 {{ r.label }}
                 @if (r.description) {
-                  <button type="button" class="help" [attr.aria-label]="'Explain ' + r.label" (click)="showHelp($event, r, rulePop)">?</button>
+                  <button type="button" class="help" [attr.aria-label]="'Explain ' + r.label" aria-haspopup="dialog" [attr.aria-expanded]="rulePop.open() && activeRule()?.rule === r.rule" (click)="showHelp($event, r, rulePop)">?</button>
                 }
               </td>
               <td class="num">{{ r.avg | number: scoreDigits }}</td>
@@ -74,7 +74,7 @@ const WHOLE_NUMBER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }
         </tbody>
       </gr-table>
 
-      <gr-popover #rulePop>
+      <gr-popover #rulePop ariaLabel="Scheduler rule">
         @if (activeRule(); as a) {
           <div class="rule-help"><strong>{{ ruleLabel(a.rule) }}</strong> <span class="mono muted">{{ a.rule }}</span><p>{{ a.description }}</p></div>
         }

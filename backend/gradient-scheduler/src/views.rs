@@ -6,7 +6,9 @@
 
 use gradient_pool::estimate::PriorSource;
 use gradient_pool::score::weights::REFERENCE_CORES;
-use gradient_pool::score::{BuildEstimate, CoreChoice, DerivationRef, JobContext, WorkerContext};
+use gradient_pool::score::{
+    BuildEstimate, CoreChoice, CoreCountReason, DerivationRef, JobContext, RamNeed, WorkerContext,
+};
 use gradient_wire::types::{FlakeStep, GradientCapabilities};
 use serde::Serialize;
 
@@ -65,6 +67,10 @@ pub struct EstimateView {
     pub build_time_prior: Option<PriorSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub own_upload_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_count_reason: Option<CoreCountReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_need: Option<RamNeed>,
 }
 
 impl EstimateView {
@@ -73,7 +79,7 @@ impl EstimateView {
         clippy::cast_sign_loss,
         reason = "rounded and positive"
     )]
-    fn new(estimate: &BuildEstimate, choice: Option<CoreChoice>) -> Self {
+    fn new(estimate: &BuildEstimate, choice: Option<&CoreChoice>) -> Self {
         let cores = choice.map_or(REFERENCE_CORES, |c| c.cores);
         Self {
             own_samples: estimate.own_samples,
@@ -86,6 +92,8 @@ impl EstimateView {
             own_upload_ms: estimate
                 .own_upload_time
                 .map(|time| time.ms().round() as u64),
+            core_count_reason: choice.map(|c| c.reason.clone()),
+            ram_need: choice.map(|c| c.need),
         }
     }
 }
@@ -125,7 +133,7 @@ pub struct JobContextView {
 }
 
 impl JobContextView {
-    pub fn new(ctx: &JobContext<'_>, job: &PendingJob, choice: Option<CoreChoice>) -> Self {
+    pub fn new(ctx: &JobContext<'_>, job: &PendingJob, choice: Option<&CoreChoice>) -> Self {
         let common = |kind, architecture| Self {
             kind,
             architecture,

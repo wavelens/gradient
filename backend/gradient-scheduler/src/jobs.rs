@@ -334,7 +334,7 @@ impl PendingJob {
                 dispatch.map(|(_, wire)| Job::Exec(Box::new(wire)))
             }
             PendingJob::Build(build) => {
-                build.job.build.build_cores = record.choice.map(|c| c.cores);
+                build.job.build.build_cores = record.choice.as_ref().map(|c| c.cores);
                 Some(Job::Build(build.job.clone()))
             }
             PendingJob::Eval(eval) => Some(Job::Flake(Box::new(eval.job.clone()))),
@@ -446,7 +446,7 @@ impl PendingJob {
 
     /// Evaluations reserve nothing. They can wait on a build of an imported derivation while
     /// holding the worker, and a reservation would hold that build off the worker for good.
-    pub fn ram_need_with(&self, choice: Option<CoreChoice>, outputs_present: bool) -> RamNeed {
+    pub fn ram_need_with(&self, choice: Option<&CoreChoice>, outputs_present: bool) -> RamNeed {
         choice.map_or_else(
             || self.ram_need_at(REFERENCE_CORES, outputs_present),
             |c| c.need,
@@ -630,7 +630,7 @@ impl ScoredCandidate {
             self.job_project_running_build_work_share,
             self.scored_at,
         );
-        crate::views::JobContextView::new(&ctx, job, self.choice)
+        crate::views::JobContextView::new(&ctx, job, self.choice.as_ref())
     }
 
     fn build_job_context_view_json(&self, job: &PendingJob) -> serde_json::Value {
@@ -892,7 +892,7 @@ fn assignment_record_for(
         instance_context,
         substitute: matches!(job, PendingJob::Build(b) if b.substitute),
         output_names,
-        choice: sc.choice,
+        choice: sc.choice.clone(),
         slot_busy_seconds: sc
             .rule_score_breakdown
             .estimate
@@ -1793,7 +1793,7 @@ impl JobTracker {
             .map(|(id, sc, job)| WaitingBuild {
                 job_id: id.to_owned(),
                 ram_mb: job
-                    .ram_need_with(sc.choice, false)
+                    .ram_need_with(sc.choice.as_ref(), false)
                     .reserved_mb(instance.unmeasured_build_ram_mb()),
             })
     }
@@ -2142,11 +2142,13 @@ impl JobTracker {
         let choice = choice.filter(|_| matches!(job, PendingJob::Build(_)));
         ScoredCandidate {
             total: breakdown.total,
-            choice,
             vetoed: !breakdown.vetoes.is_empty(),
             held_for_ram: breakdown.vetoes
                 == [gradient_pool::score::rules::ResourceSaturationRule::NAME]
-                && choice.is_none_or(|c| c.fit != RamFit::WaitsForLargerWorker),
+                && choice
+                    .as_ref()
+                    .is_none_or(|c| c.fit != RamFit::WaitsForLargerWorker),
+            choice,
             rule_score_breakdown: breakdown,
             store_bloom_filter_missing_inputs_and_outputs_present: score.clone(),
             job_project_running_build_work_share: project_work_share,
@@ -2348,7 +2350,7 @@ impl JobTracker {
         let assignment_id = record.assignment_id;
         let assignment = Assignment {
             job: wire_job,
-            ram_need: job.ram_need_with(record.choice, missing.outputs_present),
+            ram_need: job.ram_need_with(record.choice.as_ref(), missing.outputs_present),
             outputs_present: missing.outputs_present,
             project_id: job.project_id(),
             assignment_record: record,
