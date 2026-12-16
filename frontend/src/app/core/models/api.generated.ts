@@ -819,6 +819,7 @@ export interface CreateGitHostConnectionRequest {
   display_name?: string | null;
   git_host_type: string;
   base_url?: string | null;
+  allowed_repository_hosts?: string[];
   access_token?: string | null;
   secret?: string | null;
   receives_events?: boolean;
@@ -1618,6 +1619,7 @@ export interface GitHostConnectionSummary {
   display_name: string;
   git_host_type: string;
   base_url?: string | null;
+  allowed_repository_hosts?: string[];
   receives_events: boolean;
   reports_status: boolean;
   can_manage?: boolean;
@@ -2333,6 +2335,7 @@ export interface PatchGitHostConnectionRequest {
   display_name?: string | null;
   git_host_type?: string | null;
   base_url?: string | null;
+  allowed_repository_hosts?: string[] | null;
   secret?: string | null;
   access_token?: string | null;
   allowed_ips?: string[] | null;

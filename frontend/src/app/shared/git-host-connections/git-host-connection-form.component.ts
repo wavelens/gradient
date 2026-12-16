@@ -71,6 +71,11 @@ import { GitHostOAuthSignInComponent } from './git-host-oauth-sign-in.component'
             [disabled]="!accessTokenPresentAfterSave()" (ngModelChange)="patch({ reports_status: $event })" />
           <span slot="hint">Post commit statuses and open pull requests, such as updates to flake.lock. Access token required. Each task can turn off its own commit statuses with Report commit status on its Repository page.</span>
         </gr-form-field>
+        <gr-form-field label="Allowed repository hosts" for="connection-allowed-repository-hosts" [invalid]="!!shownErrors().allowed_repository_hosts" [error]="shownErrors().allowed_repository_hosts ?? ''">
+          <textarea grInput id="connection-allowed-repository-hosts" rows="2" [ngModel]="value().allowed_repository_hosts" (ngModelChange)="patch({ allowed_repository_hosts: $event })"
+            placeholder="ssh.example.com"></textarea>
+          <span slot="hint">Other hostnames for the repository URL of a task, one per line or separated by commas, such as an SSH host <code>ssh.example.com</code>.</span>
+        </gr-form-field>
         @if (value().receives_events) {
           <gr-form-field label="Webhook secret" for="connection-secret" [invalid]="!!shownErrors().secret" [error]="shownErrors().secret ?? ''">
             <div class="connection-form-secret">
@@ -120,7 +125,7 @@ export class GitHostConnectionFormComponent {
   hasErrors = computed(() => Object.keys(this.errors()).length > 0);
   private advancedHasShownErrors = computed(() => {
     const errors = this.shownErrors();
-    return !!(errors.capabilities || errors.secret || errors.allowed_ips);
+    return !!(errors.capabilities || errors.secret || errors.allowed_ips || errors.allowed_repository_hosts);
   });
   advancedOpen = linkedSignal<boolean, boolean>({
     source: this.advancedHasShownErrors,

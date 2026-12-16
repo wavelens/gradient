@@ -91,6 +91,11 @@ pub(super) fn validate(lookup: &EntityLookup, errors: &mut ErrorCollector) {
             }
             _ => {}
         }
+        if let Err(e) = gradient_types::git_host::normalize_allowed_repository_hosts(
+            connection.allowed_repository_hosts.clone(),
+        ) {
+            errors.push(field("allowed_repository_hosts"), e.to_string());
+        }
         if is_github && connection.installation_id.is_none_or(|id| id <= 0) {
             errors.push(
                 field("installation_id"),

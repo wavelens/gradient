@@ -425,7 +425,7 @@ async fn task_git_host_on_different_host_than_repository_stops_reconciliation_an
         .unwrap_err();
 
     assert!(error.contains("Task 'deploy'"), "{error}");
-    assert!(error.contains("differ"), "{error}");
+    assert!(error.contains("allowed repository hosts"), "{error}");
     assert_no_task_rows_and_no_repository_grant_rows(&database).await;
     database.finish().await;
 }

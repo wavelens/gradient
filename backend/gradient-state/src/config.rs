@@ -198,6 +198,8 @@ pub struct StateGitHostConnection {
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
+    pub allowed_repository_hosts: Vec<String>,
+    #[serde(default)]
     pub access_token_file: Option<String>,
     #[serde(default = "default_true")]
     pub receives_events: bool,
@@ -293,6 +295,7 @@ impl StateGitHostConnection {
                     .map(str::trim)
                     .filter(|url| !url.is_empty()),
             ),
+            allowed_repository_hosts: &self.allowed_repository_hosts,
             github_app_account: self.installation_id.and(self.account_login.as_deref()),
         })
     }

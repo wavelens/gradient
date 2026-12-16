@@ -127,17 +127,58 @@ pub fn check_task_repository_url_host_matches_git_host_connection_host(
     repository: &str,
     git_host_type: GitHostType,
     base_url: Option<&str>,
+    allowed_repository_hosts: &[String],
 ) -> Result<(), String> {
     let host = repository_host(repository)
         .ok_or_else(|| format!("Can't read the host of {repository}"))?;
     let expected = host_name_of_git_host_type_and_base_url(git_host_type, base_url)
         .ok_or_else(|| "The connection has no base URL".to_owned())?;
-    if expected != host {
+    if expected != host
+        && !allowed_repository_hosts
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+    {
         return Err(format!(
-            "Repository host {host} and connection host {expected} differ"
+            "Repository host {host} is neither the connection host {expected} nor one of the connection's allowed repository hosts"
         ));
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{0} is not a host name. Enter a host name such as ssh.example.com, without a scheme, user, port or path."
+)]
+pub struct InvalidAllowedRepositoryHost(pub String);
+
+pub fn normalize_allowed_repository_hosts(
+    hosts: Vec<String>,
+) -> Result<Vec<String>, InvalidAllowedRepositoryHost> {
+    let mut normalized = hosts
+        .into_iter()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .map(|host| {
+            if is_host_name(&host) {
+                Ok(host)
+            } else {
+                Err(InvalidAllowedRepositoryHost(host))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+
+fn is_host_name(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
 }
 
 pub fn base_url_of_git_host_type_and_base_url(
@@ -170,6 +211,7 @@ pub fn check_task_repository_url_can_use_git_host_connection(
         repository,
         connection.git_host_type,
         connection.base_url.as_deref(),
+        &connection.allowed_repository_hosts,
     )?;
     if crate::flake_url::parse_owner_repo(repository).is_none() {
         return Err(format!("Can't read owner and repository from {repository}"));
@@ -246,6 +288,69 @@ mod tests {
             reason.contains("gitlab.com") && reason.contains("github.com"),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn a_repository_on_an_allowed_repository_host_fits() {
+        let github = MGitHostConnection {
+            allowed_repository_hosts: vec!["ssh.github.com".to_owned()],
+            ..connection(GitHostType::GitHub, None)
+        };
+        assert_eq!(
+            check_task_repository_url_can_use_git_host_connection(
+                "git+ssh://git@ssh.github.com:443/example/repo.git",
+                &github,
+            ),
+            Ok(())
+        );
+        let gitea = MGitHostConnection {
+            allowed_repository_hosts: vec!["ssh.example.com".to_owned()],
+            ..connection(GitHostType::Gitea, Some("https://git.example.com"))
+        };
+        for repo in [
+            "ssh://git@ssh.example.com:2222/acme/infra.git",
+            "https://git.example.com/acme/infra",
+        ] {
+            assert_eq!(
+                check_task_repository_url_can_use_git_host_connection(repo, &gitea),
+                Ok(()),
+                "{repo}"
+            );
+        }
+        assert!(
+            check_task_repository_url_can_use_git_host_connection(
+                "ssh://git@other.example.com/acme/infra.git",
+                &gitea
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn allowed_repository_hosts_are_bare_lowercase_host_names() {
+        assert_eq!(
+            normalize_allowed_repository_hosts(vec![
+                " SSH.example.com ".to_owned(),
+                "ssh.example.com".to_owned(),
+                String::new(),
+                "a-b.example".to_owned(),
+            ]),
+            Ok(vec!["a-b.example".to_owned(), "ssh.example.com".to_owned()])
+        );
+        for invalid in [
+            "ssh://ssh.example.com",
+            "git@ssh.example.com",
+            "ssh.example.com:2222",
+            "ssh.example.com/acme",
+            "-ssh.example.com",
+            "ssh..example.com",
+        ] {
+            assert_eq!(
+                normalize_allowed_repository_hosts(vec![invalid.to_owned()]),
+                Err(InvalidAllowedRepositoryHost(invalid.to_owned())),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

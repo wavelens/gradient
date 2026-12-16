@@ -74,7 +74,14 @@
                     [attr.aria-expanded]="tasksShownFor() === connection.id" (click)="toggleTasks(connection)" data-testid="connection-tasks"></button>
                 }
               </div>
-              @if (canChooseProjectForNewRepos(connection)) {
+              @if (canManageGitHubAppConnection(connection)) {
+                <div class="connection-meta" data-testid="allowed-repository-hosts">
+                  <label class="text-secondary" [for]="'allowed-repository-hosts-' + connection.id">Allowed repository hosts</label>
+                  <input grInput [id]="'allowed-repository-hosts-' + connection.id" placeholder="ssh.github.com"
+                    [value]="(connection.allowed_repository_hosts ?? []).join(', ')"
+                    [disabled]="!!connection.managed || updatingConnectionId() === connection.id"
+                    (change)="setAllowedRepositoryHosts(connection, $any($event.target))" />
+                </div>
                 <div class="connection-meta" data-testid="auto-add-project">
                   <span class="text-secondary">Add new flake repositories to</span>
                   <gr-select class="connection-auto-add-project" ariaLabel="Add new flake repositories to" optionLabel="label" optionValue="value"

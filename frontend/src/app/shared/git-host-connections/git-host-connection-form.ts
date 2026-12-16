@@ -19,6 +19,7 @@ export interface GitHostConnectionFormValue {
   reports_status: boolean | null;
   secret: string;
   allowed_ips: string;
+  allowed_repository_hosts: string;
 }
 
 export interface GitHostConnectionFormContext {
@@ -27,10 +28,19 @@ export interface GitHostConnectionFormContext {
 }
 
 export type GitHostConnectionFormErrors = Partial<
-  Record<'base_url' | 'name' | 'capabilities' | 'secret' | 'allowed_ips', string>
+  Record<'base_url' | 'name' | 'capabilities' | 'secret' | 'allowed_ips' | 'allowed_repository_hosts', string>
 >;
 
 const NAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const HOST_NAME_PATTERN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+export function splitAllowedRepositoryHosts(text: string): string[] {
+  return text.split(/[\s,]+/).filter((host) => host.length > 0);
+}
+
+export function getInvalidHostNames(hosts: readonly string[]): string[] {
+  return hosts.filter((host) => !HOST_NAME_PATTERN.test(host));
+}
 
 export function emptyGitHostConnectionForm(prefill: { git_host_type?: string | null; base_url?: string | null } = {}): GitHostConnectionFormValue {
   const base_url = prefill.base_url ? gitHostBaseUrl(prefill.base_url) : '';
@@ -44,6 +54,7 @@ export function emptyGitHostConnectionForm(prefill: { git_host_type?: string | n
     reports_status: null,
     secret: '',
     allowed_ips: '',
+    allowed_repository_hosts: '',
   };
 }
 
@@ -58,6 +69,7 @@ export function gitHostConnectionFormFromResponse(connection: GitHostConnectionR
     reports_status: connection.has_access_token ? connection.reports_status : null,
     secret: '',
     allowed_ips: connection.allowed_ips.join('\n'),
+    allowed_repository_hosts: (connection.allowed_repository_hosts ?? []).join('\n'),
   };
 }
 
@@ -120,7 +132,8 @@ export function hasNonDefaultAdvancedSettings(form: GitHostConnectionFormValue, 
     !form.receives_events ||
     (accessTokenPresentAfterSave(form, context) && form.reports_status === false) ||
     !!form.secret.trim() ||
-    !!form.allowed_ips.trim()
+    !!form.allowed_ips.trim() ||
+    !!form.allowed_repository_hosts.trim()
   );
 }
 
@@ -153,6 +166,8 @@ export function gitHostConnectionFormErrors(form: GitHostConnectionFormValue, co
 
   const invalidIps = splitLines(form.allowed_ips).filter((entry) => !isIpNetwork(entry));
   if (invalidIps.length > 0) errors.allowed_ips = 'Not an IP address or CIDR range: ' + invalidIps.join(', ');
+  const invalidHosts = getInvalidHostNames(splitAllowedRepositoryHosts(form.allowed_repository_hosts));
+  if (invalidHosts.length > 0) errors.allowed_repository_hosts = 'Not a hostname: ' + invalidHosts.join(', ');
   return errors;
 }
 
@@ -168,6 +183,8 @@ export function createGitHostConnectionRequest(form: GitHostConnectionFormValue,
   if (form.access_token.trim()) body.access_token = form.access_token.trim();
   if (form.receives_events && form.secret.trim()) body.secret = form.secret.trim();
   if (form.receives_events) body.allowed_ips = splitLines(form.allowed_ips);
+  const allowedRepositoryHosts = splitAllowedRepositoryHosts(form.allowed_repository_hosts);
+  if (allowedRepositoryHosts.length > 0) body.allowed_repository_hosts = allowedRepositoryHosts;
   return body;
 }
 
@@ -184,6 +201,8 @@ export function patchGitHostConnectionRequest(
   if (form.git_host_type !== target.git_host_type) body.git_host_type = form.git_host_type;
   const baseUrl = gitHostBaseUrl(form.base_url);
   if (baseUrl !== (target.base_url ?? '')) body.base_url = baseUrl;
+  const allowedRepositoryHosts = splitAllowedRepositoryHosts(form.allowed_repository_hosts);
+  if (allowedRepositoryHosts.join('\n') !== (target.allowed_repository_hosts ?? []).join('\n')) body.allowed_repository_hosts = allowedRepositoryHosts;
   if (form.access_token.trim()) body.access_token = form.access_token.trim();
   if (form.secret.trim()) body.secret = form.secret.trim();
   const allowed = splitLines(form.allowed_ips);

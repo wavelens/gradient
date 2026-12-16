@@ -15,6 +15,7 @@ use gradient_types::git_host::{
 pub struct GitHostConnectionAddress<'a> {
     pub git_host_type: GitHostType,
     pub base_url: Option<&'a str>,
+    pub allowed_repository_hosts: &'a [String],
     pub github_app_account: Option<&'a str>,
 }
 
@@ -28,6 +29,7 @@ impl GitHostConnectionAddress<'_> {
             repository,
             self.git_host_type,
             self.base_url,
+            self.allowed_repository_hosts,
         )?;
         let Some((owner, _)) = parse_owner_repo(repository) else {
             return Err(format!(
@@ -76,6 +78,7 @@ mod tests {
         let address = GitHostConnectionAddress {
             git_host_type: GitHostType::Gitea,
             base_url: None,
+            allowed_repository_hosts: &[],
             github_app_account: None,
         };
         let reason = address
