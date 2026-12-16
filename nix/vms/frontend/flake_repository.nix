@@ -14,6 +14,26 @@
         args = [ "-c" "echo 'Base package content' > $out" ];
       };
 
+      # Layers of fake packages make the graph page look like an actual project. Each package includes two packages from the layer below at runtime and references only one at build time.
+      packagesPerLayer = 10;
+      layerNames = [ "core" "codec" "crypto" "net" "storage" "rpc" "service" "web" ];
+      mod = a: b: a - (a / b) * b;
+      shellForPowerOfTwoFile = power: ''s=x; k=0; while [ $k -lt ${toString power} ]; do s="$s$s"; k=$((k+1)); done; printf %s "$s" >> $out'';
+
+      makeFakePackage = layer: index: let
+        below = if layer == 0 then [ base ] else builtins.elemAt fakePackagesByLayer (layer - 1);
+        pick = step: builtins.elemAt below (mod (index * step + layer) (builtins.length below));
+      in builtins.derivation {
+        name = "${builtins.elemAt layerNames layer}-${toString index}";
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+        args = [ "-c" ": ${(pick 7).out}; echo ${(pick 1).out} ${(pick 3).out} > $out; ${shellForPowerOfTwoFile (10 + mod (layer * 5 + index * 3) 11)}" ];
+      };
+
+      fakePackagesByLayer = builtins.genList
+        (layer: builtins.genList (makeFakePackage layer) packagesPerLayer)
+        (builtins.length layerNames);
+
       lib1 = builtins.derivation {
         name = "lib1";
         system = "x86_64-linux";
@@ -137,7 +157,7 @@
         name = "deployment";
         system = "x86_64-linux";
         builder = "/bin/sh";
-        args = [ "-c" "echo ${platform.out} ${app1.out} ${service1.out} ${tool1.out} ${util1.out} ${lib1.out} ${base.out} > $out && echo 'deployment ready' >> $out" ];
+        args = [ "-c" "echo ${platform.out} ${app1.out} ${service1.out} ${tool1.out} ${util1.out} ${lib1.out} ${base.out} ${toString (map (p: p.out) (builtins.elemAt fakePackagesByLayer (builtins.length layerNames - 1)))} > $out && echo 'deployment ready' >> $out" ];
       };
 
       buildWait5Sec = builtins.derivation {
