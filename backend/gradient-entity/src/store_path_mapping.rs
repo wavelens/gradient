@@ -107,6 +107,10 @@ impl StorePathMapper {
         self.context
     }
 
+    pub fn preserves_hashes(&self) -> bool {
+        self.mapping.preserves_hashes()
+    }
+
     pub fn inbound(&self, path: &OriginalStorePath) -> StorePath {
         let hash = self.mapping.inbound(self.context, path.hash().clone());
         StorePath::from_hash(hash, path.name())

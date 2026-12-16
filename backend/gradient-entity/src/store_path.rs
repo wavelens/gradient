@@ -20,10 +20,7 @@ pub struct StoreHash(String);
 
 impl StoreHash {
     pub fn parse(hash: &str) -> Result<Self, StorePathError> {
-        let is_nix32 =
-            hash.len() == STORE_HASH_LENGTH && hash.chars().all(|c| NIX32_ALPHABET.contains(c));
-
-        if !is_nix32 {
+        if !is_valid_store_hash(hash) {
             return Err(StorePathError::Malformed(hash.to_owned()));
         }
 
@@ -57,7 +54,19 @@ fn split_base(input: &str) -> Result<(&str, &str), StorePathError> {
     }
 }
 
-fn validate_store_path_base_name(base_name: &str) -> Result<(StoreHash, &str), StorePathError> {
+const fn is_nix32_char(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z')
+}
+
+const fn is_valid_store_path_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+}
+
+fn is_valid_store_hash(hash: &str) -> bool {
+    hash.len() == STORE_HASH_LENGTH && hash.bytes().all(is_nix32_char)
+}
+
+fn validate_store_path_base_name(base_name: &str) -> Result<(&str, &str), StorePathError> {
     let malformed = || StorePathError::Malformed(base_name.to_owned());
     let (hash, name) = base_name.split_once('-').ok_or_else(malformed)?;
     let is_dot_or_parent_directory_name =
@@ -65,13 +74,10 @@ fn validate_store_path_base_name(base_name: &str) -> Result<(StoreHash, &str), S
     let store_path_name_follows_nix_rules = !name.is_empty()
         && name.len() <= STORE_PATH_NAME_MAX_LENGTH
         && !is_dot_or_parent_directory_name
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"+-._?=".contains(&byte));
-    if !store_path_name_follows_nix_rules {
+        && name.bytes().all(is_valid_store_path_name_byte);
+    if !store_path_name_follows_nix_rules || !is_valid_store_hash(hash) {
         return Err(malformed());
     }
-    let hash = StoreHash::parse(hash).map_err(|_| malformed())?;
 
     Ok((hash, name))
 }
@@ -81,6 +87,11 @@ fn strip_nix_store_prefix(input: &str) -> &str {
         .strip_prefix(STORE_DIR)
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(input)
+}
+
+fn parse_hash_and_name(input: &str) -> Result<(&str, &str), StorePathError> {
+    validate_store_path_base_name(strip_nix_store_prefix(input))
+        .map_err(|_| StorePathError::Malformed(input.to_owned()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -98,16 +109,15 @@ impl OriginalStorePath {
     }
 
     pub fn parse(input: &str) -> Result<Self, StorePathError> {
-        let (hash, name) = validate_store_path_base_name(strip_nix_store_prefix(input))
-            .map_err(|_| StorePathError::Malformed(input.to_owned()))?;
-        Ok(Self::from_hash(hash, name))
+        let (hash, name) = parse_hash_and_name(input)?;
+        Ok(Self::from_hash(StoreHash::stored(hash.to_owned()), name))
     }
 
     /// Accept only ``<hash>-<name>`` without the store directory, with the characters that Nix
     /// allows in names of store paths.
     pub fn parse_store_path_base_name(input: &str) -> Result<Self, StorePathError> {
         let (hash, name) = validate_store_path_base_name(input)?;
-        Ok(Self::from_hash(hash, name))
+        Ok(Self::from_hash(StoreHash::stored(hash.to_owned()), name))
     }
 
     pub fn hash(&self) -> &StoreHash {
@@ -163,9 +173,12 @@ impl StorePath {
     }
 
     pub fn parse_stored(input: &str) -> Result<Self, StorePathError> {
-        let (hash, name) = validate_store_path_base_name(strip_nix_store_prefix(input))
-            .map_err(|_| StorePathError::Malformed(input.to_owned()))?;
-        Ok(Self::from_hash(hash, name))
+        let (hash, name) = parse_hash_and_name(input)?;
+        Ok(Self::from_hash(StoreHash::stored(hash.to_owned()), name))
+    }
+
+    pub fn parse_stored_hash(input: &str) -> Result<&str, StorePathError> {
+        parse_hash_and_name(input).map(|(hash, _)| hash)
     }
 
     fn store_path_from_database_column_text(text: &str) -> Result<Self, StorePathError> {
@@ -405,11 +418,28 @@ mod tests {
                 "hash {hash:?} must be refused"
             );
             assert!(OriginalStorePath::parse(&format!("{hash}-hello")).is_err());
+            assert!(StorePath::parse_stored_hash(&format!("{hash}-hello")).is_err());
         }
+        assert!(StorePath::parse_stored_hash(&format!("{VALID_HASH}-a b")).is_err());
+        assert_eq!(
+            StorePath::parse_stored_hash(&format!("/nix/store/{VALID_HASH}-hello")),
+            Ok(VALID_HASH)
+        );
 
         assert!(OriginalStorePath::parse(&format!("{VALID_HASH}-hello\n")).is_err());
         assert!(serde_json::from_str::<StorePath>(&format!("\"{VALID_HASH}-a b\"")).is_err());
         assert!(format!("{VALID_HASH}-a/b").parse::<StorePath>().is_err());
+    }
+
+    #[test]
+    fn nix32_char_check_matches_the_alphabet_for_every_byte() {
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                is_nix32_char(byte),
+                NIX32_ALPHABET.as_bytes().contains(&byte),
+                "byte {byte}"
+            );
+        }
     }
 
     #[test]

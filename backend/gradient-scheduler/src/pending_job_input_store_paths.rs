@@ -20,12 +20,14 @@ pub fn stored_store_path_to_bloom_filter_probe_words(
     mapper: Option<&StorePathMapper>,
     stored_path: &str,
 ) -> Option<[u64; 2]> {
-    let path = StorePath::parse_stored(stored_path).ok()?;
-    match mapper {
+    match mapper.filter(|mapper| !mapper.preserves_hashes()) {
         Some(mapper) => {
+            let path = StorePath::parse_stored(stored_path).ok()?;
             decode_store_path_hash_into_two_u64_words(mapper.outbound(&path).hash().as_str())
         }
-        None => decode_store_path_hash_into_two_u64_words(path.hash()),
+        None => decode_store_path_hash_into_two_u64_words(
+            StorePath::parse_stored_hash(stored_path).ok()?,
+        ),
     }
 }
 

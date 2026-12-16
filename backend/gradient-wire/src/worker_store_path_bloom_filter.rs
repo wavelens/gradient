@@ -5,7 +5,7 @@
  */
 
 use bytes::{Bytes, BytesMut};
-use gradient_util::nix_hash::nix32_decode;
+use gradient_util::nix_hash::nix32_decode_array;
 
 use crate::messages::ClientMessage;
 
@@ -61,14 +61,13 @@ struct BloomFilterChunksReceivedSoFar {
 // Store path hashes already give 160 uniformly distributed bits. Their first two words drive the
 // probes. The probe calculation can skip another hash function.
 pub fn decode_store_path_hash_into_two_u64_words(path_hash: &str) -> Option<[u64; 2]> {
-    let bytes = nix32_decode(path_hash).filter(|bytes| bytes.len() == 20)?;
+    let bytes = nix32_decode_array::<20>(path_hash)?;
     let word = |start: usize| {
-        bytes[start..start + 8]
-            .try_into()
-            .ok()
-            .map(u64::from_le_bytes)
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&bytes[start..start + 8]);
+        u64::from_le_bytes(word)
     };
-    Some([word(0)?, word(8)?])
+    Some([word(0), word(8)])
 }
 
 impl WorkerStorePathBloomFilter {

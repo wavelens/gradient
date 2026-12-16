@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use gradient_entity::ids::DerivationId;
+use gradient_wire::worker_store_path_bloom_filter::decode_store_path_hash_into_two_u64_words;
 use sea_orm::{ConnectionTrait, DbErr};
 use uuid::Uuid;
 
@@ -75,6 +76,9 @@ pub struct ClosureQueryRow {
     pub hash: String,
     pub name: String,
     pub derivation: Option<DerivationId>,
+    /// Probe words for the bloom filter, taken from the stored hash. Decode them once at
+    /// construction. None can appear only for a hash that is not valid Nix base-32. Projects that
+    /// use a mapper for store paths to rewrite hashes need to decode the mapped hash instead.
     pub bloom_probe_words: Option<[u64; 2]>,
 }
 
@@ -102,6 +106,7 @@ struct ReferenceClosureIndex<'a> {
     node_id_by_store_path_hash: HashMap<&'a str, usize>,
     entry_id_by_path_hash_name: HashMap<(&'a str, &'a str), usize>,
     entry_hash_node_name: Vec<(usize, &'a str, &'a str)>,
+    bloom_probe_words_by_entry: Vec<Option<[u64; 2]>>,
     referenced_entry_ids: Vec<Vec<usize>>,
     starting_entry_ids: Vec<usize>,
 }
@@ -138,6 +143,8 @@ impl<'a> ReferenceClosureIndex<'a> {
             .entry((hash, name))
             .or_insert_with(|| {
                 self.entry_hash_node_name.push((node, hash, name));
+                self.bloom_probe_words_by_entry
+                    .push(decode_store_path_hash_into_two_u64_words(hash));
                 self.entry_hash_node_name.len() - 1
             })
     }
@@ -248,12 +255,13 @@ async fn read_derivation_closure_rows(
     .await?
     .iter()
     .map(|row| {
+        let hash: String = row.try_get("", "hash")?;
         Ok(ClosureQueryRow {
             build: DerivationId::new(row.try_get("", "build")?),
-            hash: row.try_get("", "hash")?,
+            bloom_probe_words: decode_store_path_hash_into_two_u64_words(&hash),
+            hash,
             name: row.try_get("", "name")?,
             derivation: Some(DerivationId::new(row.try_get("", "derivation")?)),
-            bloom_probe_words: None,
         })
     })
     .collect()
@@ -369,7 +377,7 @@ fn copy_input_rows_to_builds(
                         hash: hash.to_owned(),
                         name: name.to_owned(),
                         derivation: None,
-                        bloom_probe_words: None,
+                        bloom_probe_words: index.bloom_probe_words_by_entry[entry],
                     }
                 }),
         );

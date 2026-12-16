@@ -12,8 +12,20 @@ use base64::Engine as _;
 
 pub const NIX32_CHARS: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
+const NIX32_BYTE_VALUES: [u8; 256] = {
+    let mut values = [u8::MAX; 256];
+    let mut digit: u8 = 0;
+    while (digit as usize) < NIX32_CHARS.len() {
+        values[NIX32_CHARS[digit as usize] as usize] = digit;
+        digit += 1;
+    }
+    values
+};
+
 pub fn is_nix32_hash(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| NIX32_CHARS.contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| NIX32_BYTE_VALUES[usize::from(b)] != u8::MAX)
 }
 
 pub fn nix32_encode(bytes: &[u8]) -> String {
@@ -33,8 +45,25 @@ pub fn nix32_encode(bytes: &[u8]) -> String {
 
 pub fn nix32_decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = vec![0u8; text.len() * 5 / 8];
+    nix32_decode_into(text, &mut bytes)?;
+    Some(bytes)
+}
+
+pub fn nix32_decode_array<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() * 5 / 8 != N {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    nix32_decode_into(text, &mut bytes)?;
+    Some(bytes)
+}
+
+fn nix32_decode_into(text: &str, bytes: &mut [u8]) -> Option<()> {
     for (n, c) in text.bytes().rev().enumerate() {
-        let digit = u16::try_from(NIX32_CHARS.iter().position(|&x| x == c)?).ok()?;
+        let digit = match NIX32_BYTE_VALUES[usize::from(c)] {
+            u8::MAX => return None,
+            digit => u16::from(digit),
+        };
         let (i, j) = (n * 5 / 8, n * 5 % 8);
         let [low, high] = (digit << j).to_le_bytes();
         *bytes.get_mut(i)? |= low;
@@ -44,7 +73,7 @@ pub fn nix32_decode(text: &str) -> Option<Vec<u8>> {
             None => {}
         }
     }
-    Some(bytes)
+    Some(())
 }
 
 const HASH_ALGOS: &[&str] = &["sha256", "blake3"];
@@ -144,6 +173,46 @@ mod tests {
             Some(&BLAKE3_ABC[..])
         );
         assert_eq!(nix32_decode("e"), None);
+    }
+
+    #[test]
+    fn nix32_decode_array_round_trips_every_encoded_byte_pattern() {
+        for seed in 0u8..=255 {
+            let mut bytes = [0u8; 20];
+            for (step, byte) in (0u8..).zip(&mut bytes) {
+                *byte = seed.wrapping_mul(31).wrapping_add(step.wrapping_mul(7));
+            }
+            let text = nix32_encode(&bytes);
+            assert_eq!(nix32_decode_array::<20>(&text), Some(bytes), "text {text}");
+            assert_eq!(nix32_decode(&text).as_deref(), Some(&bytes[..]));
+            assert!(is_nix32_hash(&text));
+        }
+        assert_eq!(
+            nix32_decode_array::<32>(EMPTY_SHA256_NIX32),
+            Some(EMPTY_SHA256)
+        );
+    }
+
+    #[test]
+    fn nix32_decode_rejects_characters_outside_the_alphabet() {
+        let valid = nix32_encode(&[0x5a; 20]);
+        for bad in ['e', 'o', 't', 'u', 'A', 'Z', '-', '/', 'é'] {
+            let text = format!("{bad}{}", &valid[bad.len_utf8()..]);
+            assert_eq!(nix32_decode_array::<20>(&text), None, "char {bad}");
+            assert_eq!(nix32_decode(&text), None, "char {bad}");
+            assert!(!is_nix32_hash(&text), "char {bad}");
+        }
+    }
+
+    #[test]
+    fn nix32_decode_array_rejects_text_of_the_wrong_length() {
+        let valid = nix32_encode(&[0x5a; 20]);
+        assert_eq!(nix32_decode_array::<20>(&valid[1..]), None);
+        assert_eq!(nix32_decode_array::<20>(&format!("0{valid}")), None);
+        assert_eq!(nix32_decode_array::<20>(&format!("z{valid}")), None);
+        assert_eq!(nix32_decode_array::<32>(&valid), None);
+        assert_eq!(nix32_decode_array::<20>(""), None);
+        assert!(!is_nix32_hash(&valid[1..]));
     }
 
     #[test]
