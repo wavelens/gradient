@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use gradient_core::upstream::UpstreamQueryLimits;
@@ -20,14 +20,17 @@ const UPSTREAM_WINDOW_MINUTES: i64 = 60;
 #[derive(Debug, Default)]
 pub struct ProbeAnswer {
     pub hits: HashMap<String, UpstreamHit>,
-    pub unanswered: HashSet<String>,
+    pub unanswered: HashMap<String, Vec<CacheUpstreamId>>,
 }
 
 impl ProbeAnswer {
     pub(crate) fn unanswered_for(to_probe: &[StorePath]) -> Self {
         Self {
             hits: HashMap::new(),
-            unanswered: to_probe.iter().map(|p| p.hash().to_owned()).collect(),
+            unanswered: to_probe
+                .iter()
+                .map(|p| (p.hash().to_owned(), Vec::new()))
+                .collect(),
         }
     }
 }
@@ -131,7 +134,7 @@ impl EvaluationUpstreams {
 
         let mut answer = ProbeAnswer {
             hits: HashMap::new(),
-            unanswered: batch.unanswered.into_keys().collect(),
+            unanswered: batch.unanswered,
         };
         for (hash, found) in batch.found {
             let cp = found.path;

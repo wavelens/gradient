@@ -8,7 +8,7 @@
 //! its batch landing. Probing is HTTP and must stay off every graph path. A network round trip
 //! would otherwise hold the single graph writer's transaction.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,8 @@ pub(crate) const PROBE_IN_FLIGHT: usize = 4;
 
 const PROBE_SWEEP: Duration = Duration::from_secs(60);
 const PROBE_DESCENT: Duration = Duration::from_secs(60);
-pub(crate) const PROBE_RETRY_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 type Inbox = Mutex<Option<UnboundedReceiver<Vec<DerivationId>>>>;
 
@@ -79,7 +80,12 @@ impl UpstreamProbe {
         let mut requested: Vec<DerivationId> =
             drain_requests(&self.inbox).await.into_iter().collect();
         requested.extend(self.unprobed_build_ids.lock().await.drain());
-        requested.extend(self.unanswered_build_ids.lock().await.take_retry_ready());
+        requested.extend(
+            self.unanswered_build_ids
+                .lock()
+                .await
+                .take_retry_ready(Instant::now()),
+        );
         if requested.is_empty() && sweep_due(&self.swept).await {
             requested = all_unanswered_need_ids(&self.db).await?;
         }
@@ -129,7 +135,7 @@ impl UpstreamProbe {
                     self.unanswered_build_ids
                         .lock()
                         .await
-                        .schedule_retry(result.unanswered);
+                        .schedule_retry(result.unanswered, Instant::now());
                 }
                 Err(e) => {
                     self.unprobed_build_ids.lock().await.extend(chunk);
@@ -206,28 +212,45 @@ impl UpstreamProbe {
 
 struct ChunkProbeResult {
     all_hit: Vec<DerivationId>,
-    unanswered: Vec<DerivationId>,
+    unanswered: Vec<(DerivationId, Option<Instant>)>,
 }
 
 #[derive(Debug, Default)]
-struct BuildRetryQueue(VecDeque<(Instant, Vec<DerivationId>)>);
+struct BuildRetryQueue {
+    retries_by_due_time: BTreeMap<Instant, Vec<(DerivationId, u32)>>,
+    consecutive_failures: HashMap<DerivationId, u32>,
+}
 
 impl BuildRetryQueue {
-    fn schedule_retry(&mut self, builds: Vec<DerivationId>) {
-        if !builds.is_empty() {
-            self.0
-                .push_back((Instant::now() + PROBE_RETRY_DELAY, builds));
+    fn schedule_retry(&mut self, builds: Vec<(DerivationId, Option<Instant>)>, now: Instant) {
+        for (build, cache_reopen_time) in builds {
+            let failures = self.consecutive_failures.remove(&build).unwrap_or(0);
+            let (due, failures) = match cache_reopen_time {
+                Some(reopen) => (reopen, failures),
+                None => (now + retry_delay(failures), failures.saturating_add(1)),
+            };
+            self.retries_by_due_time
+                .entry(due)
+                .or_default()
+                .push((build, failures));
         }
     }
 
-    fn take_retry_ready(&mut self) -> Vec<DerivationId> {
-        let now = Instant::now();
-        let ready = self.0.partition_point(|(due, _)| *due <= now);
-        self.0
-            .drain(..ready)
-            .flat_map(|(_, builds)| builds)
-            .collect()
+    fn take_retry_ready(&mut self, now: Instant) -> Vec<DerivationId> {
+        self.consecutive_failures.clear();
+        while let Some(entry) = self.retries_by_due_time.first_entry()
+            && *entry.key() <= now
+        {
+            self.consecutive_failures.extend(entry.remove());
+        }
+        self.consecutive_failures.keys().copied().collect()
     }
+}
+
+fn retry_delay(consecutive_failures: u32) -> Duration {
+    PROBE_RETRY_BASE_DELAY
+        .checked_mul(2u32.saturating_pow(consecutive_failures))
+        .map_or(MAX_RETRY_DELAY, |delay| delay.min(MAX_RETRY_DELAY))
 }
 
 #[derive(Debug, Default)]
@@ -422,7 +445,7 @@ pub(crate) struct ProbePlan {
 }
 
 struct ProbeProgress {
-    unanswered_outputs: HashSet<String>,
+    unanswered_outputs: HashMap<String, Vec<CacheUpstreamId>>,
     found_outputs: HashSet<String>,
     unmarked_outputs_by_build: HashMap<DerivationId, Vec<String>>,
 }
@@ -440,7 +463,7 @@ impl ProbeProgress {
         }
 
         Self {
-            unanswered_outputs: HashSet::new(),
+            unanswered_outputs: HashMap::new(),
             found_outputs: HashSet::new(),
             unmarked_outputs_by_build,
         }
@@ -448,12 +471,34 @@ impl ProbeProgress {
 
     fn record(&mut self, answer: &ProbeAnswer) {
         self.found_outputs.extend(answer.hits.keys().cloned());
-        self.unanswered_outputs
-            .extend(answer.unanswered.iter().cloned());
+        for (hash, upstreams) in &answer.unanswered {
+            self.unanswered_outputs
+                .entry(hash.clone())
+                .or_default()
+                .extend(upstreams);
+        }
     }
 
     fn is_answered(&self, hash: &str) -> bool {
-        self.found_outputs.contains(hash) || !self.unanswered_outputs.contains(hash)
+        self.found_outputs.contains(hash) || !self.unanswered_outputs.contains_key(hash)
+    }
+
+    fn cache_reopen_time(&self, outputs: &[String]) -> Option<Instant> {
+        let breakers = gradient_core::upstream::breakers();
+        outputs
+            .iter()
+            .filter(|hash| !self.is_answered(hash))
+            .map(|hash| {
+                let upstreams = &self.unanswered_outputs[hash];
+                (!upstreams.is_empty()).then_some(upstreams)
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .map(|upstream| breakers.cooldown_ends_at(*upstream))
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
     }
 
     fn builds_with_all_hits(&self) -> Vec<DerivationId> {
@@ -479,8 +524,11 @@ impl ProbeProgress {
         answered
     }
 
-    fn take_unanswered_builds(self) -> Vec<DerivationId> {
-        self.unmarked_outputs_by_build.into_keys().collect()
+    fn take_unanswered_builds(self) -> Vec<(DerivationId, Option<Instant>)> {
+        self.unmarked_outputs_by_build
+            .iter()
+            .map(|(build, outputs)| (*build, self.cache_reopen_time(outputs)))
+            .collect()
     }
 }
 
@@ -740,7 +788,10 @@ mod tests {
         let mut progress = ProbeProgress::new(&plan);
         progress.record(&ProbeAnswer {
             hits: HashMap::new(),
-            unanswered: HashSet::from(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()]),
+            unanswered: HashMap::from([(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                Vec::new(),
+            )]),
         });
 
         assert_eq!(
@@ -748,6 +799,60 @@ mod tests {
             vec![missed],
             "only a miss every upstream answered is a reason to build"
         );
+    }
+
+    #[test]
+    fn unanswered_build_waits_for_upstream_cache_cooldown() {
+        use gradient_core::upstream::{SampleKind, breakers};
+
+        let upstream = CacheUpstreamId::now_v7();
+        while breakers().allows(upstream) {
+            breakers().record(upstream, SampleKind::Error, Instant::now());
+        }
+        let cooldown_end = breakers()
+            .cooldown_ends_at(upstream)
+            .expect("the upstream is tripped");
+        let build = DerivationId::now_v7();
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        let mut progress = ProbeProgress::new(&ProbePlan {
+            upstream_cache_queries: Vec::new(),
+            asked: vec![build],
+            owners: HashMap::from([(hash.clone(), vec![build])]),
+        });
+        progress.record(&ProbeAnswer {
+            hits: HashMap::new(),
+            unanswered: HashMap::from([(hash, vec![upstream])]),
+        });
+        assert!(progress.take_answered_builds().is_empty());
+
+        let now = Instant::now();
+        let mut queue = BuildRetryQueue::default();
+        queue.schedule_retry(progress.take_unanswered_builds(), now);
+        assert!(
+            queue
+                .take_retry_ready(now + PROBE_RETRY_BASE_DELAY)
+                .is_empty(),
+            "not asked again while the upstream cache is tripped"
+        );
+        assert_eq!(queue.take_retry_ready(cooldown_end), vec![build]);
+    }
+
+    #[test]
+    fn probe_failure_delay_grows_to_limit() {
+        let build = DerivationId::now_v7();
+        let mut queue = BuildRetryQueue::default();
+        let mut now = Instant::now();
+        for delay in [5, 10, 20, 40, 60, 60].map(Duration::from_secs) {
+            queue.schedule_retry(vec![(build, None)], now);
+            assert!(
+                queue
+                    .take_retry_ready(now + delay - Duration::from_millis(1))
+                    .is_empty(),
+                "asked again before {delay:?}"
+            );
+            now += delay;
+            assert_eq!(queue.take_retry_ready(now), vec![build]);
+        }
     }
 
     #[test]
