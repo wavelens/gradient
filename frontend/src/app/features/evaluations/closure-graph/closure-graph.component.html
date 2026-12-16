@@ -29,12 +29,12 @@
               <span class="sep">·</span>
               <span>{{ totalLabel() }}</span>
               <span class="sep">·</span>
-              <span>{{ closureType() === 'build' ? 'Everything needed to build, including compilers and sources' : 'Store paths the outputs need to run' }}</span>
+              <span>{{ drawnClosureType() === 'build' ? 'Everything needed to build, including compilers and sources' : 'Store paths the outputs need to run' }}</span>
               <span class="sep">·</span>
               <span>Sizes include all dependencies</span>
               @if (truncated()) {
                 <span class="sep">·</span>
-                <span class="warn">large closure - node list truncated</span>
+                <span>Large closure - the largest packages shown</span>
               }
               @if (hovered(); as h) {
                 <span class="sep">·</span>

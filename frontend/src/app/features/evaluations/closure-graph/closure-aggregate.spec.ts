@@ -41,6 +41,26 @@ describe('buildClosureSankey', () => {
     expect(byId.get('a')!.ownSize).toBe(100);
   });
 
+  it('ranks each direct dependency of the root by size and gives its whole subtree that rank', () => {
+    const g = graph(
+      [['a', 1], ['small', 10], ['big', 50], ['deep', 5]],
+      [['small', 'a'], ['big', 'a'], ['deep', 'small']],
+      ['a'],
+    );
+    const groups = new Map(buildClosureSankey(g, 30).nodes.map((n) => [n.id, n.groupIndex]));
+    expect(groups).toEqual(new Map([['a', undefined], ['big', 0], ['small', 1], ['deep', 1]]));
+  });
+
+  it('splits a dependency holding most of the closure into its own dependencies', () => {
+    const g = graph(
+      [['a', 1], ['trunk', 1], ['y', 40], ['z', 30], ['w', 10]],
+      [['trunk', 'a'], ['w', 'a'], ['y', 'trunk'], ['z', 'trunk']],
+      ['a'],
+    );
+    const groups = new Map(buildClosureSankey(g, 30).nodes.map((n) => [n.id, n.groupIndex]));
+    expect(groups).toEqual(new Map([['a', undefined], ['trunk', undefined], ['y', 0], ['z', 1], ['w', 2]]));
+  });
+
   it('links point dependency -> consumer and carry the dependency subtree size', () => {
     const g = graph(
       [['a', 100], ['b', 50], ['d', 5]],
