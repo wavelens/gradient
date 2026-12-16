@@ -8,7 +8,15 @@ import { Component, OnInit, DestroyRef, inject, signal, computed, effect, Change
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule, Location } from '@angular/common';
 import { ActivatedRoute, Router, RouterModule, type UrlTree } from '@angular/router';
-import { BoardService, AssignedJobDetail, InstanceContextView, Windowed } from '@core/services/board.service';
+import {
+  BoardService,
+  AssignedJobDetail,
+  AssignedJobSchedulerReasoningDetail,
+  InstanceContextView,
+  JobEstimateView,
+  Windowed,
+} from '@core/services/board.service';
+import { getEstimateRowExplanations, type EstimateRowExplanations } from './estimate-explanations';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { ExecJobsService } from '@core/services/exec-jobs.service';
 import { AuthService } from '@core/services/auth.service';
@@ -61,6 +69,7 @@ import {
   GradientCapabilities,
 } from '@core/models';
 import { links } from '@shared/routing';
+import { EvaluationWildcardComponent } from '@shared/wildcard';
 import { removeAnsiEscapeSequences } from '@shared/log';
 import { runReloadIntervalWhileTabVisible } from '@shared/paging';
 import { EMPTY, Observable, Subject, catchError, of, switchMap, tap, throwError } from 'rxjs';
@@ -105,7 +114,7 @@ interface RuleRow {
 @Component({
   selector: 'app-board-job-detail',
   standalone: true,
-  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, DialogComponent, ButtonComponent, IconComponent, PopoverComponent, JobTimelineComponent, TableComponent, LoadingSpinnerComponent, LoadStateComponent, BadgeComponent, EvalStatusBadgeComponent, LabelHelpComponent, StatusBadgeComponent, WaitingNoticeComponent],
+  imports: [CommonModule, ServerTimestampToLocalDateTimePipe, RouterModule, DialogComponent, ButtonComponent, IconComponent, PopoverComponent, JobTimelineComponent, TableComponent, LoadingSpinnerComponent, LoadStateComponent, BadgeComponent, EvalStatusBadgeComponent, LabelHelpComponent, StatusBadgeComponent, WaitingNoticeComponent, EvaluationWildcardComponent],
   template: `
     <div class="top-row phone-icon-buttons">
       <a [routerLink]="boardJobBackLink.href" class="back" (click)="goBack($event)">
@@ -177,7 +186,7 @@ interface RuleRow {
                 <td class="label">Commit</td>
                 <td class="mono" [title]="ev.commit">{{ ev.commit.slice(0, 12) }}@if (ev.commit_message) { <span class="muted"> {{ ev.commit_message }}</span> }</td>
               </tr>
-              <tr><td class="label">Wildcard</td><td class="mono">{{ ev.wildcard }}</td></tr>
+              <tr><td class="label">Wildcard</td><td><app-evaluation-wildcard [wildcard]="ev.wildcard" /></td></tr>
               <tr><td class="label">Status</td><td><gr-eval-status-badge class="evaluation-status" [status]="ev.status" /></td></tr>
               @if (ev.task) {
                 <tr>
@@ -311,7 +320,7 @@ interface RuleRow {
                   <td>
                     {{ r.label }}
                     @if (r.description) {
-                      <button type="button" class="help" [attr.aria-label]="'Explain ' + r.label" (click)="showHelp($event, r, rulePop)">?</button>
+                      <button type="button" class="help" [attr.aria-label]="'Explain ' + r.label" aria-haspopup="dialog" [attr.aria-expanded]="rulePop.open() && activeRule()?.rule === r.name" (click)="showHelp($event, r, rulePop)">?</button>
                     }
                   </td>
                   <td class="num">{{ r.value | number: scoreDigits }}</td>
@@ -326,7 +335,7 @@ interface RuleRow {
             <tfoot><tr class="total"><td>Total</td><td class="num">{{ s.score | number: scoreDigits }}</td><td></td></tr></tfoot>
           </gr-table>
 
-          <gr-popover #rulePop>
+          <gr-popover #rulePop ariaLabel="Scheduler rule">
             @if (activeRule(); as a) {
               <div class="rule-help"><strong>{{ ruleLabel(a.rule) }}</strong> <span class="mono muted">{{ a.rule }}</span><p>{{ a.description }}</p></div>
             }
@@ -384,11 +393,21 @@ interface RuleRow {
 
             @if (s.job_context.kind === 'Build' && s.job_context.estimate; as e) {
               <h3>Estimate</h3>
+              @let why = estimateRowExplanations(e, s);
               <gr-table class="kv">
                 <tbody>
-                  <tr><td class="label">Cores</td><td class="mono">{{ e.cores }}</td></tr>
-                  <tr><td class="label">Peak RAM</td><td class="mono">{{ formatMebibytes(e.ram_mb) }}</td></tr>
-                  <tr><td class="label">Build time</td><td class="mono">{{ formatDuration(e.build_ms) }}</td></tr>
+                  <tr>
+                    <td class="label">Cores <button type="button" class="help" aria-label="Explain cores" aria-haspopup="dialog" [attr.aria-expanded]="estimatePop.open() && activeEstimateHelp()?.label === 'Cores'" (click)="showEstimateHelp($event, 'Cores', why.cores, estimatePop)">?</button></td>
+                    <td class="mono">{{ e.cores }}</td>
+                  </tr>
+                  <tr>
+                    <td class="label">Peak RAM <button type="button" class="help" aria-label="Explain peak RAM" aria-haspopup="dialog" [attr.aria-expanded]="estimatePop.open() && activeEstimateHelp()?.label === 'Peak RAM'" (click)="showEstimateHelp($event, 'Peak RAM', why.ram, estimatePop)">?</button></td>
+                    <td class="mono">{{ formatMebibytes(e.ram_mb) }}</td>
+                  </tr>
+                  <tr>
+                    <td class="label">Build time <button type="button" class="help" aria-label="Explain build time" aria-haspopup="dialog" [attr.aria-expanded]="estimatePop.open() && activeEstimateHelp()?.label === 'Build time'" (click)="showEstimateHelp($event, 'Build time', why.buildTime, estimatePop)">?</button></td>
+                    <td class="mono">{{ formatDuration(e.build_ms) }}</td>
+                  </tr>
                   <tr><td class="label">Output size</td><td class="mono">{{ formatBytes(e.output_nar_bytes) }}</td></tr>
                   <tr><td class="label">Own builds</td><td class="mono">{{ e.own_samples }}</td></tr>
                   @for (b of e.similar_builds; track b[0]) {
@@ -396,6 +415,11 @@ interface RuleRow {
                   }
                 </tbody>
               </gr-table>
+              <gr-popover #estimatePop [ariaLabel]="activeEstimateHelp()?.label ?? ''">
+                @if (activeEstimateHelp(); as h) {
+                  <div class="rule-help"><strong>{{ h.label }}</strong><p>{{ h.text }}</p></div>
+                }
+              </gr-popover>
             }
           </section>
 
@@ -571,6 +595,7 @@ export class BoardJobDetailComponent implements OnInit {
   private jobId: string | null = null;
   private descriptions = signal<Map<string, string>>(new Map());
   activeRule = signal<RuleDescription | null>(null);
+  activeEstimateHelp = signal<{ label: string; text: string } | null>(null);
   shownJobBuild = signal<BuildWithOutputs | null>(null);
   selectedBuildForBuildDetailsDialog = signal<BuildWithOutputs | null>(null);
   private readonly buildInfoDialogRequestedBuildIdSubject = new Subject<string>();
@@ -649,6 +674,15 @@ export class BoardJobDetailComponent implements OnInit {
 
   showHelp(event: Event, row: RuleRow, popover: PopoverComponent): void {
     this.activeRule.set({ rule: row.name, description: row.description });
+    popover.toggle(event);
+  }
+
+  estimateRowExplanations(estimate: JobEstimateView, reasoning: AssignedJobSchedulerReasoningDetail): EstimateRowExplanations {
+    return getEstimateRowExplanations(estimate, reasoning.worker_context, reasoning.instance_context);
+  }
+
+  showEstimateHelp(event: Event, label: string, text: string, popover: PopoverComponent): void {
+    this.activeEstimateHelp.set({ label, text });
     popover.toggle(event);
   }
 

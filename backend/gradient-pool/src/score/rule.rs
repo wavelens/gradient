@@ -122,7 +122,12 @@ impl CandidateEstimate {
     ) -> Self {
         let core_choice = job.core_choice_on_worker(worker, instance);
         Self {
-            time: crate::score::rules::estimated_time::estimate(job, worker, instance, core_choice),
+            time: crate::score::rules::estimated_time::estimate(
+                job,
+                worker,
+                instance,
+                core_choice.as_ref(),
+            ),
             core_choice,
         }
     }

@@ -61,7 +61,20 @@ export interface JobEstimateView {
   output_nar_bytes: number | null; similar_builds: [string, number][];
   build_time_prior?: BuildTimePriorSource | null;
   own_upload_ms?: number;
+  core_count_reason?: CoreCountReason;
+  ram_need?: RamNeed;
 }
+
+export type CoreCountReason =
+  | 'all_cores'
+  | 'capped_for_out_of_memory'
+  | 'predicted_ram_too_high'
+  | 'fits_free_ram'
+  | 'waits_for_free_ram'
+  | 'waits_for_larger_worker'
+  | { custom_policy: string };
+
+export type RamNeed = 'negligible' | 'unmeasured' | { predicted: number };
 
 export type BuildTimePriorSource =
   | 'similar_builds'

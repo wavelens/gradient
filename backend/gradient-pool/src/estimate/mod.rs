@@ -8,7 +8,9 @@ pub mod cores;
 pub mod model;
 pub mod phase_capacity;
 
-pub use cores::{CoreChoice, choose_cores, core_steps, expected_millicores, fewer_cores};
+pub use cores::{
+    CoreChoice, CoreCountReason, choose_cores, core_steps, expected_millicores, fewer_cores,
+};
 pub use model::{DerivationTraits, GroupKey, Model, PriorSource, Sample, input_overlap};
 pub use phase_capacity::{
     BuildResourceTimeline, OverlapPeaks, candidate_peak_cpu_ram_builds, observed_ram_reservation,

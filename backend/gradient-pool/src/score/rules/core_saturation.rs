@@ -61,7 +61,7 @@ fn candidate_phase_overlap(
     }
     let build_estimate = job.build_estimate();
     let expected_cpu = expected_millicores(build_estimate, instance, metrics.full_cores());
-    let expected_ram = estimate.core_choice.map_or(0, |choice| {
+    let expected_ram = estimate.core_choice.as_ref().map_or(0, |choice| {
         choice.need.reserved_mb(instance.unmeasured_build_ram_mb())
     });
     let duration_ms = ((estimate.time.build_secs * MILLISECONDS_PER_SECOND).round() as u64).max(1);

@@ -1459,7 +1459,7 @@ impl SchedulerCore {
             };
             let assignment = Assignment {
                 job: worker_job,
-                ram_need: job.ram_need_with(record.choice, score.outputs_present),
+                ram_need: job.ram_need_with(record.choice.as_ref(), score.outputs_present),
                 outputs_present: score.outputs_present,
                 project_id: job.project_id(),
                 assignment_record: record,
@@ -1696,7 +1696,7 @@ impl SchedulerCore {
         let worker_job = job
             .assigned_job(caps.as_ref(), &mut record, None)
             .ok_or(INSUFFICIENT_CAPACITY_REASON)?;
-        let ram_need = job.ram_need_with(record.choice, score.outputs_present);
+        let ram_need = job.ram_need_with(record.choice.as_ref(), score.outputs_present);
         let (reserved_ram_mb, reserved_cpu_millicores) =
             self.reserved_ram_and_cpu(worker, job, &ram_need, score.outputs_present, &instance);
         if !self.pool.start_waiting_job(
@@ -2257,7 +2257,7 @@ impl SchedulerCore {
         self.tracker.activate_members(attempt, active);
         for s in &seats {
             self.tracker.record_placement(&s.worker, &s.record, &s.job);
-            let need = s.job.ram_need_with(s.record.choice, false);
+            let need = s.job.ram_need_with(s.record.choice.as_ref(), false);
             self.occupy(
                 &s.worker,
                 &s.key,

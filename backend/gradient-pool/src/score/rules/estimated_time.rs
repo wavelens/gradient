@@ -403,7 +403,7 @@ fn build_estimate(
     worker: Option<&WorkerMetricsView>,
     worker_id: Option<&str>,
     instance: &InstanceContext,
-    core_choice: Option<CoreChoice>,
+    core_choice: Option<&CoreChoice>,
     fallbacks: &mut Vec<Fallback>,
 ) -> TimeEstimate {
     let estimate = job.build_estimate();
@@ -445,7 +445,7 @@ pub fn estimate(
     job: &JobContext<'_>,
     worker: &WorkerContext<'_>,
     instance: &InstanceContext,
-    core_choice: Option<CoreChoice>,
+    core_choice: Option<&CoreChoice>,
 ) -> TimeEstimate {
     let metrics = worker.metrics.as_ref();
     let mut fallbacks = Vec::new();
