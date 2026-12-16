@@ -172,7 +172,9 @@ pub async fn get(
 ) -> WebResult<Json<BaseResponse<Paginated<ProjectSummary>>>> {
     let reachable = gradient_db::projects::reachable_by_user(
         user.id,
-        api_key.as_ref().and_then(|key| key.project),
+        api_key
+            .as_ref()
+            .and_then(ApiKeyContext::visible_project_ids),
     );
     let listing = paginate(reachable, &state.web_db, &params).await?;
 
@@ -338,7 +340,7 @@ fn ensure_can_create_project_from_repository_url(api_key: Option<&ApiKeyContext>
         Permission::TriggerEvaluation,
     ]
     .into_iter()
-    .find(|permission| !mask_grants(key.mask, *permission));
+    .find(|permission| !mask_grants(key.all_projects_mask, *permission));
     match missing {
         Some(permission) => Err(AccessRefusal::MissingServerWidePermission(permission).into()),
         None => Ok(()),
@@ -353,7 +355,7 @@ fn ensure_can_create_project(
     if let Some(key) = api_key
         && !key.may_create_projects()
     {
-        return Err(if key.project.is_none() && key.cache_pin.is_none() {
+        return Err(if key.targets.is_empty() {
             AccessRefusal::MissingServerWidePermission(Permission::CreateProject).into()
         } else {
             SharedRefusal::MissingPermission.into()

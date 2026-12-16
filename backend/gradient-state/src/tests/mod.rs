@@ -1481,7 +1481,7 @@ fn rejects_project_role_with_server_wide_create_project() {
 }
 
 #[test]
-fn pinned_state_file_api_key_cannot_list_create_project_but_unpinned_can() {
+fn state_file_api_key_with_project_entries_cannot_list_create_project_but_one_without_can() {
     let state_with_key = |project: &str| {
         let json = format!(
             r#"{{
@@ -1501,7 +1501,7 @@ fn pinned_state_file_api_key_cannot_list_create_project_but_unpinned_can() {
             .validate()
     };
 
-    let pinned = state_with_key(r#", "project": "acme""#);
+    let pinned = state_with_key(r#", "projects": { "acme": ["viewProject"] }"#);
     let unpinned = state_with_key("");
 
     assert!(
@@ -1589,20 +1589,53 @@ fn state_api_key_with_unknown_cache_permission_is_rejected() {
     assert!(cache_only.is_valid, "errors: {:?}", cache_only.errors);
 }
 
+fn validate_state_with_alice_acme_main_and_ci_api_key_json(
+    api_key_json: &str,
+) -> crate::validation::ValidationResult {
+    let mut cfg: StateConfiguration = serde_json::from_str(WITHOUT_OPTIONAL_FIELDS).unwrap();
+    cfg.api_keys.insert(
+        "ci".into(),
+        serde_json::from_str(api_key_json).unwrap(),
+    );
+    cfg.validate()
+}
+
 #[test]
-fn state_validation_rejects_api_key_pinned_to_project_with_cache_permissions() {
-    let result = validate_state_with_alice_and_ci_api_key_json(
-        r#"{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", "project": "web", "permissions": ["viewProject"], "cache_permissions": ["readStore"] }"#,
+fn state_api_key_with_entries_for_a_project_and_a_cache_is_valid() {
+    let result = validate_state_with_alice_acme_main_and_ci_api_key_json(
+        r#"{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", "projects": { "acme": ["triggerEvaluation"] }, "caches": { "main": ["readStore"] } }"#,
     );
 
-    assert!(
-        result
-            .errors
-            .iter()
-            .any(|e| e.field == "api_keys.ci.cache_permissions"),
-        "errors: {:?}",
-        result.errors
+    assert!(result.is_valid, "errors: {:?}", result.errors);
+}
+
+#[test]
+fn state_api_key_entries_naming_unknown_targets_or_permissions_are_rejected() {
+    for (entries, field) in [
+        (r#""projects": { "nope": ["viewProject"] }"#, "api_keys.ci.projects.nope"),
+        (r#""projects": { "acme": ["createProject"] }"#, "api_keys.ci.projects.acme"),
+        (r#""caches": { "nope": ["readStore"] }"#, "api_keys.ci.caches.nope"),
+        (r#""caches": { "main": ["pushEverything"] }"#, "api_keys.ci.caches.main"),
+        (r#""caches": { "main": [] }"#, "api_keys.ci.caches.main"),
+    ] {
+        let result = validate_state_with_alice_acme_main_and_ci_api_key_json(&format!(
+            r#"{{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", {entries} }}"#
+        ));
+        assert!(
+            result.errors.iter().any(|e| e.field == field),
+            "{entries}: errors: {:?}",
+            result.errors
+        );
+    }
+}
+
+#[test]
+fn state_api_key_with_the_removed_project_field_does_not_parse() {
+    let parsed = serde_json::from_str::<crate::config::StateApiKey>(
+        r#"{ "name": "ci", "key_file": "/dev/null", "owned_by": "alice", "project": "web", "permissions": ["viewProject"] }"#,
     );
+
+    assert!(parsed.is_err());
 }
 
 #[test]

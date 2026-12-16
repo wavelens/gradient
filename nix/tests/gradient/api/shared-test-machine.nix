@@ -126,8 +126,7 @@ in {
         api_keys.state-ci-key = {
           key_file = toString stateApiKeyHash;
           owned_by = "statemember";
-          permissions = [ "viewProject" ];
-          project = "stateproject";
+          projects.stateproject = [ "viewProject" ];
         };
 
         workers = {

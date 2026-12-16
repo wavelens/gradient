@@ -7,8 +7,8 @@
 use crate::access::{CacheAccess, Caller, caller_cache_mask, caller_project_mask, load_cache};
 use crate::audit::{Audit, changed_fields};
 use crate::authorization::{
-    MaybeUser, can_disconnect, credential_insert_error_to_http_error, generate_api_key,
-    hash_api_key, session_claims,
+    ApiKeyContext, ApiKeyTargetMasks, MaybeUser, can_disconnect,
+    credential_insert_error_to_http_error, generate_api_key, hash_api_key, session_claims,
 };
 use crate::error::{WebError, WebResult, require_create_permission, unique_violation};
 use crate::extractors::{JsonBody, Path, Query};
@@ -39,7 +39,7 @@ use gradient_types::consts::*;
 use gradient_types::input::{validate_email, validate_username};
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
-use sea_orm::IntoActiveModel;
+use sea_orm::{IntoActiveModel, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,9 +50,10 @@ use crate::password_hashing_and_wrong_sign_in_attempts::{
     password_matches_account_hash_or_dummy_hash,
 };
 pub use gradient_api_types::{
-    ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, AuditLogEntry, ConnectedLoginProvider,
-    CreateApiKeyRequest, DeleteUserRequest, GetUserSettingsResponse, PatchApiKeyRequest,
-    PatchUserSettingsRequest, SessionInfo, UserInfoResponse,
+    ApiKeyCachePermission, ApiKeyInfo, ApiKeyPermissionsResponse, ApiKeyRequest, AuditLogEntry,
+    ConnectedLoginProvider, CreateApiKeyRequest, DeleteUserRequest, GetUserSettingsResponse,
+    PatchApiKeyRequest, PatchUserSettingsRequest, ProjectPermissions, SessionInfo,
+    UserInfoResponse,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -67,8 +68,6 @@ enum UserRefusal {
     UsernameConfirmationMismatch,
     #[error("Unknown project or not a member: '{project}'.")]
     UnknownProjectOrNotMember { project: String },
-    #[error("API key cannot pin to both a project and a cache.")]
-    PinToProjectAndCache,
     #[error("At least one permission is required for an API key.")]
     NoPermissionsSelected,
     #[error("Set API key expiry to at least 1 day.")]
@@ -80,19 +79,13 @@ enum UserRefusal {
     #[error("API key cannot grant project permissions that the owner does not have.")]
     GrantUnheldProjectPermissions(Vec<Permission>),
     #[error(
-        "Only keys that are not pinned to a project can have server-wide permissions (`createProject`, `readSuperuser`, `writeSuperuser`)."
+        "Server-wide permissions (`createProject`, `readSuperuser`, `writeSuperuser`) go only in `permissions` of a key without `projects` or `caches` entries."
     )]
-    ServerWidePermissionOnPinnedKey,
+    ServerWidePermissionOnScopedKey,
+    #[error("List each project and cache at most once. Multiple entries use the name {name}.")]
+    DuplicateProjectOrCache { name: String },
     #[error("Only superusers can grant `readSuperuser` or `writeSuperuser` to an API key.")]
     NonSuperuserGrantsSuperuserRightsOnApiKey(Vec<Permission>),
-    #[error(
-        "Keys pinned to a cache can have only cache permissions. Send them in `cache_permissions` and leave `permissions` empty."
-    )]
-    ProjectPermissionsOnCachePinnedKey,
-    #[error(
-        "Keys that are pinned to a project can't have cache permissions. Leave `cache_permissions` empty or unpin the project."
-    )]
-    CachePermissionsOnPinnedKey,
     #[error(
         "Cannot modify profile of an OIDC user. Your profile is managed by your identity provider."
     )]
@@ -113,10 +106,8 @@ impl Refusal for UserRefusal {
             | Self::NonSuperuserGrantsSuperuserRightsOnApiKey(_)
             | Self::ModifyOidcUserProfile => RefusalStatus::Forbidden,
             Self::UnknownProjectOrNotMember { .. }
-            | Self::ServerWidePermissionOnPinnedKey
-            | Self::ProjectPermissionsOnCachePinnedKey
-            | Self::CachePermissionsOnPinnedKey
-            | Self::PinToProjectAndCache
+            | Self::ServerWidePermissionOnScopedKey
+            | Self::DuplicateProjectOrCache { .. }
             | Self::NoPermissionsSelected
             | Self::ApiKeyExpiryShorterThanOneDay
             | Self::ApiKeySecretRegenerationForRevokedOrExpiredKey
@@ -167,27 +158,29 @@ fn is_version(version: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-fn api_key_info_from_api_key_row_and_pinned_names(key: MApi, pins: &PinNames) -> ApiKeyInfo {
+fn build_api_key_info(
+    key: MApi,
+    targets: &ApiKeyTargetMasks,
+    names: &ApiKeyProjectCacheNames,
+) -> ApiKeyInfo {
     ApiKeyInfo {
         id: key.id.to_string(),
         name: key.name,
         managed: key.managed,
-        permissions: project_permission_mask_to_wire_names(key.permission)
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        cache_permissions: cache_mask_to_wire(key.cache_permission)
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        project: key.project.and_then(|id| pins.projects.get(&id).cloned()),
-        cache: key.cache.and_then(|id| pins.caches.get(&id).cloned()),
+        permissions: wire_names(project_permission_mask_to_wire_names(key.permission)),
+        cache_permissions: wire_names(cache_mask_to_wire(key.cache_permission)),
+        projects: names.to_project_permissions(targets),
+        caches: names.to_cache_permission_entries(targets),
         created_at: fmt_dt(key.created_at),
         last_used_at: last_used_or_none(key.last_used_at),
         expires_at: fmt_opt_dt(key.expires_at),
         revoked_at: fmt_opt_dt(key.revoked_at),
         allowed_ips: key.allowed_ips.unwrap_or_default(),
     }
+}
+
+fn wire_names(names: Vec<&'static str>) -> Vec<String> {
+    names.into_iter().map(String::from).collect()
 }
 
 #[derive(Serialize, Debug, utoipa::ToSchema)]
@@ -444,18 +437,12 @@ fn last_used_or_none(dt: chrono::NaiveDateTime) -> Option<String> {
     }
 }
 
-async fn resolve_project_pin(
+async fn resolve_project_for_api_key(
     db: &DbContext,
     user_id: UserId,
-    name: Option<String>,
-) -> WebResult<Option<ProjectId>> {
-    let Some(name) = name else {
-        return Ok(None);
-    };
+    name: &str,
+) -> WebResult<ProjectId> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
     let unknown = || UserRefusal::UnknownProjectOrNotMember {
         project: trimmed.to_string(),
     };
@@ -466,17 +453,10 @@ async fn resolve_project_pin(
     if !is_member {
         return Err(unknown().into());
     }
-    Ok(Some(project.id))
+    Ok(project.id)
 }
 
-async fn resolve_cache_pin(
-    db: &DbContext,
-    user: &MUser,
-    name: Option<String>,
-) -> WebResult<Option<CacheId>> {
-    let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
-        return Ok(None);
-    };
+async fn resolve_readable_cache_id(db: &DbContext, user: &MUser, name: &str) -> WebResult<CacheId> {
     let cache = load_cache(
         db,
         Caller::User(user),
@@ -485,43 +465,30 @@ async fn resolve_cache_pin(
         CacheAccess::Readable,
     )
     .await?;
-    Ok(Some(cache.id))
+    Ok(cache.id)
 }
 
-enum ApiKeyPin {
-    Project(ProjectId),
-    Cache(CacheId),
-    NotPinned,
+struct ApiKeyPermissionMasks {
+    all_projects: PermissionMask,
+    all_caches: PermissionMask,
+    targets: ApiKeyTargetMasks,
 }
 
-impl ApiKeyPin {
-    fn of_at_most_one_of_project_id_and_cache_id(
-        project: Option<ProjectId>,
-        cache: Option<CacheId>,
-    ) -> WebResult<Self> {
-        match (project, cache) {
-            (Some(_), Some(_)) => Err(UserRefusal::PinToProjectAndCache.into()),
-            (Some(project), None) => Ok(Self::Project(project)),
-            (None, Some(cache)) => Ok(Self::Cache(cache)),
-            (None, None) => Ok(Self::NotPinned),
-        }
-    }
-}
-
-struct ApiKeyProjectAndCachePermissionBitmasks {
-    project_and_server_permission_bitmask: PermissionMask,
-    cache_permission_bitmask: PermissionMask,
-}
-
-struct PinNames {
+struct ApiKeyProjectCacheNames {
     projects: HashMap<ProjectId, String>,
     caches: HashMap<CacheId, String>,
 }
 
-impl PinNames {
-    async fn of(db: &WebDb, keys: &[MApi]) -> WebResult<Self> {
-        let project_ids: Vec<ProjectId> = keys.iter().filter_map(|k| k.project).collect();
-        let cache_ids: Vec<CacheId> = keys.iter().filter_map(|k| k.cache).collect();
+impl ApiKeyProjectCacheNames {
+    async fn of<'a>(
+        db: &WebDb,
+        targets: impl IntoIterator<Item = &'a ApiKeyTargetMasks>,
+    ) -> WebResult<Self> {
+        let (mut project_ids, mut cache_ids) = (Vec::new(), Vec::new());
+        for target in targets {
+            project_ids.extend(target.projects.keys().copied());
+            cache_ids.extend(target.caches.keys().copied());
+        }
         Ok(Self {
             projects: by_ids::<EProject, _>(db, &project_ids)
                 .await?
@@ -534,6 +501,35 @@ impl PinNames {
                 .map(|(id, cache)| (id, cache.name))
                 .collect(),
         })
+    }
+
+    fn to_project_permissions(&self, targets: &ApiKeyTargetMasks) -> Vec<ProjectPermissions> {
+        targets
+            .projects
+            .iter()
+            .filter_map(|(id, mask)| {
+                Some(ProjectPermissions {
+                    project: self.projects.get(id)?.clone(),
+                    permissions: wire_names(project_permission_mask_to_wire_names(*mask)),
+                })
+            })
+            .collect()
+    }
+
+    fn to_cache_permission_entries(
+        &self,
+        targets: &ApiKeyTargetMasks,
+    ) -> Vec<ApiKeyCachePermission> {
+        targets
+            .caches
+            .iter()
+            .filter_map(|(id, mask)| {
+                Some(ApiKeyCachePermission {
+                    cache: self.caches.get(id)?.clone(),
+                    permissions: wire_names(cache_mask_to_wire(*mask)),
+                })
+            })
+            .collect()
     }
 }
 
@@ -570,7 +566,7 @@ async fn reject_api_key_permissions_not_held_by_owner(
     let mask = mask_with_view_project_permission(requested);
     match project {
         Some(_) if mask & server_wide_mask() != 0 => {
-            Err(UserRefusal::ServerWidePermissionOnPinnedKey.into())
+            Err(UserRefusal::ServerWidePermissionOnScopedKey.into())
         }
         Some(project) => {
             let granted = caller_project_mask(db, Caller::User(user), project, None).await?;
@@ -599,60 +595,73 @@ async fn reject_api_key_permissions_not_held_by_owner(
     }
 }
 
-async fn validate_api_key_permission_lists_against_pin_and_owner_grants_returning_stored_bitmasks(
-    db: &WebDb,
+async fn check_key_permissions(
+    db: &DbContext,
     create_project: gradient_types::CreatePermission,
     user: &MUser,
-    pin: &ApiKeyPin,
     permissions: &[String],
     cache_permissions: &[String],
-) -> WebResult<ApiKeyProjectAndCachePermissionBitmasks> {
-    let (project_and_server_permission_bitmask, cache_permission_bitmask) = match pin {
-        ApiKeyPin::Cache(_) if !permissions.is_empty() => {
-            return Err(UserRefusal::ProjectPermissionsOnCachePinnedKey.into());
-        }
-        ApiKeyPin::Project(_) if !cache_permissions.is_empty() => {
-            return Err(UserRefusal::CachePermissionsOnPinnedKey.into());
-        }
-        ApiKeyPin::Cache(cache) => (
-            0,
-            held_cache_permissions(db, user, *cache, cache_permissions).await?,
-        ),
-        ApiKeyPin::Project(project) => (
-            reject_api_key_permissions_not_held_by_owner(
-                db,
-                create_project,
-                user,
-                Some(*project),
-                permissions,
-            )
-            .await?,
-            0,
-        ),
-        ApiKeyPin::NotPinned => {
-            let project_mask = if permissions.is_empty() {
-                0
-            } else {
-                reject_api_key_permissions_not_held_by_owner(
-                    db,
-                    create_project,
-                    user,
-                    None,
-                    permissions,
-                )
-                .await?
-            };
-            let cache_mask =
-                parse_cache_permission_list(cache_permissions, "GET /user/keys/permissions")?;
-            if project_mask == 0 && cache_mask == 0 {
-                return Err(UserRefusal::NoPermissionsSelected.into());
+    projects: &[ProjectPermissions],
+    caches: &[ApiKeyCachePermission],
+) -> WebResult<ApiKeyPermissionMasks> {
+    let mut targets = ApiKeyTargetMasks::default();
+    for entry in projects {
+        let project = resolve_project_for_api_key(db, user.id, &entry.project).await?;
+        let mask = reject_api_key_permissions_not_held_by_owner(
+            &db.web_db,
+            create_project,
+            user,
+            Some(project),
+            &entry.permissions,
+        )
+        .await?;
+        if targets.projects.insert(project, mask).is_some() {
+            return Err(UserRefusal::DuplicateProjectOrCache {
+                name: entry.project.clone(),
             }
-            (project_mask, cache_mask)
+            .into());
         }
+    }
+    for entry in caches {
+        let cache = resolve_readable_cache_id(db, user, &entry.cache).await?;
+        let mask = held_cache_permissions(&db.web_db, user, cache, &entry.permissions).await?;
+        if targets.caches.insert(cache, mask).is_some() {
+            return Err(UserRefusal::DuplicateProjectOrCache {
+                name: entry.cache.clone(),
+            }
+            .into());
+        }
+    }
+    let all_projects = if permissions.is_empty() {
+        0
+    } else {
+        reject_api_key_permissions_not_held_by_owner(
+            &db.web_db,
+            create_project,
+            user,
+            None,
+            permissions,
+        )
+        .await?
     };
-    Ok(ApiKeyProjectAndCachePermissionBitmasks {
-        project_and_server_permission_bitmask,
-        cache_permission_bitmask,
+    if !targets.is_empty() && all_projects & server_wide_mask() != 0 {
+        return Err(UserRefusal::ServerWidePermissionOnScopedKey.into());
+    }
+    let all_caches = parse_cache_permission_list(cache_permissions, "GET /user/keys/permissions")?;
+    if all_projects == 0 && all_caches == 0 && targets.is_empty() {
+        return Err(UserRefusal::NoPermissionsSelected.into());
+    }
+    Ok(ApiKeyPermissionMasks {
+        all_projects,
+        all_caches,
+        targets,
+    })
+}
+
+fn audit_target_masks(targets: &ApiKeyTargetMasks) -> serde_json::Value {
+    serde_json::json!({
+        "projects": targets.projects.iter().map(|(id, mask)| (id.to_string(), *mask)).collect::<HashMap<_, _>>(),
+        "caches": targets.caches.iter().map(|(id, mask)| (id.to_string(), *mask)).collect::<HashMap<_, _>>(),
     })
 }
 
@@ -689,12 +698,19 @@ pub async fn get_keys(
     Extension(user): Extension<MUser>,
 ) -> WebResult<Json<BaseResponse<Vec<ApiKeyInfo>>>> {
     let api_keys = gradient_db::api_keys::of_user(&state.web_db, user.id).await?;
-
-    let pins = PinNames::of(&state.web_db, &api_keys).await?;
+    let mut targets = gradient_db::api_keys::target_masks_of(
+        &state.web_db,
+        &api_keys.iter().map(|key| key.id).collect::<Vec<_>>(),
+    )
+    .await?;
+    let names = ApiKeyProjectCacheNames::of(&state.web_db, targets.values()).await?;
 
     let infos: Vec<ApiKeyInfo> = api_keys
         .into_iter()
-        .map(|k| api_key_info_from_api_key_row_and_pinned_names(k, &pins))
+        .map(|key| {
+            let key_targets = targets.remove(&key.id).unwrap_or_default();
+            build_api_key_info(key, &key_targets, &names)
+        })
         .collect();
 
     Ok(ok_json(infos))
@@ -706,7 +722,7 @@ pub async fn get_keys(
     operation_id = "getUserKeyReach",
     tag = "user",
     summary = "List what an API key can reach",
-    description = "Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. All keys can still read public projects and public caches. These items don't appear in the list.",
+    description = "The projects and caches that an API key can access and the key's permissions on each. Keys with `permissions` list all projects of their owner. Keys with `cache_permissions` list all caches with a role for the owner. Entries in `projects` and `caches` add one project and one cache. Key permissions can't exceed the current roles of the owner. A change to the owner's roles can change the list. `create_project` is true when the key can call `PUT /projects`. All keys can still read public projects and public caches. Those items don't appear in the list.",
     params(("api_id" = ApiId, Path)),
     responses((status = OK, description = "Projects and caches the key can reach", body = ApiKeyVisibleProjectsAndCachesWithPermissionsResponse), WebError)
 )]
@@ -720,31 +736,16 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
         return Err(WebError::not_found(Resource::ApiKey));
     }
 
-    if let Some(cache_id) = api_key.cache {
-        let cache = gradient_db::lookup::by_id::<ECache, _>(&state.web_db, cache_id)
-            .await?
-            .or_not_found(Resource::Cache)?;
-        let held = caller_cache_mask(&state.web_db, Caller::User(&user), cache_id, None).await?;
-        let caches = vec![ApiKeyVisibleProjectOrCacheWithPermissions {
-            name: cache.name,
-            display_name: cache.display_name,
-            permissions: cache_mask_to_wire(held & api_key.cache_permission),
-        }]
-        .into_iter()
-        .filter(|cache| !cache.permissions.is_empty())
-        .collect();
-        return Ok(ok_json(
-            ApiKeyVisibleProjectsAndCachesWithPermissionsResponse {
-                projects: Vec::new(),
-                caches,
-                create_project: false,
-            },
-        ));
-    }
-
-    let projects =
-        gradient_db::projects::all_reachable_by_user(&state.web_db, user.id, api_key.project)
-            .await?;
+    let key = ApiKeyContext::from_stored_key(
+        &api_key,
+        gradient_db::api_keys::target_masks(&state.web_db, api_key.id).await?,
+    );
+    let projects = gradient_db::projects::all_reachable_by_user(
+        &state.web_db,
+        user.id,
+        key.visible_project_ids(),
+    )
+    .await?;
     let mut grants = gradient_db::access::project_grants(
         &state.web_db,
         user.id,
@@ -754,7 +755,7 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
     let projects = projects
         .into_iter()
         .filter_map(|project| {
-            let held = grants.remove(&project.id)?.permissions & api_key.permission;
+            let held = grants.remove(&project.id)?.permissions & key.project_mask(project.id);
             (held != 0).then(|| ApiKeyVisibleProjectOrCacheWithPermissions {
                 name: project.name,
                 display_name: project.display_name,
@@ -762,15 +763,9 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
             })
         })
         .collect();
-    let create_project = api_key.project.is_none()
-        && mask_grants(api_key.permission, Permission::CreateProject)
+    let create_project = key.may_create_projects()
         && require_create_permission(state.config.permissions.create_project, &user).is_ok();
-    let caches = if api_key.project.is_none() && api_key.cache_permission != 0 {
-        list_reachable_caches_for_unpinned_api_key(&state.web_db, &user, api_key.cache_permission)
-            .await?
-    } else {
-        Vec::new()
-    };
+    let caches = list_reachable_caches_with_permissions(&state.web_db, &user, &key).await?;
 
     Ok(ok_json(
         ApiKeyVisibleProjectsAndCachesWithPermissionsResponse {
@@ -781,18 +776,24 @@ pub async fn get_key_visible_projects_and_caches_with_permissions(
     ))
 }
 
-async fn list_reachable_caches_for_unpinned_api_key(
+async fn list_reachable_caches_with_permissions(
     db: &WebDb,
     user: &MUser,
-    api_key_cache_permission_mask: PermissionMask,
+    key: &ApiKeyContext,
 ) -> WebResult<Vec<ApiKeyVisibleProjectOrCacheWithPermissions>> {
-    let masks = gradient_db::access::load_cache_permission_masks_for_user(db, user.id).await?;
+    let mut masks = gradient_db::access::load_cache_permission_masks_for_user(db, user.id).await?;
+    for cache in key.targets.caches.keys() {
+        if !masks.contains_key(cache) {
+            let held = caller_cache_mask(db, Caller::User(user), *cache, None).await?;
+            masks.insert(*cache, held);
+        }
+    }
     let ids: Vec<CacheId> = masks.keys().copied().collect();
     let mut caches: Vec<ApiKeyVisibleProjectOrCacheWithPermissions> = by_ids::<ECache, _>(db, &ids)
         .await?
         .into_iter()
         .filter_map(|(id, cache)| {
-            let held = masks.get(&id).copied().unwrap_or(0) & api_key_cache_permission_mask;
+            let held = masks.get(&id).copied().unwrap_or(0) & key.cache_mask(id);
             (held != 0).then(|| ApiKeyVisibleProjectOrCacheWithPermissions {
                 name: cache.name,
                 display_name: cache.display_name,
@@ -810,7 +811,7 @@ async fn list_reachable_caches_for_unpinned_api_key(
     operation_id = "createUserKey",
     tag = "user",
     summary = "Create API key",
-    description = "Create a new API key. The caller can get the full key (with the `GRAD` prefix) once. A second request can't retrieve that key. Use this value as `Authorization: Bearer GRAD<key>`. Pass `expires_in_days` to expire the key automatically. Omit this field to create a key with no expiry. Project and server-wide permissions go in `permissions`. Cache permissions go in `cache_permissions`. A key pinned to a project can hold only `permissions`. A key pinned to a cache can hold only `cache_permissions`. An unpinned key can hold both. No key can exceed the permissions of its owner. A key pinned to a project or cache can grant only the caller's permissions at that location. A caller in a project subscribed to a cache is a read-only member of that cache. That caller can create a read-only key for the cache. Grant `viewProject` to all keys with project permissions. Use `createProject` only for unpinned keys with an owner who can create projects. Only unpinned keys with a superuser owner use `readSuperuser` and `writeSuperuser`. The first can let the key use the owner's superuser permissions on GET, HEAD, and OPTIONS requests. The second can let the key use those permissions on all other requests.",
+    description = "Create a new API key. Successful calls return the full key with the `GRAD` prefix once. Later requests don't return the key. Use this value as `Authorization: Bearer GRAD<key>`.\n\nUse `expires_in_days` to expire the key automatically. Omit the field for a key with no expiry. Use `permissions` for all projects of the owner. Use `cache_permissions` for all caches that grant the owner a role.\n\nUse `projects` and `caches` to grant permissions on a single project and cache, with `project` or `cache` as the project or cache name. Each entry can appear at most once.\n\nA key with only `caches` entries can't use project routes. A key can't exceed the owner's permissions in any project or cache.\n\nMembers of a project with a cache subscription can read that cache and create a read-only key for that cache.\n\nGradient services add `viewProject` to every non-empty list of project permissions.\n\nServer-wide permissions can appear only in `permissions` for a key with no `projects` and `caches` entries. Use `createProject` only with an owner that can create projects. Use `readSuperuser` and `writeSuperuser` only with a superuser owner. The key can then use the owner's superuser permissions on GET, HEAD and OPTIONS requests, or on all other requests.",
     request_body = CreateApiKeyRequest,
     responses((status = OK, description = "New API key", body = String, content_type = "application/json"), WebError)
 )]
@@ -822,9 +823,6 @@ pub async fn post_keys(
     JsonBody(body): JsonBody<CreateApiKeyRequest>,
 ) -> WebResult<Json<BaseResponse<String>>> {
     let db = state.db();
-    if body.cache.is_some() && body.project.is_some() {
-        return Err(UserRefusal::PinToProjectAndCache.into());
-    }
     if body.expires_in_days == Some(0) {
         return Err(UserRefusal::ApiKeyExpiryShorterThanOneDay.into());
     }
@@ -842,21 +840,19 @@ pub async fn post_keys(
         .expires_in_days
         .map(|days| gradient_types::now() + Duration::days(days as i64));
 
-    let cache_pin = resolve_cache_pin(&db, &user, body.cache.clone()).await?;
-    let project_pin = resolve_project_pin(&db, user.id, body.project.clone()).await?;
-    let pin = ApiKeyPin::of_at_most_one_of_project_id_and_cache_id(project_pin, cache_pin)?;
-    let masks =
-        validate_api_key_permission_lists_against_pin_and_owner_grants_returning_stored_bitmasks(
-            &state.web_db,
-            state.config.permissions.create_project,
-            &user,
-            &pin,
-            &body.permissions,
-            &body.cache_permissions,
-        )
-        .await?;
+    let masks = check_key_permissions(
+        &db,
+        state.config.permissions.create_project,
+        &user,
+        &body.permissions,
+        &body.cache_permissions,
+        &body.projects,
+        &body.caches,
+    )
+    .await?;
 
     let allowed_ips = normalize_allowed_ips(body.allowed_ips.clone())?;
+    let targets = masks.targets.clone();
     let raw_key = generate_api_key();
     let api_key = MApi {
         id: ApiId::now_v7(),
@@ -866,10 +862,8 @@ pub async fn post_keys(
         last_used_at: *NULL_TIME,
         created_at: gradient_types::now(),
         expires_at,
-        permission: masks.project_and_server_permission_bitmask,
-        cache_permission: masks.cache_permission_bitmask,
-        project: project_pin,
-        cache: cache_pin,
+        permission: masks.all_projects,
+        cache_permission: masks.all_caches,
         allowed_ips,
         ..Default::default()
     };
@@ -881,7 +875,13 @@ pub async fn post_keys(
             gradient_db::users::VerifiedFactForSessionOrCredentialCreation::ExistingSignInSession(
                 session.id,
             ),
-            |tx| Box::pin(async move { gradient_db::rows::insert::<EApi, _>(tx, api_key).await }),
+            |tx| {
+                Box::pin(async move {
+                    let inserted = gradient_db::rows::insert::<EApi, _>(tx, api_key).await?;
+                    gradient_db::api_keys::replace_target_masks(tx, inserted.id, &targets).await?;
+                    Ok(inserted)
+                })
+            },
         )
         .await
         .map_err(|e| {
@@ -890,7 +890,7 @@ pub async fn post_keys(
             })
         })?;
 
-    audit.write(Action::ApiKeyCreate, EventOwner::default(), serde_json::json!({ "api_key_id": inserted.id.to_string(), "name": body.name, "expires_in_days": body.expires_in_days, "permissions_mask": masks.project_and_server_permission_bitmask, "cache_permissions_mask": masks.cache_permission_bitmask, "project_id": project_pin.map(|id| id.to_string()), "cache_id": cache_pin.map(|id| id.to_string()), }))
+    audit.write(Action::ApiKeyCreate, EventOwner::default(), serde_json::json!({ "api_key_id": inserted.id.to_string(), "name": body.name, "expires_in_days": body.expires_in_days, "permissions_mask": masks.all_projects, "cache_permissions_mask": masks.all_caches, "targets": audit_target_masks(&masks.targets), }))
     .await;
 
     Ok(Json(BaseResponse {
@@ -905,7 +905,7 @@ pub async fn post_keys(
     operation_id = "patchUserKey",
     tag = "user",
     summary = "Update an API key's configurable options",
-    description = "Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.",
+    description = "Edit the key name, permissions, project and cache entries and allowed IP addresses. The specified lists (`permissions`, `cache_permissions`, `projects`, `caches`) each replace the current list in full. Lists omitted by the request stay unchanged. The full result must pass a new check against the caller's current permissions. An edit with a permission outside the caller's current permissions cannot succeed. State-managed keys stay read-only. Calls with API key authentication can't reach this endpoint. Use a session.",
     params(("api_id" = ApiId, Path)),
     request_body = PatchApiKeyRequest,
     responses((status = OK, description = "Updated key", body = ApiKeyInfo), WebError)
@@ -928,8 +928,7 @@ pub async fn patch_key(
 
     let previous_mask = api_key.permission;
     let previous_cache_mask = api_key.cache_permission;
-    let previous_project = api_key.project;
-    let previous_cache = api_key.cache;
+    let previous_targets = gradient_db::api_keys::target_masks(&state.web_db, api_id).await?;
     let previous_name = api_key.name.clone();
     let mut active: AApi = api_key.into_active_model();
 
@@ -947,68 +946,56 @@ pub async fn patch_key(
         }
         active.name = Set(name);
     }
-    let new_project = match body.project.clone() {
-        Some(name) => resolve_project_pin(&db, user.id, name).await?,
-        None => previous_project,
-    };
-    let new_cache = match body.cache.clone() {
-        Some(name) => resolve_cache_pin(&db, &user, name).await?,
-        None => previous_cache,
-    };
-    let pin = ApiKeyPin::of_at_most_one_of_project_id_and_cache_id(new_project, new_cache)?;
     let mut new_mask = previous_mask;
     let mut new_cache_mask = previous_cache_mask;
+    let mut new_targets = previous_targets.clone();
     if body.permissions.is_some()
         || body.cache_permissions.is_some()
-        || body.project.is_some()
-        || body.cache.is_some()
+        || body.projects.is_some()
+        || body.caches.is_some()
     {
-        let permissions = body.permissions.unwrap_or_else(|| match pin {
-            ApiKeyPin::Cache(_) => Vec::new(),
-            _ => project_permission_mask_to_wire_names(previous_mask)
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        });
-        let cache_permissions = body.cache_permissions.unwrap_or_else(|| match pin {
-            ApiKeyPin::Project(_) => Vec::new(),
-            _ => cache_mask_to_wire(previous_cache_mask)
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
-        });
-        let masks =
-            validate_api_key_permission_lists_against_pin_and_owner_grants_returning_stored_bitmasks(
-                &state.web_db,
-                state.config.permissions.create_project,
-                &user,
-                &pin,
-                &permissions,
-                &cache_permissions,
-            )
-            .await?;
-        new_mask = masks.project_and_server_permission_bitmask;
-        new_cache_mask = masks.cache_permission_bitmask;
+        let names =
+            ApiKeyProjectCacheNames::of(&state.web_db, std::iter::once(&previous_targets)).await?;
+        let masks = check_key_permissions(
+            &db,
+            state.config.permissions.create_project,
+            &user,
+            &body.permissions.unwrap_or_else(|| {
+                wire_names(project_permission_mask_to_wire_names(previous_mask))
+            }),
+            &body
+                .cache_permissions
+                .unwrap_or_else(|| wire_names(cache_mask_to_wire(previous_cache_mask))),
+            &body
+                .projects
+                .unwrap_or_else(|| names.to_project_permissions(&previous_targets)),
+            &body
+                .caches
+                .unwrap_or_else(|| names.to_cache_permission_entries(&previous_targets)),
+        )
+        .await?;
+        new_mask = masks.all_projects;
+        new_cache_mask = masks.all_caches;
+        new_targets = masks.targets;
     }
-    active.project = Set(new_project);
-    active.cache = Set(new_cache);
     active.permission = Set(new_mask);
     active.cache_permission = Set(new_cache_mask);
     if let Some(canon) = normalize_allowed_ips(body.allowed_ips)? {
         active.allowed_ips = Set(if canon.is_empty() { None } else { Some(canon) });
     }
 
-    let updated = gradient_db::rows::update::<EApi, _>(&state.web_db, active)
+    let tx = state.web_db.inner().begin().await?;
+    let updated = gradient_db::rows::update::<EApi, _>(&tx, active)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::ApiKeyName))?;
+    gradient_db::api_keys::replace_target_masks(&tx, api_id, &new_targets).await?;
+    tx.commit().await?;
 
-    audit.write(Action::ApiKeyUpdate, EventOwner::default(), serde_json::json!({ "api_key_id": api_id.to_string(), "previous_name": previous_name, "new_name": updated.name, "previous_permissions_mask": previous_mask, "new_permissions_mask": new_mask, "previous_cache_permissions_mask": previous_cache_mask, "new_cache_permissions_mask": new_cache_mask, "previous_project_id": previous_project.map(|i| i.to_string()), "new_project_id": new_project.map(|i| i.to_string()), "previous_cache_id": previous_cache.map(|i| i.to_string()), "new_cache_id": new_cache.map(|i| i.to_string()), }))
+    audit.write(Action::ApiKeyUpdate, EventOwner::default(), serde_json::json!({ "api_key_id": api_id.to_string(), "previous_name": previous_name, "new_name": updated.name, "previous_permissions_mask": previous_mask, "new_permissions_mask": new_mask, "previous_cache_permissions_mask": previous_cache_mask, "new_cache_permissions_mask": new_cache_mask, "previous_targets": audit_target_masks(&previous_targets), "new_targets": audit_target_masks(&new_targets), }))
     .await;
 
-    let pins = PinNames::of(&state.web_db, std::slice::from_ref(&updated)).await?;
-    Ok(ok_json(api_key_info_from_api_key_row_and_pinned_names(
-        updated, &pins,
-    )))
+    let names = ApiKeyProjectCacheNames::of(&state.web_db, std::iter::once(&new_targets)).await?;
+    Ok(ok_json(build_api_key_info(updated, &new_targets, &names)))
 }
 
 #[utoipa::path(
@@ -1101,7 +1088,7 @@ pub async fn post_key_revoke(
     operation_id = "regenerateUserKey",
     tag = "user",
     summary = "Regenerate an API key",
-    description = "Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the ``GRAD`` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.",
+    description = "Replace the key secret. The name, permissions, project and cache entries, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the `GRAD` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.",
     params(("api_id" = ApiId, Path)),
     responses((status = OK, description = "New API key", body = String, content_type = "application/json"), WebError)
 )]
@@ -1408,32 +1395,30 @@ pub async fn patch_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{PinNames, api_key_info_from_api_key_row_and_pinned_names, is_version};
+    use super::{ApiKeyProjectCacheNames, ApiKeyTargetMasks, build_api_key_info, is_version};
     use gradient_types::permissions::{CachePermission, cache_mask_from};
     use gradient_types::{CacheId, MApi};
 
     #[test]
-    fn a_cache_pinned_key_lists_its_cache_and_cache_permissions() {
+    fn a_key_with_a_cache_entry_lists_the_cache_and_its_permissions() {
         let cache = CacheId::now_v7();
-        let key = MApi {
-            cache_permission: cache_mask_from(&[
-                CachePermission::ViewCache,
-                CachePermission::WriteStore,
-            ]),
-            cache: Some(cache),
-            ..Default::default()
-        };
-        let pins = PinNames {
+        let mut targets = ApiKeyTargetMasks::default();
+        targets.caches.insert(
+            cache,
+            cache_mask_from(&[CachePermission::ViewCache, CachePermission::WriteStore]),
+        );
+        let names = ApiKeyProjectCacheNames {
             projects: Default::default(),
             caches: [(cache, "nix-cache".to_string())].into(),
         };
 
-        let info = api_key_info_from_api_key_row_and_pinned_names(key, &pins);
+        let info = build_api_key_info(MApi::default(), &targets, &names);
 
-        assert_eq!(info.cache.as_deref(), Some("nix-cache"));
-        assert_eq!(info.project, None);
+        assert_eq!(info.caches.len(), 1);
+        assert_eq!(info.caches[0].cache, "nix-cache");
+        assert_eq!(info.caches[0].permissions, ["viewCache", "writeStore"]);
+        assert!(info.projects.is_empty());
         assert!(info.permissions.is_empty());
-        assert_eq!(info.cache_permissions, ["viewCache", "writeStore"]);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use gradient_entity::team_user::{TeamMemberSource, TeamRole};
 use gradient_types::actions::{ActionConfig, ActionType};
 use gradient_types::git_host::GitHostConnectionOwner;
 use gradient_types::permissions::{
-    cache_mask_to_vec, is_builtin_cache_role, is_builtin_role, mask_to_vec,
+    PermissionMask, cache_mask_to_vec, is_builtin_cache_role, is_builtin_role, mask_to_vec,
 };
 use gradient_types::triggers::TriggerConfig;
 use gradient_util::http_base_url::upstream_cache_url_for_display_without_username_password_query_and_fragment;
@@ -60,6 +60,11 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     let roles = gradient_entity::role::Entity::find().all(db).await?;
     let cache_roles = gradient_entity::cache_role::Entity::find().all(db).await?;
     let api_keys = gradient_entity::api::Entity::find().all(db).await?;
+    let mut api_key_targets = gradient_db::api_keys::target_masks_of(
+        db,
+        &api_keys.iter().map(|k| k.id).collect::<Vec<_>>(),
+    )
+    .await?;
     let registrations = gradient_entity::worker_registration::Entity::find()
         .filter(gradient_entity::worker_registration::Column::GradientCi.eq(false))
         .all(db)
@@ -336,24 +341,32 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     }
 
     for k in &api_keys {
-        if k.revoked_at.is_some() || k.cache.is_some() {
+        if k.revoked_at.is_some() {
             continue;
         }
+        let targets = api_key_targets.remove(&k.id).unwrap_or_default();
         config.api_keys.insert(
             k.name.clone(),
             StateApiKey {
                 name: k.name.clone(),
                 key_file: String::new(),
                 owned_by: name_or_blank(&username, k.owned_by),
-                permissions: mask_to_vec(k.permission)
+                permissions: permission_wire_names(k.permission),
+                cache_permissions: cache_permission_wire_names(k.cache_permission),
+                projects: targets
+                    .projects
                     .into_iter()
-                    .map(|p| p.as_wire_name().to_string())
+                    .filter_map(|(id, mask)| {
+                        Some((project_name.get(&id)?.clone(), permission_wire_names(mask)))
+                    })
                     .collect(),
-                cache_permissions: cache_mask_to_vec(k.cache_permission)
+                caches: targets
+                    .caches
                     .into_iter()
-                    .map(|p| p.as_wire_name().to_string())
+                    .filter_map(|(id, mask)| {
+                        Some((cache_name.get(&id)?.clone(), cache_permission_wire_names(mask)))
+                    })
                     .collect(),
-                project: k.project.and_then(|id| project_name.get(&id).cloned()),
             },
         );
     }
@@ -447,6 +460,20 @@ fn build_exported_git_host_connection_label(owner: &GitHostConnectionOwner, name
             format!("{owner}-{name}")
         }
     }
+}
+
+fn permission_wire_names(mask: PermissionMask) -> Vec<String> {
+    mask_to_vec(mask)
+        .into_iter()
+        .map(|p| p.as_wire_name().to_string())
+        .collect()
+}
+
+fn cache_permission_wire_names(mask: PermissionMask) -> Vec<String> {
+    cache_mask_to_vec(mask)
+        .into_iter()
+        .map(|p| p.as_wire_name().to_string())
+        .collect()
 }
 
 fn export_project(

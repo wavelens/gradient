@@ -83,7 +83,7 @@ fn connector_client_for_wiremock_with_bearer_token(server: &MockServer) -> Clien
 fn one_api_key_info_response_json() -> serde_json::Value {
     json!({
         "id": "00000000-0000-0000-0000-000000000001", "name": "ci", "managed": false, "permissions": ["viewProject"],
-        "cache_permissions": [],
+        "cache_permissions": [], "projects": [], "caches": [],
         "created_at": "2026-01-01T00:00:00", "allowed_ips": []
     })
 }
@@ -149,8 +149,8 @@ async fn create_key_returns_the_token_string() {
             permissions: vec!["viewProject".into()],
             cache_permissions: Vec::new(),
             expires_in_days: None,
-            project: None,
-            cache: None,
+            projects: Vec::new(),
+            caches: Vec::new(),
             allowed_ips: None,
         })
         .await
@@ -178,8 +178,8 @@ async fn create_api_key_forbidden_with_cli_auth_needs_browser_session_returns_co
             permissions: vec!["viewProject".into()],
             cache_permissions: Vec::new(),
             expires_in_days: None,
-            project: None,
-            cache: None,
+            projects: Vec::new(),
+            caches: Vec::new(),
             allowed_ips: None,
         })
         .await;
@@ -215,8 +215,8 @@ async fn edit_api_key_patches_by_id() {
                 name: Some("deploy".into()),
                 permissions: None,
                 cache_permissions: None,
-                project: None,
-                cache: None,
+                projects: None,
+                caches: None,
                 allowed_ips: None,
             },
         )

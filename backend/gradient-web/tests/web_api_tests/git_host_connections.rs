@@ -1756,10 +1756,11 @@ async fn an_api_key_pinned_to_a_project_reads_only_that_project_on_a_shared_conn
     .await
     .unwrap();
     let raw = "p".repeat(64);
+    let api = ApiId::now_v7();
     gradient_db::rows::insert::<gradient_entity::api::Entity, _>(
         &conn,
         gradient_entity::api::Model {
-            id: ApiId::now_v7(),
+            id: api,
             owned_by: user_id(),
             name: "pinned".into(),
             key: Sha256::digest(raw.as_bytes())
@@ -1768,13 +1769,23 @@ async fn an_api_key_pinned_to_a_project_reads_only_that_project_on_a_shared_conn
                 .collect(),
             last_used_at: test_date(),
             created_at: test_date(),
-            permission: gradient_types::permissions::admin_mask(),
-            project: Some(project_id()),
+            permission: 0,
             ..Default::default()
         },
     )
     .await
     .unwrap();
+    for row in gradient_test_support::web::api_key_project_permission_rows(
+        api,
+        Some(project_id()),
+        gradient_types::permissions::admin_mask(),
+    ) {
+        gradient_db::rows::insert::<gradient_entity::api_key_project_cache_permission::Entity, _>(
+            &conn, row,
+        )
+        .await
+        .unwrap();
+    }
     let get = |path: String, auth: String| {
         let request = s.server.get(&path).add_header("authorization", auth);
         async move {

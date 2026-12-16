@@ -192,15 +192,15 @@ pub fn public_or(visible: Option<Condition>) -> Condition {
 
 pub fn subscribed_binary_caches_of_projects_visible_to_user(
     user: UserId,
-    project: Option<ProjectId>,
+    api_key_projects: Option<Vec<ProjectId>>,
 ) -> Condition {
     let mut reachable_projects = Query::select()
         .column(CProjectAccess::Project)
         .from(gradient_entity::project_access::Entity)
         .and_where(CProjectAccess::User.eq(user))
         .to_owned();
-    if let Some(project) = project {
-        reachable_projects.and_where(CProjectAccess::Project.eq(project));
+    if let Some(projects) = api_key_projects {
+        reachable_projects.and_where(CProjectAccess::Project.is_in(projects));
     }
     let subscribed = Query::select()
         .column(CProjectCache::Cache)

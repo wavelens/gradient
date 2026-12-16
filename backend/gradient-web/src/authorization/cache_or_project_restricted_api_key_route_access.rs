@@ -36,7 +36,7 @@ pub(crate) fn api_key_cache_scope_allows_route(matched_path: &str) -> Result<(),
     if is_under(route, CACHE_KEY_PREFIX) || CACHE_KEY_ROUTES.contains(&route) {
         Ok(())
     } else {
-        Err(AccessRefusal::CachePinnedKeyOnEndpoint)
+        Err(AccessRefusal::CacheOnlyKeyOnProject)
     }
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn reject_api_key_for_route_reading_all_projects(
         .iter()
         .any(|prefix| is_under(route, prefix))
     {
-        Err(AccessRefusal::ProjectPinnedKeyOnAllProjectsEndpoint)
+        Err(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)
     } else {
         Ok(())
     }
@@ -65,14 +65,14 @@ pub(crate) fn refuse_request_outside_api_key_scope(
         .extensions
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    if key.cache_pin.is_some() {
+    if key.only_cache_permissions() {
         api_key_cache_scope_allows_route(
-            matched_path.ok_or(AccessRefusal::CachePinnedKeyOnEndpoint)?,
+            matched_path.ok_or(AccessRefusal::CacheOnlyKeyOnProject)?,
         )?;
     }
-    if key.project.is_some() {
+    if !key.reaches_all_projects() {
         reject_api_key_for_route_reading_all_projects(
-            matched_path.ok_or(AccessRefusal::ProjectPinnedKeyOnAllProjectsEndpoint)?,
+            matched_path.ok_or(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)?,
         )?;
     }
     Ok(())
@@ -109,7 +109,7 @@ mod tests {
             assert!(
                 matches!(
                     api_key_cache_scope_allows_route(path),
-                    Err(AccessRefusal::CachePinnedKeyOnEndpoint)
+                    Err(AccessRefusal::CacheOnlyKeyOnProject)
                 ),
                 "{path}"
             );
@@ -131,7 +131,7 @@ mod tests {
             assert!(
                 matches!(
                     reject_api_key_for_route_reading_all_projects(path),
-                    Err(AccessRefusal::ProjectPinnedKeyOnAllProjectsEndpoint)
+                    Err(AccessRefusal::KeyLimitedToProjectsOnAllProjectsEndpoint)
                 ),
                 "{path}"
             );

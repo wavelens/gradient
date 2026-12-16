@@ -16,7 +16,7 @@ Open **Settings** from the header.
 | Page | Content | Actions |
 |---|---|---|
 | Profile | Username, full name, email | Edit fields. Choose a theme under **Appearance**. **Delete Account** |
-| API Keys | Key, its scope and the names of all permissions. The projects and caches that the key can access, the API base URL and an example for `curl` appear in **Access**. Only the Any project scope can provide **Create projects**. A key pinned to a project cannot grant permissions that the owner does not have in that project. | **New API Key**, **Access**, edit, revoke, delete |
+| API Keys | The key, its permissions for all projects and caches and the entries of those projects and caches. The projects and caches that the key can access, the base URL for the API and an example of `curl` appear in **Access**. Only a key with no entries for a project or cache can provide **Create projects**. Keys cannot grant permissions that owners do not have on a project or cache. | **New API Key**, **Access**, edit, revoke, delete |
 | Sessions | All devices currently signed in | **Revoke** a single session |
 
 The theme choice (**System**, **Light**, **Dark**) lives in the browser, not in the account.

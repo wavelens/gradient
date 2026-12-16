@@ -538,11 +538,6 @@ pub async fn get_subscribable_caches(
         .await?
         .into_iter()
         .filter(|cache| !taken.contains(&cache.id))
-        .filter(|cache| {
-            api_key
-                .as_ref()
-                .is_none_or(|k| k.cache_pin.is_none_or(|pin| pin == cache.id))
-        })
         .collect();
     let teams: HashMap<TeamId, MTeam> = by_ids::<ETeam, _>(
         &db.web_db,

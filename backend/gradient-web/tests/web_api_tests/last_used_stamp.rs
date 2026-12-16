@@ -50,9 +50,15 @@ async fn one_api_key_is_stamped_once_per_interval() {
     let key = api_key(&raw);
     let db = mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_query_results([vec![key.clone()]])
         .append_query_results([vec![user()]])
         .append_query_results([vec![key.clone()]])
+        .append_query_results([Vec::<
+            gradient_entity::api_key_project_cache_permission::Model,
+        >::new()])
         .append_query_results([vec![user()]])
         .into_connection();
     let server = make_test_server(db);

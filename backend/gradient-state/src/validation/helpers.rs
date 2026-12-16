@@ -85,6 +85,10 @@ impl<'a> EntityLookup<'a> {
         self.config.projects.contains_key(name)
     }
 
+    pub(super) fn cache_exists(&self, name: &str) -> bool {
+        self.config.caches.contains_key(name)
+    }
+
     pub(super) fn team_exists(&self, name: &str) -> bool {
         self.config.teams.contains_key(name)
     }

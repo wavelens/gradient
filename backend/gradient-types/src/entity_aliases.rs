@@ -31,6 +31,7 @@ pub type ListResponse = Vec<ListItem>;
 
 pub type EAdminTask = admin_task::Entity;
 pub type EApi = api::Entity;
+pub type EApiKeyProjectCachePermission = api_key_project_cache_permission::Entity;
 pub type EAuditLog = audit_log::Entity;
 pub type EBuildAttempt = build_attempt::Entity;
 pub type EBuildJob = build_job::Entity;
@@ -125,6 +126,7 @@ pub type EWorkerRegistration = worker_registration::Entity;
 
 pub type MAdminTask = admin_task::Model;
 pub type MApi = api::Model;
+pub type MApiKeyProjectCachePermission = api_key_project_cache_permission::Model;
 pub type MAuditLog = audit_log::Model;
 pub type MBuildAttempt = build_attempt::Model;
 pub type MBuildJob = build_job::Model;
@@ -222,6 +224,7 @@ pub type MWorkerRegistration = worker_registration::Model;
 
 pub type AAdminTask = admin_task::ActiveModel;
 pub type AApi = api::ActiveModel;
+pub type AApiKeyProjectCachePermission = api_key_project_cache_permission::ActiveModel;
 pub type AAuditLog = audit_log::ActiveModel;
 pub type ABuildJob = build_job::ActiveModel;
 pub type ABuildProduct = build_product::ActiveModel;
@@ -311,6 +314,7 @@ pub type AWorkerRegistration = worker_registration::ActiveModel;
 
 pub type CAdminTask = admin_task::Column;
 pub type CApi = api::Column;
+pub type CApiKeyProjectCachePermission = api_key_project_cache_permission::Column;
 pub type CAuditLog = audit_log::Column;
 pub type CBuildAttempt = build_attempt::Column;
 pub type CBuildJob = build_job::Column;

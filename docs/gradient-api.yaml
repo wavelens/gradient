@@ -15339,7 +15339,20 @@ paths:
       tags:
       - user
       summary: Create API key
-      description: 'Create a new API key. The caller can get the full key (with the `GRAD` prefix) once. A second request can''t retrieve that key. Use this value as `Authorization: Bearer GRAD<key>`. Pass `expires_in_days` to expire the key automatically. Omit this field to create a key with no expiry. Project and server-wide permissions go in `permissions`. Cache permissions go in `cache_permissions`. A key pinned to a project can hold only `permissions`. A key pinned to a cache can hold only `cache_permissions`. An unpinned key can hold both. No key can exceed the permissions of its owner. A key pinned to a project or cache can grant only the caller''s permissions at that location. A caller in a project subscribed to a cache is a read-only member of that cache. That caller can create a read-only key for the cache. Grant `viewProject` to all keys with project permissions. Use `createProject` only for unpinned keys with an owner who can create projects. Only unpinned keys with a superuser owner use `readSuperuser` and `writeSuperuser`. The first can let the key use the owner''s superuser permissions on GET, HEAD, and OPTIONS requests. The second can let the key use those permissions on all other requests.'
+      description: |-
+        Create a new API key. Successful calls return the full key with the `GRAD` prefix once. Later requests don't return the key. Use this value as `Authorization: Bearer GRAD<key>`.
+
+        Use `expires_in_days` to expire the key automatically. Omit the field for a key with no expiry. Use `permissions` for all projects of the owner. Use `cache_permissions` for all caches that grant the owner a role.
+
+        Use `projects` and `caches` to grant permissions on a single project and cache, with `project` or `cache` as the project or cache name. Each entry can appear at most once.
+
+        A key with only `caches` entries can't use project routes. A key can't exceed the owner's permissions in any project or cache.
+
+        Members of a project with a cache subscription can read that cache and create a read-only key for that cache.
+
+        Gradient services add `viewProject` to every non-empty list of project permissions.
+
+        Server-wide permissions can appear only in `permissions` for a key with no `projects` and `caches` entries. Use `createProject` only with an owner that can create projects. Use `readSuperuser` and `writeSuperuser` only with a superuser owner. The key can then use the owner's superuser permissions on GET, HEAD and OPTIONS requests, or on all other requests.
       operationId: createUserKey
       requestBody:
         content:
@@ -15430,7 +15443,7 @@ paths:
       tags:
       - user
       summary: Update an API key's configurable options
-      description: Edit key name, permissions and pins in place. New `permissions` and `cache_permissions` lists replace existing lists completely. Omitted lists stay unchanged. Pin changes to cache clear project permissions. Pin changes to project clear cache permissions. A key can't set pins to both project and cache. A pinned key can keep only a subset of caller permissions for that project or cache. State-managed keys stay read-only. Calls that use API key auth can't reach this endpoint. Use a session instead.
+      description: Edit the key name, permissions, project and cache entries and allowed IP addresses. The specified lists (`permissions`, `cache_permissions`, `projects`, `caches`) each replace the current list in full. Lists omitted by the request stay unchanged. The full result must pass a new check against the caller's current permissions. An edit with a permission outside the caller's current permissions cannot succeed. State-managed keys stay read-only. Calls with API key authentication can't reach this endpoint. Use a session.
       operationId: patchUserKey
       parameters:
       - name: api_id
@@ -15468,7 +15481,7 @@ paths:
       tags:
       - user
       summary: List what an API key can reach
-      description: Projects and caches that the API key can access appear in the list, with the key permissions for each resource. Unpinned keys with cache permissions list all caches that include a role for the owner. Key permissions cannot exceed the current roles of the owner. Changes to the owner roles can change the list. `create_project` is true if the key can call `PUT /projects`. All keys can still read public projects and public caches. These items don't appear in the list.
+      description: The projects and caches that an API key can access and the key's permissions on each. Keys with `permissions` list all projects of their owner. Keys with `cache_permissions` list all caches with a role for the owner. Entries in `projects` and `caches` add one project and one cache. Key permissions can't exceed the current roles of the owner. A change to the owner's roles can change the list. `create_project` is true when the key can call `PUT /projects`. All keys can still read public projects and public caches. Those items don't appear in the list.
       operationId: getUserKeyReach
       parameters:
       - name: api_id
@@ -15500,7 +15513,7 @@ paths:
       tags:
       - user
       summary: Regenerate an API key
-      description: Replace the key secret. The name, permissions, pins, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the ``GRAD`` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.
+      description: Replace the key secret. The name, permissions, project and cache entries, allowed IPs and expiry stay the same. Requests with the old secret fail right away. Clients receive the new full key (with the `GRAD` prefix) one time. Requests to regenerate revoked keys, expired keys or state-managed keys fail. Calls that use API key authentication cannot reach this endpoint. Use a session instead.
       operationId: regenerateUserKey
       parameters:
       - name: api_id
@@ -17719,6 +17732,18 @@ components:
     ApiId:
       type: string
       format: uuid
+    ApiKeyCachePermission:
+      type: object
+      required:
+      - cache
+      - permissions
+      properties:
+        cache:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
     ApiKeyInfo:
       type: object
       required:
@@ -17727,6 +17752,8 @@ components:
       - managed
       - permissions
       - cache_permissions
+      - projects
+      - caches
       - created_at
       - allowed_ips
       properties:
@@ -17744,14 +17771,14 @@ components:
           type: array
           items:
             type: string
-        project:
-          type:
-          - string
-          - 'null'
-        cache:
-          type:
-          - string
-          - 'null'
+        projects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectPermissions'
+        caches:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKeyCachePermission'
         created_at:
           type: string
         last_used_at:
@@ -19662,20 +19689,21 @@ components:
           type: array
           items:
             type: string
-        project:
-          type:
-          - string
-          - 'null'
-        cache:
-          type:
-          - string
-          - 'null'
+        projects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectPermissions'
+        caches:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKeyCachePermission'
         allowed_ips:
           type:
           - array
           - 'null'
           items:
             type: string
+      additionalProperties: false
     CreateFlakeInputOverrideRequest:
       type: object
       required:
@@ -24207,21 +24235,25 @@ components:
           - 'null'
           items:
             type: string
-        project:
+        projects:
           type:
-          - string
+          - array
           - 'null'
-          description: An omitted field leaves the pin unchanged. A name pins the key and JSON null unpins it.
-        cache:
+          items:
+            $ref: '#/components/schemas/ProjectPermissions'
+        caches:
           type:
-          - string
+          - array
           - 'null'
+          items:
+            $ref: '#/components/schemas/ApiKeyCachePermission'
         allowed_ips:
           type:
           - array
           - 'null'
           items:
             type: string
+      additionalProperties: false
     PatchCacheGrantRequest:
       type: object
       required:
@@ -24924,6 +24956,18 @@ components:
         created_at:
           type: string
           format: date-time
+    ProjectPermissions:
+      type: object
+      required:
+      - project
+      - permissions
+      properties:
+        project:
+          type: string
+        permissions:
+          type: array
+          items:
+            type: string
     ProjectReadinessResponse:
       type: object
       required:

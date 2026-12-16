@@ -14,6 +14,7 @@ use gradient_types::permissions::{
     CachePermission, Permission, PermissionMask, cache_mask_from, mask_from,
     mask_with_view_project_permission, superuser_permissions_mask,
 };
+use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_types::*;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
 use std::collections::HashMap;
@@ -25,6 +26,7 @@ impl<'a> StateApplicator<'a> {
     ) -> Result<(), DynError> {
         let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
         let project_lookup = self.project_lookup().await?;
+        let cache_lookup = self.cache_lookup().await?;
         let now = now();
 
         for state_api_key in state_api_keys.values() {
@@ -35,25 +37,16 @@ impl<'a> StateApplicator<'a> {
                 continue;
             };
 
-            let mask = project_permission_bitmask_from_wire_names(state_api_key)?;
-            let cache_mask = parse_cache_permission_names_to_bitmask(state_api_key)?;
-            if mask == 0 && cache_mask == 0 {
+            let mask = project_permission_bitmask_from_wire_names(state_api_key, &state_api_key.permissions)?;
+            let cache_mask = parse_cache_permission_names_to_bitmask(state_api_key, &state_api_key.cache_permissions)?;
+            let targets = target_masks_from_entries(state_api_key, &project_lookup, &cache_lookup)?;
+            if mask == 0 && cache_mask == 0 && targets.is_empty() {
                 return Err(format!(
                     "Declare at least one permission or cache permission for API key '{}'.",
                     state_api_key.name
                 )
                 .into());
             }
-
-            let pinned_project = match &state_api_key.project {
-                None => None,
-                Some(name) => Some(project_lookup.get(name).copied().ok_or_else(|| {
-                    format!(
-                        "Project '{}' referenced by API key '{}' not found",
-                        name, state_api_key.name
-                    )
-                })?),
-            };
 
             let (key_value, key_path) = read_credential(
                 self.credentials_dir,
@@ -81,8 +74,8 @@ impl<'a> StateApplicator<'a> {
                 api_key.managed = Set(true);
                 api_key.permission = Set(mask);
                 api_key.cache_permission = Set(cache_mask);
-                api_key.project = Set(pinned_project);
-                api_key.update(self.db).await?;
+                let api_key = api_key.update(self.db).await?;
+                gradient_db::api_keys::replace_target_masks(self.db, api_key.id, &targets).await?;
                 tracing::info!(name = %state_api_key.name, "Updated managed API key");
             } else {
                 let api_key_model = api::Model {
@@ -95,12 +88,12 @@ impl<'a> StateApplicator<'a> {
                     managed: true,
                     permission: mask,
                     cache_permission: cache_mask,
-                    project: pinned_project,
                     ..Default::default()
                 }
                 .into_active_model();
 
-                api_key_model.insert(self.db).await?;
+                let api_key = api_key_model.insert(self.db).await?;
+                gradient_db::api_keys::replace_target_masks(self.db, api_key.id, &targets).await?;
                 tracing::info!(name = %state_api_key.name, "Created managed API key");
             }
         }
@@ -122,11 +115,46 @@ fn warn_if_declared_permissions_remove_use_superuser_rights(
     }
 }
 
+fn target_masks_from_entries(
+    state_api_key: &StateApiKey,
+    project_lookup: &HashMap<String, ProjectId>,
+    cache_lookup: &HashMap<String, CacheId>,
+) -> Result<ApiKeyTargetMasks, DynError> {
+    let mut targets = ApiKeyTargetMasks::default();
+    for (name, permissions) in &state_api_key.projects {
+        let project = lookup_entry_target(state_api_key, "Project", project_lookup, name)?;
+        let mask = project_permission_bitmask_from_wire_names(state_api_key, permissions)?;
+        targets.projects.insert(project, mask);
+    }
+    for (name, permissions) in &state_api_key.caches {
+        let cache = lookup_entry_target(state_api_key, "Cache", cache_lookup, name)?;
+        let mask = parse_cache_permission_names_to_bitmask(state_api_key, permissions)?;
+        targets.caches.insert(cache, mask);
+    }
+    Ok(targets)
+}
+
+fn lookup_entry_target<T: Copy>(
+    state_api_key: &StateApiKey,
+    kind: &str,
+    lookup: &HashMap<String, T>,
+    name: &str,
+) -> Result<T, DynError> {
+    lookup.get(name).copied().ok_or_else(|| {
+        format!(
+            "{} '{}' referenced by API key '{}' not found",
+            kind, name, state_api_key.name
+        )
+        .into()
+    })
+}
+
 fn project_permission_bitmask_from_wire_names(
     state_api_key: &StateApiKey,
+    wires: &[String],
 ) -> Result<PermissionMask, DynError> {
-    let mut perms = Vec::with_capacity(state_api_key.permissions.len());
-    for wire in &state_api_key.permissions {
+    let mut perms = Vec::with_capacity(wires.len());
+    for wire in wires {
         perms.push(Permission::from_wire_name(wire).ok_or_else(|| {
             format!(
                 "API key '{}' references unknown permission '{}'",
@@ -143,9 +171,10 @@ fn project_permission_bitmask_from_wire_names(
 
 fn parse_cache_permission_names_to_bitmask(
     state_api_key: &StateApiKey,
+    wires: &[String],
 ) -> Result<PermissionMask, DynError> {
-    let mut perms = Vec::with_capacity(state_api_key.cache_permissions.len());
-    for wire in &state_api_key.cache_permissions {
+    let mut perms = Vec::with_capacity(wires.len());
+    for wire in wires {
         perms.push(CachePermission::from_wire_name(wire).ok_or_else(|| {
             format!(
                 "API key '{}' references unknown cache permission '{}'",
@@ -201,7 +230,8 @@ mod tests {
                     owned_by: owner.username.clone(),
                     permissions: Vec::new(),
                     cache_permissions: vec!["readStore".into(), "writeStore".into()],
-                    project: None,
+                    projects: Default::default(),
+                    caches: Default::default(),
                 },
             )]))
             .await;
@@ -219,6 +249,85 @@ mod tests {
         assert_eq!(
             key.cache_permission,
             cache_mask_from(&[CachePermission::ReadStore, CachePermission::WriteStore])
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn state_api_key_project_and_cache_entries_are_provisioned_as_target_masks() {
+        let db = TestDatabase::create().await;
+        let connection = db.connection();
+        let owner = MUser {
+            account_origin: AccountOrigin::DeclaredInStateFile,
+            managed: true,
+            ..rows::user()
+        }
+        .into_active_model()
+        .insert(&connection)
+        .await
+        .unwrap();
+        let project = rows::project()
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        let cache = rows::cache()
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        let credentials_dir =
+            std::env::temp_dir().join(format!("gradient-state-{}", ApiId::now_v7()));
+        std::fs::create_dir_all(&credentials_dir).unwrap();
+        std::fs::write(
+            credentials_dir.join("gradient_api_ci_key"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .unwrap();
+        let transaction = sea_orm::TransactionTrait::begin(&connection).await.unwrap();
+        let app = StateApplicator {
+            db: &transaction,
+            crypt_secret_file: "",
+            credentials_dir: &credentials_dir,
+            email_enabled: false,
+            user_url_destination_allowlist: &Default::default(),
+        };
+
+        let applied = app
+            .apply_api_keys(&HashMap::from([(
+                "ci".to_string(),
+                StateApiKey {
+                    name: "ci".into(),
+                    key_file: String::new(),
+                    owned_by: owner.username.clone(),
+                    permissions: Vec::new(),
+                    cache_permissions: Vec::new(),
+                    projects: [(project.name.clone(), vec!["triggerEvaluation".into()])].into(),
+                    caches: [(cache.name.clone(), vec!["readStore".into()])].into(),
+                },
+            )]))
+            .await;
+        std::fs::remove_dir_all(&credentials_dir).unwrap();
+        applied.unwrap();
+        transaction.commit().await.unwrap();
+
+        let key = db
+            .rows::<api::Entity>()
+            .await
+            .into_iter()
+            .find(|key| key.name == "ci")
+            .expect("the declared key is written");
+        let targets = gradient_db::api_keys::target_masks(&connection, key.id)
+            .await
+            .unwrap();
+        assert_eq!((key.permission, key.cache_permission), (0, 0));
+        assert_eq!(
+            targets.projects.get(&project.id).copied(),
+            Some(mask_from(&[Permission::ViewProject, Permission::TriggerEvaluation]))
+        );
+        assert_eq!(
+            targets.caches.get(&cache.id).copied(),
+            Some(cache_mask_from(&[CachePermission::ReadStore]))
         );
         db.finish().await;
     }

@@ -8,7 +8,7 @@ use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ApiId, CacheId, ProjectId, UserId};
+use crate::ids::{ApiId, UserId};
 
 #[derive(Clone, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "api")]
@@ -25,8 +25,6 @@ pub struct Model {
     pub revoked_at: Option<NaiveDateTime>,
     pub permission: i64,
     pub cache_permission: i64,
-    pub project: Option<ProjectId>,
-    pub cache: Option<CacheId>,
     /// Source CIDRs allowed to present this key. `None` or an empty list is allowing any source.
     #[sea_orm(column_type = "Array(std::sync::Arc::new(ColumnType::Text))", nullable)]
     pub allowed_ips: Option<Vec<String>>,
@@ -40,22 +38,6 @@ pub enum Relation {
         to = "super::user::Column::Id"
     )]
     OwnedBy,
-    #[sea_orm(
-        belongs_to = "super::project::Entity",
-        from = "Column::Project",
-        to = "super::project::Column::Id",
-        on_delete = "SetNull",
-        on_update = "Cascade"
-    )]
-    Project,
-    #[sea_orm(
-        belongs_to = "super::cache::Entity",
-        from = "Column::Cache",
-        to = "super::cache::Column::Id",
-        on_delete = "Cascade",
-        on_update = "Cascade"
-    )]
-    Cache,
 }
 
 impl Model {
@@ -78,8 +60,6 @@ impl std::fmt::Debug for Model {
             .field("revoked_at", &self.revoked_at)
             .field("permission", &self.permission)
             .field("cache_permission", &self.cache_permission)
-            .field("project", &self.project)
-            .field("cache", &self.cache)
             .field("allowed_ips", &self.allowed_ips)
             .finish()
     }

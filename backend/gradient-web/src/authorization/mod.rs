@@ -18,8 +18,8 @@ mod scim;
 mod websocket_credential_recheck;
 
 pub use self::api_key::{
-    ApiKeyContext, DecodedRequest, JobPrincipal, JobTokenTaskAndExecJobIds, MaybeApiKey, Principal,
-    RateLimitBucketOwner,
+    ApiKeyContext, ApiKeyTargetMasks, DecodedRequest, JobPrincipal, JobTokenTaskAndExecJobIds,
+    MaybeApiKey, Principal, RateLimitBucketOwner,
 };
 pub(crate) use self::basic_auth::try_authenticate_basic;
 pub use self::external_login::{PasswordLogin, sign_in_external};

@@ -13,6 +13,7 @@ use gradient_entity::{api, ids::*};
 use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::{all_statements, mock_db};
 use gradient_fixtures::rows::user;
+use gradient_test_support::web::api_key_project_permission_rows;
 use gradient_test_support::web::make_test_server;
 use gradient_types::permissions::{Permission, mask_from};
 use sea_orm::{DatabaseConnection, MockExecResult};
@@ -47,12 +48,14 @@ fn connection_with_project_pinned_key(raw: &str) -> DatabaseConnection {
         key: hash_api_key(raw),
         last_used_at: now,
         created_at: now,
-        permission: mask_from(Permission::ALL),
-        project: Some(pinned_project()),
+        permission: 0,
         ..Default::default()
     };
+    let rows =
+        api_key_project_permission_rows(key.id, Some(pinned_project()), mask_from(Permission::ALL));
     mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([rows])
         .append_exec_results([MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

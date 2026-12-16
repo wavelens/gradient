@@ -17,6 +17,7 @@ use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::mock_db;
 use gradient_fixtures::rows::{live_session, user};
 use gradient_test_support::state::{TEST_JWT_SECRET, TestState};
+use gradient_test_support::web::api_key_project_permission_rows;
 use gradient_types::{ApiId, ConcurrencyPolicy, SessionId, UserId};
 use jsonwebtoken::{EncodingKey, Header, encode};
 use sea_orm::{IdenStatic, Iterable, MockDatabase, MockExecResult, ModelTrait};
@@ -288,6 +289,9 @@ async fn api_key_with_only_view_cannot_trigger_evaluation() {
 
     let s = server_with(|db| {
         db.append_query_results([vec![key.clone()]])
+            .append_query_results([Vec::<
+                gradient_entity::api_key_project_cache_permission::Model,
+            >::new()])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -342,13 +346,16 @@ async fn api_key_pinned_to_other_project_is_invisible() {
         key: hash_api_key(&raw),
         last_used_at: now,
         created_at: now,
-        permission: mask_from(Permission::ALL),
-        project: Some(pinned_elsewhere),
+        permission: 0,
         ..Default::default()
     };
 
+    let rows =
+        api_key_project_permission_rows(key.id, Some(pinned_elsewhere), mask_from(Permission::ALL));
+
     let s = server_with(|db| {
         db.append_query_results([vec![key.clone()]])
+            .append_query_results([rows])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -382,6 +389,9 @@ async fn api_key_cannot_create_api_keys() {
 
     let s = server_with(|db| {
         db.append_query_results([vec![key.clone()]])
+            .append_query_results([Vec::<
+                gradient_entity::api_key_project_cache_permission::Model,
+            >::new()])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -418,6 +428,9 @@ async fn api_key_cannot_add_ssh_keys() {
 
     let s = server_with(|db| {
         db.append_query_results([vec![key.clone()]])
+            .append_query_results([Vec::<
+                gradient_entity::api_key_project_cache_permission::Model,
+            >::new()])
             .append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -450,8 +463,7 @@ async fn project_pinned_view_key_cannot_reach_account_routes() {
         key: hash_api_key(&raw),
         last_used_at: now,
         created_at: now,
-        permission: mask_from(&[Permission::ViewProject]),
-        project: Some(gradient_entity::ids::ProjectId::now_v7()),
+        permission: 0,
         ..Default::default()
     };
     let routes = [
@@ -464,10 +476,16 @@ async fn project_pinned_view_key_cannot_reach_account_routes() {
         (Method::DELETE, "/api/v1/user"),
         (Method::POST, "/api/v1/auth/cli/authorize"),
     ];
+    let rows = api_key_project_permission_rows(
+        key.id,
+        Some(gradient_entity::ids::ProjectId::now_v7()),
+        mask_from(&[Permission::ViewProject]),
+    );
 
     for (method, path) in routes {
         let s = server_with(|db| {
             db.append_query_results([vec![key.clone()]])
+                .append_query_results([rows.clone()])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,

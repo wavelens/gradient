@@ -5,12 +5,99 @@
  */
 
 use chrono::NaiveDateTime;
+use gradient_types::ids::ApiKeyProjectCachePermissionId;
+use gradient_types::permissions::PermissionMask;
 use gradient_types::*;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
     QueryFilter, QueryOrder,
 };
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApiKeyTargetMasks {
+    pub projects: BTreeMap<ProjectId, PermissionMask>,
+    pub caches: BTreeMap<CacheId, PermissionMask>,
+}
+
+impl ApiKeyTargetMasks {
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty() && self.caches.is_empty()
+    }
+
+    fn add(&mut self, row: MApiKeyProjectCachePermission) {
+        match (row.project, row.cache) {
+            (Some(project), _) => {
+                self.projects.insert(project, row.permission);
+            }
+            (None, Some(cache)) => {
+                self.caches.insert(cache, row.permission);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+pub async fn target_masks<C: ConnectionTrait>(
+    db: &C,
+    api: ApiId,
+) -> Result<ApiKeyTargetMasks, DbErr> {
+    Ok(target_masks_of(db, &[api])
+        .await?
+        .remove(&api)
+        .unwrap_or_default())
+}
+
+pub async fn target_masks_of<C: ConnectionTrait>(
+    db: &C,
+    apis: &[ApiId],
+) -> Result<HashMap<ApiId, ApiKeyTargetMasks>, DbErr> {
+    let rows = EApiKeyProjectCachePermission::find()
+        .filter(CApiKeyProjectCachePermission::Api.is_in(apis.iter().copied()))
+        .all(db)
+        .await?;
+    let mut masks: HashMap<ApiId, ApiKeyTargetMasks> = HashMap::new();
+    for row in rows {
+        masks.entry(row.api).or_default().add(row);
+    }
+    Ok(masks)
+}
+
+pub async fn replace_target_masks<C: ConnectionTrait>(
+    db: &C,
+    api: ApiId,
+    masks: &ApiKeyTargetMasks,
+) -> Result<(), DbErr> {
+    EApiKeyProjectCachePermission::delete_many()
+        .filter(CApiKeyProjectCachePermission::Api.eq(api))
+        .exec(db)
+        .await?;
+    let rows = masks
+        .projects
+        .iter()
+        .map(|(project, permission)| (Some(*project), None, *permission))
+        .chain(
+            masks
+                .caches
+                .iter()
+                .map(|(cache, permission)| (None, Some(*cache), *permission)),
+        )
+        .map(|(project, cache, permission)| AApiKeyProjectCachePermission {
+            id: Set(ApiKeyProjectCachePermissionId::now_v7()),
+            api: Set(api),
+            project: Set(project),
+            cache: Set(cache),
+            permission: Set(permission),
+        })
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        EApiKeyProjectCachePermission::insert_many(rows)
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
 
 pub async fn of_user<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<MApi>, DbErr> {
     EApi::find()

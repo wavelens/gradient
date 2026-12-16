@@ -8,8 +8,8 @@ use crate::authorization::ApiKeyContext;
 use crate::error::{WebError, WebResult};
 use crate::helpers::OptionExt;
 use crate::permissions::{
-    CachePermission, Permission, PermissionMask, api_key_without_cache_pin_can_read_project_caches,
-    cache_mask_grants, cache_mask_to_vec, mask_grants, mask_to_vec,
+    CachePermission, Permission, PermissionMask, cache_mask_grants, cache_mask_to_vec, mask_grants,
+    mask_to_vec,
 };
 use crate::refusal::{Change, Refusal, RefusalStatus, SharedRefusal};
 use crate::resource::Resource;
@@ -27,14 +27,14 @@ use sea_orm::sea_query::Expr;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AccessRefusal {
-    #[error("Cache-pinned API key cannot be used on this endpoint.")]
-    CachePinnedKeyOnEndpoint,
+    #[error("This API key has only cache permissions and cannot use project endpoints.")]
+    CacheOnlyKeyOnProject,
     #[error(
-        "An API key pinned to one project can't use this endpoint. This endpoint can show data from all projects."
+        "This API key can access only the listed projects or caches. This endpoint can show data for all projects. The key does not work here."
     )]
-    ProjectPinnedKeyOnAllProjectsEndpoint,
-    #[error("API key is pinned to a different cache.")]
-    KeyPinnedToDifferentCache,
+    KeyLimitedToProjectsOnAllProjectsEndpoint,
+    #[error("This API key has no permission on this cache.")]
+    NotPermittedOnCache,
     #[error("Requests to this project need the \"{}\" permission.", .0.permission_label())]
     MissingProjectPermission(Permission),
     #[error("Requests to this endpoint need the \"{}\" permission.", .0.permission_label())]
@@ -75,9 +75,9 @@ impl Refusal for AccessRefusal {
             Self::MissingProjectPermissions(permissions) => {
                 permissions.iter().map(|p| p.as_wire_name()).collect()
             }
-            Self::CachePinnedKeyOnEndpoint
-            | Self::ProjectPinnedKeyOnAllProjectsEndpoint
-            | Self::KeyPinnedToDifferentCache => Vec::new(),
+            Self::CacheOnlyKeyOnProject
+            | Self::KeyLimitedToProjectsOnAllProjectsEndpoint
+            | Self::NotPermittedOnCache => Vec::new(),
         }
     }
 }
@@ -154,8 +154,8 @@ pub async fn load_project(
     project_name: String,
     access: ProjectAccess,
 ) -> WebResult<MProject> {
-    if api_key.is_some_and(|k| k.cache_pin.is_some()) {
-        return Err(AccessRefusal::CachePinnedKeyOnEndpoint.into());
+    if api_key.is_some_and(ApiKeyContext::only_cache_permissions) {
+        return Err(AccessRefusal::CacheOnlyKeyOnProject.into());
     }
 
     let label = match access {
@@ -209,8 +209,8 @@ pub async fn load_task(
     task_name: String,
     access: TaskAccess,
 ) -> WebResult<(MProject, MTask)> {
-    if api_key.is_some_and(|k| k.cache_pin.is_some()) {
-        return Err(AccessRefusal::CachePinnedKeyOnEndpoint.into());
+    if api_key.is_some_and(ApiKeyContext::only_cache_permissions) {
+        return Err(AccessRefusal::CacheOnlyKeyOnProject.into());
     }
 
     let label = Resource::Task;
@@ -352,11 +352,8 @@ pub async fn load_cache(
         .await?
         .or_not_found(label)?;
 
-    if let Some(key) = api_key
-        && let Some(pin) = key.cache_pin
-        && pin != cache.id
-    {
-        return Err(AccessRefusal::KeyPinnedToDifferentCache.into());
+    if api_key.is_some_and(|key| key.only_cache_permissions() && key.cache_mask(cache.id) == 0) {
+        return Err(AccessRefusal::NotPermittedOnCache.into());
     }
 
     match access {
@@ -483,19 +480,11 @@ pub async fn load_membership_with_permissions(
     )
 }
 
-pub fn api_key_is_pinned_to_other_project(
+pub fn api_key_cannot_use_project_permissions(
     api_key: Option<&ApiKeyContext>,
     project_id: ProjectId,
 ) -> bool {
-    api_key.is_some_and(|ctx| ctx.project.is_some_and(|pinned| pinned != project_id))
-}
-
-fn api_key_cannot_use_project_permissions(
-    api_key: Option<&ApiKeyContext>,
-    project_id: ProjectId,
-) -> bool {
-    api_key.is_some_and(|ctx| ctx.cache_pin.is_some())
-        || api_key_is_pinned_to_other_project(api_key, project_id)
+    api_key.is_some_and(|ctx| ctx.project_mask(project_id) == 0)
 }
 
 pub fn key_limited_project_mask(
@@ -503,11 +492,7 @@ pub fn key_limited_project_mask(
     project_id: ProjectId,
     api_key: Option<&ApiKeyContext>,
 ) -> PermissionMask {
-    match api_key {
-        _ if api_key_cannot_use_project_permissions(api_key, project_id) => 0,
-        Some(ctx) => mask & ctx.mask,
-        None => mask,
-    }
+    api_key.map_or(mask, |ctx| mask & ctx.project_mask(project_id))
 }
 
 pub async fn caller_project_mask(
@@ -548,22 +533,22 @@ async fn is_cache_project_subscriber(
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<bool> {
-    if api_key.is_some_and(|key| {
-        !api_key_without_cache_pin_can_read_project_caches(key.mask, key.cache_pin)
-    }) {
+    if api_key
+        .and_then(ApiKeyContext::visible_project_ids)
+        .is_some_and(|projects| projects.is_empty())
+    {
         return Ok(false);
     }
-
-    let subscriber_projects =
-        gradient_db::projects::caches::project_ids_with_read_access_to_cache(db, cache_id).await?;
-
-    let allowed: Vec<ProjectId> = match api_key.and_then(|k| k.project) {
-        Some(pinned) => subscriber_projects
+    let allowed: Vec<ProjectId> =
+        gradient_db::projects::caches::project_ids_with_read_access_to_cache(db, cache_id)
+            .await?
             .into_iter()
-            .filter(|o| *o == pinned)
-            .collect(),
-        None => subscriber_projects,
-    };
+            .filter(|project| {
+                api_key.is_none_or(|key| {
+                    mask_grants(key.project_mask(*project), Permission::ViewProject)
+                })
+            })
+            .collect();
     if allowed.is_empty() {
         return Ok(false);
     }
@@ -618,16 +603,14 @@ async fn cache_role_mask(
     )
 }
 
-/// An API key can reach the cache through the owner's cache role, unless the key has a pin to a different cache. The cache permission of the key is the cap on that role.
+/// An API key can reach a cache through the cache roles of its owner. The upper bound on that cache is the key's mask. All-cache permissions plus the optional entry for that cache make up this mask.
 async fn cache_member_role_and_permission_mask(
     db: &WebDb,
     user_id: UserId,
     cache_id: CacheId,
     api_key: Option<&ApiKeyContext>,
 ) -> WebResult<Option<CacheRoleAndPermissionMask>> {
-    if api_key.is_some_and(|key| {
-        key.cache_permission_mask == 0 || key.cache_pin.is_some_and(|pin| pin != cache_id)
-    }) {
+    if api_key.is_some_and(|key| key.cache_mask(cache_id) == 0) {
         return Ok(None);
     }
     Ok(
@@ -635,7 +618,7 @@ async fn cache_member_role_and_permission_mask(
             .await?
             .map(|grant| CacheRoleAndPermissionMask {
                 permissions: api_key.map_or(grant.permissions, |key| {
-                    grant.permissions & key.cache_permission_mask
+                    grant.permissions & key.cache_mask(cache_id)
                 }),
                 ..grant
             })
@@ -811,7 +794,7 @@ pub async fn load_team(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authorization::ApiKeyContext;
+    use crate::authorization::{ApiKeyContext, ApiKeyTargetMasks};
     use gradient_core::ServerState;
     use std::sync::Arc;
 
@@ -1321,14 +1304,23 @@ mod tests {
     }
 
     fn api_key_ctx(mask: PermissionMask, project: Option<ProjectId>) -> ApiKeyContext {
+        let mut targets = ApiKeyTargetMasks::default();
+        if let Some(project) = project {
+            targets.projects.insert(project, mask);
+        }
         ApiKeyContext {
-            mask,
-            cache_permission_mask: 0,
-            project,
-            cache_pin: None,
+            all_projects_mask: if project.is_some() { 0 } else { mask },
+            all_caches_mask: 0,
+            targets,
             allowed_ips: Vec::new(),
             job_binding: None,
         }
+    }
+
+    fn cache_key(cache: CacheId, cache_mask: PermissionMask) -> ApiKeyContext {
+        let mut key = api_key_ctx(0, None);
+        key.targets.caches.insert(cache, cache_mask);
+        key
     }
 
     fn job_token_ctx(task: TaskId, exec_job: ExecJobId) -> ApiKeyContext {
@@ -1476,12 +1468,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_pinned_key_holds_no_project_permission() {
+    fn a_key_with_only_cache_entries_holds_no_project_permission() {
         run(async {
-            let key = ApiKeyContext {
-                cache_pin: Some(CacheId::now_v7()),
-                ..api_key_ctx(mask_from(Permission::ALL), None)
-            };
+            let key = cache_key(CacheId::now_v7(), crate::permissions::cache_view_mask());
             let project = ProjectId::now_v7();
             let state = make_state(mock_db().into_connection());
 
@@ -1770,14 +1759,10 @@ mod tests {
     }
 
     fn cache_view_api_key() -> ApiKeyContext {
-        ApiKeyContext {
-            mask: 0,
-            cache_permission_mask: crate::permissions::cache_view_mask(),
-            project: None,
-            cache_pin: Some(cache_fixture(false).id),
-            allowed_ips: Vec::new(),
-            job_binding: None,
-        }
+        cache_key(
+            cache_fixture(false).id,
+            crate::permissions::cache_view_mask(),
+        )
     }
 
     #[test]
@@ -1854,12 +1839,10 @@ mod tests {
     fn api_key_with_only_view_cache_permission_cannot_open_private_cache_read_connection() {
         run(async {
             let user = user_fixture();
-            let key = ApiKeyContext {
-                cache_permission_mask: gradient_types::permissions::cache_mask_from(&[
-                    CachePermission::ViewCache,
-                ]),
-                ..cache_view_api_key()
-            };
+            let key = cache_key(
+                cache_fixture(false).id,
+                gradient_types::permissions::cache_mask_from(&[CachePermission::ViewCache]),
+            );
             let db = mock_db()
                 .append_query_results([vec![cache_fixture(false)]])
                 .append_query_results([vec![cache_member_fixture()]])
@@ -2027,26 +2010,24 @@ mod tests {
     }
 
     fn api_key_context_for_fixed_test_project() -> ApiKeyContext {
-        ApiKeyContext {
-            mask: i64::MAX,
-            cache_permission_mask: 0,
-            project: Some(ProjectId::new(uuid!(
+        fixed_test_project_key(i64::MAX)
+    }
+
+    fn fixed_test_project_key(mask: PermissionMask) -> ApiKeyContext {
+        api_key_ctx(
+            mask,
+            Some(ProjectId::new(uuid!(
                 "a0000000-0000-0000-0000-000000000001"
             ))),
-            cache_pin: None,
-            allowed_ips: Vec::new(),
-            job_binding: None,
-        }
+        )
     }
 
     #[test]
     fn unpinned_view_only_api_key_caps_owner_admin_cache_role_to_view_only() {
         run(async {
             let user = user_fixture();
-            let api_key = ApiKeyContext {
-                cache_permission_mask: crate::permissions::cache_view_mask(),
-                ..api_key_ctx(mask_from(&[Permission::ViewProject]), None)
-            };
+            let mut api_key = api_key_ctx(mask_from(&[Permission::ViewProject]), None);
+            api_key.all_caches_mask = crate::permissions::cache_view_mask();
             let db = mock_db()
                 .append_query_results([vec![cache_member_fixture()]])
                 .append_query_results([vec![cache_role_fixture()]])
@@ -2116,10 +2097,7 @@ mod tests {
     fn test_load_cache_readable_key_without_view_project_returns_not_found() {
         run(async {
             let user = user_fixture();
-            let api_key = ApiKeyContext {
-                mask: mask_from(&[Permission::TriggerEvaluation]),
-                ..api_key_context_for_fixed_test_project()
-            };
+            let api_key = fixed_test_project_key(mask_from(&[Permission::TriggerEvaluation]));
             let db = mock_db()
                 .append_query_results([vec![cache_fixture(false)]])
                 .append_query_results([vec![project_id_only_mock_row()]])

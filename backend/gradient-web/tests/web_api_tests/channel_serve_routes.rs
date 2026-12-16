@@ -26,11 +26,14 @@ use gradient_fixtures::test_date;
 use gradient_storage::NarStore;
 use gradient_test_support::prelude::test_cli;
 use gradient_test_support::state::TestState;
+use gradient_test_support::web::{
+    api_key_project_permission_rows, mock_api_key_cache_permission_rows,
+};
 use gradient_test_support::web::{bearer, bearer_for_user};
 use gradient_types::TaskKind;
 use gradient_types::branch_key;
 use gradient_types::consts::BASE_ROLE_VIEW_ID;
-use gradient_types::permissions::{Permission, mask_from};
+use gradient_types::permissions::{CachePermission, Permission, cache_mask_from, mask_from};
 use sea_orm::{DatabaseConnection, EntityTrait, IntoActiveModel};
 use std::net::SocketAddr;
 
@@ -158,22 +161,41 @@ async fn insert_api_key_with_view_project_permission(
     cache: Option<CacheId>,
 ) {
     let now = chrono::Utc::now().naive_utc();
+    let id = ApiId::now_v7();
     insert::<api::Entity>(
         conn,
         api::Model {
-            id: ApiId::now_v7(),
+            id,
             owned_by: owner,
             name: raw[..8].into(),
             key: gradient_web::authorization::hash_api_key(raw),
             last_used_at: now,
             created_at: now,
-            permission: mask_from(&[Permission::ViewProject]),
-            project,
-            cache,
+            permission: if project.is_none() && cache.is_none() {
+                mask_from(&[Permission::ViewProject])
+            } else {
+                0
+            },
             ..Default::default()
         },
     )
     .await;
+    let rows = match (project, cache) {
+        (Some(project), _) => api_key_project_permission_rows(
+            id,
+            Some(project),
+            mask_from(&[Permission::ViewProject]),
+        ),
+        (None, Some(cache)) => mock_api_key_cache_permission_rows(
+            id,
+            cache,
+            cache_mask_from(&[CachePermission::ViewCache]),
+        ),
+        (None, None) => Vec::new(),
+    };
+    for row in rows {
+        insert::<gradient_entity::api_key_project_cache_permission::Entity>(conn, row).await;
+    }
 }
 
 fn basic_auth_header(raw: &str) -> String {

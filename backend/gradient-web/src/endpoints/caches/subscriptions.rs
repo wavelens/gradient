@@ -6,7 +6,7 @@
 
 use super::refusal::CacheRefusal;
 use crate::access::{
-    Caller, api_key_is_pinned_to_other_project, caller_cache_mask, project_admin_emails,
+    Caller, api_key_cannot_use_project_permissions, caller_cache_mask, project_admin_emails,
 };
 use crate::api_spec::CachePath;
 use crate::audit::Audit;
@@ -150,7 +150,7 @@ pub async fn get_cache_subscribers(
                 gradient_db::access::project_role_names(&db.web_db, user.id, project_ids.clone())
                     .await?;
             member_of.retain(|project, _| {
-                !api_key_is_pinned_to_other_project(api_key.as_ref(), *project)
+                !api_key_cannot_use_project_permissions(api_key.as_ref(), *project)
             });
             (user.superuser || manages, member_of)
         }

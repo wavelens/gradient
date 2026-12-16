@@ -139,14 +139,19 @@ export type AdminWorkerListEntry = WorkerConnection & {
 
 export type ApiId = string;
 
+export interface ApiKeyCachePermission {
+  cache: string;
+  permissions: string[];
+}
+
 export interface ApiKeyInfo {
   id: string;
   name: string;
   managed: boolean;
   permissions: string[];
   cache_permissions: string[];
-  project?: string | null;
-  cache?: string | null;
+  projects: ProjectPermissions[];
+  caches: ApiKeyCachePermission[];
   created_at: string;
   last_used_at?: string | null;
   expires_at?: string | null;
@@ -808,8 +813,8 @@ export interface CreateApiKeyRequest {
   expires_in_days?: number | null;
   permissions?: string[];
   cache_permissions?: string[];
-  project?: string | null;
-  cache?: string | null;
+  projects?: ProjectPermissions[];
+  caches?: ApiKeyCachePermission[];
   allowed_ips?: string[] | null;
 }
 
@@ -2316,8 +2321,8 @@ export interface PatchApiKeyRequest {
   name?: string | null;
   permissions?: string[] | null;
   cache_permissions?: string[] | null;
-  project?: string | null;
-  cache?: string | null;
+  projects?: ProjectPermissions[] | null;
+  caches?: ApiKeyCachePermission[] | null;
   allowed_ips?: string[] | null;
 }
 
@@ -2546,6 +2551,11 @@ export interface ProjectNixChannelSummary {
   managed: boolean;
   created_by?: string | null;
   created_at: string;
+}
+
+export interface ProjectPermissions {
+  project: string;
+  permissions: string[];
 }
 
 export interface ProjectReadinessResponse {

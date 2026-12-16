@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum_test::TestServer;
 use chrono::{Duration, Utc};
-use gradient_entity::api;
-use gradient_entity::ids::{ApiId, ProjectId, SessionId, UserId};
-use gradient_entity::user;
+use gradient_entity::ids::{ApiId, ApiKeyProjectCachePermissionId, CacheId, ProjectId, SessionId, UserId};
+use gradient_entity::{api, api_key_project_cache_permission, user};
 use gradient_fixtures::ids::user_id;
 use gradient_fixtures::mock::{exec_ok, mock_db};
 use gradient_fixtures::rows::{live_session, user};
@@ -81,16 +80,48 @@ pub fn mock_db_and_auth_header_for_api_key_owned_by_user(
         key: hash_api_key(raw),
         last_used_at: now,
         created_at: now,
-        permission,
-        project,
+        permission: if project.is_some() { 0 } else { permission },
         ..Default::default()
     };
+    let targets = api_key_project_permission_rows(key.id, project, permission);
     let db = mock_db()
         .append_query_results([vec![key.clone()]])
+        .append_query_results([targets])
         .append_exec_results([exec_ok()])
         .append_query_results([vec![key]])
         .append_query_results([vec![actor]]);
     (db, format!("Bearer GRAD{raw}"))
+}
+
+pub fn api_key_project_permission_rows(
+    api: ApiId,
+    project: Option<ProjectId>,
+    permission: PermissionMask,
+) -> Vec<api_key_project_cache_permission::Model> {
+    project
+        .map(|project| api_key_project_cache_permission::Model {
+            id: ApiKeyProjectCachePermissionId::now_v7(),
+            api,
+            project: Some(project),
+            cache: None,
+            permission,
+        })
+        .into_iter()
+        .collect()
+}
+
+pub fn mock_api_key_cache_permission_rows(
+    api: ApiId,
+    cache: CacheId,
+    permission: PermissionMask,
+) -> Vec<api_key_project_cache_permission::Model> {
+    vec![api_key_project_cache_permission::Model {
+        id: ApiKeyProjectCachePermissionId::now_v7(),
+        api,
+        project: None,
+        cache: Some(cache),
+        permission,
+    }]
 }
 
 pub fn with_auth(db: MockDatabase, session_id: SessionId) -> MockDatabase {

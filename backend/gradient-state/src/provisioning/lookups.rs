@@ -196,6 +196,11 @@ impl<'a> StateApplicator<'a> {
         let projects = project::Entity::find().all(self.db).await?;
         Ok(projects.into_iter().map(|o| (o.name, o.id)).collect())
     }
+
+    pub(crate) async fn cache_lookup(&self) -> Result<HashMap<String, CacheId>, DynError> {
+        let caches = cache::Entity::find().all(self.db).await?;
+        Ok(caches.into_iter().map(|c| (c.name, c.id)).collect())
+    }
 }
 
 #[cfg(test)]

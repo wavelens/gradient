@@ -1431,7 +1431,7 @@
         default = [ ];
         example = [ "viewProject" "triggerEvaluation" ];
         description = ''
-          The key can grant permissions as camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask`, or `manageMembers`. Keep at least one of `permissions` and `cache_permissions` non-empty. All of them appear in `GET /user/keys/permissions`. Permission sets in Gradient always include `viewProject`. The key can create projects through `createProject`, if `project = null` is present and not otherwise. A key can use the superuser permissions of the owner through `readSuperuser` for GET, HEAD and OPTIONS requests. A key can use those permissions through `writeSuperuser` for all other requests. Both `project = null` on the key and `superuser = true` on the owner are necessary for that use. The shell, console and port forward of exec jobs need `openJobTerminal`.
+          Set the permissions for the key on all projects where the owner is a member. Use camelCase identifiers such as `viewProject`, `triggerEvaluation`, `editTask` and `manageMembers`. All of them appear in `GET /user/keys/permissions`. Non-empty lists always receive `viewProject` from Gradient. Keys need at least one entry in one of `permissions`, `cache_permissions`, `projects`, or `caches`. Server-wide permissions belong only here. Only keys without `projects` and `caches` entries can have server-wide permissions. A key with `createProject` can create projects. A key with `readSuperuser` can use the owner's superuser rights on GET, HEAD and OPTIONS requests. The same key with `writeSuperuser` can use those rights on all other requests. Superuser rights also need `superuser = true` on the owner. A shell, console and port forward for an exec job need `openJobTerminal`.
         '';
       };
 
@@ -1440,16 +1440,25 @@
         default = [ ];
         example = [ "readStore" ];
         description = ''
-          A key can receive cache permissions `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. The key can get these permissions on every cache where the owner of the key has a role. The role of the owner in that cache can limit those permissions. Only keys with `project = null` can have cache permissions.
+          The cache permission for the key in every cache where the key owner is assigned a role is one of `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. The owner's role in each cache can restrict this permission.
         '';
       };
 
-      project = mkOption {
-        type = types.nullOr types.str;
-        default = null;
+      projects = mkOption {
+        type = types.attrsOf (types.listOf types.str);
+        default = { };
+        example = { acme-corp = [ "viewProject" "triggerEvaluation" ]; };
         description = ''
-          Project the key is restricted to. `null` allows every project the owner is a member
-          of.
+          Permissions for a key on a single project. The project name is the key. The lists take identifiers of `permissions` except the server-wide ones. Gradient can append `viewProject`. Owners need to be members of each project.
+        '';
+      };
+
+      caches = mkOption {
+        type = types.attrsOf (types.listOf types.str);
+        default = { };
+        example = { main-cache = [ "viewCache" "readStore" "writeStore" ]; };
+        description = ''
+          Cache permissions of a key for a single cache. Use the cache name as the key. A list can contain identifiers of `cache_permissions`. Give the owner read access to each cache.
         '';
       };
     };
@@ -1662,8 +1671,8 @@ in
             ci-runner = {
               key_file = "/etc/gradient/secrets/ci-runner";
               owned_by = "alice";
-              permissions = [ "viewProject" "triggerEvaluation" ];
-              project = "acme-corp";
+              projects.acme-corp = [ "viewProject" "triggerEvaluation" ];
+              caches.main-cache = [ "writeStore" ];
             };
           };
         }

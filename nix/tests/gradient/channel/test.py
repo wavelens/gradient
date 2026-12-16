@@ -133,7 +133,7 @@ assert built != "0", "the evaluation built nothing"
 
 banner("The channel advances to the evaluated commit")
 view_only_api_key = api("POST", "user/keys", token=token, body={
-    "name": "api_key_name", "permissions": ["viewProject"], "project": PROJECT})
+    "name": "api_key_name", "projects": [{"project": PROJECT, "permissions": ["viewProject"]}]})
 assert view_only_api_key.startswith("GRAD"), view_only_api_key
 machine.succeed(f"printf 'machine gradient.local login gradient password %s\\n' {view_only_api_key} > /root/netrc")
 NETRC = "NIX_CONFIG='netrc-file = /root/netrc'"

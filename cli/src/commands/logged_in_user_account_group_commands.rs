@@ -11,8 +11,8 @@ use crate::output::{ExitKind, Output};
 use clap::Subcommand;
 use connector::Client;
 use connector::api::{
-    ApiKeyInfo, ApiKeyPermissionsResponse, CreateApiKeyRequest, CreateSshKeyRequest,
-    DeleteUserRequest, PatchApiKeyRequest,
+    ApiKeyCachePermission, ApiKeyInfo, ApiKeyPermissionsResponse, CreateApiKeyRequest,
+    CreateSshKeyRequest, DeleteUserRequest, PatchApiKeyRequest, ProjectPermissions,
 };
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -87,44 +87,44 @@ pub enum LoggedInUserApiKeyCommands {
     Create {
         /// Name of the API key
         name: String,
-        /// Permission to grant. Repeatable. `permissions` lists them all
+        /// Permissions to grant in all projects. Repeat the option to grant more. `permissions` lists all of them.
         #[arg(long = "permission")]
         permissions: Vec<String>,
-        /// Cache permission to grant. Repeatable. See `permissions` for all of them.
+        /// Cache permission to grant on every cache. Repeatable. See `permissions` for all of them.
         #[arg(long = "cache-permission")]
         cache_permissions: Vec<String>,
+        /// Permissions on one project, written as NAME:permission,permission. Repeatable
+        #[arg(long = "project-permission", value_parser = parse_name_and_permissions)]
+        project_permission: Vec<(String, Vec<String>)>,
+        /// Cache permissions on one cache, written as NAME:permission,permission. Repeatable
+        #[arg(long = "named-cache-permission", value_parser = parse_name_and_permissions)]
+        named_cache_permission: Vec<(String, Vec<String>)>,
         /// Expire the key after this number of days
         #[arg(long)]
         expires_in_days: Option<NonZeroU32>,
-        /// Limit the key to this project
-        #[arg(long, conflicts_with = "cache")]
-        api_key_project: Option<String>,
-        /// Limit the key to this cache. The key has cache permissions only.
-        #[arg(long)]
-        cache: Option<String>,
         /// Accept keys only from this IP address or CIDR range. Use the flag more than once.
         #[arg(long = "allowed-ip")]
         allowed_ips: Vec<String>,
     },
-    /// Edit the API key. The specified permissions, cache permissions, or IP addresses replace the current ones.
+    /// Edit the API key. The given permissions, cache permissions, project or cache entries, or IP addresses replace the current ones.
     Edit {
         /// API key name or ID
         key: String,
         /// New Name
         #[arg(long)]
         name: Option<String>,
-        /// Permission to grant. Repeatable. `permissions` lists them all
+        /// Permissions to grant in all projects. Repeat the option to grant more. `permissions` lists all of them.
         #[arg(long = "permission")]
         permissions: Vec<String>,
-        /// Cache permission to grant. Repeatable. See `permissions` for all of them.
+        /// Cache permission to grant on every cache. Repeatable. See `permissions` for all of them.
         #[arg(long = "cache-permission")]
         cache_permissions: Vec<String>,
-        /// Limit the key to this project
-        #[arg(long, conflicts_with = "cache")]
-        api_key_project: Option<String>,
-        /// Limit the key to this cache
-        #[arg(long)]
-        cache: Option<String>,
+        /// Permissions on one project, written as NAME:permission,permission. Repeatable
+        #[arg(long = "project-permission", value_parser = parse_name_and_permissions)]
+        project_permission: Vec<(String, Vec<String>)>,
+        /// Cache permissions on one cache, written as NAME:permission,permission. Repeatable
+        #[arg(long = "named-cache-permission", value_parser = parse_name_and_permissions)]
+        named_cache_permission: Vec<(String, Vec<String>)>,
         /// Accept keys only from this IP address or CIDR range. Use the flag more than once.
         #[arg(long = "allowed-ip")]
         allowed_ips: Vec<String>,
@@ -272,6 +272,20 @@ pub async fn handle(cmd: Commands, out: Output) {
                                     key.cache_permissions.join(", ")
                                 ));
                             }
+                            for entry in &key.projects {
+                                out.human(format!(
+                                    "  Project {}: {}",
+                                    entry.project,
+                                    entry.permissions.join(", ")
+                                ));
+                            }
+                            for entry in &key.caches {
+                                out.human(format!(
+                                    "  Cache {}: {}",
+                                    entry.cache,
+                                    entry.permissions.join(", ")
+                                ));
+                            }
                         }
                     }
                     Err(e) => out.fail(e),
@@ -281,8 +295,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                     permissions,
                     cache_permissions,
                     expires_in_days,
-                    api_key_project,
-                    cache,
+                    project_permission,
+                    named_cache_permission,
                     allowed_ips,
                 } => {
                     match user
@@ -291,8 +305,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                             permissions,
                             cache_permissions,
                             expires_in_days: expires_in_days.map(NonZeroU32::get),
-                            project: api_key_project,
-                            cache,
+                            projects: to_project_permissions(project_permission),
+                            caches: to_cache_permissions(named_cache_permission),
                             allowed_ips: (!allowed_ips.is_empty()).then_some(allowed_ips),
                         })
                         .await
@@ -312,8 +326,8 @@ pub async fn handle(cmd: Commands, out: Output) {
                     name,
                     permissions,
                     cache_permissions,
-                    api_key_project,
-                    cache,
+                    project_permission,
+                    named_cache_permission,
                     allowed_ips,
                 } => {
                     let key = find_user_api_key_by_id_or_name(&client, &key, out).await;
@@ -325,8 +339,10 @@ pub async fn handle(cmd: Commands, out: Output) {
                                 permissions: (!permissions.is_empty()).then_some(permissions),
                                 cache_permissions: (!cache_permissions.is_empty())
                                     .then_some(cache_permissions),
-                                project: api_key_project.map(Some),
-                                cache: cache.map(Some),
+                                projects: (!project_permission.is_empty())
+                                    .then(|| to_project_permissions(project_permission)),
+                                caches: (!named_cache_permission.is_empty())
+                                    .then(|| to_cache_permissions(named_cache_permission)),
                                 allowed_ips: (!allowed_ips.is_empty()).then_some(allowed_ips),
                             },
                         )
@@ -553,6 +569,61 @@ fn print_api_key_permission_catalogue_for_humans(
                 "  {}: {}",
                 permission.id, permission.permission_explanation
             ));
+        }
+    }
+}
+
+fn parse_name_and_permissions(value: &str) -> Result<(String, Vec<String>), String> {
+    let malformed = || "Write the value as NAME:permission,permission.".to_string();
+    let (name, permissions) = value.split_once(':').ok_or_else(malformed)?;
+    let permissions: Vec<String> = permissions
+        .split(',')
+        .map(str::trim)
+        .filter(|permission| !permission.is_empty())
+        .map(String::from)
+        .collect();
+    if name.trim().is_empty() || permissions.is_empty() {
+        return Err(malformed());
+    }
+    Ok((name.trim().to_string(), permissions))
+}
+
+fn to_project_permissions(entries: Vec<(String, Vec<String>)>) -> Vec<ProjectPermissions> {
+    entries
+        .into_iter()
+        .map(|(project, permissions)| ProjectPermissions {
+            project,
+            permissions,
+        })
+        .collect()
+}
+
+fn to_cache_permissions(entries: Vec<(String, Vec<String>)>) -> Vec<ApiKeyCachePermission> {
+    entries
+        .into_iter()
+        .map(|(cache, permissions)| ApiKeyCachePermission { cache, permissions })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_name_and_permissions;
+
+    #[test]
+    fn a_name_and_permission_list_parses_into_a_trimmed_pair() {
+        assert_eq!(
+            parse_name_and_permissions("acme: viewProject,triggerEvaluation"),
+            Ok((
+                "acme".to_string(),
+                vec!["viewProject".to_string(), "triggerEvaluation".to_string()]
+            ))
+        );
+    }
+
+    #[test]
+    fn a_value_without_name_colon_or_permissions_is_refused() {
+        for value in ["acme", ":viewProject", "acme:", "acme: , "] {
+            assert!(parse_name_and_permissions(value).is_err(), "{value}");
         }
     }
 }
