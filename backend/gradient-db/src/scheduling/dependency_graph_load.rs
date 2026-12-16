@@ -107,7 +107,7 @@ pub async fn load_missing_in_flight_evaluations(
     Ok(())
 }
 
-async fn unfinished_evaluation_ids(
+pub async fn unfinished_evaluation_ids(
     db: &impl ConnectionTrait,
 ) -> Result<HashSet<EvaluationId>, DbErr> {
     db.query_all_raw(NON_TERMINAL_EVALUATION_IDS_QUERY.bind([]))
