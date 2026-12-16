@@ -29,6 +29,8 @@ const FOOTER_LINKS: FooterLink[] = [
     label: 'AGPL-3.0-only',
     href: 'https://github.com/wavelens/gradient/blob/main/LICENSE',
   },
+  { label: 'gradient.ci', href: 'https://gradient.ci' },
+  { label: 'Docs', href: 'https://gradient.ci/docs', icon: 'menu_book' },
   { label: 'GitHub', href: 'https://github.com/wavelens/gradient', icon: 'code' },
   { label: 'Wavelens', href: 'https://wavelens.io' },
 ];
