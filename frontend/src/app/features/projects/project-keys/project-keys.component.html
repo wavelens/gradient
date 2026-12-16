@@ -7,7 +7,7 @@
 <gr-page-layout width="settings" [breadcrumb]="breadcrumb()" title="API Keys and SSH Keys">
   <app-project-settings-navigation slot="settings-navigation" [projectUrlName]="projectName" />
 
-  @if (!canManageApiKeys() && !canManageSshKeys()) {
+  @if (!canManageApiKeys()) {
     <gr-load-state [error]="missingPermission()" />
   }
 

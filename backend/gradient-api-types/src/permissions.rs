@@ -47,7 +47,7 @@ pub enum Permission {
     ManageWebhooks,
     OpenJobTerminal,
     ManageNotices,
-    ManageProjectApiKeys,
+    ManageProjectApiAndLoginKeys,
 
     CreateProject,
     ReadSuperuser,
@@ -75,7 +75,7 @@ impl Permission {
         Permission::ManageWebhooks,
         Permission::OpenJobTerminal,
         Permission::ManageNotices,
-        Permission::ManageProjectApiKeys,
+        Permission::ManageProjectApiAndLoginKeys,
         Permission::CreateProject,
         Permission::ReadSuperuser,
         Permission::WriteSuperuser,
@@ -105,7 +105,7 @@ impl Permission {
             Permission::ReadSuperuser => 17,
             Permission::OpenJobTerminal => 18,
             Permission::ManageNotices => 19,
-            Permission::ManageProjectApiKeys => 20,
+            Permission::ManageProjectApiAndLoginKeys => 20,
         };
         1_i64 << pos
     }
@@ -129,7 +129,7 @@ impl Permission {
             Permission::ManageWebhooks => "manageWebhooks",
             Permission::OpenJobTerminal => "openJobTerminal",
             Permission::ManageNotices => "manageNotices",
-            Permission::ManageProjectApiKeys => "manageProjectApiKeys",
+            Permission::ManageProjectApiAndLoginKeys => "manageProjectApiAndLoginKeys",
             Permission::CreateProject => "createProject",
             Permission::ReadSuperuser => "readSuperuser",
             Permission::WriteSuperuser => "writeSuperuser",
@@ -168,8 +168,8 @@ impl Permission {
                 "Open a shell, console, or port forward in a running job."
             }
             Permission::ManageNotices => "Post notices at the top of the project page.",
-            Permission::ManageProjectApiKeys => {
-                "Create, change, revoke, and delete API keys for a project."
+            Permission::ManageProjectApiAndLoginKeys => {
+                "Manage a project's API keys and SSH keys for login."
             }
             Permission::CreateProject => "Create a new project on the server.",
             Permission::ReadSuperuser => "Use owner's superuser rights on GET, HEAD, OPTIONS",
@@ -198,7 +198,7 @@ impl Permission {
             Permission::ManageWebhooks => "webhooks",
             Permission::OpenJobTerminal => "open job terminal",
             Permission::ManageNotices => "manage notices",
-            Permission::ManageProjectApiKeys => "project api keys",
+            Permission::ManageProjectApiAndLoginKeys => "project api and login keys",
             Permission::CreateProject => "create project",
             Permission::ReadSuperuser => "superuser read",
             Permission::WriteSuperuser => "superuser write",

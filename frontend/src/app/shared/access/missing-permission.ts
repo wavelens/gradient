@@ -21,7 +21,7 @@ const minimumBuiltInRoleByPermissionWireName: Record<Permission | CachePermissio
   manageWorkers: 'Write',
   manageSubscriptions: 'Write',
   manageSshKey: 'Write',
-  manageProjectApiKeys: 'Write',
+  manageProjectApiAndLoginKeys: 'Write',
   createTask: 'Write',
   editTask: 'Write',
   triggerEvaluation: 'Write',

@@ -74,9 +74,8 @@ describe('ProjectSettingsNavigationComponent', () => {
   });
 
   it.each([
-    { permissions: ['viewProject', 'manageProjectApiKeys'] as Permission[], sshEnabled: false, shown: true },
-    { permissions: ['viewProject', 'manageSshKey'] as Permission[], sshEnabled: true, shown: true },
-    { permissions: ['viewProject', 'manageSshKey'] as Permission[], sshEnabled: false, shown: false },
+    { permissions: ['viewProject', 'manageProjectApiAndLoginKeys'] as Permission[], sshEnabled: false, shown: true },
+    { permissions: ['viewProject', 'manageSshKey'] as Permission[], sshEnabled: true, shown: false },
   ])('links API Keys and SSH Keys after Secrets for key managers (%o)', async ({ permissions, sshEnabled, shown }) => {
     const links = await linkLabels({ permissions, role: 'Write', sshEnabled });
     expect(links.some(([label, href]) => label === 'API Keys and SSH Keys' && href === '/project/acme/keys')).toBe(shown);

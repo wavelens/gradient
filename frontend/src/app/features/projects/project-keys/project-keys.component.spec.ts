@@ -26,8 +26,10 @@ const catalog = {
   server_wide_permissions: [{ id: 'createProject', mutating: true, permission_explanation: '' }],
 };
 const subscribedCaches = [
-  { name: 'main', display_name: 'Main Cache', status: 'active' },
-  { name: 'waiting', display_name: '', status: 'pending' },
+  { name: 'main', display_name: 'Main Cache', status: 'active', mode: 'ReadWrite' },
+  { name: 'pull', display_name: '', status: 'active', mode: 'ReadOnly' },
+  { name: 'push', display_name: '', status: 'active', mode: 'WriteOnly' },
+  { name: 'waiting', display_name: '', status: 'pending', mode: 'ReadWrite' },
 ];
 
 function setup(permissions: Permission[], { sshEnabled = true, roles = of({ roles: [], available_permissions: projectPermissions }) as Observable<unknown> } = {}) {
@@ -60,22 +62,30 @@ function setup(permissions: Permission[], { sshEnabled = true, roles = of({ role
 
 describe('ProjectKeysComponent', () => {
   it('lists project API keys with the project locked and only the linked caches as options', () => {
-    const { fixture, api } = setup(['viewProject', 'manageProjectApiKeys', 'triggerEvaluation']);
+    const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'], { sshEnabled: false });
     const list = fixture.debugElement.query(By.directive(ApiKeyListComponent)).componentInstance as ApiKeyListComponent;
     expect(api.get).toHaveBeenCalledWith('projects/acme/api-keys');
-    expect(list.projects()).toEqual([{ name: 'acme', label: 'Acme', grantablePermissionIds: ['viewProject', 'manageProjectApiKeys', 'triggerEvaluation'] }]);
+    expect(list.projects()).toEqual([{ name: 'acme', label: 'Acme', grantablePermissionIds: ['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation'] }]);
     expect(list.fixedProjectNames()).toEqual(['acme']);
-    expect(list.caches()).toEqual([{ name: 'main', label: 'Main Cache', grantablePermissionIds: null }]);
+    expect(list.caches()).toEqual([
+      { name: 'main', label: 'Main Cache', grantablePermissionIds: ['viewCache', 'readStore', 'writeStore'] },
+      { name: 'pull', label: 'pull', grantablePermissionIds: ['viewCache', 'readStore'] },
+      { name: 'push', label: 'push', grantablePermissionIds: ['viewCache', 'writeStore'] },
+    ]);
     expect(list.allowAllProjectsAndCaches()).toBe(false);
     expect(list.serverWidePermissions()).toEqual([]);
     expect(list.requests().reach).toBeUndefined();
     expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
   });
 
-  it('adds a project SSH key with its name, public key and permissions', () => {
-    const { fixture, api } = setup(['viewProject', 'manageSshKey', 'triggerEvaluation']);
+  it('shows no project keys to a member who manages only the Git clone key', () => {
+    const { fixture } = setup(['viewProject', 'manageSshKey']);
     expect(fixture.debugElement.query(By.directive(ApiKeyListComponent))).toBeNull();
-    expect(api.get).not.toHaveBeenCalledWith('projects/acme/subscribe');
+    expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
+  });
+
+  it('adds a project SSH key with its name, public key and permissions', () => {
+    const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys', 'triggerEvaluation']);
     const list = fixture.debugElement.query(By.directive(SshKeyListComponent)).componentInstance as SshKeyListComponent;
     expect(list.permissions()).toEqual(projectPermissions);
     list.openDialog();
@@ -91,14 +101,14 @@ describe('ProjectKeysComponent', () => {
   });
 
   it('hides project SSH keys while the server has SSH turned off', () => {
-    const { fixture } = setup(['viewProject', 'manageSshKey'], { sshEnabled: false });
+    const { fixture } = setup(['viewProject', 'manageProjectApiAndLoginKeys'], { sshEnabled: false });
     expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
-    expect((fixture.nativeElement as HTMLElement).querySelector('gr-load-state')).not.toBeNull();
+    expect(fixture.debugElement.query(By.directive(ApiKeyListComponent))).not.toBeNull();
   });
 
   it('offers project SSH keys only after the permission list arrived, with a retry on failure', () => {
     const roles = new Subject<unknown>();
-    const { fixture, api } = setup(['viewProject', 'manageSshKey'], { roles });
+    const { fixture, api } = setup(['viewProject', 'manageProjectApiAndLoginKeys'], { roles });
     const section = () => (fixture.nativeElement as HTMLElement).querySelector('[data-testid="project-ssh-keys"]')!;
     expect(fixture.debugElement.query(By.directive(SshKeyListComponent))).toBeNull();
     expect(section().querySelector('gr-load-state')?.getAttribute('aria-busy')).toBe('true');

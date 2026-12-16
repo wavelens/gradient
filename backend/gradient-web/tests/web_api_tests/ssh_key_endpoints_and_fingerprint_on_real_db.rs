@@ -95,10 +95,11 @@ async fn project_keys(instance: &Instance) -> Vec<ssh_key::Model> {
 }
 
 #[tokio::test]
-async fn a_member_without_manage_ssh_key_cannot_list_or_add_project_ssh_keys() {
+async fn a_member_without_login_key_permission_gets_403_on_project_login_keys() {
     let instance = start_with_caller_project_permissions(&[
         Permission::ViewProject,
         Permission::TriggerEvaluation,
+        Permission::ManageSshKey,
     ])
     .await;
 
@@ -119,7 +120,7 @@ async fn a_member_without_manage_ssh_key_cannot_list_or_add_project_ssh_keys() {
 async fn a_project_ssh_key_holds_only_permissions_of_its_creator_and_is_listed() {
     let instance = start_with_caller_project_permissions(&[
         Permission::ViewProject,
-        Permission::ManageSshKey,
+        Permission::ManageProjectApiAndLoginKeys,
         Permission::TriggerEvaluation,
     ])
     .await;
@@ -158,7 +159,7 @@ async fn a_project_ssh_key_holds_only_permissions_of_its_creator_and_is_listed()
 async fn a_fingerprint_of_a_user_key_is_refused_for_a_project_key_and_the_reverse() {
     let instance = start_with_caller_project_permissions(&[
         Permission::ViewProject,
-        Permission::ManageSshKey,
+        Permission::ManageProjectApiAndLoginKeys,
         Permission::TriggerEvaluation,
     ])
     .await;
@@ -207,7 +208,7 @@ async fn a_fingerprint_of_a_user_key_is_refused_for_a_project_key_and_the_revers
 async fn deleting_a_project_ssh_key_or_its_project_removes_the_key() {
     let instance = start_with_caller_project_permissions(&[
         Permission::ViewProject,
-        Permission::ManageSshKey,
+        Permission::ManageProjectApiAndLoginKeys,
         Permission::TriggerEvaluation,
     ])
     .await;

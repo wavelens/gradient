@@ -45,7 +45,7 @@ export class ProjectSettingsNavigationComponent {
       ...(this.config.execEnabled && accessTo(project, 'manageProjectSettings').canEdit
         ? [{ label: 'Secrets', icon: 'key', link: links.projectPage(name, 'secrets') }]
         : []),
-      ...(accessTo(project, 'manageProjectApiKeys').canEdit || (this.config.sshEnabled && accessTo(project, 'manageSshKey').canEdit)
+      ...(accessTo(project, 'manageProjectApiAndLoginKeys').canEdit
         ? [{ label: 'API Keys and SSH Keys', icon: 'vpn_key', link: links.projectPage(name, 'keys') }]
         : []),
       ...((this.nixChannelsEnabledOverride() ?? project?.enable_nix_channels)
