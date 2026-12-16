@@ -92,6 +92,17 @@ impl Audit {
         }
     }
 
+    pub fn with_project_or_cache_key_id(self, project_or_cache_key_id: Option<ApiId>) -> Self {
+        Self {
+            project_or_cache_key_id,
+            ..self
+        }
+    }
+
+    pub fn has_known_caller(&self, actor: Option<UserId>) -> bool {
+        actor.is_some() || self.project_or_cache_key_id.is_some()
+    }
+
     pub fn info(&self) -> &RequestInfo {
         &self.info
     }

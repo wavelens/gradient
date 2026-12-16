@@ -306,7 +306,6 @@ async fn decode_api_key(
         context.all_projects_mask = 0;
         context.all_caches_mask = 0;
         context.targets.retain_project_and_cache_ids(&allowed);
-        context.project_or_cache_key_id = Some(api_key.id);
     }
     let key = api_key.id;
 

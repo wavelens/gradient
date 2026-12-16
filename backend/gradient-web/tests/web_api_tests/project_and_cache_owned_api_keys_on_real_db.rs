@@ -298,6 +298,18 @@ async fn a_project_key_gets_403_on_every_method_its_routes_leave_out() {
     get(&instance, &format!("/builds/{build}/log"), &instance.secret)
         .await
         .assert_status_not_found();
+
+    let key_id = json!(instance.db.rows::<EApi>().await[0].id);
+    let refusals = instance.db.rows::<gradient_types::EAuditLog>().await;
+    let refusals = refusals
+        .iter()
+        .filter(|row| row.event == "auth.deny")
+        .collect::<Vec<_>>();
+    assert_eq!(refusals.len(), 3);
+    for row in refusals {
+        assert_eq!(row.user_id, None);
+        assert_eq!(row.metadata.as_ref().unwrap()["api_key_id"], key_id);
+    }
     instance.db.finish().await;
 }
 

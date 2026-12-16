@@ -53,7 +53,10 @@ impl ApiKeyContext {
             targets,
             allowed_ips: key.allowed_ips.clone().unwrap_or_default(),
             job_binding: None,
-            project_or_cache_key_id: None,
+            project_or_cache_key_id: key
+                .owner()
+                .filter(|owner| owner.user().is_none())
+                .map(|_| key.id),
         }
     }
 
