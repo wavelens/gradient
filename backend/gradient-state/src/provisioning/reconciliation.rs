@@ -22,7 +22,6 @@ pub(crate) struct ManagedKeepSets<'a> {
     project_names: HashSet<&'a String>,
     task_keys: HashSet<(&'a str, &'a str)>,
     cache_names: HashSet<&'a String>,
-    api_key_names: HashSet<&'a String>,
     team_names: HashSet<&'a String>,
 }
 
@@ -36,7 +35,6 @@ pub(crate) fn managed_keep_sets(config: &StateConfiguration) -> ManagedKeepSets<
             .map(|t| (t.project.as_str(), t.name.as_str()))
             .collect(),
         cache_names: config.caches.values().map(|c| &c.name).collect(),
-        api_key_names: config.api_keys.values().map(|k| &k.name).collect(),
         team_names: config.teams.values().map(|t| &t.name).collect(),
     }
 }
@@ -76,7 +74,6 @@ impl<'a> StateApplicator<'a> {
             project_names,
             task_keys,
             cache_names,
-            api_key_names,
             team_names,
         } = managed_keep_sets(config);
         let project_lookup = self.project_lookup().await?;
@@ -102,7 +99,7 @@ impl<'a> StateApplicator<'a> {
             .await?;
         unmark_managed!(db, project, project_names, name, delete_state, "project");
         unmark_managed!(db, cache, cache_names, name, delete_state, "cache");
-        unmark_managed!(db, api, api_key_names, name, true, "API key");
+        self.delete_undeclared_api_keys(&config.api_keys).await?;
         unmark_managed!(db, team, team_names, name, delete_state, "team");
 
         self.unmark_removed_tasks(&task_keys, &project_name_by_id, delete_state)
@@ -390,11 +387,6 @@ mod keep_set_tests {
         let cache_key = "cache-key".to_string();
         assert!(sets.cache_names.contains(&primary));
         assert!(!sets.cache_names.contains(&cache_key));
-
-        let ci_runner = "ci-runner".to_string();
-        let key_key = "key-key".to_string();
-        assert!(sets.api_key_names.contains(&ci_runner));
-        assert!(!sets.api_key_names.contains(&key_key));
     }
 }
 

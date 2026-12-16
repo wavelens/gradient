@@ -211,7 +211,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `key_file` | string | - | Path to a file that hold the SHA-256 hash of the API token. The hash use lowercase hex and omit the `GRAD` prefix. |
-| `name` | string | attribute name | Name of this API key. |
+| `name` | string | attribute name | API key name. Keys for different owners can share the same name. Two keys for the same owner need different names. |
 | `owned_by` | string | - | Key owner: username, `project:<name>` or `cache:<name>`. Project keys and cache keys have no user. They can't hold `permissions` or `cache_permissions`. A project key can only specify its project and the caches linked to that project. The key can only hold `readStore` for a linked cache if the project can read the cache. The key can only hold `writeStore` for a linked cache if the project can write to the cache. A cache key can only specify its cache. |
 | `cache_permissions` | list of string | `[ ]` | The cache permission for the key in every cache where the key owner is assigned a role is one of `viewCache`, `readStore`, `writeStore`, `manageCacheSettings`, `manageCacheKeys`, `manageUpstreamCaches`, `manageCacheMembers`, `manageCacheRoles`, `manageCacheSubscriptions`, `manageCacheWebhooks`, `manageCacheNotices` or `deleteCache`. The owner's role in each cache can restrict this permission. |
 | `caches` | attrs of list of string | `{ }` | Cache permissions of a key for a single cache. Use the cache name as the key. A list can contain identifiers of `cache_permissions`. Give the owner read access to each cache. |

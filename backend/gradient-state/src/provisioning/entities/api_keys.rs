@@ -16,8 +16,8 @@ use gradient_types::permissions::{
     mask_with_view_project_permission, superuser_permissions_mask,
 };
 use gradient_types::*;
-use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};
-use std::collections::HashMap;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use std::collections::{HashMap, HashSet};
 
 impl<'a> StateApplicator<'a> {
     pub(crate) async fn apply_api_keys(
@@ -29,7 +29,7 @@ impl<'a> StateApplicator<'a> {
         let cache_lookup = self.cache_lookup().await?;
         let now = now();
 
-        for state_api_key in state_api_keys.values() {
+        for (attribute, state_api_key) in state_api_keys {
             let Some(owner) = api_key_owner_from_names(
                 state_api_key,
                 &state_users,
@@ -68,7 +68,7 @@ impl<'a> StateApplicator<'a> {
             let (key_value, key_path) = read_credential(
                 self.credentials_dir,
                 "api",
-                &state_api_key.name,
+                attribute,
                 "key",
                 "API key file",
             )?;
@@ -113,6 +113,43 @@ impl<'a> StateApplicator<'a> {
             }
         }
 
+        Ok(())
+    }
+
+    pub(crate) async fn delete_undeclared_api_keys(
+        &self,
+        state_api_keys: &HashMap<String, StateApiKey>,
+    ) -> Result<(), DynError> {
+        let state_users = self.load_managed_accounts_by_lowercase_user_name().await?;
+        let project_lookup = self.project_lookup().await?;
+        let cache_lookup = self.cache_lookup().await?;
+        let declared: HashSet<(ApiKeyOwner, &str)> = state_api_keys
+            .values()
+            .filter_map(|state_api_key| {
+                let owner = api_key_owner_from_names(
+                    state_api_key,
+                    &state_users,
+                    &project_lookup,
+                    &cache_lookup,
+                )?;
+                Some((owner, state_api_key.name.as_str()))
+            })
+            .collect();
+
+        let managed = api::Entity::find()
+            .filter(api::Column::Managed.eq(true))
+            .all(self.db)
+            .await?;
+        for key in managed {
+            if key
+                .owner()
+                .is_some_and(|owner| declared.contains(&(owner, key.name.as_str())))
+            {
+                continue;
+            }
+            api::Entity::delete_by_id(key.id).exec(self.db).await?;
+            tracing::info!(kind = "API key", name = %key.name, "Deleted managed entity");
+        }
         Ok(())
     }
 
@@ -342,6 +379,100 @@ mod tests {
             key.cache_permission,
             cache_mask_from(&[CachePermission::ReadStore, CachePermission::WriteStore])
         );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn same_named_keys_of_different_owners_keep_their_own_credential_and_removal() {
+        let db = TestDatabase::create().await;
+        let connection = db.connection();
+        let owner = MUser {
+            account_origin: AccountOrigin::DeclaredInStateFile,
+            managed: true,
+            ..rows::user()
+        }
+        .into_active_model()
+        .insert(&connection)
+        .await
+        .unwrap();
+        let project = rows::project()
+            .into_active_model()
+            .insert(&connection)
+            .await
+            .unwrap();
+        let credentials_dir =
+            std::env::temp_dir().join(format!("gradient-state-{}", ApiId::now_v7()));
+        std::fs::create_dir_all(&credentials_dir).unwrap();
+        let user_hash = "a".repeat(64);
+        let project_hash = "b".repeat(64);
+        std::fs::write(
+            credentials_dir.join("gradient_api_user-deploy_key"),
+            &user_hash,
+        )
+        .unwrap();
+        std::fs::write(
+            credentials_dir.join("gradient_api_project-deploy_key"),
+            &project_hash,
+        )
+        .unwrap();
+        let user_key = StateApiKey {
+            name: "deploy".into(),
+            key_file: String::new(),
+            owned_by: owner.username.clone(),
+            permissions: Vec::new(),
+            cache_permissions: vec!["readStore".into()],
+            projects: Default::default(),
+            caches: Default::default(),
+        };
+        let project_key = StateApiKey {
+            owned_by: format!("project:{}", project.name),
+            cache_permissions: Vec::new(),
+            projects: [(project.name.clone(), vec!["viewProject".into()])].into(),
+            ..user_key.clone()
+        };
+        let transaction = sea_orm::TransactionTrait::begin(&connection).await.unwrap();
+        let app = StateApplicator {
+            db: &transaction,
+            crypt_secret_file: "",
+            credentials_dir: &credentials_dir,
+            email_enabled: false,
+            user_url_destination_allowlist: &Default::default(),
+        };
+
+        let applied = app
+            .apply_api_keys(&HashMap::from([
+                ("user-deploy".to_string(), user_key),
+                ("project-deploy".to_string(), project_key.clone()),
+            ]))
+            .await;
+        std::fs::remove_dir_all(&credentials_dir).unwrap();
+        applied.unwrap();
+        let hashes = |keys: Vec<api::Model>| {
+            let mut hashes: Vec<_> = keys.into_iter().map(|key| key.key).collect();
+            hashes.sort();
+            hashes
+        };
+        assert_eq!(
+            hashes(api::Entity::find().all(&transaction).await.unwrap()),
+            [user_hash, project_hash.clone()]
+        );
+
+        app.delete_undeclared_api_keys(&HashMap::from([(
+            "project-deploy".to_string(),
+            project_key,
+        )]))
+        .await
+        .unwrap();
+        let remaining = api::Entity::find().all(&transaction).await.unwrap();
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|key| key.owned_by_project)
+                .collect::<Vec<_>>(),
+            [Some(project.id)]
+        );
+        assert_eq!(hashes(remaining), [project_hash]);
+        transaction.commit().await.unwrap();
         db.finish().await;
     }
 
