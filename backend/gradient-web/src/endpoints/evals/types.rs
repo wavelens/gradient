@@ -7,12 +7,16 @@
 pub use gradient_api_types::{
     BuildItem, EntryPointBrief, EvaluationAbortReplacementRetryPhaseStartsAndExpectedDuration,
     EvaluationAction, EvaluationMessageResponse, EvaluationPhaseStartTimestamps,
-    EvaluationResponse, MakeEvaluationRequest, PaginatedBuilds,
+    EvaluationResponse, EvaluationStartKeyKind, MakeEvaluationRequest, PaginatedBuilds,
+    StartedByKey,
 };
+use gradient_db::lookup::by_ids;
 use gradient_entity::evaluation::EvaluationKind;
 use gradient_types::ids::*;
-use gradient_types::{MEntryPoint, MEvaluation, MEvaluationMessage};
+use gradient_types::{EApi, EProjectSshKey, MEntryPoint, MEvaluation, MEvaluationMessage};
+use sea_orm::{ConnectionTrait, DbErr};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Deserialize, Debug, Default, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -20,6 +24,48 @@ pub struct BuildsQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub scope: Option<BuildJobId>,
+}
+
+pub async fn load_started_by_keys<C: ConnectionTrait>(
+    db: &C,
+    evaluations: &[MEvaluation],
+) -> Result<HashMap<EvaluationId, StartedByKey>, DbErr> {
+    let api_key_ids: Vec<ApiId> = evaluations
+        .iter()
+        .filter_map(|evaluation| evaluation.started_by_api_key_id)
+        .collect();
+    let ssh_key_ids: Vec<ProjectSshKeyId> = evaluations
+        .iter()
+        .filter_map(|evaluation| evaluation.started_by_ssh_key_id)
+        .collect();
+    let api_keys = by_ids::<EApi, _>(db, &api_key_ids).await?;
+    let ssh_keys = by_ids::<EProjectSshKey, _>(db, &ssh_key_ids).await?;
+    Ok(evaluations
+        .iter()
+        .filter_map(|evaluation| {
+            let (kind, name) = match (
+                evaluation.started_by_api_key_id,
+                evaluation.started_by_ssh_key_id,
+            ) {
+                (Some(api_key), _) => (
+                    EvaluationStartKeyKind::ApiKey,
+                    &api_keys.get(&api_key)?.name,
+                ),
+                (None, Some(ssh_key)) => (
+                    EvaluationStartKeyKind::SshKey,
+                    &ssh_keys.get(&ssh_key)?.name,
+                ),
+                (None, None) => return None,
+            };
+            Some((
+                evaluation.id,
+                StartedByKey {
+                    kind,
+                    name: name.clone(),
+                },
+            ))
+        })
+        .collect())
 }
 
 pub fn new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration(
@@ -100,6 +146,7 @@ mod tests {
             prioritized: false,
             trigger: None,
             triggered_by: None,
+            started_by_key: None,
             waiting_reason: None,
             expected_thunks: progress.as_ref().map(|_| 450),
             progress,

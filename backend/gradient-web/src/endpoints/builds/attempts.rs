@@ -49,7 +49,7 @@ pub async fn list_build_attempts(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

@@ -1423,7 +1423,7 @@
 
       owned_by = mkOption {
         type = types.str;
-        description = "User name of the key's owner.";
+        description = "Owner of the key is a user name, `project:<name>` for keys that belong to a project, or `cache:<name>` for keys that belong to a cache. Project keys and cache keys have no user. A project key can access only its own project and the caches linked to that project. A cache key can access only its own cache. Grant permissions only in `projects` and `caches`.";
       };
 
       permissions = mkOption {

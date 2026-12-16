@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+pub mod api_keys;
 pub mod management;
 pub mod nix_channels;
 pub(crate) mod project_creation;

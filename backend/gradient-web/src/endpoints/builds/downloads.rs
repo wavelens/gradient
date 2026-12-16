@@ -198,7 +198,7 @@ pub async fn get_build_downloads(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -299,7 +299,7 @@ pub async fn get_build_download(
             BuildAccessContext::load(
                 &state.web_db,
                 build_id,
-                Caller::from(&maybe_user),
+                Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
                 api_key.as_ref(),
                 ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
             )

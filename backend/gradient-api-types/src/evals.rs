@@ -427,6 +427,19 @@ pub struct PaginatedBuilds {
     pub active_count: usize,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvaluationStartKeyKind {
+    ApiKey,
+    SshKey,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
+pub struct StartedByKey {
+    pub kind: EvaluationStartKeyKind,
+    pub name: String,
+}
+
 #[derive(Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub struct EvaluationResponse {
     pub id: EvaluationId,
@@ -452,6 +465,8 @@ pub struct EvaluationResponse {
     pub prioritized: bool,
     pub trigger: Option<EvaluationTriggerSummary>,
     pub triggered_by: Option<String>,
+    /// The project or cache API key, or the project SSH key, that started this evaluation. Absent when a user, a trigger or a webhook started it.
+    pub started_by_key: Option<StartedByKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_reason: Option<WaitingReason>,
     #[serde(skip_serializing_if = "Option::is_none")]

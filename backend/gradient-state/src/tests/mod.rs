@@ -1593,10 +1593,8 @@ fn validate_state_with_alice_acme_main_and_ci_api_key_json(
     api_key_json: &str,
 ) -> crate::validation::ValidationResult {
     let mut cfg: StateConfiguration = serde_json::from_str(WITHOUT_OPTIONAL_FIELDS).unwrap();
-    cfg.api_keys.insert(
-        "ci".into(),
-        serde_json::from_str(api_key_json).unwrap(),
-    );
+    cfg.api_keys
+        .insert("ci".into(), serde_json::from_str(api_key_json).unwrap());
     cfg.validate()
 }
 
@@ -1612,10 +1610,22 @@ fn state_api_key_with_entries_for_a_project_and_a_cache_is_valid() {
 #[test]
 fn state_api_key_entries_naming_unknown_targets_or_permissions_are_rejected() {
     for (entries, field) in [
-        (r#""projects": { "nope": ["viewProject"] }"#, "api_keys.ci.projects.nope"),
-        (r#""projects": { "acme": ["createProject"] }"#, "api_keys.ci.projects.acme"),
-        (r#""caches": { "nope": ["readStore"] }"#, "api_keys.ci.caches.nope"),
-        (r#""caches": { "main": ["pushEverything"] }"#, "api_keys.ci.caches.main"),
+        (
+            r#""projects": { "nope": ["viewProject"] }"#,
+            "api_keys.ci.projects.nope",
+        ),
+        (
+            r#""projects": { "acme": ["createProject"] }"#,
+            "api_keys.ci.projects.acme",
+        ),
+        (
+            r#""caches": { "nope": ["readStore"] }"#,
+            "api_keys.ci.caches.nope",
+        ),
+        (
+            r#""caches": { "main": ["pushEverything"] }"#,
+            "api_keys.ci.caches.main",
+        ),
         (r#""caches": { "main": [] }"#, "api_keys.ci.caches.main"),
     ] {
         let result = validate_state_with_alice_acme_main_and_ci_api_key_json(&format!(
@@ -1626,6 +1636,48 @@ fn state_api_key_entries_naming_unknown_targets_or_permissions_are_rejected() {
             "{entries}: errors: {:?}",
             result.errors
         );
+    }
+}
+
+#[test]
+fn state_project_and_cache_keys_hold_only_targets_inside_their_owner() {
+    for (key, valid_field) in [
+        (
+            r#""owned_by": "project:acme", "projects": { "acme": ["triggerEvaluation"] }"#,
+            None,
+        ),
+        (
+            r#""owned_by": "cache:main", "caches": { "main": ["readStore"] }"#,
+            None,
+        ),
+        (
+            r#""owned_by": "project:nope", "projects": { "acme": ["viewProject"] }"#,
+            Some("api_keys.ci.owned_by"),
+        ),
+        (
+            r#""owned_by": "project:acme", "permissions": ["viewProject"]"#,
+            Some("api_keys.ci.permissions"),
+        ),
+        (
+            r#""owned_by": "cache:main", "cache_permissions": ["readStore"]"#,
+            Some("api_keys.ci.permissions"),
+        ),
+        (
+            r#""owned_by": "cache:main", "projects": { "acme": ["viewProject"] }"#,
+            Some("api_keys.ci.projects.acme"),
+        ),
+    ] {
+        let result = validate_state_with_alice_acme_main_and_ci_api_key_json(&format!(
+            r#"{{ "name": "ci", "key_file": "/dev/null", {key} }}"#
+        ));
+        match valid_field {
+            None => assert!(result.is_valid, "{key}: errors: {:?}", result.errors),
+            Some(field) => assert!(
+                result.errors.iter().any(|e| e.field == field),
+                "{key}: errors: {:?}",
+                result.errors
+            ),
+        }
     }
 }
 

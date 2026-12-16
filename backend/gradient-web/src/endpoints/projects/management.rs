@@ -490,7 +490,7 @@ pub async fn get_project(
     };
     let permissions = caller_project_mask(
         &state.web_db,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         project.id,
         api_key.as_ref(),
     )

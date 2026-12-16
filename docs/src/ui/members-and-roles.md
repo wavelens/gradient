@@ -73,6 +73,7 @@ Roles map to individual permissions. Each permission covers one area of the proj
 | `triggerEvaluation` | Starting and aborting evaluations |
 | `openJobTerminal` | Shell, console, port forwarding, SSH login inside a running [exec job](../exec/terminals.md) |
 | `manageNotices` | Notices at the top of the project page |
+| `manageProjectApiKeys` | Creating, editing, revoking and deleting API keys of the project |
 
 !!! note
     Custom roles with `triggerEvaluation` and API keys with every project permission get `openJobTerminal` on upgrade from a release without `openJobTerminal`. API keys with a subset of permissions lose access to job terminals until their owner adds `openJobTerminal`. Remove `openJobTerminal` from custom roles that run evaluations but don't open terminals.

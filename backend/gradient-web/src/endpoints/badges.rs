@@ -135,7 +135,7 @@ async fn check_badge_project_access(
     }
     can_access_project_resource(
         db,
-        Caller::from(resolved_user),
+        Caller::from_user_and_api_key(resolved_user, api_key),
         api_key,
         project,
         ProjectItemLocation::ProjectAsWhole,

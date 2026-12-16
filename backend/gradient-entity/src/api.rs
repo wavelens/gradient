@@ -54,7 +54,46 @@ pub enum Relation {
     Cache,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApiKeyOwner {
+    User(UserId),
+    Project(ProjectId),
+    Cache(CacheId),
+}
+
+impl ApiKeyOwner {
+    pub fn user(self) -> Option<UserId> {
+        match self {
+            ApiKeyOwner::User(user) => Some(user),
+            ApiKeyOwner::Project(_) | ApiKeyOwner::Cache(_) => None,
+        }
+    }
+}
+
 impl Model {
+    pub fn owner(&self) -> Option<ApiKeyOwner> {
+        match (self.owned_by, self.owned_by_project, self.cache_id) {
+            (Some(user), None, None) => Some(ApiKeyOwner::User(user)),
+            (None, Some(project), None) => Some(ApiKeyOwner::Project(project)),
+            (None, None, Some(cache)) => Some(ApiKeyOwner::Cache(cache)),
+            _ => None,
+        }
+    }
+
+    pub fn set_owner_columns(self, owner: ApiKeyOwner) -> Self {
+        let (owned_by, owned_by_project, cache_id) = match owner {
+            ApiKeyOwner::User(user) => (Some(user), None, None),
+            ApiKeyOwner::Project(project) => (None, Some(project), None),
+            ApiKeyOwner::Cache(cache) => (None, None, Some(cache)),
+        };
+        Self {
+            owned_by,
+            owned_by_project,
+            cache_id,
+            ..self
+        }
+    }
+
     pub fn is_usable_at(&self, now: NaiveDateTime) -> bool {
         self.revoked_at.is_none() && self.expires_at.is_none_or(|expires_at| expires_at >= now)
     }

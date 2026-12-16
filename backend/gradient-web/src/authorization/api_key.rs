@@ -13,7 +13,8 @@ pub use gradient_db::api_keys::ApiKeyTargetMasks;
 use gradient_db::exec_jobs::tokens::ResolvedJobToken;
 use gradient_types::ids::CacheId;
 use gradient_types::{
-    ApiId, ExecJobAttemptId, ExecJobId, MApi, MSession, MUser, ProjectId, TaskId, UserId,
+    ApiId, ApiKeyOwner, ExecJobAttemptId, ExecJobId, MApi, MSession, MUser, ProjectId, TaskId,
+    UserId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct ApiKeyContext {
     pub targets: ApiKeyTargetMasks,
     pub allowed_ips: Vec<String>,
     pub job_binding: Option<JobTokenTaskAndExecJobIds>,
+    pub project_or_cache_key_id: Option<ApiId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,7 @@ impl ApiKeyContext {
             targets,
             allowed_ips: key.allowed_ips.clone().unwrap_or_default(),
             job_binding: None,
+            project_or_cache_key_id: None,
         }
     }
 
@@ -169,7 +172,7 @@ pub enum DecodedRequest {
         session: MSession,
     },
     ApiKey {
-        user_id: UserId,
+        owner: ApiKeyOwner,
         key: ApiId,
         context: ApiKeyContext,
     },
@@ -181,12 +184,11 @@ pub enum DecodedRequest {
 }
 
 impl DecodedRequest {
-    pub fn user_id(&self) -> UserId {
+    pub fn user_id(&self) -> Option<UserId> {
         match self {
-            DecodedRequest::Session { session } => session.user_id,
-            DecodedRequest::ApiKey { user_id, .. } | DecodedRequest::Job { user_id, .. } => {
-                *user_id
-            }
+            DecodedRequest::Session { session } => Some(session.user_id),
+            DecodedRequest::ApiKey { owner, .. } => owner.user(),
+            DecodedRequest::Job { user_id, .. } => Some(*user_id),
         }
     }
 
@@ -229,15 +231,15 @@ impl DecodedRequest {
         }
     }
 
-    pub fn principal(&self) -> Principal {
+    pub fn principal(&self) -> Option<Principal> {
         match self.job() {
-            Some(job) => Principal::Job(JobPrincipal {
+            Some(job) => Some(Principal::Job(JobPrincipal {
                 job: job.job,
                 attempt: job.attempt,
                 project: job.project,
                 task: job.task,
-            }),
-            None => Principal::User(self.user_id()),
+            })),
+            None => self.user_id().map(Principal::User),
         }
     }
 }
@@ -261,6 +263,7 @@ mod tests {
             targets: ApiKeyTargetMasks::default(),
             allowed_ips: Vec::new(),
             job_binding: None,
+            project_or_cache_key_id: None,
         }
     }
 
@@ -292,7 +295,7 @@ mod tests {
     fn keeps_superuser(key: ApiKeyContext, method: Method) -> bool {
         DecodedRequest::ApiKey {
             key: ApiId::now_v7(),
-            user_id: UserId::now_v7(),
+            owner: ApiKeyOwner::User(UserId::now_v7()),
             context: key,
         }
         .user_with_superuser_allowed_for_credential(superuser(), &method)

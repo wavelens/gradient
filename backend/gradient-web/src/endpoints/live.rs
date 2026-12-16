@@ -196,7 +196,7 @@ pub async fn task_live_ws(
         async move {
             load_task(
                 &db,
-                Caller::from(&user),
+                Caller::from_user_and_api_key(&user, api_key.as_ref()),
                 api_key.as_ref(),
                 project_name,
                 task_name,
@@ -282,7 +282,7 @@ pub async fn evaluation_live_ws(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -295,7 +295,7 @@ pub async fn evaluation_live_ws(
             EvalAccessContext::load(
                 &db,
                 eval_id,
-                Caller::from(&user),
+                Caller::from_user_and_api_key(&user, api_key.as_ref()),
                 api_key.as_ref(),
                 ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
             )
@@ -340,7 +340,7 @@ pub async fn build_live_ws(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -352,7 +352,7 @@ pub async fn build_live_ws(
             BuildAccessContext::load(
                 &db,
                 build_id,
-                Caller::from(&user),
+                Caller::from_user_and_api_key(&user, api_key.as_ref()),
                 api_key.as_ref(),
                 ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
             )

@@ -416,6 +416,25 @@ pub struct StateApiKey {
     pub caches: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyOwnerName<'a> {
+    User(&'a str),
+    Project(&'a str),
+    Cache(&'a str),
+}
+
+impl StateApiKey {
+    pub fn parse_owner(&self) -> ApiKeyOwnerName<'_> {
+        if let Some(project) = self.owned_by.strip_prefix("project:") {
+            ApiKeyOwnerName::Project(project)
+        } else if let Some(cache) = self.owned_by.strip_prefix("cache:") {
+            ApiKeyOwnerName::Cache(cache)
+        } else {
+            ApiKeyOwnerName::User(&self.owned_by)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateRole {
     pub name: String,

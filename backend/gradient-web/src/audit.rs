@@ -7,7 +7,7 @@
 //! Audit insert failures are only warned about. An audit write must never fail the operation it is
 //! recording.
 
-use crate::authorization::MaybeUser;
+use crate::authorization::{MaybeApiKey, MaybeUser};
 use axum::extract::FromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
@@ -46,6 +46,7 @@ pub struct Audit {
     db: DbContext,
     info: RequestInfo,
     actor: Option<UserId>,
+    project_or_cache_key_id: Option<ApiId>,
 }
 
 impl FromRequestParts<Arc<ServerState>> for Audit {
@@ -68,10 +69,15 @@ impl FromRequestParts<Arc<ServerState>> for Audit {
                     .and_then(|maybe| maybe.0.as_ref())
             })
             .map(|user| user.id);
+        let project_or_cache_key_id = parts
+            .extensions
+            .get::<MaybeApiKey>()
+            .and_then(|key| key.as_ref()?.project_or_cache_key_id);
         Ok(Self {
             db: state.db(),
             info,
             actor,
+            project_or_cache_key_id,
         })
     }
 }
@@ -82,6 +88,7 @@ impl Audit {
             db,
             info,
             actor: None,
+            project_or_cache_key_id: None,
         }
     }
 
@@ -126,7 +133,14 @@ impl Audit {
         owners: &[EventOwner],
         details: impl Into<Option<serde_json::Value>>,
     ) {
-        let metadata = details.into();
+        let mut metadata = details.into();
+        if let (None, Some(api_key_id)) = (actor, self.project_or_cache_key_id)
+            && let Some(fields) = metadata
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        {
+            fields.insert("api_key_id".to_owned(), serde_json::json!(api_key_id));
+        }
         let event = action.name();
         tracing::info!(
             target: "audit",

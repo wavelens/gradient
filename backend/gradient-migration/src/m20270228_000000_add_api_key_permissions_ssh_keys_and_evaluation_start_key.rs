@@ -58,10 +58,12 @@ const UP_STATEMENTS: &[&str] = &[
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_project_ssh_key_project_name ON public.project_ssh_key (project, name)",
     "ALTER TABLE public.evaluation ADD COLUMN IF NOT EXISTS started_by_ssh_key_id uuid REFERENCES public.project_ssh_key(id) ON UPDATE CASCADE ON DELETE SET NULL",
     "CREATE INDEX IF NOT EXISTS idx_evaluation_started_by_ssh_key_id ON public.evaluation (started_by_ssh_key_id) WHERE started_by_ssh_key_id IS NOT NULL",
+    "UPDATE public.role SET permission = permission | (1::bigint << 20) WHERE permission & (1::bigint << 9) <> 0",
 ];
 
 const DOWN_STATEMENTS: &[&str] = &[
     "SET LOCAL lock_timeout = '5s'",
+    "UPDATE public.role SET permission = permission & ~(1::bigint << 20)",
     "ALTER TABLE public.evaluation DROP COLUMN started_by_api_key_id, DROP COLUMN started_by_ssh_key_id",
     "DROP TABLE public.project_ssh_key",
     "DELETE FROM public.api WHERE owned_by IS NULL",

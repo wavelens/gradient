@@ -17,7 +17,7 @@ use axum::extract::{FromRequestParts, Path};
 use axum::http::request::Parts;
 use gradient_core::ServerState;
 use gradient_db::DbContext;
-use gradient_types::{MCache, MProject, MTask, MTeam, MUser, TeamRole};
+use gradient_types::{ApiId, MCache, MProject, MTask, MTeam, MUser, TeamRole};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::str::FromStr;
@@ -78,7 +78,7 @@ fn extension<T: Clone + Send + Sync + 'static>(parts: &Parts) -> WebResult<T> {
 
 pub trait RequestUser: Send + Sync + Sized {
     fn from_parts(parts: &Parts) -> WebResult<Self>;
-    fn caller(&self) -> Caller<'_>;
+    fn caller<'a>(&'a self, api_key: Option<&'a ApiKeyContext>) -> Caller<'a>;
 }
 
 impl RequestUser for MUser {
@@ -86,7 +86,7 @@ impl RequestUser for MUser {
         extension(parts)
     }
 
-    fn caller(&self) -> Caller<'_> {
+    fn caller<'a>(&'a self, _api_key: Option<&'a ApiKeyContext>) -> Caller<'a> {
         Caller::User(self)
     }
 }
@@ -96,8 +96,39 @@ impl RequestUser for Option<MUser> {
         Ok(extension::<MaybeUser>(parts)?.0)
     }
 
-    fn caller(&self) -> Caller<'_> {
-        Caller::from(self)
+    fn caller<'a>(&'a self, api_key: Option<&'a ApiKeyContext>) -> Caller<'a> {
+        Caller::from_user_and_api_key(self, api_key)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum UserOrApiKey {
+    User(Box<MUser>),
+    ApiKey(ApiId),
+}
+
+impl RequestUser for UserOrApiKey {
+    fn from_parts(parts: &Parts) -> WebResult<Self> {
+        let user = parts
+            .extensions
+            .get::<MUser>()
+            .or_else(|| parts.extensions.get::<MaybeUser>()?.0.as_ref());
+        if let Some(user) = user {
+            return Ok(Self::User(Box::new(user.clone())));
+        }
+        extension::<MaybeApiKey>(parts)?
+            .0
+            .and_then(|key| key.project_or_cache_key_id)
+            .map(Self::ApiKey)
+            .ok_or_else(WebError::invalid_credentials)
+    }
+
+    fn caller<'a>(&'a self, api_key: Option<&'a ApiKeyContext>) -> Caller<'a> {
+        match (self, api_key) {
+            (Self::User(user), _) => Caller::User(user),
+            (Self::ApiKey(_), Some(key)) => Caller::ApiKey(key),
+            (Self::ApiKey(_), None) => Caller::Anon,
+        }
     }
 }
 
@@ -171,6 +202,7 @@ pub mod can {
             ManageWebhooks,
             OpenJobTerminal,
             ManageNotices,
+            ManageProjectApiKeys,
             CreateProject,
             ReadSuperuser,
             WriteSuperuser,
@@ -203,6 +235,7 @@ pub struct Admin;
 pub struct AdminUnmanaged;
 pub struct Requires<P>(PhantomData<P>);
 pub struct RequiresUnmanaged<P>(PhantomData<P>);
+pub struct RequiresOrApiKey<P>(PhantomData<P>);
 
 pub trait ProjectRule: Send + Sync + 'static {
     type User: RequestUser;
@@ -239,6 +272,14 @@ impl<P: RequiredPermission> ProjectRule for RequiresUnmanaged<P> {
     };
 }
 
+impl<P: RequiredPermission> ProjectRule for RequiresOrApiKey<P> {
+    type User = UserOrApiKey;
+    const ACCESS: ProjectAccess = ProjectAccess::Require {
+        permission: P::PERMISSION,
+        reject_managed: false,
+    };
+}
+
 pub trait TaskRule: Send + Sync + 'static {
     type User: RequestUser;
     const ACCESS: TaskAccess;
@@ -267,6 +308,14 @@ impl<P: RequiredPermission> TaskRule for RequiresUnmanaged<P> {
     const ACCESS: TaskAccess = TaskAccess::Require {
         permission: P::PERMISSION,
         reject_managed: true,
+    };
+}
+
+impl<P: RequiredPermission> TaskRule for RequiresOrApiKey<P> {
+    type User = UserOrApiKey;
+    const ACCESS: TaskAccess = TaskAccess::Require {
+        permission: P::PERMISSION,
+        reject_managed: false,
     };
 }
 
@@ -300,6 +349,14 @@ impl<P: RequiredCachePermission> CacheRule for RequiresUnmanaged<P> {
     const ACCESS: CacheAccess = CacheAccess::Require {
         permission: P::PERMISSION,
         reject_managed: true,
+    };
+}
+
+impl<P: RequiredCachePermission> CacheRule for RequiresOrApiKey<P> {
+    type User = UserOrApiKey;
+    const ACCESS: CacheAccess = CacheAccess::Require {
+        permission: P::PERMISSION,
+        reject_managed: false,
     };
 }
 
@@ -344,7 +401,7 @@ impl<R: ProjectRule> FromRequestParts<Arc<ServerState>> for ProjectScope<R> {
         } = Incoming::<R::User>::read(parts, state).await?;
         let project = load_project(
             &db,
-            user.caller(),
+            user.caller(api_key.as_ref()),
             api_key.as_ref(),
             params.param("project")?,
             R::ACCESS,
@@ -383,7 +440,7 @@ impl<R: TaskRule> FromRequestParts<Arc<ServerState>> for TaskScope<R> {
         } = Incoming::<R::User>::read(parts, state).await?;
         let (project, task) = load_task(
             &db,
-            user.caller(),
+            user.caller(api_key.as_ref()),
             api_key.as_ref(),
             params.param("project")?,
             params.param("task")?,
@@ -423,7 +480,7 @@ impl<R: CacheRule> FromRequestParts<Arc<ServerState>> for CacheScope<R> {
         } = Incoming::<R::User>::read(parts, state).await?;
         let cache = load_cache(
             &db,
-            user.caller(),
+            user.caller(api_key.as_ref()),
             api_key.as_ref(),
             params.param("cache")?,
             R::ACCESS,

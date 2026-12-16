@@ -17,7 +17,9 @@ use crate::access::{
 use crate::api_spec::{Binary, TaskPath};
 use crate::audit::Audit;
 use crate::authorization::{MaybeApiKey, MaybeUser};
-use crate::endpoints::evals::types::new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration;
+use crate::endpoints::evals::types::{
+    load_started_by_keys, new_evaluation_abort_replacement_retry_phase_starts_and_expected_duration,
+};
 use crate::endpoints::evals::{live_progress, live_progress_status};
 use crate::endpoints::tasks::build_task_details_response_from_task_row_queue_summary_last_evaluations_triggers_and_caller_permission_mask;
 use crate::endpoints::{archive_headers, build_product_headers};
@@ -27,13 +29,14 @@ use crate::helpers::{CreatedEntityResponse, OptionExt, ok_json};
 use crate::lookup::require;
 use crate::refusal::SharedRefusal;
 use crate::resource::Resource;
-use crate::scope::{Readable, Requires, TaskScope, can};
+use crate::scope::{Readable, Requires, RequiresOrApiKey, TaskScope, UserOrApiKey, can};
 use crate::store_paths::original_text;
 use anyhow::Context;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use gradient_ci::StartedBy;
 use gradient_core::{InstanceMemory, ServerState};
 use gradient_db::evaluations::TaskEvaluationFilter;
 use gradient_db::lookup::{by_ids, get_any_task_by_name};
@@ -96,6 +99,7 @@ pub(super) async fn evaluations_to_summaries(
         .into_iter()
         .map(|(id, u)| (id, u.name))
         .collect();
+    let mut started_by_keys = load_started_by_keys(db, &evaluations).await?;
 
     let status_counts = gradient_db::task_board::cached_build_status_counts(
         db,
@@ -205,6 +209,7 @@ pub(super) async fn evaluations_to_summaries(
             wildcard: evaluation.wildcard.clone(),
             trigger,
             triggered_by,
+            started_by_key: started_by_keys.remove(&evaluation.id),
             pr_number,
             total_builds: builds.total(),
             builds,
@@ -261,19 +266,23 @@ pub async fn post_task_evaluate(
         user,
         db,
         ..
-    }: TaskScope<Requires<can::TriggerEvaluation>>,
+    }: TaskScope<RequiresOrApiKey<can::TriggerEvaluation>>,
     Extension(scheduler): Extension<Arc<Scheduler>>,
     body: Option<Json<Option<EvaluateRequest>>>,
 ) -> WebResult<Json<BaseResponse<CreatedEntityResponse>>> {
     let body = body.and_then(|Json(b)| b).unwrap_or_default();
     let attr = parse_evaluate_attr(body.attr.as_deref())?;
     let walk_mode = body.walk.unwrap_or_default();
+    let started_by = match user {
+        UserOrApiKey::User(user) => StartedBy::User(user.id),
+        UserOrApiKey::ApiKey(key) => StartedBy::ApiKey(key),
+    };
 
     let evaluation = match body.commit.as_deref() {
-        Some(commit) => evaluate_commit(&db, &task, user.id, commit, attr, walk_mode).await?,
+        Some(commit) => evaluate_commit(&db, &task, started_by, commit, attr, walk_mode).await?,
         None => {
             let request = FireRequest {
-                started_by: Some(user.id),
+                started_by: Some(started_by),
                 walk_mode,
                 wildcard_override: attr,
                 counts_as_trigger_run: false,
@@ -339,7 +348,7 @@ async fn evaluate_default_trigger(
 async fn evaluate_commit(
     db: &DbContext,
     task: &MTask,
-    started_by: UserId,
+    started_by: StartedBy,
     commit: &str,
     attr: Option<String>,
     walk_mode: WalkMode,
@@ -490,7 +499,7 @@ pub async fn get_task_details(
 
     let permissions = caller_project_mask(
         &state.web_db,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         project.id,
         api_key.as_ref(),
     )
@@ -1041,7 +1050,7 @@ pub async fn get_entry_point_download(
     };
     can_access_project_resource(
         &state.web_db,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         &project,
         ProjectItemLocation::ItemInTask {

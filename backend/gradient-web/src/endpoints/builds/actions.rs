@@ -5,7 +5,7 @@
  */
 
 use crate::access::{Caller, ProjectItemAccessRequirement};
-use crate::authorization::MaybeApiKey;
+use crate::authorization::{MaybeApiKey, MaybeUser};
 use crate::error::{WebError, WebResult, require_superuser};
 use crate::extractors::Path;
 use crate::helpers::ok_json;
@@ -30,7 +30,7 @@ use super::BuildAccessContext;
 )]
 pub async fn post_build_abort(
     state: State<Arc<ServerState>>,
-    Extension(user): Extension<MUser>,
+    Extension(MaybeUser(user)): Extension<MaybeUser>,
     Extension(api_key): Extension<MaybeApiKey>,
     Extension(scheduler): Extension<Arc<gradient_scheduler::Scheduler>>,
     Path(build_id): Path<BuildJobId>,
@@ -38,7 +38,7 @@ pub async fn post_build_abort(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::User(&user),
+        Caller::from_user_and_api_key(&user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::CanAbortRunningWork,
     )

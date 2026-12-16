@@ -151,7 +151,7 @@ pub async fn list_exec_job_outputs(
     let ctx = ExecJobAccessContext::load(
         &state.web_db,
         job,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -187,7 +187,7 @@ pub async fn get_exec_job_output(
     let ctx = ExecJobAccessContext::load(
         &state.web_db,
         job,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

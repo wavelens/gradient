@@ -75,7 +75,7 @@ pub async fn get_build_log(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -136,7 +136,7 @@ pub(crate) async fn post_build_log(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

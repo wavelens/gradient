@@ -86,6 +86,7 @@ mod oidc_pkce;
 mod old_direct_build_gone;
 mod patch_keeps_current_name;
 mod permission_grants_and_task_move_rules_on_real_db;
+mod project_and_cache_owned_api_keys_on_real_db;
 mod project_cache_subscriptions_on_real_db;
 mod project_creation_from_repository_on_real_db;
 mod project_git_https_credentials;

@@ -1263,12 +1263,15 @@ export type EvaluationResponse = EvaluationAbortReplacementRetryPhaseStartsAndEx
   prioritized: boolean;
   trigger?: EvaluationTriggerSummary | null;
   triggered_by?: string | null;
+  started_by_key?: StartedByKey | null;
   waiting_reason?: WaitingReason | null;
   progress?: EvaluationProgress | null;
   expected_thunks?: number | null;
   flake_generated?: boolean;
   pinned_channel_versions?: NixChannelPin[];
 };
+
+export type EvaluationStartKeyKind = "api_key" | "ssh_key";
 
 export type EvaluationStatus = "Queued" | "EvaluatingFlake" | "EvaluatingDerivation" | "Building" | "Waiting" | "Completed" | "Failed" | "Aborted" | "Fetching";
 
@@ -1280,6 +1283,7 @@ export type EvaluationSummary = EvaluationAbortReplacementRetryPhaseStartsAndExp
   wildcard: string;
   trigger?: EvaluationTriggerSummary | null;
   triggered_by?: string | null;
+  started_by_key?: StartedByKey | null;
   pr_number?: number | null;
   total_builds: number;
   builds: BuildStatusCounts;
@@ -2496,7 +2500,7 @@ export interface PendingUserDecisionsResponse {
   team_requests: TeamGrantRequestInboxEntry[];
 }
 
-export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "manageNotices" | "createProject" | "readSuperuser" | "writeSuperuser";
+export type Permission = "viewProject" | "manageProjectSettings" | "deleteProject" | "manageMembers" | "manageRoles" | "manageIntegrations" | "manageActions" | "manageWorkers" | "manageSubscriptions" | "manageSshKey" | "createTask" | "editTask" | "triggerEvaluation" | "manageTriggers" | "manageWebhooks" | "openJobTerminal" | "manageNotices" | "manageProjectApiKeys" | "createProject" | "readSuperuser" | "writeSuperuser";
 
 export interface PermissionEntry {
   id: string;
@@ -3025,6 +3029,11 @@ export interface StarredTask {
 export interface StartDeepGcResponse {
   task_id: AdminTaskId;
   status: string;
+}
+
+export interface StartedByKey {
+  kind: EvaluationStartKeyKind;
+  name: string;
 }
 
 export interface StartedEvaluationView {

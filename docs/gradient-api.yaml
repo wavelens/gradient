@@ -4153,6 +4153,230 @@ paths:
           $ref: '#/components/responses/Error'
       security:
       - bearerAuth: []
+  /api/v1/caches/{cache}/api-keys:
+    get:
+      tags:
+      - caches
+      summary: List cache API keys
+      description: List the API keys that belong to a cache. The keys have no user. Callers need cache permission `manageCacheKeys` and a session.
+      operationId: getCacheKeys
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Cache API keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ApiKeyInfo'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - caches
+      summary: Create a cache API key
+      description: Create an API key for a cache, not for a user. The key can access only this cache. Put the key permissions in `caches`. Requests with `permissions`, `cache_permissions`, `projects` or server-wide permissions fail. A key cannot hold permissions that the caller doesn't hold. Successful calls return the full key with the `GRAD` prefix once. The caller needs the cache permission `manageCacheKeys` and a session.
+      operationId: createCacheKey
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+        required: true
+      responses:
+        '200':
+          description: New API key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/api-keys/{api_id}:
+    delete:
+      tags:
+      - caches
+      summary: Delete a cache API key
+      description: Delete a cache key. Requests to delete a state-managed key fail. The caller needs the cache permission `manageCacheKeys` and a session.
+      operationId: deleteCacheKey
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: Key deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - caches
+      summary: Update a cache API key
+      description: Edit the name, permissions and allowed IP addresses of a cache key. The same limits apply as for a new cache key. The caller needs the cache permission `manageCacheKeys` and a session.
+      operationId: patchCacheKey
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchApiKeyRequest'
+        required: true
+      responses:
+        '200':
+          description: Updated key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ApiKeyInfo'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/api-keys/{api_id}/regenerate:
+    post:
+      tags:
+      - caches
+      summary: Regenerate a cache API key
+      description: Replace the secret of a cache key and return the new full key once. Requests with the old secret fail immediately. The caller needs the cache permission `manageCacheKeys` and a session.
+      operationId: regenerateCacheKey
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: New API key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/caches/{cache}/api-keys/{api_id}/revoke:
+    post:
+      tags:
+      - caches
+      summary: Revoke a cache API key
+      description: Mark a cache key as revoked without deleting it. Revoked keys fail authentication immediately. The caller needs the cache permission `manageCacheKeys` and a session.
+      operationId: revokeCacheKey
+      parameters:
+      - name: cache
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: Key revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
   /api/v1/caches/{cache}/invitations:
     get:
       tags:
@@ -8478,6 +8702,230 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/PersonWithAccessToProjectOrCache'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/api-keys:
+    get:
+      tags:
+      - projects
+      summary: List project API keys
+      description: List the API keys that belong to a project. These keys have no user. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: getProjectKeys
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Project API keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ApiKeyInfo'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    post:
+      tags:
+      - projects
+      summary: Create a project API key
+      description: Create an API key for a project. The key doesn't belong to a user. The key can reach only this project and the linked caches of the project. Set permissions in `projects` and `caches`. Requests with server-wide permissions fail. Requests with `permissions` or `cache_permissions` fail. A key can't hold permissions that the caller doesn't have. Successful calls return the full key with the `GRAD` prefix once. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: createProjectKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+        required: true
+      responses:
+        '200':
+          description: New API key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/api-keys/{api_id}:
+    delete:
+      tags:
+      - projects
+      summary: Delete a project API key
+      description: Delete a project key. Requests to delete a state-managed key fail. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: deleteProjectKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: Key deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+    patch:
+      tags:
+      - projects
+      summary: Update a project API key
+      description: Edit the name of a project key, its permissions, its project and cache entries and its allowed IP addresses. The same limits apply as for a new project key. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: patchProjectKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchApiKeyRequest'
+        required: true
+      responses:
+        '200':
+          description: Updated key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    $ref: '#/components/schemas/ApiKeyInfo'
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/api-keys/{api_id}/regenerate:
+    post:
+      tags:
+      - projects
+      summary: Regenerate a project API key
+      description: Replace the secret of a project key and return the new full key once. Requests that use the old secret fail immediately. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: regenerateProjectKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: New API key
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
+        default:
+          $ref: '#/components/responses/Error'
+      security:
+      - bearerAuth: []
+  /api/v1/projects/{project}/api-keys/{api_id}/revoke:
+    post:
+      tags:
+      - projects
+      summary: Revoke a project API key
+      description: Mark a project key as revoked without deleting the key. Revoked keys fail authentication immediately. The caller needs the project permission `manageProjectApiKeys` and a session.
+      operationId: revokeProjectKey
+      parameters:
+      - name: project
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: api_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/ApiId'
+      responses:
+        '200':
+          description: Key revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                - message
+                properties:
+                  error:
+                    type: boolean
+                  message:
+                    type: string
         default:
           $ref: '#/components/responses/Error'
       security:
@@ -21016,6 +21464,11 @@ components:
             type:
             - string
             - 'null'
+          started_by_key:
+            oneOf:
+            - $ref: '#/components/schemas/StartedByKey'
+              description: The project or cache API key, or the project SSH key, that started this evaluation. Absent when a user, a trigger or a webhook started it.
+            - type: 'null'
           waiting_reason:
             oneOf:
             - $ref: '#/components/schemas/WaitingReason'
@@ -21036,6 +21489,11 @@ components:
             type: array
             items:
               $ref: '#/components/schemas/NixChannelPin'
+    EvaluationStartKeyKind:
+      type: string
+      enum:
+      - api_key
+      - ssh_key
     EvaluationStatus:
       type: string
       enum:
@@ -21086,6 +21544,10 @@ components:
             type:
             - string
             - 'null'
+          started_by_key:
+            oneOf:
+            - $ref: '#/components/schemas/StartedByKey'
+            - type: 'null'
           pr_number:
             type:
             - integer
@@ -24808,6 +25270,7 @@ components:
       - manageWebhooks
       - openJobTerminal
       - manageNotices
+      - manageProjectApiKeys
       - createProject
       - readSuperuser
       - writeSuperuser
@@ -26233,6 +26696,16 @@ components:
         task_id:
           $ref: '#/components/schemas/AdminTaskId'
         status:
+          type: string
+    StartedByKey:
+      type: object
+      required:
+      - kind
+      - name
+      properties:
+        kind:
+          $ref: '#/components/schemas/EvaluationStartKeyKind'
+        name:
           type: string
     StartedEvaluationView:
       type: object

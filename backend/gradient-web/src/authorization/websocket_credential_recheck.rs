@@ -219,8 +219,10 @@ impl AlreadyOpenConnectionCredentialAndHandlerAccessRecheckInputs {
         {
             return false;
         }
-        let Ok(Some(user)) = by_id::<EUser, _>(&dependencies.web_db, decoded.user_id()).await
-        else {
+        let Some(user_id) = decoded.user_id() else {
+            return false;
+        };
+        let Ok(Some(user)) = by_id::<EUser, _>(&dependencies.web_db, user_id).await else {
             return false;
         };
         if !user.active {
@@ -669,6 +671,7 @@ mod tests {
             all_caches_mask: 0,
             targets: Default::default(),
             allowed_ips: Vec::new(),
+            project_or_cache_key_id: None,
             job_binding: None,
         };
         let mut open = Vec::new();

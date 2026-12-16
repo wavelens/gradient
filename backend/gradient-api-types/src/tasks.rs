@@ -403,6 +403,7 @@ pub struct EvaluationSummary {
     pub wildcard: String,
     pub trigger: Option<EvaluationTriggerSummary>,
     pub triggered_by: Option<String>,
+    pub started_by_key: Option<StartedByKey>,
     pub pr_number: Option<u64>,
     pub total_builds: i64,
     pub builds: BuildStatusCounts,

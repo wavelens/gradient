@@ -28,6 +28,18 @@ Responses use the envelope `{ "error": false, "message": <payload> }`. Set `erro
 
 ## API Keys
 
+### Key Owners
+
+- Keys belong to a user, a project, or a cache.
+- User keys act as their user. Their permissions intersect with the user's role in each project.
+- Project keys and cache keys have no user. Their permissions are exactly the permissions on the key.
+- A project key can reach its project and the caches linked to that project. A cache key can reach only its cache.
+- A key without a user can use only the project page, evaluations, build jobs, logs and cache uploads. Other endpoints return `403`.
+- A member with `manageProjectApiKeys` can manage project keys. A member with `manageCacheKeys` can manage cache keys.
+- Evaluations that use a project key record that key in `started_by_key`.
+
+### Key Permissions
+
 - Each key acts with its own permission set. These permissions intersect with the owner's role in each project.
 - Keys limited to listed projects return `404` for all other projects.
 - Keys with only cache entries can operate on listed caches only.

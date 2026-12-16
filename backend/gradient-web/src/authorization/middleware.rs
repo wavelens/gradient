@@ -246,16 +246,24 @@ pub async fn authorize(
     let api_key_context = decoded.api_key_context();
     if api_key_context.is_some_and(|context| !ip_allowed(client_ip, &context.allowed_ips)) {
         let denial = SharedRefusal::SourceIpNotAllowed;
-        return Err(deny(&audit, Some(user_id), method, path, denial).await);
+        return Err(deny(&audit, user_id, method, path, denial).await);
     }
 
     let (mut parts, body) = req.into_parts();
     if let Err(denial) = job_scope_of_caller(&mut parts, &decoded, &state.web_db).await {
-        return Err(deny(&audit, Some(user_id), method, path, denial).await);
+        return Err(deny(&audit, user_id, method, path, denial).await);
     }
     if let Err(denial) = refuse_request_outside_api_key_scope(&parts, api_key_context) {
-        return Err(deny(&audit, Some(user_id), method, path, denial).await);
+        return Err(deny(&audit, user_id, method, path, denial).await);
     }
+
+    let Some(user_id) = user_id else {
+        parts.extensions.insert(MaybeUser(None));
+        parts.extensions.insert(MaybeApiKey::from(&decoded));
+        parts.extensions.insert(decoded.rate_limit_bucket());
+        parts.extensions.insert(ClientIp(client_ip));
+        return Ok(next.run(Request::from_parts(parts, body)).await);
+    };
 
     let Some(current_user) = by_id::<EUser, _>(&state.web_db, user_id).await? else {
         let denial = Denial::UnknownUser;
@@ -281,9 +289,14 @@ pub async fn authorize(
     }
     let current_user =
         decoded.user_with_superuser_allowed_for_credential(current_user, &parts.method);
+    parts
+        .extensions
+        .insert(MaybeUser(Some(current_user.clone())));
     parts.extensions.insert(current_user);
     parts.extensions.insert(MaybeApiKey::from(&decoded));
-    parts.extensions.insert(decoded.principal());
+    if let Some(principal) = decoded.principal() {
+        parts.extensions.insert(principal);
+    }
     parts.extensions.insert(decoded.rate_limit_bucket());
     parts.extensions.insert(ClientIp(client_ip));
     let mut response = next.run(Request::from_parts(parts, body)).await;
@@ -311,7 +324,7 @@ async fn optional_caller(
     headers: &HeaderMap,
     method: &Method,
     client_ip: IpAddr,
-) -> WebResult<Option<(MUser, DecodedRequest)>> {
+) -> WebResult<Option<(Option<MUser>, DecodedRequest)>> {
     let Some(token) = extract_bearer_or_cookie(headers) else {
         return Ok(None);
     };
@@ -334,7 +347,7 @@ async fn verify_credential_and_return_user_and_decoded_credential(
     token: String,
     method: &Method,
     client_ip: IpAddr,
-) -> WebResult<(MUser, DecodedRequest)> {
+) -> WebResult<(Option<MUser>, DecodedRequest)> {
     let decoded = decode_jwt(db, jwt_secret, last_used_stamps, token)
         .await
         .map_err(token_decode_status_to_web_error)?;
@@ -346,7 +359,10 @@ async fn verify_credential_and_return_user_and_decoded_credential(
         return Err(SharedRefusal::SourceIpNotAllowed.into());
     }
 
-    let user = by_id::<EUser, _>(db, decoded.user_id())
+    let Some(user_id) = decoded.user_id() else {
+        return Ok((None, decoded));
+    };
+    let user = by_id::<EUser, _>(db, user_id)
         .await?
         .ok_or(Denial::UnknownUser)?;
     if !user.active {
@@ -354,7 +370,7 @@ async fn verify_credential_and_return_user_and_decoded_credential(
     }
 
     let user = decoded.user_with_superuser_allowed_for_credential(user, method);
-    Ok((user, decoded))
+    Ok((Some(user), decoded))
 }
 
 fn optional_auth_error_to_response_and_delete_session_cookie(
@@ -421,9 +437,11 @@ pub async fn authorize_optional(
                 state.config.server.use_tls,
             )
             .await;
-            parts.extensions.insert(MaybeUser(Some(user)));
+            parts.extensions.insert(MaybeUser(user));
             parts.extensions.insert(MaybeApiKey::from(&decoded));
-            parts.extensions.insert(decoded.principal());
+            if let Some(principal) = decoded.principal() {
+                parts.extensions.insert(principal);
+            }
             parts.extensions.insert(decoded.rate_limit_bucket());
         }
         None => {

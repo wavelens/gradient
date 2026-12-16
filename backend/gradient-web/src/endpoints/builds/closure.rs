@@ -248,7 +248,7 @@ pub async fn get_build_closure(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -284,7 +284,7 @@ pub async fn get_eval_closure(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -371,7 +371,7 @@ pub async fn get_build_runtime_closure(
     let ctx = BuildAccessContext::load(
         &state.web_db,
         build_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )
@@ -413,7 +413,7 @@ pub async fn get_eval_runtime_closure(
     let ctx = EvalAccessContext::load(
         &state.web_db,
         evaluation_id,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

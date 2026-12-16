@@ -15,7 +15,7 @@ use crate::endpoints::upload_chunk::{delete_upload_after_finalize, write_chunk_a
 use crate::error::{WebError, WebResult};
 use crate::extractors::{JsonBody, Query};
 use crate::helpers::ok_json;
-use crate::scope::{CacheScope, Requires, can};
+use crate::scope::{CacheScope, RequiresOrApiKey, UserOrApiKey, can};
 use anyhow::Context;
 use axum::Extension;
 use axum::body::Bytes;
@@ -66,7 +66,7 @@ pub struct NarUploadForm {
     responses((status = CREATED, description = "NAR stored", body = StoredNar), WebError)
 )]
 pub async fn nars_upload(
-    CacheScope { cache, user, .. }: CacheScope<Requires<can::WriteStore>>,
+    CacheScope { cache, user, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
@@ -122,7 +122,7 @@ pub async fn nars_upload(
                 upload.file_size,
             ),
             &state.graph,
-            build_rest_upload_producer_record(cache.id, user.id, credential),
+            build_rest_upload_producer_record(cache.id, &user, credential),
             temporary,
             &upload,
         )
@@ -344,12 +344,15 @@ pub struct NarChunkQuery {
 
 fn build_rest_upload_producer_record(
     cache: CacheId,
-    uploader: UserId,
+    uploader: &UserOrApiKey,
     credential: Option<Extension<RateLimitBucketOwner>>,
 ) -> StoredContentProducer {
     StoredContentProducer::Upload {
         caches: vec![cache],
-        user: Some(uploader),
+        user: match uploader {
+            UserOrApiKey::User(user) => Some(user.id),
+            UserOrApiKey::ApiKey(_) => None,
+        },
         api_key: match credential {
             Some(Extension(RateLimitBucketOwner::ApiKey(key))) => Some(key),
             _ => None,
@@ -406,7 +409,7 @@ fn parse_upload_path_to_store_hash(segment: &str, mapper: &StorePathMapper) -> W
     responses((status = OK, description = "Chunk staged", body = ChunkReceived), WebError)
 )]
 pub async fn nar_chunk(
-    CacheScope { cache, params, .. }: CacheScope<Requires<can::WriteStore>>,
+    CacheScope { cache, params, .. }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
     state: State<Arc<ServerState>>,
     Query(NarChunkQuery { offset }): Query<NarChunkQuery>,
     body: Bytes,
@@ -472,7 +475,7 @@ pub async fn nar_finalize(
         user,
         params,
         ..
-    }: CacheScope<Requires<can::WriteStore>>,
+    }: CacheScope<RequiresOrApiKey<can::WriteStore>>,
     credential: Option<Extension<RateLimitBucketOwner>>,
     state: State<Arc<ServerState>>,
     audit: Audit,
@@ -531,7 +534,7 @@ pub async fn nar_finalize(
             upload.file_size,
         ),
         &state.graph,
-        build_rest_upload_producer_record(cache.id, user.id, credential),
+        build_rest_upload_producer_record(cache.id, &user, credential),
         temporary,
         &upload,
     )

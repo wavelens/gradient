@@ -38,7 +38,7 @@ pub async fn list_exec_job_pull_requests(
     ExecJobAccessContext::load(
         &state.web_db,
         job,
-        Caller::from(&maybe_user),
+        Caller::from_user_and_api_key(&maybe_user, api_key.as_ref()),
         api_key.as_ref(),
         ProjectItemAccessRequirement::PublicProjectOrCanViewProject,
     )

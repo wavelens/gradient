@@ -13,7 +13,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, IntoActiveModel,
     QueryFilter, QueryOrder,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApiKeyTargetMasks {
@@ -36,6 +36,49 @@ impl ApiKeyTargetMasks {
             }
             (None, None) => {}
         }
+    }
+
+    pub fn retain_project_and_cache_ids(&mut self, allowed: &AllowedProjectCacheIds) {
+        self.projects
+            .retain(|project, _| allowed.projects.contains(project));
+        self.caches
+            .retain(|cache, _| allowed.caches.contains(cache));
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllowedProjectCacheIds {
+    pub projects: BTreeSet<ProjectId>,
+    pub caches: BTreeSet<CacheId>,
+}
+
+pub async fn get_owner_projects_and_caches<C: ConnectionTrait>(
+    db: &C,
+    owner: ApiKeyOwner,
+) -> Result<Option<AllowedProjectCacheIds>, DbErr> {
+    Ok(match owner {
+        ApiKeyOwner::User(_) => None,
+        ApiKeyOwner::Project(project) => Some(AllowedProjectCacheIds {
+            projects: BTreeSet::from([project]),
+            caches: crate::projects::caches::subscriptions_of(db, project)
+                .await?
+                .into_iter()
+                .map(|link| link.cache)
+                .collect(),
+        }),
+        ApiKeyOwner::Cache(cache) => Some(AllowedProjectCacheIds {
+            projects: BTreeSet::new(),
+            caches: BTreeSet::from([cache]),
+        }),
+    })
+}
+
+fn owned_by(owner: ApiKeyOwner) -> Condition {
+    let condition = Condition::all();
+    match owner {
+        ApiKeyOwner::User(user) => condition.add(CApi::OwnedBy.eq(user)),
+        ApiKeyOwner::Project(project) => condition.add(CApi::OwnedByProject.eq(project)),
+        ApiKeyOwner::Cache(cache) => condition.add(CApi::CacheId.eq(cache)),
     }
 }
 
@@ -83,13 +126,15 @@ pub async fn replace_target_masks<C: ConnectionTrait>(
                 .iter()
                 .map(|(cache, permission)| (None, Some(*cache), *permission)),
         )
-        .map(|(project, cache, permission)| AApiKeyProjectCachePermission {
-            id: Set(ApiKeyProjectCachePermissionId::now_v7()),
-            api: Set(api),
-            project: Set(project),
-            cache: Set(cache),
-            permission: Set(permission),
-        })
+        .map(
+            |(project, cache, permission)| AApiKeyProjectCachePermission {
+                id: Set(ApiKeyProjectCachePermissionId::now_v7()),
+                api: Set(api),
+                project: Set(project),
+                cache: Set(cache),
+                permission: Set(permission),
+            },
+        )
         .collect::<Vec<_>>();
     if !rows.is_empty() {
         EApiKeyProjectCachePermission::insert_many(rows)
@@ -99,9 +144,12 @@ pub async fn replace_target_masks<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn of_user<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<MApi>, DbErr> {
+pub async fn list_by_owner<C: ConnectionTrait>(
+    db: &C,
+    owner: ApiKeyOwner,
+) -> Result<Vec<MApi>, DbErr> {
     EApi::find()
-        .filter(CApi::OwnedBy.eq(user))
+        .filter(owned_by(owner))
         .order_by_desc(CApi::CreatedAt)
         .all(db)
         .await
@@ -109,29 +157,24 @@ pub async fn of_user<C: ConnectionTrait>(db: &C, user: UserId) -> Result<Vec<MAp
 
 pub async fn by_owner_and_name<C: ConnectionTrait>(
     db: &C,
-    owner: UserId,
+    owner: ApiKeyOwner,
     name: &str,
 ) -> Result<Option<MApi>, DbErr> {
     EApi::find()
-        .filter(
-            Condition::all()
-                .add(CApi::OwnedBy.eq(owner))
-                .add(CApi::Name.eq(name)),
-        )
+        .filter(owned_by(owner).add(CApi::Name.eq(name)))
         .one(db)
         .await
 }
 
 pub async fn other_with_name<C: ConnectionTrait>(
     db: &C,
-    owner: UserId,
+    owner: ApiKeyOwner,
     name: &str,
     api_key: ApiId,
 ) -> Result<Option<MApi>, DbErr> {
     EApi::find()
         .filter(
-            Condition::all()
-                .add(CApi::OwnedBy.eq(owner))
+            owned_by(owner)
                 .add(CApi::Name.eq(name))
                 .add(CApi::Id.ne(api_key)),
         )
