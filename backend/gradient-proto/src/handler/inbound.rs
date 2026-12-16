@@ -1781,6 +1781,7 @@ impl RpcContext {
             .await;
             return;
         };
+        let permit_wait_started = Instant::now();
         let _permit = match tokio::time::timeout_at(
             work_deadline,
             Arc::clone(&self.handles.cache_query_tasks).acquire_owned(),
@@ -1793,6 +1794,8 @@ impl RpcContext {
                 return;
             }
         };
+        record_cache_query_step_ms("permit wait", permit_wait_started);
+        let answer_started = Instant::now();
         let mapper = match tokio::time::timeout_at(
             work_deadline,
             self.handles.db.project_mapper(project_id),
@@ -1862,6 +1865,7 @@ impl RpcContext {
             }
             _ => return,
         };
+        record_cache_query_step_ms("answer", answer_started);
         self.send_reply_or_close(&outbound_message(reply, &mapper), total_deadline)
             .await;
     }
@@ -4651,4 +4655,12 @@ mod job_limit_tests {
         );
         stop_sessions_actor_wait_for_server_shutdown_and_drop_test_database(setup).await;
     }
+}
+
+fn record_cache_query_step_ms(step: &str, started: Instant) {
+    gradient_util::telemetry::STATS.record(
+        gradient_util::telemetry::metric::CACHE_QUERY_MS,
+        step,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
 }

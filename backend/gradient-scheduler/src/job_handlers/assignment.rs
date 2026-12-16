@@ -121,6 +121,7 @@ impl Scheduler {
             return (Vec::new(), MissingInputRows::default());
         }
         let (positions, builds): (Vec<usize>, Vec<Assignment>) = builds.into_iter().unzip();
+        let started_at = std::time::Instant::now();
         let claimed = match connection {
             Some(connection) => {
                 self.claim_picked_builds(worker_id, connection, builds)
@@ -132,6 +133,7 @@ impl Scheduler {
                 Err(builds)
             }
         };
+        record_dispatch_step_ms("claim write", started_at);
         match claimed {
             Ok(results) => {
                 let mut started = Vec::new();
@@ -143,10 +145,12 @@ impl Scheduler {
                     }
                 }
                 let results = positions.into_iter().zip(results);
-                match self
+                let read_at = std::time::Instant::now();
+                let missing_inputs = self
                     .read_missing_inputs(worker_id, &started, &started_projects)
-                    .await
-                {
+                    .await;
+                record_dispatch_step_ms("claim closure read", read_at);
+                match missing_inputs {
                     Some(missing_inputs) => (
                         self.keep_claimed_assignments(worker_id, results).await,
                         missing_inputs,
@@ -704,6 +708,14 @@ impl Scheduler {
 const TRANSITION_CEILING_MS: u64 = 60_000;
 
 const TRANSITION_FLOOR_MS: u64 = 500;
+
+fn record_dispatch_step_ms(step: &str, started: std::time::Instant) {
+    gradient_util::telemetry::STATS.record(
+        metric::DISPATCH_MS,
+        step,
+        started.elapsed().as_secs_f64() * 1000.0,
+    );
+}
 
 fn transition_budget(heartbeat_timeout_secs: u64) -> Duration {
     let ms = match heartbeat_timeout_secs {
