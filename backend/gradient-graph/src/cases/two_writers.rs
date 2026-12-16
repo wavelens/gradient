@@ -25,11 +25,12 @@ use super::writer::{
     count_queued_parent_builds, entry_point, output_report, wait_for_unblocked_parents,
 };
 use super::{
-    A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, drv, drv_nar,
-    nar, reported_output, with_attr, with_output, with_references,
+    A, A_OUT, A1, A1_OUT, A2, A2_OUT, B, B_OUT, Case, D, D_OUT, P, P_OUT, X, X_OUT, chain, drv,
+    drv_nar, nar, reported_output, with_attr, with_output, with_references,
 };
 use crate::messages::{
-    BuildCompleted, GcRequest, NarCommit, OrphanCause, RecordReport, RequeueScope, Transition,
+    BuildClaimResult, BuildCompleted, GcRequest, NarCommit, OrphanCause, RecordReport,
+    RequeueScope, Transition,
 };
 use crate::test_ctx::Batch;
 use crate::writer::{
@@ -977,5 +978,30 @@ async fn w_a_build_skipped_beside_a_new_wanted_parent_is_wanted_again() {
         d.status,
         d.wanted
     );
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_claim_commits_while_the_graph_writer_holds_an_open_transaction() {
+    let e1 = EvaluationId::now_v7();
+    let case = Case::start(chain(e1)).await;
+    let claim = case.make_build_claim(e1, B, None).await;
+    let ready = Transition::Ready {
+        shared_builds: case.sb_ids(&[A]).await,
+        closure_sizes: Vec::new(),
+    };
+    let release = pause_before_commit("transition");
+
+    let stamped = ask(&case, |reply| GraphMsg::Transition(ready, reply));
+    until_paused().await;
+    let claimed = tokio::time::timeout(REPLY_WAIT, case.claim_builds(vec![claim]))
+        .await
+        .expect("the claim commits while the graph writer is busy");
+    release.notify_one();
+    answer(stamped, "the ready stamp").await;
+
+    assert_eq!(claimed, [BuildClaimResult::Claimed]);
+    assert_eq!(case.status(B).await, BuildStatus::Building, "sb(B)");
+    assert!(case.sb(A).await.ready_at.is_some(), "sb(A).ready_at set");
     case.finish().await;
 }

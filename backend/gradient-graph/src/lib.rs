@@ -6,6 +6,7 @@
 
 #![recursion_limit = "256"]
 
+pub mod build_dispatch_writer;
 pub mod messages;
 pub mod writer;
 
@@ -47,6 +48,7 @@ use ractor::rpc::CallResult;
 use ractor::{ACTIVE_STATES, Actor, ActorCell, ActorRef, RpcReplyPort, SpawnErr};
 use tokio::sync::watch;
 
+use build_dispatch_writer::BuildDispatchMsg;
 use claims::PublishFailurePageSizeAndWaitingParentBuilds;
 pub use claims::{
     DEPENDENCY_OUTPUT_SIGNING_SELECT_STATEMENT_TIMEOUT, DependencyOutputPublishRoundResult,
@@ -78,6 +80,7 @@ impl std::error::Error for ConsistencyCheckDemotionFailed {
 
 pub struct Graph {
     writer: watch::Sender<Option<ActorRef<GraphMsg>>>,
+    build_dispatch_writer: watch::Sender<Option<ActorRef<BuildDispatchMsg>>>,
     events: OnceLock<EventBus>,
     ctx: OnceLock<DbContext>,
     publish_failure_page_size_and_waiting_parent_builds:
@@ -115,6 +118,7 @@ impl Graph {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             writer: watch::channel(None).0,
+            build_dispatch_writer: watch::channel(None).0,
             events: OnceLock::new(),
             ctx: OnceLock::new(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
@@ -127,6 +131,7 @@ impl Graph {
     pub fn stub() -> Arc<Self> {
         Arc::new(Self {
             writer: watch::channel(None).0,
+            build_dispatch_writer: watch::channel(None).0,
             events: OnceLock::new(),
             ctx: OnceLock::new(),
             publish_failure_page_size_and_waiting_parent_builds: Default::default(),
@@ -160,7 +165,11 @@ impl Graph {
     ) -> Result<ActorRef<GraphMsg>, SpawnErr> {
         let _ = self.events.set(ctx.events.clone());
         let _ = self.ctx.set(ctx.clone());
-        let args = GraphArgs { ctx, health };
+        let args = GraphArgs {
+            ctx,
+            health,
+            build_dispatch_writer: self.build_dispatch_writer.clone(),
+        };
         let (writer, _) = match parent {
             Some(parent) => Actor::spawn_linked(None, GraphWriter, args, parent).await?,
             None => Actor::spawn(None, GraphWriter, args).await?,
@@ -174,38 +183,30 @@ impl Graph {
         self.writer.send_replace(Some(writer))
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn replace_build_dispatch_writer(
+        &self,
+        writer: ActorRef<BuildDispatchMsg>,
+    ) -> Option<ActorRef<BuildDispatchMsg>> {
+        self.build_dispatch_writer.send_replace(Some(writer))
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn build_dispatch_writer(&self) -> Option<ActorRef<BuildDispatchMsg>> {
+        self.build_dispatch_writer.borrow().clone()
+    }
+
     fn announce<E: Into<Event>>(&self, event: impl FnOnce() -> E) {
         if let Some(bus) = self.events.get() {
             bus.publish(event());
         }
     }
 
-    async fn live(&self) -> anyhow::Result<ActorRef<GraphMsg>> {
-        let mut rx = self.writer.subscribe();
-        let live = tokio::time::timeout(
-            CALL_TIMEOUT,
-            rx.wait_for(|a| {
-                a.as_ref()
-                    .is_some_and(|a| ACTIVE_STATES.contains(&a.get_status()))
-            }),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("graph writer unavailable"))?
-        .map_err(|_| anyhow::anyhow!("graph writer closed"))?;
-        Ok(live.clone().expect("wait_for guarantees Some"))
-    }
-
     async fn call<T: Send + 'static>(
         &self,
         msg: impl FnOnce(RpcReplyPort<anyhow::Result<T>>) -> GraphMsg,
     ) -> anyhow::Result<T> {
-        match self.live().await?.call(msg, None).await {
-            Ok(CallResult::Success(result)) => result,
-            Ok(CallResult::SenderError | CallResult::Timeout) => {
-                Err(anyhow::anyhow!("graph writer dropped the reply"))
-            }
-            Err(e) => Err(anyhow::anyhow!("graph writer unreachable: {e}")),
-        }
+        send_actor_request(&self.writer, "graph writer", msg).await
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(eval_id = %batch.evaluation, derivations = batch.derivations.len()))]
@@ -322,12 +323,16 @@ impl Graph {
             });
         }
         let worker_id = worker_id.to_owned();
-        self.call(|reply| GraphMsg::ClaimBuildBatch {
-            worker_id,
-            connection,
-            claims,
-            reply,
-        })
+        send_actor_request(
+            &self.build_dispatch_writer,
+            "build dispatch writer",
+            |reply| BuildDispatchMsg::ClaimBuildBatch {
+                worker_id,
+                connection,
+                claims,
+                reply,
+            },
+        )
         .await
     }
 
@@ -366,18 +371,18 @@ impl Graph {
         if self.stub {
             return;
         }
-        let msg = GraphMsg::MarkReadyBuilds {
+        let msg = BuildDispatchMsg::MarkReadyBuilds {
             shared_builds,
             closure_sizes,
         };
         let sent = self
-            .writer
+            .build_dispatch_writer
             .borrow()
             .as_ref()
             .is_some_and(|writer| writer.send_message(msg).is_ok());
         if !sent {
             tracing::warn!(
-                "The graph writer isn't running. The builds go into the queue without a ready time."
+                "The writer for build dispatch doesn't run. Builds go into the queue without a ready time."
             );
         }
     }
@@ -859,6 +864,42 @@ impl Graph {
             retired_paths: report.unreferenced_cached_path_object_storage_keys.len(),
         });
         Ok(report)
+    }
+}
+
+async fn wait_for_running_actor<M: ractor::Message>(
+    actor: &watch::Sender<Option<ActorRef<M>>>,
+    name: &str,
+) -> anyhow::Result<ActorRef<M>> {
+    let mut rx = actor.subscribe();
+    let running = tokio::time::timeout(
+        CALL_TIMEOUT,
+        rx.wait_for(|a| {
+            a.as_ref()
+                .is_some_and(|a| ACTIVE_STATES.contains(&a.get_status()))
+        }),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{name} unavailable"))?
+    .map_err(|_| anyhow::anyhow!("{name} closed"))?;
+    Ok(running.clone().expect("wait_for guarantees Some"))
+}
+
+async fn send_actor_request<M: ractor::Message, T: Send + 'static>(
+    actor: &watch::Sender<Option<ActorRef<M>>>,
+    name: &str,
+    msg: impl FnOnce(RpcReplyPort<anyhow::Result<T>>) -> M,
+) -> anyhow::Result<T> {
+    match wait_for_running_actor(actor, name)
+        .await?
+        .call(msg, None)
+        .await
+    {
+        Ok(CallResult::Success(result)) => result,
+        Ok(CallResult::SenderError | CallResult::Timeout) => {
+            Err(anyhow::anyhow!("{name} dropped the reply"))
+        }
+        Err(e) => Err(anyhow::anyhow!("{name} unreachable: {e}")),
     }
 }
 

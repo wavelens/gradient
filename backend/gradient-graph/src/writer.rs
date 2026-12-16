@@ -35,9 +35,13 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
+use crate::build_dispatch_writer::{
+    BuildDispatchMsg, BuildDispatchWriter, BuildDispatchWriterArgs,
+};
 use crate::messages::{
     BatchClaimResult, BuildClaim, BuildCompleted, BuildOutputReportReply, BuildStart,
     CachedNarAddedToStore, ClusterClaim, DemoteReport, Demotion, GcReport, GcRequest, NarCommit,
@@ -82,6 +86,7 @@ pub const CLAIM_TRANSACTION_KIND: &str = "claim_transaction_overhead";
 pub(crate) const MAX_REPAIR_STEP_RETRIES: u32 = 3;
 pub(crate) const MAX_SKIPPED_BUILDS_PER_RECHECK: usize = 500;
 const GRAPH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 4;
+const BUILD_DISPATCH_WRITER_DATABASE_POOL_CONNECTION_COUNT: u32 = 2;
 pub const HEALTH_NAME: &str = "graph";
 pub const DEMOTE_COMPLETED_BUILDS_MISSING_NEEDED_STORED_OUTPUT_COPIES_STEP_NAME: &str =
     "demote_completed_builds_missing_needed_stored_output_copies";
@@ -200,25 +205,14 @@ pub enum GraphMsg {
     Requeue(RequeueScope, Reply<u64>),
     Demote(Demotion, Reply<DemoteReport>),
     Gc(GcRequest, Reply<GcReport>),
-    ClaimBuildBatch {
-        worker_id: String,
-        connection: WorkerConnectionId,
-        claims: Vec<BuildClaim>,
-        reply: Reply<BatchClaimResult>,
-    },
     ClaimClusterAttempt {
         claim: ClusterClaim,
         reply: Reply<bool>,
     },
     BuildStarted(BuildStart),
-    MarkReadyBuilds {
-        shared_builds: Vec<DerivationBuildId>,
-        closure_sizes: Vec<(DerivationId, i64)>,
-    },
     BuildOutput(QueuedBuildOutput, Reply<BuildOutputReportReply>),
     BuildCompleted(BuildCompleted, Reply<Option<SubstituteLog>>),
     Flush,
-    CommitBuildClaims,
     RunNextMaintenanceUnit,
     RecordWriterIdle,
     RecheckWantedFromSkipped(Vec<DerivationId>),
@@ -237,14 +231,11 @@ impl GraphMsg {
             Self::Requeue(..) => "requeue",
             Self::Demote(..) => "demote",
             Self::Gc(..) => "gc",
-            Self::ClaimBuildBatch { .. } => "claim_build_batch",
             Self::ClaimClusterAttempt { .. } => "claim_cluster",
             Self::BuildStarted(..) => "build_started",
-            Self::MarkReadyBuilds { .. } => "mark_ready_builds",
             Self::BuildOutput(..) => "build_output",
             Self::BuildCompleted(..) => "build_completed",
             Self::Flush => "flush",
-            Self::CommitBuildClaims => "commit_build_claims",
             Self::RunNextMaintenanceUnit => "run_next_maintenance_unit",
             Self::RecordWriterIdle => "record_writer_idle",
             Self::RecheckWantedFromSkipped(..) => "recheck_wanted_from_skipped",
@@ -256,22 +247,20 @@ impl GraphMsg {
 pub struct GraphArgs {
     pub ctx: DbContext,
     pub health: Option<Arc<SupervisorHealth>>,
+    pub build_dispatch_writer: watch::Sender<Option<ActorRef<BuildDispatchMsg>>>,
 }
 
 pub struct GraphState {
     ctx: DbContext,
     health: Option<Arc<SupervisorHealth>>,
     evaluation_record_writer: ActorRef<RecordWriterMsg>,
+    build_dispatch_writer: ActorRef<BuildDispatchMsg>,
     pending_work: PendingWork,
     nars: Vec<(NarCommit, Reply<NarCommitted>)>,
     build_starts: Vec<BuildStart>,
-    queued_shared_build_ids: Vec<DerivationBuildId>,
-    queued_derivation_closure_sizes: Vec<(DerivationId, i64)>,
-    queued_claims: Vec<(QueuedClaim, Reply<BatchClaimResult>)>,
     build_outputs: Vec<(QueuedBuildOutput, Reply<BuildOutputReportReply>)>,
     build_completions: Vec<(BuildCompleted, Reply<Option<SubstituteLog>>)>,
     flush_pending: bool,
-    self_message_queued: bool,
     maintenance_work_waiting_behind_foreground_messages: VecDeque<QueuedMaintenanceWork>,
     run_next_maintenance_unit_message_is_queued: bool,
     unblock_more_parents_message_is_queued: Arc<AtomicBool>,
@@ -327,6 +316,13 @@ impl Actor for GraphWriter {
         args: Self::Arguments,
     ) -> Result<Self::State, ActorProcessingErr> {
         let mut ctx = args.ctx;
+        let mut build_dispatch_writer_ctx = ctx.clone();
+        build_dispatch_writer_ctx.worker_db = ctx
+            .worker_db
+            .new_with_separate_connection_pool_and_session_settings(
+                BUILD_DISPATCH_WRITER_DATABASE_POOL_CONNECTION_COUNT,
+                &[],
+            );
         ctx.worker_db = ctx
             .worker_db
             .new_with_separate_connection_pool_and_session_settings(
@@ -335,6 +331,7 @@ impl Actor for GraphWriter {
             );
         let (graph_writer_skips, record_writer_skips) =
             gradient_db::context::TransactionSkippedBuilds::new_skipped_build_pair();
+        build_dispatch_writer_ctx.memory.skipped_builds = graph_writer_skips.clone();
         ctx.memory.skipped_builds = graph_writer_skips;
         let mut record_writer_ctx = ctx.clone();
         record_writer_ctx.memory.skipped_builds = record_writer_skips;
@@ -362,20 +359,29 @@ impl Actor for GraphWriter {
             myself.get_cell(),
         )
         .await?;
+        let (build_dispatch_writer, _) = Actor::spawn_linked(
+            None,
+            BuildDispatchWriter,
+            BuildDispatchWriterArgs {
+                ctx: build_dispatch_writer_ctx,
+                health: args.health.clone(),
+            },
+            myself.get_cell(),
+        )
+        .await?;
+        args.build_dispatch_writer
+            .send_replace(Some(build_dispatch_writer.clone()));
         Ok(GraphState {
             ctx,
             health: args.health,
             evaluation_record_writer,
+            build_dispatch_writer,
             pending_work,
             nars: Vec::new(),
             build_starts: Vec::new(),
-            queued_shared_build_ids: Vec::new(),
-            queued_derivation_closure_sizes: Vec::new(),
-            queued_claims: Vec::new(),
             build_outputs: Vec::new(),
             build_completions: Vec::new(),
             flush_pending: false,
-            self_message_queued: false,
             maintenance_work_waiting_behind_foreground_messages: VecDeque::new(),
             run_next_maintenance_unit_message_is_queued: false,
             unblock_more_parents_message_is_queued,
@@ -402,10 +408,12 @@ impl Actor for GraphWriter {
         _myself: ActorRef<Self::Msg>,
         st: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
-        let _ = st
-            .evaluation_record_writer
-            .stop_and_wait(None, Some(GRAPH_TX_BUDGET))
-            .await;
+        let _ = tokio::join!(
+            st.evaluation_record_writer
+                .stop_and_wait(None, Some(GRAPH_TX_BUDGET)),
+            st.build_dispatch_writer
+                .stop_and_wait(None, Some(GRAPH_TX_BUDGET)),
+        );
         Ok(())
     }
 }
@@ -452,10 +460,6 @@ fn handle_graph_message(
                 st.flush_pending = false;
                 flush(&myself, st).await?;
             }
-            GraphMsg::CommitBuildClaims => {
-                st.self_message_queued = false;
-                write_queued_build_work_in_one_transaction_and_reply(st).await;
-            }
             GraphMsg::UpstreamHits(hits, reply) => {
                 if hits.keys().any(|hash| st.pending_work.has_hash(hash)) {
                     send_pending_work(st, RecordWriteJob::UpstreamCacheOutputs(hits, reply))?;
@@ -476,14 +480,6 @@ fn handle_graph_message(
             }
             GraphMsg::BuildStarted(start) => {
                 st.build_starts.push(start);
-                queue_flush(&myself, st).await?;
-            }
-            GraphMsg::MarkReadyBuilds {
-                shared_builds,
-                closure_sizes,
-            } => {
-                st.queued_shared_build_ids.extend(shared_builds);
-                st.queued_derivation_closure_sizes.extend(closure_sizes);
                 queue_flush(&myself, st).await?;
             }
             GraphMsg::BuildOutput(report, reply) => {
@@ -528,20 +524,6 @@ fn handle_graph_message(
             GraphMsg::Transition(t, reply) => {
                 flush(&myself, st).await?;
                 let _ = reply.send(apply_transition(&st.ctx, st.health.as_deref(), t).await);
-            }
-            GraphMsg::ClaimBuildBatch {
-                worker_id,
-                connection,
-                claims,
-                reply,
-            } => {
-                let claim = QueuedClaim {
-                    worker_id,
-                    connection,
-                    claims,
-                };
-                st.queued_claims.push((claim, reply));
-                queue_claims(&myself, st).await;
             }
             GraphMsg::ClaimClusterAttempt { claim, reply } => {
                 flush(&myself, st).await?;
@@ -971,18 +953,19 @@ fn send_flush_unless_pending(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
     }
 }
 
-async fn queue_claims(myself: &ActorRef<GraphMsg>, st: &mut GraphState) {
-    if st.queued_claims.len() >= NAR_COMMIT_BUDGET {
-        write_queued_build_work_in_one_transaction_and_reply(st).await;
-    } else if !st.self_message_queued {
-        st.self_message_queued = true;
-        let _ = myself.send_message(GraphMsg::CommitBuildClaims);
-    }
-}
-
-#[tracing::instrument(level = "debug", skip_all, fields(nars = st.nars.len(), claims = st.queued_claims.len()))]
+#[tracing::instrument(level = "debug", skip_all, fields(nars = st.nars.len()))]
 async fn flush(myself: &ActorRef<GraphMsg>, st: &mut GraphState) -> Result<(), ActorProcessingErr> {
-    write_queued_build_work_in_one_transaction_and_reply(st).await;
+    let build_contexts = TransactionBuildWork {
+        build_starts: std::mem::take(&mut st.build_starts),
+        ..TransactionBuildWork::default()
+    };
+    write_queued_build_work_in_one_transaction_and_reply(
+        &st.ctx,
+        st.health.as_deref(),
+        build_contexts,
+        Vec::new(),
+    )
+    .await;
     let build_output_reports = std::mem::take(&mut st.build_outputs);
     let commits = split_pending_record_commits(st)?;
     let job_completed_reports = std::mem::take(&mut st.build_completions);
@@ -1022,17 +1005,18 @@ pub(crate) fn store_path_hash(path: &str) -> Option<String> {
         .map(|path| path.hash().to_owned())
 }
 
-struct QueuedClaim {
-    worker_id: String,
-    connection: WorkerConnectionId,
-    claims: Vec<BuildClaim>,
+pub(crate) struct QueuedClaim {
+    pub(crate) worker_id: String,
+    pub(crate) connection: WorkerConnectionId,
+    pub(crate) claims: Vec<BuildClaim>,
 }
 
-struct TransactionBuildWork {
-    build_starts: Vec<BuildStart>,
-    shared_build_ids: Vec<DerivationBuildId>,
-    derivation_closure_sizes: Vec<(DerivationId, i64)>,
-    claims: Vec<QueuedClaim>,
+#[derive(Default)]
+pub(crate) struct TransactionBuildWork {
+    pub(crate) build_starts: Vec<BuildStart>,
+    pub(crate) shared_build_ids: Vec<DerivationBuildId>,
+    pub(crate) derivation_closure_sizes: Vec<(DerivationId, i64)>,
+    pub(crate) claims: Vec<QueuedClaim>,
 }
 
 struct TransactionStepResults {
@@ -1042,17 +1026,6 @@ struct TransactionStepResults {
 }
 
 impl TransactionBuildWork {
-    fn take_build_work(st: &mut GraphState) -> (Self, Vec<Reply<BatchClaimResult>>) {
-        let (claims, claim_replies) = std::mem::take(&mut st.queued_claims).into_iter().unzip();
-        let work = Self {
-            build_starts: std::mem::take(&mut st.build_starts),
-            shared_build_ids: std::mem::take(&mut st.queued_shared_build_ids),
-            derivation_closure_sizes: std::mem::take(&mut st.queued_derivation_closure_sizes),
-            claims,
-        };
-        (work, claim_replies)
-    }
-
     fn has_ready_stamps_or_closure_sizes(&self) -> bool {
         !self.shared_build_ids.is_empty() || !self.derivation_closure_sizes.is_empty()
     }
@@ -1114,10 +1087,15 @@ impl TransactionBuildWork {
     }
 }
 
-async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphState) {
-    let (work, claim_replies) = TransactionBuildWork::take_build_work(st);
+pub(crate) async fn write_queued_build_work_in_one_transaction_and_reply(
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
+    work: TransactionBuildWork,
+    claim_replies: Vec<Reply<BatchClaimResult>>,
+) {
     let step_has_work = work.flush_step_queue_flags();
-    let Some(outcome) = run_flush_with_savepoint_retry(st, &work, &step_has_work).await else {
+    let Some(outcome) = run_flush_with_savepoint_retry(ctx, health, &work, &step_has_work).await
+    else {
         return;
     };
     let results = match outcome {
@@ -1146,7 +1124,8 @@ async fn write_queued_build_work_in_one_transaction_and_reply(st: &mut GraphStat
 }
 
 async fn run_flush_with_savepoint_retry(
-    st: &GraphState,
+    ctx: &DbContext,
+    health: Option<&SupervisorHealth>,
     work: &TransactionBuildWork,
     step_has_work: &[(&'static str, bool)],
 ) -> Option<anyhow::Result<TransactionStepResults>> {
@@ -1157,7 +1136,7 @@ async fn run_flush_with_savepoint_retry(
     let started = Instant::now();
     let limits = GraphWriterTransactionLimits::for_message_kind(CLAIM_TRANSACTION_KIND);
     let flush_step_durations = &Mutex::new(Vec::new());
-    let outcome = run_transaction_with_savepoint_retry(&st.ctx, limits, |scoped| async move {
+    let outcome = run_transaction_with_savepoint_retry(ctx, limits, |scoped| async move {
         flush_step_durations
             .lock()
             .expect("the flush step durations")
@@ -1184,7 +1163,10 @@ async fn run_flush_with_savepoint_retry(
         CLAIM_TRANSACTION_KIND,
         started.elapsed().saturating_sub(steps_time).as_secs_f64() * 1000.0,
     );
-    st.record(&outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")));
+    record_graph_health(
+        health,
+        &outcome.as_ref().map(|_| ()).map_err(|e| anyhow!("{e}")),
+    );
     #[cfg(test)]
     if outcome.is_ok() {
         COMMITTED_MESSAGE_KINDS.with_borrow_mut(|kinds| {
@@ -1288,7 +1270,7 @@ fn warn_ready_times_not_saved(e: &anyhow::Error, builds: usize) {
     warn!(
         error = format!("{e:#}"),
         builds,
-        "The graph writer cannot save the ready time of the admitted builds. The builds stay in the scheduler queue."
+        "The server cannot save the ready time of the admitted builds. The builds stay in the scheduler queue."
     );
 }
 

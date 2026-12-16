@@ -44,7 +44,7 @@ flowchart LR
 
 ## Graph Writer
 
-`GraphWriter` lives in `gradient-graph/src/writer.rs`. As a root child of the supervision tree, it stop after every sibling. Callers reach it through the `Graph` handle in `lib.rs`. One message can count as one transaction. Queued messages of one kind share one transaction for each flush instead. `BuildStarted`, `MarkReadyBuilds` and `ClaimBuildBatch` messages share a single transaction.
+`GraphWriter` lives in `gradient-graph/src/writer.rs`. As a root child of the supervision tree, it stop after every sibling. Callers reach it through the `Graph` handle in `lib.rs`. One message can count as one transaction. Queued messages of one kind share one transaction for each flush instead. `BuildStarted` messages share a single transaction.
 
 | `GraphMsg` | Written |
 |---|---|
@@ -57,7 +57,7 @@ flowchart LR
 | `Demote` | `MissingNar`, operator `Path` invalidation, one cache dropping its `CacheClaim` |
 | `Gc` | Bounded deletes of derivations, stale paths and evaluations, re-checked against the current rows |
 
-Two writers share a graph. `GraphWriter` can start `EvaluationRecordWriter` (`record_writer.rs`) as a linked child on the same 4-connection pool. A failure in either writer can stop both. The record writer can commit evaluation results. The graph writer can commit build work next to the evaluation results.
+Three writers share one graph. `GraphWriter` can start two linked children. `EvaluationRecordWriter` (`record_writer.rs`) can share the 4-connection pool of the graph writer. `BuildDispatchWriter` (`build_dispatch_writer.rs`) can use a separate 2-connection pool. A failure in any writer can stop all three. The record writer can commit evaluation results. The writer for build dispatch can commit the ready time (`MarkReadyBuilds`) of a queued build in one transaction per flush. The same transaction can include worker claims (`ClaimBuildBatch`). Claims never wait behind the mailbox of the graph writer. The graph writer can commit the remaining build work next to evaluation results.
 
 | Message | Writer |
 |---|---|
