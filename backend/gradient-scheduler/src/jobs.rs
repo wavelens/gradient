@@ -833,6 +833,30 @@ fn exec_candidate(
     }
 }
 
+fn assignment_record_with_snapshots(
+    worker_ctx: &WorkerContext<'_>,
+    caps: Option<&WorkerCaps>,
+    job_id: &str,
+    job: &PendingJob,
+    sc: &ScoredCandidate,
+    instance: &gradient_pool::score::InstanceContext,
+) -> AssignmentRecord {
+    let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
+        worker_ctx,
+        caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
+    ))
+    .unwrap_or(serde_json::Value::Null);
+    let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
+    assignment_record_for(
+        job_id,
+        job,
+        DispatchedJobId::now_v7(),
+        sc,
+        worker_context,
+        instance_context,
+    )
+}
+
 fn assignment_record_for(
     job_id: &str,
     job: &PendingJob,
@@ -1267,6 +1291,7 @@ pub struct JobTracker {
     awaiting_reclaim: HashMap<String, AwaitingReclaim>,
     connected_non_draining_workers_with_project_access_and_capabilities:
         Vec<(String, ProjectAccess, WorkerCaps)>,
+    worker_indexes_by_total_ram_desc: Vec<usize>,
     latest_storage_backlog: StorageBacklogSnapshot,
     rejected_job_times_by_worker: HashMap<String, HashMap<String, Instant>>,
     worker_eligible_job_counts: WorkerVisibleQueueCounts,
@@ -1301,6 +1326,13 @@ impl JobTracker {
             &self.connected_non_draining_workers_with_project_access_and_capabilities,
             self.pending.values(),
         );
+        let workers = &self.connected_non_draining_workers_with_project_access_and_capabilities;
+        let total_ram_mb = |index: usize| workers[index].2.metrics.map_or(0, |m| m.ram_total_mb);
+        let mut indexes: Vec<usize> = (0..workers.len())
+            .filter(|&index| total_ram_mb(index) > 0)
+            .collect();
+        indexes.sort_unstable_by_key(|&index| std::cmp::Reverse(total_ram_mb(index)));
+        self.worker_indexes_by_total_ram_desc = indexes;
     }
 
     pub fn schedulable_workers(&self) -> &[(String, ProjectAccess, WorkerCaps)] {
@@ -1316,12 +1348,12 @@ impl JobTracker {
         &self,
         job: &PendingJob,
     ) -> Option<u64> {
-        self.connected_non_draining_workers_with_project_access_and_capabilities
+        let workers = &self.connected_non_draining_workers_with_project_access_and_capabilities;
+        self.worker_indexes_by_total_ram_desc
             .iter()
-            .filter(|(_, access, caps)| visible_to(job, access, Some(caps)))
-            .filter_map(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
-            .filter(|&mb| mb > 0)
-            .max()
+            .map(|&index| &workers[index])
+            .find(|(_, access, caps)| visible_to(job, access, Some(caps)))
+            .and_then(|(_, _, caps)| caps.metrics.map(|m| m.ram_total_mb))
     }
 
     #[cfg(test)]
@@ -1448,6 +1480,7 @@ impl JobTracker {
         remaining_job_slots: usize,
     ) -> RankedCandidates {
         let builds = matches!(kind, JobKind::Build);
+        let shares = self.project_work_shares(policy, instance);
         let rejected = self.rejected_job_ids(worker_id, Instant::now());
         let alone = WorkerContext {
             rejected_job_ids: Some(&rejected),
@@ -1461,6 +1494,7 @@ impl JobTracker {
                     authorized,
                     caps,
                     local_store,
+                    &shares,
                     policy,
                     instance,
                     &alone,
@@ -1482,6 +1516,7 @@ impl JobTracker {
             authorized,
             caps,
             kind,
+            &shares,
             policy,
             instance,
             &worker_ctx,
@@ -1541,6 +1576,7 @@ impl JobTracker {
             self.first_build_no_better_idle_worker(
                 &mut ranked,
                 higher_scoring_workers,
+                &shares,
                 policy,
                 instance,
             )
@@ -1574,10 +1610,12 @@ impl JobTracker {
             let sc = ranked.take_scored_candidate(&job_id)?;
             return self.assign_candidate(ranked, &job_id, &sc, caps, local_store);
         }
+        let shares = self.project_work_shares(policy, instance);
         loop {
             let job_id = self.first_build_no_better_idle_worker(
                 ranked,
                 higher_scoring_workers,
+                &shares,
                 policy,
                 instance,
             )?;
@@ -1596,7 +1634,7 @@ impl JobTracker {
                 &job_id,
                 job,
                 &score_worker_job_by_missing_inputs(local_store, job),
-                &self.project_work_shares(policy, instance),
+                &shares,
                 policy,
                 instance,
                 &worker_now,
@@ -1682,6 +1720,7 @@ impl JobTracker {
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
+        shares: &ProjectWorkShare,
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
         alone: &WorkerContext<'_>,
@@ -1693,13 +1732,12 @@ impl JobTracker {
             .filter(|job| visible_to(job, authorized, caps))
             .map(|job| {
                 let score = score_worker_job_by_missing_inputs(local_store, job);
-                let shares = self.project_work_shares(policy, instance);
                 let now = gradient_types::now();
                 self.score_job(
                     &job_id,
                     job,
                     &score,
-                    &shares,
+                    shares,
                     policy,
                     instance,
                     alone,
@@ -1818,6 +1856,7 @@ impl JobTracker {
         &self,
         ranked: &mut RankedCandidates,
         higher_scoring_workers: &[HigherScoringWorker<'_>],
+        shares: &ProjectWorkShare,
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> Option<String> {
@@ -1859,7 +1898,6 @@ impl JobTracker {
                     .unwrap_or(other.available_build_slots)
             })
             .collect();
-        let shares = self.project_work_shares(policy, instance);
         let mut skipped_job_ids = Vec::new();
         let mut first_available_build_job_id = None;
 
@@ -1880,7 +1918,7 @@ impl JobTracker {
                         job_id,
                         job,
                         &score,
-                        &shares,
+                        shares,
                         policy,
                         instance,
                         ctx,
@@ -2018,6 +2056,7 @@ impl JobTracker {
         authorized: &ProjectAccess,
         caps: Option<&WorkerCaps>,
         kind: &JobKind,
+        shares: &ProjectWorkShare,
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
         worker_ctx: &WorkerContext<'_>,
@@ -2025,7 +2064,6 @@ impl JobTracker {
         veto_all_builds: bool,
         remaining_job_slots: usize,
     ) -> Vec<(&'a str, ScoredCandidate)> {
-        let shares = self.project_work_shares(policy, instance);
         let now = gradient_types::now();
         let window = max_pending_jobs_to_score(remaining_job_slots);
 
@@ -2047,7 +2085,7 @@ impl JobTracker {
             }
             let score = score_worker_job_by_missing_inputs(local_store, job);
             let candidate = self.score_job(
-                id, job, &score, &shares, policy, instance, worker_ctx, exec_peers, now,
+                id, job, &score, shares, policy, instance, worker_ctx, exec_peers, now,
             );
             let not_vetoed = usize::from(!candidate.vetoed);
             scored_job_count += not_vetoed;
@@ -2125,99 +2163,78 @@ impl JobTracker {
         policy: &dyn ScoringPolicy,
         instance: &gradient_pool::score::InstanceContext,
     ) -> AssignmentRecord {
-        let (_, _, record) = self.score_job_and_build_record(
-            &worker_context_of(None, caps),
-            caps,
-            local_store,
+        let worker_ctx = worker_context_of(None, caps);
+        let sc = self.score_job(
             key,
             job,
-            policy,
-            instance,
-        );
-        record
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
-    pub(crate) fn score_job_without_reservation(
-        &self,
-        worker_id: &str,
-        caps: Option<&WorkerCaps>,
-        local_store: Option<&WorkerStorePathBloomFilter>,
-        job_id: &str,
-        job: &PendingJob,
-        policy: &dyn ScoringPolicy,
-        instance: &gradient_pool::score::InstanceContext,
-    ) -> Option<(AssignmentRecord, WorkerJobScore)> {
-        let rejected: HashSet<String> = self
-            .worker_rejected_job(worker_id, job_id, Instant::now())
-            .then(|| job_id.to_owned())
-            .into_iter()
-            .collect();
-        let worker_ctx = WorkerContext {
-            rejected_job_ids: Some(&rejected),
-            ..worker_context_of(Some(worker_id), caps)
-        };
-        let (sc, score, record) = self.score_job_and_build_record(
-            &worker_ctx,
-            caps,
-            local_store,
-            job_id,
-            job,
-            policy,
-            instance,
-        );
-        let vetoed_beyond_resources = sc
-            .rule_score_breakdown
-            .vetoes
-            .iter()
-            .any(|veto| !is_resource_saturation_veto(veto));
-        (!vetoed_beyond_resources).then_some((record, score))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "arg-heavy; refactor tracked in #503"
-    )]
-    fn score_job_and_build_record(
-        &self,
-        worker_ctx: &WorkerContext<'_>,
-        caps: Option<&WorkerCaps>,
-        local_store: Option<&WorkerStorePathBloomFilter>,
-        job_id: &str,
-        job: &PendingJob,
-        policy: &dyn ScoringPolicy,
-        instance: &gradient_pool::score::InstanceContext,
-    ) -> (ScoredCandidate, WorkerJobScore, AssignmentRecord) {
-        let score = score_worker_job_by_missing_inputs(local_store, job);
-        let sc = self.score_job(
-            job_id,
-            job,
-            &score,
+            &score_worker_job_by_missing_inputs(local_store, job),
             &self.project_work_shares(policy, instance),
             policy,
             instance,
-            worker_ctx,
+            &worker_ctx,
             &[],
             gradient_types::now(),
         );
-        let worker_context = serde_json::to_value(crate::views::WorkerContextView::new(
-            worker_ctx,
-            caps.map(|c| c.capabilities.clone()).unwrap_or_default(),
-        ))
-        .unwrap_or(serde_json::Value::Null);
-        let instance_context = serde_json::to_value(instance).unwrap_or(serde_json::Value::Null);
-        let record = assignment_record_for(
-            job_id,
-            job,
-            DispatchedJobId::now_v7(),
-            &sc,
-            worker_context,
-            instance_context,
-        );
-        (sc, score, record)
+        assignment_record_with_snapshots(&worker_ctx, caps, key, job, &sc, instance)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "arg-heavy; refactor tracked in #503"
+    )]
+    pub(crate) fn pick_worker_without_reservation(
+        &self,
+        workers_in_preference_order: impl IntoIterator<Item = (String, WorkerJobScore)>,
+        job_id: &str,
+        job: &PendingJob,
+        policy: &dyn ScoringPolicy,
+        instance: &gradient_pool::score::InstanceContext,
+        caps_of: impl Fn(&str) -> Option<WorkerCaps>,
+        fits: impl Fn(&str) -> bool,
+    ) -> Option<(String, AssignmentRecord, WorkerJobScore)> {
+        let shares = self.project_work_shares(policy, instance);
+        workers_in_preference_order
+            .into_iter()
+            .find_map(|(worker_id, missing_inputs)| {
+                let caps = caps_of(&worker_id);
+                let rejected: HashSet<String> = self
+                    .worker_rejected_job(&worker_id, job_id, Instant::now())
+                    .then(|| job_id.to_owned())
+                    .into_iter()
+                    .collect();
+                let worker_ctx = WorkerContext {
+                    rejected_job_ids: Some(&rejected),
+                    ..worker_context_of(Some(&worker_id), caps.as_ref())
+                };
+                let sc = self.score_job(
+                    job_id,
+                    job,
+                    &missing_inputs,
+                    &shares,
+                    policy,
+                    instance,
+                    &worker_ctx,
+                    &[],
+                    gradient_types::now(),
+                );
+                let vetoed_beyond_resources = sc
+                    .rule_score_breakdown
+                    .vetoes
+                    .iter()
+                    .any(|veto| !is_resource_saturation_veto(veto));
+                if vetoed_beyond_resources || !fits(&worker_id) {
+                    return None;
+                }
+                let record = assignment_record_with_snapshots(
+                    &worker_ctx,
+                    caps.as_ref(),
+                    job_id,
+                    job,
+                    &sc,
+                    instance,
+                );
+                Some((worker_id, record, missing_inputs))
+            })
     }
 
     fn project_work_shares(
@@ -3932,6 +3949,58 @@ mod tests {
             Some(128_540),
             "The largest available worker is a busy x86_64-linux worker with 128540 MB total RAM."
         );
+    }
+
+    #[test]
+    fn largest_visible_connected_worker_ram_mb_follows_the_latest_worker_list_in_any_order() {
+        let mut tracker = JobTracker::new();
+        let job = build_predicted(1_000);
+        let mut other_architecture = build_worker(512_000, 512_000, 0);
+        other_architecture.architectures = vec!["aarch64-linux".into()];
+        let largest = |tracker: &JobTracker| {
+            tracker.largest_visible_connected_worker_ram_mb_for_pending_job(&job)
+        };
+
+        tracker.replace_connected_workers(vec![
+            (
+                "w1".into(),
+                ProjectAccess::AllProjects,
+                build_worker(64_000, 64_000, 0),
+            ),
+            ("w2".into(), ProjectAccess::AllProjects, other_architecture),
+            (
+                "w3".into(),
+                ProjectAccess::AllProjects,
+                build_worker(256_000, 1_000, 200_000),
+            ),
+            (
+                "w4".into(),
+                ProjectAccess::AllProjects,
+                build_worker(128_000, 128_000, 0),
+            ),
+        ]);
+        assert_eq!(largest(&tracker), Some(256_000));
+
+        tracker.replace_connected_workers(vec![
+            (
+                "w4".into(),
+                ProjectAccess::AllProjects,
+                build_worker(128_000, 128_000, 0),
+            ),
+            (
+                "w1".into(),
+                ProjectAccess::AllProjects,
+                build_worker(64_000, 64_000, 0),
+            ),
+        ]);
+        assert_eq!(largest(&tracker), Some(128_000));
+
+        tracker.replace_connected_workers(vec![(
+            "w2".into(),
+            ProjectAccess::AllProjects,
+            build_worker(0, 0, 0),
+        )]);
+        assert_eq!(largest(&tracker), None);
     }
 
     fn build_job(peer: ProjectId, required: Vec<PendingJobInputStorePath>) -> PendingJob {
