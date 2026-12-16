@@ -217,6 +217,7 @@ deploy_microvm() {
     || die "cannot preserve GC root for MicroVM runner $runner"
 
   echo "Restarting MicroVM ${name}..."
+  systemctl reset-failed "microvm@${name}.service" 2>/dev/null || true
   systemctl restart "microvm@${name}.service" \
     || die "restarting MicroVM ${name} failed; previous runner is preserved at $old"
 
