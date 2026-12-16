@@ -321,6 +321,7 @@ pub(crate) async fn create_task_with_triggers(
             concurrency: body.concurrency.unwrap_or_default(),
             wait_for_workers: body.wait_for_workers.unwrap_or(false),
             retry_failed_builds: body.retry_failed_builds.unwrap_or(true),
+            sign_outputs: body.sign_outputs.unwrap_or(true),
             multi_node_evaluation: body.multi_node_evaluation.unwrap_or(false),
             exec_enabled: body.exec_enabled.unwrap_or(false),
             restrict_evaluation_fetches: body.restrict_evaluation_fetches.unwrap_or(false),
@@ -473,6 +474,7 @@ pub async fn patch_task(
         ("concurrency", body.concurrency.is_some()),
         ("wait_for_workers", body.wait_for_workers.is_some()),
         ("retry_failed_builds", body.retry_failed_builds.is_some()),
+        ("sign_outputs", body.sign_outputs.is_some()),
         (
             "multi_node_evaluation",
             body.multi_node_evaluation.is_some(),
@@ -541,6 +543,9 @@ pub async fn patch_task(
     if let Some(retry_failed_builds) = body.retry_failed_builds {
         patcher.atask.retry_failed_builds = Set(retry_failed_builds);
     }
+    if let Some(sign_outputs) = body.sign_outputs {
+        patcher.atask.sign_outputs = Set(sign_outputs);
+    }
     if let Some(multi_node_evaluation) = body.multi_node_evaluation {
         patcher.atask.multi_node_evaluation = Set(multi_node_evaluation);
     }
@@ -571,6 +576,9 @@ pub async fn patch_task(
     gradient_db::tasks::update(&state.web_db, atask)
         .await
         .map_err(|e| WebError::from_db_err(e, Resource::TaskName))?;
+    if body.sign_outputs == Some(true) {
+        db.wake.run_signature_backfill_now.notify_one();
+    }
 
     audit.write(Action::TaskUpdate, owner, fields).await;
 

@@ -83,6 +83,17 @@
       />
     </gr-form-field>
 
+    <gr-form-field hint="Turn this off for tasks that build untrusted code, such as pull requests from forks. Nix clients outside Gradient don't trust unsigned outputs. Outputs that a signing task also built still get signed. Signatures from before the change stay. Each cache subscription of the project can also turn signing off.">
+      <gr-checkbox
+        inputId="task-sign-outputs"
+        [(ngModel)]="formData.sign_outputs"
+        [binary]="true"
+        [appManagedDisable]="access()"
+        label="Sign build outputs with the cache key"
+      />
+      <a class="text-secondary" data-testid="task-sign-outputs-caches" [routerLink]="links.projectPage(projectName, 'caches')">Cache subscriptions</a>
+    </gr-form-field>
+
     <gr-form-field>
       <gr-checkbox
         inputId="task-only-evaluate"

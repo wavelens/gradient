@@ -745,3 +745,51 @@ async fn patch_subscription_sign_outputs_to_false_clears_unsigned_signature_back
     );
     setup.db.finish().await;
 }
+
+#[tokio::test]
+async fn patch_task_sign_outputs_false_to_true_requests_signature_backfill_and_wakes_it_within_one_second()
+ {
+    let setup =
+        setup_signed_in_admin_project_with_stored_build_and_unsubscribed_signing_cache_and_start_test_server()
+            .await;
+    insert_read_write_subscription_with_sign_outputs(&setup, true).await;
+    setup
+        .db
+        .execute(&format!(
+            "UPDATE task SET sign_outputs = false WHERE project = '{}'",
+            setup.project_id
+        ))
+        .await;
+    setup
+        .db
+        .execute("UPDATE project_cache SET unsigned_signature_backfill_requested_at = NULL")
+        .await;
+    let [task_name] = setup
+        .db
+        .texts(&format!(
+            "SELECT name FROM task WHERE project = '{}'",
+            setup.project_id
+        ))
+        .await
+        .try_into()
+        .expect("one task");
+    let task_url = format!("/api/v1/tasks/{}/{task_name}", setup.project_name);
+
+    setup
+        .server
+        .patch(&task_url)
+        .add_header("authorization", setup.auth.clone())
+        .json(&json!({ "sign_outputs": true }))
+        .await
+        .assert_status_ok();
+
+    assert_no_cached_path_signatures_and_signature_backfill_requested_and_wake_notified_within_one_second(&setup).await;
+    let task: Value = setup
+        .server
+        .get(&task_url)
+        .add_header("authorization", setup.auth.clone())
+        .await
+        .json();
+    assert_eq!(task["message"]["sign_outputs"], true);
+    setup.db.finish().await;
+}

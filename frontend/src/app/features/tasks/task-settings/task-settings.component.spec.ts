@@ -42,6 +42,7 @@ function taskFor(c: AccessCase) {
     concurrency: 'soft_abort' as const,
     wait_for_workers: false,
     retry_failed_builds: true,
+    sign_outputs: true,
     multi_node_evaluation: false,
     exec_enabled: false,
     only_evaluate: false,
@@ -133,6 +134,16 @@ describe('TaskSettingsComponent - task kind', () => {
     comp.formData.channel_branch = ' main ';
     comp.saveSettings();
     expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { kind: 'build_and_publish_channel', channel_branch: 'main' });
+  });
+
+  it('sends only sign_outputs when output signing is turned off and links to the cache subscriptions', () => {
+    const updateTask = vi.fn(() => of('ok'));
+    const fixture = setup(editor, undefined, updateTask);
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="task-sign-outputs-caches"]')?.getAttribute('href')).toBe('/project/acme/caches');
+    fixture.componentInstance.formData.sign_outputs = false;
+    fixture.componentInstance.saveSettings();
+    expect(updateTask).toHaveBeenCalledWith('acme', 'demo', { sign_outputs: false });
   });
 });
 

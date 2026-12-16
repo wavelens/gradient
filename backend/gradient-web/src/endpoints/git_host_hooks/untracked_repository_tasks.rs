@@ -391,6 +391,7 @@ async fn insert_task_if_repository_untracked(
             concurrency: None,
             wait_for_workers: None,
             retry_failed_builds: None,
+            sign_outputs: None,
             multi_node_evaluation: None,
             exec_enabled: None,
             restrict_evaluation_fetches: None,

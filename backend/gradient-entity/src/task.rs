@@ -35,6 +35,7 @@ pub struct Model {
     pub concurrency: ConcurrencyPolicy,
     pub wait_for_workers: bool,
     pub retry_failed_builds: bool,
+    pub sign_outputs: bool,
     pub multi_node_evaluation: bool,
     pub exec_enabled: bool,
     pub only_evaluate: bool,

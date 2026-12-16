@@ -188,6 +188,7 @@ pub(crate) async fn create_repository_task_cache_and_evaluation(
             concurrency: None,
             wait_for_workers: None,
             retry_failed_builds: None,
+            sign_outputs: None,
             multi_node_evaluation: None,
             exec_enabled: None,
             restrict_evaluation_fetches: None,

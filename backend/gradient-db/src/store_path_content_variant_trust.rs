@@ -92,7 +92,7 @@ const PROJECT_EVALUATION_BUILD_JOB_OUTPUT_STORE_PATH_HASH_PROJECT_PAIR_SELECT_SQ
      JOIN evaluation e           ON e.task = t.id \
      JOIN build_job bj           ON bj.evaluation = e.id \
      JOIN derivation_output dout ON dout.derivation = bj.derivation \
-     WHERE t.project = $1 AND dout.hash IS NOT NULL";
+     WHERE t.project = $1 AND t.sign_outputs AND dout.hash IS NOT NULL";
 
 fn unsigned_placeholders_insert(seeds: &str, filter: &str) -> String {
     format!(
@@ -785,7 +785,7 @@ fn seed_missing_signed_dependency_output_cache_rows_for_project_with_live_parent
          JOIN derivation_output output_blocked_by_untrusted_variant ON output_blocked_by_untrusted_variant.derivation = e.dependency \
           AND output_blocked_by_untrusted_variant.hash IS NOT NULL \
           AND (e.dependency_outputs IS NULL OR output_blocked_by_untrusted_variant.name = ANY(e.dependency_outputs)) \
-         CROSS JOIN LATERAL (SELECT DISTINCT live_task.project {live_jobs}) project_with_live_build_job \
+         CROSS JOIN LATERAL (SELECT DISTINCT live_task.project {live_jobs} AND live_task.sign_outputs) project_with_live_build_job \
          WHERE {parent_build_filter} AND dep.fetchable AND NOT {unneeded} \
            AND EXISTS (SELECT 1 FROM project_cache unsigned_signing_project_cache_for_waiting_project \
                        WHERE unsigned_signing_project_cache_for_waiting_project.project = project_with_live_build_job.project \
@@ -3793,6 +3793,15 @@ ORDER BY selected_content_variant_for_signing.cache, selected_content_variant_fo
         test_each_sql_change_has_no_server_side_signature_rows(&[
             "UPDATE project_cache SET sign_outputs = false".to_owned(),
             "UPDATE cache SET private_key = ''".to_owned(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn nothing_signed_when_waiting_project_task_has_sign_outputs_off() {
+        test_each_sql_change_has_no_server_side_signature_rows(&[
+            "UPDATE task SET sign_outputs = false WHERE project IN (SELECT project FROM project_cache)"
+                .to_owned(),
         ])
         .await;
     }

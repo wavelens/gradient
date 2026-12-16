@@ -94,6 +94,7 @@ fn new_task(project: ProjectId, created_by: UserId, keep_evaluations: i32) -> MT
         keep_evaluations,
         concurrency: ConcurrencyPolicy::All,
         retry_failed_builds: true,
+        sign_outputs: true,
         ..Default::default()
     }
 }

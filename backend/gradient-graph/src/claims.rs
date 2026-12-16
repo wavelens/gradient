@@ -57,7 +57,7 @@ fn claims_sql(jobs: &str) -> String {
              JOIN derivation_output dout ON dout.derivation = bj.derivation \
              JOIN evaluation e           ON e.id = bj.evaluation \
              JOIN task t                 ON t.id = e.task \
-             WHERE {jobs}"
+             WHERE {jobs} AND t.sign_outputs"
         ));
     format!(
         r#"

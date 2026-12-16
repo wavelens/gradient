@@ -399,6 +399,14 @@
         '';
       };
 
+      sign_outputs = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether to sign the build outputs of this task with the cache key. Turn this off for tasks that build untrusted code, such as pull requests from forks. External Nix clients don't trust unsigned paths and those outputs stay private even in a public cache. Paths that another signing task also built still get a signature. Signing also needs a cache subscription of the project with `sign_outputs` on.
+        '';
+      };
+
       multi_node_evaluation = mkOption {
         type = types.bool;
         default = false;

@@ -80,6 +80,9 @@ pub enum Commands {
         /// Post commit status for task evaluations: true or false. Default: on if the connection can report status.
         #[arg(long)]
         report_status: Option<bool>,
+        /// Sign the build outputs of this task with the cache key: true or false. Turn off for tasks that build untrusted code, such as pull requests from forks. Default: true
+        #[arg(long)]
+        sign_outputs: Option<bool>,
         /// Task kind: `build` for build only. `channel` for publishing commits of `--channel-branch` as a Nix channel. Default: build
         #[arg(long, value_enum)]
         kind: Option<TaskKindChoice>,
@@ -129,6 +132,9 @@ pub enum Commands {
         /// New branch for the evaluated commit that a task of type `channel` can publish.
         #[arg(long, value_name = "BRANCH")]
         channel_branch: Option<String>,
+        /// Sign the build outputs of this task with the cache key: true or false. Turn off for tasks that build untrusted code, such as pull requests from forks.
+        #[arg(long)]
+        sign_outputs: Option<bool>,
     },
     /// Delete the selected task
     #[command(add = McpToolMayRunCommand)]
@@ -712,6 +718,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             wildcard,
             git_host_connection,
             report_status,
+            sign_outputs,
             kind,
             channel_branch,
             task_create_trigger_flags,
@@ -770,6 +777,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         wildcard: input.get("Wildcard"),
                         concurrency: None,
                         retry_failed_builds: None,
+                        sign_outputs,
                         multi_node_evaluation: None,
                         wait_for_workers: None,
                         exec_enabled: None,
@@ -833,6 +841,7 @@ pub async fn handle(cmd: Commands, out: Output) {
             wildcard,
             kind,
             channel_branch,
+            sign_outputs,
         } => {
             let (project, task) = selected_task(out);
 
@@ -871,6 +880,7 @@ pub async fn handle(cmd: Commands, out: Output) {
                         wildcard: Some(input.get("Wildcard")),
                         kind: kind.map(TaskKind::from),
                         channel_branch,
+                        sign_outputs,
                         ..Default::default()
                     },
                 )
