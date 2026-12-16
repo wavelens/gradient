@@ -31,3 +31,4 @@ export * from './worker-drain/worker-drain';
 export * from './worker-card/worker-card.component';
 export * from './notice-banners/notice-banners.component';
 export * from './notice-banners/notice-message.component';
+export * from './api-key-target-permissions/api-key-target-permissions.component';

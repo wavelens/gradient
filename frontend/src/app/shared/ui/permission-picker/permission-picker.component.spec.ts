@@ -75,6 +75,38 @@ describe('PermissionPickerComponent', () => {
     expect(before).toEqual({ viewProject: true });
   });
 
+  function search(fixture: ReturnType<typeof render>['fixture'], root: HTMLElement, text: string): string[] {
+    const field = root.querySelector<HTMLInputElement>('input[type=search]')!;
+    field.value = text;
+    field.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    return Array.from(root.querySelectorAll('.item-text')).map((item) => item.firstChild?.textContent?.trim() ?? '');
+  }
+
+  it('filters the permissions by label, group and explanation', () => {
+    const { fixture, root } = render();
+    expect(search(fixture, root, 'task')).toEqual(['Edit task']);
+    expect(search(fixture, root, 'ADMIN')).toEqual(['Delete project']);
+    expect(search(fixture, root, 'see the')).toEqual(['View project']);
+    expect(root.textContent).not.toContain('No Matching Permissions');
+    expect(search(fixture, root, '')).toEqual(['View project', 'Edit task', 'Delete project']);
+  });
+
+  it('says so when no permission matches the search', () => {
+    const { fixture, root } = render();
+    expect(search(fixture, root, 'zzz')).toEqual([]);
+    expect(root.textContent).toContain('No Matching Permissions');
+  });
+
+  it('keeps ticked permissions that the search hides', async () => {
+    const { fixture, root } = render();
+    search(fixture, root, 'task');
+    root.querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(fixture.componentInstance.selection()).toEqual({ viewProject: true, editTask: true, deleteProject: false });
+  });
+
   it('keeps the view permission ticked and locked when roles require it', async () => {
     const { fixture, root } = render();
     fixture.componentInstance.selection.set({});

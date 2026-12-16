@@ -7,20 +7,16 @@
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { ApiService } from './api.service';
+import { ApiKeyRequests, createApiClient } from './api-key-requests';
 import {
   GetUserSettingsResponse,
   SshKeyInfo,
-  ApiKeyInfo,
   SessionInfo,
   Paginated,
   AuditLogEntry,
   PendingUserDecisionsResponse,
   PatchUserSettingsRequest,
   DeleteUserRequest,
-  CreateApiKeyRequest,
-  PatchApiKeyRequest,
-  ApiKeyPermissionsResponse,
-  ApiKeyVisibleProjectsAndCachesWithPermissionsResponse,
   UserSearchResult,
   UserAccessSummary,
 } from '@core/models';
@@ -28,6 +24,7 @@ import {
 @Injectable({ providedIn: 'root' })
 export class UserService {
   private api = inject(ApiService);
+  readonly apiKeys: ApiKeyRequests = createApiClient(this.api, 'user/keys');
 
   getUserSettings(): Observable<GetUserSettingsResponse> {
     return this.api.get<GetUserSettingsResponse>('user/settings');
@@ -55,53 +52,6 @@ export class UserService {
 
   deleteSshKey(id: string): Observable<string> {
     return this.api.delete<string>(`user/ssh-keys/${id}`);
-  }
-
-  getApiKeys(): Observable<ApiKeyInfo[]> {
-    return this.api.get<ApiKeyInfo[]>('user/keys');
-  }
-
-  createApiKey(
-    name: string,
-    expiresInDays?: number | null,
-    permissions: string[] = ['viewProject'],
-    cachePermissions: string[] = [],
-    project: string | null = null,
-    cache: string | null = null,
-    allowedIps: string[] = [],
-  ): Observable<string> {
-    const body: CreateApiKeyRequest = { name, permissions, cache_permissions: cachePermissions, project, cache, allowed_ips: allowedIps };
-    if (expiresInDays !== null && expiresInDays !== undefined) {
-      body.expires_in_days = expiresInDays;
-    }
-    return this.api.post<string>('user/keys', body);
-  }
-
-  updateApiKey(
-    apiId: string,
-    body: PatchApiKeyRequest,
-  ): Observable<ApiKeyInfo> {
-    return this.api.patch<ApiKeyInfo>(`user/keys/${apiId}`, body);
-  }
-
-  getApiKeyPermissions(): Observable<ApiKeyPermissionsResponse> {
-    return this.api.get<ApiKeyPermissionsResponse>('user/keys/permissions');
-  }
-
-  getApiKeyAccessibleProjectsAndCaches(apiId: string): Observable<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse> {
-    return this.api.get<ApiKeyVisibleProjectsAndCachesWithPermissionsResponse>(`user/keys/${apiId}/reach`);
-  }
-
-  deleteApiKey(name: string): Observable<string> {
-    return this.api.delete<string>('user/keys', { name });
-  }
-
-  revokeApiKey(id: string): Observable<string> {
-    return this.api.post<string>(`user/keys/${id}/revoke`, {});
-  }
-
-  regenerateApiKey(id: string): Observable<string> {
-    return this.api.post<string>(`user/keys/${id}/regenerate`, {});
   }
 
   getRequestsAwaitingUserDecision(): Observable<PendingUserDecisionsResponse> {
