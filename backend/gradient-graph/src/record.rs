@@ -1843,6 +1843,14 @@ pub(crate) async fn mark_probed(
     shared_builds: &[DerivationId],
 ) -> Result<Vec<DerivationId>> {
     let db = &ctx.worker_db;
+    let txn = db.as_transaction().context(
+        "Probe answers run inside a transaction. Shared build locks stay held until commit.",
+    )?;
+    // Acquire shared build locks before the write of the probed flag. The NAR commit can hold
+    // dependency locks and then update parent rows. A probe response can update parent rows first
+    // and then wait on dependency locks. That order can deadlock and block both writers until the
+    // 1-second deadlock timeout.
+    let _ = gradient_db::graph::can_start::lock_seed_shared_builds(txn, shared_builds).await?;
     let mut answered: Vec<DerivationId> = Vec::new();
     for chunk in shared_builds.chunks(gradient_db::IN_CHUNK_SIZE) {
         let ids: Vec<uuid::Uuid> = chunk.iter().map(|d| d.into_inner()).collect();
