@@ -40,6 +40,7 @@ import {
   TooltipDirective,
 } from '@gradient/ui/ui';
 import { EvalStatusBadgeComponent, inputFetchRows, LiveStatusComponent, SegmentedBarComponent, StarButtonComponent, StatusIconComponent, ThunkProgressComponent, WaitingNoticeComponent } from '@shared/ui';
+import { EvaluationWildcardComponent, parseWildcardPatterns } from '@shared/wildcard';
 import { saveResponse } from '@shared/download';
 import { AccessService, WritableDirective, canOpenTaskSettings } from '@shared/access';
 import { injectTaskAccess, injectTaskAccessData } from '@core/resolvers/inject-access';
@@ -76,7 +77,7 @@ type RunDialogStartChoice = 'latest-commit' | 'this-commit' | 'failed-builds';
     SkeletonComponent, EmptyStateComponent, LoadStateComponent, MessageBannerComponent, WritableDirective,
     SegmentedBarComponent, ThunkProgressComponent, EvalStatusBadgeComponent,
     IconComponent, InViewDirective, PopoverComponent, StatusIconComponent, StarButtonComponent, CopyFieldComponent,
-    ExecJobListComponent, WaitingNoticeComponent,
+    ExecJobListComponent, WaitingNoticeComponent, EvaluationWildcardComponent,
     RepositoryFetchBannerComponent, LiveStatusComponent, TaskChannelPanelComponent, TaskSetupStepsComponent,
   ],
   templateUrl: './task-detail.component.html',
@@ -229,9 +230,8 @@ export class TaskDetailComponent implements OnInit, OnDestroy {
   ), { initialValue: false });
 
   latestEvaluation = computed<EvaluationSummary | null>(() => this.evaluations()[0] ?? null);
-  evaluationWildcardPatterns = computed(() => (this.task()?.wildcard ?? '').split(',').map((pattern) => pattern.trim()).filter(Boolean));
   outputGroupsSummary = computed(() => {
-    const groups = new Set(this.evaluationWildcardPatterns().filter((pattern) => !pattern.startsWith('!')).map((pattern) => pattern.split('.')[0]));
+    const groups = new Set(parseWildcardPatterns(this.task()?.wildcard ?? '').filter((pattern) => !pattern.excluded).map((pattern) => pattern.path.split('.')[0]));
     return [...groups].some((group) => group.includes('*')) ? 'all outputs' : [...groups].join(', ');
   });
   retryOrRerunLabelByEvaluationId = computed(() => {

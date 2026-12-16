@@ -271,7 +271,7 @@ describe('TaskSettingsComponent - validation and unsaved edits', () => {
     const fixture = setup(editor, undefined, updateTask);
     Element.prototype.scrollIntoView = vi.fn();
     await typeInto(fixture, '#task-wildcard', 'packages.#');
-    expect(fieldError(fixture)).toContain('`#`');
+    expect(fieldError(fixture)).toContain("can't use #");
     fixture.componentInstance.saveSettings();
     fixture.detectChanges();
     await fixture.whenStable();

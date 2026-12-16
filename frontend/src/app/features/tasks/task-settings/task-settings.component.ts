@@ -34,7 +34,7 @@ import {
 import { EntityNameComponent, LabelHelpComponent, entityToPickerOption, formatEntityLabel } from '@shared/ui';
 import { AccessService, WritableDirective, ManagedDisableDirective, SettingsAccessStateBadgeComponent } from '@shared/access';
 import { NameFieldsComponent, RenameUrlNameComponent, fieldChecks, injectRevealFirstInvalid, maxDisplayNameCharacterCount, nameAvailability, splitLines, unsavedChanges } from '@shared/forms';
-import { wildcardError } from '../wildcard-error';
+import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
 import { RESERVED_TASK_NAMES } from '../connect-repository/connect-repository.component';
 import { CanComponentDeactivate } from '@core/guards/unsaved-changes.guard';
 import { TaskResponse, ConcurrencyPolicy, PatchTaskRequest, TaskKind } from '@core/models';
@@ -66,6 +66,7 @@ interface TaskForm {
   selector: 'app-task-settings',
   standalone: true,
   imports: [
+    WildcardPatternEditorComponent,
     TaskSettingsNavigationComponent,
     CommonModule,
     FormsModule,

@@ -13,7 +13,7 @@ import { PopoverComponent } from './popover.component';
   imports: [PopoverComponent],
   template: `
     <button class="anchor" (click)="pop().toggle($event)">Why?</button>
-    <gr-popover><p class="detail">Scoring rules</p></gr-popover>
+    <gr-popover ariaLabel="Scoring details"><p class="detail">Scoring rules</p></gr-popover>
   `,
 })
 class HostComponent {
@@ -56,6 +56,20 @@ describe('PopoverComponent', () => {
       anchor().click();
       fixture.detectChanges();
     }
+  });
+
+  it('moves focus into the named panel and back to the anchor on close', () => {
+    const { fixture, anchor } = render();
+    anchor().focus();
+    anchor().click();
+    fixture.detectChanges();
+    TestBed.tick();
+    expect(document.activeElement).toBe(panel());
+    expect(panel()!.getAttribute('aria-label')).toBe('Scoring details');
+    expect(fixture.componentInstance.pop().open()).toBe(true);
+    fixture.componentInstance.pop().hide();
+    expect(document.activeElement).toBe(anchor());
+    expect(fixture.componentInstance.pop().open()).toBe(false);
   });
 
   it('tears the overlay down with the host', () => {

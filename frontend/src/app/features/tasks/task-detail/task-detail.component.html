@@ -70,14 +70,17 @@
         <span class="chip mono" title="Flake directory"><gr-icon name="folder" size="sm" />dir {{ flakeDir }}</span>
       }
       <button type="button" class="chip chip--link chip--wildcard" grTooltip="Show the flake outputs to build"
+              aria-haspopup="dialog" [attr.aria-expanded]="evaluationWildcardPopover.open()"
               (click)="evaluationWildcardPopover.toggle($event)"><gr-icon name="build" size="sm" />Builds {{ outputGroupsSummary() }}</button>
-      <gr-popover #evaluationWildcardPopover>
-        <strong>Flake outputs to build</strong>
-        <ul class="wildcard-pattern-list mono">
-          @for (pattern of evaluationWildcardPatterns(); track $index) {
-            <li>{{ pattern }}</li>
+      <gr-popover #evaluationWildcardPopover wide ariaLabel="Flake outputs to build">
+        <div class="wildcard-popover-header">
+          <strong>Flake outputs to build</strong>
+          @if (proj.permissions.includes('editTask') && !proj.managed) {
+            <a grButton text size="small" icon="edit" label="Edit" [routerLink]="links.taskPage(projectName, taskName, 'settings')"
+               (click)="evaluationWildcardPopover.hide()"></a>
           }
-        </ul>
+        </div>
+        <app-evaluation-wildcard [wildcard]="proj.wildcard" />
       </gr-popover>
       @for (branch of activeTriggerBranchLabels(); track branch) {
         <span class="chip mono" grTooltip="Branches that active triggers for this task evaluate"><gr-icon name="call_split" size="sm" />{{ branch }}</span>

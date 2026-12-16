@@ -14,7 +14,6 @@ import {
   CopyFieldComponent,
   EmptyStateComponent,
   FormFieldComponent,
-  InputDirective,
   LoadStateComponent,
   MenuComponent,
   type MenuItem,
@@ -31,7 +30,7 @@ import {
   getGitHostConnectionOwnerReadableText,
   isSameGitHostConnectionOwner,
 } from '@core/models';
-import { wildcardError } from '@features/tasks/wildcard-error';
+import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
 import { GitHostConnectionsApi } from '@core/services/git-host-connections.service';
 import { NotifyService } from '@core/services/notify.service';
 import { ProjectsService } from '@core/services/projects.service';
@@ -68,6 +67,7 @@ export function buildDefaultsFromForm(current: AutoAddedTaskDefaults, form: Auto
   selector: 'app-git-host-connection-list',
   standalone: true,
   imports: [
+    WildcardPatternEditorComponent,
     FormsModule,
     RouterLink,
     BadgeComponent,
@@ -76,7 +76,6 @@ export function buildDefaultsFromForm(current: AutoAddedTaskDefaults, form: Auto
     CopyFieldComponent,
     EmptyStateComponent,
     FormFieldComponent,
-    InputDirective,
     LoadStateComponent,
     MenuComponent,
     RelativeTimePipe,

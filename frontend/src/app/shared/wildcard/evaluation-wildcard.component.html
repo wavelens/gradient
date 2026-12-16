@@ -1,0 +1,14 @@
+<!--
+  SPDX-FileCopyrightText: 2026 Wavelens GmbH <info@wavelens.io>
+
+  SPDX-License-Identifier: AGPL-3.0-only
+-->
+
+<ul class="evaluation-wildcard">
+  @for (pattern of patterns(); track $index) {
+    <li class="evaluation-wildcard__pattern" [class.evaluation-wildcard__pattern--excluded]="pattern.excluded">
+      <gr-icon [name]="pattern.excluded ? 'remove' : 'add'" size="sm" [label]="pattern.excluded ? 'Skips' : 'Builds'" />
+      <code class="evaluation-wildcard__path">@for (segment of pattern.segments; track $index; let last = $last) {<span [class.evaluation-wildcard__glob]="segment.glob">{{ segment.text }}</span>@if (!last) {<span class="evaluation-wildcard__dot">.</span>}}</code>
+    </li>
+  }
+</ul>

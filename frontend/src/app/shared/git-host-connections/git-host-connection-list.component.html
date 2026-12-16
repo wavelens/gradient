@@ -92,8 +92,8 @@
                   <div class="connection-auto-add-task-settings" data-testid="auto-add-task-settings">
                     <gr-form-field label="Flake outputs to build" [for]="'auto-add-wildcard-' + connection.id"
                       [invalid]="!!wildcardErrorMessage" [error]="wildcardErrorMessage ?? ''">
-                      <input grInput [id]="'auto-add-wildcard-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.wildcard"
-                        (keyup.enter)="patchAddedTaskSettings(connection)" />
+                      <app-wildcard-pattern-editor [inputId]="'auto-add-wildcard-' + connection.id" [(ngModel)]="autoAddTaskDefaultsFormValues.wildcard"
+                        (patternInputEnter)="patchAddedTaskSettings(connection)" />
                     </gr-form-field>
                     @let triggerError = noTriggerErrorMessage(connection.auto_add_task_defaults);
                     <gr-form-field [invalid]="!!triggerError" [error]="triggerError ?? ''">

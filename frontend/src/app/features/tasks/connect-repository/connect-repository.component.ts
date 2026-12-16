@@ -47,7 +47,7 @@ import {
   injectRevealFirstInvalid,
   nameAvailability,
 } from '@shared/forms';
-import { wildcardError } from '../wildcard-error';
+import { WildcardPatternEditorComponent, wildcardError } from '@shared/wildcard';
 import { LabelHelpComponent } from '@shared/ui';
 import { repositoryUrlError } from '@shared/text/repository-url';
 import { slugify } from '@shared/text';
@@ -106,6 +106,7 @@ export function buildTaskCreationTriggersFromWizardChoices(choices: {
   selector: 'app-connect-repository',
   standalone: true,
   imports: [
+    WildcardPatternEditorComponent,
     FormsModule,
     AddRepositoryComponent,
     RouterLink,

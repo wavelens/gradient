@@ -2475,8 +2475,8 @@ describe('TaskDetailComponent evaluation wildcard chip', () => {
     fixture.detectChanges();
     (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>('button.chip--wildcard')!.click();
     fixture.detectChanges();
-    const patterns = Array.from(document.querySelectorAll('.wildcard-pattern-list li')).map((item) => item.textContent?.trim());
-    expect(patterns).toEqual(['packages.x86_64-linux.*', '!packages.x86_64-linux.docs']);
+    const patterns = Array.from(document.querySelectorAll('.evaluation-wildcard__pattern')).map((item) => [item.querySelector('[role=img]')?.getAttribute('aria-label'), item.querySelector('.evaluation-wildcard__path')?.textContent?.trim()]);
+    expect(patterns).toEqual([['Builds', 'packages.x86_64-linux.*'], ['Skips', 'packages.x86_64-linux.docs']]);
   });
 
   it('wildcard chip names output groups', () => {
