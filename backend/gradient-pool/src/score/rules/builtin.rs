@@ -49,6 +49,28 @@ impl ScoreRule for WaitTimeRule {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ReadySecondsRule;
+
+impl ScoreRule for ReadySecondsRule {
+    fn name(&self) -> &'static str {
+        "ReadySecondsRule"
+    }
+
+    fn score(
+        &self,
+        job: &JobContext<'_>,
+        _worker: &WorkerContext<'_>,
+        _instance: &InstanceContext,
+    ) -> f64 {
+        (job.now - job.ready_at).num_seconds().max(0) as f64
+    }
+
+    fn description(&self) -> &'static str {
+        "Scores a job with the seconds since all its dependencies finished. Jobs leave the queue oldest first."
+    }
+}
+
 #[derive(Debug)]
 pub struct ReserveFetchWorkersRule {
     pub penalty: f64,

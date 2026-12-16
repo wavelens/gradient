@@ -910,9 +910,7 @@ impl SchedulerCore {
         match kind {
             JobKind::Build if ready == 0 => 0,
             JobKind::Build => {
-                let millicores_per_build =
-                    self.default_build_reserved_millicores(worker, &self.latest_instance_snapshot);
-                ready.min(self.pool.free_build_slots(worker, millicores_per_build))
+                ready.min(self.cpu_limited_build_slots(worker, &self.latest_instance_snapshot))
             }
             JobKind::Flake | JobKind::Exec => ready,
         }
@@ -1068,10 +1066,17 @@ impl SchedulerCore {
     }
 
     fn free_build_slots(&self, worker: &str, instance: &InstanceContext) -> u32 {
-        let default_build_millicores = self.default_build_reserved_millicores(worker, instance);
         self.pool
             .remaining_capacity(worker, &JobKind::Build)
-            .min(self.pool.free_build_slots(worker, default_build_millicores))
+            .min(self.cpu_limited_build_slots(worker, instance))
+    }
+
+    fn cpu_limited_build_slots(&self, worker: &str, instance: &InstanceContext) -> u32 {
+        if !self.policy.uses_free_cpu_cap() {
+            return u32::MAX;
+        }
+        let default_build_millicores = self.default_build_reserved_millicores(worker, instance);
+        self.pool.free_build_slots(worker, default_build_millicores)
     }
 
     fn default_build_reserved_millicores(&self, worker: &str, instance: &InstanceContext) -> u32 {
@@ -4862,6 +4867,16 @@ mod tests {
         assert_eq!(core.free_build_slots("net", &three_core_builds), 5);
         core.pool.set_job_limit("net", &JobKind::Build, 2);
         assert_eq!(core.free_build_slots("net", &three_core_builds), 2);
+    }
+
+    #[test]
+    fn round_robin_grants_every_build_slot_regardless_of_free_cores() {
+        let mut core = core_with_a_sixteen_core_network_worker();
+        core.policy = gradient_pool::score::policy_for(gradient_types::ScoringPolicy::RoundRobin);
+        let three_core_builds = fleet_averaging_three_cores();
+
+        core.pool.set_job_limit("net", &JobKind::Build, 12);
+        assert_eq!(core.free_build_slots("net", &three_core_builds), 12);
     }
 
     #[test]

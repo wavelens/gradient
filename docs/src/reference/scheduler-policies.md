@@ -11,12 +11,13 @@ Each time a worker asks for work, the scheduler scores every queued job that wor
 services.gradient.scheduler.scoringPolicy = "resource-aware"; # (1)!
 ```
 
-1.  Choose `resource-aware` or `simple`, see the table below.
+1.  Choose `resource-aware`, `simple` or `round-robin`, see the table below.
 
 | Policy | Rules | Pick when |
 |---|---|---|
-| `resource-aware` (default) | All rules below | Workers report metrics and heavy builds need to land on machines that fit them |
+| `resource-aware` (default) | The first two tables | Workers report metrics and heavy builds need to land on machines that fit them |
 | `simple` | The first table only | Workers lack metrics, or placement by estimated time and wait time alone is enough |
+| `round-robin` | `ReadySecondsRule` and `RecentRejectionRule` | Every worker slot should stay busy and jobs should start in queue order without resource checks |
 
 Unknown policy names fall back to `resource-aware`.
 
@@ -26,7 +27,7 @@ Workers take the job with the highest total score. Only jobs with a total of at 
 
 The scheduler can assign the build to the idle worker with the highest score for that build. The scheduler does not assign the build to the worker that requested it first. A worker can skip that build when another idle worker is available with another free build slot and a higher score for that build.
 
-## Rules in Both Policies
+## Rules in `simple` and `resource-aware`
 
 | Rule | Kind | Effect |
 |---|---|---|
@@ -63,6 +64,17 @@ The saturation check can use live worker load and the predicted peak memory. The
 - A build that demand more than the worker's total memory, or that come up short on a worker with no reservations, take the penalty alone.
 - A build held for 60 seconds, or a prioritized build, can keep its memory free on a single worker.
 - Other builds have to fit beside that memory. As soon as the held build fit, it will start on that worker.
+
+## Rules in `round-robin`
+
+| Rule | Kind | Effect |
+|---|---|---|
+| `ReadySecondsRule` | Bonus, no cap | One point per second since all dependencies of the job finished. The oldest job wins |
+| `RecentRejectionRule` | Veto | Same as in the other policies |
+
+- Workers with a free build slot take the oldest runnable job.
+- Memory, CPU, transfer and priority rules don't apply. The **Prioritize** flag can't change the ranking.
+- Workers take builds up to the number of build slots (`GRADIENT_WORKER_BUILD_MAX_CONCURRENT`). Limits from other policies that use free CPU cores don't apply.
 
 ## Estimated Time
 
@@ -130,7 +142,7 @@ A policy is a named set of rules. Each rule is a small scoring function with its
 
 1. Write one rule as a single function. The input consists of the job, the worker and the instance averages; the output is a score. Add a description so the Job Board can display it.
 2. Combine the rule with the existing ones into a new named policy in `backend/gradient-pool/src/score/policy.rs`.
-3. Add the name to the allowed values of `scheduler.scoringPolicy` in `nix/modules/gradient.nix` and select the policy there.
+3. Add a variant to `ScoringPolicy` of `backend/gradient-types/src/cli/scheduler.rs`. The `scheduler.scoringPolicy` option in Nix can accept the new name after a regeneration of `backend/gradient-types/options.json`.
 
 The Job Board then shows the new rule's share in every assignment decision, next to the built-in rules.
 

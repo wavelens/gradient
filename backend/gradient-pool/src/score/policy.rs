@@ -9,8 +9,8 @@ use crate::score::context::InstanceContext;
 use crate::score::rule::{CandidateEstimate, JobContext, ScoreRule, WorkerContext};
 use crate::score::rules::{
     CoreSaturationRule, CriticalPathRule, EstimatedTimeRule, FairShareRule, QosRule,
-    RecentRejectionRule, ReserveFetchWorkersRule, ResourceSaturationRule, TransferLimitRule,
-    WaitTimeRule,
+    ReadySecondsRule, RecentRejectionRule, ReserveFetchWorkersRule, ResourceSaturationRule,
+    TransferLimitRule, WaitTimeRule,
 };
 
 pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
@@ -41,6 +41,9 @@ pub trait ScoringPolicy: Send + Sync + std::fmt::Debug {
     fn uses_project_work_share(&self) -> bool {
         false
     }
+    fn uses_free_cpu_cap(&self) -> bool {
+        true
+    }
     fn vetoes_all_builds(&self, _worker: &WorkerContext<'_>, _instance: &InstanceContext) -> bool {
         false
     }
@@ -52,6 +55,7 @@ pub struct RulePolicy {
     rules: Vec<Box<dyn ScoreRule>>,
     uses_history: bool,
     uses_project_work_share: bool,
+    uses_free_cpu_cap: bool,
 }
 
 impl RulePolicy {
@@ -62,6 +66,14 @@ impl RulePolicy {
             rules,
             uses_history,
             uses_project_work_share,
+            uses_free_cpu_cap: true,
+        }
+    }
+
+    pub fn without_free_cpu_cap(self) -> Self {
+        Self {
+            uses_free_cpu_cap: false,
+            ..self
         }
     }
 }
@@ -118,6 +130,10 @@ impl ScoringPolicy for RulePolicy {
         self.uses_project_work_share
     }
 
+    fn uses_free_cpu_cap(&self) -> bool {
+        self.uses_free_cpu_cap
+    }
+
     fn vetoes_all_builds(&self, worker: &WorkerContext<'_>, instance: &InstanceContext) -> bool {
         self.rules
             .iter()
@@ -172,8 +188,25 @@ pub fn resource_aware_rules() -> Vec<Box<dyn ScoreRule>> {
     enabled(resource_aware_table())
 }
 
+fn round_robin_table() -> Vec<RuleSpec> {
+    vec![
+        spec(true, Box::new(ReadySecondsRule)),
+        spec(true, Box::new(RecentRejectionRule)),
+    ]
+}
+
+pub fn round_robin_rules() -> Vec<Box<dyn ScoreRule>> {
+    enabled(round_robin_table())
+}
+
+fn all_rule_specs() -> Vec<RuleSpec> {
+    let mut rules = resource_aware_table();
+    rules.extend(round_robin_table());
+    rules
+}
+
 pub fn rule_catalog() -> Vec<(&'static str, &'static str)> {
-    let mut catalog: Vec<(&'static str, &'static str)> = resource_aware_table()
+    let mut catalog: Vec<(&'static str, &'static str)> = all_rule_specs()
         .iter()
         .map(|s| (s.rule.name(), s.rule.description()))
         .chain(crate::score::exec::CATALOG)
@@ -193,6 +226,9 @@ pub fn policy_for(policy: gradient_types::ScoringPolicy) -> std::sync::Arc<dyn S
             resource_aware_rules(),
             true,
         )),
+        gradient_types::ScoringPolicy::RoundRobin => std::sync::Arc::new(
+            RulePolicy::new("round-robin", round_robin_rules(), false).without_free_cpu_cap(),
+        ),
     }
 }
 
@@ -226,7 +262,9 @@ mod tests {
     #[test]
     fn rule_catalog_covers_every_rule_with_a_description() {
         let catalog = rule_catalog();
-        let rules: Vec<_> = resource_aware_table().into_iter().map(|s| s.rule).collect();
+        let mut rules: Vec<_> = all_rule_specs().into_iter().map(|s| s.rule).collect();
+        rules.sort_by_key(|r| r.name());
+        rules.dedup_by_key(|r| r.name());
 
         assert_eq!(
             catalog.len(),
@@ -256,6 +294,53 @@ mod tests {
             policy_for(gradient_types::ScoringPolicy::ResourceAware).name(),
             "resource-aware"
         );
+        assert_eq!(
+            policy_for(gradient_types::ScoringPolicy::RoundRobin).name(),
+            "round-robin"
+        );
+    }
+
+    #[test]
+    fn round_robin_ranks_oldest_ready_job_first_on_any_worker() {
+        let policy = policy_for(gradient_types::ScoringPolicy::RoundRobin);
+        let archs = vec!["x86_64-linux".to_string()];
+        let feats: Vec<String> = vec![];
+        let idle = worker_ctx(&archs, &feats);
+        let saturated = WorkerContext {
+            metrics: Some(crate::score::WorkerMetricsView {
+                cpu_count: 4,
+                build_cores: 4,
+                ram_total_mb: 1024,
+                ram_free_mb: Some(0),
+                cpu_usage_pct: Some(100.0),
+                running_builds: 8,
+                ..Default::default()
+            }),
+            ..idle
+        };
+        let j = scored_job("x86_64-linux");
+        let ready_since = |secs| JobContext {
+            job: &j,
+            missing_nar_size: 64 << 30,
+            ready_at: now() - chrono::Duration::seconds(secs),
+            ..Default::default()
+        };
+        let full = InstanceContext {
+            downloads_in_flight: 16,
+            download_slots: 16,
+            ..Default::default()
+        };
+
+        let older = policy
+            .score_detailed(&ready_since(600), &saturated, &full)
+            .0;
+        let newer = policy.score_detailed(&ready_since(60), &idle, &full).0;
+        assert!(older.vetoes.is_empty());
+        assert!(older.total > newer.total);
+        assert!(newer.total >= crate::score::weights::ASSIGN_FLOOR);
+        assert!(!policy.vetoes_all_builds(&saturated, &full));
+        assert!(!policy.uses_free_cpu_cap());
+        assert!(policy_for(gradient_types::ScoringPolicy::Simple).uses_free_cpu_cap());
     }
 
     #[test]
