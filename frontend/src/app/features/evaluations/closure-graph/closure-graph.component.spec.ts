@@ -72,6 +72,14 @@ describe('ClosureGraphComponent - view selection', () => {
     expect(svc.getBuildClosure).not.toHaveBeenCalled();
   });
 
+  it('switches to the build closure from the closure type tabs, also for an empty runtime closure', () => {
+    const svc = setup('build');
+    const el = svc.fixture.nativeElement as HTMLElement;
+    const buildTab = Array.from(el.querySelectorAll<HTMLElement>('[role=tab]')).find((tab) => tab.textContent?.includes('Build time'));
+    buildTab!.click();
+    expect(svc.getBuildClosure).toHaveBeenCalledWith('x1');
+  });
+
   it('shows the build closure when type=build', () => {
     const svc = setup('build', 'build');
     expect(svc.getBuildClosure).toHaveBeenCalledWith('x1');

@@ -317,6 +317,7 @@ pub struct BuildGraph {
     pub root: DerivationId,
     pub nodes: Vec<DependencyGraphNode>,
     pub edges: Vec<DependencyEdge>,
+    pub truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]

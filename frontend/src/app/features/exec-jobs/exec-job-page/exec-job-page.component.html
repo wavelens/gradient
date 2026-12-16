@@ -171,34 +171,44 @@
 
       <div class="log-area">
         @if (errorMessage(); as message) {
-          <gr-message-banner type="error">{{ message }}</gr-message-banner>
+          <gr-message-banner compact type="error">{{ message }}</gr-message-banner>
         }
         @if (job.waiting_reason; as reason) {
-          <gr-waiting-notice banner [reason]="reason" [project]="job.project" [access]="waitingAccess()"
+          <gr-waiting-notice banner compact [reason]="reason" [project]="job.project" [access]="waitingAccess()"
                              [busy]="starting()" (start)="run()" />
         }
         @if (keptExitCode() !== null) {
-          <gr-message-banner class="kept-vm">
+          <gr-message-banner compact class="kept-vm">
             Program exited with code {{ keptExitCode() }}. The VM keeps running.
             <button *appWritable="triggerAccess()" grButton label="Let VM stop" size="small" severity="secondary"
                     [loading]="switchingKeep()" [disabled]="switchingKeep()" (click)="letVmStop()"></button>
           </gr-message-banner>
         }
         @if (open() && job.abort_requested_at) {
-          <gr-message-banner>Abort requested. The job can stop at the end of the current phase.</gr-message-banner>
+          <gr-message-banner compact>Abort requested. The job can stop at the end of the current phase.</gr-message-banner>
         }
         @if (job.message) {
-          <gr-message-banner [type]="phase(job.status) === 'failure' ? 'error' : 'info'">{{ job.message }}</gr-message-banner>
+          <gr-message-banner compact [type]="phase(job.status) === 'failure' ? 'error' : 'info'">{{ job.message }}</gr-message-banner>
         }
         @if (selectedNodeLogAttemptBanner(); as failedAttempt) {
-          <gr-message-banner data-testid="exec-job-previous-attempt-ended-warning" type="warning">
-            Attempt {{ failedAttempt.failedAttemptNumber }} ended, {{ failedAttempt.attemptEndReasonDisplayText }}@if (failedAttempt.endedAttemptMessageText; as message) {: {{ message }}}
-            @if (failedAttempt.consecutiveLostWorkerAttemptCount > 0) {
-              <br />
-              @if (failedAttempt.consecutiveLostWorkerAttemptCount > 1) {
-                The job lost its worker {{ failedAttempt.consecutiveLostWorkerAttemptCount }} times in a row.
+          @let shownAttempt = pickedOrHighestNumberedAttemptForSelectedNode()?.number ?? null;
+          @let earlierAttempt = shownAttempt !== null && shownAttempt !== failedAttempt.failedAttemptNumber;
+          <gr-message-banner compact class="ended-attempt" data-testid="exec-job-previous-attempt-ended-warning"
+                             [type]="earlierAttempt ? 'info' : 'warning'" [icon]="earlierAttempt ? 'history' : 'warning'">
+            <span #endedAttemptText tabindex="-1">
+              Attempt {{ failedAttempt.failedAttemptNumber }} {{ failedAttempt.attemptEndReasonDisplayText }}@if (failedAttempt.endedAttemptMessageText; as message) {: {{ message }}}
+              @if (failedAttempt.consecutiveLostWorkerAttemptCount > 0) {
+                <span class="ended-attempt__note">
+                  @if (failedAttempt.consecutiveLostWorkerAttemptCount > 1) {
+                    The job lost its worker {{ failedAttempt.consecutiveLostWorkerAttemptCount }} times in a row.
+                  }
+                  Restarts after a lost worker don't use up a retry.
+                </span>
               }
-              Restarts after a lost worker don't use up a retry.
+            </span>
+            @if (earlierAttempt) {
+              <button grButton text size="small" [label]="'Show attempt ' + failedAttempt.failedAttemptNumber"
+                      (click)="selectAttemptFromSidebarAndShowLogUnlessMetricsView(failedAttempt.failedAttemptNumber); endedAttemptText.focus()"></button>
             }
           </gr-message-banner>
         }

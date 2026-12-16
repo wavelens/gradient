@@ -10,7 +10,8 @@ import {
   ChangeDetectionStrategy
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
+import { FormsModule } from '@angular/forms';
 import { EvaluationsService } from '@core/services/evaluations.service';
 import { BreadcrumbsService } from '@core/services/breadcrumbs.service';
 import { type BuildOrigin, readBuildOrigin } from '@shared/routing';
@@ -21,6 +22,7 @@ import {
   IconComponent,
   LoadStateComponent,
   LoadingSpinnerComponent,
+  TabSwitchComponent,
 } from '@gradient/ui/ui';
 import { formatBytes, plural } from '@shared/text';
 import { evaluationTitle } from '@shared/evaluation';
@@ -42,19 +44,31 @@ const LINK_OPACITY = '0.35';
 const MIN_PACKAGE_BOX_HEIGHT = 4;
 const MIN_DIAGRAM_WIDTH_FOR_HEIGHT_ONLY_FIT = 576;
 
+type ClosureType = 'runtime' | 'build';
 type LaidNode = SankeyNode & { x0: number; x1: number; y0: number; y1: number; depth: number };
 type LaidLink = { source: LaidNode; target: LaidNode; width?: number; value: number };
 
 @Component({
   selector: 'app-closure-graph',
   standalone: true,
-  imports: [CommonModule, EmptyStateComponent, LoadStateComponent, LoadingSpinnerComponent, IconComponent, BadgeComponent, BreadcrumbComponent],
+  imports: [
+    CommonModule,
+    FormsModule,
+    EmptyStateComponent,
+    LoadStateComponent,
+    LoadingSpinnerComponent,
+    IconComponent,
+    BadgeComponent,
+    BreadcrumbComponent,
+    TabSwitchComponent,
+  ],
   templateUrl: './closure-graph.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './closure-graph.component.scss',
 })
 export class ClosureGraphComponent implements OnInit, OnDestroy {
   private route = inject(ActivatedRoute);
+  private router = inject(Router);
   private crumbs = inject(BreadcrumbsService);
   private evalService = inject(EvaluationsService);
   private zone = inject(NgZone);
@@ -65,6 +79,8 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   @ViewChild('graphEl') graphRef!: ElementRef<SVGGElement>;
 
   loading = signal(true);
+  hasLoadedOnce = signal(false);
+  private resizeObservedSvg: SVGSVGElement | null = null;
   loadError = signal<unknown>(null);
   truncated = signal(false);
   rootName = signal('');
@@ -85,8 +101,12 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
   );
   kind = '';
   id = '';
-  closureType = 'runtime';
-  typeLabel = signal('');
+  closureType = signal<ClosureType>('runtime');
+  typeLabel = computed(() => (this.closureType() === 'build' ? 'Build closure' : 'Runtime closure'));
+  readonly closureTypeOptions: { label: string; value: ClosureType }[] = [
+    { label: 'Runtime', value: 'runtime' },
+    { label: 'Build time', value: 'build' },
+  ];
   hovered = signal<{ name: string; consumers: number } | null>(null);
   protected readonly plural = plural;
 
@@ -104,9 +124,8 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.kind = this.route.snapshot.paramMap.get('kind') || 'build';
     this.id = this.route.snapshot.paramMap.get('id') || '';
-    this.closureType = this.route.snapshot.queryParamMap.get('type') === 'build' ? 'build' : 'runtime';
+    this.closureType.set(this.route.snapshot.queryParamMap.get('type') === 'build' ? 'build' : 'runtime');
     this.from.set(readBuildOrigin(this.route.snapshot.queryParamMap));
-    this.typeLabel.set(this.closureType === 'build' ? 'Build closure' : 'Runtime closure');
     this.load();
   }
 
@@ -115,11 +134,23 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
     document.body.style.overflow = '';
   }
 
+  selectClosureType(type: ClosureType): void {
+    if (type === this.closureType()) return;
+    this.closureType.set(type);
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { type: type === 'build' ? 'build' : null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+    this.load();
+  }
+
   load(): void {
     this.loading.set(true);
     this.loadError.set(null);
     const isEval = this.kind === 'eval';
-    const req = this.closureType === 'build'
+    const req = this.closureType() === 'build'
       ? (isEval ? this.evalService.getEvalClosure(this.id) : this.evalService.getBuildClosure(this.id))
       : (isEval ? this.evalService.getEvalRuntimeClosure(this.id) : this.evalService.getBuildRuntimeClosure(this.id));
     if (isEval) {
@@ -137,6 +168,7 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
         this.totalLabel.set(formatBytes(g.total_size_bytes ?? 0));
         if (!isEval) this.rootName.set(g.nodes.find((n) => g.roots.includes(n.id))?.name ?? '');
         this.loading.set(false);
+        this.hasLoadedOnce.set(true);
         this.cdr.detectChanges();
         setTimeout(() => this.render(g), 0);
       },
@@ -199,7 +231,9 @@ export class ClosureGraphComponent implements OnInit, OnDestroy {
       }
     });
     this.fitToScreen();
-    observeElementResizeUntilDestroyed(svg, this.destroyRef, () => this.fitToScreen());
+    if (svg === this.resizeObservedSvg) return;
+    this.resizeObservedSvg = svg;
+        observeElementResizeUntilDestroyed(svg, this.destroyRef, () => this.fitToScreen());
   }
 
   private build(

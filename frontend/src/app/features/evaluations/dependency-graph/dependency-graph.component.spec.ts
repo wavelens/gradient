@@ -21,7 +21,8 @@ const node = (id: string, status: string | null) => ({
 describe('DependencyGraphComponent live updates', () => {
   afterEach(() => vi.useRealTimers());
 
-  function setup(graph: BuildGraph, query: Record<string, string> = {}, firstLoad?: Observable<BuildGraph>) {
+  function setup(shown: Omit<BuildGraph, 'truncated'> & Partial<BuildGraph>, query: Record<string, string> = {}, firstLoad?: Observable<BuildGraph>) {
+    const graph: BuildGraph = { truncated: false, ...shown };
     vi.useFakeTimers();
     const frames = new Subject<LiveEvent>();
     const getBuildGraph = vi.fn(() => of(graph));
@@ -145,6 +146,39 @@ describe('DependencyGraphComponent live updates', () => {
     expect(single.fixture.componentInstance.scale()).toBeGreaterThan(0.6);
     single.fixture.destroy();
     rect.mockRestore();
+  });
+
+  it('loads the builds that need the root from the direction tabs and draws them above the root', () => {
+    const { fixture, getBuildGraph } = setup({
+      root: 'root',
+      nodes: [node('root', 'Completed'), node('app', 'Queued')],
+      edges: [{ source: 'root', target: 'app' }],
+    });
+    const el = fixture.nativeElement as HTMLElement;
+    const neededBy = [...el.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.includes('Needed by'));
+    neededBy!.click();
+    fixture.detectChanges();
+    vi.advanceTimersByTime(0);
+
+    expect(getBuildGraph).toHaveBeenLastCalledWith('b1', 'same_evaluation_dependents');
+    const y = (id: string) => Number(el.querySelector(`svg g[data-id="${id}"]`)!.getAttribute('transform')!.match(/,(-?[\d.]+)\)/)![1]);
+    expect(y('app')).toBeLessThan(y('root'));
+    fixture.destroy();
+  });
+
+  it('keeps the direction tabs and their focus on screen while the other direction loads', () => {
+    const { fixture, getBuildGraph } = setup({ root: 'root', nodes: [node('root', 'Completed')], edges: [] });
+    getBuildGraph.mockReturnValueOnce(new Subject<BuildGraph>());
+    const el = fixture.nativeElement as HTMLElement;
+    const neededBy = [...el.querySelectorAll<HTMLElement>('[role=tab]')].find((tab) => tab.textContent?.includes('Needed by'))!;
+    neededBy.focus();
+    neededBy.click();
+    fixture.detectChanges();
+
+    expect(neededBy.isConnected).toBe(true);
+    expect(document.activeElement).toBe(neededBy);
+    expect(el.querySelector('gr-loading-spinner')).toBeNull();
+    fixture.destroy();
   });
 
   it('opens the log from a focused node with Enter, also when the link carries no evaluation', () => {

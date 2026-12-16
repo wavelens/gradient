@@ -6,6 +6,7 @@
 
 use gradient_entity::derivation_dependency::EdgeKind;
 use gradient_types::*;
+use sea_orm::sea_query::Query;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 
 pub async fn of_derivations<C: ConnectionTrait>(
@@ -27,6 +28,24 @@ pub async fn build_inputs_of<C: ConnectionTrait>(
     EDerivationDependency::find()
         .filter(CDerivationDependency::Derivation.is_in(derivations))
         .filter(CDerivationDependency::Kind.is_in([EdgeKind::Buildtime, EdgeKind::Both]))
+        .all(db)
+        .await
+}
+
+pub async fn build_dependents_of<C: ConnectionTrait>(
+    db: &C,
+    evaluation: EvaluationId,
+    derivations: Vec<DerivationId>,
+) -> Result<Vec<MDerivationDependency>, DbErr> {
+    let evaluation_derivations = Query::select()
+        .column(CBuildJob::Derivation)
+        .from(gradient_entity::build_job::Entity)
+        .and_where(CBuildJob::Evaluation.eq(evaluation))
+        .to_owned();
+    EDerivationDependency::find()
+        .filter(CDerivationDependency::Dependency.is_in(derivations))
+        .filter(CDerivationDependency::Kind.is_in([EdgeKind::Buildtime, EdgeKind::Both]))
+        .filter(CDerivationDependency::Derivation.in_subquery(evaluation_derivations))
         .all(db)
         .await
 }

@@ -22,7 +22,7 @@ import { ProjectReadinessCardComponent } from '../project-readiness/project-read
   template: `
     @let e = explanation();
     @if (banner()) {
-      <gr-message-banner type="warning" icon="pause_circle">
+      <gr-message-banner type="warning" icon="pause_circle" [compact]="compact()">
         @if (subjectLabel(); as label) {
           @if (subjectLink(); as link) { <a class="waiting-subject" [routerLink]="link">{{ label }}</a> } @else { <span class="waiting-subject">{{ label }}</span> }
         }
@@ -73,6 +73,7 @@ export class WaitingNoticeComponent {
   project = input.required<string>();
   access = input.required<WaitingAccess>();
   banner = input(false, { transform: booleanAttribute });
+  compact = input(false, { transform: booleanAttribute });
   subjectLabel = input<string | null>(null);
   subjectLink = input<UrlTree | null>(null);
   pendingJobLink = input<UrlTree | null>(null);

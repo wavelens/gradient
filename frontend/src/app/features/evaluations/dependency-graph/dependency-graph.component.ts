@@ -33,12 +33,14 @@ import {
   IconComponent,
   LoadStateComponent,
   LoadingSpinnerComponent,
+  TabSwitchComponent,
 } from '@gradient/ui/ui';
+import { FormsModule } from '@angular/forms';
 import { formatDuration, plural } from '@shared/text';
 import { PHASE_COLOR, PHASE_SEVERITY, buildDuration, buildPhase, buildOutcomeLabel, type StatusPhase } from '@shared/evaluation';
 import { longestPathDepths } from './dependency-depths';
 import { observeElementResizeUntilDestroyed } from '../observe-element-resize-until-destroyed';
-import { BuildGraph, BuildStatus, DependencyEdge, DependencyGraphNode } from '@core/models';
+import { BuildGraph, BuildStatus, DependencyEdge, DependencyGraphNode, GraphDirection } from '@core/models';
 
 const CARD_W = 200;
 const paint = (el: SVGElement, property: 'fill' | 'stroke', role: string) => el.style.setProperty(property, role.startsWith('var(') ? role : `var(${role})`);
@@ -56,7 +58,16 @@ interface LayoutNode extends DependencyGraphNode {
 @Component({
   selector: 'app-dependency-graph',
   standalone: true,
-  imports: [CommonModule, LoadingSpinnerComponent, LoadStateComponent, IconComponent, BadgeComponent, BreadcrumbComponent],
+  imports: [
+    CommonModule,
+    FormsModule,
+    LoadingSpinnerComponent,
+    LoadStateComponent,
+    IconComponent,
+    BadgeComponent,
+    BreadcrumbComponent,
+    TabSwitchComponent,
+  ],
   templateUrl: './dependency-graph.component.html',
   changeDetection: ChangeDetectionStrategy.Eager,
   styleUrl: './dependency-graph.component.scss',
@@ -76,6 +87,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
   @ViewChild('legendEl') colourLegendBoxRef?: ElementRef<HTMLElement>;
 
   loading = signal(true);
+  hasLoadedOnce = signal(false);
   loadError = signal<unknown>(null);
 
   projectName = '';
@@ -85,8 +97,14 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
   rootId = signal('');
   nodeCount = signal(0);
   edgeCount = signal(0);
+  truncated = signal(false);
   rootName = signal('');
   rootStatus = signal('');
+  direction = signal<GraphDirection>('build_dependencies');
+  readonly directionOptions: { label: string; value: GraphDirection }[] = [
+    { label: 'Dependencies', value: 'build_dependencies' },
+    { label: 'Needed by', value: 'same_evaluation_dependents' },
+  ];
 
   // Viewport
   scale = signal(1);
@@ -126,6 +144,21 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
     this.projectName = this.route.snapshot.paramMap.get('project') || '';
     this.buildId = this.route.snapshot.paramMap.get('buildId') || '';
     this.from.set(readBuildOrigin(this.route.snapshot.queryParamMap));
+    if (this.route.snapshot.queryParamMap.get('direction') === 'same_evaluation_dependents') {
+      this.direction.set('same_evaluation_dependents');
+    }
+    this.loadGraph();
+  }
+
+  selectDirection(direction: GraphDirection): void {
+    if (direction === this.direction()) return;
+    this.direction.set(direction);
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { direction: direction === 'build_dependencies' ? null : direction },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
     this.loadGraph();
   }
 
@@ -139,11 +172,14 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
   loadGraph(): void {
     this.loading.set(true);
     this.loadError.set(null);
-    this.evalService.getBuildGraph(this.buildId).subscribe({
+    this.liveSub?.unsubscribe();
+    if (this.timerInterval) clearInterval(this.timerInterval);
+    this.evalService.getBuildGraph(this.buildId, this.direction()).subscribe({
       next: (graph) => {
         this.rootId.set(graph.root);
         this.nodeCount.set(graph.nodes.length);
         this.edgeCount.set(graph.edges.length);
+        this.truncated.set(graph.truncated);
         const root = graph.nodes.find((n) => n.id === graph.root);
         this.rootName.set(root?.name ?? '');
         this.rootStatus.set(root?.status ?? '');
@@ -155,13 +191,15 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
           });
         }
         this.initLayout(graph);
+        const firstLoad = !this.hasLoadedOnce();
         this.loading.set(false);
+        this.hasLoadedOnce.set(true);
         this.cdr.detectChanges();
 
         setTimeout(() => {
           this.createSvgElements();
           this.centerViewport();
-          if (this.svgRef) observeElementResizeUntilDestroyed(this.svgRef.nativeElement, this.destroyRef, () => this.centerViewport());
+          if (firstLoad && this.svgRef) observeElementResizeUntilDestroyed(this.svgRef.nativeElement, this.destroyRef, () => this.centerViewport());
           this.startLiveUpdates();
           this.startTimer();
         }, 0);
@@ -185,7 +223,11 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
   private computeTreeLayout(): void {
     const rootId = this.rootId();
     const nodes = this.layoutNodes;
-    const edges = this.layoutEdges;
+    const dependents = this.direction() === 'same_evaluation_dependents';
+    const edges = dependents
+      ? this.layoutEdges.map(({ source, target }) => ({ source: target, target: source }))
+      : this.layoutEdges;
+    const levelDirection = dependents ? -1 : 1;
 
     const wantedBy = new Map<string, string[]>();
     for (const n of nodes) wantedBy.set(n.id, []);
@@ -217,7 +259,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
       const startX = -totalW / 2;
       group.forEach((n, i) => {
         n.x = startX + i * (CARD_W + H_GAP);
-        n.y = lv * (CARD_H + V_GAP);
+        n.y = levelDirection * lv * (CARD_H + V_GAP);
         posX.set(n.id, n.x + CARD_W / 2);
       });
     }
@@ -537,7 +579,7 @@ export class DependencyGraphComponent implements OnInit, OnDestroy {
         const hasActive = this.layoutNodes.some((n) => this.isActive(n.status));
         if (!hasActive) { this.liveSub?.unsubscribe(); return; }
 
-        this.evalService.getBuildGraph(this.buildId).subscribe({
+        this.evalService.getBuildGraph(this.buildId, this.direction()).subscribe({
           next: (graph) => {
             let changed = false;
             for (const updated of graph.nodes) {

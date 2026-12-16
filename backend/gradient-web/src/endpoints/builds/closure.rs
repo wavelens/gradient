@@ -128,7 +128,8 @@ fn closure_graph(
     nodes: Vec<ClosureNode>,
     edges: Vec<ClosureEdge>,
 ) -> ClosureGraph {
-    let truncated = nodes.len() > CLOSURE_NODE_CAP;
+    let node_count = nodes.len();
+    let truncated = node_count > CLOSURE_NODE_CAP;
     let rank = heaviest_rooted(&roots, &nodes, &edges, CLOSURE_NODE_CAP);
 
     let mut nodes: Vec<ClosureNode> = nodes
@@ -144,7 +145,7 @@ fn closure_graph(
     ClosureGraph {
         roots,
         total_size_bytes,
-        node_count: nodes.len(),
+        node_count,
         edge_count: edges.len(),
         truncated,
         nodes,
@@ -506,6 +507,21 @@ mod tests {
             source: source.into(),
             target: target.into(),
         }
+    }
+
+    #[test]
+    fn a_capped_closure_counts_every_package_but_lists_only_the_cap() {
+        let leaves: Vec<String> = (0..CLOSURE_NODE_CAP).map(|i| format!("leaf{i}")).collect();
+        let nodes = std::iter::once(sized("root", 1))
+            .chain(leaves.iter().map(|leaf| sized(leaf, 10)))
+            .collect();
+        let edges = leaves.iter().map(|leaf| needs("root", leaf)).collect();
+
+        let g = closure_graph(vec!["root".to_string()], Some(1), nodes, edges);
+
+        assert!(g.truncated);
+        assert_eq!(g.node_count, CLOSURE_NODE_CAP + 1);
+        assert_eq!(g.nodes.len(), CLOSURE_NODE_CAP);
     }
 
     #[test]

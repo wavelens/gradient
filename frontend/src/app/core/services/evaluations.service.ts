@@ -18,6 +18,7 @@ import {
   BuildWithOutputs,
   BuildGraph,
   ClosureGraph,
+  GraphDirection,
 } from '@core/models';
 
 /** True for products that should open inline in a browser tab rather than triggering a download. */
@@ -90,8 +91,8 @@ export class EvaluationsService {
     return this.api.get<string>(`builds/${buildId}/log?format=plain`);
   }
 
-  getBuildGraph(buildId: string): Observable<BuildGraph> {
-    return this.api.get<BuildGraph>(`builds/${buildId}/graph`);
+  getBuildGraph(buildId: string, direction: GraphDirection = 'build_dependencies'): Observable<BuildGraph> {
+    return this.api.get<BuildGraph>(`builds/${buildId}/graph?direction=${direction}`);
   }
 
   getBuildClosure(buildId: string): Observable<ClosureGraph> {

@@ -3347,6 +3347,8 @@ paths:
         derivation that evaluation does not list. Each edge `source -> target` means
         `source` must be built before `target`.
 
+        `direction=same_evaluation_dependents` walks the other way: the root plus every build of the same evaluation that needs it, directly or through other builds.
+
         **Access:** Accessible to members of any project whose evaluation references this derivation (a derivation is built once and shared across projects via cache reachability). See `docs/src/concepts/overview.md#shared-builds`.
       operationId: getBuildGraph
       parameters:
@@ -3355,6 +3357,16 @@ paths:
         required: true
         schema:
           $ref: '#/components/schemas/BuildJobId'
+      - name: direction
+        in: query
+        description: |-
+          Direction to traverse the graph.
+          `build_dependencies`: the builds that are dependencies of this build.
+          `same_evaluation_dependents`: the builds in the same evaluation that depend on this build.
+          Default: `build_dependencies`.
+        required: false
+        schema:
+          $ref: '#/components/schemas/GraphDirection'
       responses:
         '200':
           description: Dependency graph
@@ -19018,6 +19030,7 @@ components:
       - root
       - nodes
       - edges
+      - truncated
       properties:
         root:
           $ref: '#/components/schemas/DerivationId'
@@ -19029,6 +19042,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DependencyEdge'
+        truncated:
+          type: boolean
     BuildItem:
       type: object
       required:
@@ -23066,6 +23081,11 @@ components:
           type: boolean
         workers:
           type: boolean
+    GraphDirection:
+      type: string
+      enum:
+      - build_dependencies
+      - same_evaluation_dependents
     GroupMember:
       type: object
       required:

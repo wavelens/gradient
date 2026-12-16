@@ -30,6 +30,14 @@
     overflow-wrap: anywhere;
   }
 
+  &--compact {
+    margin-bottom: 0;
+    padding: $spacing-sm $spacing-md;
+    border-width: 0 0 1px;
+    border-radius: 0;
+    font-size: $font-size-sm;
+  }
+
   &--with-heading {
     align-items: flex-start;
   }
