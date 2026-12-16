@@ -419,6 +419,7 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
                 git_host_type: c.git_host_type.as_path_segment().to_string(),
                 secret_file: None,
                 base_url: c.base_url.clone(),
+                allowed_repository_hosts: c.allowed_repository_hosts.clone(),
                 access_token_file: None,
                 receives_events: c.receives_events,
                 reports_status: Some(c.reports_status),

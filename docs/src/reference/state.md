@@ -123,6 +123,7 @@ services.gradient.state = {
 |---|---|---|---|
 | `access_token_file` | null or path | `null` | Path to a file with an API token for the git host. Needed to post commit statuses and create pull requests. |
 | `account_login` | null or string | `null` | The GitHub user or organization that has the App installed. Required for `git_host_type = "github"`. Only repositories of this account fit this connection. |
+| `allowed_repository_hosts` | list of string | `[ ]` | Hostnames that URLs of task repositories can use other than the `base_url` host (for example `ssh.example.com` and `ssh.github.com`). Specify the hostname only. Don't include the scheme, user, port or path. Gradient does not read the port from the repository URL. |
 | `auto_add_project` | null or string | `null` | Name of the project for new repositories. Gradient can add tasks to this project for each repository with a `flake.nix` file and no tasks in the installation of the GitHub App. Only `git_host_type = "github"` can enable this. Create the project in `projects` or in the database first. See [Add new repositories automatically](../guides/github.md#add-new-repositories-automatically). |
 | `auto_add_task_defaults` | null or submodule | `null` | Settings for new tasks in project `auto_add_project`. Gradient can add one of these tasks for each new repository. The server defaults supply the value for `null`. Those defaults match the defaults of the options below. Changes apply only to tasks that Gradient can add later. Existing tasks keep their values. Only `git_host_type = "github"` can set these options. See [Task Settings for Added Tasks](../guides/github.md#task-settings-for-added-tasks). |
 | `auto_add_task_defaults.report_status` | bool | `true` | Whether tasks added for new repositories report commit statuses to GitHub. |
@@ -150,7 +151,7 @@ These declarations stop the Nix build during validation. Server-side checks at `
 |---|---|
 | `git_host_type = "github"` without `account_login` | Set `account_login` to the GitHub account of the installation. |
 | `git_host_type` `gitea`, `forgejo` or `gitlab` without `secret_file` | Set `secret_file`. A connection for commit status only can set `receives_events = false` instead. |
-| Task with a `repository` on a host other than the `base_url` host of its `git_host_connection` | Choose the connection for the host of the repository, or correct `base_url`. |
+| Task with a `repository` on a host other than the `base_url` host of its `git_host_connection` | Choose the connection for the host of the repository, correct `base_url`, or add the repository host to `allowed_repository_hosts`. |
 
 ## `caches.<name>`
 

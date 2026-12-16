@@ -113,6 +113,16 @@ impl<'a> StateApplicator<'a> {
                 })
                 .transpose()?;
 
+            let allowed_repository_hosts =
+                gradient_types::git_host::normalize_allowed_repository_hosts(
+                    state_connection.allowed_repository_hosts.clone(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "Invalid allowed_repository_hosts for the connection to Git host '{label}': {e}"
+                    )
+                })?;
+
             let auto_add_project_id = state_connection
                 .auto_add_project
                 .as_deref()
@@ -176,6 +186,7 @@ impl<'a> StateApplicator<'a> {
                 active.display_name = Set(display_name);
                 active.git_host_type = Set(git_host);
                 active.base_url = Set(base_url);
+                active.allowed_repository_hosts = Set(allowed_repository_hosts);
                 active.secret = Set(encrypted_secret);
                 active.access_token = Set(encrypted_token);
                 active.encrypted_refresh_token = Set(None);
@@ -204,6 +215,7 @@ impl<'a> StateApplicator<'a> {
                     encrypted_refresh_token: None,
                     access_token_expires_at: None,
                     allowed_ips: None,
+                    allowed_repository_hosts,
                     receives_events: state_connection.receives_events,
                     reports_status: state_connection.reports_status(),
                     github_installation_id,
@@ -313,6 +325,7 @@ mod tests {
             git_host_type: "gitea".into(),
             secret_file: None,
             base_url: Some("https://forge.example.com".into()),
+            allowed_repository_hosts: Vec::new(),
             access_token_file: None,
             receives_events: true,
             reports_status: None,

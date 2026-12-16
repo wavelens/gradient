@@ -19695,6 +19695,11 @@ components:
           type:
           - string
           - 'null'
+        allowed_repository_hosts:
+          type: array
+          items:
+            type: string
+          description: Additional hostnames that repository URLs of tasks can use on this connection, besides the host of the base URL. Set this field if the git service can serve repositories from a host other than the API host, for example SSH on ssh.example.com or ssh.github.com. Gradient ignores the port in repository URLs.
         access_token:
           type:
           - string
@@ -22169,6 +22174,10 @@ components:
           type:
           - string
           - 'null'
+        allowed_repository_hosts:
+          type: array
+          items:
+            type: string
         receives_events:
           type: boolean
         reports_status:
@@ -24257,6 +24266,13 @@ components:
           type:
           - string
           - 'null'
+        allowed_repository_hosts:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          description: Omit this field to keep the current list. Pass a list to replace the whole list. Pass an empty list to remove all extra hosts. Connections for a GitHub App accept this field too.
         secret:
           type:
           - string

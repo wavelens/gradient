@@ -109,6 +109,8 @@ Tokens without admin rights need manual webhook setup. Open **Settings -> Webhoo
 
 Add the deploy key from step **Repository Access** under **Settings -> Deploy Keys** for repository URLs over SSH without **Install deploy key**. The **Repository Access** step can test access on its own. Click **Test again** after adding the key.
 
+Some Git hosts take a host name for SSH. One example is `ssh.example.com`, separate from the web address `gitea.example.com`. Add that host name to **Allowed repository hosts** on the connection, or to `allowed_repository_hosts` in the state file. Tasks with a repository URL on that SSH host can use the connection.
+
 ## OAuth2 Connection
 
 The administrator can register Gradient once as an OAuth2 application on a Gitea or Forgejo instance. Project members can then connect a Git host without pasting a token.

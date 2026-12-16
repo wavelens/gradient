@@ -119,6 +119,20 @@ describe('form to connect to a git host', () => {
     expect(patchGitHostConnectionRequest(form, existing, context)).toEqual({ display_name: 'Example', reports_status: false });
   });
 
+  it('sends allowed repository hosts only as bare host names and only when they changed', () => {
+    const form = { ...emptyGitHostConnectionForm({ base_url: 'https://git.example.com' }), allowed_repository_hosts: 'ssh.example.com\n' };
+    expect(createGitHostConnectionRequest(form, creating).allowed_repository_hosts).toEqual(['ssh.example.com']);
+    expect(gitHostConnectionFormErrors({ ...form, allowed_repository_hosts: 'ssh://ssh.example.com:22' }, creating).allowed_repository_hosts).toBe(
+      'Not a hostname: ssh://ssh.example.com:22',
+    );
+    const saved = { ...existing, allowed_repository_hosts: ['ssh.example.com'] };
+    const context = { editing: saved, existingNames: ['git-example'] };
+    expect(patchGitHostConnectionRequest(gitHostConnectionFormFromResponse(saved), saved, context)).toEqual({});
+    expect(patchGitHostConnectionRequest({ ...gitHostConnectionFormFromResponse(saved), allowed_repository_hosts: '' }, saved, context)).toEqual({
+      allowed_repository_hosts: [],
+    });
+  });
+
   it('detects advanced settings only when one setting is not the default', () => {
     const context = { editing: existing, existingNames: [] };
     const saved = gitHostConnectionFormFromResponse(existing);

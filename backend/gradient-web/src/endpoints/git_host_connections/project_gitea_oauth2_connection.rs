@@ -392,6 +392,7 @@ async fn complete_gitea_oauth2_connection_started_by_session_and_store_project_g
             tokens.expires_in,
         ),
         allowed_ips: None,
+        allowed_repository_hosts: Vec::new(),
         receives_events: true,
         reports_status: true,
         github_installation_id: None,

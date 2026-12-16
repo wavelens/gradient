@@ -152,6 +152,9 @@ pub struct GitHostConnectionSummary {
     pub display_name: String,
     pub git_host_type: String,
     pub base_url: Option<String>,
+    #[serde(default)]
+    #[schema(required = false)]
+    pub allowed_repository_hosts: Vec<String>,
     pub receives_events: bool,
     pub reports_status: bool,
     #[serde(default)]
@@ -271,6 +274,9 @@ pub struct CreateGitHostConnectionRequest {
     pub git_host_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Additional hostnames that repository URLs of tasks can use on this connection, besides the host of the base URL. Set this field if the git service can serve repositories from a host other than the API host, for example SSH on ssh.example.com or ssh.github.com. Gradient ignores the port in repository URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_repository_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +307,9 @@ pub struct PatchGitHostConnectionRequest {
     pub git_host_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Omit this field to keep the current list. Pass a list to replace the whole list. Pass an empty list to remove all extra hosts. Connections for a GitHub App accept this field too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_repository_hosts: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

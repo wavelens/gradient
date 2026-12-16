@@ -317,7 +317,7 @@ async fn patch_task_repository_refuses_git_host_connection_when_host_differs_fro
     res.assert_status_bad_request();
     let message = res.json::<Value>()["message"].as_str().unwrap().to_owned();
     assert!(
-        message.contains("differ") && message.contains("gitlab.example.com"),
+        message.contains("allowed repository hosts") && message.contains("gitlab.example.com"),
         "{message}"
     );
     assert_eq!(
@@ -325,6 +325,61 @@ async fn patch_task_repository_refuses_git_host_connection_when_host_differs_fro
             .await
             .git_host_connection,
         None
+    );
+    s.db.finish().await;
+}
+
+#[tokio::test]
+async fn patch_task_repository_accepts_git_host_connection_listing_task_repository_host_as_allowed()
+{
+    let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
+    let connection = insert_test_git_host_connection(
+        &s,
+        build_gitea_git_host_connection_for_project_with_event_and_status_flags(
+            project_id(),
+            "https://api.example.com",
+            false,
+        ),
+    )
+    .await;
+
+    let refused = s
+        .server
+        .patch(&format!(
+            "/api/v1/projects/test-project/git-host-connections/{}",
+            connection.id
+        ))
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "allowed_repository_hosts": ["ssh://gitea.example.com"] }))
+        .await;
+    let allowed = s
+        .server
+        .patch(&format!(
+            "/api/v1/projects/test-project/git-host-connections/{}",
+            connection.id
+        ))
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "allowed_repository_hosts": [" Gitea.Example.com ", "gitea.example.com"] }))
+        .await;
+    let linked = s
+        .server
+        .patch(URL)
+        .add_header("authorization", &s.auth)
+        .json(&json!({ "git_host_connection": connection.id, "report_status": false }))
+        .await;
+
+    refused.assert_status_bad_request();
+    allowed.assert_status_ok();
+    assert_eq!(
+        allowed.json::<Value>()["message"]["allowed_repository_hosts"],
+        json!(["gitea.example.com"])
+    );
+    linked.assert_status_ok();
+    assert_eq!(
+        read_test_task_row_from_database(&s)
+            .await
+            .git_host_connection,
+        Some(connection.id)
     );
     s.db.finish().await;
 }
@@ -1589,7 +1644,7 @@ async fn deploy_key_and_webhook_install_sends_no_request_when_task_repository_ho
     for res in send_test_task_deploy_key_and_webhook_install_requests(&server, &s).await {
         res.assert_status_bad_request();
         let message = res.json::<Value>()["message"].as_str().unwrap().to_owned();
-        assert!(message.contains("differ"), "{message}");
+        assert!(message.contains("allowed repository hosts"), "{message}");
     }
     assert_eq!(git_host_connections.load(Ordering::SeqCst), 0);
     s.db.finish().await;
@@ -1643,7 +1698,7 @@ async fn an_instance_gitlab_connection_without_base_url_is_accepted_for_a_gitlab
     res.assert_status_bad_request();
     let message = res.json::<Value>()["message"].as_str().unwrap().to_owned();
     assert!(
-        message.contains("differ") && message.contains("gitlab.com"),
+        message.contains("allowed repository hosts") && message.contains("gitlab.com"),
         "{message}"
     );
     s.db.finish().await;

@@ -222,6 +222,7 @@ pub(crate) async fn summaries(
             display_name: connection.display_name.clone(),
             git_host_type: connection.git_host_type.as_path_segment().to_owned(),
             base_url: connection.base_url.clone(),
+            allowed_repository_hosts: connection.allowed_repository_hosts.clone(),
             receives_events: connection.receives_events,
             reports_status: connection.reports_status,
             can_manage,

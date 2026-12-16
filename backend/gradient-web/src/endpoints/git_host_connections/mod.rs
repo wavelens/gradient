@@ -45,6 +45,7 @@ use gradient_types::events::audit::Action;
 use gradient_types::git_host::{
     AutoAddedTaskDefaults, GitHostConnectionCapabilities, GitHostConnectionOwner,
     MissingGitHostConnectionSetting, check_auto_added_task_defaults,
+    normalize_allowed_repository_hosts,
 };
 use gradient_types::*;
 use gradient_util::http_base_url::{ValidatedHttpBaseUrl, urls_differ_in_scheme_host_or_port};
@@ -153,7 +154,7 @@ pub(crate) async fn save_github_app_installation_and_link_tasks_when_new(
     installation_id: i64,
     account_login: Option<&str>,
     creator: UserId,
-    auto_add_settings: AutoAddSettingsChange,
+    changes: GitHubAppConnectionChanges,
 ) -> WebResult<MGitHostConnection> {
     let txn = db.begin().await?;
     let saved =
@@ -164,12 +165,10 @@ pub(crate) async fn save_github_app_installation_and_link_tasks_when_new(
             creator,
         )
         .await?;
+    let connection = changes.apply_to_connection(&txn, saved.connection).await?;
     if saved.inserted {
-        link_fitting_tasks_without_connection(&txn, &saved.connection).await?;
+        link_fitting_tasks_without_connection(&txn, &connection).await?;
     }
-    let connection = auto_add_settings
-        .apply_defaults_to_connection(&txn, saved.connection)
-        .await?;
     txn.commit().await?;
     Ok(connection)
 }
@@ -360,11 +359,12 @@ async fn create_github_app_connection(
     let installation_id = body
         .installation_id
         .ok_or(GitHostConnectionRefusal::InstallationIdRequired)?;
-    let auto_add_settings = AutoAddSettingsChange::try_new_for_project_name(
+    let changes = GitHubAppConnectionChanges::try_new_for_project_name(
         ci,
         reader,
         body.auto_add_project.map(Some),
         body.auto_add_task_defaults,
+        Some(body.allowed_repository_hosts).filter(|hosts| !hosts.is_empty()),
     )
     .await?;
     let app = ci
@@ -386,13 +386,13 @@ async fn create_github_app_connection(
     .map_err(|e| GitHostConnectionRefusal::InvalidInstallationId {
         reason: e.to_string(),
     })?;
-    let scans_repositories = auto_add_settings.scans_repositories();
+    let scans_repositories = changes.scans_repositories();
     let connection = save_github_app_installation_and_link_tasks_when_new(
         ci.db.web_db.inner(),
         installation_id,
         Some(&account),
         reader.user.id,
-        auto_add_settings,
+        changes,
     )
     .await?;
     if scans_repositories {
@@ -456,6 +456,8 @@ pub(crate) async fn create(
         encrypted_refresh_token: None,
         access_token_expires_at: None,
         allowed_ips: normalize_allowed_ips(body.allowed_ips)?.filter(|v| !v.is_empty()),
+        allowed_repository_hosts: normalize_allowed_repository_hosts(body.allowed_repository_hosts)
+            .map_err(GitHostConnectionRefusal::from)?,
         receives_events: body.receives_events,
         reports_status: body.reports_status,
         github_installation_id: None,
@@ -493,7 +495,7 @@ pub(crate) async fn patch(
         .or_not_found(Resource::GitHostConnection)?;
     reject_managed(&current)?;
     if current.github_installation_id.is_some() {
-        return update_auto_add_project(ci, txn, reader, current, body, audit).await;
+        return apply_github_app_connection_changes(ci, txn, reader, current, body, audit).await;
     }
     if matches!(body.auto_add_project, Some(Some(_))) || body.auto_add_task_defaults.is_some() {
         return Err(GitHostConnectionRefusal::NewRepositoriesNeedGitHubApp.into());
@@ -522,6 +524,10 @@ pub(crate) async fn patch(
     }
     if let Some(base_url) = body.base_url {
         next.base_url = resolve_base_url_for_git_host(next.git_host_type, Some(&base_url))?;
+    }
+    if let Some(hosts) = body.allowed_repository_hosts {
+        next.allowed_repository_hosts =
+            normalize_allowed_repository_hosts(hosts).map_err(GitHostConnectionRefusal::from)?;
     }
     let git_host_target_changed = next.git_host_type != current.git_host_type
         || match (next.base_url.as_deref(), current.base_url.as_deref()) {
@@ -576,7 +582,7 @@ pub(crate) async fn patch(
     Ok(out)
 }
 
-async fn update_auto_add_project(
+async fn apply_github_app_connection_changes(
     ci: &CiContext,
     txn: sea_orm::DatabaseTransaction,
     reader: &GitHostConnectionReaderScope<'_>,
@@ -589,6 +595,7 @@ async fn update_auto_add_project(
         display_name: None,
         git_host_type: None,
         base_url: None,
+        allowed_repository_hosts,
         secret: None,
         access_token: None,
         allowed_ips: None,
@@ -600,17 +607,16 @@ async fn update_auto_add_project(
     else {
         return Err(GitHostConnectionRefusal::GitHubConnectionNotEditable.into());
     };
-    let auto_add_settings = AutoAddSettingsChange::try_new_for_project_name(
+    let changes = GitHubAppConnectionChanges::try_new_for_project_name(
         ci,
         reader,
         auto_add_project,
         auto_add_task_defaults,
+        allowed_repository_hosts,
     )
     .await?;
-    let scans_repositories = auto_add_settings.scans_repositories();
-    let updated = auto_add_settings
-        .apply_defaults_to_connection(&txn, connection)
-        .await?;
+    let scans_repositories = changes.scans_repositories();
+    let updated = changes.apply_to_connection(&txn, connection).await?;
     txn.commit().await?;
     if scans_repositories {
         ci.db.wake.create_untracked_repository_tasks.notify_one();
@@ -648,20 +654,26 @@ async fn find_auto_add_project_id(
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct AutoAddSettingsChange {
+pub(crate) struct GitHubAppConnectionChanges {
     project: Option<Option<ProjectId>>,
     task_defaults: Option<AutoAddedTaskDefaults>,
+    allowed_repository_hosts: Option<Vec<String>>,
 }
 
-impl AutoAddSettingsChange {
+impl GitHubAppConnectionChanges {
     async fn try_new_for_project_name(
         ci: &CiContext,
         reader: &GitHostConnectionReaderScope<'_>,
         project: Option<Option<String>>,
         task_defaults: Option<AutoAddedTaskDefaults>,
+        allowed_repository_hosts: Option<Vec<String>>,
     ) -> WebResult<Self> {
         let task_defaults = task_defaults
             .map(check_auto_added_task_defaults)
+            .transpose()
+            .map_err(GitHostConnectionRefusal::from)?;
+        let allowed_repository_hosts = allowed_repository_hosts
+            .map(normalize_allowed_repository_hosts)
             .transpose()
             .map_err(GitHostConnectionRefusal::from)?;
         let project = match project {
@@ -671,23 +683,26 @@ impl AutoAddSettingsChange {
         Ok(Self {
             project,
             task_defaults,
+            allowed_repository_hosts,
         })
     }
 
-    fn project_and_defaults_unchanged(&self) -> bool {
-        self.project.is_none() && self.task_defaults.is_none()
+    fn unchanged(&self) -> bool {
+        self.project.is_none()
+            && self.task_defaults.is_none()
+            && self.allowed_repository_hosts.is_none()
     }
 
     fn scans_repositories(&self) -> bool {
         matches!(self.project, Some(Some(_)))
     }
 
-    async fn apply_defaults_to_connection(
+    async fn apply_to_connection(
         self,
         txn: &sea_orm::DatabaseTransaction,
         mut connection: MGitHostConnection,
     ) -> WebResult<MGitHostConnection> {
-        if self.project_and_defaults_unchanged() {
+        if self.unchanged() {
             return Ok(connection);
         }
         reject_managed(&connection)?;
@@ -696,6 +711,9 @@ impl AutoAddSettingsChange {
         }
         if let Some(task_defaults) = self.task_defaults {
             connection.auto_add_task_defaults = task_defaults;
+        }
+        if let Some(hosts) = self.allowed_repository_hosts {
+            connection.allowed_repository_hosts = hosts;
         }
         Ok(connections::write_all_columns_of_git_host_connection(txn, connection).await?)
     }
@@ -843,6 +861,7 @@ fn address_of(connection: &MGitHostConnection) -> GitHostConnectionAddress<'_> {
     GitHostConnectionAddress {
         git_host_type: connection.git_host_type,
         base_url: connection.base_url.as_deref(),
+        allowed_repository_hosts: &connection.allowed_repository_hosts,
         github_app_account: connection
             .github_installation_id
             .and(connection.account_login.as_deref()),

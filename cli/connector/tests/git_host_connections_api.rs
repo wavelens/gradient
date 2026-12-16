@@ -120,6 +120,7 @@ async fn test_create_puts_body_and_returns_generated_secret() {
                 name: IndexName::try_from("forgejo".to_owned()).expect("valid name"),
                 git_host_type: "forgejo".into(),
                 base_url: Some("https://git.example.com".into()),
+                allowed_repository_hosts: Vec::new(),
                 receives_events: true,
                 access_token: None,
                 allowed_ips: None,

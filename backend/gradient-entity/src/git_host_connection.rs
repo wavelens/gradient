@@ -86,6 +86,7 @@ pub struct Model {
     /// Source CIDRs allowed for inbound webhooks. `None` or an empty list is allowing any source.
     #[sea_orm(column_type = "Array(std::sync::Arc::new(ColumnType::Text))", nullable)]
     pub allowed_ips: Option<Vec<String>>,
+    pub allowed_repository_hosts: Vec<String>,
     pub receives_events: bool,
     pub reports_status: bool,
     pub github_installation_id: Option<i64>,
@@ -144,6 +145,7 @@ impl std::fmt::Debug for Model {
             )
             .field("access_token_expires_at", &self.access_token_expires_at)
             .field("allowed_ips", &self.allowed_ips)
+            .field("allowed_repository_hosts", &self.allowed_repository_hosts)
             .field("receives_events", &self.receives_events)
             .field("reports_status", &self.reports_status)
             .field("github_installation_id", &self.github_installation_id)

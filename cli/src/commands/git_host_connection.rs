@@ -32,6 +32,9 @@ pub struct GitHostConnectionArgs {
     /// Base URL of the Git host (for example: `https://git.example.com`). Set an empty value to clear the URL.
     #[arg(long)]
     base_url: Option<String>,
+    /// Hostnames separated by commas that repository URLs for a task can use in addition to the host of the base URL. One example is `ssh.example.com` for a Git host with SSH on another host. Use an empty value to remove all extra hosts.
+    #[arg(long, value_delimiter = ',')]
+    allowed_repository_hosts: Option<Vec<String>>,
     /// Access token for Gradient to post commit statuses and install webhooks and deploy keys. The flag value can remain in shell history. Use an empty value to clear the flag value.
     #[arg(long)]
     access_token: Option<String>,
@@ -282,6 +285,12 @@ fn print_git_host_connection_fields(
     out.human(format!("Type of Git host: {}", connection.git_host_type));
     if let Some(url) = &connection.base_url {
         out.human(format!("Base URL: {url}"));
+    }
+    if !connection.allowed_repository_hosts.is_empty() {
+        out.human(format!(
+            "Allowed repository hosts: {}",
+            connection.allowed_repository_hosts.join(", ")
+        ));
     }
     if let Some(url) = &connection.webhook_url {
         out.human(format!("Webhook URL: {url}"));
@@ -559,6 +568,7 @@ pub async fn run_git_host_connection_subcommand(
                 allowed_ips: settings.allowed_ips(),
                 display_name: settings.display_name,
                 base_url: settings.base_url,
+                allowed_repository_hosts: settings.allowed_repository_hosts.unwrap_or_default(),
                 access_token: settings.access_token,
                 secret: settings.secret,
                 receives_events: settings.receives_events.unwrap_or(true),
@@ -628,6 +638,7 @@ pub async fn run_git_host_connection_subcommand(
                 allowed_ips: settings.allowed_ips(),
                 display_name: settings.display_name,
                 base_url: settings.base_url,
+                allowed_repository_hosts: settings.allowed_repository_hosts,
                 access_token: settings.access_token,
                 secret: settings.secret,
                 receives_events: settings.receives_events,

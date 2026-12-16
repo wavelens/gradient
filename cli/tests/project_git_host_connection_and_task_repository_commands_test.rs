@@ -174,6 +174,7 @@ async fn test_git_host_connection_create_for_a_team_sends_flags_and_prints_secre
         .and(body_json(json!({
             "name": "forgejo", "git_host_type": "forgejo", "display_name": "Forgejo",
             "base_url": "https://git.example.com", "access_token": "token",
+            "allowed_repository_hosts": ["ssh.example.com"],
             "allowed_ips": ["10.0.0.0/8", "192.168.1.1"], "receives_events": true,
             "reports_status": false
         })))
@@ -202,6 +203,8 @@ async fn test_git_host_connection_create_for_a_team_sends_flags_and_prints_secre
             "https://git.example.com",
             "--access-token",
             "token",
+            "--allowed-repository-hosts",
+            "ssh.example.com",
             "--allowed-ips",
             "10.0.0.0/8,192.168.1.1",
             "--receives-events",
