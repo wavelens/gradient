@@ -372,7 +372,7 @@ async fn check_key_permissions(
             Some((allowed, _, _)) => *allowed
                 .get(entry.project.trim())
                 .ok_or_else(|| name_not_allowed_for_key(&entry.project))?,
-            None => resolve_project_for_api_key(&db, editor.id, &entry.project).await?,
+            None => resolve_project_for_api_key(db, editor.id, &entry.project).await?,
         };
         let mask = reject_api_key_permissions_not_held_by_owner(
             &db.web_db,
@@ -394,7 +394,7 @@ async fn check_key_permissions(
             Some((_, allowed, _)) => *allowed
                 .get(entry.cache.trim())
                 .ok_or_else(|| name_not_allowed_for_key(&entry.cache))?,
-            None => resolve_readable_cache_id(&db, editor, &entry.cache).await?,
+            None => resolve_readable_cache_id(db, editor, &entry.cache).await?,
         };
         let mask = held_cache_permissions(&db.web_db, editor, cache, &entry.permissions).await?;
         if let Some((_, _, allowed)) = &owner_targets
