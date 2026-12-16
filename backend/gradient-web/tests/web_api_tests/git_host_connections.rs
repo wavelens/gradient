@@ -238,6 +238,38 @@ async fn project_git_host_connections_list_shows_no_credentials() {
 }
 
 #[tokio::test]
+async fn manager_sees_the_ssh_host_to_allow_on_a_connection_of_a_sibling_host() {
+    let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
+    insert_test_git_host_connection(
+        &s,
+        build_gitea_git_host_connection_for_project_with_event_and_status_flags(
+            project_id(),
+            "https://gitea.example.com",
+            true,
+        ),
+    )
+    .await;
+
+    let fit_for = |repository: &'static str| {
+        s.server
+            .get(TEST_PROJECT_GIT_HOST_CONNECTIONS_PATH)
+            .add_query_param("repository", repository)
+            .add_header("authorization", &s.auth)
+    };
+    let fit = fit_for("ssh://git@ssh.example.com:2222/acme/app.git")
+        .await
+        .json::<Value>()["message"][0]["repository_fit"]
+        .clone();
+    assert_eq!(fit["missing_allowed_host"], "ssh.example.com", "{fit}");
+    let fit = fit_for("https://gitlab.example.com/acme/app")
+        .await
+        .json::<Value>()["message"][0]["repository_fit"]
+        .clone();
+    assert_eq!(fit["missing_allowed_host"], Value::Null, "{fit}");
+    s.db.finish().await;
+}
+
+#[tokio::test]
 async fn team_admin_created_team_git_host_connection_is_available_to_team_project_and_task_can_select_it()
  {
     let s = create_test_database_with_project_membership_for_role(rows::admin_role()).await;
@@ -1424,7 +1456,7 @@ async fn view_members_see_connection_health_and_repository_fit_in_the_project_li
     assert_eq!(entry["last_delivery"]["result"], "queued", "{entry}");
     assert_eq!(
         entry["repository_fit"],
-        json!({ "fits": true, "can_be_selected": true, "linked_account_can_grant": false, "reason": null })
+        json!({ "fits": true, "can_be_selected": true, "linked_account_can_grant": false, "reason": null, "missing_allowed_host": null })
     );
 
     let res = list("https://github.com/acme/app").await;
@@ -1434,6 +1466,11 @@ async fn view_members_see_connection_health_and_repository_fit_in_the_project_li
         fit["reason"].as_str().unwrap().contains("github.com"),
         "{fit}"
     );
+
+    let res = list("ssh://git@ssh.example.com/acme/app.git").await;
+    let fit = res.json::<Value>()["message"][0]["repository_fit"].clone();
+    assert_eq!(fit["fits"], false, "{fit}");
+    assert_eq!(fit["missing_allowed_host"], Value::Null, "{fit}");
     s.db.finish().await;
 }
 

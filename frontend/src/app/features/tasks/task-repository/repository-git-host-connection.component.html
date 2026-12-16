@@ -13,11 +13,17 @@
       <span>{{ step().detail }}</span>
       @if (step().action?.type === 'install_github_app') {
         <app-github-app-install-link size="small" [primary]="isPrimary('install_github_app')" />
-      } @else if (state().can_create_connection) {
-        <button grButton size="small" label="New connection" icon="add" [severity]="isPrimary('create_connection') ? 'primary' : 'secondary'"
-          (click)="openCreateConnection()" data-testid="new-connection"></button>
       } @else {
-        <a [routerLink]="links.projectPage(project(), 'git-host-connections')">Git host connections</a>
+        @if (missingAllowedHost(); as missing) {
+          <app-add-repository-host-button size="small" [connection]="missing.connection" [host]="missing.host"
+            [primary]="isPrimary('add_allowed_repository_host')" (added)="changed.emit()" />
+        }
+        @if (state().can_create_connection) {
+          <button grButton size="small" label="New connection" icon="add" [severity]="isPrimary('create_connection') ? 'primary' : 'secondary'"
+            (click)="openCreateConnection()" data-testid="new-connection"></button>
+        } @else if (!missingAllowedHost()) {
+          <a [routerLink]="links.projectPage(project(), 'git-host-connections')">Git host connections</a>
+        }
       }
     </p>
   } @else {

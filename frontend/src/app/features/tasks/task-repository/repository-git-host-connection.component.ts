@@ -16,11 +16,22 @@ import { GitHostConnectionDialogComponent } from '@shared/git-host-connections/g
 import { gitHostConnectionPickerOptions } from '@shared/git-host-connections/git-host-connection-health';
 import { TaskRepositoryStatusCheckStepStateBadgeComponent } from '@shared/git-host-connections/task-repository-status-check-step-state-badge.component';
 import { GithubAppInstallLinkComponent } from '@shared/git-host-connections/github-app-install-link.component';
+import { AddRepositoryHostButtonComponent } from '@shared/git-host-connections/add-repository-host-button.component';
 
 @Component({
   selector: 'app-repository-git-host-connection',
   standalone: true,
-  imports: [FormsModule, RouterLink, ButtonComponent, TaskRepositoryStatusCheckStepStateBadgeComponent, SelectComponent, SettingsSectionComponent, GitHostConnectionDialogComponent, GithubAppInstallLinkComponent],
+  imports: [
+    FormsModule,
+    RouterLink,
+    ButtonComponent,
+    TaskRepositoryStatusCheckStepStateBadgeComponent,
+    SelectComponent,
+    SettingsSectionComponent,
+    GitHostConnectionDialogComponent,
+    GithubAppInstallLinkComponent,
+    AddRepositoryHostButtonComponent,
+  ],
   templateUrl: './repository-git-host-connection.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   styles: `
@@ -53,6 +64,12 @@ export class RepositoryGitHostConnectionComponent {
     if (this.step().action?.type !== 'select_connection') return null;
     const fitting = this.state().available_connections.filter((connection) => connection.repository_fit?.fits !== false);
     return fitting.length === 1 ? fitting[0] : null;
+  });
+  missingAllowedHost = computed(() => {
+    const action = this.step().action;
+    if (action?.type !== 'add_allowed_repository_host') return null;
+    const connection = this.state().available_connections.find((available) => available.id === action.connection);
+    return connection ? { connection, host: action.host } : null;
   });
   pickerOptions = computed(() => gitHostConnectionPickerOptions(this.state().available_connections, this.state().git_host_connection?.id));
   projectConnectionNames = computed(() =>

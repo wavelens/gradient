@@ -64,6 +64,8 @@ All three pages open GitHub in the same tab. GitHub can then redirect the browse
 
 Tasks map to one Git host connection each. Push triggers and pull request triggers fire for tasks on an event from their Git host connection. Commit statuses go through the same connection.
 
+Repository URLs for SSH over port 443, such as `ssh://git@ssh.github.com:443/acme/app.git`, also fit a GitHub installation. No extra host on the connection is necessary for them.
+
 === "UI"
 
     Gradient can pick the fitting installation for a new task with a GitHub repository. **Report commit status** is then on.

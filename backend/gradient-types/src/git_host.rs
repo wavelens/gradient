@@ -222,6 +222,36 @@ pub fn check_task_repository_url_can_use_git_host_connection(
     Ok(())
 }
 
+pub fn shared_parent_domain_host(
+    repository: &str,
+    connection: &crate::MGitHostConnection,
+) -> Option<String> {
+    fn domain(host: &str) -> &str {
+        match host.split_once('.') {
+            Some((_, parent)) if parent.contains('.') => parent,
+            _ => host,
+        }
+    }
+    let is_domain_name = |host: &str| {
+        is_host_name(host)
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|top| !top.chars().all(|c| c.is_ascii_digit()))
+    };
+    if connection.github_installation_id.is_some()
+        || !crate::input::check_repository_url_is_ssh(repository)
+        || check_task_repository_url_can_use_git_host_connection(repository, connection).is_ok()
+        || crate::flake_url::parse_owner_repo(repository).is_none()
+    {
+        return None;
+    }
+    let host = repository_host(repository)?;
+    let expected = host_name_of_git_host_connection(connection)?;
+    (is_domain_name(&host) && is_domain_name(&expected) && domain(&host) == domain(&expected))
+        .then_some(host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +331,42 @@ mod tests {
                 &connection(GitHostType::GitHub, None),
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn only_a_sibling_host_of_the_connection_host_is_suggested_to_allow() {
+        let gitea = connection(GitHostType::Gitea, Some("https://git.example.com"));
+        assert_eq!(
+            shared_parent_domain_host("ssh://git@ssh.example.com:2222/acme/infra.git", &gitea)
+                .as_deref(),
+            Some("ssh.example.com")
+        );
+        assert_eq!(
+            shared_parent_domain_host("git@example.com:acme/infra.git", &gitea).as_deref(),
+            Some("example.com")
+        );
+        for repo in [
+            "https://git.example.com/acme/infra",
+            "https://gitlab.example.com/acme/infra",
+            "ssh://git@git.other.org/acme/infra.git",
+            "ssh://git@a.b.example.com/acme/infra.git",
+            "ssh://git@ssh.example.com",
+        ] {
+            assert_eq!(shared_parent_domain_host(repo, &gitea), None, "{repo}");
+        }
+        let by_address = connection(GitHostType::Gitea, Some("https://10.0.0.1"));
+        assert_eq!(
+            shared_parent_domain_host("ssh://git@11.0.0.1/acme/infra.git", &by_address),
+            None
+        );
+        let installation = MGitHostConnection {
+            github_installation_id: Some(1),
+            ..connection(GitHostType::GitHub, Some("https://github.example.com"))
+        };
+        assert_eq!(
+            shared_parent_domain_host("ssh://git@ssh.example.com/acme/infra.git", &installation),
+            None
         );
     }
 

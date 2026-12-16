@@ -2761,6 +2761,7 @@ export interface RepositoryFit {
   can_be_selected: boolean;
   reason?: string | null;
   linked_account_can_grant?: boolean;
+  missing_allowed_host?: string | null;
 }
 
 export interface RepositoryGrantResponse {
@@ -3151,6 +3152,10 @@ export type TaskGitHostChainStepAction = {
 } | {
   account: string;
   type: "install_github_app";
+} | {
+  connection: GitHostConnectionId;
+  host: string;
+  type: "add_allowed_repository_host";
 } | {
   type: "install_webhook";
 } | {

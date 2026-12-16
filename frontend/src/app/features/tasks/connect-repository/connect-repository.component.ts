@@ -57,6 +57,7 @@ import { GitHostConnectionDialogComponent } from '@shared/git-host-connections/g
 import { gitHostConnectionPickerOptions } from '@shared/git-host-connections/git-host-connection-health';
 import { TaskRepositoryStatusCheckSummaryComponent } from '@shared/git-host-connections/task-repository-status-check-summary.component';
 import { GithubAppInstallLinkComponent } from '@shared/git-host-connections/github-app-install-link.component';
+import { AddRepositoryHostButtonComponent } from '@shared/git-host-connections/add-repository-host-button.component';
 import { parseInstallationId, waitForConnectionByInstallation } from '@shared/git-host-connections/github-app-installation-connection';
 import {
   ConnectRepositoryWizardStep,
@@ -125,6 +126,7 @@ export function buildTaskCreationTriggersFromWizardChoices(choices: {
     GitHostConnectionDialogComponent,
     TaskRepositoryStatusCheckSummaryComponent,
     GithubAppInstallLinkComponent,
+    AddRepositoryHostButtonComponent,
   ],
   templateUrl: './connect-repository.component.html',
   styleUrl: './connect-repository.component.scss',
@@ -200,6 +202,13 @@ export class ConnectRepositoryComponent implements OnInit {
   installationConnectionPending = signal(false);
   selectedConnectionId = signal<string | null>(null);
   fittingConnections = computed(() => (this.connections() ?? []).filter((connection) => connection.repository_fit?.fits));
+  missingAllowedHostConnection = computed(() => {
+    for (const connection of this.connections() ?? []) {
+      const host = connection.repository_fit?.missing_allowed_host;
+      if (host) return { connection, host };
+    }
+    return null;
+  });
   connectionOptions = computed(() => gitHostConnectionPickerOptions(this.connections() ?? []));
   selectedConnectionRequiringRepositoryGrant = computed(
     () => (this.connections() ?? []).find((connection) => connection.id === this.selectedConnectionId() && connection.owner.type !== 'project') ?? null,

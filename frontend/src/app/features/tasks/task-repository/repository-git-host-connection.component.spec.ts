@@ -191,6 +191,30 @@ describe('RepositoryGitHostConnectionComponent', () => {
     expect(testId(member.el, 'no-connections')?.querySelector('a')?.getAttribute('href')).toBe('/project/acme/git-host-connections');
   });
 
+  it('offers to allow the repository host on the suggested connection next to New connection and reloads after adding it', () => {
+    const sibling = { ...otherHost, repository_fit: { ...otherHost.repository_fit!, missing_allowed_host: 'ssh.forgejo.example.com' } };
+    const chain = {
+      ...taskRepositoryStatusRepositoryReadableWithoutGitHostConnection,
+      connection: { state: 'attention' as const, detail: 'No connection to ssh.forgejo.example.com', action: { type: 'add_allowed_repository_host' as const, connection: 'c3', host: 'ssh.forgejo.example.com' } },
+    };
+    const { fixture, el, component } = render({ repository: 'ssh://git@ssh.forgejo.example.com/acme/app.git', available_connections: [sibling], can_create_connection: true, chain });
+    const patch = vi.fn(() => of({ ...sibling, allowed_repository_hosts: ['ssh.forgejo.example.com'] }));
+    Object.assign(TestBed.inject(GitHostConnectionsApi), { patch });
+    const changed = vi.fn();
+    component.changed.subscribe(changed);
+    fixture.componentRef.setInput('hasPrimaryAction', true);
+    fixture.detectChanges();
+    const create = testId(el, 'new-connection');
+    expect(create).not.toBeNull();
+    expect(create!.classList).not.toContain('gr-button--primary');
+    const add = testId(el, 'add-repository-host')!;
+    expect(add.textContent).toContain('Allow ssh.forgejo.example.com on GitLab');
+    expect(add.classList).toContain('gr-button--primary');
+    add.click();
+    expect(patch).toHaveBeenCalledWith(sibling.owner, 'c3', { allowed_repository_hosts: ['ssh.forgejo.example.com'] });
+    expect(changed).toHaveBeenCalled();
+  });
+
   it('links to the connections page for a task of declarative state even for a manager of integrations', () => {
     const { el } = render({ available_connections: [], can_manage_integrations: true, can_create_connection: false });
     expect(testId(el, 'new-connection')).toBeNull();
