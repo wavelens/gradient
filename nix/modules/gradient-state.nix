@@ -1680,7 +1680,7 @@ in
       description = ''
         Declarative Gradient state. The declared state is JSON in the state file.
         Source of this JSON is the NixOS module. The state file is input for the server.
-        Available fields are in [state reference](https://wavelens.github.io/gradient/reference/state).
+        Available fields are in [state reference](https://gradient.ci/docs/reference/state).
         Fields that name an entry, such as `name`, `username`, `display_name`, default to the attribute name.
         Files in `password_file`, `private_key_file`, `signing_key_file`, `key_file`, `token_file`, `secret_file`, `access_token_file`, `basic_auth_password_file`, `bearer_token_file` and secret files of
         task actions become systemd credentials of the server.
