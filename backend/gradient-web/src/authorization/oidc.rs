@@ -14,7 +14,8 @@ use gradient_core::ServerState;
 use gradient_db::users::VerifiedFactForSessionOrCredentialCreation;
 use gradient_types::input::load_secret;
 use gradient_types::*;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use jsonwebtoken::jwk::{JwkSet, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use rand::RngExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -262,15 +263,8 @@ pub async fn oidc_login_verify(
         .context("no id_token in token response")?;
 
     let algorithms = allowed_id_token_signing_algorithms_from_discovery(&metadata);
-    let claims = verify_id_token(
-        &state.admin_configured_endpoint_http_client,
-        id_token,
-        jwks_uri,
-        &algorithms,
-        &issuer,
-        &oidc.client_id,
-    )
-    .await?;
+    let jwks = fetch_jwks(&state.admin_configured_endpoint_http_client, jwks_uri).await?;
+    let claims = verify_id_token_with_jwks(id_token, &jwks, &algorithms, &issuer, &oidc.client_id)?;
 
     match claims.nonce.as_deref() {
         Some(n) if n.as_bytes().ct_eq(expected_nonce.as_bytes()).unwrap_u8() == 1 => {}
@@ -291,27 +285,34 @@ pub async fn oidc_login_verify(
     Ok((user, identity_link))
 }
 
-async fn verify_id_token(
-    http: &reqwest::Client,
+fn verify_id_token_with_jwks(
     id_token: &str,
-    jwks_uri: &str,
+    jwks: &JwkSet,
     algorithms: &[Algorithm],
     expected_iss: &str,
     expected_aud: &str,
 ) -> Result<IdTokenClaims> {
     let header = decode_header(id_token).context("decode id_token header")?;
-    if !algorithms.contains(&header.alg) {
-        bail!("id_token algorithm {:?} not allowed", header.alg);
+    let alg = header.alg;
+    if !algorithms.contains(&alg) {
+        bail!("id_token algorithm {alg:?} not allowed");
     }
-    let kid = header.kid.clone().context("id_token header has no kid")?;
-
-    let jwks = fetch_jwks(http, jwks_uri).await?;
-    let jwk = jwks.find(&kid).context("no JWK matches id_token kid")?;
+    let kid = header.kid.context("id_token header has no kid")?;
+    let jwk = jwks
+        .keys
+        .iter()
+        .find(|jwk| {
+            jwk.common.key_id.as_deref() == Some(kid.as_str())
+                && jwk.common.public_key_use != Some(PublicKeyUse::Encryption)
+                && jwk.common.key_algorithm.is_none_or(|key_algorithm| {
+                    Algorithm::try_from(key_algorithm).ok() == Some(alg)
+                })
+        })
+        .context("No signing JWK for the id_token kid and algorithm.")?;
 
     let decoding_key = DecodingKey::from_jwk(jwk).context("construct decoding key from JWK")?;
 
-    let mut validation = Validation::new(header.alg);
-    validation.algorithms = algorithms.to_vec();
+    let mut validation = Validation::new(alg);
     validation.set_issuer(&[expected_iss]);
     validation.set_audience(&[expected_aud]);
     validation.validate_exp = true;
@@ -341,6 +342,10 @@ fn external_identity(claims: IdTokenClaims) -> ExternalIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gradient_test_support::fakes::oidc_provider::{
+        FAKE_ID_TOKEN_SUBJECT, public_key_jwk, sign_id_token,
+    };
+    use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::json;
 
     fn claims(email_verified: serde_json::Value) -> IdTokenClaims {
@@ -379,5 +384,117 @@ mod tests {
             allowed_id_token_signing_algorithms_from_discovery(&json!({})),
             vec![Algorithm::RS256]
         );
+    }
+
+    const ISSUER: &str = "https://provider.example.com";
+
+    fn advertised_by_keycloak() -> Vec<Algorithm> {
+        allowed_id_token_signing_algorithms_from_discovery(&json!({
+            "id_token_signing_alg_values_supported": [
+                "PS384", "RS384", "EdDSA", "ES384", "HS256", "HS512", "ES256",
+                "RS256", "HS384", "ES512", "PS256", "PS512", "RS512"
+            ]
+        }))
+    }
+
+    fn keycloak_encryption_jwk() -> serde_json::Value {
+        json!({
+            "kty": "RSA",
+            "kid": "keycloak-encryption-key",
+            "use": "enc",
+            "alg": "RSA-OAEP",
+            "n": "sXchDaQebHnPiGvyDOAT4saGEUetSyo9MKLOoWFsueri23bOdgWp4Dy1WlUzewbgBHod5pcM9H95GQRV3JDXboIRROSBigeC5yjU1hGzHHyXss8UDprecbAYxknTcQkhslANGRUZmdTOQ5qTRsLAt6BTYuyvVRdhS8exSZEy_c4gs_7svlJJQ4H9_NxsiIoLwAEk7-Q3UXERGYw_75IDrGA84-lA_-Ct4eTlXHBIY2EaV7t7LjJaynVJCpkv4LKjTTAumiGUIuQhrNhZLuF_RJLqHpM2kgWFLU7-VTdL1VbC2tejvcI2BlMkEpk1BzBZI0KQB0GaDWFLN-aEAw3vRw",
+            "e": "AQAB",
+        })
+    }
+
+    fn eddsa_header() -> Header {
+        Header {
+            kid: Some("test-key".into()),
+            ..Header::new(Algorithm::EdDSA)
+        }
+    }
+
+    fn verify(
+        id_token: &str,
+        keys: Vec<serde_json::Value>,
+        algorithms: &[Algorithm],
+    ) -> Result<String> {
+        let jwks: JwkSet = serde_json::from_value(json!({ "keys": keys })).expect("jwks parse");
+        verify_id_token_with_jwks(id_token, &jwks, algorithms, ISSUER, "test-client")
+            .map(|claims| claims.sub)
+    }
+
+    fn assert_rejected(verified: Result<String>, reason: &str) {
+        let error = format!("{:#}", verified.expect_err("rejected"));
+        assert!(error.contains(reason), "{error}");
+    }
+
+    #[test]
+    fn an_eddsa_id_token_verifies_next_to_keycloak_algorithms_and_encryption_key() {
+        let id_token = sign_id_token(&eddsa_header(), ISSUER);
+        let keys = vec![keycloak_encryption_jwk(), public_key_jwk()];
+
+        assert_eq!(
+            verify(&id_token, keys, &advertised_by_keycloak()).expect("verifies"),
+            FAKE_ID_TOKEN_SUBJECT
+        );
+    }
+
+    #[test]
+    fn an_id_token_with_an_algorithm_the_provider_does_not_advertise_is_rejected() {
+        let id_token = sign_id_token(&eddsa_header(), ISSUER);
+
+        assert_rejected(
+            verify(&id_token, vec![public_key_jwk()], &[Algorithm::RS256]),
+            "not allowed",
+        );
+    }
+
+    #[test]
+    fn an_hmac_id_token_keyed_with_the_public_key_bytes_is_rejected() {
+        let header = Header {
+            kid: Some("test-key".into()),
+            ..Header::new(Algorithm::HS256)
+        };
+        let public_key_bytes = URL_SAFE_NO_PAD
+            .decode(public_key_jwk()["x"].as_str().expect("x"))
+            .expect("base64url");
+        let id_token = encode(
+            &header,
+            &json!({"iss": ISSUER, "sub": "42", "aud": "test-client", "exp": Utc::now().timestamp() + 600}),
+            &EncodingKey::from_secret(&public_key_bytes).expect("hmac key"),
+        )
+        .expect("encode");
+        let mut jwk_without_alg = public_key_jwk();
+        jwk_without_alg
+            .as_object_mut()
+            .expect("object")
+            .remove("alg");
+
+        assert_rejected(
+            verify(
+                &id_token,
+                vec![jwk_without_alg],
+                &[Algorithm::HS256, Algorithm::EdDSA],
+            ),
+            "InvalidKeyFormat",
+        );
+    }
+
+    #[test]
+    fn a_jwk_for_encryption_or_another_algorithm_is_not_used() {
+        let id_token = sign_id_token(&eddsa_header(), ISSUER);
+        let mut encryption_key = public_key_jwk();
+        encryption_key["use"] = json!("enc");
+        let mut es256_key = public_key_jwk();
+        es256_key["alg"] = json!("ES256");
+
+        for key in [encryption_key, es256_key] {
+            assert_rejected(
+                verify(&id_token, vec![key], &advertised_by_keycloak()),
+                "No signing JWK",
+            );
+        }
     }
 }
