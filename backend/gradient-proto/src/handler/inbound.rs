@@ -1717,7 +1717,7 @@ impl RpcContext {
                     %job_id,
                     %query_id,
                     budget_secs = CACHE_QUERY_BUDGET.as_secs(),
-                    "CacheQuery exceeded server budget; replying CacheError"
+                    "The CacheQuery exceeded the time budget of the server. The server replied with a CacheError message."
                 );
                 ServerMessage::CacheError {
                     query_id: query_id.clone(),
@@ -1732,7 +1732,7 @@ impl RpcContext {
                     %job_id,
                     %query_id,
                     budget_secs = CACHE_QUERY_BUDGET.as_secs(),
-                    "QueryKnownDerivations exceeded server budget; pruning nothing"
+                    "QueryKnownDerivations exceeded the time budget of the server. The server replied with an empty list of known derivations, so the worker cannot skip any derivation."
                 );
                 ServerMessage::KnownDerivations {
                     query_id: query_id.clone(),
