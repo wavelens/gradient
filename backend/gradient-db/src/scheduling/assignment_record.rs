@@ -126,7 +126,7 @@ pub enum ClaimGate {
 }
 
 impl ClaimGate {
-    fn holds(self) -> Expr {
+    fn holds(self, evaluation_of_row: EvaluationId) -> Expr {
         let subject = match self {
             ClaimGate::Build {
                 shared_build,
@@ -140,6 +140,13 @@ impl ClaimGate {
                     .and_where(
                         CDerivationBuild::CacheAvailable.eq(output_names_to_substitute.is_some()),
                     )
+                    .and_where(Expr::exists(
+                        Query::select()
+                            .expr(Expr::val(1))
+                            .from(gradient_entity::evaluation::Entity)
+                            .and_where(CEvaluation::Id.eq(evaluation_of_row))
+                            .to_owned(),
+                    ))
                     .to_owned();
                 if let Some(names) = output_names_to_substitute {
                     build.and_where(
@@ -212,6 +219,7 @@ pub(crate) fn claim_statement(
     gate: ClaimGate,
 ) -> Result<InsertStatement, DbErr> {
     let connection = row.worker_connection;
+    let evaluation = row.evaluation_id;
     let row = row.into_active_model();
     let (columns, values): (Vec<CDispatchedJob>, Vec<Expr>) = CDispatchedJob::iter()
         .filter_map(|c| row.get(c).into_value().map(|v| (c, Expr::val(v))))
@@ -219,7 +227,7 @@ pub(crate) fn claim_statement(
 
     let gated = Query::select()
         .exprs(values)
-        .and_where(gate.holds())
+        .and_where(gate.holds(evaluation))
         .and_where(
             Expr::exists(
                 Query::select()
@@ -774,6 +782,42 @@ mod tests {
         let mut expected = vec![build_job_key(queued), build_job_key(available)];
         expected.sort();
         assert_eq!(open, expected);
+    }
+
+    #[tokio::test]
+    async fn claim_build_assignment_fails_for_a_deleted_evaluation() {
+        const QUEUED: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-queued.drv";
+        let evaluation = EvaluationId::now_v7();
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(QUEUED)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let shared_build = db.shared_build(QUEUED).await.id;
+        let row = MDispatchedJob {
+            worker_connection: Some(db.ensure_open_worker_connection_id("worker").await),
+            evaluation_id: EvaluationId::now_v7(),
+            ..build_assignment(
+                evaluation,
+                db.project_of(evaluation).await,
+                db.task_of(evaluation).await,
+                shared_build,
+                gradient_types::now(),
+            )
+        };
+        let gate = ClaimGate::Build {
+            shared_build,
+            output_names_to_substitute: None,
+        };
+
+        let claimed = claim_assignment(&db.connection(), row, gate)
+            .await
+            .expect("the claim runs");
+        let open = db.rows::<EDispatchedJob>().await.len();
+        db.finish().await;
+        assert!(!claimed);
+        assert_eq!(open, 0);
     }
 
     async fn eval_row(db: &TestDatabase, evaluation: EvaluationId) -> MDispatchedJob {

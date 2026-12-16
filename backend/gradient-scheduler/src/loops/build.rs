@@ -16,7 +16,7 @@ use crate::count::clamp_to_u32;
 use gradient_db::scheduling::dependency_graph::DependencyGraph;
 use gradient_db::scheduling::dependency_graph_load::{
     load_finished_or_deleted_evaluation_ids, load_in_flight_evaluations,
-    load_missing_in_flight_evaluations,
+    load_missing_in_flight_evaluations, unfinished_evaluation_ids,
 };
 use gradient_db::scheduling::startable_set::{StartableMoves, StartableSet};
 use gradient_db::{DbContext, WorkerDb};
@@ -1162,8 +1162,12 @@ pub(crate) async fn resync_startable_set(scheduler: &Scheduler) -> anyhow::Resul
         gradient_db::graph::promotion::find_startable_shared_builds(&scheduler.db.worker_db)
             .await?;
     let startable: HashSet<DerivationBuildId> = shared_builds.iter().map(|a| a.id).collect();
+    let unfinished_evaluation_ids = unfinished_evaluation_ids(&scheduler.db.worker_db).await?;
     let pruned = scheduler
-        .prune_pending_builds(move |b| !startable.contains(&b.derivation_build))
+        .prune_pending_builds(move |b| {
+            !startable.contains(&b.derivation_build)
+                || !unfinished_evaluation_ids.contains(&b.evaluation_id)
+        })
         .await;
     if pruned > 0 {
         debug!(

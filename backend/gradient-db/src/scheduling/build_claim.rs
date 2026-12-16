@@ -43,6 +43,7 @@ WHERE db.status = 1
           AND o.name <> ALL(db.unneeded_outputs)
           AND o.name <> ALL(p.output_names)))
   AND NOT EXISTS (SELECT 1 FROM fleet_settings WHERE draining)
+  AND EXISTS (SELECT 1 FROM evaluation e WHERE e.id = p.evaluation_id)
   AND EXISTS (
         SELECT 1 FROM worker_connection wc
         WHERE wc.id = p.worker_connection AND wc.disconnected_at IS NULL)
@@ -775,6 +776,45 @@ mod tests {
         assert_eq!(results, [BuildClaimResult::ClaimRejected]);
         assert_eq!(count(&conn, "SELECT count(*) FROM dispatched_job").await, 0);
         assert_eq!(count(&conn, "SELECT count(*) FROM build_attempt").await, 0);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM derivation_build WHERE status = 1"
+            )
+            .await,
+            1
+        );
+        db.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_claim_for_a_missing_evaluation_is_rejected_and_the_other_build_is_claimed() {
+        let evaluation = EvaluationId::now_v7();
+        let (kept, orphaned) = (path(1), path(2));
+        let db = shape()
+            .evaluation(evaluation)
+            .derivation(&kept)
+            .build_status(BuildStatus::Queued)
+            .derivation(&orphaned)
+            .build_status(BuildStatus::Queued)
+            .into_database()
+            .await;
+        let connection = db.ensure_open_worker_connection_id("w1").await;
+        let mut orphaned_claim = claim_for(&db, evaluation, &orphaned, None).await;
+        orphaned_claim.dispatch_row.evaluation_id = EvaluationId::now_v7();
+        let claims = [
+            claim_for(&db, evaluation, &kept, None).await,
+            orphaned_claim,
+        ];
+
+        let results = claim(&db.connection(), connection, &claims).await;
+
+        let conn = db.connection();
+        assert_eq!(
+            results,
+            [BuildClaimResult::Claimed, BuildClaimResult::ClaimRejected]
+        );
+        assert_eq!(count(&conn, "SELECT count(*) FROM build_job").await, 1);
         assert_eq!(
             count(
                 &conn,

@@ -537,6 +537,50 @@ async fn a05_a_pending_build_another_live_evaluation_wants_stays_pending() {
 }
 
 #[tokio::test]
+async fn a05b_pending_build_switches_to_live_evaluation_after_resync() {
+    use sea_orm::ConnectionTrait;
+
+    let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let case = SchedulerCase::start(shape().shared(e1, e2)).await;
+    case.connect(W1, w_all()).await;
+    let a = case.key(A).await;
+
+    case.admit_startable_moves().await;
+    let driving = case
+        .pending_build_job(&a)
+        .await
+        .expect("after 1: pending(build:A)")
+        .evaluation_id;
+    let live = if driving == e1 { e2 } else { e1 };
+    case.check("step 1").await;
+
+    case.abort_evaluation(driving).await;
+    case.db
+        .connection()
+        .execute_unprepared(&format!("DELETE FROM evaluation WHERE id = '{driving}'"))
+        .await
+        .expect("delete the aborted evaluation");
+    case.resync_startable_set().await;
+    assert_eq!(
+        case.pending_build_job(&a)
+            .await
+            .map(|job| job.evaluation_id),
+        Some(live),
+        "after 2: pending(build:A).evaluation_id"
+    );
+
+    let handed = case.request_job(W1, JobKind::Build).await;
+    assert_eq!(
+        handed.as_ref().map(|j| j.job_id().to_owned()),
+        Some(a.clone()),
+        "after 3: result.job_id"
+    );
+    case.check("step 3").await;
+
+    case.finish().await;
+}
+
+#[tokio::test]
 async fn a06_aborting_an_evaluation_drops_only_its_own_pending_jobs() {
     let (e1, e2) = (EvaluationId::now_v7(), EvaluationId::now_v7());
     let case = SchedulerCase::start(shape().evalq(e1).one(e2, B, B_OUT)).await;
