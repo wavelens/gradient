@@ -1761,7 +1761,7 @@ async fn an_api_key_pinned_to_a_project_reads_only_that_project_on_a_shared_conn
         &conn,
         gradient_entity::api::Model {
             id: api,
-            owned_by: user_id(),
+            owned_by: Some(user_id()),
             name: "pinned".into(),
             key: Sha256::digest(raw.as_bytes())
                 .iter()
@@ -3586,7 +3586,7 @@ async fn completing_with_same_user_api_key_with_every_permission_is_refused_and_
         &setup.s.db.connection(),
         gradient_entity::api::Model {
             id: ApiId::now_v7(),
-            owned_by: user_id(),
+            owned_by: Some(user_id()),
             name: "every-permission".into(),
             key: gradient_web::authorization::hash_api_key(&raw_api_key),
             last_used_at: now,

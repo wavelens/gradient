@@ -159,7 +159,7 @@ fn api_key_db(raw: &str) -> MockDatabase {
     let now = chrono::Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "read-only".into(),
         key: Sha256::digest(raw.as_bytes())
             .iter()

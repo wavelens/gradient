@@ -490,6 +490,7 @@ mod tests {
     async fn api_key_with_too_many_open_grpc_calls_gets_resource_exhausted() {
         let key = api::Model {
             id: ApiId::now_v7(),
+            owned_by: Some(user_id()),
             ..Default::default()
         };
         let db = mock_db()
@@ -594,6 +595,7 @@ mod tests {
     {
         let key = api::Model {
             allowed_ips: Some(vec!["10.0.0.0/8".into()]),
+            owned_by: Some(user_id()),
             ..Default::default()
         };
         let targets = one_project_row(key.id);

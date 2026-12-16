@@ -130,7 +130,7 @@ async fn revoked_api_key_is_rejected() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "leaked".into(),
         key: hash_api_key(raw),
         last_used_at: now,
@@ -155,7 +155,7 @@ async fn expired_api_key_is_rejected() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "expired".into(),
         key: hash_api_key(raw),
         last_used_at: now,
@@ -266,7 +266,7 @@ async fn api_key_with_only_view_cannot_trigger_evaluation() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "ci".into(),
         key: hash_api_key(&raw),
         last_used_at: now,
@@ -341,7 +341,7 @@ async fn api_key_pinned_to_other_project_is_invisible() {
         gradient_entity::ids::ProjectId::new(uuid::uuid!("ffffffff-ffff-ffff-ffff-ffffffffffff"));
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "ci".into(),
         key: hash_api_key(&raw),
         last_used_at: now,
@@ -378,7 +378,7 @@ async fn api_key_cannot_create_api_keys() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "self".into(),
         key: hash_api_key(&raw),
         last_used_at: now,
@@ -417,7 +417,7 @@ async fn api_key_cannot_add_ssh_keys() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "self".into(),
         key: hash_api_key(&raw),
         last_used_at: now,
@@ -458,7 +458,7 @@ async fn project_pinned_view_key_cannot_reach_account_routes() {
     let now = Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "sandbox-view".into(),
         key: hash_api_key(&raw),
         last_used_at: now,

@@ -260,7 +260,7 @@ async fn a_superuser_api_key_with_only_read_permission_cannot_open_a_shell_in_an
     let raw = "r".repeat(64);
     let key = gradient_entity::api::Model {
         id: gradient_entity::ids::ApiId::now_v7(),
-        owned_by: superuser().id,
+        owned_by: Some(superuser().id),
         name: "read-only".into(),
         key: Sha256::digest(raw.as_bytes())
             .iter()

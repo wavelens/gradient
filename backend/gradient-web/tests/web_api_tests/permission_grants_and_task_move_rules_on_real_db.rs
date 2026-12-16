@@ -907,7 +907,7 @@ async fn project_admin_api_key_without_delete_project_permission_cannot_add_admi
         &instance.db,
         api::Model {
             id: ApiId::now_v7(),
-            owned_by: rows::user().id,
+            owned_by: Some(rows::user().id),
             name: "members-only".into(),
             key: hash_api_key(&raw),
             last_used_at: now,

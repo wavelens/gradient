@@ -166,7 +166,7 @@ async fn insert_api_key_with_view_project_permission(
         conn,
         api::Model {
             id,
-            owned_by: owner,
+            owned_by: Some(owner),
             name: raw[..8].into(),
             key: gradient_web::authorization::hash_api_key(raw),
             last_used_at: now,

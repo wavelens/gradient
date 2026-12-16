@@ -497,7 +497,7 @@ async fn insert_session_api_key_identity_link_and_ssh_key_for_account(
     .unwrap();
     MApi {
         id: ApiId::now_v7(),
-        owned_by: user.id,
+        owned_by: Some(user.id),
         name: "laptop".into(),
         key: "0".repeat(64),
         ..Default::default()
@@ -705,7 +705,7 @@ async fn test_take_over_of_self_registered_account_by_id_keeps_declared_api_key_
     insert_session_api_key_identity_link_and_ssh_key_for_account(&db, &bob).await;
     let declared = MApi {
         id: ApiId::now_v7(),
-        owned_by: bob.id,
+        owned_by: Some(bob.id),
         name: "ci".into(),
         key: "1".repeat(64),
         managed: true,

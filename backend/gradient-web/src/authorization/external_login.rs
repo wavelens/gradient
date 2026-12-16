@@ -491,7 +491,7 @@ mod sign_in_against_database_tests {
             db,
             MApi {
                 id: ApiId::now_v7(),
-                owned_by: user.id,
+                owned_by: Some(user.id),
                 name: "laptop".into(),
                 key: "0".repeat(64),
                 ..Default::default()

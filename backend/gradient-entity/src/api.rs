@@ -8,14 +8,16 @@ use chrono::NaiveDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ApiId, UserId};
+use crate::ids::{ApiId, CacheId, ProjectId, UserId};
 
 #[derive(Clone, Default, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "api")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: ApiId,
-    pub owned_by: UserId,
+    pub owned_by: Option<UserId>,
+    pub owned_by_project: Option<ProjectId>,
+    pub cache_id: Option<CacheId>,
     pub name: String,
     pub key: String,
     pub last_used_at: NaiveDateTime,
@@ -38,6 +40,18 @@ pub enum Relation {
         to = "super::user::Column::Id"
     )]
     OwnedBy,
+    #[sea_orm(
+        belongs_to = "super::project::Entity",
+        from = "Column::OwnedByProject",
+        to = "super::project::Column::Id"
+    )]
+    OwnedByProject,
+    #[sea_orm(
+        belongs_to = "super::cache::Entity",
+        from = "Column::CacheId",
+        to = "super::cache::Column::Id"
+    )]
+    Cache,
 }
 
 impl Model {
@@ -51,6 +65,8 @@ impl std::fmt::Debug for Model {
         f.debug_struct("ApiKey")
             .field("id", &self.id)
             .field("owned_by", &self.owned_by)
+            .field("owned_by_project", &self.owned_by_project)
+            .field("cache_id", &self.cache_id)
             .field("name", &self.name)
             .field("key", &"[redacted]")
             .field("last_used_at", &self.last_used_at)

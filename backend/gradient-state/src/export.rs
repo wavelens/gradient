@@ -341,16 +341,16 @@ pub async fn export_state<C: ConnectionTrait>(db: &C) -> Result<StateConfigurati
     }
 
     for k in &api_keys {
-        if k.revoked_at.is_some() {
+        let (None, Some(owner)) = (k.revoked_at, k.owned_by) else {
             continue;
-        }
+        };
         let targets = api_key_targets.remove(&k.id).unwrap_or_default();
         config.api_keys.insert(
             k.name.clone(),
             StateApiKey {
                 name: k.name.clone(),
                 key_file: String::new(),
-                owned_by: name_or_blank(&username, k.owned_by),
+                owned_by: name_or_blank(&username, owner),
                 permissions: permission_wire_names(k.permission),
                 cache_permissions: cache_permission_wire_names(k.cache_permission),
                 projects: targets

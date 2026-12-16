@@ -34,7 +34,7 @@ fn api_key(raw: &str) -> api::Model {
 
     api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "ci".into(),
         key: hash_api_key(raw),
         last_used_at: now,

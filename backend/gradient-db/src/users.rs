@@ -639,7 +639,7 @@ mod tests {
         let (owner, live, deleted) = create_account_with_live_and_deleted_session(&db).await;
         let api_key = |name: &str| MApi {
             id: ApiId::now_v7(),
-            owned_by: owner,
+            owned_by: Some(owner),
             name: name.into(),
             key: format!("hash-{name}"),
             ..Default::default()
@@ -820,7 +820,7 @@ mod tests {
         let insert_key = |session: SessionId, name: &str| {
             let key = MApi {
                 id: ApiId::now_v7(),
-                owned_by: owner.id,
+                owned_by: Some(owner.id),
                 name: name.into(),
                 key: format!("hash-{name}"),
                 ..Default::default()

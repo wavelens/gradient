@@ -141,6 +141,7 @@ id_newtype!(TaskTriggerId);
 id_newtype!(RoleId);
 id_newtype!(UserId);
 id_newtype!(UserSshKeyId);
+id_newtype!(ProjectSshKeyId);
 id_newtype!(UserIdentityId);
 id_newtype!(SessionId);
 id_newtype!(UploadSessionId);

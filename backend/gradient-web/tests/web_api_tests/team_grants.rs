@@ -246,7 +246,7 @@ async fn a_team_admin_cannot_remove_a_grant_with_an_api_key() {
     let now = chrono::Utc::now().naive_utc();
     let key = api::Model {
         id: ApiId::now_v7(),
-        owned_by: user_id(),
+        owned_by: Some(user_id()),
         name: "unpinned".into(),
         key: hash_api_key(&raw),
         last_used_at: now,

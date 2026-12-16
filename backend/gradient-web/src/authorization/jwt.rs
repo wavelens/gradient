@@ -299,7 +299,9 @@ async fn decode_api_key(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let context = ApiKeyContext::from_stored_key(&api_key, targets);
 
-    let user_id = api_key.owned_by;
+    let Some(user_id) = api_key.owned_by else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
     let key = api_key.id;
 
     if last_used_stamps.due(api_key.id.into_inner(), Instant::now())
